@@ -335,6 +335,20 @@ impl ConfigSync {
         Ok(state)
     }
 
+    fn prepare_conditional_cache(&self, peer_name: &str, has_payload: bool) -> Option<(String, Wire)> {
+        let require_verify = self
+            .toggles()
+            .load()
+            .map_or(true, |state| {
+                state.peer_verify_mode == fw_contract::peer_identity::PeerVerifyMode::Require
+            });
+        if has_payload || require_verify {
+            locked(&self.live).peer_etags.remove(peer_name);
+            return None;
+        }
+        locked(&self.live).peer_etags.get(peer_name).cloned()
+    }
+
     fn send(&self, peer: &PeerEndpoint, payload: Option<&Snapshot>) -> Reply {
         #[cfg(test)]
         if let Some(remotes) = locked(&self.remote).clone() {
@@ -348,12 +362,7 @@ impl ConfigSync {
             return reply.map_or(Reply::Refused, |wire| Reply::Ready(Box::new(wire)));
         }
         // An explicit refusal or invalid reply isn't offline, so it never starts fallback.
-        let cached = if payload.is_none() {
-            locked(&self.live).peer_etags.get(&peer.name).cloned()
-        } else {
-            locked(&self.live).peer_etags.remove(&peer.name);
-            None
-        };
+        let cached = self.prepare_conditional_cache(&peer.name, payload.is_some());
         let inm = cached.as_ref().map(|(tag, _)| tag.as_str());
         match crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm) {
             Err(Failure::Unreachable) => {
@@ -772,6 +781,17 @@ mod etag_tests {
         assert_eq!(r_changed.status, 200);
         let new_tag = r_changed.header("ETag").expect("new ETag");
         assert_ne!(new_tag, tag);
+
+        // Switching to peer_verify_mode = Require clears cached peer_etags and suppresses If-None-Match.
+        let wire = b.serve_config().unwrap();
+        locked(&b.config_sync.live)
+            .peer_etags
+            .insert("main.example.org".into(), (tag.clone(), wire));
+        assert!(b.config_sync.prepare_conditional_cache("main.example.org", false).is_some());
+        let require_patch = serde_json::from_value(json!({"peer_verify_mode": "require"})).unwrap();
+        b.config_sync.toggles().apply_patch(&require_patch, 3).unwrap();
+        assert!(b.config_sync.prepare_conditional_cache("main.example.org", false).is_none());
+        assert!(!locked(&b.config_sync.live).peer_etags.contains_key("main.example.org"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

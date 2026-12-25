@@ -314,6 +314,41 @@ pub(crate) fn lease(
     request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
 }
 
+fn peer_verify_requires_signature(store: &crate::toggles::ToggleStore) -> Result<bool, Failure> {
+    Ok(store.load().map_err(|_| Failure::Refused)?.peer_verify_mode
+        == fw_contract::peer_identity::PeerVerifyMode::Require)
+}
+
+fn effective_config_sync_inm<'a>(
+    store: &crate::toggles::ToggleStore,
+    has_payload: bool,
+    if_none_match: Option<&'a str>,
+) -> Result<Option<&'a str>, Failure> {
+    if has_payload || peer_verify_requires_signature(store)? {
+        Ok(None)
+    } else {
+        Ok(if_none_match)
+    }
+}
+
+fn classify_config_sync_fetch(
+    store: &crate::toggles::ToggleStore,
+    has_payload: bool,
+    status: u16,
+    body: Vec<u8>,
+    etag: Option<String>,
+) -> Result<ConfigSyncFetch, Failure> {
+    if !has_payload && status == HTTPS_NOT_MODIFIED {
+        // Unsigned 304 replies must never keep an older cached copy alive in Require mode.
+        if peer_verify_requires_signature(store)? {
+            return Err(Failure::Refused);
+        }
+        return Ok(ConfigSyncFetch::NotModified { etag });
+    }
+    let body = config_sync_reply(status, body)?;
+    Ok(ConfigSyncFetch::Body { body, etag })
+}
+
 /// Conditional config-sync exchange supporting `If-None-Match` / `ETag` / `304 Not Modified`.
 /// Only [`Failure::Unreachable`] may start a backup fallback.
 pub(crate) fn config_sync_conditional(
@@ -327,13 +362,9 @@ pub(crate) fn config_sync_conditional(
     if !sharing.effective(&[&endpoint.name, &endpoint.ip], crate::toggles::FleetCapability::Services) {
         return Err(Failure::Refused);
     }
-    let inm = if payload.is_none() { if_none_match } else { None };
+    let inm = effective_config_sync_inm(store, payload.is_some(), if_none_match)?;
     let reply = try_request_full(store, endpoint, "/v1/peers?scope=config_sync", payload, inm, || Some(()))?;
-    if payload.is_none() && reply.status == HTTPS_NOT_MODIFIED {
-        return Ok(ConfigSyncFetch::NotModified { etag: reply.etag });
-    }
-    let body = config_sync_reply(reply.status, reply.body)?;
-    Ok(ConfigSyncFetch::Body { body, etag: reply.etag })
+    classify_config_sync_fetch(store, payload.is_some(), reply.status, reply.body, reply.etag)
 }
 
 /// Tailscale Serve answers 502 or 504 when the daemon behind it is stopped. A running
@@ -403,8 +434,12 @@ fn exchange<T: serde::Serialize>(
         if reply.reusable {
             keepalive::global_pool().put(key, pooled);
         }
-        if path == crate::peer_identity::config::TARGET && reply.status == HTTPS_OK {
-            check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
+        if path == crate::peer_identity::config::TARGET {
+            if reply.status == HTTPS_OK {
+                check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
+            } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {
+                return Err(Failure::Refused);
+            }
         }
         return Ok(reply);
     }
@@ -419,8 +454,12 @@ fn exchange<T: serde::Serialize>(
     if reply.reusable {
         keepalive::global_pool().put(key, stream);
     }
-    if path == crate::peer_identity::config::TARGET && reply.status == HTTPS_OK {
-        check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
+    if path == crate::peer_identity::config::TARGET {
+        if reply.status == HTTPS_OK {
+            check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
+        } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {
+            return Err(Failure::Refused);
+        }
     }
     Ok(reply)
 }
@@ -549,6 +588,27 @@ mod tests {
         let recorded = crate::http::peer_verify::recent_failures(&root);
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[1].mode, fw_contract::peer_identity::PeerVerifyMode::Require);
+    }
+
+    #[test]
+    fn config_sync_304_is_refused_and_if_none_match_suppressed_in_require_mode() {
+        let root = crate::storage::tests::temp_root("fw-config-sync-require-304");
+        let store = crate::toggles::ToggleStore::new(&root);
+        let tag = Some("\"abc123\"");
+        assert_eq!(effective_config_sync_inm(&store, false, tag), Ok(tag));
+        assert!(matches!(
+            classify_config_sync_fetch(&store, false, 304, Vec::new(), Some("\"abc123\"".into())),
+            Ok(ConfigSyncFetch::NotModified { .. })
+        ));
+
+        let patch = serde_json::from_value(json!({"peer_verify_mode": "require"})).unwrap();
+        store.apply_patch(&patch, chrono::Utc::now().timestamp_millis()).unwrap();
+        assert_eq!(effective_config_sync_inm(&store, false, tag), Ok(None));
+        assert!(matches!(
+            classify_config_sync_fetch(&store, false, 304, Vec::new(), Some("\"abc123\"".into())),
+            Err(Failure::Refused)
+        ));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

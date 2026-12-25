@@ -118,16 +118,28 @@ fn checked_addresses(
     }
 }
 
-/// Open a Windows Tailscale LocalAPI named pipe (`\\.\pipe\...`) for read/write HTTP IPC.
 #[cfg(windows)]
-pub fn open_tailscale_localapi_pipe(path: &str) -> std::io::Result<std::fs::File> {
+pub fn exchange_tailscale_localapi_pipe(
+    path: &str,
+    request: &[u8],
+    max_response_bytes: usize,
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     if !path.starts_with(r"\\.\pipe\") || path.contains('\0') {
         return Err(std::io::Error::new(
@@ -135,29 +147,81 @@ pub fn open_tailscale_localapi_pipe(path: &str) -> std::io::Result<std::fs::File
             "tailscale localapi path must be a Windows named pipe",
         ));
     }
-    let wide: Vec<u16> = OsStr::new(path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` is NUL-terminated for the duration of `CreateFileW`, and
-    // non-INVALID_HANDLE_VALUE results are immediately wrapped in `OwnedHandle`.
-    let handle = unsafe {
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let flags = FILE_ATTRIBUTE_NORMAL
+        | FILE_FLAG_OVERLAPPED
+        | SECURITY_SQOS_PRESENT
+        | SECURITY_IDENTIFICATION;
+    // SAFETY: `wide` is NUL-terminated; valid handles are wrapped in `OwnedHandle`.
+    let raw_pipe = unsafe {
         CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
+            wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut(),
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
+    if raw_pipe == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error()); }
+    let pipe = unsafe { OwnedHandle::from_raw_handle(raw_pipe) };
+    let raw_evt = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if raw_evt.is_null() { return Err(std::io::Error::last_os_error()); }
+    let event = unsafe { OwnedHandle::from_raw_handle(raw_evt) };
+
+    let finish = |ok: i32, imm: u32, ov: &mut OVERLAPPED, deadline: Instant| -> std::io::Result<usize> {
+        if ok != 0 { return Ok(imm as usize); }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) { return Err(err); }
+        let rem = deadline.saturating_duration_since(Instant::now()).as_millis();
+        let ms = rem.min(u128::from(u32::MAX - 1)) as u32;
+        let ready = ms > 0 && unsafe { WaitForSingleObject(event.as_raw_handle(), ms) } == WAIT_OBJECT_0;
+        if !ready {
+            // SAFETY: Cancel and drain completion before `ov`/buffer can go out of scope.
+            unsafe {
+                CancelIoEx(pipe.as_raw_handle(), ov);
+                let mut ignored = 0u32;
+                GetOverlappedResult(pipe.as_raw_handle(), ov, &mut ignored, 1);
+            }
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let mut n = 0u32;
+        if unsafe { GetOverlappedResult(pipe.as_raw_handle(), ov, &mut n, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < request.len() {
+        let (mut ov, mut imm) = (unsafe { std::mem::zeroed::<OVERLAPPED>() }, 0u32);
+        ov.hEvent = event.as_raw_handle();
+        let slice = &request[written..];
+        let ok = unsafe {
+            WriteFile(
+                pipe.as_raw_handle(), slice.as_ptr(),
+                slice.len().min(u32::MAX as usize) as u32, &mut imm, &mut ov,
+            )
+        };
+        let n = finish(ok, imm, &mut ov, deadline)?;
+        if n == 0 { return Err(std::io::ErrorKind::WriteZero.into()); }
+        written += n;
     }
-    // SAFETY: `handle` is a valid, freshly opened OS handle owned exclusively here.
-    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
-    Ok(std::fs::File::from(owned))
+
+    let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        if out.len() > max_response_bytes {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "localapi response too large"));
+        }
+        let (mut ov, mut imm) = (unsafe { std::mem::zeroed::<OVERLAPPED>() }, 0u32);
+        ov.hEvent = event.as_raw_handle();
+        let ok = unsafe {
+            ReadFile(pipe.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, &mut imm, &mut ov)
+        };
+        match finish(ok, imm, &mut ov, deadline) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,13 +647,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn localapi_pipe_rejects_non_pipe_paths() {
-        for bad in [
-            r"C:\Windows\System32\cmd.exe",
-            r"\\server\share\pipe",
-            "relative/path",
-            "\\\\.\\pipe\\bad\0name",
-        ] {
-            let err = open_tailscale_localapi_pipe(bad).unwrap_err();
+        let req = b"GET /localapi/v0/status HTTP/1.0\r\n\r\n";
+        let timeout = std::time::Duration::from_millis(50);
+        for bad in [r"C:\Windows\System32\cmd.exe", r"\\server\share\pipe", "rel/path", "\\\\.\\pipe\\a\0b"] {
+            let err = exchange_tailscale_localapi_pipe(bad, req, 1024, timeout).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
     }

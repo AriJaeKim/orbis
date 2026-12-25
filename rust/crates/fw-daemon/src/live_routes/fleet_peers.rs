@@ -11,7 +11,9 @@ use fw_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -24,7 +26,6 @@ pub const TAILSCALE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Minimum interval between CLI fallback spawns when LocalAPI is unavailable.
 pub const TAILSCALE_CLI_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 const TAILSCALE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(unix)]
 const LOCALAPI_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_TAILSCALE_OUTPUT_BYTES: usize = 2 * MIB_BYTES;
 const MAX_LOCALAPI_HEAD_BYTES: usize = 16 * 1024;
@@ -34,10 +35,8 @@ const LOCALAPI_STATUS_REQUEST: &[u8] =
     b"GET /localapi/v0/status HTTP/1.0\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
 
 #[cfg(windows)]
-const WINDOWS_LOCALAPI_PIPES: &[&str] = &[
-    r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled",
-    r"\\.\pipe\Tailscale\tailscaled",
-];
+const WINDOWS_LOCALAPI_PIPE: &str =
+    r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
 
 #[cfg(unix)]
 const UNIX_LOCALAPI_SOCKETS: &[&str] = &[
@@ -58,18 +57,9 @@ pub struct LocalLlmPortSpec {
 
 /// Default local-LLM services probed on online Tailscale peers (`ollama`, `bonsai`, `llama_server`).
 pub const DEFAULT_LOCAL_LLM_PORTS: &[LocalLlmPortSpec] = &[
-    LocalLlmPortSpec {
-        kind: "ollama",
-        port: DEFAULT_OLLAMA_PORT,
-    },
-    LocalLlmPortSpec {
-        kind: "bonsai",
-        port: DEFAULT_BONSAI_PORT,
-    },
-    LocalLlmPortSpec {
-        kind: "llama_server",
-        port: DEFAULT_LOCAL_LLM_PORT,
-    },
+    LocalLlmPortSpec { kind: "ollama", port: DEFAULT_OLLAMA_PORT },
+    LocalLlmPortSpec { kind: "bonsai", port: DEFAULT_BONSAI_PORT },
+    LocalLlmPortSpec { kind: "llama_server", port: DEFAULT_LOCAL_LLM_PORT },
 ];
 
 /// Reachable local LLM endpoint discovered on an online Tailscale peer.
@@ -117,12 +107,13 @@ impl FleetPeer {
         self.cur_addr.as_deref().is_some_and(|s| !s.is_empty())
     }
 
-    /// Return `true` when the peer has no direct `CurAddr` and routes via a DERP relay.
+    /// Return `true` only when the peer is active, has no direct `CurAddr`, and uses a DERP `Relay`.
+    /// Idle peers (`active != Some(true)`) and UDP `PeerRelay` are treated as non-DERP/unknown.
     #[must_use]
     pub fn is_derp_relayed(&self) -> bool {
-        !self.is_direct()
-            && (self.relay.as_deref().is_some_and(|s| !s.is_empty())
-                || self.peer_relay.as_deref().is_some_and(|s| !s.is_empty()))
+        self.active == Some(true)
+            && !self.is_direct()
+            && self.relay.as_deref().is_some_and(|s| !s.is_empty())
     }
 }
 
@@ -320,6 +311,7 @@ fn parse_localapi_http_response(raw: &[u8]) -> Option<Vec<u8>> {
     Some(body.to_vec())
 }
 
+#[cfg(unix)]
 fn exchange_localapi_stream(mut stream: impl Read + Write) -> Option<Vec<u8>> {
     stream.write_all(LOCALAPI_STATUS_REQUEST).ok()?;
     stream.flush().ok()?;
@@ -333,11 +325,14 @@ fn exchange_localapi_stream(mut stream: impl Read + Write) -> Option<Vec<u8>> {
 
 #[cfg(windows)]
 fn read_tailscale_localapi_status() -> Option<Vec<u8>> {
-    WINDOWS_LOCALAPI_PIPES.iter().find_map(|pipe| {
-        fw_core::tailnet_dispatch::open_tailscale_localapi_pipe(pipe)
-            .ok()
-            .and_then(exchange_localapi_stream)
-    })
+    let raw = fw_core::tailnet_dispatch::exchange_tailscale_localapi_pipe(
+        WINDOWS_LOCALAPI_PIPE,
+        LOCALAPI_STATUS_REQUEST,
+        MAX_LOCALAPI_HEAD_BYTES + MAX_TAILSCALE_OUTPUT_BYTES,
+        LOCALAPI_IO_TIMEOUT,
+    )
+    .ok()?;
+    parse_localapi_http_response(&raw)
 }
 
 #[cfg(unix)]
@@ -353,6 +348,13 @@ fn read_tailscale_localapi_status() -> Option<Vec<u8>> {
 #[cfg(not(any(windows, unix)))]
 fn read_tailscale_localapi_status() -> Option<Vec<u8>> {
     None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Data(Vec<u8>),
+    Unavailable,
+    Throttled,
 }
 
 struct CliFallbackLimiter {
@@ -380,11 +382,17 @@ fn probe_localapi_with_cli_fallback(
     cli: &dyn Fn() -> Option<Vec<u8>>,
     limiter: &CliFallbackLimiter,
     now: Instant,
-) -> Option<Vec<u8>> {
-    localapi().or_else(|| limiter.try_acquire(now).then(cli).flatten())
+) -> ProbeOutcome {
+    if let Some(bytes) = localapi() {
+        return ProbeOutcome::Data(bytes);
+    }
+    if !limiter.try_acquire(now) {
+        return ProbeOutcome::Throttled;
+    }
+    cli().map_or(ProbeOutcome::Unavailable, ProbeOutcome::Data)
 }
 
-fn read_tailscale_status_localapi_first() -> Option<Vec<u8>> {
+fn read_tailscale_status_localapi_first() -> ProbeOutcome {
     static CLI_LIMITER: OnceLock<CliFallbackLimiter> = OnceLock::new();
     let limiter = CLI_LIMITER.get_or_init(|| CliFallbackLimiter::new(TAILSCALE_CLI_FALLBACK_INTERVAL));
     probe_localapi_with_cli_fallback(
@@ -427,21 +435,10 @@ fn run_tailscale_status_command() -> Option<Vec<u8>> {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let bytes = reader.join().ok()?;
-                if !status.success() || bytes.len() > MAX_TAILSCALE_OUTPUT_BYTES {
-                    return None;
-                }
-                return Some(bytes);
+                return (status.success() && bytes.len() <= MAX_TAILSCALE_OUTPUT_BYTES).then_some(bytes);
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
@@ -486,7 +483,24 @@ struct TailscaleCache {
     probed_peers: BTreeSet<String>,
 }
 
+impl TailscaleCache {
+    fn begin_refresh(&mut self, ttl: Duration, sharing: &FleetSharingConfig) -> bool {
+        let stale = self.last_fetched.is_none_or(|ts| ts.elapsed() >= ttl)
+            || self.nodes.iter().any(|node| {
+                effective_peer_local_llms(sharing, node)
+                    && !self.probed_peers.contains(&peer_cache_key(node))
+            });
+        let trigger = stale && !self.in_flight;
+        if trigger {
+            self.in_flight = true;
+        }
+        trigger
+    }
+}
+
+#[cfg(test)]
 type TailscaleProbeFn = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+type ProbeOutcomeFn = Arc<dyn Fn() -> ProbeOutcome + Send + Sync>;
 type FleetSharingFn = Arc<dyn Fn() -> FleetSharingConfig + Send + Sync>;
 #[cfg(test)]
 type ShareLocalLlmsFn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -497,7 +511,7 @@ type TcpProbeFn = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
 pub struct TailscalePeersBackend {
     cache: Arc<Mutex<TailscaleCache>>,
     ttl: Duration,
-    probe: TailscaleProbeFn,
+    probe: ProbeOutcomeFn,
     fleet_sharing: FleetSharingFn,
     local_llm_ports: Vec<LocalLlmPortSpec>,
     tcp_probe: TcpProbeFn,
@@ -510,21 +524,18 @@ impl Default for TailscalePeersBackend {
 }
 
 impl TailscalePeersBackend {
-    /// Record latest DERP relay status for peers so RPC timeouts can adapt.
+    /// Replace the DERP relay registry from each fresh snapshot (pruning stale peers).
     pub(crate) fn record_peer_relay_state(peers: &[FleetPeer]) {
-        let mut guard = derp_relay_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for peer in peers.iter().filter(|p| !p.is_self) {
-            if guard.len() >= MAX_DERP_TRACKED_PEERS {
-                break;
-            }
-            let relayed = peer.is_derp_relayed();
+        let mut next = BTreeMap::new();
+        for peer in peers.iter().filter(|p| !p.is_self).take(MAX_DERP_TRACKED_PEERS) {
             let key = peer_cache_key(peer);
             if !key.is_empty() {
-                guard.insert(key, relayed);
+                next.insert(key, peer.is_derp_relayed());
             }
         }
+        *derp_relay_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 
     /// Return `true` if the most recent LocalAPI/CLI snapshot observed `name` on DERP.
@@ -539,30 +550,27 @@ impl TailscalePeersBackend {
             .unwrap_or(false)
     }
 
-    /// Create a new `TailscalePeersBackend` using LocalAPI with `<= 1/60 s` CLI fallback.
-    #[must_use]
-    pub fn new() -> Self {
+    fn with_sharing(fleet_sharing: FleetSharingFn) -> Self {
         Self {
             cache: Arc::new(Mutex::new(TailscaleCache::default())),
             ttl: TAILSCALE_CACHE_TTL,
             probe: Arc::new(read_tailscale_status_localapi_first),
-            fleet_sharing: Arc::new(FleetSharingConfig::default),
+            fleet_sharing,
             local_llm_ports: DEFAULT_LOCAL_LLM_PORTS.to_vec(),
             tcp_probe: Arc::new(default_local_llm_tcp_probe),
         }
     }
 
+    /// Create a new `TailscalePeersBackend` using LocalAPI with `<= 1/60 s` CLI fallback.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_sharing(Arc::new(FleetSharingConfig::default))
+    }
+
     /// Create a `TailscalePeersBackend` backed by `toggle_store` for `fleet_sharing`.
     #[must_use]
     pub fn with_toggle_store(toggle_store: ToggleStore) -> Self {
-        Self {
-            cache: Arc::new(Mutex::new(TailscaleCache::default())),
-            ttl: TAILSCALE_CACHE_TTL,
-            probe: Arc::new(read_tailscale_status_localapi_first),
-            fleet_sharing: Arc::new(move || FleetSharingConfig::from_store(Some(&toggle_store))),
-            local_llm_ports: DEFAULT_LOCAL_LLM_PORTS.to_vec(),
-            tcp_probe: Arc::new(default_local_llm_tcp_probe),
-        }
+        Self::with_sharing(Arc::new(move || FleetSharingConfig::from_store(Some(&toggle_store))))
     }
 
     /// Create a `TailscalePeersBackend` and immediately trigger a non-blocking background warm-up.
@@ -583,51 +591,35 @@ impl TailscalePeersBackend {
 
     #[cfg(test)]
     pub(super) fn with_probe_and_ttl(ttl: Duration, probe: TailscaleProbeFn) -> Self {
-        Self {
-            cache: Arc::new(Mutex::new(TailscaleCache::default())),
-            ttl,
-            probe,
-            fleet_sharing: Arc::new(|| FleetSharingConfig {
-                local_llms: false,
-                ..FleetSharingConfig::default()
-            }),
-            local_llm_ports: DEFAULT_LOCAL_LLM_PORTS.to_vec(),
-            tcp_probe: Arc::new(default_local_llm_tcp_probe),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_full_probe_config(
-        ttl: Duration,
-        probe: TailscaleProbeFn,
-        share_local_llms: ShareLocalLlmsFn,
-        local_llm_ports: Vec<LocalLlmPortSpec>,
-        tcp_probe: TcpProbeFn,
-    ) -> Self {
         Self::with_fleet_sharing_probe_config(
             ttl,
             probe,
-            Arc::new(move || FleetSharingConfig {
-                local_llms: share_local_llms(),
-                ..FleetSharingConfig::default()
-            }),
-            local_llm_ports,
-            tcp_probe,
+            Arc::new(|| FleetSharingConfig { local_llms: false, ..FleetSharingConfig::default() }),
+            DEFAULT_LOCAL_LLM_PORTS.to_vec(),
+            Arc::new(default_local_llm_tcp_probe),
         )
     }
 
     #[cfg(test)]
+    pub(super) fn with_full_probe_config(
+        ttl: Duration, probe: TailscaleProbeFn, share_local_llms: ShareLocalLlmsFn,
+        local_llm_ports: Vec<LocalLlmPortSpec>, tcp_probe: TcpProbeFn,
+    ) -> Self {
+        let sharing = Arc::new(move || FleetSharingConfig {
+            local_llms: share_local_llms(), ..FleetSharingConfig::default()
+        });
+        Self::with_fleet_sharing_probe_config(ttl, probe, sharing, local_llm_ports, tcp_probe)
+    }
+
+    #[cfg(test)]
     pub(super) fn with_fleet_sharing_probe_config(
-        ttl: Duration,
-        probe: TailscaleProbeFn,
-        fleet_sharing: FleetSharingFn,
-        local_llm_ports: Vec<LocalLlmPortSpec>,
-        tcp_probe: TcpProbeFn,
+        ttl: Duration, probe: TailscaleProbeFn, fleet_sharing: FleetSharingFn,
+        local_llm_ports: Vec<LocalLlmPortSpec>, tcp_probe: TcpProbeFn,
     ) -> Self {
         Self {
             cache: Arc::new(Mutex::new(TailscaleCache::default())),
             ttl,
-            probe,
+            probe: Arc::new(move || probe().map_or(ProbeOutcome::Unavailable, ProbeOutcome::Data)),
             fleet_sharing,
             local_llm_ports,
             tcp_probe,
@@ -644,9 +636,19 @@ impl TailscalePeersBackend {
             .name("fw-tailscale-probe".into())
             .spawn(move || {
                 let sharing = fleet_sharing();
-                let mut nodes = probe()
-                    .map(|bytes| parse_tailscale_status_json(&bytes))
-                    .unwrap_or_default();
+                let outcome = probe();
+                let mut nodes = match outcome {
+                    ProbeOutcome::Throttled => {
+                        let mut guard = cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.last_fetched = Some(Instant::now());
+                        guard.in_flight = false;
+                        return;
+                    }
+                    ProbeOutcome::Unavailable => Vec::new(),
+                    ProbeOutcome::Data(bytes) => parse_tailscale_status_json(&bytes),
+                };
                 TailscalePeersBackend::record_peer_relay_state(&nodes);
                 let mut probed_peers = BTreeSet::new();
                 for node in &mut nodes {
@@ -666,35 +668,18 @@ impl TailscalePeersBackend {
             })
             .is_err()
         {
-            let mut guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.in_flight = false;
+            self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).in_flight = false;
         }
     }
 
     /// Trigger a single-flight background refresh if the cache is stale or empty.
     pub fn trigger_refresh(&self) {
         let sharing = (self.fleet_sharing)();
-        let should_refresh = {
-            let mut guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stale = guard
-                .last_fetched
-                .is_none_or(|ts| ts.elapsed() >= self.ttl)
-                || guard.nodes.iter().any(|node| {
-                    effective_peer_local_llms(&sharing, node)
-                        && !guard.probed_peers.contains(&peer_cache_key(node))
-                });
-            let trigger = stale && !guard.in_flight;
-            if trigger {
-                guard.in_flight = true;
-            }
-            trigger
-        };
+        let should_refresh = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_refresh(self.ttl, &sharing);
         if should_refresh {
             self.spawn_refresh();
         }
@@ -709,17 +694,7 @@ impl FleetPeersBackend for TailscalePeersBackend {
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stale = guard
-                .last_fetched
-                .is_none_or(|ts| ts.elapsed() >= self.ttl)
-                || guard.nodes.iter().any(|node| {
-                    effective_peer_local_llms(&sharing, node)
-                        && !guard.probed_peers.contains(&peer_cache_key(node))
-                });
-            let trigger = stale && !guard.in_flight;
-            if trigger {
-                guard.in_flight = true;
-            }
+            let trigger = guard.begin_refresh(self.ttl, &sharing);
             (guard.nodes.clone(), trigger)
         };
         if should_refresh {
@@ -740,32 +715,36 @@ mod localapi_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn parses_derp_and_transport_fields_from_status_json() {
+    fn parses_derp_and_transport_fields_and_prunes_stale_registry_entries() {
         let json = br#"{"Self":{"HostName":"local-box","DNSName":"local-box.tail.ts.net.",
-            "OS":"windows","Online":true,"TailscaleIPs":["100.64.0.1"],"Relay":"tok",
-            "Active":true,"RxBytes":1024,"TxBytes":2048},
+            "OS":"windows","Online":true,"TailscaleIPs":["100.64.0.1"],"Relay":"tok","Active":true},
             "Peer":{
-                "direct":{"HostName":"lan-peer","DNSName":"lan-peer.tail.ts.net.",
-                    "OS":"linux","Online":true,"TailscaleIPs":["100.64.0.2"],
-                    "CurAddr":"192.168.1.20:41641","Relay":"tok","PeerRelay":"",
-                    "Active":true,"RxBytes":5000,"TxBytes":8000},
-                "relayed":{"HostName":"derp-peer","DNSName":"derp-peer.tail.ts.net.",
-                    "OS":"macos","Online":true,"TailscaleIPs":["100.64.0.3"],
-                    "CurAddr":"","Relay":"sfo","PeerRelay":"sfo-1",
-                    "Active":false,"RxBytes":120,"TxBytes":340}
+                "direct":{"HostName":"lan-peer","DNSName":"lan-peer.tail.ts.net.","OS":"linux",
+                    "Online":true,"TailscaleIPs":["100.64.0.2"],"CurAddr":"192.168.1.20:41641",
+                    "Relay":"tok","PeerRelay":"","Active":true,"RxBytes":5000,"TxBytes":8000},
+                "derp_active":{"HostName":"derp-peer","DNSName":"derp-peer.tail.ts.net.","OS":"macos",
+                    "Online":true,"TailscaleIPs":["100.64.0.3"],"CurAddr":"","Relay":"sfo",
+                    "PeerRelay":"","Active":true,"RxBytes":120,"TxBytes":340},
+                "idle":{"HostName":"idle-peer","DNSName":"idle-peer.tail.ts.net.","OS":"linux",
+                    "Online":true,"TailscaleIPs":["100.64.0.4"],"CurAddr":"","Relay":"sfo",
+                    "Active":false,"RxBytes":10,"TxBytes":20},
+                "udp_relay":{"HostName":"peer-relay-only","DNSName":"pr.tail.ts.net.","OS":"linux",
+                    "Online":true,"TailscaleIPs":["100.64.0.5"],"CurAddr":"","Relay":"",
+                    "PeerRelay":"10.0.0.2:41641","Active":true}
             }}"#;
         let peers = parse_tailscale_status_json(json);
-        let direct = peers.iter().find(|p| p.hostname == "lan-peer").unwrap();
-        assert_eq!(direct.cur_addr.as_deref(), Some("192.168.1.20:41641"));
-        assert_eq!((direct.relay.as_deref(), direct.peer_relay.as_deref()), (Some("tok"), None));
-        assert_eq!((direct.active, direct.rx_bytes, direct.tx_bytes), (Some(true), Some(5000), Some(8000)));
-        assert!(direct.is_direct() && !direct.is_derp_relayed());
+        let by = |name: &str| peers.iter().find(|p| p.hostname == name).unwrap();
+        assert!(by("lan-peer").is_direct() && !by("lan-peer").is_derp_relayed());
+        assert_eq!((by("lan-peer").rx_bytes, by("lan-peer").tx_bytes), (Some(5000), Some(8000)));
+        assert!(!by("derp-peer").is_direct() && by("derp-peer").is_derp_relayed());
+        assert!(!by("idle-peer").is_derp_relayed(), "idle peer must be unknown/non-DERP");
+        assert!(!by("peer-relay-only").is_derp_relayed(), "UDP PeerRelay is not DERP");
 
-        let relayed = peers.iter().find(|p| p.hostname == "derp-peer").unwrap();
-        assert_eq!((relayed.cur_addr.as_deref(), relayed.relay.as_deref()), (None, Some("sfo")));
-        assert_eq!(relayed.peer_relay.as_deref(), Some("sfo-1"));
-        assert_eq!((relayed.active, relayed.rx_bytes, relayed.tx_bytes), (Some(false), Some(120), Some(340)));
-        assert!(!relayed.is_direct() && relayed.is_derp_relayed());
+        TailscalePeersBackend::record_peer_relay_state(&peers);
+        assert!(TailscalePeersBackend::is_peer_derp_relayed("derp-peer.tail.ts.net"));
+        // Fresh snapshot without derp-peer replaces and prunes the old entry.
+        TailscalePeersBackend::record_peer_relay_state(&[by("lan-peer").clone()]);
+        assert!(!TailscalePeersBackend::is_peer_derp_relayed("derp-peer.tail.ts.net"));
     }
 
     #[test]
@@ -777,21 +756,40 @@ mod localapi_tests {
     }
 
     #[test]
-    fn localapi_skips_cli_and_throttles_cli_fallback_to_once_per_60s() {
+    fn throttled_cli_fallback_preserves_cached_peers_and_rate_limits_to_60s() {
         let cli_calls = AtomicUsize::new(0);
         let limiter = CliFallbackLimiter::new(TAILSCALE_CLI_FALLBACK_INTERVAL);
         let t0 = Instant::now();
-        let cli = || {
-            cli_calls.fetch_add(1, Ordering::Relaxed);
-            Some(b"{}".to_vec())
-        };
-        assert_eq!(probe_localapi_with_cli_fallback(&|| Some(b"{}".to_vec()), &cli, &limiter, t0), Some(b"{}".to_vec()));
+        let cli = || { cli_calls.fetch_add(1, Ordering::Relaxed); Some(b"{}".to_vec()) };
+        assert_eq!(probe_localapi_with_cli_fallback(&|| Some(b"{}".to_vec()), &cli, &limiter, t0), ProbeOutcome::Data(b"{}".to_vec()));
         assert_eq!(cli_calls.load(Ordering::Relaxed), 0);
-        assert!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0).is_some());
+        assert_eq!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0), ProbeOutcome::Data(b"{}".to_vec()));
+        assert_eq!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0 + Duration::from_secs(59)), ProbeOutcome::Throttled);
         assert_eq!(cli_calls.load(Ordering::Relaxed), 1);
-        assert!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0 + Duration::from_secs(59)).is_none());
-        assert_eq!(cli_calls.load(Ordering::Relaxed), 1);
-        assert!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0 + Duration::from_secs(60)).is_some());
+        assert_eq!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0 + Duration::from_secs(60)), ProbeOutcome::Data(b"{}".to_vec()));
         assert_eq!(cli_calls.load(Ordering::Relaxed), 2);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let backend = TailscalePeersBackend {
+            cache: Arc::new(Mutex::new(TailscaleCache::default())),
+            ttl: Duration::from_millis(1),
+            probe: Arc::new(move || if c.fetch_add(1, Ordering::Relaxed) == 0 {
+                ProbeOutcome::Data(br#"{"Peer":{"p":{"HostName":"kept","Online":true}}}"#.to_vec())
+            } else { ProbeOutcome::Throttled }),
+            fleet_sharing: Arc::new(FleetSharingConfig::default),
+            local_llm_ports: Vec::new(),
+            tcp_probe: Arc::new(|_, _| false),
+        };
+        backend.trigger_refresh();
+        for _ in 0..40 { if !backend.list_peers().is_empty() { break; } std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(backend.list_peers().len(), 1);
+        std::thread::sleep(Duration::from_millis(5));
+        backend.trigger_refresh();
+        for _ in 0..40 {
+            if calls.load(Ordering::Relaxed) >= 2 && !backend.cache.lock().unwrap().in_flight { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(calls.load(Ordering::Relaxed) >= 2 && backend.list_peers()[0].hostname == "kept");
     }
 }
