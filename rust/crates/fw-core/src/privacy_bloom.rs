@@ -3,14 +3,13 @@
 //!
 //! Commits only a <= 4 KiB bitset (`tests/fixtures/oss_privacy_bloom.json`) keyed with an
 //! out-of-repo 256-bit secret (`ORBIS_PRIVACY_FILTER_KEY` or `~/.fleet-watch/privacy_filter.key`).
-//! Without the key the bitset is indistinguishable from random under the HMAC-SHA256 PRF
-//! assumption, defeating offline dictionary attacks while scanning repositories in O(N) time.
+//! Independent bit indices are sliced from `HMAC-SHA256(key, DOMAIN_TAG || counter || token)`.
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -18,8 +17,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAC_ALG_HMAC_SHA256: &str = "hmac-sha256-v1";
 pub const DOMAIN_TAG: &[u8] = b"orbis-privacy-bloom-v1\0";
 pub const ALLOWLIST_DOMAIN_TAG: &[u8] = b"orbis-privacy-bloom-allow-v1\0";
+pub const KEY_CHECK_DOMAIN_TAG: &[u8] = b"orbis-privacy-bloom-keycheck-v1";
 
 pub const KEY_BYTES: usize = 32;
+pub const MAX_KEY_FILE_BYTES: u64 = 512;
 pub const DEFAULT_M_BITS: usize = 16_384;
 pub const MIN_M_BITS: usize = 1_024;
 pub const MAX_M_BITS: usize = 65_536;
@@ -48,29 +49,25 @@ impl fmt::Debug for PrivacyFilterKey {
 }
 
 impl PrivacyFilterKey {
-    pub const fn from_bytes(bytes: [u8; KEY_BYTES]) -> Self {
-        Self(bytes)
-    }
+    pub const fn from_bytes(bytes: [u8; KEY_BYTES]) -> Self { Self(bytes) }
+    pub const fn as_bytes(&self) -> &[u8; KEY_BYTES] { &self.0 }
 
-    pub const fn as_bytes(&self) -> &[u8; KEY_BYTES] {
-        &self.0
-    }
-
-    /// Parse a 32-byte key from trimmed ASCII hex (64 chars) or standard/URL-safe base64.
+    /// Parse a 32-byte key from trimmed 64-char hex or standard/URL-safe base64 (padded or not).
     pub fn parse(raw: &str) -> Result<Self, PrivacyBloomError> {
         let trimmed = raw.trim();
         if trimmed.len() == KEY_BYTES * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             let mut out = [0u8; KEY_BYTES];
-            let bytes = trimmed.as_bytes();
+            let b = trimmed.as_bytes();
             for i in 0..KEY_BYTES {
-                let hi = hex_nibble(bytes[i * 2]).ok_or(PrivacyBloomError::InvalidKey)?;
-                let lo = hex_nibble(bytes[i * 2 + 1]).ok_or(PrivacyBloomError::InvalidKey)?;
+                let hi = hex_nibble(b[i * 2]).ok_or(PrivacyBloomError::InvalidKey)?;
+                let lo = hex_nibble(b[i * 2 + 1]).ok_or(PrivacyBloomError::InvalidKey)?;
                 out[i] = (hi << 4) | lo;
             }
             return Ok(Self(out));
         }
         for decoded in [
             STANDARD.decode(trimmed),
+            STANDARD_NO_PAD.decode(trimmed),
             URL_SAFE.decode(trimmed),
             URL_SAFE_NO_PAD.decode(trimmed),
         ] {
@@ -85,10 +82,10 @@ impl PrivacyFilterKey {
         Err(PrivacyBloomError::InvalidKey)
     }
 
-    /// Load a key from a file on disk (bounded to 512 bytes).
+    /// Load a key from disk, enforcing `<= MAX_KEY_FILE_BYTES` before reading.
     pub fn from_file(path: &Path) -> Result<Self, PrivacyBloomError> {
         let meta = std::fs::metadata(path).map_err(|_| PrivacyBloomError::KeyReadFailed)?;
-        if meta.len() > 512 {
+        if meta.len() > MAX_KEY_FILE_BYTES {
             return Err(PrivacyBloomError::InvalidKey);
         }
         let raw = std::fs::read_to_string(path).map_err(|_| PrivacyBloomError::KeyReadFailed)?;
@@ -100,6 +97,8 @@ impl PrivacyFilterKey {
 pub enum PrivacyBloomError {
     InvalidKey,
     KeyReadFailed,
+    KeyMismatch,
+    EmptyRequiredBitset,
     FixtureTooLarge,
     FixtureReadFailed,
     InvalidJson,
@@ -108,14 +107,17 @@ pub enum PrivacyBloomError {
     InvalidParameters,
     InvalidBitset,
     InvalidAllowlistEntry,
+    InvalidKeyCheckMac,
     InvalidToken,
 }
 
 impl fmt::Display for PrivacyBloomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let msg = match self {
+        f.write_str(match self {
             Self::InvalidKey => "privacy filter key must decode to 32 bytes (hex or base64)",
             Self::KeyReadFailed => "failed to read privacy filter key file",
+            Self::KeyMismatch => "privacy filter key does not match fixture key_check_mac",
+            Self::EmptyRequiredBitset => "required privacy bloom fixture has an empty bitset",
             Self::FixtureTooLarge => "privacy bloom fixture exceeds 4 KiB limit",
             Self::FixtureReadFailed => "failed to read privacy bloom fixture",
             Self::InvalidJson => "invalid privacy bloom JSON payload",
@@ -124,9 +126,9 @@ impl fmt::Display for PrivacyBloomError {
             Self::InvalidParameters => "invalid privacy bloom m_bits or k_hashes",
             Self::InvalidBitset => "invalid privacy bloom base64 bitset or length mismatch",
             Self::InvalidAllowlistEntry => "invalid privacy bloom allowlist_macs entry",
-            Self::InvalidToken => "invalid canonical privacy bloom token",
-        };
-        f.write_str(msg)
+            Self::InvalidKeyCheckMac => "invalid privacy bloom key_check_mac hex",
+            Self::InvalidToken => "invalid or non-extractable canonical privacy bloom token",
+        })
     }
 }
 
@@ -149,6 +151,8 @@ struct FixtureWire {
     bits_b64: String,
     #[serde(default)]
     allowlist_macs: Vec<AllowlistMac>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_check_mac: Option<String>,
 }
 
 /// Validated keyed-MAC Bloom filter ready for insertion or read-only scanning.
@@ -158,10 +162,10 @@ pub struct KeyedBloomFilter {
     k_hashes: usize,
     bits: Vec<u8>,
     allowlist: HashSet<(String, String)>,
+    key_check_mac: Option<String>,
 }
 
 impl KeyedBloomFilter {
-    /// Construct an empty Bloom filter with validated `(m_bits, k_hashes)`.
     pub fn new(m_bits: usize, k_hashes: usize) -> Result<Self, PrivacyBloomError> {
         validate_params(m_bits, k_hashes)?;
         Ok(Self {
@@ -169,31 +173,41 @@ impl KeyedBloomFilter {
             k_hashes,
             bits: vec![0u8; m_bits / 8],
             allowlist: HashSet::new(),
+            key_check_mac: None,
         })
     }
 
-    /// Construct an empty Bloom filter using default sizing (`16_384` bits / `2 KiB`, `k = 16`).
     pub fn with_defaults() -> Self {
         Self::new(DEFAULT_M_BITS, DEFAULT_K_HASHES).expect("default bloom parameters are valid")
     }
 
-    pub fn m_bits(&self) -> usize {
-        self.m_bits
+    pub fn m_bits(&self) -> usize { self.m_bits }
+    pub fn k_hashes(&self) -> usize { self.k_hashes }
+    pub fn bitset_bytes(&self) -> &[u8] { &self.bits }
+    pub fn key_check_mac(&self) -> Option<&str> { self.key_check_mac.as_deref() }
+    pub fn is_empty_bitset(&self) -> bool { self.bits.iter().all(|&b| b == 0) }
+    pub fn set_key_check(&mut self, key: &PrivacyFilterKey) {
+        self.key_check_mac = Some(compute_key_check_mac(key));
     }
 
-    pub fn k_hashes(&self) -> usize {
-        self.k_hashes
+    /// Verify `key_check_mac` when present and enforce non-empty bitset when required.
+    pub fn validate_for_key(
+        &self,
+        key: &PrivacyFilterKey,
+        require_non_empty: bool,
+    ) -> Result<(), PrivacyBloomError> {
+        if let Some(expected) = &self.key_check_mac {
+            let actual = compute_key_check_mac(key);
+            if !constant_time_eq(expected.as_bytes(), actual.as_bytes()) {
+                return Err(PrivacyBloomError::KeyMismatch);
+            }
+        }
+        if require_non_empty && self.is_empty_bitset() {
+            return Err(PrivacyBloomError::EmptyRequiredBitset);
+        }
+        Ok(())
     }
 
-    pub fn bitset_bytes(&self) -> &[u8] {
-        &self.bits
-    }
-
-    pub fn is_empty_bitset(&self) -> bool {
-        self.bits.iter().all(|&b| b == 0)
-    }
-
-    /// Parse a fixture JSON slice (enforcing `<= MAX_FIXTURE_BYTES`).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, PrivacyBloomError> {
         if raw.len() > MAX_FIXTURE_BYTES {
             return Err(PrivacyBloomError::FixtureTooLarge);
@@ -216,26 +230,25 @@ impl KeyedBloomFilter {
         let mut allowlist = HashSet::with_capacity(wire.allowlist_macs.len());
         for entry in wire.allowlist_macs {
             let norm_path = normalize_rel_path(&entry.path);
-            if norm_path.is_empty()
-                || entry.mac16.len() != 16
-                || !entry
-                    .mac16
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if norm_path.is_empty() || !is_lower_hex(&entry.mac16, 16) {
                 return Err(PrivacyBloomError::InvalidAllowlistEntry);
             }
             allowlist.insert((norm_path, entry.mac16));
+        }
+        if let Some(mac) = &wire.key_check_mac
+            && !is_lower_hex(mac, 64)
+        {
+            return Err(PrivacyBloomError::InvalidKeyCheckMac);
         }
         Ok(Self {
             m_bits: wire.m_bits,
             k_hashes: wire.k_hashes,
             bits,
             allowlist,
+            key_check_mac: wire.key_check_mac,
         })
     }
 
-    /// Load and validate a fixture JSON file from disk.
     pub fn from_file(path: &Path) -> Result<Self, PrivacyBloomError> {
         let meta = std::fs::metadata(path).map_err(|_| PrivacyBloomError::FixtureReadFailed)?;
         if meta.len() > MAX_FIXTURE_BYTES as u64 {
@@ -245,15 +258,11 @@ impl KeyedBloomFilter {
         Self::from_json_bytes(&raw)
     }
 
-    /// Serialize this filter to canonical JSON bytes (rejects payloads > `MAX_FIXTURE_BYTES`).
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, PrivacyBloomError> {
         let mut allowlist_macs: Vec<AllowlistMac> = self
             .allowlist
             .iter()
-            .map(|(path, mac16)| AllowlistMac {
-                path: path.clone(),
-                mac16: mac16.clone(),
-            })
+            .map(|(path, mac16)| AllowlistMac { path: path.clone(), mac16: mac16.clone() })
             .collect();
         allowlist_macs.sort_by(|a, b| (&a.path, &a.mac16).cmp(&(&b.path, &b.mac16)));
         let wire = FixtureWire {
@@ -263,6 +272,7 @@ impl KeyedBloomFilter {
             k_hashes: self.k_hashes,
             bits_b64: STANDARD.encode(&self.bits),
             allowlist_macs,
+            key_check_mac: self.key_check_mac.clone(),
         };
         let mut out = serde_json::to_vec_pretty(&wire).map_err(|_| PrivacyBloomError::InvalidJson)?;
         out.push(b'\n');
@@ -272,20 +282,29 @@ impl KeyedBloomFilter {
         Ok(out)
     }
 
-    /// Insert a single token after canonicalization (`trim` + lowercase, len `3..=128`).
+    /// Insert a single canonical token (must round-trip through `extract_canonical_tokens`).
     pub fn insert_token(
         &mut self,
         key: &PrivacyFilterKey,
         raw_token: &str,
     ) -> Result<(), PrivacyBloomError> {
         let token = canonicalize_token(raw_token).ok_or(PrivacyBloomError::InvalidToken)?;
-        for bit in self.bit_positions(key, &token) {
-            self.bits[bit >> 3] |= 1u8 << (bit & 7);
+        if !extract_canonical_tokens(&token).iter().any(|t| t == &token) {
+            return Err(PrivacyBloomError::InvalidToken);
         }
+        self.validate_for_key(key, false)?;
+        if self.key_check_mac.is_none() {
+            self.set_key_check(key);
+        }
+        let m_bits = self.m_bits;
+        let k_hashes = self.k_hashes;
+        visit_bit_indices(m_bits, k_hashes, key, &token, |bit| {
+            self.bits[bit >> 3] |= 1u8 << (bit & 7);
+            true
+        });
         Ok(())
     }
 
-    /// Register a keyed per-file allowlist entry without storing plaintext tokens.
     pub fn insert_allowlist(
         &mut self,
         key: &PrivacyFilterKey,
@@ -297,12 +316,12 @@ impl KeyedBloomFilter {
         if norm_path.is_empty() {
             return Err(PrivacyBloomError::InvalidAllowlistEntry);
         }
-        let mac16 = allowlist_mac16(key, &norm_path, &token);
-        self.allowlist.insert((norm_path, mac16));
+        self.validate_for_key(key, false)?;
+        self.allowlist
+            .insert((norm_path.clone(), allowlist_mac16(key, &norm_path, &token)));
         Ok(())
     }
 
-    /// Test membership of an already-canonical token (or raw token after canonicalization).
     pub fn contains_token(&self, key: &PrivacyFilterKey, raw_token: &str) -> bool {
         if self.is_empty_bitset() {
             return false;
@@ -319,10 +338,16 @@ impl KeyedBloomFilter {
         canonical: &str,
         norm_path: Option<&str>,
     ) -> bool {
-        for bit in self.bit_positions(key, canonical) {
+        let mut all_set = true;
+        visit_bit_indices(self.m_bits, self.k_hashes, key, canonical, |bit| {
             if (self.bits[bit >> 3] & (1u8 << (bit & 7))) == 0 {
+                all_set = false;
                 return false;
             }
+            true
+        });
+        if !all_set {
+            return false;
         }
         if let Some(path) = norm_path
             && !self.allowlist.is_empty()
@@ -335,14 +360,7 @@ impl KeyedBloomFilter {
         true
     }
 
-    /// Scan arbitrary text and return `true` if any extracted canonical token matches.
-    /// Never returns or logs the matched token.
-    pub fn matches_text(
-        &self,
-        key: &PrivacyFilterKey,
-        text: &str,
-        rel_path: Option<&str>,
-    ) -> bool {
+    pub fn matches_text(&self, key: &PrivacyFilterKey, text: &str, rel_path: Option<&str>) -> bool {
         if self.is_empty_bitset() {
             return false;
         }
@@ -351,18 +369,16 @@ impl KeyedBloomFilter {
         let mut seen = HashSet::new();
         let mut matched = false;
         visit_canonical_tokens(text, |token| {
-            if matched {
-                return;
-            }
-            if seen.insert(token.to_owned()) && self.contains_canonical(key, token, path_ref) {
+            if !matched
+                && seen.insert(token.to_owned())
+                && self.contains_canonical(key, token, path_ref)
+            {
                 matched = true;
             }
         });
         matched
     }
 
-    /// Scan text line-by-line and return sorted 1-based line numbers containing a match.
-    /// Never exposes matched tokens.
     pub fn matching_lines(
         &self,
         key: &PrivacyFilterKey,
@@ -375,22 +391,22 @@ impl KeyedBloomFilter {
         let norm_path = rel_path.map(normalize_rel_path);
         let path_ref = norm_path.as_deref().filter(|p| !p.is_empty());
         let mut hit_lines = Vec::new();
-        let mut token_cache: std::collections::HashMap<String, bool> =
-            std::collections::HashMap::new();
+        let mut cache: HashMap<String, bool> = HashMap::new();
         for (idx, line) in text.lines().enumerate() {
             let mut line_hit = false;
             visit_canonical_tokens(line, |token| {
                 if line_hit {
                     return;
                 }
-                let is_match = if let Some(&cached) = token_cache.get(token) {
-                    cached
-                } else {
-                    let result = self.contains_canonical(key, token, path_ref);
-                    token_cache.insert(token.to_owned(), result);
-                    result
+                let matched = match cache.get(token) {
+                    Some(&v) => v,
+                    None => {
+                        let v = self.contains_canonical(key, token, path_ref);
+                        cache.insert(token.to_owned(), v);
+                        v
+                    }
                 };
-                if is_match {
+                if matched {
                     line_hit = true;
                 }
             });
@@ -400,40 +416,62 @@ impl KeyedBloomFilter {
         }
         hit_lines
     }
+}
 
-    fn bit_positions(&self, key: &PrivacyFilterKey, canonical_token: &str) -> Vec<usize> {
-        let mut msg = Vec::with_capacity(DOMAIN_TAG.len() + canonical_token.len());
+/// Slice `k_hashes` independent `log2(m_bits)`-bit indices from counter-mode HMAC-SHA256 blocks.
+fn visit_bit_indices(
+    m_bits: usize,
+    k_hashes: usize,
+    key: &PrivacyFilterKey,
+    canonical: &str,
+    mut f: impl FnMut(usize) -> bool,
+) {
+    let bits_per_index = m_bits.trailing_zeros();
+    let mask = (m_bits - 1) as u32;
+    let mut emitted = 0usize;
+    let mut acc: u32 = 0;
+    let mut acc_bits: u32 = 0;
+    let mut counter: u8 = 0;
+    while emitted < k_hashes {
+        let mut msg = Vec::with_capacity(DOMAIN_TAG.len() + 1 + canonical.len());
         msg.extend_from_slice(DOMAIN_TAG);
-        msg.extend_from_slice(canonical_token.as_bytes());
+        msg.push(counter);
+        msg.extend_from_slice(canonical.as_bytes());
         let digest = hmac_sha256(key.as_bytes(), &msg);
-        let h1 = u64::from_le_bytes(digest[0..8].try_into().expect("8 bytes"));
-        let h2 = u64::from_le_bytes(digest[8..16].try_into().expect("8 bytes")) | 1;
-        let mask = (self.m_bits - 1) as u64;
-        let mut positions = Vec::with_capacity(self.k_hashes);
-        for i in 0..self.k_hashes {
-            let i64 = i as u64;
-            let tri = if i64 == 0 { 0 } else { i64 * (i64 - 1) / 2 };
-            let bit = h1.wrapping_add(i64.wrapping_mul(h2)).wrapping_add(tri) & mask;
-            positions.push(bit as usize);
+        counter = counter.wrapping_add(1);
+        for &byte in &digest {
+            acc |= u32::from(byte) << acc_bits;
+            acc_bits += 8;
+            while acc_bits >= bits_per_index && emitted < k_hashes {
+                let bit = (acc & mask) as usize;
+                acc >>= bits_per_index;
+                acc_bits -= bits_per_index;
+                emitted += 1;
+                if !f(bit) {
+                    return;
+                }
+            }
+            if emitted == k_hashes {
+                return;
+            }
         }
-        positions
     }
 }
 
-/// Resolve the optional privacy filter key from environment (`ORBIS_PRIVACY_FILTER_KEY`,
-/// `ORBIS_PRIVACY_FILTER_KEY_FILE`) or default `~/.fleet-watch/privacy_filter.key`.
+pub fn compute_key_check_mac(key: &PrivacyFilterKey) -> String {
+    encode_hex(&hmac_sha256(key.as_bytes(), KEY_CHECK_DOMAIN_TAG))
+}
+
 pub fn load_key_from_env() -> Result<Option<PrivacyFilterKey>, PrivacyBloomError> {
-    if let Ok(raw) = std::env::var(ENV_PRIVACY_FILTER_KEY) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PrivacyFilterKey::parse(trimmed).map(Some);
-        }
+    if let Ok(raw) = std::env::var(ENV_PRIVACY_FILTER_KEY)
+        && !raw.trim().is_empty()
+    {
+        return PrivacyFilterKey::parse(&raw).map(Some);
     }
-    if let Ok(path_str) = std::env::var(ENV_PRIVACY_FILTER_KEY_FILE) {
-        let trimmed = path_str.trim();
-        if !trimmed.is_empty() {
-            return PrivacyFilterKey::from_file(Path::new(trimmed)).map(Some);
-        }
+    if let Ok(path_str) = std::env::var(ENV_PRIVACY_FILTER_KEY_FILE)
+        && !path_str.trim().is_empty()
+    {
+        return PrivacyFilterKey::from_file(Path::new(path_str.trim())).map(Some);
     }
     if let Some(default_path) = default_key_path()
         && default_path.is_file()
@@ -444,24 +482,21 @@ pub fn load_key_from_env() -> Result<Option<PrivacyFilterKey>, PrivacyBloomError
 }
 
 pub fn default_key_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))?;
     Some(PathBuf::from(home).join(DEFAULT_KEY_REL_PATH))
 }
 
 pub fn require_bloom_from_env() -> bool {
     std::env::var(ENV_PRIVACY_REQUIRE_BLOOM).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
     })
 }
 
-/// Canonicalize a single candidate token: trim whitespace, lowercase, enforce length bounds.
 pub fn canonicalize_token(raw: &str) -> Option<String> {
     let lowered = raw.trim().to_lowercase();
-    let len = lowered.len();
-    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&len)
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&lowered.len())
         || lowered.bytes().any(|b| b.is_ascii_control() || b == b' ')
     {
         return None;
@@ -469,7 +504,6 @@ pub fn canonicalize_token(raw: &str) -> Option<String> {
     Some(lowered)
 }
 
-/// Normalize a repository-relative path to lowercase POSIX form.
 pub fn normalize_rel_path(path: &str) -> String {
     let mut s = path.trim().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
@@ -481,7 +515,6 @@ pub fn normalize_rel_path(path: &str) -> String {
     s.to_ascii_lowercase()
 }
 
-/// Extract deterministic multi-granularity canonical tokens from arbitrary text.
 pub fn extract_canonical_tokens(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -494,11 +527,7 @@ pub fn extract_canonical_tokens(text: &str) -> Vec<String> {
 }
 
 fn visit_canonical_tokens(text: &str, mut emit: impl FnMut(&str)) {
-    let lowered = if text.is_ascii() {
-        text.to_ascii_lowercase()
-    } else {
-        text.to_lowercase()
-    };
+    let lowered = if text.is_ascii() { text.to_ascii_lowercase() } else { text.to_lowercase() };
     let bytes = lowered.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -518,14 +547,10 @@ fn visit_canonical_tokens(text: &str, mut emit: impl FnMut(&str)) {
         }
         if span.contains('@') {
             let mut parts = span.split('@');
-            if let (Some(raw_local), Some(raw_domain), None) =
-                (parts.next(), parts.next(), parts.next())
-            {
-                let local = trim_non_alnum(raw_local);
-                let domain = trim_non_alnum(raw_domain);
+            if let (Some(raw_l), Some(raw_d), None) = (parts.next(), parts.next(), parts.next()) {
+                let (local, domain) = (trim_non_alnum(raw_l), trim_non_alnum(raw_d));
                 if !local.is_empty() && !domain.is_empty() && domain.contains('.') {
-                    let full = format!("{local}@{domain}");
-                    emit_if_bounded(&full, &mut emit);
+                    emit_if_bounded(&format!("{local}@{domain}"), &mut emit);
                 }
             }
             for part in span.split('@') {
@@ -545,8 +570,19 @@ fn emit_compound(raw: &str, emit: &mut impl FnMut(&str)) {
     emit_if_bounded(span, emit);
     for seg in span.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
         let trimmed = trim_non_alnum(seg);
-        if !trimmed.is_empty() {
-            emit_if_bounded(trimmed, emit);
+        if trimmed.is_empty() {
+            continue;
+        }
+        emit_if_bounded(trimmed, emit);
+        for sep in ['_', '-'] {
+            if trimmed.contains(sep) {
+                for part in trimmed.split(sep) {
+                    let p = trim_non_alnum(part);
+                    if !p.is_empty() {
+                        emit_if_bounded(p, emit);
+                    }
+                }
+            }
         }
     }
     for word in span.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -557,8 +593,7 @@ fn emit_compound(raw: &str, emit: &mut impl FnMut(&str)) {
 }
 
 fn emit_if_bounded(token: &str, emit: &mut impl FnMut(&str)) {
-    let len = token.len();
-    if (MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&len) {
+    if (MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()) {
         emit(token);
     }
 }
@@ -584,7 +619,6 @@ pub fn hmac_sha256(key: &[u8; KEY_BYTES], msg: &[u8]) -> [u8; 32] {
     inner.update(ipad);
     inner.update(msg);
     let inner_digest = inner.finalize();
-
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_digest);
@@ -598,8 +632,7 @@ pub fn allowlist_mac16(key: &PrivacyFilterKey, norm_path: &str, canonical_token:
     msg.extend_from_slice(norm_path.as_bytes());
     msg.push(0);
     msg.extend_from_slice(canonical_token.as_bytes());
-    let digest = hmac_sha256(key.as_bytes(), &msg);
-    encode_hex(&digest[..8])
+    encode_hex(&hmac_sha256(key.as_bytes(), &msg)[..8])
 }
 
 fn validate_params(m_bits: usize, k_hashes: usize) -> Result<(), PrivacyBloomError> {
@@ -610,6 +643,14 @@ fn validate_params(m_bits: usize, k_hashes: usize) -> Result<(), PrivacyBloomErr
         return Err(PrivacyBloomError::InvalidParameters);
     }
     Ok(())
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (&x, &y)| acc | (x ^ y)) == 0
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -638,32 +679,30 @@ mod tests {
     #[test]
     fn hmac_sha256_matches_known_vector() {
         let key = [0x0bu8; KEY_BYTES];
-        let digest = hmac_sha256(&key, b"Hi There");
-        // Verified against Python stdlib `hmac.digest(bytes([0x0b]*32), b"Hi There", "sha256")`.
         assert_eq!(
-            encode_hex(&digest),
+            encode_hex(&hmac_sha256(&key, b"Hi There")),
             "198a607eb44bfbc69903a0f1cf2bbdc5ba0aa3f3d9ae3c1c7a3b1696a0b68cf7"
         );
     }
 
     #[test]
-    fn key_parser_accepts_hex_and_base64_and_rejects_short_or_corrupt() {
+    fn key_parser_accepts_hex_padded_and_unpadded_base64_and_rejects_corrupt() {
         let raw = [0x5au8; KEY_BYTES];
-        let hex_key = encode_hex(&raw);
-        let b64_key = STANDARD.encode(raw);
-        let k1 = PrivacyFilterKey::parse(&hex_key).expect("hex key");
-        let k2 = PrivacyFilterKey::parse(&b64_key).expect("b64 key");
-        assert_eq!(k1, k2);
+        let k1 = PrivacyFilterKey::parse(&encode_hex(&raw)).expect("hex");
+        let k2 = PrivacyFilterKey::parse(&STANDARD.encode(raw)).expect("std b64");
+        let k3 = PrivacyFilterKey::parse(&STANDARD_NO_PAD.encode(raw)).expect("std nopad");
+        let k4 = PrivacyFilterKey::parse(&URL_SAFE_NO_PAD.encode(raw)).expect("url nopad");
+        assert_eq!((&k1, &k1, &k1), (&k2, &k3, &k4));
         assert_eq!(format!("{k1:?}"), "PrivacyFilterKey(<redacted>)");
         assert_eq!(PrivacyFilterKey::parse("short"), Err(PrivacyBloomError::InvalidKey));
         assert_eq!(
-            PrivacyFilterKey::parse(&"z".repeat(64)),
+            PrivacyFilterKey::parse(&format!("{}!!!", STANDARD_NO_PAD.encode(raw))),
             Err(PrivacyBloomError::InvalidKey)
         );
     }
 
     #[test]
-    fn catches_synthetic_pii_with_zero_plaintext_and_wrong_key_isolation() {
+    fn catches_synthetic_pii_subtokens_key_check_mac_and_cross_language_parity() {
         let key = PrivacyFilterKey::from_bytes([0x42; KEY_BYTES]);
         let wrong_key = PrivacyFilterKey::from_bytes([0x99; KEY_BYTES]);
         let secrets = [
@@ -673,6 +712,8 @@ mod tests {
             "jane.synth@corp-priv.example",
         ];
         let mut bloom = KeyedBloomFilter::with_defaults();
+        assert_eq!(bloom.validate_for_key(&key, true), Err(PrivacyBloomError::EmptyRequiredBitset));
+        assert_eq!(bloom.insert_token(&key, "bad/path"), Err(PrivacyBloomError::InvalidToken));
         for token in secrets {
             bloom.insert_token(&key, token).expect("insert");
         }
@@ -680,8 +721,15 @@ mod tests {
         let bitset_digest: [u8; 32] = Sha256::digest(bloom.bitset_bytes()).into();
         assert_eq!(
             encode_hex(&bitset_digest),
-            "44ded02d9f476e26e0af006961c63f1c17e4536fc9a8ce409629150c738211a2"
+            "5091e2e8bf0c0866a773db01fc36b8744491c23090e5a2afa52c9b486401fab3"
         );
+        assert_eq!(
+            bloom.key_check_mac(),
+            Some("a99d4fc35f391e93e586d33f1f0646b640b04a0b805bd2c0fecff1f4005be1a7")
+        );
+        assert_eq!(bloom.validate_for_key(&key, true), Ok(()));
+        assert_eq!(bloom.validate_for_key(&wrong_key, false), Err(PrivacyBloomError::KeyMismatch));
+
         let json_bytes = bloom.to_json_bytes().expect("serialize");
         assert!(json_bytes.len() <= MAX_FIXTURE_BYTES);
         let lower_json = String::from_utf8_lossy(&json_bytes).to_ascii_lowercase();
@@ -690,26 +738,16 @@ mod tests {
         }
 
         let loaded = KeyedBloomFilter::from_json_bytes(&json_bytes).expect("roundtrip");
-        assert!(loaded.matches_text(
-            &key,
-            concat!(r"C:\Users\", "synth_user_91", r"\work\app.rs"),
-            None
-        ));
-        assert!(loaded.matches_text(&key, "host = \"DESKTOP-9X4K2M1\"", None));
+        assert!(loaded.matches_text(&key, concat!(r"C:\Users\", "synth_user_91", r"\app.rs"), None));
+        assert!(loaded.matches_text(&key, "host = \"prefix_DESKTOP-9X4K2M1\"", None));
+        assert!(loaded.matches_text(&key, "env-synth_user_91", None));
         assert!(loaded.matches_text(&key, "/mnt/d/PrivateVaultDir/notes.md", None));
         assert!(loaded.matches_text(&key, "owner: jane.synth@corp-priv.example", None));
         assert_eq!(
-            loaded.matching_lines(
-                &key,
-                "clean line\nhost = DESKTOP-9X4K2M1\nalso clean\npath=/tmp/PrivateVaultDir/a",
-                None
-            ),
+            loaded.matching_lines(&key, "ok\nhost = prefix_DESKTOP-9X4K2M1\nok\n/tmp/PrivateVaultDir/a", None),
             vec![2, 4]
         );
-
-        // Wrong key cannot verify membership (no offline oracle).
         assert!(!loaded.matches_text(&wrong_key, "DESKTOP-9X4K2M1", None));
-        assert!(!loaded.matches_text(&wrong_key, "PrivateVaultDir", None));
     }
 
     #[test]
@@ -717,34 +755,26 @@ mod tests {
         let key = PrivacyFilterKey::from_bytes([0x17; KEY_BYTES]);
         let mut bloom = KeyedBloomFilter::with_defaults();
         bloom.insert_token(&key, "synthfolder").expect("insert");
-        bloom
-            .insert_allowlist(&key, "docs/allowed.md", "synthfolder")
-            .expect("allowlist");
+        bloom.insert_allowlist(&key, "docs/allowed.md", "synthfolder").expect("allowlist");
         let bytes = bloom.to_json_bytes().expect("serialize");
-        let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-        assert!(!lower.contains("synthfolder"));
-
+        assert!(!String::from_utf8_lossy(&bytes).to_ascii_lowercase().contains("synthfolder"));
         let loaded = KeyedBloomFilter::from_json_bytes(&bytes).expect("load");
         assert!(!loaded.matches_text(&key, "ref: synthfolder", Some("docs/allowed.md")));
         assert!(loaded.matches_text(&key, "ref: synthfolder", Some("docs/other.md")));
     }
 
     #[test]
-    fn zero_false_positives_over_100_000_benign_code_words() {
-        let key = PrivacyFilterKey::from_bytes([0x73; KEY_BYTES]);
-        let mut bloom = KeyedBloomFilter::with_defaults();
-        for i in 0..256 {
-            bloom
-                .insert_token(&key, &format!("priv_secret_token_{i:03}"))
-                .expect("insert");
-        }
-        let mut fps = 0usize;
-        for i in 0..100_000 {
-            let word = format!("benign_code_identifier_{i:06}");
-            if bloom.contains_token(&key, &word) {
-                fps += 1;
+    fn zero_false_positives_over_100_000_benign_words_across_five_keys() {
+        for seed in [0x11u8, 0x37, 0x73, 0xa5, 0xef] {
+            let key = PrivacyFilterKey::from_bytes([seed; KEY_BYTES]);
+            let mut bloom = KeyedBloomFilter::with_defaults();
+            for i in 0..256 {
+                bloom.insert_token(&key, &format!("priv_secret_token_{i:03}")).expect("insert");
             }
+            let fps = (0..100_000)
+                .filter(|i| bloom.contains_token(&key, &format!("benign_code_identifier_{i:06}")))
+                .count();
+            assert_eq!(fps, 0, "seed 0x{seed:02x} had {fps} false positives");
         }
-        assert_eq!(fps, 0, "expected 0 false positives over 100,000 benign code words");
     }
 }

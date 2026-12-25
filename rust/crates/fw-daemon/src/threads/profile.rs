@@ -193,7 +193,7 @@ const BLOCKED_COMPONENT_SHA256: [[u8; 32]; 4] = [
     ],
 ];
 
-fn is_blocked_path_component(name: &str) -> bool {
+fn component_sha256_ascii_lower(name: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64];
     let bytes = name.as_bytes();
@@ -206,8 +206,15 @@ fn is_blocked_path_component(name: &str) -> bool {
         hasher.update(&buf[..chunk_len]);
         offset += chunk_len;
     }
-    let digest: [u8; 32] = hasher.finalize().into();
-    BLOCKED_COMPONENT_SHA256.contains(&digest)
+    hasher.finalize().into()
+}
+
+fn is_blocked_component_in(name: &str, blocked_digests: &[[u8; 32]]) -> bool {
+    blocked_digests.contains(&component_sha256_ascii_lower(name))
+}
+
+fn is_blocked_path_component(name: &str) -> bool {
+    is_blocked_component_in(name, &BLOCKED_COMPONENT_SHA256)
 }
 
 // Check the full spelling before any filesystem probe. Reject device namespaces,
@@ -724,3 +731,15 @@ impl ThreadStore {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn blocked_path_component_digest_matches_case_insensitively() {
+    let synthetic_digest: [u8; 32] = Sha256::digest(b"synth-blocked-folder").into();
+    assert!(is_blocked_component_in("synth-blocked-folder", &[synthetic_digest]));
+    assert!(is_blocked_component_in("SYNTH-BLOCKED-FOLDER", &[synthetic_digest]));
+    assert!(!is_blocked_component_in("safe-folder", &[synthetic_digest]));
+    assert!(is_blocked_path_component("ASDF"));
+    assert!(is_blocked_path_component("Other"));
+    assert!(!is_blocked_path_component("workspace"));
+}

@@ -8,12 +8,11 @@
 //! Dangerous-code rules for the write security scan.
 use crate::guards::{Checked, Failure};
 use fw_core::privacy_bloom::{
-    KeyedBloomFilter, PrivacyFilterKey, DEFAULT_FIXTURE_REL_PATH, DEFAULT_KEY_REL_PATH,
-    ENV_PRIVACY_BLOOM_FILE, ENV_PRIVACY_FILTER_KEY, ENV_PRIVACY_FILTER_KEY_FILE,
-    ENV_PRIVACY_REQUIRE_BLOOM,
+    normalize_rel_path, KeyedBloomFilter, PrivacyFilterKey, DEFAULT_FIXTURE_REL_PATH,
+    DEFAULT_KEY_REL_PATH, ENV_PRIVACY_BLOOM_FILE, ENV_PRIVACY_FILTER_KEY,
+    ENV_PRIVACY_FILTER_KEY_FILE, ENV_PRIVACY_REQUIRE_BLOOM,
 };
 use regex::Regex;
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Longest argument list or line tail read after a match when a rule depends on its arguments.
@@ -399,61 +398,48 @@ pub const RULES: [Rule; RULE_COUNT] = [
     },
 ];
 
-/// Rule identifier and non-leaking advice for keyed-MAC Bloom privacy checks.
+/// Static rule metadata for keyed-MAC Bloom privacy findings.
 ///
-/// Kept separate from `RULES` (`RULE_COUNT = 24`) so the 24 static SAST rules exposed by
-/// `/v1/hooks/write-scan` remain stable while providing keyed-Bloom pre-write DLP scanning
-/// inside `write_security_scan/rules.rs` (ready for `write_security_scan.rs::scan()` hookup).
-#[allow(dead_code)]
-pub const PRIVACY_BLOOM_RULE_ID: &str = "keyed_privacy_bloom";
-#[allow(dead_code)]
-pub const PRIVACY_BLOOM_ADVICE: &str =
-    "Text matches a keyed local privacy filter entry. Remove private identifiers before writing.";
+/// Kept outside `RULES` (`RULE_COUNT = 24`) so the 24 static SAST rules exposed by
+/// `/v1/hooks/write-scan` stay stable while `write_security_scan::scan()` runs this
+/// keyed-Bloom DLP check on every write target.
+pub(super) const PRIVACY_BLOOM_RULE: Rule = Rule {
+    id: "keyed_privacy_bloom",
+    advice: "Text matches a keyed local privacy filter entry. Remove private identifiers before writing.",
+    files: Files::Any,
+    checks: &[],
+};
 
 const MAX_FIXTURE_ANCESTOR_HOPS: usize = 8;
 
-#[allow(dead_code)]
-pub(super) fn privacy_bloom_lines_with_filter(
-    path: &str,
-    text: &str,
-    bloom: &KeyedBloomFilter,
-    key: &PrivacyFilterKey,
-) -> Vec<usize> {
-    bloom.matching_lines(key, text, Some(path))
+fn is_non_empty_env(env_get: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
+    env_get(name).is_some_and(|v| !v.trim().is_empty())
 }
 
-#[allow(dead_code)]
-pub(super) fn scan_write_tool_privacy_bloom(
-    tool: &str,
-    input: &Value,
-    bloom: &KeyedBloomFilter,
-    key: &PrivacyFilterKey,
-) -> Checked<Vec<(String, Vec<usize>)>> {
-    match super::content::extract(tool, input) {
-        super::content::Extracted::NotAWrite => Ok(Vec::new()),
-        super::content::Extracted::Unknown => Err(Failure::Invalid),
-        super::content::Extracted::Targets(targets) => {
-            let mut hits = Vec::new();
-            for target in targets {
-                let lines = privacy_bloom_lines_with_filter(&target.path, &target.text, bloom, key);
-                if !lines.is_empty() {
-                    hits.push((target.path, lines));
-                }
-            }
-            Ok(hits)
-        }
-    }
+fn require_bloom_enabled(env_get: &impl Fn(&str) -> Option<String>) -> bool {
+    env_get(ENV_PRIVACY_REQUIRE_BLOOM).is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
 }
 
-#[allow(dead_code)]
+/// True when any explicit privacy Bloom setting is active and errors must fail closed.
+pub(super) fn privacy_bloom_fail_closed(env_get: &impl Fn(&str) -> Option<String>) -> bool {
+    require_bloom_enabled(env_get)
+        || is_non_empty_env(env_get, ENV_PRIVACY_FILTER_KEY)
+        || is_non_empty_env(env_get, ENV_PRIVACY_FILTER_KEY_FILE)
+        || is_non_empty_env(env_get, ENV_PRIVACY_BLOOM_FILE)
+}
+
 fn resolve_bloom_fixture_path(
     cwd: Option<&str>,
     env_get: &impl Fn(&str) -> Option<String>,
-) -> Option<PathBuf> {
+) -> (Option<PathBuf>, bool, Option<PathBuf>) {
     if let Some(raw) = env_get(ENV_PRIVACY_BLOOM_FILE) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+            let p = PathBuf::from(trimmed);
+            let repo_root = derive_repo_root_from_fixture(&p);
+            return (Some(p), true, repo_root);
         }
     }
     let mut cursor = cwd.map(Path::new);
@@ -463,22 +449,28 @@ fn resolve_bloom_fixture_path(
         };
         let candidate = dir.join(DEFAULT_FIXTURE_REL_PATH);
         if candidate.is_file() {
-            return Some(candidate);
+            return (Some(candidate), false, Some(dir.to_path_buf()));
         }
         cursor = dir.parent();
     }
-    None
+    (None, false, None)
 }
 
-#[allow(dead_code)]
+fn derive_repo_root_from_fixture(fixture: &Path) -> Option<PathBuf> {
+    let norm = fixture.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with(DEFAULT_FIXTURE_REL_PATH)
+        .then(|| fixture.parent()?.parent()?.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 fn load_key_with_env(
     env_get: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<PrivacyFilterKey>, Failure> {
+) -> Result<(Option<PrivacyFilterKey>, bool), Failure> {
     if let Some(raw) = env_get(ENV_PRIVACY_FILTER_KEY) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return PrivacyFilterKey::parse(trimmed)
-                .map(Some)
+                .map(|k| (Some(k), true))
                 .map_err(|_| Failure::Invalid);
         }
     }
@@ -486,38 +478,76 @@ fn load_key_with_env(
         let trimmed = path_str.trim();
         if !trimmed.is_empty() {
             return PrivacyFilterKey::from_file(Path::new(trimmed))
-                .map(Some)
+                .map(|k| (Some(k), true))
                 .map_err(|_| Failure::Invalid);
         }
     }
-    if let Some(home) = env_get("HOME").or_else(|| env_get("USERPROFILE")) {
+    let home = env_get("HOME")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env_get("USERPROFILE").filter(|v| !v.trim().is_empty()));
+    if let Some(home) = home {
         let default_path = PathBuf::from(home).join(DEFAULT_KEY_REL_PATH);
         if default_path.is_file() {
             return PrivacyFilterKey::from_file(&default_path)
-                .map(Some)
+                .map(|k| (Some(k), false))
                 .map_err(|_| Failure::Invalid);
         }
     }
-    Ok(None)
+    Ok((None, false))
 }
 
-/// Scan a write target against the configured keyed-MAC Bloom fixture using an injected
-/// environment lookup (fail-closed when `FW_PRIVACY_REQUIRE_BLOOM` is enabled).
-#[allow(dead_code)]
+/// Relativize `target_path` against the repo root (or `cwd`) so per-file `allowlist_macs`
+/// match real `Write`/`Edit` tool calls carrying absolute paths.
+fn relativize_target_path(target_path: &str, cwd: Option<&str>, repo_root: Option<&Path>) -> String {
+    let target_norm = super::normalized_path(target_path, cwd);
+    let base_candidates = [
+        repo_root.and_then(|r| r.to_str()).and_then(|s| super::normalized_path(s, None)),
+        cwd.and_then(|s| super::normalized_path(s, None)),
+    ];
+    if let Some(abs_target) = target_norm.as_deref() {
+        let norm_target = abs_target.replace('\\', "/");
+        for base in base_candidates.into_iter().flatten() {
+            let norm_base = base.replace('\\', "/");
+            let trimmed_base = norm_base.trim_end_matches('/');
+            if cfg!(windows) {
+                let lt = norm_target.to_ascii_lowercase();
+                let lb = format!("{}/", trimmed_base.to_ascii_lowercase());
+                if lt.starts_with(&lb) {
+                    return normalize_rel_path(&norm_target[lb.len()..]);
+                }
+            } else {
+                let prefix = format!("{trimmed_base}/");
+                if let Some(rel) = norm_target.strip_prefix(&prefix) {
+                    return normalize_rel_path(rel);
+                }
+            }
+        }
+    }
+    normalize_rel_path(target_path)
+}
+
+/// Scan a write target against the configured keyed-MAC Bloom fixture.
+/// Fails closed when `FW_PRIVACY_REQUIRE_BLOOM=1`, or when an explicit key/fixture path
+/// is configured and missing, corrupt, or key-mismatched.
 pub(super) fn scan_target_privacy_bloom_with_env(
     path: &str,
     text: &str,
     cwd: Option<&str>,
     env_get: &impl Fn(&str) -> Option<String>,
 ) -> Checked<Vec<usize>> {
-    let required = env_get(ENV_PRIVACY_REQUIRE_BLOOM).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    });
-    let key = load_key_with_env(env_get)?;
-    let fixture = resolve_bloom_fixture_path(cwd, env_get);
+    let required = require_bloom_enabled(env_get);
+    let (key, explicit_key) = load_key_with_env(env_get)?;
+    let (fixture, explicit_fixture, repo_root) = resolve_bloom_fixture_path(cwd, env_get);
+
+    if explicit_fixture {
+        let Some(ref fixture_path) = fixture else {
+            return Err(Failure::Invalid);
+        };
+        if !fixture_path.is_file() {
+            return Err(Failure::Invalid);
+        }
+    }
+
     let Some(key) = key else {
         if required {
             return Err(Failure::Invalid);
@@ -525,20 +555,15 @@ pub(super) fn scan_target_privacy_bloom_with_env(
         return Ok(Vec::new());
     };
     let Some(fixture_path) = fixture else {
-        if required {
+        if required || explicit_key {
             return Err(Failure::Invalid);
         }
         return Ok(Vec::new());
     };
     let bloom = KeyedBloomFilter::from_file(&fixture_path).map_err(|_| Failure::Invalid)?;
-    Ok(privacy_bloom_lines_with_filter(path, text, &bloom, &key))
-}
-
-#[allow(dead_code)]
-pub(super) fn scan_target_privacy_bloom(
-    path: &str,
-    text: &str,
-    cwd: Option<&str>,
-) -> Checked<Vec<usize>> {
-    scan_target_privacy_bloom_with_env(path, text, cwd, &|k| std::env::var(k).ok())
+    bloom
+        .validate_for_key(&key, required)
+        .map_err(|_| Failure::Invalid)?;
+    let rel_path = relativize_target_path(path, cwd, repo_root.as_deref());
+    Ok(bloom.matching_lines(&key, text, Some(&rel_path)))
 }

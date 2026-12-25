@@ -269,7 +269,7 @@ fn a_waiver_covers_one_rule_path_line_and_text() {
 }
 
 #[test]
-fn privacy_bloom_write_scan_catches_synthetic_pii_and_enforces_require_mode() {
+fn privacy_bloom_evaluate_catches_pii_relativizes_allowlist_and_fails_closed() {
     use fw_core::privacy_bloom::{
         KeyedBloomFilter, PrivacyFilterKey, ENV_PRIVACY_BLOOM_FILE, ENV_PRIVACY_FILTER_KEY,
         ENV_PRIVACY_REQUIRE_BLOOM, KEY_BYTES,
@@ -277,7 +277,6 @@ fn privacy_bloom_write_scan_catches_synthetic_pii_and_enforces_require_mode() {
     use std::collections::HashMap;
 
     let key = PrivacyFilterKey::from_bytes([0x42; KEY_BYTES]);
-    let wrong_key = PrivacyFilterKey::from_bytes([0x99; KEY_BYTES]);
     let mut bloom = KeyedBloomFilter::with_defaults();
     for tok in [
         "synth_user_91",
@@ -291,98 +290,128 @@ fn privacy_bloom_write_scan_catches_synthetic_pii_and_enforces_require_mode() {
         .insert_allowlist(&key, "docs/allowed.md", "PrivateVaultDir")
         .unwrap();
 
-    // Write, Edit, and apply_patch payloads all catch private tokens with exact 1-based lines.
-    let write_hits = rules::scan_write_tool_privacy_bloom(
-        "Write",
-        &json!({
-            "file_path": "src/config.rs",
-            "content": concat!("let ok = 1;\nlet host = \"DESKTOP-9X4K2M1\";\nlet path = \"/home/", "synth_user_91", "/app\";")
-        }),
-        &bloom,
-        &key,
+    let tmp_root = std::env::temp_dir().join(format!("orbis-hooks-bloom-{}", std::process::id()));
+    let fixture_dir = tmp_root.join("tests").join("fixtures");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let fixture_path = fixture_dir.join("oss_privacy_bloom.json");
+    let empty_fixture_path = fixture_dir.join("empty_bloom.json");
+    std::fs::write(&fixture_path, bloom.to_json_bytes().unwrap()).unwrap();
+    std::fs::write(
+        &empty_fixture_path,
+        KeyedBloomFilter::with_defaults().to_json_bytes().unwrap(),
     )
     .unwrap();
-    assert_eq!(write_hits, vec![("src/config.rs".to_owned(), vec![2, 3])]);
 
-    let patch_hits = rules::scan_write_tool_privacy_bloom(
+    let cwd_str = tmp_root.to_string_lossy().into_owned();
+    let key_hex = "42".repeat(KEY_BYTES);
+    let wrong_key_hex = "99".repeat(KEY_BYTES);
+    let deny_cfg = config(json!({"action": "deny"}));
+
+    let eval_env = |tool: &str, input: Value, env: &HashMap<String, String>| -> Value {
+        let event = json!({"cwd": cwd_str});
+        serde_json::from_str(
+            &evaluate_with_env(tool, &input, &event, &deny_cfg, &|k| env.get(k).cloned())
+                .ok()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let mut env_active = HashMap::new();
+    env_active.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex.clone());
+    env_active.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+
+    // Live evaluate() blocks Write with synthetic PII and never echoes the secret token.
+    let write_res = eval_env(
+        "Write",
+        json!({
+            "file_path": tmp_root.join("src/config.rs").to_string_lossy(),
+            "content": concat!("let ok = 1;\nlet host = \"prefix_DESKTOP-9X4K2M1\";\nlet path = \"/home/", "synth_user_91", "/app\";")
+        }),
+        &env_active,
+    );
+    assert_eq!(write_res["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = write_res["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains("keyed_privacy_bloom"));
+    assert!(reason.contains("written line 2, 3:"));
+    assert!(!reason.contains("DESKTOP-9X4K2M1"));
+    assert!(!reason.contains("synth_user_91"));
+
+    // Live evaluate() blocks apply_patch containing a private email.
+    let patch_res = eval_env(
         "apply_patch",
-        &json!({
+        json!({
             "command": "*** Begin Patch\n*** Add File: src/mail.rs\n+let x = 1;\n+let m = \"jane.synth@corp-priv.example\";\n*** End Patch"
         }),
-        &bloom,
-        &key,
-    )
-    .unwrap();
-    assert_eq!(patch_hits, vec![("src/mail.rs".to_owned(), vec![2])]);
+        &env_active,
+    );
+    assert_eq!(patch_res["hookSpecificOutput"]["permissionDecision"], "deny");
 
-    // Allowlisted (path, token) is suppressed; other paths still trigger.
-    assert!(rules::privacy_bloom_lines_with_filter(
-        "docs/allowed.md",
-        "folder = PrivateVaultDir",
-        &bloom,
-        &key,
-    )
-    .is_empty());
+    // Absolute target path is relativized against repo root so allowlist_macs suppress it.
+    let allowed_abs = tmp_root.join("docs/allowed.md").to_string_lossy().into_owned();
+    let other_abs = tmp_root.join("docs/other.md").to_string_lossy().into_owned();
     assert_eq!(
-        rules::privacy_bloom_lines_with_filter(
-            "docs/other.md",
-            "folder = PrivateVaultDir",
-            &bloom,
-            &key,
-        ),
-        vec![1]
+        eval_env("Write", json!({"file_path": allowed_abs, "content": "dir = PrivateVaultDir"}), &env_active),
+        json!({})
     );
-    assert!(rules::privacy_bloom_lines_with_filter(
-        "docs/other.md",
-        "folder = PrivateVaultDir",
-        &bloom,
-        &wrong_key,
-    )
-    .is_empty());
+    assert_eq!(
+        eval_env("Write", json!({"file_path": other_abs, "content": "dir = PrivateVaultDir"}), &env_active)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
 
-    // Env-driven scan: writes fixture to temp file, checks active, skip-no-key, and require fail-closed.
-    let tmp = std::env::temp_dir().join(format!(
-        "orbis-hooks-bloom-test-{}.json",
-        std::process::id()
-    ));
-    std::fs::write(&tmp, bloom.to_json_bytes().unwrap()).unwrap();
-    let key_hex = "42".repeat(KEY_BYTES);
-    let mut env_active = HashMap::new();
-    env_active.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex);
-    env_active.insert(
+    // Wrong key fails closed via key_check_mac.
+    let mut env_wrong = HashMap::new();
+    env_wrong.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), wrong_key_hex);
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_wrong)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // FW_PRIVACY_REQUIRE_BLOOM=1 fails closed on empty all-zero bitset or missing key.
+    let mut env_empty_bitset = HashMap::new();
+    env_empty_bitset.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex.clone());
+    env_empty_bitset.insert(
         ENV_PRIVACY_BLOOM_FILE.to_owned(),
-        tmp.to_string_lossy().into_owned(),
+        empty_fixture_path.to_string_lossy().into_owned(),
     );
-    let hits = rules::scan_target_privacy_bloom_with_env(
-        "src/app.rs",
-        "ok\nDESKTOP-9X4K2M1\nok",
-        None,
-        &|k| env_active.get(k).cloned(),
-    )
-    .unwrap();
-    assert_eq!(hits, vec![2]);
+    env_empty_bitset.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_empty_bitset)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
 
-    // Without key and without require flag: skips cleanly.
-    let env_empty: HashMap<String, String> = HashMap::new();
-    let skipped = rules::scan_target_privacy_bloom_with_env(
-        "src/app.rs",
-        "DESKTOP-9X4K2M1",
-        None,
-        &|k| env_empty.get(k).cloned(),
-    )
-    .unwrap();
-    assert!(skipped.is_empty());
+    let mut env_missing_key = HashMap::new();
+    env_missing_key.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_missing_key)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
 
-    // With FW_PRIVACY_REQUIRE_BLOOM=1 and missing key: fails closed.
-    let mut env_require = HashMap::new();
-    env_require.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
-    assert!(rules::scan_target_privacy_bloom_with_env(
-        "src/app.rs",
-        "ok",
-        None,
-        &|k| env_require.get(k).cloned(),
-    )
-    .is_err());
+    // Explicit key with missing fixture fails closed.
+    let mut env_missing_fixture = HashMap::new();
+    env_missing_fixture.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex);
+    env_missing_fixture.insert(
+        ENV_PRIVACY_BLOOM_FILE.to_owned(),
+        tmp_root.join("missing.json").to_string_lossy().into_owned(),
+    );
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_missing_fixture)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
 
-    let _ = std::fs::remove_file(&tmp);
+    // Unconfigured environment skips cleanly.
+    let env_none: HashMap<String, String> = HashMap::new();
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "DESKTOP-9X4K2M1"}), &env_none),
+        json!({})
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

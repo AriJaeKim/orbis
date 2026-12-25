@@ -356,6 +356,7 @@ def load_bloom_scanner(bloom_path=None, *, environ=None):
                 f"{PRIVACY_REQUIRE_BLOOM_ENV} is set, but {PRIVACY_KEY_ENV} / key file is missing"
             )
         return None
+    bloom.validate_for_key(key, require_non_empty=require_bloom)
     return (bloom, key)
 
 
@@ -815,6 +816,7 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
             spec_path = tmp_dir / "local-privacy-patterns.json"
             key_path = tmp_dir / "privacy_filter.key"
             bloom_path = tmp_dir / "oss_privacy_bloom.json"
+            empty_bloom_path = tmp_dir / "empty_bloom.json"
             spec_path.write_text(
                 json.dumps({
                     "tokens": secrets_list,
@@ -822,14 +824,28 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
+            # --generate-key refuses overwrite unless --force is given.
+            self.assertEqual(_bloom_mod.main(["--generate-key", str(key_path)]), 0)
+            with self.assertRaises(FileExistsError):
+                _bloom_mod.main(["--generate-key", str(key_path)])
+            self.assertEqual(_bloom_mod.main(["--generate-key", str(key_path), "--force"]), 0)
             key_path.write_text(key_hex + "\n", encoding="utf-8")
 
-            rc = _bloom_mod.main(["--in", str(spec_path), "--key", str(key_path), "--out", str(bloom_path)])
-            self.assertEqual(rc, 0)
+            # Reject non-extractable token and invalid base64 key characters.
+            with self.assertRaises(ValueError):
+                _bloom_mod.generate_filter(key=bytes.fromhex(key_hex), tokens=["bad/path"])
+            with self.assertRaises(ValueError):
+                _bloom_mod.parse_filter_key("Q" * 43 + "!!!")
+
+            self.assertEqual(_bloom_mod.main(["--empty", "--out", str(empty_bloom_path)]), 0)
+            self.assertEqual(
+                _bloom_mod.main(["--in", str(spec_path), "--key", str(key_path), "--out", str(bloom_path)]), 0
+            )
             raw_bytes = bloom_path.read_bytes()
             self.assertLessEqual(len(raw_bytes), _bloom_mod.MAX_FIXTURE_BYTES)
             lower_raw = raw_bytes.lower()
             bloom_obj = _bloom_mod.KeyedBloomFilter.from_json_bytes(raw_bytes)
+            self.assertIsNotNone(bloom_obj.key_check_mac)
             lower_bits = bytes(bloom_obj.bits).lower()
             for token in secrets_list:
                 needle = token.lower().encode("utf-8")
@@ -838,12 +854,12 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
 
             scanner = load_bloom_scanner(
                 bloom_path,
-                environ={PRIVACY_KEY_ENV: key_hex},
+                environ={PRIVACY_KEY_ENV: key_hex, PRIVACY_REQUIRE_BLOOM_ENV: "1"},
             )
             self.assertIsNotNone(scanner)
             for sample in (
-                b"user = synth_user_91",
-                b"host = 'DESKTOP-9X4K2M1'",
+                b"user = env-synth_user_91",
+                b"host = 'prefix_DESKTOP-9X4K2M1'",
                 b"dir = /mnt/d/PrivateVaultDir/notes.md",
                 b"contact: jane.synth@corp-priv.example",
             ):
@@ -863,12 +879,13 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
                 findings(b"ref: PrivateVaultDir", b"docs/other.md", local_rules=EMPTY_LOCAL_RULES, bloom_scanner=scanner),
             )
 
-            # Wrong key cannot probe the filter (zero offline oracle).
-            wrong_scanner = load_bloom_scanner(bloom_path, environ={PRIVACY_KEY_ENV: wrong_key_hex})
-            for sample in (b"synth_user_91", b"DESKTOP-9X4K2M1", b"PrivateVaultDir"):
-                self.assertNotIn(
-                    "local keyed privacy filter match (bloom_v1)",
-                    findings(sample, b"src/app.py", local_rules=EMPTY_LOCAL_RULES, bloom_scanner=wrong_scanner),
+            # Wrong key fails closed via key_check_mac, and FW_PRIVACY_REQUIRE_BLOOM=1 rejects all-zero bitsets.
+            with self.assertRaises(ValueError):
+                load_bloom_scanner(bloom_path, environ={PRIVACY_KEY_ENV: wrong_key_hex})
+            with self.assertRaises(ValueError):
+                load_bloom_scanner(
+                    empty_bloom_path,
+                    environ={PRIVACY_KEY_ENV: key_hex, PRIVACY_REQUIRE_BLOOM_ENV: "1"},
                 )
 
             # Missing key skips cleanly by default, and fails closed with FW_PRIVACY_REQUIRE_BLOOM=1.
@@ -888,15 +905,14 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
                 )
 
     def test_keyed_bloom_zero_false_positives_over_100k_benign_words(self):
-        key = bytes([0x73] * 32)
         tokens = [f"priv_secret_token_{i:03d}" for i in range(256)]
-        bloom = _bloom_mod.generate_filter(key=key, tokens=tokens)
-        encoded = bloom.to_json_bytes()
-        self.assertLessEqual(len(encoded), _bloom_mod.MAX_FIXTURE_BYTES)
-        loaded = _bloom_mod.KeyedBloomFilter.from_json_bytes(encoded)
-        fps = sum(
-            1
-            for i in range(100_000)
-            if loaded.contains_canonical(key, f"benign_code_identifier_{i:06d}")
-        )
-        self.assertEqual(fps, 0)
+        benign = [f"benign_code_identifier_{i:06d}" for i in range(100_000)]
+        for seed in (0x11, 0x37, 0x73, 0xA5, 0xEF):
+            key = bytes([seed] * 32)
+            bloom = _bloom_mod.generate_filter(key=key, tokens=tokens)
+            encoded = bloom.to_json_bytes()
+            self.assertLessEqual(len(encoded), _bloom_mod.MAX_FIXTURE_BYTES)
+            loaded = _bloom_mod.KeyedBloomFilter.from_json_bytes(encoded)
+            loaded.validate_for_key(key, require_non_empty=True)
+            fps = sum(1 for word in benign if loaded.contains_canonical(key, word))
+            self.assertEqual(fps, 0, f"seed 0x{seed:02x} had {fps} false positives")

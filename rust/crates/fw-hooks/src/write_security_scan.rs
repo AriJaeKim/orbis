@@ -117,7 +117,12 @@ struct Finding {
     more: bool,
 }
 
-fn scan(target: &Target, cwd: Option<&str>, waivers: &[Waiver]) -> Checked<Vec<Finding>> {
+fn scan(
+    target: &Target,
+    cwd: Option<&str>,
+    waivers: &[Waiver],
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Checked<Vec<Finding>> {
     let key = normalized_path(&target.path, cwd);
     let lines: Vec<&str> = target.text.lines().collect();
     let mut found = Vec::new();
@@ -142,6 +147,16 @@ fn scan(target: &Target, cwd: Option<&str>, waivers: &[Waiver]) -> Checked<Vec<F
                 more,
             });
         }
+    }
+    let mut bloom_hits = rules::scan_target_privacy_bloom_with_env(&target.path, &target.text, cwd, env_get)?;
+    if !bloom_hits.is_empty() {
+        let more = bloom_hits.len() > MAX_LINES_PER_RULE;
+        bloom_hits.truncate(MAX_LINES_PER_RULE);
+        found.push(Finding {
+            rule: &rules::PRIVACY_BLOOM_RULE,
+            lines: bloom_hits,
+            more,
+        });
     }
     Ok(found)
 }
@@ -168,6 +183,16 @@ pub(crate) fn evaluate(
     event: &Value,
     cfg: &Config,
 ) -> Checked<String> {
+    evaluate_with_env(tool, input, event, cfg, &|k| std::env::var(k).ok())
+}
+
+pub(super) fn evaluate_with_env(
+    tool: &str,
+    input: &Value,
+    event: &Value,
+    cfg: &Config,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Checked<String> {
     let on_error = cfg.opts["on_error"].as_str().unwrap_or("allow");
     let targets = match content::extract(tool, input) {
         Extracted::NotAWrite => return Ok(ALLOW.to_owned()),
@@ -183,7 +208,19 @@ pub(crate) fn evaluate(
     let mut first_rule = None;
     let mut truncated = false;
     for target in &targets {
-        for mut finding in scan(target, cwd, &cfg.waivers.entries)? {
+        let findings = match scan(target, cwd, &cfg.waivers.entries, env_get) {
+            Ok(f) => f,
+            Err(_) if rules::privacy_bloom_fail_closed(env_get) => {
+                return Ok(envelope(
+                    MODULE_NAME,
+                    "deny",
+                    rules::PRIVACY_BLOOM_RULE.id,
+                    "Write security scan blocked: keyed privacy Bloom filter failed closed (missing, empty, or mismatched key/fixture).",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        for mut finding in findings {
             if left == 0 {
                 truncated = true;
                 break;
