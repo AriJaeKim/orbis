@@ -11,6 +11,7 @@ pub(super) struct Selection {
     pub effort: Option<crate::dispatch_eval::EffortLevel>,
     pub revision: String,
     pub position: (String, i64),
+    pub refill_mode: fw_core::elastic_pools::RefillMode,
 }
 
 pub(super) struct Routes<'a> {
@@ -27,6 +28,14 @@ pub(super) struct Routes<'a> {
     pub selected: BTreeMap<String, Selection>,
     /// Queued work goes to a burn provider, including work skipped because the pool is full.
     pub burn_queued: bool,
+    /// Providers eligible for `RefillMode::BurnUntilOnPace` (explicit burn or `CatchUp`).
+    pub burn_eligible: std::collections::BTreeSet<String>,
+    /// Pace-deficit / headroom weights for multi-provider balancing.
+    pub burn_weights: BTreeMap<String, u64>,
+    /// Number of tasks assigned to each provider during this refill pass.
+    pub burn_assigned: BTreeMap<String, u64>,
+    /// True when no claimable backlog work exists globally.
+    pub empty_backlog: bool,
     /// Set only when project pools are saved.
     pub budget: Option<pools::Budget>,
     pub resting: pools::Resting,
@@ -67,6 +76,10 @@ impl<'a> Routes<'a> {
             checks: Default::default(),
             selected: BTreeMap::new(),
             burn_queued: false,
+            burn_eligible: Default::default(),
+            burn_weights: BTreeMap::new(),
+            burn_assigned: BTreeMap::new(),
+            empty_backlog: false,
             budget: None,
             resting: Default::default(),
         }
@@ -120,6 +133,7 @@ impl<'a> Routes<'a> {
         revision: String,
         position: (String, i64),
         snapshot: &SlotSnapshot,
+        refill_mode: fw_core::elastic_pools::RefillMode,
     ) -> Option<String> {
         let t = self.toggles;
         let admitted = self.policy.as_ref()?;
@@ -173,6 +187,9 @@ impl<'a> Routes<'a> {
                     .into_iter()
                     .map(|r| (r.provider, r.model, Some(r.effort))),
             );
+        let burn_only = refill_mode == fw_core::elastic_pools::RefillMode::BurnUntilOnPace;
+        let mut valid: Vec<(&'static str, String, Option<crate::dispatch_eval::EffortLevel>)> =
+            Vec::new();
         for (kind, model, effort) in choices {
             let provider = kind.as_str();
             if pin.is_some_and(|p| {
@@ -181,6 +198,9 @@ impl<'a> Routes<'a> {
             }) || snapshot.provider_gates.get(provider) != Some(&ProviderGateDecision::Allow)
                 || !self.available(provider)
             {
+                continue;
+            }
+            if burn_only && !self.burn_eligible.contains(provider) {
                 continue;
             }
             if model_pin.is_some_and(|pin| pin != model) {
@@ -192,17 +212,49 @@ impl<'a> Routes<'a> {
             {
                 continue;
             }
-            self.selected.insert(
-                id.to_owned(),
-                Selection {
-                    model,
-                    effort,
-                    revision,
-                    position,
-                },
-            );
-            return Some(provider.to_owned());
+            if !valid.iter().any(|(existing, _, _)| *existing == provider) {
+                valid.push((provider, model, effort));
+            }
         }
-        None
+        if valid.is_empty() {
+            return None;
+        }
+        let chosen_idx = if pin.is_none() && model_pin.is_none() {
+            let burn_candidates: Vec<(usize, &str, u64)> = valid
+                .iter()
+                .enumerate()
+                .filter(|(_, (provider, _, _))| self.burn_eligible.contains(*provider))
+                .map(|(idx, (provider, _, _))| {
+                    let weight = self.burn_weights.get(*provider).copied().unwrap_or(1);
+                    (idx, *provider, weight)
+                })
+                .collect();
+            if burn_candidates.len() >= 2 {
+                let weighted: Vec<(&str, u64)> =
+                    burn_candidates.iter().map(|&(_, p, w)| (p, w)).collect();
+                pacing::select_balanced_provider(&weighted, &self.burn_assigned)
+                    .map(|pos| burn_candidates[pos].0)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let (provider, model, effort) = valid.swap_remove(chosen_idx);
+        if self.burn_eligible.contains(provider) {
+            *self.burn_assigned.entry(provider.to_owned()).or_default() += 1;
+        }
+        self.selected.insert(
+            id.to_owned(),
+            Selection {
+                model,
+                effort,
+                revision,
+                position,
+                refill_mode,
+            },
+        );
+        Some(provider.to_owned())
     }
 }

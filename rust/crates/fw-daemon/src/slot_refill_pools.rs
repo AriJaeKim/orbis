@@ -11,7 +11,7 @@ use crate::{
 use fw_core::{
     elastic_pools::{
         ElasticBudgets, ElasticInput, LOCAL_HOST, PoolReason, ProjectBudget, ProjectLoad, ProjectPool,
-        allocate_elastic_budgets, project_for_repo,
+        RefillMode, allocate_elastic_budgets, project_for_repo,
     },
     remote_refill::HostCapacity,
 };
@@ -95,6 +95,11 @@ impl Budget {
         self.resting.rest_task(id);
     }
 
+    pub fn refill_mode(&self, repo: &str) -> RefillMode {
+        let project = project_for_repo(&self.pools, repo);
+        self.pools.iter().find(|p| p.project_id == project).map_or(RefillMode::Always, |p| p.refill_mode)
+    }
+
     pub fn filled(&self) -> bool {
         self.offered.borrow().values().sum::<usize>() >= self.starts.values().sum()
     }
@@ -149,6 +154,7 @@ pub(super) struct Live<'a> {
     pub policy: &'a SlotRefillPolicy,
     pub active: usize,
     pub provider_headroom: usize,
+    pub burn_provider_headroom: usize,
     pub burn: bool,
     pub ram: Option<f64>,
     pub cpu: Option<f64>,
@@ -214,8 +220,10 @@ impl Live<'_> {
             max_ram_pct: self.policy.max_ram_pct,
             cpu_gated: !self.policy.allows_cpu(self.cpu),
             provider_headroom: self.provider_headroom,
+            burn_provider_headroom: Some(self.burn_provider_headroom),
             hosts,
         });
+        let globally_empty = extra.is_none() && loads.values().all(|load| load.queued == 0);
         for project in &mut budgets.projects {
             let queued = loads.get(&project.project_id).map_or(0, |load| load.queued);
             if queued > 0 && resting.contains(&project.project_id) && extra != Some(project.project_id.as_str()) {
@@ -223,6 +231,8 @@ impl Live<'_> {
                 if matches!(project.reason, PoolReason::NoDemand | PoolReason::DemandMet) {
                     project.reason = PoolReason::NoLaunchableWork;
                 }
+            } else if globally_empty && matches!(project.reason, PoolReason::NoDemand | PoolReason::DemandMet) {
+                project.reason = PoolReason::EmptyBacklogPaused;
             }
         }
         budgets
@@ -337,13 +347,9 @@ impl Services<'_> {
         let (ram, cpu) = self.telemetry.map(ResourceTelemetry::host_load).unwrap_or_default();
         let streams = ProviderStreams::read(&t, Some(&policy), &config, snap.status, snap.providers, ram, cpu);
         let live = Live {
-            t: &t,
-            policy: &policy,
-            active,
-            provider_headroom: streams.headroom(Some(active)),
-            burn: streams.allows_burn(),
-            ram,
-            cpu,
+            t: &t, policy: &policy, active, provider_headroom: streams.headroom(Some(active)),
+            burn_provider_headroom: streams.burn_eligible_headroom(Some(active)),
+            burn: streams.allows_burn(), ram, cpu,
         };
         let pools = saved_pools(&t);
         let loads = project_loads(&pools, &repo_loads(dir).ok_or_else(|| error(503, "backlog_unavailable"))?);
@@ -481,6 +487,7 @@ pub(crate) fn respond(query: Option<&str>, snap: &Snapshot, services: &Services<
             "ram_gated": seen.budgets.ram_gated,
             "cpu_pct": seen.cpu, "max_cpu_pct": seen.policy.effective_max_cpu_pct(),
             "cpu_gated": !seen.policy.allows_cpu(seen.cpu), "reason": seen.budgets.reason,
+            "empty_backlog_paused": seen.budgets.projects.iter().all(|p| p.queued_demand == 0),
             "projects": projects, "hosts": hosts,
         }),
     )

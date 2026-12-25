@@ -28,6 +28,17 @@ fn default_weight() -> u32 {
     DEFAULT_PRIORITY_WEIGHT
 }
 
+/// Controls when automatic slot refill admits new work for a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefillMode {
+    /// Refill whenever any provider is allowed and slots are available.
+    #[default]
+    Always,
+    /// Refill only on providers in explicit burn mode or behind weekly pace (`CatchUp`).
+    BurnUntilOnPace,
+}
+
 /// One project's share of the refill ceiling, saved under `slot_refill.project_pools`.
 /// Saved values tolerate future fields. The toggles route rejects unknown ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +62,9 @@ pub struct ProjectPool {
     /// Empty allows any healthy host. Otherwise only these hosts are used.
     #[serde(default)]
     pub preferred_hosts: Vec<String>,
+    /// Controls whether automatic refill runs normally or only while burning/catching up.
+    #[serde(default)]
+    pub refill_mode: RefillMode,
 }
 
 impl ProjectPool {
@@ -64,6 +78,7 @@ impl ProjectPool {
             priority_weight: DEFAULT_PRIORITY_WEIGHT,
             stretch_enabled: true,
             preferred_hosts: Vec::new(),
+            refill_mode: RefillMode::Always,
         }
     }
 
@@ -138,6 +153,9 @@ pub struct ElasticInput<'a> {
     pub cpu_gated: bool,
     /// New workers the providers may take now. Zero holds every start.
     pub provider_headroom: usize,
+    /// New workers burn-eligible (`burn` or `CatchUp`) providers may take now.
+    /// None falls back to `provider_headroom`.
+    pub burn_provider_headroom: Option<usize>,
     /// Includes [`LOCAL_HOST`]. Capacity that is stale or missing blocks a host.
     pub hosts: &'a [HostCapacity],
 }
@@ -161,6 +179,8 @@ pub enum PoolReason {
     /// Queued tasks cannot start, for example because they need approval or have no
     /// usable checkout. Other projects use the share until the next retry.
     NoLaunchableWork,
+    /// Zero new claimable backlog work; refill paused to avoid churn.
+    EmptyBacklogPaused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +291,8 @@ struct Entry<'a> {
     kept: usize,
     /// Local starts are held, but another allowed host has room.
     remote: bool,
+    /// Project uses `BurnUntilOnPace` and no provider is currently burn/catch-up eligible.
+    burn_held: bool,
 }
 
 /// Reserve floors, then share the rest of `slots` by weight.
@@ -356,6 +378,7 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
             .is_some_and(|pct| (0.0..input.max_ram_pct).contains(&pct));
     let gated = !ram_open || input.cpu_gated;
     let held = gated || input.provider_headroom == 0;
+    let burn_headroom = input.burn_provider_headroom.unwrap_or(input.provider_headroom);
 
     let local = input.hosts.iter().find(|h| h.host_id == LOCAL_HOST);
     let local_names = [LOCAL_HOST, local.map_or(LOCAL_HOST, |h| h.label.as_str())];
@@ -372,12 +395,12 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
                     std::borrow::Cow::Borrowed,
                 );
                 let load = input.loads.get(id).copied().unwrap_or_default();
-                let cap = if pool.enabled {
-                    load.active
-                        .saturating_add(load.queued)
-                        .min(pool.max_workers.map_or(usize::MAX, |max| max as usize))
-                } else {
+                let burn_held = pool.refill_mode == RefillMode::BurnUntilOnPace && burn_headroom == 0;
+                let cap = if !pool.enabled {
                     0
+                } else {
+                    let demand = if burn_held { load.active } else { load.active.saturating_add(load.queued) };
+                    demand.min(pool.max_workers.map_or(usize::MAX, |max| max as usize))
                 };
                 Entry {
                     configured,
@@ -389,6 +412,7 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
                     starts: 0,
                     kept: 0,
                     remote: false,
+                    burn_held,
                     pool,
                 }
             });
@@ -483,15 +507,21 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
             }
             let reason = if !e.pool.enabled {
                 PoolReason::Disabled
-            } else if e.load.active + e.load.queued == 0 {
-                PoolReason::NoDemand
             } else if e.load.active > e.target {
                 PoolReason::Draining
-            } else if e.load.queued == 0 || e.load.active + e.starts >= e.load.active + e.load.queued {
+            } else if e.load.queued == 0 {
+                if e.pool.refill_mode == RefillMode::BurnUntilOnPace {
+                    PoolReason::EmptyBacklogPaused
+                } else if e.load.active == 0 {
+                    PoolReason::NoDemand
+                } else {
+                    PoolReason::DemandMet
+                }
+            } else if e.load.active + e.starts >= e.load.active + e.load.queued {
                 PoolReason::DemandMet
             } else if e.pool.max_workers.is_some_and(|max| e.load.active + e.starts >= max as usize) {
                 PoolReason::AtMaxWorkers
-            } else if input.provider_headroom == 0 {
+            } else if input.provider_headroom == 0 || e.burn_held {
                 PoolReason::ProviderHeld
             } else if !e.local {
                 PoolReason::NoEligibleHost

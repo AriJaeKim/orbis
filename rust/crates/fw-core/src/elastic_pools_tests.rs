@@ -45,6 +45,7 @@ fn input<'a>(
         max_ram_pct: MAX_RAM,
         cpu_gated: false,
         provider_headroom: usize::MAX,
+        burn_provider_headroom: None,
         hosts: &[],
     }
 }
@@ -355,4 +356,53 @@ fn elastic_closed_local_gate_keeps_project_limits_for_other_hosts() {
     let plan = allocate_elastic_budgets(&ElasticInput { cpu_gated: true, hosts: &hosts, ..input(&tied, &work, 8) });
     assert_eq!(budgets(&plan), [("a", 1, 1), ("b", 0, 0)]);
     assert_eq!(plan.project("b").unwrap().reason, PoolReason::NoEligibleHost);
+}
+
+#[test]
+fn elastic_refill_mode_backward_compatible_json_defaults_to_always() {
+    let legacy: ProjectPool = serde_json::from_str(r#"{"project_id":"orbis"}"#).unwrap();
+    assert_eq!(legacy.refill_mode, RefillMode::Always);
+    let burn: ProjectPool = serde_json::from_str(
+        r#"{"project_id":"orbis","refill_mode":"burn_until_on_pace"}"#,
+    )
+    .unwrap();
+    assert_eq!(burn.refill_mode, RefillMode::BurnUntilOnPace);
+    let roundtrip: ProjectPool = serde_json::from_str(&serde_json::to_string(&burn).unwrap()).unwrap();
+    assert_eq!(roundtrip, burn);
+}
+
+#[test]
+fn elastic_burn_until_on_pace_holds_when_burn_headroom_zero_without_blocking_always() {
+    let pools = [
+        pool("always-proj"),
+        ProjectPool {
+            min_workers: 2,
+            refill_mode: RefillMode::BurnUntilOnPace,
+            ..pool("burn-proj")
+        },
+    ];
+    let work = loads(&[("always-proj", 0, 4), ("burn-proj", 1, 4)]);
+    // Regular provider headroom is open, but no provider is burn/catch-up eligible.
+    let held = allocate_elastic_budgets(&ElasticInput {
+        burn_provider_headroom: Some(0),
+        ..input(&pools, &work, 4)
+    });
+    assert_eq!(budgets(&held), [("always-proj", 3, 3), ("burn-proj", 1, 0)]);
+    assert_eq!(held.project("burn-proj").unwrap().reason, PoolReason::ProviderHeld);
+    assert_eq!(held.project("always-proj").unwrap().reason, PoolReason::GlobalLimit);
+
+    // When burn headroom opens, burn-proj receives its reserved floor and stretches normally.
+    let open = allocate_elastic_budgets(&ElasticInput {
+        burn_provider_headroom: Some(usize::MAX),
+        ..input(&pools, &work, 4)
+    });
+    assert_eq!(budgets(&open), [("always-proj", 1, 1), ("burn-proj", 3, 2)]);
+
+    // When burn-proj has zero queued work, it reports EmptyBacklogPaused.
+    let empty_burn = loads(&[("always-proj", 0, 2), ("burn-proj", 0, 0)]);
+    let paused = allocate_elastic_budgets(&ElasticInput {
+        burn_provider_headroom: Some(usize::MAX),
+        ..input(&pools, &empty_burn, 4)
+    });
+    assert_eq!(paused.project("burn-proj").unwrap().reason, PoolReason::EmptyBacklogPaused);
 }

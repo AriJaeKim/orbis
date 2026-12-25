@@ -9,7 +9,7 @@ import { fromDraft, newGuard, newPool, projectSlug, toDraft, type PoolSettings }
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-const pool = { project_id: "orbis", label: "Orbis", enabled: true, min_workers: 1, max_workers: null, priority_weight: 100, stretch_enabled: true, preferred_hosts: [] };
+const pool = { project_id: "orbis", label: "Orbis", enabled: true, min_workers: 1, max_workers: null, priority_weight: 100, stretch_enabled: true, preferred_hosts: [], refill_mode: "always" as const };
 const live = {
   schema_version: 1,
   refill_enabled: true, pools_configured: true, max_active_streams: 8, active_workers: 3, global_available_slots: 5,
@@ -68,6 +68,26 @@ describe("project pools section", () => {
     fireEvent.click(screen.getByText("Save pools"));
     expect((await screen.findByRole("alert")).textContent).toContain("Pools changed elsewhere.");
     expect(screen.queryByTestId("project-pools-item-orbis")).toBeNull();
+  });
+
+  it("edits refill_mode and displays empty_backlog_paused status", async () => {
+    const onSave = vi.fn(async (next: PoolSettings) => next);
+    const pausedLive = {
+      ...live,
+      empty_backlog_paused: true,
+      projects: [{
+        settings: { ...pool, refill_mode: "burn_until_on_pace" },
+        active_workers: 0, queued_demand: 0, allocated_budget: 0, stretched_slots: 0,
+        runs_locally: true, placements: [], reason: "empty_backlog_paused",
+      }],
+    } as unknown as ProjectPoolsResponse;
+    render(<ProjectPoolsSection settings={{ pools: [pool], guards: [] }} live={pausedLive} onSave={onSave} />);
+    expect(screen.getByTestId("project-pools-empty-backlog").textContent).toContain("Empty backlog");
+    expect(screen.getByTestId("project-pools-live-orbis").textContent).toContain("Paused (empty backlog)");
+    fireEvent.change(screen.getByLabelText("Refill mode"), { target: { value: "burn_until_on_pace" } });
+    fireEvent.click(screen.getByText("Save pools"));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0][0].pools[0].refill_mode).toBe("burn_until_on_pace");
   });
 });
 

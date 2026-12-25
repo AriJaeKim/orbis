@@ -48,6 +48,15 @@ fn default_priority_weight() -> u32 {
     100
 }
 
+/// Controls when automatic slot refill admits new work for a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefillMode {
+    #[default]
+    Always,
+    BurnUntilOnPace,
+}
+
 /// One project's share of the refill ceiling.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +83,9 @@ pub struct ProjectPoolSettings {
     /// Hosts that may run this project. Empty allows any healthy host. `local` is this computer.
     #[serde(default)]
     pub preferred_hosts: Vec<String>,
+    /// Controls whether automatic refill runs normally or only while burning/catching up.
+    #[serde(default)]
+    pub refill_mode: RefillMode,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

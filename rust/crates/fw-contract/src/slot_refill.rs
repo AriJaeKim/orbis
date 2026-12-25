@@ -30,6 +30,7 @@ pub enum ProjectPoolReason {
     ProviderHeld,
     NoEligibleHost,
     NoLaunchableWork,
+    EmptyBacklogPaused,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -105,6 +106,9 @@ pub struct ProjectPoolsResponse {
     /// Unknown CPU counts only when a host guard sets the CPU limit.
     pub cpu_gated: bool,
     pub reason: ElasticPoolsReason,
+    /// True when no project has claimable queued backlog work.
+    #[serde(default)]
+    pub empty_backlog_paused: bool,
     pub projects: Vec<ProjectPoolStatus>,
     pub hosts: Vec<PoolHost>,
 }

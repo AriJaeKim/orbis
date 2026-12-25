@@ -599,7 +599,7 @@ fn slot_refill_route_and_live_allow_gemini_helium_and_honor_disabled_ml_isolatio
     t.default_schedule_model = Some("gemini-helium".into());
     let mut routes = Routes::new(&dir, &t, &status, None);
     let snap = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, &mut routes).unwrap().snapshot;
-    let selected = routes.select("ml-1", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap);
+    let selected = routes.select("ml-1", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap, fw_core::elastic_pools::RefillMode::Always);
     assert_eq!(selected.as_deref(), Some("antigravity"));
     assert_eq!(routes.selected.get("ml-1").map(|r| r.model.as_str()), Some("gemini-helium"));
 
@@ -607,13 +607,13 @@ fn slot_refill_route_and_live_allow_gemini_helium_and_honor_disabled_ml_isolatio
     t.default_schedule_model = Some("claude-opus-5-5".into());
     let mut blocked_routes = Routes::new(&dir, &t, &status, None);
     assert_eq!(
-        blocked_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap),
+        blocked_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap, fw_core::elastic_pools::RefillMode::Always),
         None
     );
 
     t.safety_guardrails.claude_ml_context_isolation = false;
     let mut unisolated_routes = Routes::new(&dir, &t, &status, None);
-    let selected = unisolated_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap);
+    let selected = unisolated_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap, fw_core::elastic_pools::RefillMode::Always);
     assert_eq!(selected.as_deref(), Some("claude"));
     assert_eq!(unisolated_routes.selected.get("ml-2").map(|r| r.model.as_str()), Some("claude-opus-5-5"));
 

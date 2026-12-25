@@ -56,7 +56,7 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     ];
     let pool = [
         "project_id", "label", "enabled", "min_workers", "max_workers",
-        "priority_weight", "stretch_enabled", "preferred_hosts",
+        "priority_weight", "stretch_enabled", "preferred_hosts", "refill_mode",
     ];
     let guard = ["host", "max_cpu_pct", "max_ram_pct"];
     let quote = [

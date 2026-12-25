@@ -97,7 +97,7 @@ HOOK_DOCTOR_TYPES = {
 
 POOL_TYPES = {
     "ElasticPoolsReason", "EngineLimits", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
-    "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "SlotRefill",
+    "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "RefillMode", "SlotRefill",
 }
 
 

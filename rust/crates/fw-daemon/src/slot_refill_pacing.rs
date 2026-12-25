@@ -1,12 +1,79 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
-use crate::slot_refill_concurrency::burn_raises_quota_cap;
+use crate::slot_refill_concurrency::{burn_raises_quota_cap, burn_requests_parallel};
+use fw_core::maximize_usage::GlidePathPosture;
 use std::collections::BTreeSet;
+
+/// Returns true when a provider may admit `RefillMode::BurnUntilOnPace` work.
+/// Fails closed when the gate is not `Allow` or when posture is `Even`, `StepDown`,
+/// `Hold`, or `None` (unknown) without an explicit `burn` override.
+pub(crate) fn burn_until_on_pace_eligible(
+    gate: ProviderGateDecision,
+    explicit_burn: bool,
+    posture: Option<GlidePathPosture>,
+) -> bool {
+    gate == ProviderGateDecision::Allow
+        && (explicit_burn || matches!(posture, Some(GlidePathPosture::CatchUp)))
+}
+
+/// Deterministic positive weight for weighted multi-provider burn balancing.
+/// Favors providers further behind weekly pace (`deficit = -gap_pct`) and with
+/// more remaining quota headroom (`100 - used_pct`).
+pub(crate) fn burn_balance_weight(gap_pct: Option<f64>, used_pct: Option<f64>) -> u64 {
+    let deficit = gap_pct.filter(|v| v.is_finite()).map_or(0.0, |g| (-g).max(0.0));
+    let headroom = used_pct
+        .filter(|v| v.is_finite())
+        .map_or(10.0, |u| (100.0 - u).clamp(0.0, 100.0));
+    let score = (deficit * 2.0 + headroom * 0.5).round();
+    (score as u64).max(1)
+}
+
+/// Pick the eligible provider maximizing `weight / (assigned + 1)` via exact cross-multiplication.
+/// Ties prefer higher weight, then earlier order.
+pub(crate) fn select_balanced_provider(
+    eligible: &[(&str, u64)],
+    assigned: &BTreeMap<String, u64>,
+) -> Option<usize> {
+    let mut best: Option<(usize, u64, u64)> = None;
+    for (idx, &(provider, weight)) in eligible.iter().enumerate() {
+        let weight = weight.max(1);
+        let count = assigned.get(provider).copied().unwrap_or(0);
+        let better = match best {
+            None => true,
+            Some((_, best_weight, best_count)) => {
+                let lhs = u128::from(weight) * u128::from(best_count + 1);
+                let rhs = u128::from(best_weight) * u128::from(count + 1);
+                lhs > rhs || (lhs == rhs && weight > best_weight)
+            }
+        };
+        if better {
+            best = Some((idx, weight, count));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
+}
+
+/// Live check for `RefillMode::BurnUntilOnPace` eligibility under a specific toggle state.
+pub(crate) fn provider_burn_until_on_pace_eligible(
+    status: &Value,
+    modes: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let gate = pacing_gate_with_toggles(status, modes, toggles, provider);
+    let explicit_burn = burn_requests_parallel(modes, toggles, provider);
+    let pace = crate::dispatch_eval::usage::provider_pace(status, providers, toggles, provider, now);
+    burn_until_on_pace_eligible(gate, explicit_burn, pace.weekly_posture)
+}
 
 pub(super) struct ProviderStreams {
     pub gates: BTreeMap<String, ProviderGateDecision>,
     pub parallel: BTreeSet<String>,
     pub serial: BTreeSet<String>,
+    pub burn_eligible: BTreeSet<String>,
+    pub burn_weights: BTreeMap<String, u64>,
 }
 
 impl ProviderStreams {
@@ -31,6 +98,7 @@ impl ProviderStreams {
             gates.insert(key.to_owned(), pacing_gate_with_toggles(status, &modes, Some(t), key));
         }
         let (mut parallel, mut serial) = (BTreeSet::new(), BTreeSet::new());
+        let (mut burn_eligible, mut burn_weights) = (BTreeSet::new(), BTreeMap::new());
         let constrained = policy.is_some_and(|p| host_constrained(p, ram, cpu));
         let now = chrono::Utc::now();
         for provider in gates.keys().chain(t.providers.keys()) {
@@ -41,7 +109,18 @@ impl ProviderStreams {
             };
             group.insert(provider.clone());
         }
-        Self { gates, parallel, serial }
+        for (provider, &gate) in &gates {
+            let explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
+            let pace = crate::dispatch_eval::usage::provider_pace(status, providers, Some(t), provider, now);
+            if burn_until_on_pace_eligible(gate, explicit_burn, pace.weekly_posture) {
+                burn_eligible.insert(provider.clone());
+                burn_weights.insert(
+                    provider.clone(),
+                    burn_balance_weight(pace.weekly_gap_pct, pace.weekly_used_pct),
+                );
+            }
+        }
+        Self { gates, parallel, serial, burn_eligible, burn_weights }
     }
 
     fn allowed(&self) -> impl Iterator<Item = &String> {
@@ -57,6 +136,17 @@ impl ProviderStreams {
         if self.allowed().any(|name| !self.serial.contains(name)) {
             usize::MAX
         } else if self.allowed().next().is_some() {
+            1usize.saturating_sub(active.unwrap_or(1))
+        } else {
+            0
+        }
+    }
+
+    /// Headroom across providers eligible for `RefillMode::BurnUntilOnPace`.
+    pub fn burn_eligible_headroom(&self, active: Option<usize>) -> usize {
+        if self.burn_eligible.iter().any(|name| !self.serial.contains(name)) {
+            usize::MAX
+        } else if !self.burn_eligible.is_empty() {
             1usize.saturating_sub(active.unwrap_or(1))
         } else {
             0
