@@ -45,8 +45,12 @@ pub(crate) fn parse_devtools_port(line: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
-/// Query `http://127.0.0.1:<cdp_port>/json/list` and return the page target's WS path.
-fn discover_page_ws_path(cdp_port: u16, deadline: Instant) -> Result<String, SnapshotError> {
+/// Query `http://127.0.0.1:<cdp_port>/json/list` and return the page target's WS path
+/// and optional `browserContextId`.
+fn discover_page_target(
+    cdp_port: u16,
+    deadline: Instant,
+) -> Result<(String, Option<String>), SnapshotError> {
     let addr = SocketAddr::from(([127, 0, 0, 1], cdp_port));
     let expected_prefix = format!("ws://127.0.0.1:{cdp_port}");
     loop {
@@ -60,9 +64,9 @@ fn discover_page_ws_path(cdp_port: u16, deadline: Instant) -> Result<String, Sna
                 && let Ok(resp) = read_http_response(&mut stream, deadline, true)
                 && resp.status == 200
                 && let Ok(Value::Array(targets)) = serde_json::from_slice::<Value>(&resp.body)
-                && let Some(path) = select_page_ws_path(&targets, &expected_prefix)
+                && let Some(target) = select_page_target(&targets, &expected_prefix)
             {
-                return Ok(path);
+                return Ok(target);
             }
         }
         let rem = remaining_or_timeout(deadline)?;
@@ -70,7 +74,7 @@ fn discover_page_ws_path(cdp_port: u16, deadline: Instant) -> Result<String, Sna
     }
 }
 
-fn select_page_ws_path(targets: &[Value], expected_prefix: &str) -> Option<String> {
+fn select_page_target(targets: &[Value], expected_prefix: &str) -> Option<(String, Option<String>)> {
     let mut fallback = None;
     for item in targets {
         if item.get("type").and_then(Value::as_str) != Some("page") {
@@ -89,23 +93,47 @@ fn select_page_ws_path(targets: &[Value], expected_prefix: &str) -> Option<Strin
         if !path.starts_with('/') {
             continue;
         }
+        let ctx_id = item
+            .get("browserContextId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if url == "about:blank" {
-            return Some(path.to_owned());
+            return Some((path.to_owned(), ctx_id));
         }
         if fallback.is_none() {
-            fallback = Some(path.to_owned());
+            fallback = Some((path.to_owned(), ctx_id));
         }
     }
     fallback
 }
 
+fn dismiss_js_dialog(
+    ws: &mut CdpSocket,
+    next_id: &mut u64,
+    deadline: Instant,
+) -> Result<(), SnapshotError> {
+    let id = *next_id;
+    *next_id += 1;
+    ws.send_json(
+        &json!({
+            "id": id,
+            "method": "Page.handleJavaScriptDialog",
+            "params": { "accept": false }
+        }),
+        deadline,
+    )
+}
+
 fn send_command_wait(
     ws: &mut CdpSocket,
-    id: u64,
+    next_id: &mut u64,
     method: &str,
     params: Value,
     deadline: Instant,
 ) -> Result<Value, SnapshotError> {
+    let id = *next_id;
+    *next_id += 1;
     ws.send_json(&json!({"id": id, "method": method, "params": params}), deadline)?;
     loop {
         let Some(raw) = ws.recv_text(deadline, deadline, false)? else {
@@ -119,6 +147,9 @@ fn send_command_wait(
                 return Err(SnapshotError::CaptureFailed);
             }
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+        }
+        if msg.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening") {
+            dismiss_js_dialog(ws, next_id, deadline)?;
         }
     }
 }
@@ -196,20 +227,40 @@ pub(crate) fn capture_via_cdp(
     proxy: &dyn ProxyErrorLookup,
     deadline: Instant,
 ) -> Result<SnapshotCapture, SnapshotError> {
-    let ws_path = discover_page_ws_path(cdp_port, deadline)?;
+    let (ws_path, browser_context_id) = discover_page_target(cdp_port, deadline)?;
     let mut ws = CdpSocket::connect(cdp_port, &ws_path, deadline)?;
+    let mut next_id = 1u64;
 
-    send_command_wait(&mut ws, 1, "Page.enable", json!({}), deadline)?;
-    send_command_wait(&mut ws, 2, "Network.enable", json!({}), deadline)?;
-    let initial_tree = send_command_wait(&mut ws, 3, "Page.getFrameTree", json!({}), deadline)?;
+    send_command_wait(&mut ws, &mut next_id, "Page.enable", json!({}), deadline)?;
+    send_command_wait(&mut ws, &mut next_id, "Network.enable", json!({}), deadline)?;
+    let mut dl_params = json!({ "behavior": "deny" });
+    if let Some(ref ctx_id) = browser_context_id {
+        dl_params["browserContextId"] = json!(ctx_id);
+    }
+    send_command_wait(
+        &mut ws,
+        &mut next_id,
+        "Browser.setDownloadBehavior",
+        dl_params,
+        deadline,
+    )?;
+    let initial_tree = send_command_wait(
+        &mut ws,
+        &mut next_id,
+        "Page.getFrameTree",
+        json!({}),
+        deadline,
+    )?;
     let mut main_frame_id = initial_tree["frameTree"]["frame"]["id"]
         .as_str()
         .unwrap_or("")
         .to_owned();
 
+    let nav_id = next_id;
+    next_id += 1;
     ws.send_json(
         &json!({
-            "id": 4,
+            "id": nav_id,
             "method": "Page.navigate",
             "params": { "url": target_url.as_str() }
         }),
@@ -250,7 +301,7 @@ pub(crate) fn capture_via_cdp(
             continue;
         };
 
-        if msg.get("id").and_then(Value::as_u64) == Some(4) {
+        if msg.get("id").and_then(Value::as_u64) == Some(nav_id) {
             nav_reply_received = true;
             if msg.get("error").is_some() {
                 return Err(SnapshotError::CaptureFailed);
@@ -320,7 +371,13 @@ pub(crate) fn capture_via_cdp(
                 if load_fired && params["frameId"].as_str() == Some(main_frame_id.as_str()) =>
             {
                 load_fired = false;
+                dom_content_at = None;
                 settle_until = None;
+                proxy_error = None;
+                net_error_text = None;
+            }
+            "Page.javascriptDialogOpening" => {
+                dismiss_js_dialog(&mut ws, &mut next_id, deadline)?;
             }
             "Page.domContentEventFired"
                 if (nav_reply_received || main_doc_request_id.is_some())
@@ -352,7 +409,13 @@ pub(crate) fn capture_via_cdp(
         return Err(map_cdp_nav_error(et, &main_doc_url, proxy));
     }
 
-    let final_tree = send_command_wait(&mut ws, 5, "Page.getFrameTree", json!({}), deadline)?;
+    let final_tree = send_command_wait(
+        &mut ws,
+        &mut next_id,
+        "Page.getFrameTree",
+        json!({}),
+        deadline,
+    )?;
     let frame_obj = &final_tree["frameTree"]["frame"];
     let frame_url = frame_obj["url"].as_str().unwrap_or("");
     let unreachable_url = frame_obj["unreachableUrl"].as_str().unwrap_or("");
@@ -387,7 +450,7 @@ pub(crate) fn capture_via_cdp(
     );
     let eval_res = send_command_wait(
         &mut ws,
-        6,
+        &mut next_id,
         "Runtime.evaluate",
         json!({
             "expression": eval_expr,

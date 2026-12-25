@@ -398,13 +398,14 @@ pub(crate) fn read_http_response<R: Read>(
             let mut resp = httparse::Response::new(&mut headers);
             match resp.parse(&head_buf) {
                 Ok(httparse::Status::Complete(end)) => {
+                    if total_header_bytes.saturating_add(end) > MAX_FETCH_HEADER_BYTES {
+                        return Err(FetchError::InvalidResponse);
+                    }
                     let status = resp.code.ok_or(FetchError::InvalidResponse)?;
                     if (100..200).contains(&status) && status != 101 {
                         interim_count += 1;
                         total_header_bytes = total_header_bytes.saturating_add(end);
-                        if interim_count > MAX_INTERIM_RESPONSES
-                            || total_header_bytes > MAX_FETCH_HEADER_BYTES
-                        {
+                        if interim_count > MAX_INTERIM_RESPONSES {
                             return Err(FetchError::InvalidResponse);
                         }
                         head_buf.drain(..end);

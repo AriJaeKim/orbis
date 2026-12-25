@@ -268,6 +268,9 @@ impl CdpSocket {
         overall_deadline: Instant,
         allow_idle_timeout: bool,
     ) -> Result<bool, SnapshotError> {
+        if allow_idle_timeout && Instant::now() >= first_byte_deadline {
+            return Ok(false);
+        }
         let mut filled = 0usize;
         while filled < dst.len() {
             if self.pending_pos < self.pending.len() {

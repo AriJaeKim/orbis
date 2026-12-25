@@ -297,7 +297,17 @@ fn accept_loop(listener: TcpListener, state: Arc<ProxyState>) {
                     handle_client(stream, conn_state);
                 });
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL_SLICE),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(ACCEPT_POLL_SLICE);
+            }
             Err(_) => break,
         }
     }

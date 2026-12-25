@@ -27,10 +27,7 @@ struct MockProxyLookup {
 
 impl MockProxyLookup {
     fn new(nonce: &'static str) -> Self {
-        Self {
-            nonce,
-            connect_errors: HashMap::new(),
-        }
+        Self { nonce, connect_errors: HashMap::new() }
     }
 
     fn with_connect_error(mut self, url: &str, kind: ProxyErrorKind) -> Self {
@@ -40,10 +37,7 @@ impl MockProxyLookup {
 }
 
 impl ProxyErrorLookup for MockProxyLookup {
-    fn error_nonce(&self) -> &str {
-        self.nonce
-    }
-
+    fn error_nonce(&self) -> &str { self.nonce }
     fn connect_error_for_url(&self, raw_url: &str) -> Option<ProxyErrorKind> {
         self.connect_errors.get(raw_url).copied()
     }
@@ -125,7 +119,10 @@ fn read_ws_client_text(stream: &mut TcpStream) -> Option<Value> {
     serde_json::from_slice(&data).ok()
 }
 
+#[derive(Default)]
 struct MockCdpScenario {
+    browser_context_id: Option<&'static str>,
+    deny_downloads_error: bool,
     nav_events: Vec<Value>,
     nav_error_text: Option<&'static str>,
     final_frame_url: &'static str,
@@ -135,7 +132,7 @@ struct MockCdpScenario {
     eval_truncated: bool,
 }
 
-fn spawn_mock_cdp_server(scenario: MockCdpScenario) -> (u16, thread::JoinHandle<()>) {
+fn spawn_mock_cdp_server(scenario: MockCdpScenario) -> (u16, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap();
     let cdp_port = port.port();
@@ -144,6 +141,15 @@ fn spawn_mock_cdp_server(scenario: MockCdpScenario) -> (u16, thread::JoinHandle<
         let (mut http_sock, _) = listener.accept().unwrap();
         let req = read_http_head(&mut http_sock);
         assert!(req.starts_with("GET /json/list HTTP/1.1"), "{req}");
+        let mut page_target = json!({
+            "id": "PAGE1",
+            "type": "page",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{cdp_port}/devtools/page/PAGE1")
+        });
+        if let Some(ctx_id) = scenario.browser_context_id {
+            page_target["browserContextId"] = json!(ctx_id);
+        }
         let targets = json!([
             {
                 "id": "BG1",
@@ -151,12 +157,7 @@ fn spawn_mock_cdp_server(scenario: MockCdpScenario) -> (u16, thread::JoinHandle<
                 "url": "chrome-extension://abc/bg.html",
                 "webSocketDebuggerUrl": format!("ws://127.0.0.1:{cdp_port}/devtools/page/BG1")
             },
-            {
-                "id": "PAGE1",
-                "type": "page",
-                "url": "about:blank",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{cdp_port}/devtools/page/PAGE1")
-            }
+            page_target
         ])
         .to_string();
         let resp = format!(
@@ -186,12 +187,22 @@ fn spawn_mock_cdp_server(scenario: MockCdpScenario) -> (u16, thread::JoinHandle<
         ws.write_all(upgrade_resp.as_bytes()).unwrap();
 
         let mut navigated = false;
+        let mut cmds = Vec::new();
         while let Some(msg) = read_ws_client_text(&mut ws) {
+            cmds.push(msg.clone());
             let id = msg["id"].as_u64().unwrap();
             let method = msg["method"].as_str().unwrap();
             match method {
-                "Page.enable" | "Network.enable" => {
+                "Page.enable" | "Network.enable" | "Page.handleJavaScriptDialog" => {
                     send_ws_server_text(&mut ws, &json!({"id": id, "result": {}}).to_string());
+                }
+                "Browser.setDownloadBehavior" => {
+                    let reply = if scenario.deny_downloads_error {
+                        json!({"id": id, "error": {"code": -32000, "message": "download deny failed"}})
+                    } else {
+                        json!({"id": id, "result": {}})
+                    };
+                    send_ws_server_text(&mut ws, &reply.to_string());
                 }
                 "Page.getFrameTree" => {
                     let frame = if !navigated {
@@ -250,6 +261,7 @@ fn spawn_mock_cdp_server(scenario: MockCdpScenario) -> (u16, thread::JoinHandle<
                 _ => break,
             }
         }
+        cmds
     });
     (cdp_port, handle)
 }
@@ -311,12 +323,10 @@ fn cdp_captures_exact_redirected_final_url_and_ignores_subresource_or_spoofed_er
                 }
             }),
         ],
-        nav_error_text: None,
         final_frame_url: "https://other.example/final?ref=1",
-        unreachable_url: None,
         eval_href: "https://other.example/final?ref=1",
         eval_html: "<html><head><title>Final</title></head><body>Hi</body></html>".into(),
-        eval_truncated: false,
+        ..Default::default()
     });
 
     let target = Url::parse("https://public.example/start").unwrap();
@@ -360,20 +370,12 @@ fn cdp_maps_proxy_timeout_proxy_403_tunnel_block_redirects_and_chrome_error() {
                 }
             }),
         ],
-        nav_error_text: None,
         final_frame_url: "http://slow.example/",
-        unreachable_url: None,
         eval_href: "http://slow.example/",
         eval_html: "<html><body>proxy_timeout</body></html>".into(),
-        eval_truncated: false,
+        ..Default::default()
     });
-    let err1 = capture_via_cdp(
-        p1,
-        &Url::parse("http://slow.example/").unwrap(),
-        &proxy,
-        Instant::now() + Duration::from_secs(5),
-    )
-    .unwrap_err();
+    let err1 = capture_via_cdp(p1, &Url::parse("http://slow.example/").unwrap(), &proxy, Instant::now() + Duration::from_secs(5)).unwrap_err();
     s1.join().unwrap();
     assert_eq!(err1, SnapshotError::Timeout);
 
@@ -396,56 +398,32 @@ fn cdp_maps_proxy_timeout_proxy_403_tunnel_block_redirects_and_chrome_error() {
         final_frame_url: "chrome-error://chromewebdata/",
         unreachable_url: Some("https://rebind.example/secret"),
         eval_href: "chrome-error://chromewebdata/",
-        eval_html: String::new(),
-        eval_truncated: false,
+        ..Default::default()
     });
-    let err2 = capture_via_cdp(
-        p2,
-        &Url::parse("https://public.example/go").unwrap(),
-        &proxy2,
-        Instant::now() + Duration::from_secs(5),
-    )
-    .unwrap_err();
+    let err2 = capture_via_cdp(p2, &Url::parse("https://public.example/go").unwrap(), &proxy2, Instant::now() + Duration::from_secs(5)).unwrap_err();
     s2.join().unwrap();
     assert_eq!(err2, SnapshotError::Blocked(UrlBlock::PrivateAddress));
 
     // 3. ERR_TOO_MANY_REDIRECTS -> SnapshotError::TooManyRedirects
     let (p3, s3) = spawn_mock_cdp_server(MockCdpScenario {
-        nav_events: vec![],
         nav_error_text: Some("net::ERR_TOO_MANY_REDIRECTS"),
         final_frame_url: "chrome-error://chromewebdata/",
         unreachable_url: Some("https://loop.example/"),
         eval_href: "chrome-error://chromewebdata/",
-        eval_html: String::new(),
-        eval_truncated: false,
+        ..Default::default()
     });
-    let err3 = capture_via_cdp(
-        p3,
-        &Url::parse("https://loop.example/").unwrap(),
-        &proxy,
-        Instant::now() + Duration::from_secs(5),
-    )
-    .unwrap_err();
+    let err3 = capture_via_cdp(p3, &Url::parse("https://loop.example/").unwrap(), &proxy, Instant::now() + Duration::from_secs(5)).unwrap_err();
     s3.join().unwrap();
     assert_eq!(err3, SnapshotError::TooManyRedirects);
 
     // 4. chrome-error:// without nav errorText still fails closed as CaptureFailed.
     let (p4, s4) = spawn_mock_cdp_server(MockCdpScenario {
-        nav_events: vec![],
-        nav_error_text: None,
         final_frame_url: "chrome-error://chromewebdata/",
-        unreachable_url: None,
         eval_href: "chrome-error://chromewebdata/",
         eval_html: "<html><body>This site can't be reached</body></html>".into(),
-        eval_truncated: false,
+        ..Default::default()
     });
-    let err4 = capture_via_cdp(
-        p4,
-        &Url::parse("https://down.example/").unwrap(),
-        &proxy,
-        Instant::now() + Duration::from_secs(5),
-    )
-    .unwrap_err();
+    let err4 = capture_via_cdp(p4, &Url::parse("https://down.example/").unwrap(), &proxy, Instant::now() + Duration::from_secs(5)).unwrap_err();
     s4.join().unwrap();
     assert_eq!(err4, SnapshotError::CaptureFailed);
 }
@@ -455,13 +433,10 @@ fn cdp_bounds_oversized_dom_to_2_mib() {
     let proxy = MockProxyLookup::new("n-big");
     let big_html = format!("<html><body>{}</body></html>", "a".repeat(MAX_SNAPSHOT_DOM_BYTES + 128));
     let (port, server) = spawn_mock_cdp_server(MockCdpScenario {
-        nav_events: vec![],
-        nav_error_text: None,
         final_frame_url: "https://big.example/",
-        unreachable_url: None,
         eval_href: "https://big.example/",
         eval_html: big_html,
-        eval_truncated: false,
+        ..Default::default()
     });
     let cap = capture_via_cdp(
         port,
@@ -473,4 +448,37 @@ fn cdp_bounds_oversized_dom_to_2_mib() {
     server.join().unwrap();
     assert_eq!(cap.dom_html.len(), MAX_SNAPSHOT_DOM_BYTES);
     assert!(cap.truncated);
+}
+
+#[test]
+fn cdp_denies_downloads_before_navigate_and_fails_closed_on_error() {
+    let proxy = MockProxyLookup::new("n-dl");
+    let (p1, s1) = spawn_mock_cdp_server(MockCdpScenario {
+        browser_context_id: Some("CTX-INC-1"),
+        final_frame_url: "https://safe.example/",
+        eval_href: "https://safe.example/",
+        eval_html: "<html><body>ok</body></html>".into(),
+        ..Default::default()
+    });
+    capture_via_cdp(p1, &Url::parse("https://safe.example/").unwrap(), &proxy, Instant::now() + Duration::from_secs(5))
+        .expect("capture succeeds when download deny acknowledged");
+    let cmds1 = s1.join().unwrap();
+    let dl_idx = cmds1.iter().position(|c| c["method"] == "Browser.setDownloadBehavior").expect("download deny sent");
+    let nav_idx = cmds1.iter().position(|c| c["method"] == "Page.navigate").expect("navigate sent");
+    assert!(dl_idx < nav_idx, "download deny must precede navigate");
+    assert_eq!(cmds1[dl_idx]["params"]["behavior"], "deny");
+    assert_eq!(cmds1[dl_idx]["params"]["browserContextId"], "CTX-INC-1");
+
+    let (p2, s2) = spawn_mock_cdp_server(MockCdpScenario {
+        deny_downloads_error: true,
+        final_frame_url: "https://safe.example/",
+        eval_href: "https://safe.example/",
+        eval_html: "<html><body>ok</body></html>".into(),
+        ..Default::default()
+    });
+    let err = capture_via_cdp(p2, &Url::parse("https://safe.example/").unwrap(), &proxy, Instant::now() + Duration::from_secs(5))
+        .unwrap_err();
+    let cmds2 = s2.join().unwrap();
+    assert_eq!(err, SnapshotError::CaptureFailed);
+    assert!(!cmds2.iter().any(|c| c["method"] == "Page.navigate"), "must not navigate when download deny fails");
 }
