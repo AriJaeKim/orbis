@@ -351,7 +351,7 @@ where
             } else {
                 web_host
             };
-            web_host.with_dynamic_rag(Arc::clone(&dynamic_rag_stage))
+            web_host.with_dynamic_rag(Arc::clone(&dynamic_rag_stage)).with_trace_history(dir)
         };
         if web_host_config.is_none() && shared_prompt_executor.is_some() {
             schedule_web = Some(configure(WebHostConfig::default()));
@@ -559,7 +559,7 @@ where
         if let Some(server) = &http {
             // Live subagent cards refresh on these events. Polling stays as the fallback.
             sessions.subscribe(Arc::new(crate::delegate_events::DelegateEventSink::new(
-                server.event_bus().clone(),
+                server.event_bus().clone(), dir,
             )));
             server.attach_schedule_routes(&schedule_routes, sessions.clone(), schedule_web);
         }

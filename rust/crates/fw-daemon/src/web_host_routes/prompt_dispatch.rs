@@ -451,6 +451,9 @@ pub(super) fn dispatch(
     }
     let started = Instant::now();
     let prompt_id = resolved.prompt_id.clone();
+    if let Some((store, id)) = trace_store.zip(prompt_id.as_deref()) {
+        store.bind_thread(id, turn.active.as_ref().map(|active| active.id.as_str()));
+    }
     let _live = cli_prompt_runner::live::Scope::enter(
         config.filter(|cfg| !cfg.scheduled_turn),
         turn.active.as_ref().map(|active| active.id.clone()),

@@ -185,6 +185,7 @@ impl LoopbackServer {
         let policy = self.auto_policy.clone();
         let telemetry = self.resource_telemetry.clone();
         let events = self.events.clone();
+        let history = self.web_host.prompt_trace_store.history().cloned();
         let live = self.live_services.clone();
         let worker = std::thread::Builder::new()
             .name("fw-peer-dispatch".into())
@@ -199,7 +200,7 @@ impl LoopbackServer {
                     };
                     let result = peer_dispatch::local(input, svc, &Snapshot { status: &status, providers: &providers },
                         &store, policy.as_ref(), balance, route)?;
-                    crate::delegate_events::publish_created(&events, &result);
+                    crate::delegate_events::publish_created(&events, history.as_ref(), &result);
                     Ok(result)
                 });
                 if (200..300).contains(&response.status)

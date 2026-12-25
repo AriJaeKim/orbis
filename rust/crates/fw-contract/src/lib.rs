@@ -24,6 +24,7 @@ pub mod thread_bookmark;
 pub mod thread_lifecycle;
 pub mod thread_profile;
 pub mod tool_profile;
+pub mod trace_history;
 pub mod turn_events;
 pub mod turn_settlement;
 pub mod work;

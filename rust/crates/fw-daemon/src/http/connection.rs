@@ -689,7 +689,11 @@ impl LoopbackServer {
                         }, prompt_sessions, snap, head.fw_run_id.map(str::to_owned));
                     }
                     Ok(DelegatePlacement::Local(response)) | Err(response) => {
-                        crate::delegate_events::publish_created(&self.events, &response);
+                        crate::delegate_events::publish_created(
+                            &self.events,
+                            self.web_host.prompt_trace_store.history(),
+                            &response,
+                        );
                         if (200..300).contains(&response.status)
                             && let Some(live) = self.live_services.as_ref()
                         {
