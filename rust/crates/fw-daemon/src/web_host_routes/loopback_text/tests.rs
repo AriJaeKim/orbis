@@ -548,3 +548,45 @@ fn rejected_loopback_launch_leaves_terminal_delivery_to_cancellation() {
     assert_eq!(svc.cancel_delegate("child", None, Utc::now()).unwrap().state, DelegateState::Cancelled);
     assert_eq!(svc.wakeup_events().len(), 1);
 }
+
+#[test]
+fn distinct_loopback_threads_do_not_share_a_generation_nonce() {
+    let endpoint = &default_loopback_prompt_endpoints()[0];
+    let req_a = ResolvedPromptRequest {
+        prompt: "Thread A opening question".into(),
+        prompt_id: Some("thr-a-1".into()),
+        ..request()
+    };
+    let req_b = ResolvedPromptRequest {
+        prompt: "Thread B opening question".into(),
+        prompt_id: Some("thr-b-1".into()),
+        ..request()
+    };
+    let (chat_a, local_a) = packet(&req_a, endpoint).unwrap();
+    let (chat_b, local_b) = packet(&req_b, endpoint).unwrap();
+    assert!(local_a && local_b);
+    assert_ne!(
+        chat_a.prompt_window, chat_b.prompt_window,
+        "distinct loopback threads must have distinct prompt_window keys"
+    );
+    assert_ne!(
+        chat_a.messages[0].content, chat_b.messages[0].content,
+        "distinct loopback threads must never share a generation spotlighting nonce"
+    );
+
+    // Follow-up turn on Thread A reuses Thread A's exact generation nonce.
+    let req_a2 = ResolvedPromptRequest {
+        prompt: "Thread A follow-up".into(),
+        prompt_id: Some("thr-a-2".into()),
+        history: vec![
+            ChatMessage::user("Thread A opening question"),
+            ChatMessage::assistant("Thread A reply"),
+        ],
+        ..request()
+    };
+    let (chat_a2, _) = packet(&req_a2, endpoint).unwrap();
+    assert_eq!(
+        chat_a.messages[0].content, chat_a2.messages[0].content,
+        "consecutive turns on the same loopback thread must preserve messages[0]"
+    );
+}

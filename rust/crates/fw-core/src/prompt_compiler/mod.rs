@@ -242,7 +242,7 @@ impl PromptCompiler {
 
     /// Compile `input` into 5 deterministic, secret-scrubbed, budget-enforced bands.
     pub fn compile(&self, input: &PromptCompilerInput) -> CompiledPrompt {
-        let band0 = self.compile_band0(input);
+        let (band0, sys_piece_text, tools_piece_json) = self.compile_band0(input);
         let band1 = self.compile_band1(input);
         let band2 = self.compile_band2(input);
         let band3 = self.compile_band3(input);
@@ -261,6 +261,25 @@ impl PromptCompiler {
                 }
                 rendered.push_str(&band.text);
             }
+            if band.band == BandKind::StaticCore && !tools_piece_json.is_empty() {
+                // Split Band 0 into distinct System and Tools snapshot pieces without double-counting tokens.
+                let tool_tokens =
+                    estimate_tokens(&tools_piece_json, ContentClass::JsonSchema).min(band.tokens);
+                let sys_tokens = band.tokens.saturating_sub(tool_tokens);
+                pieces.push(PromptPiece::new(
+                    PieceKind::System,
+                    "system",
+                    &sys_piece_text,
+                    u64::from(sys_tokens),
+                ));
+                pieces.push(PromptPiece::new(
+                    PieceKind::Tools,
+                    "tools",
+                    &tools_piece_json,
+                    u64::from(tool_tokens),
+                ));
+                continue;
+            }
             let role = match band.band {
                 BandKind::StaticCore | BandKind::FrozenContext | BandKind::SemiStableContext => {
                     "system"
@@ -274,15 +293,6 @@ impl PromptCompiler {
                 &band.text,
                 u64::from(band.tokens),
             ));
-        }
-
-        if !input.tool_schemas.is_empty() {
-            let tools_json = render_canonical_tools(&input.tool_schemas);
-            let tool_tokens = u64::from(estimate_tokens(&tools_json, ContentClass::JsonSchema));
-            pieces.insert(
-                1,
-                PromptPiece::new(PieceKind::Tools, "tools", &tools_json, tool_tokens),
-            );
         }
 
         let snapshot = PromptSnapshot::new(&input.provider, &input.model, pieces);
@@ -339,30 +349,34 @@ impl PromptCompiler {
         }
     }
 
-    fn compile_band0(&self, input: &PromptCompilerInput) -> CompiledBand {
+    fn compile_band0(&self, input: &PromptCompilerInput) -> (CompiledBand, String, String) {
         let mut parts = Vec::new();
         let sys = scrub_for_export(input.system_core.trim(), None);
         if !sys.is_empty() {
-            parts.push(sys);
+            parts.push(sys.clone());
         }
-        if !input.tool_schemas.is_empty() {
-            let tools_json = render_canonical_tools(&input.tool_schemas);
-            parts.push(format!("Tools: {tools_json}"));
-        }
+        let tools_json = if input.tool_schemas.is_empty() {
+            String::new()
+        } else {
+            let rendered_tools = render_canonical_tools(&input.tool_schemas);
+            parts.push(format!("Tools: {rendered_tools}"));
+            rendered_tools
+        };
         let raw = parts.join("\n");
-        let class = if input.tool_schemas.is_empty() {
+        let class = if tools_json.is_empty() {
             ContentClass::Prose
         } else {
             ContentClass::JsonSchema
         };
-        finalize_band(
+        let band = finalize_band(
             BandKind::StaticCore,
             raw,
             self.budgets.static_core,
             class,
             0,
             None,
-        )
+        );
+        (band, sys, tools_json)
     }
 
     fn compile_band1(&self, input: &PromptCompilerInput) -> CompiledBand {

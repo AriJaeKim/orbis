@@ -211,3 +211,65 @@ fn blocked_tools_are_hidden_from_read_only_and_supervised_sessions() {
         assert!(research.iter().any(|listed| listed == tool), "{tool}");
     }
 }
+
+#[test]
+fn deferred_proxy_tool_call_refuses_mutating_tools_for_read_only_supervised_and_auto() {
+    let fixture = FullCatalog::new();
+    let proxy = "tool_call";
+    let hidden = "worktree_remove";
+    let read_tool = "worktree_list";
+    for mode in ["read_only", "supervised", "auto"] {
+        let mut config = ServerConfig::new(fixture.0.clone());
+        config.collab_file = Some(fixture.collab());
+        config.pinned_agent = Some("N".into());
+        config.tool_profile = ToolProfile::Implementation;
+        config.permission_mode = Some(mode.to_owned());
+        let mut server = McpServer::new(config);
+
+        let blocked = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": proxy,
+                    "arguments": { "name": hidden, "arguments": { "id": "main" } }
+                }
+            }))
+            .unwrap();
+        if mode == "auto" {
+            assert_eq!(blocked["result"]["isError"], json!(true), "{mode}: {blocked}");
+            assert_eq!(
+                blocked["result"]["structuredContent"]["reason"],
+                "tool_requires_full_access",
+                "{mode}: {blocked}"
+            );
+        } else {
+            assert_eq!(
+                blocked["error"]["code"],
+                json!(crate::protocol::ERR_INVALID_PARAMS),
+                "{mode}: {blocked}"
+            );
+            assert_eq!(blocked["error"]["message"], "unknown tool", "{mode}: {blocked}");
+        }
+
+        // Read-only tool remains callable through tool_call in all three modes.
+        let allowed = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": proxy,
+                    "arguments": { "name": read_tool, "arguments": {} }
+                }
+            }))
+            .unwrap();
+        assert!(allowed.get("error").is_none(), "{mode}: {allowed}");
+        assert_ne!(
+            allowed["result"]["structuredContent"]["reason"],
+            "tool_requires_full_access",
+            "{mode}: {allowed}"
+        );
+    }
+}

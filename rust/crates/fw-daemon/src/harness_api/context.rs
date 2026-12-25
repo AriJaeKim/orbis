@@ -23,20 +23,27 @@ mod policy;
 pub(crate) use policy::resolve_model_policy;
 pub(super) use policy::resolve_policy;
 
-/// Reserve the immutable system prefix before selecting or compacting history.
+pub(super) struct ThreadSystemContext {
+    pub system: Option<String>,
+    pub volatile_tail: String,
+}
+
+/// Reserve the immutable system prefix (Bands 0–1) and collect turn-volatile context
+/// (`git HEAD`/`branch`, `routine` prefs, `observation_digest`) for the final user turn.
 pub(super) fn thread_system(
     service: &HarnessService,
     thread: &ThreadRecord,
     input: &PromptBody,
     budget: usize,
-) -> Result<Option<String>, Response> {
+) -> Result<ThreadSystemContext, Response> {
     let mut system = input.system.clone().unwrap_or_default();
     crate::prompt_budget_report::ground(&mut system, &thread.id, thread.project_id.as_deref());
-    let core = crate::frozen_context::Core::load(
+    let mut core = crate::frozen_context::Core::load(
         service.frozen_context.as_ref(),
         thread.project_id.as_deref(),
     )
     .map_err(|code| error(413, code))?;
+    let obs_tail = core.take_observation_tail().unwrap_or_default();
     if let Some(prefix) = core.freeze(
         Some(&thread.id),
         crate::frozen_context::generation(thread),
@@ -48,19 +55,35 @@ pub(super) fn thread_system(
         }
         system.insert_str(0, &prefix);
     }
+    let mut volatile_tail = String::new();
     if let Some(store) = service.frozen_context.as_ref() {
         let project = thread.project_id.as_deref();
         let prefs = crate::project_memory::Store::new(&store.source.0)
             .preferences(project, Some(&thread.id));
-        // Only the stable context header joins `system` (Bands 0–1); volatile git/prefs stay out.
-        let stable_header = crate::prompt_budget_report::packet(store, project, &system, &prefs)
-            .map_err(|code| error(413, code))?;
-        if system.len() + stable_header.len() + input.prompt.len() > budget {
+        let split = crate::prompt_budget_report::packet_split(
+            store, project, &system, &prefs, &obs_tail,
+        )
+        .map_err(|code| error(413, code))?;
+        if system.len()
+            + split.stable_header.len()
+            + split.volatile_tail.len()
+            + input.prompt.len()
+            > budget
+        {
             return Err(error(400, "protected_context_too_large"));
         }
-        system.insert_str(0, &stable_header);
+        system.insert_str(0, &split.stable_header);
+        volatile_tail = split.volatile_tail;
+    } else if !obs_tail.is_empty() {
+        if system.len() + obs_tail.len() + input.prompt.len() > budget {
+            return Err(error(400, "protected_context_too_large"));
+        }
+        volatile_tail = obs_tail;
     }
-    Ok((!system.is_empty()).then_some(system))
+    Ok(ThreadSystemContext {
+        system: (!system.is_empty()).then_some(system),
+        volatile_tail,
+    })
 }
 
 /// Assemble bounded chronological `user`/`assistant` context from one persisted thread.
@@ -535,4 +558,178 @@ fn retained_before_clear(
 
 fn pinned(m: &crate::threads::ThreadMessage) -> bool {
     m.metadata.as_ref().is_some_and(|meta| meta["pinned"] == true || meta["protected"] == true)
+}
+
+#[cfg(test)]
+mod volatile_tail_tests {
+    use super::*;
+    use crate::memory_files::{MemoryFileStore, MemorySlot};
+    use crate::native_harness::{
+        ChatTransport, ChatTransportRequest, ChatTransportResponse, MapSecretProvider,
+        NativeHarnessError, NativeHarnessRunner,
+    };
+    use crate::project_memory::routine::Capture;
+    use crate::runner::{SessionService, StubAgentRunner};
+    use crate::threads::NewThread;
+    use crate::workspace_routes::WorkspaceRoots;
+    use std::process::Command;
+
+    struct DummyTransport;
+    impl ChatTransport for DummyTransport {
+        fn post_chat_completions(
+            &self,
+            _: &ChatTransportRequest,
+        ) -> Result<ChatTransportResponse, NativeHarnessError> {
+            Err(NativeHarnessError::InvalidConfig("unused".into()))
+        }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn harness_thread_delivers_routine_git_and_observation_in_volatile_tail_with_frozen_bands_0_1() {
+        let dir = crate::storage::tests::temp_root("harness-volatile-tail");
+        // Windows temp dir lives under AppData, which personal_rag intentionally excludes.
+        let repo_guard = CleanupDir(std::env::current_dir().unwrap().join(format!(
+            ".harness-volatile-tail-{}",
+            crate::storage::nonce().unwrap()
+        )));
+        std::fs::create_dir_all(&repo_guard.0).unwrap();
+        let repo = repo_guard.0.clone();
+        git(&repo, &["init", "-b", "branch-alpha"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let mut reg = WorkspaceRoots::new();
+        reg.insert("demo-ws", repo.clone());
+        std::fs::write(
+            dir.join("projects.json"),
+            serde_json::json!([{
+                "id": "demo",
+                "name": "Demo",
+                "workspace": "demo-ws",
+                "rules": [{"enabled": true, "text": "Keep Bands 0-1 frozen"}]
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let frozen = crate::frozen_context::Store::new(crate::project_rules::Source(dir.clone(), reg));
+        assert!(frozen.source.lookup(Some("demo"), None).is_some(), "project lookup failed");
+        assert!(crate::context_packet::visible(&dir, &repo), "repo not visible");
+        assert!(
+            crate::workspace_routes::run_git_bounded(&repo, &["branch", "--show-current"]).is_some(),
+            "run_git_bounded failed"
+        );
+        let mem_files = MemoryFileStore::new(&dir);
+        let slot = MemorySlot::ProjectShared { project_id: "demo".into() };
+        let threads = ThreadStore::open(&dir).unwrap();
+        let thread = threads
+            .create_thread(
+                NewThread {
+                    id: Some("thr-harness-kv".into()),
+                    title: "KV".into(),
+                    provider: "bonsai".into(),
+                    model: "m".into(),
+                    project_id: Some("demo".into()),
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let sessions = SessionService::new(threads, Arc::new(StubAgentRunner::new()));
+        let cfg = HarnessConfig::from_config(&serde_json::json!({
+            "native_harness": {
+                "enabled": true,
+                "targets": {"local": {"kind": "ollama_local", "base_url": "http://127.0.0.1:11434", "model": "m"}}
+            }
+        }))
+        .unwrap();
+        let service = HarnessService::new(
+            cfg,
+            NativeHarnessRunner::new(Arc::new(DummyTransport), Arc::new(MapSecretProvider::new())),
+        )
+        .with_frozen_context(frozen.clone());
+
+        let run_turn = |pref_cmd: &str, obs_text: &str| {
+            Capture::parse(Some(&dir), pref_cmd, Some("demo"), Some(&thread.id))
+                .unwrap()
+                .save(1_000, None)
+                .unwrap();
+            let prev = mem_files.get(&slot).unwrap();
+            let doc = format!(
+                "<!-- orbis:frozen-context:v1 -->\n{}\n<!-- /orbis:frozen-context -->",
+                serde_json::json!({"project_id":"demo","architecture_summary":"Arch v1","observation_digest":obs_text})
+            );
+            mem_files.save(&slot, &doc, prev.sha256.as_deref(), !prev.exists, 1).unwrap();
+            let body = serde_json::json!({
+                "target": "local",
+                "model": "m",
+                "thread_id": thread.id,
+                "prompt": format!("User turn{}\nretrieved excerpt", crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN)
+            });
+            let prepared = service
+                .prepare_with_sessions(&serde_json::to_vec(&body).unwrap(), Some(&sessions))
+                .unwrap();
+            let budget = crate::prompt_budget_report::budget(Some(&frozen), Some(&thread));
+            (prepared.request.messages, budget)
+        };
+
+        let (msgs1, budget1) = run_turn("For this project, I prefer concise answers.", "obs digest 1");
+
+        // Advance git HEAD and switch branch + mutate prefs + mutate observation_digest.
+        git(&repo, &["checkout", "-b", "branch-beta"]);
+        std::fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-m", "second"]);
+        let (msgs2, budget2) = run_turn("For this project, I prefer bullet points.", "obs digest 2");
+
+        // Bands 0-1 (system message) stay 100% byte-identical across git/pref/obs mutations.
+        assert_eq!(msgs1[0].role, ChatRole::System);
+        assert_eq!(msgs1[0].content.as_bytes(), msgs2[0].content.as_bytes());
+        assert!(!msgs1[0].content.contains("branch-alpha") && !msgs1[0].content.contains("obs digest 1"));
+
+        // Volatile tail reaches the final user message BEFORE RAG_TAIL_MARKER_BEGIN on both turns.
+        let user1 = &msgs1.last().unwrap().content;
+        let user2 = &msgs2.last().unwrap().content;
+        for (user, branch, pref, obs) in [
+            (user1, "branch-alpha", "concise answers", "obs digest 1"),
+            (user2, "branch-beta", "bullet points", "obs digest 2"),
+        ] {
+            let rag_at = user
+                .find(crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN)
+                .unwrap_or_else(|| panic!("missing rag marker in: {user}"));
+            let branch_at = user
+                .find(branch)
+                .unwrap_or_else(|| panic!("missing branch `{branch}` in: {user}"));
+            let pref_at = user
+                .find(pref)
+                .unwrap_or_else(|| panic!("missing pref `{pref}` in: {user}"));
+            let obs_at = user
+                .find(obs)
+                .unwrap_or_else(|| panic!("missing obs `{obs}` in: {user}"));
+            assert!(branch_at < rag_at, "{user}");
+            assert!(pref_at < rag_at, "{user}");
+            assert!(obs_at < rag_at, "{user}");
+        }
+        assert!(budget1["sections"]["volatile"]["bytes"].as_u64().unwrap() > 0);
+        assert!(budget2["sections"]["volatile"]["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(budget1["sections"]["stable"]["bytes"], budget2["sections"]["stable"]["bytes"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

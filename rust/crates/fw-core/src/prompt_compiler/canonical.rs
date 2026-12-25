@@ -19,8 +19,9 @@ pub enum ContentClass {
     Mixed,
 }
 
-/// Recursively sort every JSON object's keys lexicographically (RFC 8785 key order)
-/// so serializer insertion order can never jitter KV-cache prefix bytes.
+/// Recursively sort every JSON object's keys in deterministic UTF-8 lexicographic order
+/// (not strict RFC 8785 UTF-16 code-unit / ES6 number canonicalization) so serializer
+/// insertion order can never jitter KV-cache prefix bytes.
 pub fn canonicalize_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {

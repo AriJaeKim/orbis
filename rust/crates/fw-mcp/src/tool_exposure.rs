@@ -322,9 +322,13 @@ fn rank_tools<'a>(
         .collect()
 }
 
-/// Serialized size of `{"tools": [...]}`; unserializable values count as unbounded.
+/// JSON-string-escaped wire size of `{"tools": [...]}` inside the MCP `content[0].text` field.
+/// Budgeting on the escaped size prevents `protocol.rs` from overflowing `INLINE_TOOL_FRAME_BYTES`
+/// and stripping schemas down to bare names when tool schemas contain heavy JSON quoting.
 fn payload_bytes(tools: &[Value]) -> usize {
-    serde_json::to_string(&json!({ "tools": tools })).map_or(usize::MAX, |s| s.len())
+    serde_json::to_string(&json!({ "tools": tools }))
+        .and_then(|inner| serde_json::to_string(&Value::String(inner)))
+        .map_or(usize::MAX, |escaped| escaped.len())
 }
 
 /// Per-session loaded-tool state plus search.
@@ -660,6 +664,18 @@ mod tests {
         let out = exposure.search("s", "big", ToolExposureMode::DeferredProxy, &tools);
         let rendered: Vec<Value> = out.tools.iter().map(ListedTool::to_json).collect();
         assert!(payload_bytes(&rendered) <= MAX_PROXY_SCHEMA_BYTES);
+        // Verify even heavily quoted schemas stay under the 10 KB inline JSON-RPC frame cap.
+        let inner = serde_json::to_string(&json!({ "tools": rendered })).unwrap();
+        let wrapped = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{ "type": "text", "text": inner }],
+                "isError": false
+            }
+        }))
+        .unwrap();
+        assert!(wrapped.len() < 10_000, "escaped frame {} B must stay < 10_000 B", wrapped.len());
         assert!(!out.tools.is_empty());
         assert!(out.tools[0].input_schema.is_some());
         assert!(out.tools.iter().any(|t| t.input_schema.is_none()));
@@ -709,20 +725,11 @@ mod tests {
         let mut exposure = ToolExposure::new();
         let tools = catalog();
         for i in 0..MAX_SESSIONS + 3 {
-            exposure.search(
-                &format!("s{i}"),
-                "usage",
-                ToolExposureMode::Deferred,
-                &tools,
-            );
+            exposure.search(&format!("s{i}"), "usage", ToolExposureMode::Deferred, &tools);
         }
         assert_eq!(exposure.loaded.len(), MAX_SESSIONS);
         assert!(!exposure.is_listed("s0", "usage_status", ToolExposureMode::Deferred));
-        assert!(exposure.is_listed(
-            &format!("s{}", MAX_SESSIONS + 2),
-            "usage_status",
-            ToolExposureMode::Deferred
-        ));
+        assert!(exposure.is_listed(&format!("s{}", MAX_SESSIONS + 2), "usage_status", ToolExposureMode::Deferred));
     }
 
     #[test]
@@ -731,12 +738,7 @@ mod tests {
         let tools = catalog();
         exposure.search("old", "usage", ToolExposureMode::Deferred, &tools);
         for i in 0..MAX_SESSIONS - 1 {
-            exposure.search(
-                &format!("s{i}"),
-                "usage",
-                ToolExposureMode::Deferred,
-                &tools,
-            );
+            exposure.search(&format!("s{i}"), "usage", ToolExposureMode::Deferred, &tools);
         }
         exposure.search("old", "delegate", ToolExposureMode::Deferred, &tools);
         exposure.search("extra", "usage", ToolExposureMode::Deferred, &tools);

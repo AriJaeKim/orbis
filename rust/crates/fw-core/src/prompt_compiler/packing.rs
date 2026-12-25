@@ -5,8 +5,6 @@ use crate::prompt_compiler::canonical::{ContentClass, estimate_tokens};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Granularity in tokens for exact 0-1 DP knapsack packing when candidate count is small.
-const KNAPSACK_GRANULARITY_TOKENS: u32 = 16;
 /// Maximum candidates for exact DP knapsack before falling back to density-greedy.
 const MAX_DP_ITEMS: usize = 64;
 /// Maximum quantized capacity slots for exact DP knapsack.
@@ -97,13 +95,18 @@ pub fn pack_items(
     }
 
     let cap_items = max_items.unwrap_or(deduped.len());
-    let slots = (budget_tokens / KNAPSACK_GRANULARITY_TOKENS) as usize;
-    let selected_indices = if deduped.len() <= MAX_DP_ITEMS
-        && slots > 0
-        && slots <= MAX_DP_SLOTS
-        && cap_items >= deduped.len()
-    {
-        select_knapsack(&deduped, budget_tokens, slots)
+    let selected_indices = if deduped.len() <= MAX_DP_ITEMS && cap_items >= deduped.len() {
+        let granularity = if budget_tokens <= MAX_DP_SLOTS as u32 {
+            1
+        } else {
+            budget_tokens.div_ceil(MAX_DP_SLOTS as u32).max(1)
+        };
+        let slots = (budget_tokens / granularity) as usize;
+        if slots > 0 && slots <= MAX_DP_SLOTS {
+            select_knapsack(&deduped, budget_tokens, granularity, slots)
+        } else {
+            select_greedy(&deduped, budget_tokens, cap_items)
+        }
     } else {
         select_greedy(&deduped, budget_tokens, cap_items)
     };
@@ -138,13 +141,18 @@ pub fn pack_items(
     }
 }
 
-fn select_knapsack(items: &[(PackItem, u32)], budget_tokens: u32, slots: usize) -> Vec<usize> {
+fn select_knapsack(
+    items: &[(PackItem, u32)],
+    budget_tokens: u32,
+    granularity: u32,
+    slots: usize,
+) -> Vec<usize> {
     let n = items.len();
     let mut dp = vec![vec![0.0f64; slots + 1]; n + 1];
     let mut take = vec![vec![false; slots + 1]; n + 1];
 
     for i in 0..n {
-        let weight = items[i].1.div_ceil(KNAPSACK_GRANULARITY_TOKENS).max(1) as usize;
+        let weight = items[i].1.div_ceil(granularity).max(1) as usize;
         let val = items[i].0.score.max(0.001);
         for w in 0..=slots {
             dp[i + 1][w] = dp[i][w];
@@ -159,17 +167,39 @@ fn select_knapsack(items: &[(PackItem, u32)], budget_tokens: u32, slots: usize) 
     }
 
     let mut chosen = Vec::new();
+    let mut chosen_mask = vec![false; n];
     let mut w = slots;
     let mut exact_used = 0u32;
     for i in (0..n).rev() {
         if take[i + 1][w] && exact_used.saturating_add(items[i].1) <= budget_tokens {
             chosen.push(i);
+            chosen_mask[i] = true;
             exact_used = exact_used.saturating_add(items[i].1);
-            let weight = items[i].1.div_ceil(KNAPSACK_GRANULARITY_TOKENS).max(1) as usize;
+            let weight = items[i].1.div_ceil(granularity).max(1) as usize;
             w = w.saturating_sub(weight);
         }
     }
     chosen.reverse();
+
+    // Exact residual fill: if quantization left unused token budget, deterministically pack
+    // any remaining highest-density items that strictly fit within `budget_tokens`.
+    if exact_used < budget_tokens {
+        let mut rest: Vec<usize> = (0..n).filter(|&i| !chosen_mask[i]).collect();
+        rest.sort_by(|&a, &b| {
+            let da = items[a].0.score / (items[a].1 as f64);
+            let db = items[b].0.score / (items[b].1 as f64);
+            db.total_cmp(&da)
+                .then_with(|| items[b].0.score.total_cmp(&items[a].0.score))
+                .then_with(|| items[a].0.stable_key.cmp(&items[b].0.stable_key))
+        });
+        for idx in rest {
+            if exact_used.saturating_add(items[idx].1) <= budget_tokens {
+                exact_used = exact_used.saturating_add(items[idx].1);
+                chosen.push(idx);
+            }
+        }
+        chosen.sort_unstable();
+    }
     chosen
 }
 
@@ -279,7 +309,8 @@ pub fn prune_history_hysteresis(
     let kept_turns: Vec<HistoryTurn> = turns
         .iter()
         .enumerate()
-        .filter_map(|(i, turn)| keep[i].then(|| turn.clone()))
+        .filter(|(i, _)| keep[*i])
+        .map(|(_, turn)| turn.clone())
         .collect();
 
     PrunedHistory {

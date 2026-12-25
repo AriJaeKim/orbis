@@ -187,7 +187,7 @@ impl Core {
         text_only: bool,
     ) {
         if let Some(obs) = self.take_observation_tail() {
-            request.prompt.push_str(&obs);
+            crate::web_host_routes::routine::insert_before_rag_tail(&mut request.prompt, &obs);
         }
         if let Some(prefix) = self.freeze(
             thread,

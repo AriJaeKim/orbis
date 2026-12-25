@@ -248,3 +248,41 @@ fn band_0_or_1_mutation_emits_cache_break_warning_and_redacts_secrets() {
             .any(|w| w.band == BandKind::FrozenContext && w.reason == "frozen_context_mutated")
     );
 }
+
+#[test]
+fn knapsack_exact_fit_does_not_drop_items_under_small_budgets_and_snapshot_avoids_double_count() {
+    use fw_core::prompt_compiler::canonical::ContentClass;
+    use fw_core::prompt_compiler::packing::{EmitOrder, pack_items};
+
+    // An item costing 17 tokens must never be dropped under a 20-token budget.
+    let mut item = PackItem::new("item-17", "exact fit candidate", 5.0);
+    item.tokens = Some(17);
+    let packed = pack_items(&[item], 20, None, ContentClass::Prose, EmitOrder::StableKeyAsc);
+    assert_eq!(packed.items.len(), 1);
+    assert_eq!(packed.used_tokens, 17);
+    assert_eq!(packed.dropped_count, 0);
+
+    // Large quantized budget (> 256) with residual exact fill still packs an item that fits.
+    let mut big_a = PackItem::new("a", "first", 10.0);
+    big_a.tokens = Some(260);
+    let mut big_b = PackItem::new("b", "second", 4.0);
+    big_b.tokens = Some(40);
+    let packed_large = pack_items(
+        &[big_a, big_b],
+        300,
+        None,
+        ContentClass::Prose,
+        EmitOrder::StableKeyAsc,
+    );
+    assert_eq!(packed_large.items.len(), 2);
+    assert_eq!(packed_large.used_tokens, 300);
+
+    // PromptSnapshot splits System and Tools without double-counting Band 0 tokens.
+    let compiler = PromptCompiler::for_profile(CompilerProfile::Orchestrator);
+    let compiled = compiler.compile(&base_input());
+    assert_eq!(compiled.snapshot.pieces().len(), 6);
+    assert_eq!(
+        compiled.bands.iter().map(|b| b.tokens).sum::<u32>(),
+        compiled.total_tokens
+    );
+}

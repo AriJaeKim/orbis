@@ -4,7 +4,8 @@
 //! or `<skill_dir>/config.json` (`lesson_prompt_inject.enabled: true` or
 //! `workflow_rules.coach.lesson_match.enabled: true` with `mode != "off"`).
 //!
-//! Strictly read-only and fail-closed:
+//! Fail-closed `UserPromptSubmit` hook (Coach lesson store is strictly read-only;
+//! bounded per-session dedup state persists under `<skill_dir>/daemon/lesson-inject-dedup.json`):
 //! - Matches only live verified lessons (`state == "active"` or legacy `"approved"`).
 //! - Rejects symlinks, Windows reparse points, parent traversal, and oversized files via
 //!   [`crate::core_compat::storage::read_bytes_bounded`].
@@ -17,7 +18,9 @@
 use crate::core_compat::json::{
     parse_strict, to_python_json_compact, JsonLimits, NonFinitePolicy,
 };
-use crate::core_compat::storage::{abspath, read_bytes_bounded, ReadState};
+use crate::core_compat::storage::{
+    abspath, atomic_write_bytes, lock_sidecar, read_bytes_bounded, ReadState,
+};
 use fw_core::bm25::{stem_english, Bm25Document, Bm25Index};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
@@ -25,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// Hook module name accepted by `fw-hook-shim --module lesson_prompt_inject`.
 pub const MODULE_NAME: &str = "lesson_prompt_inject";
@@ -65,8 +69,14 @@ pub const KEYWORD_CLAIM_WEIGHT: usize = 1;
 pub const KEYWORD_SCOPE_WEIGHT: usize = 2;
 /// Default minimum milli-BM25 score required before injecting a matched lesson (`1.500`).
 pub const DEFAULT_MIN_SCORE_MILLI: usize = 1_500;
-/// Maximum tracked sessions in the in-memory lesson deduplication LRU.
+/// Maximum tracked sessions in the bounded session deduplication LRU.
 pub const MAX_DEDUP_SESSIONS: usize = 256;
+/// Maximum lesson IDs remembered per session in the bounded deduplication store.
+const MAX_DEDUP_IDS_PER_SESSION: usize = 256;
+/// Maximum on-disk byte size accepted for the durable session deduplication store (256 KiB).
+const MAX_DEDUP_FILE_BYTES: usize = 256 * 1024;
+const DEDUP_STORE_FILE: &str = "lesson-inject-dedup.json";
+const DEDUP_LOCK_FILE: &str = "lesson-inject-dedup.lock";
 /// Minimum effective corpus size for BM25 IDF so 1–3 lesson stores remain discriminative.
 const MIN_IDF_CORPUS_SIZE: usize = 4;
 /// Maximum stdin payload bytes read from the host harness.
@@ -156,7 +166,8 @@ impl Default for LessonInjectConfig {
     }
 }
 
-/// Bounded in-memory LRU tracking lesson IDs already injected per session (zero duplicates).
+/// Bounded LRU tracking lesson IDs already injected per session (zero duplicates across turns
+/// and across one-shot `fw-hook-shim` process invocations).
 #[derive(Debug, Default)]
 pub struct SessionDedup {
     injected: BTreeMap<String, BTreeSet<String>>,
@@ -174,13 +185,22 @@ impl SessionDedup {
             .is_some_and(|seen| seen.contains(lesson_id))
     }
 
+    pub fn seen_set(&self, session_id: &str) -> Option<&BTreeSet<String>> {
+        self.injected.get(session_id)
+    }
+
     pub fn record(&mut self, session_id: &str, lesson_ids: impl IntoIterator<Item = String>) {
         if session_id.trim().is_empty() {
             return;
         }
         let mut seen = self.injected.remove(session_id).unwrap_or_default();
         self.order.retain(|s| s != session_id);
-        seen.extend(lesson_ids);
+        for id in lesson_ids {
+            if seen.len() >= MAX_DEDUP_IDS_PER_SESSION {
+                break;
+            }
+            seen.insert(id);
+        }
         self.injected.insert(session_id.to_owned(), seen);
         self.order.push_back(session_id.to_owned());
         while self.injected.len() > MAX_DEDUP_SESSIONS {
@@ -196,6 +216,86 @@ impl SessionDedup {
         self.injected.remove(session_id);
         self.order.retain(|s| s != session_id);
     }
+
+    fn from_json(doc: &Value) -> Option<Self> {
+        let obj = doc.as_object()?;
+        if obj.get("schema_version")?.as_u64()? != EXPECTED_SCHEMA_VERSION {
+            return None;
+        }
+        let sessions = obj.get("sessions")?.as_array()?;
+        let mut out = Self::new();
+        for entry in sessions.iter().take(MAX_DEDUP_SESSIONS) {
+            let e = entry.as_object()?;
+            let sid = e.get("session_id")?.as_str()?.trim();
+            if sid.is_empty() || sid.len() > MAX_NODE_CHARS {
+                continue;
+            }
+            let ids: Vec<String> = e
+                .get("lesson_ids")?
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().and_then(validate_id))
+                .take(MAX_DEDUP_IDS_PER_SESSION)
+                .collect();
+            out.record(sid, ids);
+        }
+        Some(out)
+    }
+
+    fn to_json_bytes(&self) -> Vec<u8> {
+        let sessions: Vec<Value> = self
+            .order
+            .iter()
+            .filter_map(|sid| {
+                let ids = self.injected.get(sid)?;
+                Some(json!({
+                    "session_id": sid,
+                    "lesson_ids": ids.iter().collect::<Vec<_>>(),
+                }))
+            })
+            .collect();
+        to_python_json_compact(&json!({
+            "schema_version": EXPECTED_SCHEMA_VERSION,
+            "sessions": sessions,
+        }))
+        .into_bytes()
+    }
+}
+
+fn durable_dedup_paths(skill_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    if skill_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let root = abspath(skill_dir);
+    if !verify_dir_no_reparse(&root) {
+        return None;
+    }
+    let daemon = root.join(DAEMON_DIR);
+    if daemon.exists() && !verify_dir_no_reparse(&daemon) {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(&daemon);
+    if !verify_dir_no_reparse(&daemon) {
+        return None;
+    }
+    Some((
+        root,
+        daemon.join(DEDUP_STORE_FILE),
+        daemon.join(DEDUP_LOCK_FILE),
+    ))
+}
+
+fn load_durable_dedup(root: &Path, store_path: &Path) -> SessionDedup {
+    let (raw, state) = read_bytes_bounded(store_path, Some(root), MAX_DEDUP_FILE_BYTES);
+    if state != ReadState::Ok {
+        return SessionDedup::new();
+    }
+    raw.and_then(|bytes| parse_strict(&bytes, strict_limits(MAX_DEDUP_FILE_BYTES)).ok())
+        .and_then(|doc| SessionDedup::from_json(&doc))
+        .unwrap_or_default()
 }
 
 fn global_dedup() -> &'static Mutex<SessionDedup> {
@@ -465,7 +565,7 @@ pub fn parse_config_value(doc: &Value, cli_skill_dir: Option<&Path>) -> LessonIn
                 cfg.min_score_milli = v;
             }
         } else if let Some(ms_f) = opts.get("min_score").and_then(Value::as_f64) {
-            if ms_f.is_finite() && ms_f >= 0.0 && ms_f <= 100.0 {
+            if ms_f.is_finite() && (0.0..=100.0).contains(&ms_f) {
                 cfg.min_score_milli = (ms_f * 1000.0).round() as usize;
             }
         }
@@ -612,6 +712,17 @@ pub fn match_lessons_with_threshold(
     limit: usize,
     min_score_milli: usize,
 ) -> Vec<MatchedLesson> {
+    match_lessons_filtered(prompt, lessons, limit, min_score_milli, None)
+}
+
+/// Match `prompt` against `lessons`, filtering out `exclude_ids` BEFORE applying top-N `limit`.
+pub fn match_lessons_filtered(
+    prompt: &str,
+    lessons: &[LiveLesson],
+    limit: usize,
+    min_score_milli: usize,
+    exclude_ids: Option<&BTreeSet<String>>,
+) -> Vec<MatchedLesson> {
     if limit == 0 || lessons.is_empty() {
         return Vec::new();
     }
@@ -632,13 +743,17 @@ pub fn match_lessons_with_threshold(
     let mut ranked: Vec<MatchedLesson> = hits
         .into_iter()
         .filter_map(|hit| {
+            let lesson = &lessons[hit.doc_index];
+            if exclude_ids.is_some_and(|seen| seen.contains(&lesson.id)) {
+                return None;
+            }
             let score = (hit.score * 1000.0).round() as usize;
             // Require minimum BM25 score and either >= 2 matched terms or an explicit scope match.
             if score < min_score_milli || (hit.matched_terms.len() < 2 && !hit.matched_boosted) {
                 return None;
             }
             Some(MatchedLesson {
-                lesson: lessons[hit.doc_index].clone(),
+                lesson: lesson.clone(),
                 score,
                 matched_keywords: hit.matched_terms,
             })
@@ -659,6 +774,13 @@ pub fn match_lessons_with_threshold(
 /// Whole lesson lines only; if the very first lesson line exceeds `max_chars`, its claim is
 /// truncated with `...`. Returns `None` when no lesson fits.
 pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Option<String> {
+    render_injection_block_with_ids(matches, max_chars).map(|(block, _)| block)
+}
+
+fn render_injection_block_with_ids(
+    matches: &[MatchedLesson],
+    max_chars: usize,
+) -> Option<(String, Vec<String>)> {
     if matches.is_empty() {
         return None;
     }
@@ -668,8 +790,8 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
         return None;
     }
     let mut lines = vec![head];
+    let mut emitted_ids = Vec::new();
     let mut used = head_chars;
-    let mut kept = 0usize;
 
     for m in matches {
         let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
@@ -688,7 +810,7 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
         let room = max_chars - used - line_overhead;
         let claim_chars = claim.chars().count();
         if claim_chars > room {
-            if kept > 0 || room <= SUMMARY_CUT.len() {
+            if !emitted_ids.is_empty() || room <= SUMMARY_CUT.len() {
                 break;
             }
             let mut cut: String = claim.chars().take(room - SUMMARY_CUT.len()).collect();
@@ -702,21 +824,21 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
         let line_chars = line.chars().count();
         used = used.saturating_add(1).saturating_add(line_chars);
         lines.push(line);
-        kept += 1;
+        emitted_ids.push(m.lesson.id.clone());
     }
 
-    if kept == 0 {
+    if emitted_ids.is_empty() {
         None
     } else {
-        Some(lines.join("\n"))
+        Some((lines.join("\n"), emitted_ids))
     }
 }
 
-fn fit_injection_block(
+fn fit_injection_block_with_ids(
     matches: &[MatchedLesson],
     event: &Map<String, Value>,
     cfg: &LessonInjectConfig,
-) -> Option<String> {
+) -> Option<(String, Vec<String>)> {
     let mut max_chars = cfg.max_chars.clamp(MIN_MAX_CHARS, MAX_CHARS_CEILING);
     if let Some(host_chars) = event
         .get(HOST_CHARS_KEY)
@@ -752,14 +874,15 @@ fn fit_injection_block(
 
     let serialized_len = |text: &str| to_python_json_compact(&Value::String(text.to_owned())).len();
 
-    let initial = render_injection_block(matches, max_chars)?;
-    if serialized_len(&initial) <= byte_budget {
+    let initial = render_injection_block_with_ids(matches, max_chars)?;
+    if serialized_len(&initial.0) <= byte_budget {
         return Some(initial);
     }
 
-    let mut best: Option<String> = None;
+    let mut best: Option<(String, Vec<String>)> = None;
     let mut low = 1usize;
     let mut high = initial
+        .0
         .chars()
         .count()
         .saturating_sub(1)
@@ -767,10 +890,10 @@ fn fit_injection_block(
 
     while low <= high {
         let mid = low + (high - low) / 2;
-        match render_injection_block(matches, mid) {
+        match render_injection_block_with_ids(matches, mid) {
             None => low = mid.saturating_add(1),
             Some(candidate) => {
-                if serialized_len(&candidate) > byte_budget {
+                if serialized_len(&candidate.0) > byte_budget {
                     if mid == 0 {
                         break;
                     }
@@ -1246,25 +1369,19 @@ pub fn evaluate_event_with_dedup(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut matches = match_lessons_with_threshold(
+    let seen_ids = session_id.and_then(|sid| dedup.as_deref().and_then(|s| s.seen_set(sid)));
+    let matches = match_lessons_filtered(
         &prompt,
         &lessons,
         cfg.limit.clamp(MIN_LIMIT, MAX_LIMIT),
         cfg.min_score_milli,
+        seen_ids,
     );
-    if let (Some(sid), Some(state)) = (session_id, dedup.as_deref()) {
-        matches.retain(|m| !state.already_injected(sid, &m.lesson.id));
-    }
-    let block = fit_injection_block(&matches, obj, cfg)?;
-    if block.is_empty() {
+    let (block, emitted_ids) = fit_injection_block_with_ids(&matches, obj, cfg)?;
+    if block.is_empty() || emitted_ids.is_empty() {
         return None;
     }
     if let (Some(sid), Some(state)) = (session_id, dedup) {
-        let emitted_ids: Vec<String> = matches
-            .iter()
-            .filter(|m| block.contains(&m.lesson.id))
-            .map(|m| m.lesson.id.clone())
-            .collect();
         state.record(sid, emitted_ids);
     }
     let mut envelope = build_hook_envelope(block);
@@ -1280,8 +1397,35 @@ pub fn evaluate_event_with_dedup(
 /// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
 ///
 /// Fails closed (returns `None`) on disabled config, wrong hook event, empty prompt,
-/// missing/corrupt/redirected store, or no matching live lessons. Deduplicates per `session_id`.
+/// missing/corrupt/redirected store, or no matching live lessons. Deduplicates per `session_id`
+/// durably across one-shot CLI invocations when `skill_dir` is configured.
 pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> {
+    let session_id = event
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if session_id.is_some() {
+        if let Some(skill_dir) = cfg.skill_dir.as_deref() {
+            if let Some((root, store_path, lock_path)) = durable_dedup_paths(skill_dir) {
+                if let Ok(_lock) = lock_sidecar(
+                    &lock_path,
+                    Duration::from_millis(250),
+                    Duration::from_millis(10),
+                ) {
+                    let mut durable = load_durable_dedup(&root, &store_path);
+                    let result = evaluate_event_with_dedup(event, cfg, Some(&mut durable));
+                    if result.is_some() {
+                        let bytes = durable.to_json_bytes();
+                        if bytes.len() <= MAX_DEDUP_FILE_BYTES {
+                            let _ = atomic_write_bytes(&store_path, &bytes, true, 4, 15);
+                        }
+                    }
+                    return result;
+                }
+            }
+        }
+    }
     let mut guard = global_dedup()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1752,6 +1896,149 @@ mod tests {
             "prompt": "Run cargo clippy for the engineering PR"
         });
         assert!(evaluate_event_with_dedup(&new_sess, &cfg, Some(&mut dedup)).is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dedup_filters_before_top_n_limit_and_avoids_id_substring_collision() {
+        let root = temp_dir("fw-hooks-lpi-limit-exact-id");
+        let daemon = root.join(DAEMON_DIR);
+        fs::create_dir_all(&daemon).unwrap();
+        fs::write(
+            daemon.join("coach-lessons.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "available": true,
+                "lessons": [
+                    {
+                        "id": "L10",
+                        "claim": "Always run cargo clippy locked checks before push",
+                        "category": "engineering",
+                        "state": "active",
+                        "nodes": ["clippy-gate"]
+                    },
+                    {
+                        "id": "L1",
+                        "claim": "Run cargo clippy checks on modified crates",
+                        "category": "engineering",
+                        "state": "active",
+                        "nodes": ["clippy"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = LessonInjectConfig {
+            enabled: true,
+            skill_dir: Some(root.clone()),
+            limit: 1,
+            ..LessonInjectConfig::default()
+        };
+        let mut dedup = SessionDedup::new();
+        let event = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-order-1",
+            "prompt": "Run cargo clippy locked checks for engineering"
+        });
+
+        // Turn 1 (limit=1): emits L10 ONLY; exact ID tracking must NOT mark prefix ID "L1" seen.
+        let env1 = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).expect("turn 1");
+        let ctx1 = env1["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(ctx1.contains("- L10 (") && !ctx1.contains("- L1 ("));
+        assert!(dedup.already_injected("sess-order-1", "L10"));
+        assert!(!dedup.already_injected("sess-order-1", "L1"));
+
+        // Turn 2 (limit=1): L10 is filtered BEFORE top-1 truncation, so L1 surfaces cleanly!
+        let env2 = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).expect("turn 2");
+        let ctx2 = env2["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(ctx2.contains("- L1 (") && !ctx2.contains("- L10 ("));
+
+        // Turn 3: both L10 and L1 already injected -> 0 duplicates.
+        assert!(evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn durable_session_dedup_persists_across_two_separate_os_processes() {
+        if let Ok(cfg_path) = std::env::var("FW_LPI_TWO_PROC_CFG") {
+            let prompt_event = std::env::var("FW_LPI_TWO_PROC_EVENT").unwrap();
+            let mut out = Vec::new();
+            run_io(
+                Some(Path::new(&cfg_path)),
+                None,
+                prompt_event.as_bytes(),
+                &mut out,
+            );
+            print!("{}", String::from_utf8_lossy(&out));
+            return;
+        }
+
+        let root = temp_dir("fw-hooks-lpi-two-proc");
+        let daemon = root.join(DAEMON_DIR);
+        fs::create_dir_all(&daemon).unwrap();
+        fs::write(
+            daemon.join("coach-lessons.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "available": true,
+                "lessons": [{
+                    "id": "L000777",
+                    "claim": "Verify rollback checksum before headless rollout",
+                    "category": "ops",
+                    "op": "annotate",
+                    "state": "active",
+                    "nodes": ["rollout"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let hooks_cfg = root.join(HOOKS_CONFIG_FILE);
+        fs::write(
+            &hooks_cfg,
+            serde_json::to_vec(&json!({
+                "enabled": true,
+                "modules": {
+                    "lesson_prompt_inject": {
+                        "enabled": true,
+                        "skill_dir": root.to_string_lossy()
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let event_json = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-two-proc-1",
+            "prompt": "Verify rollback checksum before headless rollout"
+        })
+        .to_string();
+
+        let exe = std::env::current_exe().expect("test exe");
+        let run_child = || {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "lesson_prompt_inject::tests::durable_session_dedup_persists_across_two_separate_os_processes",
+                    "--nocapture",
+                ])
+                .env("FW_LPI_TWO_PROC_CFG", &hooks_cfg)
+                .env("FW_LPI_TWO_PROC_EVENT", &event_json)
+                .output()
+                .expect("spawn child process");
+            assert!(out.status.success(), "child failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        let first = run_child();
+        assert!(first.contains("L000777"), "process 1 must inject L000777: {first}");
+        let second = run_child();
+        assert!(!second.contains("L000777"), "process 2 must inject 0 duplicates: {second}");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use fw_core::prompt_compiler::canonical::{ContentClass, estimate_tokens};
+use fw_core::prompt_compiler::{BandKind, CompilerProfile, PromptCompiler, PromptCompilerInput};
 use serde_json::{Value, json};
 
 use crate::context_packet::{Audience, Packet, SplitPacket};
@@ -36,6 +37,7 @@ pub(crate) fn packet_split(
 }
 
 /// The stable orchestrator context packet header for `mandatory` (zero volatile tail).
+#[cfg(test)]
 pub(crate) fn packet(
     store: &Store,
     project: Option<&str>,
@@ -102,13 +104,39 @@ fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord) -> [Section; 3] {
         return [stable, Unknown, Unknown];
     };
     let header = split.stable_header.as_str();
+    let grounding_text = &system[core.text().len()..];
+    // Compile through the canonical 5-band PromptCompiler so token budgets match the compiler.
+    let compiled = PromptCompiler::for_profile(CompilerProfile::Orchestrator).compile(
+        &PromptCompilerInput {
+            provider: thread.provider.clone(),
+            model: thread.model.clone(),
+            frozen_project_id: project.map(str::to_owned),
+            frozen_rules: core.text().to_owned(),
+            volatile_notes: vec![split.volatile_tail.clone()],
+            ..PromptCompilerInput::default()
+        },
+    );
+    let stable = if core.text().is_empty() {
+        NotApplicable
+    } else {
+        Measured {
+            bytes: core.text().len(),
+            chars: core.text().chars().count(),
+            est_tokens: compiled.band(BandKind::FrozenContext).tokens,
+        }
+    };
     let context = Measured {
         bytes: grounding + header.len(),
-        chars: system[core.text().len()..].chars().count() + header.chars().count(),
-        est_tokens: estimate_tokens(&system[core.text().len()..], ContentClass::Mixed)
+        chars: grounding_text.chars().count() + header.chars().count(),
+        est_tokens: estimate_tokens(grounding_text, ContentClass::Mixed)
             .saturating_add(estimate_tokens(header, ContentClass::JsonSchema)),
     };
-    [stable, context, Section::of(&split.volatile_tail)]
+    let volatile = Measured {
+        bytes: split.volatile_tail.len(),
+        chars: split.volatile_tail.chars().count(),
+        est_tokens: compiled.band(BandKind::VolatileTurn).tokens,
+    };
+    [stable, context, volatile]
 }
 
 fn report(thread_id: Option<&str>, parts: [Section; 3]) -> Value {

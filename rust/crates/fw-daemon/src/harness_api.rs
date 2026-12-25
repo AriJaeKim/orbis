@@ -461,15 +461,33 @@ impl HarnessService {
                 let budget = input
                     .max_context_bytes
                     .unwrap_or(DEFAULT_THREAD_CONTEXT_BYTES);
-                let system = context::thread_system(self, &thread, &input, budget)?;
+                let ctx = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
                 let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
                 let policy = source.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
-                let assembly = assemble_thread_messages(
-                    &thread, system, input.prompt.clone(), budget, &input, &policy, &source, chrono::Utc::now(),
+                let mut assembly = assemble_thread_messages(
+                    &thread,
+                    ctx.system,
+                    input.prompt.clone(),
+                    budget.saturating_sub(ctx.volatile_tail.len()),
+                    &input,
+                    &policy,
+                    &source,
+                    chrono::Utc::now(),
                 )?;
+                if !ctx.volatile_tail.is_empty()
+                    && let Some(last) = assembly.messages.last_mut()
+                {
+                    crate::web_host_routes::routine::insert_before_rag_tail(
+                        &mut last.content,
+                        &ctx.volatile_tail,
+                    );
+                }
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {
+                    if let Some(prev_window) = window.as_deref() {
+                        qwen::rotate_generation_nonce(prev_window);
+                    }
                     window = Some(format!("{thread_id}:{}:{}", thread.created_at, plan.at.to_rfc3339()));
                     pending_lifecycle = Some(context::NativePlan(store, thread.id, Pending::Clear(Box::new(plan))));
                 } else if let Some(pending) = assembly.projection {
