@@ -6,12 +6,13 @@ use crate::{
     http::{Head, Response, json_response},
     live_routes::{system_time_to_rfc3339, vector_file_stats},
     rag_sqlite::{self, MAX_QUERY_TOP_K, SQLITE_BUSY_TIMEOUT_MS, SQLITE_QUERY_DEADLINE_MS},
+    sqlite_pool,
     storage::{
         atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
     },
 };
 use fw_core::rag_compact::{QuantizedIndex, QuantizedVector};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -603,15 +604,22 @@ fn upsert(
     if existing && vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 >= MAX_VECTOR_FILE_BYTES {
         return Err("collection_full");
     }
+    if regular_exists_no_follow(&path).is_err() || !rag_sqlite::validate_sidecars_no_reparse(&path)
+    {
+        return Err(UNAVAILABLE);
+    }
     let sql = || -> rusqlite::Result<()> {
         let mut conn = Connection::open(&path)?;
-        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
-        conn.pragma_update(None, "trusted_schema", false)?;
-        conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
+        let busy = Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS);
+        sqlite_pool::configure(&conn, busy, sqlite_pool::Durability::Full)?;
+        // An existing file keeps the journal mode its indexer chose.
+        if !existing {
+            sqlite_pool::enable_wal(&conn, busy)?;
+        }
         let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
         let max_pages = MAX_VECTOR_FILE_BYTES as i64 / page_size;
         conn.pragma_update(None, "max_page_count", max_pages)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Legacy files are readable but belong to their original indexer. Do not
         // mix model data or replace legacy rows in an unowned database.
         if !existing {

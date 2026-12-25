@@ -1,7 +1,7 @@
 //! Private project rows in the RAG documents database. These are never projected
 //! into unscoped document chunks or vector collections.
 pub(crate) mod routine;
-use crate::{rag_sqlite, storage};
+use crate::{rag_sqlite, sqlite_pool, storage};
 use fw_contract::project_memory::{CreateProjectMemory, PatchProjectMemory, ProjectMemory};
 use fw_core::project_memory::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -13,6 +13,7 @@ use std::{
 
 pub(crate) const TABLE: &str = "project_memories";
 const DATABASE: &str = "docs.sqlite3";
+const BUSY_TIMEOUT: Duration = Duration::from_millis(rag_sqlite::SQLITE_BUSY_TIMEOUT_MS);
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS project_memories (
     id TEXT NOT NULL, project_id TEXT NOT NULL, key TEXT NOT NULL,
     category TEXT NOT NULL, content TEXT NOT NULL, evidence_ref TEXT, commit_sha TEXT,
@@ -127,15 +128,14 @@ impl Store {
             Access::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         };
         let db = Connection::open_with_flags(&self.0, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-        db.busy_timeout(Duration::from_millis(rag_sqlite::SQLITE_BUSY_TIMEOUT_MS))?;
-        db.pragma_update(None, "trusted_schema", false)?;
-        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
+        sqlite_pool::configure(&db, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
         // Imported index triggers must never copy private rows into general RAG.
         db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
             false,
         )?;
         if create {
+            sqlite_pool::enable_wal(&db, BUSY_TIMEOUT)?;
             db.execute_batch(SCHEMA)?;
         } else if !db.table_exists(None, TABLE)? {
             return Ok(None);
@@ -246,19 +246,23 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        drop_replaced_bytes(&db);
         Ok(m)
     }
 
     pub(crate) fn delete(&self, project: &str, id: &str) -> Result<()> {
         scope(project)?;
-        let db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
-        if db.execute(
+        let mut db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
             "DELETE FROM project_memories WHERE project_id COLLATE BINARY=? AND id=?",
             [project, id],
         )? == 0
         {
             return Err(Error::Missing);
         }
+        tx.commit()?;
+        drop_replaced_bytes(&db);
         Ok(())
     }
 
@@ -338,14 +342,23 @@ impl Store {
 
 pub(crate) fn delete_project_memories(state_dir: &Path, project_id: &str) -> Result<()> {
     scope(project_id)?;
-    if let Some(db) = Store::new(state_dir).open(Access::WriteExisting)? {
-        routine::purge_project(&db,project_id)?;
-        db.execute(
+    if let Some(mut db) = Store::new(state_dir).open(Access::WriteExisting)? {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        routine::purge_project(&tx, project_id)?;
+        tx.execute(
             "DELETE FROM project_memories WHERE project_id COLLATE BINARY=?",
             [project_id],
         )?;
+        tx.commit()?;
+        drop_replaced_bytes(&db);
     }
     Ok(())
+}
+
+/// `secure_delete` clears the main file only. Older copies of a row stay in the WAL
+/// until it is truncated. If a reader blocks that now, a later checkpoint does it.
+fn drop_replaced_bytes(db: &Connection) {
+    let _ = db.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
 fn packet_line(mut memory: ProjectMemory, budget: usize) -> Option<String> {
@@ -444,8 +457,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(copies(), 1);
+        // An open connection keeps the WAL file, so closing cannot do the cleanup.
+        let other = store.open(Access::Read).unwrap().unwrap();
         store.delete("a", &memory.id).unwrap();
         assert_eq!(copies(), 0);
+        drop(other);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

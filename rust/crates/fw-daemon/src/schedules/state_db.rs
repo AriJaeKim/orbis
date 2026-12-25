@@ -4,6 +4,7 @@
 //! writes and cascade deletes run under its writer lock, so no row can appear
 //! for a schedule that a concurrent delete has already removed.
 use super::*;
+use crate::sqlite_pool;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -119,15 +120,23 @@ where
 
 fn initialize(conn: &Connection, access: Access) -> Result<(), StateError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match version {
-        SCHEMA_VERSION => Ok(()),
-        0 if access == Access::Create => {
-            Ok(conn.execute_batch(&format!("BEGIN IMMEDIATE;{SCHEMA}COMMIT;"))?)
-        }
-        other => Err(StateError::Unreadable(ScheduleError::Io(format!(
-            "schedule state database has unsupported version {other}"
-        )))),
+    let create = version == 0 && access == Access::Create;
+    if version != SCHEMA_VERSION && !create {
+        return Err(StateError::Unreadable(ScheduleError::Io(format!(
+            "schedule state database has unsupported version {version}"
+        ))));
     }
+    if !create {
+        // A database without its tables is damaged. Fail before the journal switch writes to it.
+        conn.prepare("SELECT 1 FROM schedule_notepad, schedule_monitor_state")?;
+    }
+    if access != Access::Read {
+        sqlite_pool::enable_wal(conn, BUSY_TIMEOUT)?;
+    }
+    if create {
+        conn.execute_batch(&format!("BEGIN IMMEDIATE;{SCHEMA}COMMIT;"))?;
+    }
+    Ok(())
 }
 
 /// Open the database next to `schedules.json`. `None` when it is missing or
@@ -158,8 +167,7 @@ fn open(path: &Path, access: Access) -> Result<Option<Connection>, StateError> {
         crate::storage::regular_exists_no_follow(Path::new(&sidecar)).map_err(unreadable)?;
     }
     let conn = Connection::open_with_flags(path, access.flags())?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
+    sqlite_pool::configure(&conn, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
     initialize(&conn, access)?;
     Ok(Some(conn))
 }

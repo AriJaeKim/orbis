@@ -1,17 +1,23 @@
 //! Optional local timing data. The writer accepts only numeric identifiers,
 //! closed operation names and measurements. Never pass payloads or error strings.
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
-use rusqlite::{Connection, OpenFlags, Result, params};
+use crate::sqlite_pool::{self, Durability};
+use rusqlite::{Connection, OpenFlags, Result, TransactionBehavior, params};
 
 const CAPACITY: usize = 256;
+/// Heartbeats that may wait for the writer thread before new ones are dropped.
+const QUEUED_HEARTBEATS: usize = 128;
+/// How long the writer collects heartbeats into one commit.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const DAY_MS: i64 = 86_400_000;
 const SCHEMA: &str = "
-PRAGMA trusted_schema=OFF;
-PRAGMA secure_delete=ON;
-PRAGMA temp_store=MEMORY;
-PRAGMA journal_mode=WAL;
-PRAGMA wal_autocheckpoint=256;
 CREATE TABLE IF NOT EXISTS spans (
  trace INTEGER NOT NULL, id INTEGER NOT NULL, parent INTEGER,
  op TEXT NOT NULL CHECK(op IN ('heartbeat','poll','meter','model')),
@@ -55,12 +61,88 @@ pub struct Store {
     pending: Vec<Span>,
 }
 
+/// Hands heartbeats to a writer thread, so a slow or locked database never delays one.
+pub(crate) struct Recorder {
+    queue: Option<SyncSender<[Span; 2]>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl Recorder {
+    fn start(store: Store) -> Option<Self> {
+        let (queue, heartbeats) = sync_channel(QUEUED_HEARTBEATS);
+        let writer = std::thread::Builder::new()
+            .name("local-trace".into())
+            .spawn(move || store.write_from(&heartbeats))
+            .ok()?;
+        Some(Self { queue: Some(queue), writer: Some(writer) })
+    }
+
+    pub(crate) fn record_heartbeat(&self, elapsed: Duration, poll: Duration, failed: bool) {
+        if let (Some(queue), Some(spans)) = (&self.queue, heartbeat_spans(elapsed, poll, failed)) {
+            // Losing a sample is better than delaying a heartbeat.
+            let _ = queue.try_send(spans);
+        }
+    }
+}
+
+impl Drop for Recorder {
+    /// Commit what is queued.
+    fn drop(&mut self) {
+        drop(self.queue.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+fn heartbeat_spans(elapsed: Duration, poll: Duration, failed: bool) -> Option<[Span; 2]> {
+    let random = getrandom::u64().ok()?;
+    let duration_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+    let span = Span {
+        trace: (random >> 1) as i64,
+        id: 1,
+        parent: None,
+        op: Operation::Heartbeat,
+        provider: 0,
+        model: 0,
+        start_ms: chrono::Utc::now().timestamp_millis() - i64::from(duration_ms),
+        duration_ms,
+        failed,
+        tokens: 0,
+    };
+    let child = Span {
+        id: 2,
+        parent: Some(1),
+        op: Operation::Poll,
+        duration_ms: u32::try_from(poll.as_millis()).unwrap_or(u32::MAX),
+        ..span
+    };
+    Some([span, child])
+}
+
 impl Store {
-    pub(crate) fn from_env(dir: &Path) -> Option<Self> {
+    pub(crate) fn from_env(dir: &Path) -> Option<Recorder> {
         if std::env::var_os("ORBIS_LOCAL_TRACE").as_deref() != Some("1".as_ref()) {
             return None;
         }
-        Self::open(dir).ok()
+        Recorder::start(Self::open(dir).ok()?)
+    }
+
+    fn write_from(mut self, heartbeats: &Receiver<[Span; 2]>) {
+        while let Ok(mut spans) = heartbeats.recv() {
+            let due = Instant::now() + FLUSH_INTERVAL;
+            loop {
+                for span in spans {
+                    let _ = self.record(span);
+                }
+                match heartbeats.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(more) => spans = more,
+                    Err(_) => break,
+                }
+            }
+            // A failed write keeps the bounded batch for the next heartbeat.
+            let _ = self.flush();
+        }
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
@@ -86,41 +168,13 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.busy_timeout(Duration::ZERO)?;
+        sqlite_pool::configure(&db, sqlite_pool::MIN_BUSY_TIMEOUT, Durability::Full)?;
+        sqlite_pool::enable_wal(&db, sqlite_pool::MIN_BUSY_TIMEOUT)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self {
             db,
             pending: Vec::with_capacity(CAPACITY),
         })
-    }
-
-    pub(crate) fn record_heartbeat(&mut self, elapsed: Duration, poll: Duration, failed: bool) {
-        let Ok(random) = getrandom::u64() else { return };
-        let duration_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
-        let span = Span {
-            trace: (random >> 1) as i64,
-            id: 1,
-            parent: None,
-            op: Operation::Heartbeat,
-            provider: 0,
-            model: 0,
-            start_ms: chrono::Utc::now().timestamp_millis() - i64::from(duration_ms),
-            duration_ms,
-            failed,
-            tokens: 0,
-        };
-        // A failed write must never fail a heartbeat. Retry the bounded batch next tick.
-        let child = Span {
-            id: 2,
-            parent: Some(1),
-            op: Operation::Poll,
-            duration_ms: u32::try_from(poll.as_millis()).unwrap_or(u32::MAX),
-            ..span
-        };
-        let _ = self
-            .record(span)
-            .and_then(|_| self.record(child))
-            .and_then(|_| self.flush());
     }
 
     pub fn record(&mut self, span: Span) -> Result<()> {
@@ -140,7 +194,9 @@ impl Store {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut buckets = BTreeSet::new();
         {
             let mut insert = tx.prepare(
@@ -269,8 +325,11 @@ mod tests {
 
     #[test]
     fn heartbeat_flushes_parent_and_poll_together() {
-        let mut s = store();
-        s.record_heartbeat(Duration::from_millis(9), Duration::from_millis(4), true);
+        let dir = crate::storage::tests::TempDir::new("fw-trace-writer");
+        let recorder = Recorder::start(Store::open(dir.path()).unwrap()).unwrap();
+        recorder.record_heartbeat(Duration::from_millis(9), Duration::from_millis(4), true);
+        drop(recorder);
+        let s = Store::open(dir.path()).unwrap();
         assert_eq!(count(&s, "spans"), 2);
         let matched: i64 =
             s.db.query_row(
@@ -282,6 +341,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(matched, 1);
+    }
+
+    /// A lock held by another process must not reach the daemon loop.
+    #[test]
+    fn heartbeat_does_not_wait_for_a_locked_database() {
+        let dir = crate::storage::tests::TempDir::new("fw-trace-locked");
+        let recorder = Recorder::start(Store::open(dir.path()).unwrap()).unwrap();
+        let other = Store::open(dir.path()).unwrap();
+        other.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        for _ in 0..QUEUED_HEARTBEATS {
+            recorder.record_heartbeat(Duration::ZERO, Duration::ZERO, false);
+        }
+        assert!(started.elapsed() < sqlite_pool::MIN_BUSY_TIMEOUT);
+        other.db.execute_batch("COMMIT").unwrap();
+        drop(recorder);
+        assert_eq!(count(&other, "spans"), 2 * QUEUED_HEARTBEATS as i64);
     }
 
     #[test]
