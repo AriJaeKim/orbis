@@ -150,6 +150,9 @@ class StoreRegistry(unittest.TestCase):
         # The account watch never creates its config; a PATCH from the operator does.
         self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
+            # Written only once a token summary source is configured.
+            ("token_cost_ledger", "token-cost-ledger.jsonl", "LockOrLog", "token_economics::cost_ledger"),
+            ("token_cost_ledger_lock", "token-cost-ledger.lock", "LockOrLog", "token_economics::cost_ledger"),
             ("estop", "ESTOP", "CanonicalJson", "estop"),
             ("estop_audit", "estop-audit.jsonl", "LockOrLog", "estop"),
             # Outside the state directory, where the seam run does not look.

@@ -160,6 +160,7 @@ impl LoopbackServer {
     }
 
     pub(crate) fn with_workload_balancer(mut self, dir: PathBuf) -> Self {
+        self.token_economics.set_pr_dir(&dir);
         let balancer = crate::workload_balancer::WorkloadBalancer::new(dir);
         if self.token.is_some() && balancer.linked() {
             balancer.refresh_links();
