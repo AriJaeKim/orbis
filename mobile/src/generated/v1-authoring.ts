@@ -34,6 +34,10 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("POST", V1_ROUTES.postFeatureRequests); },
     async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
       return request("GET", V1_ROUTES.getMemoryFiles); },
+    async postPreviewFetch<T>(request: Request<"POST", typeof V1_ROUTES.postPreviewFetch, T>) {
+      return request("POST", V1_ROUTES.postPreviewFetch); },
+    async postPreviewSnapshot<T>(request: Request<"POST", typeof V1_ROUTES.postPreviewSnapshot, T>) {
+      return request("POST", V1_ROUTES.postPreviewSnapshot); },
     async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
       return request("GET", V1_ROUTES.getProjects); },
     async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {

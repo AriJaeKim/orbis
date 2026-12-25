@@ -251,6 +251,8 @@ pub(super) enum Resource<'a> {
     PreviewStatus,
     PreviewOpen,
     PreviewScreenshot,
+    PreviewSnapshot,
+    PreviewFetch,
     PreviewHtmlValidate,
     /// `GET /v1/threads/{id}/tail`.
     ThreadTail(&'a str),
@@ -371,6 +373,7 @@ impl Resource<'_> {
                 | Self::AdHocThreads | Self::Transcribe | Self::ModelRefresh | Self::RegistryProbe
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify
                 | Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot
+                | Self::PreviewSnapshot | Self::PreviewFetch
                 | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
@@ -664,6 +667,7 @@ mod estop_tests {
             "/v1/local-llm/start", "/v1/verify", "/v1/cores/verify",
             "/v1/providers/script", "/v1/providers/test", "/v1/prs/one/ci-rerun",
             "/v1/devices/demo/action", "/v1/devices/demo/screenshot", "/v1/preview/screenshot",
+            "/v1/preview/snapshot", "/v1/preview/fetch",
             "/v1/rag/sync", "/v1/rag/rebuild",
             "/v1/wake/poll", "/v1/schedules/nightly/run", "/v1/prompt",
             "/v1/integrations/t3/threads", "/v1/integrations/t3/threads/one/send",

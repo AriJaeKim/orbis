@@ -184,6 +184,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::DeviceAction(_)
         | Resource::PreviewOpen
         | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch
         | Resource::PreviewHtmlValidate => method == "POST",
         Resource::ColabSettings => method == "PATCH",
         Resource::ModelDrift(route) => route.accepts(method),

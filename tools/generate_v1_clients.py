@@ -459,7 +459,7 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             backlog += "".join("  " + line for line in method.splitlines(keepends=True))
         # The caller scan reads only v1-client.ts, so keep methods that desktop views call there.
         elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests",
-                              "/v1/memory-files", "/v1/projects", "/v1/prompt", "/v1/skills")):
+                              "/v1/memory-files", "/v1/preview/", "/v1/projects", "/v1/prompt", "/v1/skills")):
             authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
