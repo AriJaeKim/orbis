@@ -335,8 +335,11 @@ pub(crate) fn respond_query(
             let Some(cfg) = engine_cfg.as_ref() else {
                 return error(503, "rag_settings_unavailable");
             };
-            let safe_query =
-                fw_core::secrets::redact_rule(&scrub_rag_probe_field(query, None));
+            let home = default_home_dir();
+            let safe_query = fw_core::secrets::redact_rule(&scrub_rag_probe_field(
+                query,
+                home.as_deref().and_then(|p| p.to_str()),
+            ));
             let query_vec = choices.and_then(|s| {
                 let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
                     s.state_dir(),

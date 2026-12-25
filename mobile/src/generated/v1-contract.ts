@@ -126,24 +126,16 @@ import type {
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
-  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
-  CloseBacklogRequest, CloseStatus, OverridePatch, PromptRequest, PromptResponse,
-  PromptThreadCreate, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
-  RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt, ThreadBindings, ThreadClearEvent,
+  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse,
+  BgeModelAvailability, BindingPatch, CloseBacklogRequest, CloseStatus, ExternalRagAdapter,
+  ExternalRagProbeResult, OverridePatch, PromptRequest, PromptResponse, PromptThreadCreate,
+  RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate,
+  RagEngineUpdated, ReceiptKind, TerminalReceipt, ThreadBindings, ThreadClearEvent,
   ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadMessage, ThreadMetadata,
   ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch, ThreadProfileResponse,
   ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
   TokenSource
 } from "./v1-work";
-export type BgeModelAvailability = {
-  mode: string;
-  model_dir?: string | null;
-  model_file_present: boolean;
-  ort_runtime_present: boolean;
-  ready: boolean;
-  setup_hint?: string | null;
-  tokenizer_file_present: boolean;
-};
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
   endpoint?: string;
@@ -183,14 +175,6 @@ export type EstopSummary = {
   active: boolean;
 };
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
-export type ExternalRagAdapter = "generic" | "qdrant" | "chroma";
-export type ExternalRagProbeResult = {
-  adapter: ExternalRagAdapter;
-  error?: string | null;
-  latency_ms: number;
-  reachable: boolean;
-  status_code?: number | null;
-};
 export type HealthResponse = {
   environment: string;
   ok: boolean;

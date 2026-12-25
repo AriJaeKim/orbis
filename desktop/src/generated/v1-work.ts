@@ -87,6 +87,15 @@ export type BacklogResponse = {
   counts: BacklogCounts;
   items: Array<BacklogItem>;
 };
+export type BgeModelAvailability = {
+  mode: string;
+  model_dir?: string | null;
+  model_file_present: boolean;
+  ort_runtime_present: boolean;
+  ready: boolean;
+  setup_hint?: string | null;
+  tokenizer_file_present: boolean;
+};
 export type BindingPatch = {
   branch?: string | null;
   failover_opt_in?: boolean | null;
@@ -104,6 +113,14 @@ export type CloseBacklogRequest = {
   status: CloseStatus;
 };
 export type CloseStatus = "done" | "dropped";
+export type ExternalRagAdapter = "generic" | "qdrant" | "chroma";
+export type ExternalRagProbeResult = {
+  adapter: ExternalRagAdapter;
+  error?: string | null;
+  latency_ms: number;
+  reachable: boolean;
+  status_code?: number | null;
+};
 export type OverridePatch = {
   auto_bookmark_enabled?: boolean | null;
   auto_clear_enabled?: boolean | null;
