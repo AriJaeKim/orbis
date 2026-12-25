@@ -483,4 +483,43 @@ mod desktop_settings_tests {
             .collect();
         assert_eq!(blocked, ["powershell", "shell-powershell"], "{rows:#?}");
     }
+
+    #[test]
+    fn guard_preview_does_not_panic_on_overlapping_powershell_dot_calls() {
+        let dir = TempDir::new("desktop-preview-dot-calls");
+        let req = json!({
+            "matcherType": "command_regex",
+            "currentPolicy": [],
+            "draftRule": {
+                "id": "ps-custom",
+                "action": "warn",
+                "pattern": "Remove-Item",
+                "tool": "powershell",
+                "matchType": "command_regex",
+                "title": "PS Dot Calls",
+                "failClosed": true
+            },
+            "examples": [
+                {
+                    "id": "dot-rm",
+                    "label": "overlapping dot-call remove",
+                    "tool": "powershell",
+                    "command": r".(.'a'); Remove-Item -Recurse -Force C:\"
+                },
+                {
+                    "id": "dot-push",
+                    "label": "overlapping dot-call push",
+                    "tool": "powershell",
+                    "command": ".(.'a'); git push --force origin main"
+                }
+            ]
+        });
+        let reply = send(&dir, "POST", PREVIEW, req, 200);
+        let rows = reply["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["currentDecision"], "block");
+        assert_eq!(rows[0]["currentRuleId"], "hardline-windows");
+        assert_eq!(rows[0]["draftDecision"], "block");
+        assert_eq!(rows[0]["draftRuleId"], "hardline-windows");
+    }
 }

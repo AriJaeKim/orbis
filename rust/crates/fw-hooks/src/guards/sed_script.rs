@@ -65,7 +65,7 @@ impl<'a> Reader<'a> {
                 '[' if is_pattern => {
                     let rest = self.rest.strip_prefix('^').unwrap_or(self.rest);
                     let rest = rest.strip_prefix(']').unwrap_or(rest);
-                    let end = self.rest.len() - rest.len() + bracket_end(rest)?;
+                    let end = self.rest.len() - rest.len() + bracket_end(rest)? + 1;
                     out.push('[');
                     out.push_str(&self.rest[..end]);
                     self.rest = &self.rest[end..];
@@ -216,10 +216,16 @@ fn bracket_end(text: &str) -> Option<usize> {
     let mut at = 0;
     loop {
         at += text[at..].find([']', '\n', '['])?;
+        if text.as_bytes()[at] == b'\n' {
+            return None;
+        }
         let class = text[at..].strip_prefix('[').and_then(|rest| {
             let kind = rest.chars().next().filter(|c| ":.=".contains(*c))?;
             let end = rest[1..].find([kind, '\n'])?;
-            rest[1 + end + 1..].starts_with(']').then_some(end + 3)
+            if rest.as_bytes()[1 + end] != kind as u8 {
+                return None;
+            }
+            rest[1 + end + 1..].starts_with(']').then_some(end + 4)
         });
         match class {
             Some(length) => at += length,

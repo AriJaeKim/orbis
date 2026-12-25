@@ -96,6 +96,8 @@ mod command_regressions_r35;
 #[cfg(test)]
 mod command_regressions_r35_ps;
 #[cfg(test)]
+mod command_regressions_r37;
+#[cfg(test)]
 mod command_regressions_r4;
 #[cfg(test)]
 mod command_regressions_r5;

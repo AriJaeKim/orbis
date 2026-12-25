@@ -42,11 +42,18 @@ fn example_powershell(example: &Value) -> Option<bool> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    Outside,
+    No,
+    Yes,
+    Error,
+}
+
 struct Rule<'a> {
     id: &'a str,
     action: &'a str,
-    // None means this tool is outside the rule's scope.
-    matches: Vec<Option<bool>>,
+    matches: Vec<Match>,
 }
 
 impl<'a> Rule<'a> {
@@ -73,7 +80,7 @@ impl<'a> Rule<'a> {
         let mut matches = Vec::with_capacity(examples.len());
         for example in examples {
             if rule["tool"] != "any" && rule["tool"] != example["tool"] {
-                matches.push(None);
+                matches.push(Match::Outside);
                 continue;
             }
             let tool = if example_powershell(example)? {
@@ -83,13 +90,17 @@ impl<'a> Rule<'a> {
             };
             let event = json!({"hook_event_name":"PreToolUse","tool_name":tool,
                 "tool_input":{"command":example["command"]}});
-            let matched = match guards::evaluate(COMMANDS, &config, &event) {
-                Ok(response) if response == hit => true,
-                Ok(response) if response == guards::ALLOW => false,
-                Err(Failure::ParserBudgetExceeded) => false,
-                _ => return None,
+            let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                guards::evaluate(COMMANDS, &config, &event)
+            }));
+            let matched = match evaluated {
+                Ok(Ok(response)) if response == hit => Match::Yes,
+                Ok(Ok(response)) if response == guards::ALLOW => Match::No,
+                Ok(Err(Failure::ParserBudgetExceeded)) => Match::No,
+                Err(_) => Match::Error,
+                Ok(_) => return None,
             };
-            matches.push(Some(matched));
+            matches.push(matched);
         }
         Some(Self {
             id,
@@ -112,7 +123,7 @@ fn decide<'a>(
             if rule.action != action {
                 continue;
             }
-            if rule.matches[index] == Some(true) {
+            if rule.matches[index] == Match::Yes {
                 return (rule.action, Some(rule.id));
             }
         }
@@ -120,6 +131,11 @@ fn decide<'a>(
             && verdict.decision == action
         {
             return (verdict.decision, Some(verdict.rule_id));
+        }
+        if action == "require_approval"
+            && policy.iter().any(|rule| rule.matches[index] == Match::Error)
+        {
+            return ("require_approval", Some("guard_error"));
         }
     }
     ("allow", None)
@@ -196,4 +212,39 @@ pub(in crate::web_host_routes) fn preview(body: &Value) -> Option<Response> {
         200,
         &json!({"schema_version":SCHEMA_VERSION,"results":results}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_preview_decide_fails_closed_on_rule_error_without_downgrading_block() {
+        let err_rule = Rule {
+            id: "err",
+            action: "warn",
+            matches: vec![Match::Error],
+        };
+        let block_rule = Rule {
+            id: "blk",
+            action: "block",
+            matches: vec![Match::Yes],
+        };
+        assert_eq!(
+            decide(&[&err_rule], 0, None),
+            ("require_approval", Some("guard_error"))
+        );
+        assert_eq!(
+            decide(&[&err_rule, &block_rule], 0, None),
+            ("block", Some("blk"))
+        );
+        let builtin_block = Some(BuiltinPreviewVerdict {
+            decision: "block",
+            rule_id: "hardline-windows",
+        });
+        assert_eq!(
+            decide(&[&err_rule], 0, builtin_block),
+            ("block", Some("hardline-windows"))
+        );
+    }
 }

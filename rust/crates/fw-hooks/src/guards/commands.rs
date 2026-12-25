@@ -183,6 +183,19 @@ pub(super) fn evaluate(
     if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
         return Ok(reason.response());
     }
+    if let Some(reason) = finding.filter(|f| f.is_deny()) {
+        if !rules.iter().any(|r| r["action"] == "deny" && applicable(r)) {
+            if shell && cfg.opts["coach_decision"] == "deny" && coach_owner_request(cmd, 0) {
+                return Ok(envelope(
+                    COMMANDS,
+                    "deny",
+                    "coach-owner-decision",
+                    "Coach lesson approval and rejection require the owner.",
+                ));
+            }
+            return Ok(reason.response());
+        }
+    }
     let readings = text_readings::others(cmd, powershell).texts;
     let readings = || std::iter::once(cmd).chain(readings.iter().map(String::as_str));
     // Bound both normalization and Coach parsing after lexer exhaustion.
