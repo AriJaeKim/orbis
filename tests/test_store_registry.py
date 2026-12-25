@@ -245,6 +245,8 @@ class StoreRegistry(unittest.TestCase):
             ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
             # Written when 1-Bit Binary Compact RAG indexes or queries symbols.
             ("rag_binary_compact", "index/binary_compact.sqlite3", "CanonicalSqlite", "rag_binary_compact"),
+            # Created lazily when local-first fleet analytics facts are recorded.
+            ("analytics", "analytics.sqlite3", "CanonicalSqlite", "analytics_sqlite"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])
