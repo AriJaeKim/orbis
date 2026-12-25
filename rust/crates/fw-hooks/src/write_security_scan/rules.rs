@@ -526,7 +526,6 @@ pub(super) fn scan_target_privacy_bloom_with_env(
     env_get: &impl Fn(&str) -> Option<String>,
 ) -> Checked<Vec<usize>> {
     let required = require_bloom_enabled(env_get);
-    let key = load_key_with_env(env_get)?;
     let (fixture, explicit_fixture, repo_root) = resolve_bloom_fixture_path(cwd, env_get);
 
     if explicit_fixture {
@@ -538,13 +537,13 @@ pub(super) fn scan_target_privacy_bloom_with_env(
         }
     }
 
-    let Some(key) = key else {
+    let Some(fixture_path) = fixture else {
         if required {
             return Err(Failure::Invalid);
         }
         return Ok(Vec::new());
     };
-    let Some(fixture_path) = fixture else {
+    let Some(key) = load_key_with_env(env_get)? else {
         if required {
             return Err(Failure::Invalid);
         }

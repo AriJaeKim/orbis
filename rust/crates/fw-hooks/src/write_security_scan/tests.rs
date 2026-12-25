@@ -438,8 +438,16 @@ fn privacy_bloom_evaluate_catches_pii_relativizes_allowlist_and_fails_closed() {
     let big_res = eval_advisory("Write", json!({"file_path": "a.py", "content": big}), &env_active);
     assert_eq!(big_res["hookSpecificOutput"]["permissionDecision"], "deny");
 
-    // P2-3: Unrelated repo (no fixture above cwd) with ORBIS_PRIVACY_FILTER_KEY set skips cleanly
-    // when FW_PRIVACY_REQUIRE_BLOOM is off and FW_PRIVACY_BLOOM_FILE is unset.
+    // Confirmed Bloom PII match under FW_PRIVACY_REQUIRE_BLOOM=1 denies even under default advisory config.
+    let advisory_hit = eval_advisory(
+        "Write",
+        json!({"file_path": "src/a.rs", "content": "host = \"DESKTOP-9X4K2M1\""}),
+        &env_active,
+    );
+    assert_eq!(advisory_hit["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Unrelated repo (no fixture above cwd) skips cleanly with ORBIS_PRIVACY_FILTER_KEY set
+    // AND even with a corrupt default-path key when neither FW_PRIVACY_REQUIRE_BLOOM nor FW_PRIVACY_BLOOM_FILE is set.
     let unrelated_repo = std::env::temp_dir().join(format!("orbis-unrelated-repo-{}", std::process::id()));
     std::fs::create_dir_all(&unrelated_repo).unwrap();
     let mut env_key_only = HashMap::new();
@@ -458,6 +466,19 @@ fn privacy_bloom_evaluate_catches_pii_relativizes_allowlist_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(unrelated_res, json!({}));
+    let unrelated_corrupt_default: Value = serde_json::from_str(
+        &evaluate_with_env(
+            "Write",
+            &json!({"file_path": "src/a.rs", "content": "clean"}),
+            &unrelated_event,
+            &deny_cfg,
+            &|k| env_corrupt_default.get(k).cloned(),
+        )
+        .ok()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unrelated_corrupt_default, json!({}));
     let _ = std::fs::remove_dir_all(&unrelated_repo);
 
     // Unconfigured environment skips cleanly.
@@ -468,4 +489,71 @@ fn privacy_bloom_evaluate_catches_pii_relativizes_allowlist_and_fails_closed() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn run_with_reader_denies_not_scanned_fallbacks_when_bloom_required() {
+    use crate::guards::{run_with_reader_env, GuardCli};
+    use fw_core::privacy_bloom::ENV_PRIVACY_REQUIRE_BLOOM;
+    use std::collections::HashMap;
+    use std::io::Cursor;
+
+    let tmp_dir = std::env::temp_dir().join(format!("orbis-hooks-runner-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("guards.json");
+    std::fs::write(
+        &cfg_path,
+        json!({"enabled": true, "modules": {(MODULE_NAME): {"enabled": true}}}).to_string(),
+    )
+    .unwrap();
+    let cli = GuardCli {
+        config: cfg_path.clone(),
+        module: MODULE_NAME.to_owned(),
+    };
+    let mut env_req = HashMap::new();
+    env_req.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+    let env_off: HashMap<String, String> = HashMap::new();
+
+    // > 1 MiB input denies when FW_PRIVACY_REQUIRE_BLOOM=1, and stays advisory when unset.
+    let oversized = vec![b'x'; 1024 * 1024 + 64];
+    let over_req: Value = serde_json::from_str(&run_with_reader_env(
+        &cli,
+        Cursor::new(&oversized),
+        &|k| env_req.get(k).cloned(),
+    ))
+    .unwrap();
+    assert_eq!(over_req["hookSpecificOutput"]["permissionDecision"], "deny");
+    let over_off: Value = serde_json::from_str(&run_with_reader_env(
+        &cli,
+        Cursor::new(&oversized),
+        &|k| env_off.get(k).cloned(),
+    ))
+    .unwrap();
+    assert!(over_off["hookSpecificOutput"].get("permissionDecision").is_none());
+
+    // Invalid JSON and invalid tool call both deny when FW_PRIVACY_REQUIRE_BLOOM=1.
+    for payload in [b"{not json".as_slice(), b"{}".as_slice()] {
+        let res: Value = serde_json::from_str(&run_with_reader_env(
+            &cli,
+            Cursor::new(payload),
+            &|k| env_req.get(k).cloned(),
+        ))
+        .unwrap();
+        assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    // Invalid settings (missing config file) denies when FW_PRIVACY_REQUIRE_BLOOM=1.
+    let bad_cli = GuardCli {
+        config: tmp_dir.join("missing-guards.json"),
+        module: MODULE_NAME.to_owned(),
+    };
+    let bad_cfg: Value = serde_json::from_str(&run_with_reader_env(
+        &bad_cli,
+        Cursor::new(b"{}"),
+        &|k| env_req.get(k).cloned(),
+    ))
+    .unwrap();
+    assert_eq!(bad_cfg["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

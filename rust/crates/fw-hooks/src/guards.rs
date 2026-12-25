@@ -581,6 +581,14 @@ pub fn run(cli: &GuardCli) -> String {
 }
 
 pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
+    run_with_reader_env(cli, reader, &|k| std::env::var(k).ok())
+}
+
+pub(crate) fn run_with_reader_env(
+    cli: &GuardCli,
+    reader: impl Read,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> String {
     let overlay = desktop::load(cli);
     if matches!(&overlay, Ok(state) if state.enabled == Some(false)) {
         return ALLOW.to_owned();
@@ -601,11 +609,17 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     });
     let mut data = Vec::new();
     let scanner = cli.module == write_security_scan::MODULE_NAME;
+    let require_bloom = scanner && write_security_scan::require_bloom_enabled(env_get);
     let (cfg, overlay) = match cfg {
         Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
         Ok(pair) => pair,
         Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
-        Err(_) if scanner => return write_security_scan::not_scanned("invalid settings", "allow"),
+        Err(_) if scanner => {
+            return write_security_scan::not_scanned(
+                "invalid settings",
+                if require_bloom { "deny" } else { "allow" },
+            );
+        }
         Err(_) => {
             if cli.module == prompt_cache_guard::MODULE_NAME {
                 // Even a partial event can identify an advisory-only submission.
@@ -620,7 +634,12 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
         || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
     let not_scanned = |reason: &str| {
-        write_security_scan::not_scanned(reason, cfg.opts["on_error"].as_str().unwrap_or("allow"))
+        let on_error = if require_bloom {
+            "deny"
+        } else {
+            cfg.opts["on_error"].as_str().unwrap_or("allow")
+        };
+        write_security_scan::not_scanned(reason, on_error)
     };
     let input_error = |data: &[u8]| {
         if scanner {
