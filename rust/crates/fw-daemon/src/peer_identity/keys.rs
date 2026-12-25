@@ -545,7 +545,12 @@ impl HostKeyStore {
             return cached;
         }
         let loaded = Self::load_public_view(root).ok()?;
-        cache_public_view(root, loaded.clone());
-        loaded
+        let mut cache = PUBLIC_VIEW_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry(root.to_path_buf())
+            .or_insert_with(|| loaded)
+            .clone()
     }
 }
