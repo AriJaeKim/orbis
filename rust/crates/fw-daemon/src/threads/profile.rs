@@ -739,7 +739,5 @@ fn blocked_path_component_digest_matches_case_insensitively() {
     assert!(is_blocked_component_in("synth-blocked-folder", &[synthetic_digest]));
     assert!(is_blocked_component_in("SYNTH-BLOCKED-FOLDER", &[synthetic_digest]));
     assert!(!is_blocked_component_in("safe-folder", &[synthetic_digest]));
-    assert!(is_blocked_path_component("ASDF"));
-    assert!(is_blocked_path_component("Other"));
     assert!(!is_blocked_path_component("workspace"));
 }

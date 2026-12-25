@@ -393,9 +393,9 @@ fn privacy_bloom_evaluate_catches_pii_relativizes_allowlist_and_fails_closed() {
         "deny"
     );
 
-    // Explicit key with missing fixture fails closed.
+    // Explicit FW_PRIVACY_BLOOM_FILE pointing to missing fixture fails closed.
     let mut env_missing_fixture = HashMap::new();
-    env_missing_fixture.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex);
+    env_missing_fixture.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex.clone());
     env_missing_fixture.insert(
         ENV_PRIVACY_BLOOM_FILE.to_owned(),
         tmp_root.join("missing.json").to_string_lossy().into_owned(),
@@ -405,6 +405,60 @@ fn privacy_bloom_evaluate_catches_pii_relativizes_allowlist_and_fails_closed() {
             ["hookSpecificOutput"]["permissionDecision"],
         "deny"
     );
+
+    // P2-1: Corrupt default-path key must NOT discard static SAST findings like eval(x).
+    let fake_home = tmp_root.join("fake-home");
+    std::fs::create_dir_all(fake_home.join(".fleet-watch")).unwrap();
+    std::fs::write(fake_home.join(".fleet-watch").join("privacy_filter.key"), "not-a-valid-key").unwrap();
+    let mut env_corrupt_default = HashMap::new();
+    env_corrupt_default.insert("HOME".to_owned(), fake_home.to_string_lossy().into_owned());
+    let corrupt_eval = eval_env("Write", json!({"file_path": "a.py", "content": "eval(x)"}), &env_corrupt_default);
+    assert_eq!(corrupt_eval["hookSpecificOutput"]["permissionDecision"], "deny");
+    let corrupt_reason = corrupt_eval["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(corrupt_reason.contains("eval_injection"), "{corrupt_reason}");
+    assert!(corrupt_reason.contains("keyed_privacy_bloom"), "{corrupt_reason}");
+
+    // P2-2: Under FW_PRIVACY_REQUIRE_BLOOM=1, unrecognized write shape and >256 KiB writes deny
+    // even when config uses default advisory/allow on_error.
+    let advisory_cfg = config(json!({}));
+    let eval_advisory = |tool: &str, input: Value, env: &HashMap<String, String>| -> Value {
+        let event = json!({"cwd": cwd_str});
+        serde_json::from_str(
+            &evaluate_with_env(tool, &input, &event, &advisory_cfg, &|k| env.get(k).cloned())
+                .ok()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let unknown_res = eval_advisory("Write", json!({"file_path": "a.py", "body": "x"}), &env_active);
+    assert_eq!(unknown_res["hookSpecificOutput"]["permissionDecision"], "deny");
+    let big = "x".repeat(MAX_SCAN_BYTES + 1);
+    let big_res = eval_advisory("Write", json!({"file_path": "a.py", "content": big}), &env_active);
+    assert_eq!(big_res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // P2-3: Unrelated repo (no fixture above cwd) with ORBIS_PRIVACY_FILTER_KEY set skips cleanly
+    // when FW_PRIVACY_REQUIRE_BLOOM is off and FW_PRIVACY_BLOOM_FILE is unset.
+    let unrelated_repo = std::env::temp_dir().join(format!("orbis-unrelated-repo-{}", std::process::id()));
+    std::fs::create_dir_all(&unrelated_repo).unwrap();
+    let mut env_key_only = HashMap::new();
+    env_key_only.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex);
+    let unrelated_event = json!({"cwd": unrelated_repo.to_string_lossy()});
+    let unrelated_res: Value = serde_json::from_str(
+        &evaluate_with_env(
+            "Write",
+            &json!({"file_path": "src/a.rs", "content": "clean"}),
+            &unrelated_event,
+            &deny_cfg,
+            &|k| env_key_only.get(k).cloned(),
+        )
+        .ok()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unrelated_res, json!({}));
+    let _ = std::fs::remove_dir_all(&unrelated_repo);
 
     // Unconfigured environment skips cleanly.
     let env_none: HashMap<String, String> = HashMap::new();

@@ -117,12 +117,7 @@ struct Finding {
     more: bool,
 }
 
-fn scan(
-    target: &Target,
-    cwd: Option<&str>,
-    waivers: &[Waiver],
-    env_get: &impl Fn(&str) -> Option<String>,
-) -> Checked<Vec<Finding>> {
+fn scan(target: &Target, cwd: Option<&str>, waivers: &[Waiver]) -> Checked<Vec<Finding>> {
     let key = normalized_path(&target.path, cwd);
     let lines: Vec<&str> = target.text.lines().collect();
     let mut found = Vec::new();
@@ -147,16 +142,6 @@ fn scan(
                 more,
             });
         }
-    }
-    let mut bloom_hits = rules::scan_target_privacy_bloom_with_env(&target.path, &target.text, cwd, env_get)?;
-    if !bloom_hits.is_empty() {
-        let more = bloom_hits.len() > MAX_LINES_PER_RULE;
-        bloom_hits.truncate(MAX_LINES_PER_RULE);
-        found.push(Finding {
-            rule: &rules::PRIVACY_BLOOM_RULE,
-            lines: bloom_hits,
-            more,
-        });
     }
     Ok(found)
 }
@@ -194,12 +179,29 @@ pub(super) fn evaluate_with_env(
     env_get: &impl Fn(&str) -> Option<String>,
 ) -> Checked<String> {
     let on_error = cfg.opts["on_error"].as_str().unwrap_or("allow");
+    let require_bloom = rules::require_bloom_enabled(env_get);
     let targets = match content::extract(tool, input) {
         Extracted::NotAWrite => return Ok(ALLOW.to_owned()),
+        Extracted::Unknown if require_bloom => {
+            return Ok(envelope(
+                MODULE_NAME,
+                "deny",
+                rules::PRIVACY_BLOOM_RULE.id,
+                "Write security scan blocked: unrecognized write format cannot be verified under FW_PRIVACY_REQUIRE_BLOOM.",
+            ));
+        }
         Extracted::Unknown => return Ok(not_scanned("unrecognized write format", on_error)),
         Extracted::Targets(targets) => targets,
     };
     if targets.iter().map(|t| t.text.len()).sum::<usize>() > MAX_SCAN_BYTES {
+        if require_bloom {
+            return Ok(envelope(
+                MODULE_NAME,
+                "deny",
+                rules::PRIVACY_BLOOM_RULE.id,
+                "Write security scan blocked: text exceeds 256 KiB scan limit under FW_PRIVACY_REQUIRE_BLOOM.",
+            ));
+        }
         return Ok(not_scanned("the text is over 256 KiB", on_error));
     }
     let cwd = event["cwd"].as_str();
@@ -207,19 +209,22 @@ pub(super) fn evaluate_with_env(
     let mut left = MAX_REPORTED_FINDINGS;
     let mut first_rule = None;
     let mut truncated = false;
+    let mut bloom_error = false;
     for target in &targets {
-        let findings = match scan(target, cwd, &cfg.waivers.entries, env_get) {
-            Ok(f) => f,
-            Err(_) if rules::privacy_bloom_fail_closed(env_get) => {
-                return Ok(envelope(
-                    MODULE_NAME,
-                    "deny",
-                    rules::PRIVACY_BLOOM_RULE.id,
-                    "Write security scan blocked: keyed privacy Bloom filter failed closed (missing, empty, or mismatched key/fixture).",
-                ));
+        let mut findings = scan(target, cwd, &cfg.waivers.entries)?;
+        match rules::scan_target_privacy_bloom_with_env(&target.path, &target.text, cwd, env_get) {
+            Ok(mut bloom_hits) if !bloom_hits.is_empty() => {
+                let more = bloom_hits.len() > MAX_LINES_PER_RULE;
+                bloom_hits.truncate(MAX_LINES_PER_RULE);
+                findings.push(Finding {
+                    rule: &rules::PRIVACY_BLOOM_RULE,
+                    lines: bloom_hits,
+                    more,
+                });
             }
-            Err(err) => return Err(err),
-        };
+            Ok(_) => {}
+            Err(_) => bloom_error = true,
+        }
         for mut finding in findings {
             if left == 0 {
                 truncated = true;
@@ -240,8 +245,16 @@ pub(super) fn evaluate_with_env(
             ));
         }
     }
-    let Some(first_rule) = first_rule else {
-        return Ok(ALLOW.to_owned());
+    if bloom_error {
+        report.push(
+            "- keyed_privacy_bloom: keyed privacy Bloom filter failed closed (missing, empty, corrupt, or mismatched key/fixture)."
+                .to_owned(),
+        );
+    }
+    let first_rule = match first_rule {
+        Some(rule_id) => rule_id,
+        None if bloom_error => rules::PRIVACY_BLOOM_RULE.id,
+        None => return Ok(ALLOW.to_owned()),
     };
     if truncated {
         report.push("- More findings were left out.".to_owned());
@@ -253,6 +266,9 @@ pub(super) fn evaluate_with_env(
         "Write security scan found code to check. Fix it, or confirm that it is safe.\n{}",
         report.join("\n")
     );
+    if bloom_error {
+        return Ok(envelope(MODULE_NAME, "deny", first_rule, &message));
+    }
     Ok(match cfg.opts["action"].as_str() {
         Some(action @ ("ask" | "deny")) => envelope(MODULE_NAME, action, first_rule, &message),
         _ => advisory("PreToolUse", &message),

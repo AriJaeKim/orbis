@@ -412,22 +412,10 @@ pub(super) const PRIVACY_BLOOM_RULE: Rule = Rule {
 
 const MAX_FIXTURE_ANCESTOR_HOPS: usize = 8;
 
-fn is_non_empty_env(env_get: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
-    env_get(name).is_some_and(|v| !v.trim().is_empty())
-}
-
-fn require_bloom_enabled(env_get: &impl Fn(&str) -> Option<String>) -> bool {
+pub(super) fn require_bloom_enabled(env_get: &impl Fn(&str) -> Option<String>) -> bool {
     env_get(ENV_PRIVACY_REQUIRE_BLOOM).is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
     })
-}
-
-/// True when any explicit privacy Bloom setting is active and errors must fail closed.
-pub(super) fn privacy_bloom_fail_closed(env_get: &impl Fn(&str) -> Option<String>) -> bool {
-    require_bloom_enabled(env_get)
-        || is_non_empty_env(env_get, ENV_PRIVACY_FILTER_KEY)
-        || is_non_empty_env(env_get, ENV_PRIVACY_FILTER_KEY_FILE)
-        || is_non_empty_env(env_get, ENV_PRIVACY_BLOOM_FILE)
 }
 
 fn resolve_bloom_fixture_path(
@@ -465,12 +453,12 @@ fn derive_repo_root_from_fixture(fixture: &Path) -> Option<PathBuf> {
 
 fn load_key_with_env(
     env_get: &impl Fn(&str) -> Option<String>,
-) -> Result<(Option<PrivacyFilterKey>, bool), Failure> {
+) -> Result<Option<PrivacyFilterKey>, Failure> {
     if let Some(raw) = env_get(ENV_PRIVACY_FILTER_KEY) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return PrivacyFilterKey::parse(trimmed)
-                .map(|k| (Some(k), true))
+                .map(Some)
                 .map_err(|_| Failure::Invalid);
         }
     }
@@ -478,7 +466,7 @@ fn load_key_with_env(
         let trimmed = path_str.trim();
         if !trimmed.is_empty() {
             return PrivacyFilterKey::from_file(Path::new(trimmed))
-                .map(|k| (Some(k), true))
+                .map(Some)
                 .map_err(|_| Failure::Invalid);
         }
     }
@@ -489,11 +477,11 @@ fn load_key_with_env(
         let default_path = PathBuf::from(home).join(DEFAULT_KEY_REL_PATH);
         if default_path.is_file() {
             return PrivacyFilterKey::from_file(&default_path)
-                .map(|k| (Some(k), false))
+                .map(Some)
                 .map_err(|_| Failure::Invalid);
         }
     }
-    Ok((None, false))
+    Ok(None)
 }
 
 /// Relativize `target_path` against the repo root (or `cwd`) so per-file `allowlist_macs`
@@ -527,8 +515,10 @@ fn relativize_target_path(target_path: &str, cwd: Option<&str>, repo_root: Optio
 }
 
 /// Scan a write target against the configured keyed-MAC Bloom fixture.
-/// Fails closed when `FW_PRIVACY_REQUIRE_BLOOM=1`, or when an explicit key/fixture path
-/// is configured and missing, corrupt, or key-mismatched.
+/// Fails closed when `FW_PRIVACY_REQUIRE_BLOOM=1`, when `FW_PRIVACY_BLOOM_FILE` is
+/// explicitly set and missing/invalid, or when a loaded key/fixture is corrupt or mismatched.
+/// Skips cleanly in unrelated repos (no fixture above `cwd`) when neither `FW_PRIVACY_REQUIRE_BLOOM`
+/// nor `FW_PRIVACY_BLOOM_FILE` is set.
 pub(super) fn scan_target_privacy_bloom_with_env(
     path: &str,
     text: &str,
@@ -536,7 +526,7 @@ pub(super) fn scan_target_privacy_bloom_with_env(
     env_get: &impl Fn(&str) -> Option<String>,
 ) -> Checked<Vec<usize>> {
     let required = require_bloom_enabled(env_get);
-    let (key, explicit_key) = load_key_with_env(env_get)?;
+    let key = load_key_with_env(env_get)?;
     let (fixture, explicit_fixture, repo_root) = resolve_bloom_fixture_path(cwd, env_get);
 
     if explicit_fixture {
@@ -555,7 +545,7 @@ pub(super) fn scan_target_privacy_bloom_with_env(
         return Ok(Vec::new());
     };
     let Some(fixture_path) = fixture else {
-        if required || explicit_key {
+        if required {
             return Err(Failure::Invalid);
         }
         return Ok(Vec::new());
