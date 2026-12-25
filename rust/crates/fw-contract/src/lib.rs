@@ -8,6 +8,7 @@ pub mod delivery;
 pub mod dispatch;
 pub mod hook_health;
 pub mod mailbox;
+pub mod merge_train;
 pub mod token_efficiency;
 pub mod operations;
 pub mod pairing;
