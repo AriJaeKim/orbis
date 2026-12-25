@@ -28,7 +28,7 @@
         ],
         [
           "rust/crates/fw-daemon/src/harness_api.rs",
-          "assemble_thread_messages("
+          "assemble_thread_messages_with_tail("
         ],
         [
           "rust/crates/fw-daemon/src/web_host_routes/prompt_recording.rs",

@@ -29,16 +29,40 @@
       "title": "Authentication, browser pairing & secrets",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/auth_store.rs",
-          "pub fn init(root: &Path"
+          "rust/crates/fw-daemon/src/http/auth.rs",
+          "auth_store::init("
         ],
         [
-          "rust/crates/fw-daemon/src/secrets_prompt.rs",
-          "pub struct SecretPromptStore"
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "auth::respond("
         ],
         [
-          "rust/crates/fw-daemon/src/tailscale.rs",
-          "pub fn collect_status("
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "peer_verify::respond_pairing("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/route_pipeline.rs",
+          "respond_secrets_prompt("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "crate::tailscale::respond("
+        ],
+        [
+          "web/auth_gate.js",
+          "/v1/auth/login"
+        ],
+        [
+          "web/assets/connect_onboarding.js",
+          "V1_ROUTES.postPairingBegin"
+        ],
+        [
+          "web/assets/t3_visuals_and_secrets.js",
+          "V1_ROUTES.getSecretsPending"
+        ],
+        [
+          "web/assets/bundles/dashboard/58-render-live-tailscale-status.js",
+          "/v1/tailscale/status"
         ]
       ]
     }

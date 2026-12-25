@@ -19,8 +19,40 @@
       "title": "Colab pacing & runtime leases",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/colab_pacing.rs",
-          "pub fn evaluate_colab_pacing("
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "crate::colab_pacing::evaluate_colab_pacing_from_paths("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "respond_colab_status("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "respond_colab_start("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "crate::colab_clear_lock::respond_colab_clear_lock("
+        ],
+        [
+          "rust/crates/fw-daemon/src/live_routes/live_payload.rs",
+          "build_live_colab_pacing("
+        ],
+        [
+          "web/assets/model_catalog_panel.js",
+          "/v1/colab/pacing"
+        ],
+        [
+          "web/assets/bundles/dashboard/52-live-data.js",
+          "/v1/colab/start"
+        ],
+        [
+          "web/assets/bundles/dashboard/52-live-data.js",
+          "/v1/colab/clear-lock"
+        ],
+        [
+          "desktop/src/components/colab-controls/colabControlsApi.ts",
+          "/v1/colab/status"
         ]
       ]
     }

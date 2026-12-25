@@ -27,9 +27,7 @@ SHARD_REQUIRED = frozenset({"schema_version", "domain", "section", "order", "cap
 SHARD_ALLOWED = SHARD_REQUIRED | {"source_modules"}
 ENTRY_REQUIRED = frozenset({"id", "title", "status", "summary"})
 ENTRY_ALLOWED = ENTRY_REQUIRED | {"wiring_checks", "wiring_mode", "requires", "render_mode"}
-REQUIRES_ALLOWED = frozenset({
-    "tools", "settings", "files", "tokens", "production_tokens", "web_assets", "dynamic_rag_tokens",
-})
+REQUIRES_ALLOWED = frozenset({"tools", "settings", "files", "tokens", "production_tokens", "web_assets", "dynamic_rag_tokens"})
 OVERRIDE_ALLOWED = frozenset({"id", "reason", "status", "summary"})
 
 
@@ -41,7 +39,9 @@ def _nonempty_str(value, label):
 
 def _rel_path(value, label):
     text = _nonempty_str(value, label)
-    if text.startswith(("/", "\\")) or "\\" in text or ".." in Path(text).parts:
+    parts = Path(text).parts
+    if (text.startswith(("/", "\\")) or "\\" in text or ".." in parts
+            or Path(text).is_absolute() or bool(Path(text).drive) or (parts and ":" in parts[0])):
         raise ValueError(f"{label}: expected a repository-relative POSIX path, got {text!r}")
     return text
 
@@ -98,7 +98,7 @@ def _validate_requires(raw, label):
             _token_pairs(raw[key], f"{label}.{key}")
 
 
-def _validate_entry(entry, label, seen_ids):
+def _validate_entry(entry, label, seen_ids=None):
     if not isinstance(entry, dict):
         raise ValueError(f"{label}: expected an object")
     missing, extra = ENTRY_REQUIRED - set(entry), set(entry) - ENTRY_ALLOWED
@@ -107,9 +107,10 @@ def _validate_entry(entry, label, seen_ids):
     entry_id = _nonempty_str(entry["id"], f"{label}.id")
     if not SLUG_RE.fullmatch(entry_id):
         raise ValueError(f"{label}.id: expected kebab-case slug, got {entry_id!r}")
-    if entry_id in seen_ids:
-        raise ValueError(f"Duplicate catalog entry ID {entry_id!r}")
-    seen_ids.add(entry_id)
+    if seen_ids is not None:
+        if entry_id in seen_ids:
+            raise ValueError(f"Duplicate catalog entry ID {entry_id!r}")
+        seen_ids.add(entry_id)
     _nonempty_str(entry["title"], f"{label}.title")
     if entry["status"] not in VALID_STATUSES:
         raise ValueError(f"{label}.status: invalid status {entry['status']!r}")
@@ -124,8 +125,11 @@ def _validate_entry(entry, label, seen_ids):
     mode = entry.get("wiring_mode")
     if mode is not None and (not has_checks or mode not in ("raw", "production_compact")):
         raise ValueError(f"{label}.wiring_mode: invalid value {mode!r}")
-    if entry.get("render_mode", "prose") not in ("prose", "oss_gates"):
-        raise ValueError(f"{label}.render_mode: invalid value {entry.get('render_mode')!r}")
+    render_mode = entry.get("render_mode", "prose")
+    if render_mode not in ("prose", "oss_gates"):
+        raise ValueError(f"{label}.render_mode: invalid value {render_mode!r}")
+    if render_mode == "oss_gates" and has_checks:
+        raise ValueError(f"{label}.render_mode: 'oss_gates' cannot be combined with wiring_checks")
     if "requires" in entry:
         _validate_requires(entry["requires"], f"{label}.requires")
 
@@ -136,7 +140,8 @@ def _apply_overrides(overrides_dir, entry_index):
     seen_override_ids = set()
     for path in sorted(overrides_dir.glob("*.json")):
         doc = load_sorted_json(path)
-        if doc.get("schema_version") != 1 or set(doc) != {"schema_version", "overrides"} or not isinstance(doc["overrides"], list):
+        sv = doc.get("schema_version")
+        if isinstance(sv, bool) or sv != 1 or set(doc) != {"schema_version", "overrides"} or not isinstance(doc["overrides"], list):
             raise ValueError(f"{path.name}: expected schema_version=1 and overrides list")
         for i, item in enumerate(doc["overrides"]):
             lbl = f"{path.name}:overrides[{i}]"
@@ -151,12 +156,14 @@ def _apply_overrides(overrides_dir, entry_index):
             seen_override_ids.add(target_id)
             if "status" not in item and "summary" not in item:
                 raise ValueError(f"{lbl}: override must set status or summary")
+            entry = entry_index[target_id]
             if "status" in item:
-                if item["status"] not in VALID_STATUSES:
-                    raise ValueError(f"{lbl}.status: invalid status {item['status']!r}")
-                entry_index[target_id]["status"] = item["status"]
+                entry["status"] = item["status"]
             if "summary" in item:
-                entry_index[target_id]["summary"] = _nonempty_str(item["summary"], f"{lbl}.summary")
+                entry["summary"] = item["summary"]
+            _validate_entry(entry, lbl)
+            if "status" in item:
+                entry["_status_overridden"] = True
 
 
 def load_catalog_shards(catalog_dir=CATALOG_DIR, expected_shards=EXPECTED_DOMAIN_SHARDS):
@@ -176,8 +183,9 @@ def load_catalog_shards(catalog_dir=CATALOG_DIR, expected_shards=EXPECTED_DOMAIN
         extra = set(shard) - SHARD_ALLOWED
         if missing or extra:
             raise ValueError(f"{path.name}: invalid keys (missing={sorted(missing)}, extra={sorted(extra)})")
-        if shard["schema_version"] != 1:
-            raise ValueError(f"{path.name}: unsupported schema_version {shard['schema_version']!r}")
+        sv = shard["schema_version"]
+        if isinstance(sv, bool) or sv != 1:
+            raise ValueError(f"{path.name}: unsupported schema_version {sv!r}")
         domain = _nonempty_str(shard["domain"], f"{path.name}.domain")
         if domain != path.stem or not SLUG_RE.fullmatch(domain):
             raise ValueError(f"{path.name}: domain {domain!r} must match kebab-case filename stem")
@@ -208,10 +216,12 @@ def load_catalog_shards(catalog_dir=CATALOG_DIR, expected_shards=EXPECTED_DOMAIN
                 cleaned.append(p)
             domains_by_section[section][cap_label] = cleaned
         modules = shard.get("source_modules", [])
-        if not isinstance(modules, list) or len(set(modules)) != len(modules):
+        if not isinstance(modules, list):
             raise ValueError(f"{path.name}: source_modules must be a list of unique module stems")
         for i, mod in enumerate(modules):
             _rel_path(mod, f"{path.name}.source_modules[{i}]")
+        if len(set(modules)) != len(modules):
+            raise ValueError(f"{path.name}: source_modules must be a list of unique module stems")
         entries = shard["entries"]
         if not isinstance(entries, list) or not entries:
             raise ValueError(f"{path.name}: entries must be a non-empty list")
@@ -265,31 +275,20 @@ def _dynamic_rag_source():
 
 
 def _requires_met(req, settings, tools, dynamic_source):
-    if not req:
-        return True
-    if "tools" in req and not (set(req["tools"]) <= tools):
-        return False
-    if "settings" in req and not all(label in settings for label in req["settings"]):
-        return False
-    if "files" in req and not all((ROOT / rel).is_file() for rel in req["files"]):
-        return False
-    if "tokens" in req and not all(tok in atlas.read(ROOT / rel) for rel, tok in req["tokens"]):
-        return False
-    if "production_tokens" in req and not all(tok in atlas.production(ROOT / rel) for rel, tok in req["production_tokens"]):
-        return False
-    if "web_assets" in req and not all(tok in atlas.web_asset(asset) for asset, tok in req["web_assets"]):
-        return False
-    if "dynamic_rag_tokens" in req and not all(tok in dynamic_source for tok in req["dynamic_rag_tokens"]):
-        return False
-    return True
+    return not req or (
+        set(req.get("tools", ())) <= tools
+        and all(label in settings for label in req.get("settings", ()))
+        and all((ROOT / rel).is_file() for rel in req.get("files", ()))
+        and all(tok in atlas.read(ROOT / rel) for rel, tok in req.get("tokens", ()))
+        and all(tok in atlas.production(ROOT / rel) for rel, tok in req.get("production_tokens", ()))
+        and all(tok in atlas.web_asset(asset) for asset, tok in req.get("web_assets", ()))
+        and all(tok in dynamic_source for tok in req.get("dynamic_rag_tokens", ()))
+    )
 
 
 def _eval_wiring(checks, mode):
-    if mode == "production_compact":
-        wired = all(tok in "".join(atlas.production(ROOT / rel).split()) for rel, tok in checks)
-    else:
-        wired = all(tok in atlas.read(ROOT / rel) for rel, tok in checks)
-    return "Live & Wired" if wired else "Partially Wired / Drifted"
+    reader = (lambda rel: "".join(atlas.production(ROOT / rel).split())) if mode == "production_compact" else (lambda rel: atlas.read(ROOT / rel))
+    return "Live & Wired" if all(tok in reader(rel) for rel, tok in checks) else "Partially Wired / Drifted"
 
 
 def evidence(shards, settings, tools):
@@ -305,12 +304,14 @@ def evidence(shards, settings, tools):
             if entry.get("render_mode") == "oss_gates":
                 gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
                 if gates:
-                    details[section].append(f"{entry['summary']} · {codes(gates)}")
+                    prefix = f"**{entry['title']}** · {entry['status']}. " if entry.get("_status_overridden") else ""
+                    details[section].append(f"{prefix}{entry['summary']} · {codes(gates)}")
                 continue
             summary = entry["summary"]
-            if "wiring_checks" in entry:
-                live_status = _eval_wiring(entry["wiring_checks"], entry.get("wiring_mode", "raw"))
-                summary = summary.replace("{status}", live_status)
+            if entry.get("_status_overridden"):
+                summary = summary.replace("{status}", entry["status"]) if "{status}" in summary else f"**{entry['title']}** · {entry['status']}. {summary}"
+            elif "wiring_checks" in entry:
+                summary = summary.replace("{status}", _eval_wiring(entry["wiring_checks"], entry.get("wiring_mode", "raw")))
             details[section].append(summary)
     for label, values in declarations().items():
         if not values:

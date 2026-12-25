@@ -584,19 +584,31 @@ class FeatureCatalogTests(unittest.TestCase):
                 self.assertNotIn(entry["id"], seen_ids)
                 seen_ids.add(entry["id"])
                 self.assertIn(entry["status"], reality.STATUSES)
+        for shard in shards:
+            for entry in shard["entries"]:
+                if "wiring_checks" in entry and not entry.get("_status_overridden"):
+                    live_status = catalog._eval_wiring(entry["wiring_checks"], entry.get("wiring_mode", "raw"))
+                    self.assertEqual(
+                        entry["status"], live_status,
+                        f"{shard['domain']}:{entry['id']} declared status {entry['status']!r} != live {live_status!r}",
+                    )
         self.assertEqual(set(domains_by_section), set(catalog.SECTIONS))
 
     def test_shard_validator_rejects_invalid_shards_and_applies_overrides(self):
-        def make_shard(domain="alpha-domain", entry_id="alpha-item", status="Live & Wired", prefix="alpha", order=10):
+        def make_shard(domain="alpha-domain", entry_id="alpha-item", status="Live & Wired", prefix="alpha", order=10,
+                       wiring=False):
+            entry = {
+                "id": entry_id,
+                "status": status,
+                "summary": "Verified capability · {status}." if wiring else "Verified capability summary.",
+                "title": "Alpha Capability",
+            }
+            if wiring:
+                entry["wiring_checks"] = [["tools/generate_feature_catalog.py", "def load_catalog_shards("]]
             return {
                 "capabilities": {f"Cap {domain}": [prefix]},
                 "domain": domain,
-                "entries": [{
-                    "id": entry_id,
-                    "status": status,
-                    "summary": "Verified capability summary.",
-                    "title": "Alpha Capability",
-                }],
+                "entries": [entry],
                 "order": order,
                 "schema_version": 1,
                 "section": catalog.PLATFORM,
@@ -613,7 +625,7 @@ class FeatureCatalogTests(unittest.TestCase):
             shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
             self.assertEqual(len(shards), 1)
 
-            # Valid override applies cleanly.
+            # Valid override on non-wiring entry renders overridden status and summary in evidence().
             write_json(cat / "overrides/01-note.json", {
                 "overrides": [{
                     "id": "alpha-item",
@@ -626,7 +638,56 @@ class FeatureCatalogTests(unittest.TestCase):
             shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
             self.assertEqual(shards[0]["entries"][0]["status"], "Partially Wired / Drifted")
             self.assertEqual(shards[0]["entries"][0]["summary"], "Overridden summary.")
+            rendered = catalog.evidence(shards, {}, set())[catalog.PLATFORM]
+            self.assertIn("**Alpha Capability** · Partially Wired / Drifted. Overridden summary.", rendered)
+
+            # Override summary cannot leak literal {status} on non-wiring entries.
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Bad placeholder leak.",
+                    "summary": "Leaked {status} summary.",
+                }],
+                "schema_version": 1,
+            })
+            with self.assertRaisesRegex(ValueError, r"requires wiring_checks"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Valid status override on wiring entry overrides live wiring status in rendered evidence().
+            write_json(cat / "domains/alpha-domain.json", make_shard(wiring=True))
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Force drifted status.",
+                    "status": "Partially Wired / Drifted",
+                }],
+                "schema_version": 1,
+            })
+            shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
+            rendered_wiring = catalog.evidence(shards, {}, set())[catalog.PLATFORM]
+            self.assertIn("Verified capability · Partially Wired / Drifted.", rendered_wiring)
+
+            # Override summary on wiring entry must keep {status} placeholder.
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Missing placeholder.",
+                    "summary": "Summary without placeholder.",
+                }],
+                "schema_version": 1,
+            })
+            with self.assertRaisesRegex(ValueError, r"must include '\{status\}'"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Boolean schema_version in override file is rejected.
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [],
+                "schema_version": True,
+            })
+            with self.assertRaisesRegex(ValueError, "schema_version=1"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
             (cat / "overrides/01-note.json").unlink()
+            write_json(cat / "domains/alpha-domain.json", make_shard())
 
             # Duplicate entry IDs across shards fail.
             write_json(cat / "domains/beta-domain.json", make_shard("beta-domain", entry_id="alpha-item", prefix="beta", order=20))
@@ -644,6 +705,35 @@ class FeatureCatalogTests(unittest.TestCase):
             del bad_missing["entries"][0]["title"]
             write_json(cat / "domains/alpha-domain.json", bad_missing)
             with self.assertRaisesRegex(ValueError, "invalid keys"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Boolean schema_version fails.
+            bad_bool_sv = make_shard()
+            bad_bool_sv["schema_version"] = True
+            write_json(cat / "domains/alpha-domain.json", bad_bool_sv)
+            with self.assertRaisesRegex(ValueError, "unsupported schema_version"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Unhashable element in source_modules raises ValueError, never TypeError.
+            bad_mod = make_shard()
+            bad_mod["source_modules"] = [{"nested": "obj"}]
+            write_json(cat / "domains/alpha-domain.json", bad_mod)
+            with self.assertRaisesRegex(ValueError, "expected a non-empty string"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Windows drive-prefixed paths are rejected in _rel_path (source_modules and wiring_checks).
+            for bad_path in ("C:/Windows/win.ini", "C:relative/file.rs"):
+                bad_win = make_shard()
+                bad_win["source_modules"] = [bad_path]
+                write_json(cat / "domains/alpha-domain.json", bad_win)
+                with self.subTest(bad_path=bad_path), self.assertRaisesRegex(ValueError, "repository-relative POSIX path"):
+                    catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # render_mode == "oss_gates" combined with wiring_checks fails.
+            bad_oss = make_shard(wiring=True)
+            bad_oss["entries"][0]["render_mode"] = "oss_gates"
+            write_json(cat / "domains/alpha-domain.json", bad_oss)
+            with self.assertRaisesRegex(ValueError, "cannot be combined with wiring_checks"):
                 catalog.load_catalog_shards(cat, expected_shards=1)
 
             # Unsorted JSON keys fail.
