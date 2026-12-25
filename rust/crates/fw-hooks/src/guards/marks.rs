@@ -19,8 +19,8 @@ pub(super) const RETURNS: &str = "\u{e005}";
 /// What has yet to end.
 #[derive(Clone, Copy, PartialEq)]
 enum Open {
-    Expansion,
-    Tick,
+    Expansion { assignment: bool },
+    Tick { assignment: bool },
     Group,
     /// Such as the `if` before a `fi`.
     Keyword,
@@ -37,6 +37,8 @@ struct Marker {
     word: String,
     /// Whether the current word is not the first one of its command.
     begun: bool,
+    /// Whether the current word in command position continues a prefix assignment.
+    assigned: bool,
     /// Whether the previous word was a wrapper (`command`, `builtin`, `time`) that accepts flags.
     wrapper: bool,
 }
@@ -67,14 +69,19 @@ pub(super) fn mark(text: &str) -> String {
         match c {
             '$' if next == Some('(') => {
                 chars.next();
-                marker.start(UNKNOWN, "$(", Open::Expansion);
+                marker.start(UNKNOWN, "$(", Open::Expansion { assignment: false });
             }
-            '`' => match marker.open.iter().rposition(|&open| open == Open::Tick) {
+            '`' => match marker
+                .open
+                .iter()
+                .rposition(|open| matches!(open, Open::Tick { .. }))
+            {
                 Some(at) => {
+                    let assignment = matches!(marker.open[at], Open::Tick { assignment: true });
                     marker.open.truncate(at);
-                    marker.end(c, next);
+                    marker.end(c, next, assignment);
                 }
-                None => marker.start(UNKNOWN, "`", Open::Tick),
+                None => marker.start(UNKNOWN, "`", Open::Tick { assignment: false }),
             },
             '(' => {
                 marker.end_word();
@@ -84,12 +91,14 @@ pub(super) fn mark(text: &str) -> String {
                 marker.end_word();
                 let last = marker.open.last().copied();
                 // The one after a pattern of a `case` ends no group.
-                if !matches!(last, Some(Open::Expansion | Open::Group)) {
+                if !matches!(last, Some(Open::Expansion { .. } | Open::Group)) {
                     marker.next_command(")");
                     continue;
                 }
                 marker.open.pop();
-                marker.end(c, next.filter(|_| last == Some(Open::Expansion)));
+                let assignment = matches!(last, Some(Open::Expansion { assignment: true }));
+                let expansion = matches!(last, Some(Open::Expansion { .. }));
+                marker.end(c, next.filter(|_| expansion), assignment);
             }
             '|' if next == Some('|') => {
                 chars.next();
@@ -126,16 +135,20 @@ impl Marker {
     }
 
     /// Starts a group, which has commands of its own.
-    fn start(&mut self, sign: &str, text: &str, open: Open) {
-        if matches!(open, Open::Expansion | Open::Tick)
-            && !self.begun
-            && !is_assignment(&self.word)
-        {
-            if let Some((_, leaves @ false)) = self.shells.last_mut() {
-                *leaves = true;
-                let at = self.out.len() - self.word.len();
-                self.out.insert_str(at, &format!(" {LEAVES} "));
+    fn start(&mut self, sign: &str, text: &str, mut open: Open) {
+        let assignment = !self.begun && (self.assigned || is_assignment(&self.word));
+        match &mut open {
+            Open::Expansion { assignment: slot } | Open::Tick { assignment: slot } => {
+                *slot = assignment;
+                if !self.begun && !assignment {
+                    if let Some((_, leaves @ false)) = self.shells.last_mut() {
+                        *leaves = true;
+                        let at = self.out.len() - self.word.len();
+                        self.out.insert_str(at, &format!(" {LEAVES} "));
+                    }
+                }
             }
+            Open::Group | Open::Keyword => {}
         }
         self.out.push_str(sign);
         self.open.push(open);
@@ -144,10 +157,10 @@ impl Marker {
     }
 
     /// Ends a group with `c`. `next` goes on with the word around it.
-    fn end(&mut self, c: char, next: Option<char>) {
+    fn end(&mut self, c: char, next: Option<char>, assignment: bool) {
         self.out.push(c);
         self.word.clear();
-        self.begun = true;
+        self.begun = !assignment;
         self.wrapper = false;
         self.settle(self.open.len() + 1);
         while self
@@ -160,7 +173,9 @@ impl Marker {
             }
         }
         let ends = |c: char| c.is_whitespace() || ";|&()<>`}".contains(c);
-        if next.is_some_and(|c| !ends(c)) {
+        let continues = next.is_some_and(|c| !ends(c));
+        self.assigned = assignment && continues;
+        if continues {
             self.out.push_str(UNKNOWN);
         }
     }
@@ -178,6 +193,7 @@ impl Marker {
         self.out.push_str(text);
         self.word.clear();
         self.begun = false;
+        self.assigned = false;
         self.wrapper = false;
     }
 
@@ -195,7 +211,8 @@ impl Marker {
     /// Ends a word, which may be a keyword.
     fn end_word(&mut self) {
         let word = std::mem::take(&mut self.word);
-        if self.begun || word.is_empty() {
+        let assigned = std::mem::take(&mut self.assigned);
+        if self.begun || assigned || word.is_empty() {
             return;
         }
         match &*word {
@@ -226,8 +243,10 @@ impl Marker {
                         .strip_prefix('-')
                         .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b == b'p')) => {}
                 "--" if self.wrapper => self.wrapper = false,
-                cmd if matches!(cmd, "cd" | "pushd" | "chdir" | "eval" | "source" | ".")
-                    || cmd.starts_with(['$', '`']) =>
+                cmd if matches!(
+                    cmd,
+                    "cd" | "pushd" | "popd" | "chdir" | "eval" | "source" | "."
+                ) || cmd.contains(['$', '`']) =>
                 {
                     self.begun = true;
                     self.wrapper = false;
