@@ -259,13 +259,42 @@ pub struct PrunedHistory {
     pub dropped_turns: usize,
     pub total_tokens: u32,
     pub watermark_triggered: bool,
+    /// Index of the first turn after the last evicted unprotected turn (pass back as
+    /// `previous_cut_index` on the next turn for stateful hysteresis stability).
+    pub cut_index: usize,
 }
 
 /// Hysteresis chunked eviction: keeps history 100% append-only while under `high_watermark_pct`
-/// (default 85%), and when crossed drops oldest unprotected turns in one jump down to
-/// `low_watermark_pct` (default 60%) so subsequent turns regain full KV prefix hits.
+/// (default 85%), and when crossed drops oldest unprotected turns in fixed chunks of size
+/// `high_limit - low_limit` (or from `previous_cut_index` down to `low_limit` when stateful)
+/// so the oldest kept turn stays pinned across subsequent turns for full KV prefix hits.
 pub fn prune_history_hysteresis(
     turns: &[HistoryTurn],
+    budget_tokens: u32,
+    high_watermark_pct: u8,
+    low_watermark_pct: u8,
+    recent_protected_turns: usize,
+) -> PrunedHistory {
+    prune_history_hysteresis_from(
+        turns,
+        0,
+        budget_tokens,
+        high_watermark_pct,
+        low_watermark_pct,
+        recent_protected_turns,
+    )
+}
+
+/// Stateful hysteresis eviction anchored at `previous_cut_index`.
+///
+/// Unprotected turns strictly before `previous_cut_index` stay evicted without re-triggering
+/// eviction; a fresh jump down to `low_watermark_pct` occurs only when active tokens exceed
+/// `high_watermark_pct`. When `previous_cut_index == 0`, fixed chunk quantization
+/// (`ceil((total - high_cap) / chunk) * chunk`) keeps stateless callers pinned to the same
+/// oldest turn across all turns within each hysteresis window.
+pub fn prune_history_hysteresis_from(
+    turns: &[HistoryTurn],
+    previous_cut_index: usize,
     budget_tokens: u32,
     high_watermark_pct: u8,
     low_watermark_pct: u8,
@@ -275,35 +304,71 @@ pub fn prune_history_hysteresis(
         .iter()
         .map(|t| estimate_tokens(&t.content, ContentClass::Mixed).max(1))
         .collect();
-    let total: u32 = costs.iter().copied().sum();
     let high_limit = ((budget_tokens as u64) * (high_watermark_pct.min(100) as u64) / 100) as u32;
-    let low_limit = ((budget_tokens as u64) * (low_watermark_pct.min(high_watermark_pct) as u64) / 100) as u32;
-
-    if total <= high_limit.min(budget_tokens) {
-        return PrunedHistory {
-            turns: turns.to_vec(),
-            dropped_turns: 0,
-            total_tokens: total,
-            watermark_triggered: false,
-        };
-    }
+    let high_cap = high_limit.min(budget_tokens);
+    let low_limit = ((budget_tokens as u64) * (low_watermark_pct.min(high_watermark_pct) as u64) / 100)
+        as u32;
+    let low_cap = low_limit.min(high_cap);
 
     let protected_tail_start = turns.len().saturating_sub(recent_protected_turns);
+    let prior_cut = previous_cut_index.min(turns.len());
     let mut keep = vec![true; turns.len()];
-    let mut remaining = total;
+    let mut remaining = 0u32;
     let mut dropped = 0usize;
 
     for idx in 0..turns.len() {
-        if remaining <= low_limit {
-            break;
-        }
         let is_protected = turns[idx].protected || idx >= protected_tail_start;
-        if is_protected {
-            continue;
+        if idx < prior_cut && !is_protected {
+            keep[idx] = false;
+            dropped += 1;
+        } else {
+            remaining = remaining.saturating_add(costs[idx]);
         }
-        keep[idx] = false;
-        remaining = remaining.saturating_sub(costs[idx]);
-        dropped += 1;
+    }
+
+    let mut cut_index = prior_cut;
+    let mut watermark_triggered = false;
+
+    if remaining > high_cap {
+        if prior_cut > 0 {
+            for idx in prior_cut..turns.len() {
+                if remaining <= low_cap {
+                    break;
+                }
+                let is_protected = turns[idx].protected || idx >= protected_tail_start;
+                if is_protected {
+                    continue;
+                }
+                keep[idx] = false;
+                remaining = remaining.saturating_sub(costs[idx]);
+                dropped += 1;
+                cut_index = idx + 1;
+                watermark_triggered = true;
+            }
+        } else {
+            // Fixed-chunk eviction: drop ceil((remaining - high_cap) / chunk_size) chunks so
+            // consecutive stateless turns inside the same chunk window keep the exact same cut.
+            let chunk_size = high_cap.saturating_sub(low_cap).max(1);
+            let overflow = remaining.saturating_sub(high_cap);
+            let chunks_to_drop = overflow.div_ceil(chunk_size);
+            let drop_target = chunks_to_drop.saturating_mul(chunk_size);
+            let mut dropped_tokens = 0u32;
+            for idx in 0..turns.len() {
+                if dropped_tokens >= drop_target && remaining <= high_cap {
+                    break;
+                }
+                let is_protected = turns[idx].protected || idx >= protected_tail_start;
+                if is_protected {
+                    continue;
+                }
+                keep[idx] = false;
+                remaining = remaining.saturating_sub(costs[idx]);
+                dropped_tokens = dropped_tokens.saturating_add(costs[idx]);
+                dropped += 1;
+                cut_index = idx + 1;
+                watermark_triggered = true;
+            }
+        }
     }
 
     let kept_turns: Vec<HistoryTurn> = turns
@@ -317,6 +382,7 @@ pub fn prune_history_hysteresis(
         turns: kept_turns,
         dropped_turns: dropped,
         total_tokens: remaining,
-        watermark_triggered: dropped > 0,
+        watermark_triggered,
+        cut_index,
     }
 }

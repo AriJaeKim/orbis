@@ -28,7 +28,7 @@ use canonical::{
     estimate_tokens, truncate_utf8_bytes,
 };
 use packing::{
-    EmitOrder, HistoryTurn, PackItem, pack_items, prune_history_hysteresis,
+    EmitOrder, HistoryTurn, PackItem, pack_items, prune_history_hysteresis_from,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -166,6 +166,8 @@ pub struct PromptCompilerInput {
     pub max_semi_stable_items: Option<usize>,
     /// Band 3: Conversation history turns + dynamic retrieved RAG evidence.
     pub history: Vec<HistoryTurn>,
+    /// Optional cut watermark returned by the previous turn's `CompiledPrompt::history_cut_index`.
+    pub history_cut_index: usize,
     pub retrieved_evidence: Vec<PackItem>,
     pub max_evidence_items: Option<usize>,
     /// Band 4: Raw user prompt + volatile turn metadata (git HEAD/branch, routine prefs, observation digest).
@@ -213,6 +215,8 @@ pub struct CompiledPrompt {
     pub rendered: String,
     pub snapshot: PromptSnapshot,
     pub total_tokens: u32,
+    /// Updated hysteresis cut watermark to pass into the next turn's `history_cut_index`.
+    pub history_cut_index: usize,
 }
 
 impl CompiledPrompt {
@@ -245,7 +249,7 @@ impl PromptCompiler {
         let (band0, sys_piece_text, tools_piece_json) = self.compile_band0(input);
         let band1 = self.compile_band1(input);
         let band2 = self.compile_band2(input);
-        let band3 = self.compile_band3(input);
+        let (band3, history_cut_index) = self.compile_band3(input);
         let band4 = self.compile_band4(input);
 
         let bands = [band0, band1, band2, band3, band4];
@@ -301,6 +305,7 @@ impl PromptCompiler {
             rendered,
             snapshot,
             total_tokens,
+            history_cut_index,
         }
     }
 
@@ -444,7 +449,7 @@ impl PromptCompiler {
         )
     }
 
-    fn compile_band3(&self, input: &PromptCompilerInput) -> CompiledBand {
+    fn compile_band3(&self, input: &PromptCompilerInput) -> (CompiledBand, usize) {
         // Reserve up to 35% of Band 3 for dynamic retrieved evidence when present;
         // remaining budget belongs to append-only hysteresis-pruned history.
         let evidence_cap = if input.retrieved_evidence.is_empty() {
@@ -462,8 +467,9 @@ impl PromptCompiler {
                 protected: turn.protected,
             })
             .collect();
-        let pruned = prune_history_hysteresis(
+        let pruned = prune_history_hysteresis_from(
             &scrubbed_history,
+            input.history_cut_index,
             history_budget,
             self.history_high_watermark_pct,
             self.history_low_watermark_pct,
@@ -513,14 +519,15 @@ impl PromptCompiler {
         } else {
             evidence.dropped_reason
         };
-        finalize_band(
+        let band = finalize_band(
             BandKind::DynamicEvidence,
             blocks.join("\n"),
             self.budgets.dynamic_evidence,
             ContentClass::Mixed,
             dropped,
             reason,
-        )
+        );
+        (band, pruned.cut_index)
     }
 
     fn compile_band4(&self, input: &PromptCompilerInput) -> CompiledBand {

@@ -67,6 +67,7 @@ fn base_input() -> PromptCompilerInput {
                 protected: false,
             },
         ],
+        history_cut_index: 0,
         retrieved_evidence: Vec::new(),
         max_evidence_items: Some(8),
         user_prompt: "Turn 1: verify git commit isolation.".into(),
@@ -284,5 +285,55 @@ fn knapsack_exact_fit_does_not_drop_items_under_small_budgets_and_snapshot_avoid
     assert_eq!(
         compiled.bands.iter().map(|b| b.tokens).sum::<u32>(),
         compiled.total_tokens
+    );
+}
+
+#[test]
+fn hysteresis_eviction_keeps_oldest_turn_pinned_across_multiple_turns() {
+    use fw_core::prompt_compiler::packing::{
+        prune_history_hysteresis, prune_history_hysteresis_from,
+    };
+
+    let make_turn = |i: usize| HistoryTurn {
+        role: if i.is_multiple_of(2) { "user" } else { "assistant" }.into(),
+        content: format!("turn-{i:02} {}", "payload ".repeat(10)),
+        protected: false,
+    };
+
+    // Budget 240 tokens, high=85% (204), low=60% (144) -> chunk=60 tokens (~3 turns of ~20 tok).
+    let mut history: Vec<HistoryTurn> = (0..10).map(make_turn).collect();
+    let mut stateless_oldest = Vec::new();
+    let mut stateful_oldest = Vec::new();
+    let mut watermark = 0usize;
+
+    for next_idx in 10..20 {
+        history.push(make_turn(next_idx));
+
+        // 1) Stateless fixed-chunk eviction: oldest kept turn stays pinned for multiple turns.
+        let s = prune_history_hysteresis(&history, 240, 85, 60, 2);
+        assert!(s.total_tokens <= 240);
+        stateless_oldest.push(s.turns[0].content[..7].to_owned());
+
+        // 2) Stateful watermark-carried eviction: oldest kept turn stays pinned until high watermark.
+        let w = prune_history_hysteresis_from(&history, watermark, 240, 85, 60, 2);
+        assert!(w.total_tokens <= 240);
+        watermark = w.cut_index;
+        stateful_oldest.push(w.turns[0].content[..7].to_owned());
+    }
+
+    // Count how many consecutive turn transitions preserved the EXACT same oldest kept turn.
+    let stateless_pinned = stateless_oldest.windows(2).filter(|w| w[0] == w[1]).count();
+    let stateful_pinned = stateful_oldest.windows(2).filter(|w| w[0] == w[1]).count();
+    assert!(
+        stateless_pinned >= 4,
+        "stateless chunked hysteresis must keep oldest turn pinned across multiple turns: {stateless_oldest:?}"
+    );
+    assert!(
+        stateful_pinned >= 4,
+        "stateful watermark hysteresis must keep oldest turn pinned across multiple turns: {stateful_oldest:?}"
+    );
+    assert!(
+        stateless_oldest.last() != stateless_oldest.first(),
+        "eviction must still advance chunks as history grows: {stateless_oldest:?}"
     );
 }

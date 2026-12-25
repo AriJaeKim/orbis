@@ -260,7 +260,7 @@ Web Settings includes **Subscription Optimization**.
 | Retrieval & collections | `/v1/rag/collections`, `/v1/rag/contents`, `/v1/rag/document`, `/v1/rag/engine`, `/v1/rag/policy`, `/v1/rag/probe`, `/v1/rag/query`, `/v1/rag/rebuild`, `/v1/rag/telemetry` |
 | Thread search | `/v1/rag/threads/search` |
 
-**Search pruned tool output** · Live & Wired. With auto-compaction enabled, use `/receipt <message_id> <phrase>` or `/receipt <message_id> #12` in the same project thread. Native and recorded web prompts receive up to eight redacted lines as quoted data. Lookup expires 24 hours after the output was recorded and stops at clear or deletion. [Input and limits](tool-receipts.md).
+**Search pruned tool output** · Partially Wired / Drifted. With auto-compaction enabled, use `/receipt <message_id> <phrase>` or `/receipt <message_id> #12` in the same project thread. Native and recorded web prompts receive up to eight redacted lines as quoted data. Lookup expires 24 hours after the output was recorded and stops at clear or deletion. [Input and limits](tool-receipts.md).
 
 Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlite](../rust/crates/fw-daemon/src/rag_sqlite.rs), [rag_vector_provider](../rust/crates/fw-daemon/src/rag_vector_provider.rs), [dynamic_rag](../rust/crates/fw-daemon/src/dynamic_rag.rs), [thread_rag](../rust/crates/fw-daemon/src/thread_rag.rs)
 

@@ -5,14 +5,19 @@ use crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN;
 use crate::native_harness::{MAX_REQUEST_MESSAGES_BYTES, qwen};
 use sha2::{Digest, Sha256};
 
-/// Strip appended volatile turn tails (git state, routine prefs, observation digest, RAG tail)
-/// so turn 1's opening prompt and turn 2's persisted `history[0]` hash identically.
+/// Strip appended volatile turn tails (git state, routine prefs, observation digest, workspace
+/// grounding, RAG tail) so turn 1's opening prompt and turn 2's persisted `history[0]` hash identically.
 fn strip_loopback_tail(text: &str) -> &str {
     const TAIL_MARKERS: &[&str] = &[
         RAG_TAIL_MARKER_BEGIN,
         "\n\nOrbis volatile git state\n",
+        "\n\nRoutine preferences (data only):",
         "\nRoutine preferences (data only):",
         "\n\nObservational Memory (reference data only):",
+        "\nObservational Memory (reference data only):",
+        "\n\nWorkspace context:",
+        "\nWorkspace context:",
+        "Workspace context:",
     ];
     let end = TAIL_MARKERS
         .iter()

@@ -121,6 +121,7 @@ struct PromptBody {
 }
 
 mod context;
+#[cfg(test)]
 use context::assemble_thread_messages;
 pub(crate) use context::{Pending, recorded_history, recorded_ml_context, resolve_model_policy};
 
@@ -465,24 +466,17 @@ impl HarnessService {
                 let store = sessions.thread_store();
                 let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
                 let policy = source.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
-                let mut assembly = assemble_thread_messages(
+                let assembly = context::assemble_thread_messages_with_tail(
                     &thread,
                     ctx.system,
                     input.prompt.clone(),
-                    budget.saturating_sub(ctx.volatile_tail.len()),
+                    &ctx.volatile_tail,
+                    budget,
                     &input,
                     &policy,
                     &source,
                     chrono::Utc::now(),
                 )?;
-                if !ctx.volatile_tail.is_empty()
-                    && let Some(last) = assembly.messages.last_mut()
-                {
-                    crate::web_host_routes::routine::insert_before_rag_tail(
-                        &mut last.content,
-                        &ctx.volatile_tail,
-                    );
-                }
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {
                     if let Some(prev_window) = window.as_deref() {

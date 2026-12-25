@@ -40,7 +40,7 @@ Line counts include inline tests.
 | fw-contract | `lib fw_contract` | 28 | `lib.rs (368)`, `thread_api.rs (749)`, `work.rs (705)`, `operations.rs (582)` |
 | fw-core | `lib fw_core` | 115 | `lib.rs (78)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1164 | `lib.rs (191)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
-| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `lesson_prompt_inject.rs (2045)` |
+| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `lesson_prompt_inject.rs (1667)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 70 | `lib.rs (47)`, `main.rs (300)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
 

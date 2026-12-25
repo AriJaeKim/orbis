@@ -15,19 +15,20 @@
 //!   context and never blocks a prompt.
 #![forbid(unsafe_code)]
 
+mod dedup;
+pub use dedup::{SessionDedup, MAX_DEDUP_SESSIONS};
+
 use crate::core_compat::json::{
     parse_strict, to_python_json_compact, JsonLimits, NonFinitePolicy,
 };
-use crate::core_compat::storage::{
-    abspath, atomic_write_bytes, lock_sidecar, read_bytes_bounded, ReadState,
-};
+use crate::core_compat::storage::{abspath, lock_sidecar, read_bytes_bounded, ReadState};
+use dedup::{durable_dedup_paths, global_dedup, load_durable_dedup, save_durable_dedup};
 use fw_core::bm25::{stem_english, Bm25Document, Bm25Index};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Hook module name accepted by `fw-hook-shim --module lesson_prompt_inject`.
@@ -69,14 +70,6 @@ pub const KEYWORD_CLAIM_WEIGHT: usize = 1;
 pub const KEYWORD_SCOPE_WEIGHT: usize = 2;
 /// Default minimum milli-BM25 score required before injecting a matched lesson (`1.500`).
 pub const DEFAULT_MIN_SCORE_MILLI: usize = 1_500;
-/// Maximum tracked sessions in the bounded session deduplication LRU.
-pub const MAX_DEDUP_SESSIONS: usize = 256;
-/// Maximum lesson IDs remembered per session in the bounded deduplication store.
-const MAX_DEDUP_IDS_PER_SESSION: usize = 256;
-/// Maximum on-disk byte size accepted for the durable session deduplication store (256 KiB).
-const MAX_DEDUP_FILE_BYTES: usize = 256 * 1024;
-const DEDUP_STORE_FILE: &str = "lesson-inject-dedup.json";
-const DEDUP_LOCK_FILE: &str = "lesson-inject-dedup.lock";
 /// Minimum effective corpus size for BM25 IDF so 1–3 lesson stores remain discriminative.
 const MIN_IDF_CORPUS_SIZE: usize = 4;
 /// Maximum stdin payload bytes read from the host harness.
@@ -164,151 +157,6 @@ impl Default for LessonInjectConfig {
             min_score_milli: DEFAULT_MIN_SCORE_MILLI,
         }
     }
-}
-
-/// Bounded LRU tracking lesson IDs already injected per session (zero duplicates across turns
-/// and across one-shot `fw-hook-shim` process invocations).
-#[derive(Debug, Default)]
-pub struct SessionDedup {
-    injected: BTreeMap<String, BTreeSet<String>>,
-    order: VecDeque<String>,
-}
-
-impl SessionDedup {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn already_injected(&self, session_id: &str, lesson_id: &str) -> bool {
-        self.injected
-            .get(session_id)
-            .is_some_and(|seen| seen.contains(lesson_id))
-    }
-
-    pub fn seen_set(&self, session_id: &str) -> Option<&BTreeSet<String>> {
-        self.injected.get(session_id)
-    }
-
-    pub fn record(&mut self, session_id: &str, lesson_ids: impl IntoIterator<Item = String>) {
-        if session_id.trim().is_empty() {
-            return;
-        }
-        let mut seen = self.injected.remove(session_id).unwrap_or_default();
-        self.order.retain(|s| s != session_id);
-        for id in lesson_ids {
-            if seen.len() >= MAX_DEDUP_IDS_PER_SESSION {
-                break;
-            }
-            seen.insert(id);
-        }
-        self.injected.insert(session_id.to_owned(), seen);
-        self.order.push_back(session_id.to_owned());
-        while self.injected.len() > MAX_DEDUP_SESSIONS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.injected.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub fn clear_session(&mut self, session_id: &str) {
-        self.injected.remove(session_id);
-        self.order.retain(|s| s != session_id);
-    }
-
-    fn from_json(doc: &Value) -> Option<Self> {
-        let obj = doc.as_object()?;
-        if obj.get("schema_version")?.as_u64()? != EXPECTED_SCHEMA_VERSION {
-            return None;
-        }
-        let sessions = obj.get("sessions")?.as_array()?;
-        let mut out = Self::new();
-        for entry in sessions.iter().take(MAX_DEDUP_SESSIONS) {
-            let e = entry.as_object()?;
-            let sid = e.get("session_id")?.as_str()?.trim();
-            if sid.is_empty() || sid.len() > MAX_NODE_CHARS {
-                continue;
-            }
-            let ids: Vec<String> = e
-                .get("lesson_ids")?
-                .as_array()?
-                .iter()
-                .filter_map(|v| v.as_str().and_then(validate_id))
-                .take(MAX_DEDUP_IDS_PER_SESSION)
-                .collect();
-            out.record(sid, ids);
-        }
-        Some(out)
-    }
-
-    fn to_json_bytes(&self) -> Vec<u8> {
-        let sessions: Vec<Value> = self
-            .order
-            .iter()
-            .filter_map(|sid| {
-                let ids = self.injected.get(sid)?;
-                Some(json!({
-                    "session_id": sid,
-                    "lesson_ids": ids.iter().collect::<Vec<_>>(),
-                }))
-            })
-            .collect();
-        to_python_json_compact(&json!({
-            "schema_version": EXPECTED_SCHEMA_VERSION,
-            "sessions": sessions,
-        }))
-        .into_bytes()
-    }
-}
-
-fn durable_dedup_paths(skill_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
-    if skill_dir
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let root = abspath(skill_dir);
-    if !verify_dir_no_reparse(&root) {
-        return None;
-    }
-    let daemon = root.join(DAEMON_DIR);
-    if daemon.exists() && !verify_dir_no_reparse(&daemon) {
-        return None;
-    }
-    let _ = std::fs::create_dir_all(&daemon);
-    if !verify_dir_no_reparse(&daemon) {
-        return None;
-    }
-    Some((
-        root,
-        daemon.join(DEDUP_STORE_FILE),
-        daemon.join(DEDUP_LOCK_FILE),
-    ))
-}
-
-fn load_durable_dedup(root: &Path, store_path: &Path) -> SessionDedup {
-    let (raw, state) = read_bytes_bounded(store_path, Some(root), MAX_DEDUP_FILE_BYTES);
-    if state != ReadState::Ok {
-        return SessionDedup::new();
-    }
-    raw.and_then(|bytes| parse_strict(&bytes, strict_limits(MAX_DEDUP_FILE_BYTES)).ok())
-        .and_then(|doc| SessionDedup::from_json(&doc))
-        .unwrap_or_default()
-}
-
-fn global_dedup() -> &'static Mutex<SessionDedup> {
-    static DEDUP: OnceLock<Mutex<SessionDedup>> = OnceLock::new();
-    DEDUP.get_or_init(|| Mutex::new(SessionDedup::new()))
-}
-
-/// Clear in-memory session deduplication state for `session_id` (e.g. on `/clear` or test reset).
-pub fn clear_session_dedup(session_id: &str) {
-    global_dedup()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear_session(session_id);
 }
 
 /// Sanitized live Coach lesson candidate eligible for prompt matching.
@@ -1400,7 +1248,16 @@ pub fn evaluate_event_with_dedup(
 /// missing/corrupt/redirected store, or no matching live lessons. Deduplicates per `session_id`
 /// durably across one-shot CLI invocations when `skill_dir` is configured.
 pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> {
-    let session_id = event
+    // Short-circuit before touching the filesystem or creating a sidecar lock.
+    if !cfg.enabled {
+        return None;
+    }
+    let obj = event.as_object()?;
+    if obj.get("hook_event_name").and_then(Value::as_str) != Some(HOOK_EVENT_USER_PROMPT_SUBMIT) {
+        return None;
+    }
+    let _prompt = extract_prompt(obj)?;
+    let session_id = obj
         .get("session_id")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1416,10 +1273,7 @@ pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> 
                     let mut durable = load_durable_dedup(&root, &store_path);
                     let result = evaluate_event_with_dedup(event, cfg, Some(&mut durable));
                     if result.is_some() {
-                        let bytes = durable.to_json_bytes();
-                        if bytes.len() <= MAX_DEDUP_FILE_BYTES {
-                            let _ = atomic_write_bytes(&store_path, &bytes, true, 4, 15);
-                        }
+                        save_durable_dedup(&store_path, &mut durable);
                     }
                     return result;
                 }
@@ -1469,14 +1323,19 @@ pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
 }
 
 #[cfg(test)]
+#[path = "lesson_prompt_inject/tests.rs"]
+mod dedup_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::dedup::{DEDUP_LOCK_FILE, DEDUP_STORE_FILE};
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir(prefix: &str) -> PathBuf {
+    pub(super) fn temp_dir(prefix: &str) -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir();
         #[cfg(target_os = "macos")]
@@ -1549,33 +1408,42 @@ mod tests {
 
         let event = json!({
             "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-no-write",
             "prompt": "Please run cargo clippy on the daemon crate"
         });
 
-        // Disabled config -> None.
         let disabled_cfg = LessonInjectConfig {
             enabled: false,
             skill_dir: Some(root.clone()),
             ..LessonInjectConfig::default()
         };
         assert!(evaluate_event(&event, &disabled_cfg).is_none());
+        assert!(!daemon.join(DEDUP_LOCK_FILE).exists());
+        assert!(!daemon.join(DEDUP_STORE_FILE).exists());
 
-        // Enabled config, but only proposed/rejected lessons exist -> None.
         let enabled_cfg = LessonInjectConfig {
             enabled: true,
             skill_dir: Some(root.clone()),
             ..LessonInjectConfig::default()
         };
-        assert!(evaluate_event(&event, &enabled_cfg).is_none());
-
-        // Wrong hook event -> None.
         let wrong_event = json!({
             "hook_event_name": "PreToolUse",
+            "session_id": "sess-no-write",
             "prompt": "Please run cargo clippy on the daemon crate"
         });
         assert!(evaluate_event(&wrong_event, &enabled_cfg).is_none());
+        assert!(!daemon.join(DEDUP_LOCK_FILE).exists());
 
-        // Corrupt JSON store -> None (fail closed).
+        let empty_prompt = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-no-write",
+            "prompt": "   "
+        });
+        assert!(evaluate_event(&empty_prompt, &enabled_cfg).is_none());
+        assert!(!daemon.join(DEDUP_LOCK_FILE).exists());
+
+        assert!(evaluate_event(&event, &enabled_cfg).is_none());
+
         fs::write(&store, b"{not json").unwrap();
         assert!(evaluate_event(&event, &enabled_cfg).is_none());
 
@@ -1588,6 +1456,7 @@ mod tests {
         let daemon = root.join(DAEMON_DIR);
         fs::create_dir_all(&daemon).unwrap();
         let store = daemon.join("coach-lessons.json");
+        let synthetic_secret = format!("{}{}", "sk-ant-", "secret1234567890abcdef");
         fs::write(
             &store,
             serde_json::to_vec(&json!({
@@ -1596,7 +1465,7 @@ mod tests {
                 "lessons": [
                     {
                         "id": "L000001",
-                        "claim": "Run cargo clippy and scrub sk-ant-secret1234567890abcdef from output",
+                        "claim": format!("Run cargo clippy and scrub {synthetic_secret} from output"),
                         "category": "engineering",
                         "op": "add_check_step",
                         "state": "active",
@@ -1639,9 +1508,8 @@ mod tests {
         assert!(ctx.contains("L000001"));
         assert!(!ctx.contains("L000002"));
         assert!(!ctx.contains("L000003"));
-        assert!(!ctx.contains("sk-ant-secret1234567890abcdef"));
+        assert!(!ctx.contains(&synthetic_secret));
 
-        // Tight host character cap truncates the first claim with `...`.
         let tight_event = json!({
             "hook_event_name": "UserPromptSubmit",
             "prompt": "Can you run cargo clippy for the engineering PR?",
@@ -1654,7 +1522,6 @@ mod tests {
         assert!(tight_ctx.chars().count() <= 145);
         assert!(tight_ctx.ends_with(SUMMARY_CUT));
 
-        // Impossibly small host byte cap returns None (fail closed).
         let tiny_bytes_event = json!({
             "hook_event_name": "UserPromptSubmit",
             "prompt": "Can you run cargo clippy for the engineering PR?",
@@ -1711,12 +1578,10 @@ mod tests {
         assert!(ctx.contains("L000010"));
         assert!(!ctx.contains("L000011"));
 
-        // Malformed stdin emits zero bytes.
         let mut bad_out = Vec::new();
         run_io(Some(&hooks_cfg), None, b"{bad".as_slice(), &mut bad_out);
         assert!(bad_out.is_empty());
 
-        // Parent traversal store_path is rejected fail-closed.
         let traversal_doc = json!({
             "enabled": true,
             "modules": {
@@ -1764,11 +1629,9 @@ mod tests {
         .unwrap();
         fs::write(real_skill.join(SKILL_CONFIG_FILE), &enabled_cfg_bytes).unwrap();
 
-        // Create a directory symlink/junction pointing to `real_skill`.
         let link_skill = root.join("link_skill");
         create_dir_redirect(&link_skill, &real_skill);
 
-        // 1) Redirected `skill_dir` (or ancestor of `skill_dir`) fails closed for load_config and load_live_lessons.
         assert!(!load_config(None, Some(&link_skill)).enabled);
         let linked_cfg = LessonInjectConfig {
             enabled: true,
@@ -1777,7 +1640,6 @@ mod tests {
         };
         assert!(load_live_lessons(&linked_cfg).is_none());
 
-        // 2) Explicit `store_path` through an ancestor symlink/junction fails closed.
         let linked_store = link_skill.join(DAEMON_DIR).join("coach-lessons.json");
         assert!(load_live_lessons_from_path(&linked_store, None).is_none());
         let linked_store_cfg = LessonInjectConfig {
@@ -1787,11 +1649,9 @@ mod tests {
         };
         assert!(load_live_lessons(&linked_store_cfg).is_none());
 
-        // 3) Explicit `--config` through an ancestor symlink/junction fails closed.
         let linked_cfg_file = link_skill.join(SKILL_CONFIG_FILE);
         assert!(!load_config(Some(&linked_cfg_file), None).enabled);
 
-        // 4) Redirected `hooks-config.json` in real_skill fails closed and does NOT fall back to `config.json`.
         let dummy_target = root.join("dummy_target");
         fs::create_dir_all(&dummy_target).unwrap();
         let hooks_cfg_link = real_skill.join(HOOKS_CONFIG_FILE);
@@ -1799,247 +1659,9 @@ mod tests {
         assert!(!load_config(None, Some(&real_skill)).enabled);
         remove_dir_redirect(&hooks_cfg_link);
 
-        // Once the redirect is removed, real_skill loads cleanly.
         assert!(load_config(None, Some(&real_skill)).enabled);
 
         remove_dir_redirect(&link_skill);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn bm25_min_score_rejects_single_word_noise_and_dedups_within_session() {
-        let root = temp_dir("fw-hooks-lpi-bm25-dedup");
-        let daemon = root.join(DAEMON_DIR);
-        fs::create_dir_all(&daemon).unwrap();
-        fs::write(
-            daemon.join("coach-lessons.json"),
-            serde_json::to_vec(&json!({
-                "schema_version": 1,
-                "available": true,
-                "lessons": [
-                    {
-                        "id": "L000101",
-                        "claim": "Always run cargo clippy with locked dependencies before pushing",
-                        "category": "engineering",
-                        "op": "add_check_step",
-                        "state": "active",
-                        "nodes": ["clippy-gate"]
-                    },
-                    {
-                        "id": "L000102",
-                        "claim": "Verify rollback checksum before headless rollout",
-                        "category": "ops",
-                        "op": "annotate",
-                        "state": "active",
-                        "nodes": ["rollout"]
-                    }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let cfg = LessonInjectConfig {
-            enabled: true,
-            skill_dir: Some(root.clone()),
-            ..LessonInjectConfig::default()
-        };
-        let mut dedup = SessionDedup::new();
-
-        // Single generic word match ("pushing" -> "push") stays below min_score + coverage gate.
-        let noise = json!({
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "sess-dedup-1",
-            "prompt": "Just pushing a quick typo comment"
-        });
-        assert!(
-            evaluate_event_with_dedup(&noise, &cfg, Some(&mut dedup)).is_none(),
-            "single generic word must not trigger false-positive lesson injection"
-        );
-
-        // Turn 1 in sess-dedup-1 matches L000101.
-        let turn1 = json!({
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "sess-dedup-1",
-            "prompt": "Run cargo clippy for the engineering PR"
-        });
-        let env1 = evaluate_event_with_dedup(&turn1, &cfg, Some(&mut dedup))
-            .expect("turn 1 should inject L000101");
-        assert!(env1["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap()
-            .contains("L000101"));
-
-        // Turn 2 with the exact same prompt in the same session produces 0 duplicate re-injections.
-        assert!(
-            evaluate_event_with_dedup(&turn1, &cfg, Some(&mut dedup)).is_none(),
-            "same lesson must never re-inject in the same session"
-        );
-
-        // Turn 3 matching a different lesson in the same session injects only the new lesson.
-        let turn3 = json!({
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "sess-dedup-1",
-            "prompt": "Prepare headless rollout with rollback checksum verification"
-        });
-        let env3 = evaluate_event_with_dedup(&turn3, &cfg, Some(&mut dedup))
-            .expect("turn 3 should inject newly matched L000102");
-        let ctx3 = env3["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert!(ctx3.contains("L000102") && !ctx3.contains("L000101"));
-
-        // A new session receives L000101 cleanly.
-        let new_sess = json!({
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "sess-dedup-2",
-            "prompt": "Run cargo clippy for the engineering PR"
-        });
-        assert!(evaluate_event_with_dedup(&new_sess, &cfg, Some(&mut dedup)).is_some());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn dedup_filters_before_top_n_limit_and_avoids_id_substring_collision() {
-        let root = temp_dir("fw-hooks-lpi-limit-exact-id");
-        let daemon = root.join(DAEMON_DIR);
-        fs::create_dir_all(&daemon).unwrap();
-        fs::write(
-            daemon.join("coach-lessons.json"),
-            serde_json::to_vec(&json!({
-                "schema_version": 1,
-                "available": true,
-                "lessons": [
-                    {
-                        "id": "L10",
-                        "claim": "Always run cargo clippy locked checks before push",
-                        "category": "engineering",
-                        "state": "active",
-                        "nodes": ["clippy-gate"]
-                    },
-                    {
-                        "id": "L1",
-                        "claim": "Run cargo clippy checks on modified crates",
-                        "category": "engineering",
-                        "state": "active",
-                        "nodes": ["clippy"]
-                    }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let cfg = LessonInjectConfig {
-            enabled: true,
-            skill_dir: Some(root.clone()),
-            limit: 1,
-            ..LessonInjectConfig::default()
-        };
-        let mut dedup = SessionDedup::new();
-        let event = json!({
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "sess-order-1",
-            "prompt": "Run cargo clippy locked checks for engineering"
-        });
-
-        // Turn 1 (limit=1): emits L10 ONLY; exact ID tracking must NOT mark prefix ID "L1" seen.
-        let env1 = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).expect("turn 1");
-        let ctx1 = env1["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-        assert!(ctx1.contains("- L10 (") && !ctx1.contains("- L1 ("));
-        assert!(dedup.already_injected("sess-order-1", "L10"));
-        assert!(!dedup.already_injected("sess-order-1", "L1"));
-
-        // Turn 2 (limit=1): L10 is filtered BEFORE top-1 truncation, so L1 surfaces cleanly!
-        let env2 = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).expect("turn 2");
-        let ctx2 = env2["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-        assert!(ctx2.contains("- L1 (") && !ctx2.contains("- L10 ("));
-
-        // Turn 3: both L10 and L1 already injected -> 0 duplicates.
-        assert!(evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn durable_session_dedup_persists_across_two_separate_os_processes() {
-        if let Ok(cfg_path) = std::env::var("FW_LPI_TWO_PROC_CFG") {
-            let prompt_event = std::env::var("FW_LPI_TWO_PROC_EVENT").unwrap();
-            let mut out = Vec::new();
-            run_io(
-                Some(Path::new(&cfg_path)),
-                None,
-                prompt_event.as_bytes(),
-                &mut out,
-            );
-            print!("{}", String::from_utf8_lossy(&out));
-            return;
-        }
-
-        let root = temp_dir("fw-hooks-lpi-two-proc");
-        let daemon = root.join(DAEMON_DIR);
-        fs::create_dir_all(&daemon).unwrap();
-        fs::write(
-            daemon.join("coach-lessons.json"),
-            serde_json::to_vec(&json!({
-                "schema_version": 1,
-                "available": true,
-                "lessons": [{
-                    "id": "L000777",
-                    "claim": "Verify rollback checksum before headless rollout",
-                    "category": "ops",
-                    "op": "annotate",
-                    "state": "active",
-                    "nodes": ["rollout"]
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let hooks_cfg = root.join(HOOKS_CONFIG_FILE);
-        fs::write(
-            &hooks_cfg,
-            serde_json::to_vec(&json!({
-                "enabled": true,
-                "modules": {
-                    "lesson_prompt_inject": {
-                        "enabled": true,
-                        "skill_dir": root.to_string_lossy()
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let event_json = json!({
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "sess-two-proc-1",
-            "prompt": "Verify rollback checksum before headless rollout"
-        })
-        .to_string();
-
-        let exe = std::env::current_exe().expect("test exe");
-        let run_child = || {
-            let out = std::process::Command::new(&exe)
-                .args([
-                    "--exact",
-                    "lesson_prompt_inject::tests::durable_session_dedup_persists_across_two_separate_os_processes",
-                    "--nocapture",
-                ])
-                .env("FW_LPI_TWO_PROC_CFG", &hooks_cfg)
-                .env("FW_LPI_TWO_PROC_EVENT", &event_json)
-                .output()
-                .expect("spawn child process");
-            assert!(out.status.success(), "child failed: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8(out.stdout).unwrap()
-        };
-
-        let first = run_child();
-        assert!(first.contains("L000777"), "process 1 must inject L000777: {first}");
-        let second = run_child();
-        assert!(!second.contains("L000777"), "process 2 must inject 0 duplicates: {second}");
-
         let _ = fs::remove_dir_all(&root);
     }
 }

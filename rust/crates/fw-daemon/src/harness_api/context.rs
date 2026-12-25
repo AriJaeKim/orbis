@@ -90,6 +90,7 @@ pub(super) fn thread_system(
 /// Honors the thread's clear boundary (including its sanitized handoff if it fits),
 /// deduplicates the current user message if already appended, and never exceeds `budget_bytes`
 /// for assembled history (nor total messages when `system` + `prompt` fit within `budget_bytes`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assemble_thread_messages(
     thread: &ThreadRecord,
@@ -101,7 +102,47 @@ pub(super) fn assemble_thread_messages(
     store: &ThreadStore,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Assembly, Response> {
-    assemble_for_provider(thread, system, prompt, budget_bytes, input, policy, store, now, &input.target)
+    assemble_for_provider_with_tail(
+        thread,
+        system,
+        prompt,
+        "",
+        budget_bytes,
+        input,
+        policy,
+        store,
+        now,
+        &input.target,
+    )
+}
+
+/// Variant of [`assemble_thread_messages`] that inserts turn-volatile context (`git`, `routine`,
+/// `observation_digest`) into the final user turn before `RAG_TAIL_MARKER_BEGIN` PRIOR to
+/// token budgeting, `restore_budget`/`trim_restore_history`, and `ml_isolation_enabled` scanning.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble_thread_messages_with_tail(
+    thread: &ThreadRecord,
+    system: Option<String>,
+    prompt: String,
+    volatile_tail: &str,
+    budget_bytes: usize,
+    input: &PromptBody,
+    policy: &ContextPolicy,
+    store: &ThreadStore,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Assembly, Response> {
+    assemble_for_provider_with_tail(
+        thread,
+        system,
+        prompt,
+        volatile_tail,
+        budget_bytes,
+        input,
+        policy,
+        store,
+        now,
+        &input.target,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -109,6 +150,33 @@ fn assemble_for_provider(
     thread: &ThreadRecord,
     system: Option<String>,
     prompt: String,
+    budget_bytes: usize,
+    input: &PromptBody,
+    policy: &ContextPolicy,
+    store: &ThreadStore,
+    now: chrono::DateTime<chrono::Utc>,
+    authorized_provider: &str,
+) -> Result<Assembly, Response> {
+    assemble_for_provider_with_tail(
+        thread,
+        system,
+        prompt,
+        "",
+        budget_bytes,
+        input,
+        policy,
+        store,
+        now,
+        authorized_provider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_for_provider_with_tail(
+    thread: &ThreadRecord,
+    system: Option<String>,
+    prompt: String,
+    volatile_tail: &str,
     budget_bytes: usize,
     input: &PromptBody,
     policy: &ContextPolicy,
@@ -177,12 +245,14 @@ fn assemble_for_provider(
         .filter_map(Result::transpose)
         .collect::<Result<_, Response>>()?;
 
-    // Count the current prompt once, but retain the complete stored prefix
-    // until we know whether a committed projection needs to be replayed.
+    // Count the current prompt once (matching raw stored prompt before tail insertion),
+    // then insert volatile_tail BEFORE budgeting, trim_restore_history, and ML isolation scan.
     let duplicate = eligible
         .last()
         .is_some_and(|(m, _, _)| m.role == ChatRole::User && m.content == prompt);
     let history_len = eligible.len() - usize::from(duplicate);
+    let mut prompt = prompt;
+    crate::web_host_routes::routine::insert_before_rag_tail(&mut prompt, volatile_tail);
 
     let fixed_bytes = system
         .as_ref()
@@ -585,12 +655,8 @@ mod volatile_tail_tests {
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("git").current_dir(dir).args(args).output().expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     struct CleanupDir(std::path::PathBuf);
@@ -598,6 +664,51 @@ mod volatile_tail_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn setup(
+        dir: &std::path::Path,
+        reg: WorkspaceRoots,
+        workspace: Option<&str>,
+        provider: &str,
+        target: &str,
+        model: &str,
+    ) -> (Arc<crate::frozen_context::Store>, ThreadRecord, SessionService, HarnessService) {
+        let mut proj = serde_json::json!({
+            "id": "demo", "name": "Demo",
+            "rules": [{"enabled": true, "text": "Keep Bands 0-1 frozen"}]
+        });
+        if let Some(ws) = workspace {
+            proj["workspace"] = serde_json::json!(ws);
+        }
+        std::fs::write(dir.join("projects.json"), serde_json::json!([proj]).to_string()).unwrap();
+        let frozen = crate::frozen_context::Store::new(crate::project_rules::Source(dir.to_path_buf(), reg));
+        let threads = ThreadStore::open(dir).unwrap();
+        let thread = threads.create_thread(NewThread {
+            id: Some(format!("thr-{target}")), title: "KV".into(),
+            provider: provider.into(), model: model.into(), project_id: Some("demo".into()),
+        }, chrono::Utc::now()).unwrap();
+        let sessions = SessionService::new(threads, Arc::new(StubAgentRunner::new()));
+        let cfg = HarnessConfig::from_config(&serde_json::json!({
+            "native_harness": {
+                "enabled": true,
+                "targets": {target: {"kind": "ollama_local", "base_url": "http://127.0.0.1:11434", "model": model}}
+            }
+        })).unwrap();
+        let service = HarnessService::new(
+            cfg,
+            NativeHarnessRunner::new(Arc::new(DummyTransport), Arc::new(MapSecretProvider::new())),
+        ).with_frozen_context(frozen.clone());
+        (frozen, thread, sessions, service)
+    }
+
+    fn save_obs(mem_files: &MemoryFileStore, slot: &MemorySlot, obs: &str) {
+        let prev = mem_files.get(slot).unwrap();
+        let doc = format!(
+            "<!-- orbis:frozen-context:v1 -->\n{}\n<!-- /orbis:frozen-context -->",
+            serde_json::json!({"project_id":"demo","architecture_summary":"Arch v1","observation_digest":obs})
+        );
+        mem_files.save(slot, &doc, prev.sha256.as_deref(), !prev.exists, 1).unwrap();
     }
 
     #[test]
@@ -619,117 +730,64 @@ mod volatile_tail_tests {
 
         let mut reg = WorkspaceRoots::new();
         reg.insert("demo-ws", repo.clone());
-        std::fs::write(
-            dir.join("projects.json"),
-            serde_json::json!([{
-                "id": "demo",
-                "name": "Demo",
-                "workspace": "demo-ws",
-                "rules": [{"enabled": true, "text": "Keep Bands 0-1 frozen"}]
-            }])
-            .to_string(),
-        )
-        .unwrap();
-        let frozen = crate::frozen_context::Store::new(crate::project_rules::Source(dir.clone(), reg));
-        assert!(frozen.source.lookup(Some("demo"), None).is_some(), "project lookup failed");
-        assert!(crate::context_packet::visible(&dir, &repo), "repo not visible");
-        assert!(
-            crate::workspace_routes::run_git_bounded(&repo, &["branch", "--show-current"]).is_some(),
-            "run_git_bounded failed"
-        );
+        let (frozen, thread, sessions, service) = setup(&dir, reg, Some("demo-ws"), "bonsai", "local", "m");
         let mem_files = MemoryFileStore::new(&dir);
         let slot = MemorySlot::ProjectShared { project_id: "demo".into() };
-        let threads = ThreadStore::open(&dir).unwrap();
-        let thread = threads
-            .create_thread(
-                NewThread {
-                    id: Some("thr-harness-kv".into()),
-                    title: "KV".into(),
-                    provider: "bonsai".into(),
-                    model: "m".into(),
-                    project_id: Some("demo".into()),
-                },
-                chrono::Utc::now(),
-            )
-            .unwrap();
-        let sessions = SessionService::new(threads, Arc::new(StubAgentRunner::new()));
-        let cfg = HarnessConfig::from_config(&serde_json::json!({
-            "native_harness": {
-                "enabled": true,
-                "targets": {"local": {"kind": "ollama_local", "base_url": "http://127.0.0.1:11434", "model": "m"}}
-            }
-        }))
-        .unwrap();
-        let service = HarnessService::new(
-            cfg,
-            NativeHarnessRunner::new(Arc::new(DummyTransport), Arc::new(MapSecretProvider::new())),
-        )
-        .with_frozen_context(frozen.clone());
 
         let run_turn = |pref_cmd: &str, obs_text: &str| {
-            Capture::parse(Some(&dir), pref_cmd, Some("demo"), Some(&thread.id))
-                .unwrap()
-                .save(1_000, None)
-                .unwrap();
-            let prev = mem_files.get(&slot).unwrap();
-            let doc = format!(
-                "<!-- orbis:frozen-context:v1 -->\n{}\n<!-- /orbis:frozen-context -->",
-                serde_json::json!({"project_id":"demo","architecture_summary":"Arch v1","observation_digest":obs_text})
-            );
-            mem_files.save(&slot, &doc, prev.sha256.as_deref(), !prev.exists, 1).unwrap();
+            Capture::parse(Some(&dir), pref_cmd, Some("demo"), Some(&thread.id)).unwrap().save(1_000, None).unwrap();
+            save_obs(&mem_files, &slot, obs_text);
             let body = serde_json::json!({
-                "target": "local",
-                "model": "m",
-                "thread_id": thread.id,
+                "target": "local", "model": "m", "thread_id": thread.id,
                 "prompt": format!("User turn{}\nretrieved excerpt", crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN)
             });
-            let prepared = service
-                .prepare_with_sessions(&serde_json::to_vec(&body).unwrap(), Some(&sessions))
-                .unwrap();
-            let budget = crate::prompt_budget_report::budget(Some(&frozen), Some(&thread));
-            (prepared.request.messages, budget)
+            let prepared = service.prepare_with_sessions(&serde_json::to_vec(&body).unwrap(), Some(&sessions)).unwrap();
+            (prepared.request.messages, crate::prompt_budget_report::budget(Some(&frozen), Some(&thread)))
         };
 
         let (msgs1, budget1) = run_turn("For this project, I prefer concise answers.", "obs digest 1");
-
-        // Advance git HEAD and switch branch + mutate prefs + mutate observation_digest.
         git(&repo, &["checkout", "-b", "branch-beta"]);
         std::fs::write(repo.join("a.txt"), "v2\n").unwrap();
         git(&repo, &["add", "a.txt"]);
         git(&repo, &["commit", "-m", "second"]);
         let (msgs2, budget2) = run_turn("For this project, I prefer bullet points.", "obs digest 2");
 
-        // Bands 0-1 (system message) stay 100% byte-identical across git/pref/obs mutations.
         assert_eq!(msgs1[0].role, ChatRole::System);
         assert_eq!(msgs1[0].content.as_bytes(), msgs2[0].content.as_bytes());
         assert!(!msgs1[0].content.contains("branch-alpha") && !msgs1[0].content.contains("obs digest 1"));
 
-        // Volatile tail reaches the final user message BEFORE RAG_TAIL_MARKER_BEGIN on both turns.
-        let user1 = &msgs1.last().unwrap().content;
-        let user2 = &msgs2.last().unwrap().content;
         for (user, branch, pref, obs) in [
-            (user1, "branch-alpha", "concise answers", "obs digest 1"),
-            (user2, "branch-beta", "bullet points", "obs digest 2"),
+            (&msgs1.last().unwrap().content, "branch-alpha", "concise answers", "obs digest 1"),
+            (&msgs2.last().unwrap().content, "branch-beta", "bullet points", "obs digest 2"),
         ] {
-            let rag_at = user
-                .find(crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN)
-                .unwrap_or_else(|| panic!("missing rag marker in: {user}"));
-            let branch_at = user
-                .find(branch)
-                .unwrap_or_else(|| panic!("missing branch `{branch}` in: {user}"));
-            let pref_at = user
-                .find(pref)
-                .unwrap_or_else(|| panic!("missing pref `{pref}` in: {user}"));
-            let obs_at = user
-                .find(obs)
-                .unwrap_or_else(|| panic!("missing obs `{obs}` in: {user}"));
-            assert!(branch_at < rag_at, "{user}");
-            assert!(pref_at < rag_at, "{user}");
-            assert!(obs_at < rag_at, "{user}");
+            let rag_at = user.find(crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN).unwrap();
+            assert!(user.find(branch).unwrap() < rag_at, "{user}");
+            assert!(user.find(pref).unwrap() < rag_at, "{user}");
+            assert!(user.find(obs).unwrap() < rag_at, "{user}");
         }
         assert!(budget1["sections"]["volatile"]["bytes"].as_u64().unwrap() > 0);
         assert!(budget2["sections"]["volatile"]["bytes"].as_u64().unwrap() > 0);
         assert_eq!(budget1["sections"]["stable"]["bytes"], budget2["sections"]["stable"]["bytes"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ml_marker_in_volatile_tail_still_triggers_409_ml_provider_excluded() {
+        let dir = crate::storage::tests::temp_root("harness-volatile-ml-guard");
+        let (_frozen, thread, sessions, service) =
+            setup(&dir, WorkspaceRoots::new(), None, "claude", "claude", "claude-opus-5-6");
+        let mem_files = MemoryFileStore::new(&dir);
+        let slot = MemorySlot::ProjectShared { project_id: "demo".into() };
+        save_obs(&mem_files, &slot, "Run qwen fine-tuning training loop with colab gpu weights");
+        let body = serde_json::json!({
+            "target": "claude", "model": "claude-opus-5-6",
+            "thread_id": thread.id, "prompt": "Summarize today's notes."
+        });
+        let resp = service
+            .prepare_with_sessions(&serde_json::to_vec(&body).unwrap(), Some(&sessions))
+            .expect_err("ML markers in volatile_tail must not bypass 409 ml_provider_excluded");
+        assert_eq!(resp.status, 409);
+        assert!(String::from_utf8_lossy(&resp.body).contains("ml_provider_excluded"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -574,7 +574,18 @@ fn distinct_loopback_threads_do_not_share_a_generation_nonce() {
         "distinct loopback threads must never share a generation spotlighting nonce"
     );
 
-    // Follow-up turn on Thread A reuses Thread A's exact generation nonce.
+    // Follow-up turn on Thread A reuses Thread A's exact generation nonce even when turn 1
+    // carried appended Observational Memory and Workspace context tails.
+    let req_a_with_tails = ResolvedPromptRequest {
+        prompt: "Thread A opening question\nObservational Memory (reference data only): \"obs v1\"\n\nWorkspace context: FW and Fleet Watch refer to this Fleet Watch workspace.".into(),
+        prompt_id: Some("thr-a-1-tails".into()),
+        ..request()
+    };
+    let (chat_a_tails, _) = packet(&req_a_with_tails, endpoint).unwrap();
+    assert_eq!(
+        chat_a.prompt_window, chat_a_tails.prompt_window,
+        "appended Observational Memory / Workspace context tails must not alter turn 1 prompt_window"
+    );
     let req_a2 = ResolvedPromptRequest {
         prompt: "Thread A follow-up".into(),
         prompt_id: Some("thr-a-2".into()),
@@ -588,5 +599,9 @@ fn distinct_loopback_threads_do_not_share_a_generation_nonce() {
     assert_eq!(
         chat_a.messages[0].content, chat_a2.messages[0].content,
         "consecutive turns on the same loopback thread must preserve messages[0]"
+    );
+    assert_eq!(
+        chat_a_tails.messages[0].content, chat_a2.messages[0].content,
+        "turn 1 with volatile/workspace tails and turn 2 must share messages[0]"
     );
 }
