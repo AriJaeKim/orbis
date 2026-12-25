@@ -3,11 +3,19 @@
 //! One fixed, reciprocal group. Every launch is reserved on every eligible
 //! successor before dispatch. A takeover can omit only the old owner. That
 //! machine cannot stand for election again until the group has resynchronized.
+//!
+//! Every window is measured on the local boot clock, which runs through sleep
+//! and ignores wall-clock changes. The owner counts from before it asks for
+//! votes and the standby from when it received the lease, so the owner always
+//! stops first. The `*_at_secs` fields only label a lease and carry its length.
 use crate::{
     storage,
     workload_balancer::{PeerEndpoint, WorkloadBalancer},
 };
+// The parent-module tests import this name.
+#[cfg(test)]
 use chrono::Utc;
+use fw_core::boot_clock::{BootClock, ClockStepDetector, SystemBootClock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,10 +28,21 @@ use std::{
 };
 
 mod coordinator;
+mod witness;
 #[cfg(test)]
 pub(crate) mod tests;
 
-const TTL_SECS: u64 = 45;
+/// A standby waits this long after it received a lease before it takes over.
+const TTL_SECS: u64 = 32;
+/// Leases written by earlier versions. A standby waits out the longer time.
+const LEGACY_TTL_SECS: u64 = 45;
+/// An owner stops this long after it began asking for votes. The 6 s to
+/// `TTL_SECS` cover clock drift and a pause between the check and the launch.
+const OWNER_WINDOW_MS: u64 = 26_000;
+/// Renew through the witness from this age. Leaves time for one slow attempt
+/// and one missed 10 s poll before the owner window ends.
+const WITNESS_RENEW_AFTER_MS: u64 = 8_000;
+const MS_PER_SEC: u64 = 1_000;
 pub(crate) const MAX_BYTES: usize = 192 * 1024;
 const FILE: &str = "failover-leases.json";
 const SCOPES: [&str; 2] = ["schedules", "backlog"];
@@ -46,6 +65,9 @@ pub(crate) struct Lease {
     members: BTreeSet<String>,
     successor: Option<String>,
     excluded: Option<String>,
+    /// The store that must agree before anyone acts without a full group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    witness: Option<String>,
     // High water per schedule and durable item reservations. No peer prompts,
     // local paths or credentials cross this boundary. Never evict on overflow.
     claims: BTreeMap<String, i64>,
@@ -54,9 +76,9 @@ pub(crate) struct Lease {
 impl Lease {
     fn valid(&self) -> bool {
         self.epoch > 0
-            && self.lease_ttl_secs == TTL_SECS
+            && [TTL_SECS, LEGACY_TTL_SECS].contains(&self.lease_ttl_secs)
             && self.updated_at_secs > 0
-            && self.updated_at_secs.checked_add(TTL_SECS as i64) == Some(self.expires_at_secs)
+            && self.updated_at_secs.checked_add(self.lease_ttl_secs as i64) == Some(self.expires_at_secs)
             && self.scopes == SCOPES
             && self.members.len() >= 2
             && self.members.iter().all(|id| valid_id(id))
@@ -65,14 +87,17 @@ impl Lease {
                 .into_iter()
                 .flatten()
                 .all(|id| self.members.contains(id) && id != &self.owner_node)
+            && self.witness.as_deref().is_none_or(valid_id)
             && (self.draining || self.successor.is_none())
             && self.claims.iter().all(|(k, v)| valid_id(k) && *v >= 0)
     }
 
-    fn active(&self, node: &str, now: i64) -> bool {
-        !self.draining
-            && self.owner_node == node
-            && (self.updated_at_secs..self.expires_at_secs).contains(&now)
+    /// Reservations only grow, so the union of two histories is safe.
+    fn absorb(&mut self, claims: &BTreeMap<String, i64>) {
+        for (key, stamp) in claims {
+            let kept = self.claims.entry(key.clone()).or_insert(*stamp);
+            *kept = (*kept).max(*stamp);
+        }
     }
 
     fn covers(&self, prior: &Self, prior_node: &str) -> bool {
@@ -162,6 +187,23 @@ impl State {
     }
 }
 
+/// When this process first saw a lease, on its own boot clock.
+struct Seen {
+    epoch: u64,
+    owner_node: String,
+    draining: bool,
+    updated_at_secs: i64,
+    boot_ms: u64,
+}
+
+/// This process may launch under `epoch` until `OWNER_WINDOW_MS` after `started_ms`.
+/// Never stored, so a restarted owner has to be voted in again.
+#[derive(Clone, Copy)]
+struct Authority {
+    epoch: u64,
+    started_ms: u64,
+}
+
 pub(crate) struct Fence {
     #[cfg(test)]
     remote: Mutex<Option<std::sync::Weak<WorkloadBalancer>>>,
@@ -169,7 +211,13 @@ pub(crate) struct Fence {
     stopping: AtomicBool,
     polling: AtomicBool,
     outgoing: Mutex<()>,
-    ready: Mutex<Option<u64>>,
+    ready: Mutex<Option<Authority>>,
+    clock: Arc<dyn BootClock>,
+    clock_steps: Mutex<ClockStepDetector>,
+    seen: Mutex<Option<Seen>>,
+    witness: Option<Arc<dyn witness::WitnessClient>>,
+    /// The last witness tag and when this process first read it.
+    witness_seen: Mutex<Option<(String, u64)>>,
 }
 
 impl Fence {
@@ -182,7 +230,54 @@ impl Fence {
             polling: AtomicBool::new(false),
             outgoing: Mutex::new(()),
             ready: Mutex::new(None),
+            clock: Arc::new(SystemBootClock),
+            clock_steps: Mutex::default(),
+            seen: Mutex::new(None),
+            // Tests must not reach a store configured on the developer's computer.
+            witness: if cfg!(test) { None } else { witness::from_env() },
+            witness_seen: Mutex::new(None),
         }
+    }
+
+    /// `None` when the OS clock failed. Nobody holds or takes a lease then.
+    fn boot_ms(&self) -> Option<u64> {
+        Some(self.clock.boot_ms()).filter(|ms| *ms > 0)
+    }
+
+    /// The time on the lease's own scale: its label plus how long this process
+    /// has known it. Starting late, for example after a restart, only waits longer.
+    fn lease_now(&self, lease: &Lease) -> Option<i64> {
+        let boot_ms = self.boot_ms()?;
+        let mut slot = self.seen.lock().ok()?;
+        let known = slot.take().filter(|s| {
+            s.epoch == lease.epoch && s.owner_node == lease.owner_node && s.draining == lease.draining
+        });
+        let seen = slot.insert(known.unwrap_or_else(|| Seen {
+            epoch: lease.epoch,
+            owner_node: lease.owner_node.clone(),
+            draining: lease.draining,
+            updated_at_secs: lease.updated_at_secs,
+            boot_ms,
+        }));
+        let elapsed = boot_ms.checked_sub(seen.boot_ms)? / MS_PER_SEC;
+        seen.updated_at_secs.checked_add(i64::try_from(elapsed).ok()?)
+    }
+
+    /// How old this process's right to launch under `lease` is, if it has one.
+    fn authority_age_ms(&self, node: &str, lease: &Lease) -> Option<u64> {
+        let ready = (*self.ready.lock().ok()?)?;
+        if lease.draining || lease.owner_node != node || lease.epoch != ready.epoch {
+            return None;
+        }
+        self.boot_ms()?.checked_sub(ready.started_ms)
+    }
+
+    fn holds(&self, node: &str, lease: &Lease) -> bool {
+        self.authority_age_ms(node, lease).is_some_and(|age| age < OWNER_WINDOW_MS)
+    }
+
+    fn witness_id(&self) -> Option<&str> {
+        self.witness.as_ref().map(|w| w.id())
     }
 
     fn exists(&self) -> Option<bool> {
@@ -230,11 +325,19 @@ impl Fence {
     }
 
     fn commit(&self, prior: &State, next: Lease) -> Option<State> {
-        self.change(|s| {
+        // Agreeing to a store this computer cannot ask would let the two sides
+        // of a partition follow different rules.
+        if next.witness.is_some() && next.witness.as_deref() != self.witness_id() {
+            eprintln!("fw-daemon: failover lease refused: ORBIS_WITNESS_* differs between linked computers");
+            return None;
+        }
+        let state = self.change(|s| {
             if s != prior {
                 return None;
             }
             s.accept(next)
-        })
+        })?;
+        self.lease_now(state.local.lease.as_ref()?)?;
+        Some(state)
     }
 }

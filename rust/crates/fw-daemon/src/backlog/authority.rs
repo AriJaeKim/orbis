@@ -283,3 +283,139 @@ mod probe_lock_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fencing_tests {
+    use super::super::schema::TEST_CLOCK;
+    use super::*;
+    use crate::storage::tests::TempDir;
+    use fw_core::boot_clock::{BootClock, FakeBootClock};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn post(dir: &Path, id: &str, op: &str, body: Value) -> (u16, Value) {
+        let body = body.to_string();
+        let head = format!("POST /v1/backlog/{id}/{op} HTTP/1.1\r\nHost: localhost\r\n");
+        let raw = format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
+        let reply = respond(&crate::http::parse(raw.as_bytes()).unwrap(), dir);
+        (reply.status, serde_json::from_slice(&reply.body).unwrap())
+    }
+    fn add(dir: &Path) -> String {
+        let entry = crate::backlog::Entry { repo: "orbis".into(), title: "a".into(), ..Default::default() };
+        Ledger::shared(dir).unwrap().lock().unwrap().upsert(&entry).unwrap()
+    }
+    fn claim(dir: &Path, id: &str, worker: &str) -> Value {
+        let (status, body) = post(dir, id, "claim", json!({"host_id": "pc", "worker_id": worker}));
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    #[test]
+    fn writes_from_an_earlier_claim_are_refused() {
+        let dir = TempDir::new("fence-epoch");
+        let id = add(dir.path());
+        let old = claim(dir.path(), &id, "w1");
+        assert_eq!(old["claim_fence_epoch"], 1);
+        assert_eq!(post(dir.path(), &id, "release", json!({"lease_id": old["lease_id"], "claim_fence_epoch": 1})).0, 200);
+        let new = claim(dir.path(), &id, "w2");
+        assert_eq!(new["claim_fence_epoch"], 2);
+        let stale = json!({
+            "error": "stale_fencing_token", "id": id, "status": "in_progress", "claim_fence_epoch": 2,
+        });
+        for op in ["heartbeat", "release", "complete"] {
+            // The epoch decides even when the lease ID is the current one.
+            for lease in [&old, &new] {
+                let body = json!({"lease_id": lease["lease_id"], "claim_fence_epoch": 1});
+                assert_eq!(post(dir.path(), &id, op, body), (409, stale.clone()), "{op}");
+            }
+            for bad in [json!(0), json!(-1), json!("2"), json!(1.5)] {
+                let body = json!({"lease_id": new["lease_id"], "claim_fence_epoch": bad});
+                assert_eq!(post(dir.path(), &id, op, body).0, 400, "{op}");
+            }
+        }
+        // A client from before fencing sends no epoch and keeps the old rules.
+        let (status, body) = post(dir.path(), &id, "heartbeat", json!({"lease_id": old["lease_id"]}));
+        assert_eq!((status, &body["error"]), (409, &json!("lease_mismatch")));
+        assert_eq!(post(dir.path(), &id, "heartbeat", json!({"lease_id": new["lease_id"]})).0, 200);
+        let done = json!({"lease_id": new["lease_id"], "claim_fence_epoch": 2});
+        assert_eq!(post(dir.path(), &id, "complete", done).0, 200);
+    }
+
+    #[test]
+    fn a_stale_epoch_does_not_reveal_unshared_repositories() {
+        let dir = TempDir::new("fence-hidden");
+        let id = add(dir.path());
+        claim(dir.path(), &id, "w1");
+        let asked = Envelope {
+            op: Op::Heartbeat,
+            id: Some(id),
+            request: json!({"lease_id": "guess", "claim_fence_epoch": 9}),
+        };
+        let reply = grant(dir.path(), asked, Caller::Peer { host: "pc-b", repos: &[] });
+        assert_eq!(reply.status, 404);
+    }
+
+    #[test]
+    fn a_ledger_from_before_fencing_gains_the_column_once() {
+        let dir = TempDir::new("fence-upgrade");
+        let id = add(dir.path());
+        let shared = Ledger::shared(dir.path()).unwrap();
+        let db = shared.lock().unwrap();
+        db.0.execute_batch("ALTER TABLE backlog_items DROP COLUMN claim_fence_epoch").unwrap();
+        for _ in 0..2 {
+            crate::backlog::schema::initialize(&db.0).unwrap();
+            assert_eq!(crate::backlog::schema::fence_epoch(&db.0, &id).unwrap(), 0);
+        }
+    }
+
+    struct Clock(Arc<FakeBootClock>);
+    impl Clock {
+        fn install() -> Self {
+            let clock = Arc::new(FakeBootClock::new(9_000_000, 1_780_000_000_000));
+            TEST_CLOCK.set(Some(clock.clone()));
+            Self(clock)
+        }
+    }
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            TEST_CLOCK.set(None);
+        }
+    }
+
+    #[test]
+    fn a_wall_clock_jump_keeps_the_time_left_on_a_lease() {
+        const TTL_MS: u64 = 600_000;
+        for step in [3_600_000, -3_600_000] {
+            let clock = Clock::install();
+            let dir = TempDir::new("fence-clock-step");
+            let id = add(dir.path());
+            let shared = Ledger::shared(dir.path()).unwrap();
+            let now = || chrono::DateTime::from_timestamp_millis(clock.0.wall_ms()).unwrap();
+            let run = |op, body| {
+                distributed_claims::execute(&*shared, op, Some(&id), body, Caller::Local, &now).unwrap()
+            };
+            let taken = |worker: &str| {
+                run(Op::Claim, json!({"host_id": "pc", "worker_id": worker, "lease_ttl_s": TTL_MS / 1000})).0
+            };
+            let live = || {
+                let mut db = shared.lock().unwrap();
+                distributed_claims::sweep_expired(&mut db, now()).unwrap();
+                let count = "SELECT count(*) FROM backlog_items WHERE claim_lease_id IS NOT NULL";
+                db.0.query_row(count, [], |r| r.get::<_, i64>(0)).unwrap() == 1
+            };
+            assert_eq!(taken("w1"), 200);
+            clock.0.advance(TTL_MS / 2);
+            clock.0.step_wall(step);
+            assert!(live(), "expired by a {step} ms jump");
+            assert_eq!(taken("w2"), 409);
+            clock.0.advance(TTL_MS / 2 - 1);
+            assert!(live(), "expired early");
+            clock.0.advance(1);
+            assert!(!live(), "kept too long");
+            assert_eq!(taken("w2"), 200);
+            // Sleep counts on both clocks, so it does expire a lease.
+            clock.0.advance(TTL_MS);
+            assert_eq!(taken("w3"), 200);
+        }
+    }
+}

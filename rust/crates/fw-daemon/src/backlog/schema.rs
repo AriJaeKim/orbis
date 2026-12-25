@@ -1,3 +1,8 @@
+use fw_core::boot_clock::{BootClock, ClockReading, SystemBootClock};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+
 pub(super) const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS backlog_items (
  seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -13,6 +18,7 @@ CREATE TABLE IF NOT EXISTS backlog_items (
  file_scope TEXT CHECK(file_scope IS NULL OR json_valid(file_scope)),
  claim_owner_host TEXT, claim_worker_id TEXT, claim_lease_id TEXT UNIQUE,
  claim_expires_at INTEGER, claim_pr_url TEXT,
+ claim_fence_epoch INTEGER NOT NULL DEFAULT 0,
  CHECK ((claim_lease_id IS NULL) = (claim_expires_at IS NULL)
    AND (claim_lease_id IS NULL) = (claim_owner_host IS NULL)
    AND (claim_lease_id IS NULL) = (claim_worker_id IS NULL)),
@@ -78,6 +84,10 @@ CREATE TABLE IF NOT EXISTS queue_links (
 CREATE TABLE IF NOT EXISTS backlog_sync (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_reconciled_at TEXT NOT NULL, degraded TEXT
 );
+CREATE TABLE IF NOT EXISTS backlog_lease_clock (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), process TEXT NOT NULL,
+ boot_ms INTEGER NOT NULL, wall_ms INTEGER NOT NULL
+);
 ";
 
 const LEGACY_DROP: &str = "dropped_by_ariel";
@@ -91,6 +101,126 @@ pub(super) fn receipt_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str
     })
 }
 
+/// Tables from before fencing get the column without a rebuild.
+fn add_fence_column(conn: &Connection) -> rusqlite::Result<()> {
+    let missing = || {
+        conn.prepare("SELECT 1 FROM pragma_table_info('backlog_items') WHERE name='claim_fence_epoch'")?
+            .exists([])
+            .map(|found| !found)
+    };
+    if !missing()? {
+        return Ok(());
+    }
+    // Another process may have added it while this one waited for the lock.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if missing()? {
+        tx.execute_batch("ALTER TABLE backlog_items ADD COLUMN claim_fence_epoch INTEGER NOT NULL DEFAULT 0")?;
+    }
+    tx.commit()
+}
+
+/// Goes up by one with every claim of an item, and never down.
+pub(super) fn fence_epoch(conn: &Connection, id: &str) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT claim_fence_epoch FROM backlog_items WHERE id=?", [id], |r| r.get(0))
+}
+
+/// Takes the optional fencing token out of a request. Clients from before fencing send none.
+pub(super) fn take_fence(request: &mut Value) -> super::Result<Option<i64>> {
+    match request.as_object_mut().and_then(|r| r.remove("claim_fence_epoch")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(token) => token.as_i64().filter(|n| *n > 0).map(Some).ok_or(super::Error::Invalid),
+    }
+}
+
+/// Refuses a write from an earlier claim. Runs in the transaction that does the write.
+pub(super) fn stale_fence(tx: &Transaction, id: &str, token: i64) -> super::Result<Option<(u16, Value)>> {
+    let current = fence_epoch(tx, id)?;
+    if token == current {
+        return Ok(None);
+    }
+    let status: String = tx.query_row("SELECT status FROM backlog_items WHERE id=?", [id], |r| r.get(0))?;
+    let body = json!({"error": "stale_fencing_token", "id": id, "status": status, "claim_fence_epoch": current});
+    Ok(Some((409, body)))
+}
+
+/// Often enough that normal clock correction never adds up to a step.
+const CLOCK_ANCHOR_MAX_AGE_MS: u64 = 60_000;
+
+/// Boot time only compares within one process, because a restart of the computer resets it.
+static PROCESS: LazyLock<String> =
+    LazyLock::new(|| format!("{}-{}", std::process::id(), SystemBootClock.boot_ms()));
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_CLOCK: std::cell::RefCell<Option<std::sync::Arc<fw_core::boot_clock::FakeBootClock>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clock_reading() -> ClockReading {
+    #[cfg(test)]
+    if let Some(clock) = TEST_CLOCK.with_borrow(Clone::clone) {
+        return clock.reading();
+    }
+    SystemBootClock.reading()
+}
+
+#[derive(PartialEq)]
+enum ClockChange {
+    None,
+    /// The stored reading is old but still agrees.
+    Aged,
+    /// No reading from this process yet.
+    Unknown,
+    Stepped(i64),
+}
+
+fn clock_change(conn: &Connection, now: ClockReading) -> rusqlite::Result<ClockChange> {
+    // The OS clock failed. Leases then follow the wall clock alone.
+    if now.boot_ms == 0 {
+        return Ok(ClockChange::None);
+    }
+    let anchor = conn
+        .query_row("SELECT boot_ms,wall_ms FROM backlog_lease_clock WHERE process=?", [&*PROCESS], |r| {
+            Ok(ClockReading { boot_ms: r.get::<_, i64>(0)?.unsigned_abs(), wall_ms: r.get(1)? })
+        })
+        .optional()?;
+    Ok(match anchor {
+        None => ClockChange::Unknown,
+        Some(anchor) => match now.step_since(&anchor) {
+            Some(step) => ClockChange::Stepped(step),
+            None if now.boot_ms.abs_diff(anchor.boot_ms) > CLOCK_ANCHOR_MAX_AGE_MS => ClockChange::Aged,
+            None => ClockChange::None,
+        },
+    })
+}
+
+/// Whether live leases need `follow_clock` before anyone reads their expiry.
+pub(super) fn clock_due(conn: &Connection) -> rusqlite::Result<bool> {
+    let leased = conn.prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL")?.exists([])?;
+    Ok(leased && matches!(clock_change(conn, clock_reading())?, ClockChange::Unknown | ClockChange::Stepped(_)))
+}
+
+/// Moves lease expiries along with a wall-clock jump, so each lease keeps the time it had left.
+/// Sleep is not a jump: both clocks count it. A jump while the daemon is not running goes unseen.
+pub(super) fn follow_clock(tx: &Transaction) -> rusqlite::Result<()> {
+    let now = clock_reading();
+    let change = clock_change(tx, now)?;
+    if let ClockChange::Stepped(step) = change {
+        let moved = tx.execute(
+            "UPDATE backlog_items SET claim_expires_at=claim_expires_at+? WHERE claim_lease_id IS NOT NULL",
+            [step],
+        )?;
+        eprintln!("fw-daemon: clock_step_detected delta_ms={step}; moved {moved} backlog lease expiries");
+    }
+    if change != ClockChange::None {
+        tx.execute(
+            "INSERT OR REPLACE INTO backlog_lease_clock(singleton,process,boot_ms,wall_ms) VALUES(1,?,?,?)",
+            params![&*PROCESS, i64::try_from(now.boot_ms).unwrap_or(i64::MAX), now.wall_ms],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
     // The newest receipt kind marks a current table. Older ones lack lease columns too.
@@ -100,7 +230,8 @@ pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         )?.exists([])
     };
     if !legacy()? {
-        return conn.execute_batch(SCHEMA);
+        conn.execute_batch(SCHEMA)?;
+        return add_fence_column(conn);
     }
     // SQLite cannot alter CHECK constraints. Keep dependent rows and immutable
     // receipt bytes intact, and serialize competing upgrades across processes.
