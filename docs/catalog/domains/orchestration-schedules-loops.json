@@ -1,0 +1,40 @@
+{
+  "capabilities": {
+    "24/7 improvement loops": [
+      "loops"
+    ],
+    "Coach lessons (L2.5)": [
+      "coach"
+    ],
+    "Schedules": [
+      "schedules"
+    ]
+  },
+  "domain": "orchestration-schedules-loops",
+  "entries": [
+    {
+      "id": "research-dedup-starter",
+      "requires": {
+        "files": [
+          "examples/starter-config/schedules.example.json",
+          "tools/research_dedup.py"
+        ],
+        "tokens": [
+          [
+            "tools/research_dedup.py",
+            "WATCH_RECHECK_INTERVAL_DAYS"
+          ]
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "The [research pre-filter](../tools/research_dedup.py) rechecks `[WATCH]` duplicates on a changed tag (`--observed-tag` or `--observed-release`), an unusable date or seven elapsed days. The [Tier-0 starter](../examples/starter-config/schedules.example.json) is a paused daily Colab check on synthetic cases. See [setup and activation](../examples/starter-config/README.md) for `POST /v1/schedules` and the required native harness.",
+      "title": "Research pre-filter and Tier-0 starter"
+    }
+  ],
+  "order": 50,
+  "schema_version": 1,
+  "section": "Multi-Agent Orchestration & Routing",
+  "source_modules": [
+    "schedule_runner"
+  ]
+}

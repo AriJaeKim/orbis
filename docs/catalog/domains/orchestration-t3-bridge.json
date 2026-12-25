@@ -1,0 +1,79 @@
+{
+  "capabilities": {
+    "MCP servers": [
+      "mcp"
+    ],
+    "Shared skills": [
+      "skills"
+    ],
+    "T3 SQLite reads & CLI delivery": [
+      "t3",
+      "integrations/t3"
+    ]
+  },
+  "domain": "orchestration-t3-bridge",
+  "entries": [
+    {
+      "id": "tool-schema-sanitization",
+      "status": "Live & Wired",
+      "summary": "**Tool schema sanitization & argument coercion** · {status}. Outbound OpenAI tool schemas in [native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) and MCP descriptors in [fw-mcp/src/tools/mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) run through [schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, drop `$ref`-adjacent `default` keywords, and deterministically rename property keys to `^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming, rewriting local `#/.../properties/...` `$ref` pointers to the new names (outbound schemas keep their `$ref`s). Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not unrenamed.",
+      "title": "Tool schema sanitization & argument coercion",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-core/src/schema_sanitizer.rs",
+          "pub fn sanitize_parameter_schema("
+        ],
+        [
+          "rust/crates/fw-core/src/schema_sanitizer/json_pointer.rs",
+          "pub fn resolve_local_schema_ref("
+        ],
+        [
+          "rust/crates/fw-core/src/arg_coercion.rs",
+          "pub fn coerce_tool_args_map("
+        ],
+        [
+          "rust/crates/fw-daemon/src/native_harness/payload.rs",
+          "sanitize_openai_tool_schemas(&request.tools)"
+        ],
+        [
+          "rust/crates/fw-mcp/src/tools/mod.rs",
+          "sanitize_mcp_tool_descriptors("
+        ],
+        [
+          "rust/crates/fw-mcp/src/protocol.rs",
+          "coerce_tool_args_map(raw_schema, &args_map)"
+        ]
+      ]
+    },
+    {
+      "id": "shared-skills",
+      "status": "Live & Wired",
+      "summary": "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.",
+      "title": "Shared skills"
+    },
+    {
+      "id": "t3-delivery-and-mailbox",
+      "status": "Live & Wired",
+      "summary": "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its runtime restriction. The receipt's `delivered_mode` repeats what T3 reported: steered, queued or started. Restricted transfers return HTTP 403. Check T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and delegates without copying the body into a wake.",
+      "title": "T3 delivery and mailbox"
+    },
+    {
+      "id": "bookmark-restore",
+      "status": "Live & Wired",
+      "summary": "**Bookmark restore** — Live & Wired. With automatic restore enabled, the next recorded prompt uses the verified bookmark once and saves its digest with the user turn. An existing clear snapshot can supply the same summary. Auto routing can replace older conversation with a verified summary. It preserves system instructions, pinned turns and handoffs, and stops if required context exceeds the model or CLI budget. T3 checkpoints carry up to 4 KiB of portable summary with the full bookmark digest and generation. After launch, the receiving node retries pending profile writes on reopen and during recovery without relaunching. The profile retains inherited ML restrictions even without a bookmark.",
+      "title": "Bookmark restore"
+    },
+    {
+      "id": "t3-etag-and-transcript-cache",
+      "status": "Live & Wired",
+      "summary": "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. The web client displays the last transcript for up to 16 recently viewed T3 threads while refreshing from the daemon. This cache lives only in page memory.",
+      "title": "Native chat ETag and web transcript cache"
+    }
+  ],
+  "order": 40,
+  "schema_version": 1,
+  "section": "Multi-Agent Orchestration & Routing",
+  "source_modules": [
+    "t3_chat"
+  ]
+}

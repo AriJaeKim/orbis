@@ -1,0 +1,125 @@
+{
+  "capabilities": {
+    "Context policy": [
+      "context-policy"
+    ],
+    "Memory files": [
+      "memory-files"
+    ],
+    "Projects": [
+      "projects"
+    ]
+  },
+  "domain": "knowledge-memory-context",
+  "entries": [
+    {
+      "id": "project-orchestrator-thread",
+      "requires": {
+        "production_tokens": [
+          [
+            "rust/crates/fw-daemon/src/http/projects.rs",
+            "orchestrator_thread_id"
+          ]
+        ],
+        "tokens": [
+          [
+            "desktop/src/App.tsx",
+            "orchestratorThreadId"
+          ]
+        ],
+        "web_assets": [
+          [
+            "assets/bundles/projects-overhaul.js",
+            "fwProjectOrchestrator"
+          ]
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop.",
+      "title": "Pinned project Orchestrator thread"
+    },
+    {
+      "id": "project-rules",
+      "requires": {
+        "tokens": [
+          [
+            "web/index.html",
+            "data-proj-card=\"rules\""
+          ]
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "The project page exposes **Project Rules**.",
+      "title": "Project Rules"
+    },
+    {
+      "id": "project-memory",
+      "requires": {
+        "tokens": [
+          [
+            "web/index.html",
+            "data-proj-card=\"memory\""
+          ]
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA. Edits check the last read revision and keep the draft on conflict.",
+      "title": "Project Memory"
+    },
+    {
+      "id": "context-packets-routine-memory",
+      "requires": {
+        "files": [
+          "rust/crates/fw-daemon/src/context_packet.rs"
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "**Context packets and routine memory (Live & Wired).** Authenticated browser prompts can save explicit formatting preferences. Project memory search includes archived task preferences. Supplemental limits are 22 KiB for orchestration, 16 KiB for delegates and 8 KiB for local text workers. Peer dispatch excludes local grounding.",
+      "title": "Context packets and routine memory"
+    },
+    {
+      "id": "context-precedence-doctor",
+      "status": "Live & Wired",
+      "summary": "**Context precedence & doctor validation** · {status}. Orbis enforces clear-before-compact precedence (`clear + 40,000 <= compact`) across [context_policy](../rust/crates/fw-daemon/src/context_policy/policy.rs) (Claude 120K/175K, Codex 100K/160K, Antigravity 150K/190K defaults, explicit validation errors without silent clamping, and deterministic v1/v2 legacy migration in [migration.rs](../rust/crates/fw-daemon/src/context_policy/migration.rs)), [verifier.rs](../rust/crates/fw-daemon/src/context_policy/verifier.rs) (deferring blocked clears below the compact backstop, requiring snapshot + SHA verification at clear and backstop compaction with emergency alert fallback, 3600s Claude cache TTL default, and `claude-opus-5-6`/`gpt-6.2-sol`/`gpt-6-luna` profiles), and the shared [context_precedence](../rust/crates/fw-core/src/context_precedence.rs) check wired into `fleet-watch doctor`, daemon startup diagnostics, and policy write validation.",
+      "title": "Context precedence & doctor validation",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/context_policy/policy.rs",
+          "MIN_CLEAR_COMPACT_HEADROOM_TOKENS"
+        ],
+        [
+          "rust/crates/fw-daemon/src/context_policy/migration.rs",
+          "pub fn migrate_legacy_policy("
+        ],
+        [
+          "rust/crates/fw-daemon/src/context_policy/verifier.rs",
+          "snapshot_failed_backstop_alert"
+        ],
+        [
+          "rust/crates/fw-daemon/src/context_policy/verifier.rs",
+          "\"claude-opus-5-6\""
+        ],
+        [
+          "rust/crates/fw-core/src/context_precedence.rs",
+          "pub fn evaluate_from_paths("
+        ],
+        [
+          "rust/crates/fw-cli/src/doctor_context_precedence.rs",
+          "check_context_precedence("
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "record_startup_context_precedence("
+        ],
+        [
+          "rust/crates/fw-daemon/src/threads/store.rs",
+          "validate_policy_write("
+        ]
+      ]
+    }
+  ],
+  "order": 20,
+  "schema_version": 1,
+  "section": "RAG, Knowledge & Memory",
+  "source_modules": []
+}

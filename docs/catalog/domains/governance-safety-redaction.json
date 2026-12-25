@@ -1,0 +1,215 @@
+{
+  "capabilities": {
+    "Agent rules": [
+      "agent-rules"
+    ],
+    "File visibility policy": [
+      "file-policy"
+    ],
+    "Grants": [
+      "grants"
+    ]
+  },
+  "domain": "governance-safety-redaction",
+  "entries": [
+    {
+      "id": "provider-tool-permissions",
+      "status": "Live & Wired",
+      "summary": "**Provider tool permissions** · {status}. Interactive, ad hoc, scheduled and feature-request prompts start Antigravity, Claude, Codex and Gemini CLIs with full access. X watch turns start with auto-accept edits. Managed policy, a chosen thread permission, Plan and read-only lower it for every provider. Calibration runs are read-only. See [SETUP](SETUP.md), Provider tool permissions.",
+      "title": "Provider tool permissions",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/schedule_runner.rs",
+          "HeadlessMode::resolve(None, calibration || run.routing.read_only"
+        ],
+        [
+          "rust/crates/fw-daemon/src/schedule_runner.rs",
+          "target_thread_limit("
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          ".with_routes("
+        ],
+        [
+          "rust/crates/fw-daemon/src/ad_hoc.rs",
+          "HeadlessMode::resolve("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/server.rs",
+          ".for_account_watch()"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/prompt_provider_selection.rs",
+          "headless_permission_limit(id, unset)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/cli_command_spec.rs",
+          "push_claude_permission_mode(request, &mut args)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/cli_command_spec.rs",
+          "push_codex_permission(request.agy_mode.access, &mut args)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/cli_command_spec.rs",
+          "push_gemini_permission(request.agy_mode.access, &mut args)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/cli_prompt_runner/live.rs",
+          "codex_app_server_sandbox(request.agy_mode.access)"
+        ]
+      ]
+    },
+    {
+      "id": "redaction-and-spill",
+      "status": "Live & Wired",
+      "summary": "**Redaction hardening & hook output spill** · {status}. Diagnostics export and feedback scrubbing fail closed with `[REDACTED_UNAVAILABLE]` on redaction or serialization failure. Labelled field dumps (`field password: CONCEALED = ...`, `db field ...`), exact-value streaming secrets on delegated subprocess output, and URL `sk-` path slug filtering share [fw-core redact](../rust/crates/fw-core/src/redact.rs). Hook `additionalContext` above `hooks.output_spill.max_chars` (default 10,000) is redacted before [output_spill](../rust/crates/fw-hooks/src/output_spill.rs) writes it for `usage_hook`, `rag_inject`, `lesson_prompt_inject`, and `auto_refill`. Spill files use exclusive creation. Unix requests owner-only mode `0600` and `O_NOFOLLOW`. Windows uses `FILE_FLAG_OPEN_REPARSE_POINT` for no-follow creation and inherits permissions without enforcing an owner-only DACL.",
+      "title": "Redaction hardening & hook output spill",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-core/src/redact.rs",
+          "field_dumps::redact_labelled_fields_cow(out)"
+        ],
+        [
+          "rust/crates/fw-core/src/redact.rs",
+          "url_filter::redact_tokens_cow(out,"
+        ],
+        [
+          "rust/crates/fw-core/src/diagnostics.rs",
+          "message: scrub_diagnostics_text_fail_closed("
+        ],
+        [
+          "rust/crates/fw-core/src/feedback_scrub.rs",
+          "scrub_feedback_fail_closed(text, sensitive,"
+        ],
+        [
+          "rust/crates/fw-cli/src/diagnostics.rs",
+          "feedback_scrub::scrub_feedback_fail_closed("
+        ],
+        [
+          "rust/crates/fw-daemon/src/export_import_routes.rs",
+          "redact::serialize_diagnostics_json_fail_closed("
+        ],
+        [
+          "rust/crates/fw-daemon/src/subprocess_runner/runner.rs",
+          "log_sanitizer: LineSanitizer::with_exact_secrets("
+        ],
+        [
+          "rust/crates/fw-daemon/src/subprocess_runner/redaction.rs",
+          "self.exact.feed("
+        ],
+        [
+          "rust/crates/fw-hooks/src/output_spill.rs",
+          "write_spill_file_exclusive(&dir, &redacted)"
+        ],
+        [
+          "rust/crates/fw-hooks/src/usage_hook.rs",
+          "output_spill::spill_if_oversized("
+        ],
+        [
+          "rust/crates/fw-hooks/src/rag_inject.rs",
+          "output_spill::spill_hook_envelope_context("
+        ],
+        [
+          "rust/crates/fw-hooks/src/lesson_prompt_inject.rs",
+          "output_spill::spill_hook_envelope_context("
+        ],
+        [
+          "rust/crates/fw-hooks/src/main.rs",
+          "output_spill::spill_hook_envelope_context("
+        ]
+      ]
+    },
+    {
+      "id": "preview-url-policy",
+      "status": "Live & Wired",
+      "summary": "**Preview URL safety** · {status}. Preview open and screenshot requests check URLs with [browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) (`parse_preview_url`) before a browser starts (allowing loopback, LAN, Tailscale and public addresses while refusing cloud metadata, link-local, secret-bearing, and malformed URLs). Public extraction routes (`POST /v1/preview/snapshot` and `POST /v1/preview/fetch`) enforce `parse_public_url`, post-DNS IP pinning, redirect validation, and an in-daemon loopback HTTP/CONNECT filtering proxy for headless Chromium snapshots. Refusals return HTTP 400 without echoing the URL: `preview_url_metadata_blocked`, `preview_url_link_local_blocked`, `preview_url_private_blocked`, `preview_url_contains_secret`, and `invalid_preview_url`.",
+      "title": "Preview URL safety",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/browser_url_policy.rs",
+          "pub fn parse_preview_url("
+        ],
+        [
+          "rust/crates/fw-daemon/src/browser_url_policy.rs",
+          "pub fn parse_public_url("
+        ],
+        [
+          "rust/crates/fw-daemon/src/preview_routes.rs",
+          "browser_url_policy::parse_preview_url(raw)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/preview_routes.rs",
+          "validate_preview_url(&req.url)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/preview_routes.rs",
+          "validate_preview_url(raw_url)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/interaction_routes.rs",
+          "preview_routes::respond_open("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "preview_routes::respond_screenshot("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "preview_routes::respond_snapshot("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "preview_routes::respond_fetch("
+        ]
+      ]
+    },
+    {
+      "id": "process-tree-teardown",
+      "status": "Live & Wired",
+      "summary": "**Process-tree cleanup** · {status}. Delegates, custom scripts and preview browsers share [stop.rs](../rust/crates/fw-meters/src/process/stop.rs). On Unix, delegate cancel sends SIGTERM to the parent, waits up to 750 ms, then kills the process group. Windows has no graceful step and kills the Job Object at once. Timeouts, custom scripts and preview capture also kill at once on every platform. The kill then waits up to 800 ms and reports what is left. A delegate summary or script result names the count, or says the exit could not be verified. Preview capture writes the same note to the daemon log. On Unix, a process that starts its own session or group is not killed or counted.",
+      "title": "Process-tree cleanup",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-meters/src/process/stop.rs",
+          "job.members()?"
+        ],
+        [
+          "rust/crates/fw-meters/src/process/stop.rs",
+          "super::group::is_gone(pgid)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/subprocess_runner/lifecycle.rs",
+          "stop_and_report("
+        ],
+        [
+          "rust/crates/fw-daemon/src/subprocess_runner/lifecycle.rs",
+          "kill_slot_and_report("
+        ],
+        [
+          "rust/crates/fw-daemon/src/subprocess_runner/runner.rs",
+          "with_survivor_note("
+        ],
+        [
+          "rust/crates/fw-daemon/src/custom_scripts.rs",
+          "child_guard.kill_and_report()"
+        ],
+        [
+          "rust/crates/fw-daemon/src/preview_routes.rs",
+          "run_browser_tree(&mut command, SCREENSHOT_TIMEOUT)"
+        ],
+        [
+          "web/assets/safety_hooks_panel.js",
+          "result?.survivors"
+        ]
+      ]
+    }
+  ],
+  "order": 10,
+  "schema_version": 1,
+  "section": "Governance, Safety & Review",
+  "source_modules": [
+    "file_policy",
+    "grants"
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "capabilities": {
+    "Connectors": [
+      "connectors"
+    ],
+    "Diagnostics & health": [
+      "diagnostics",
+      "doctor",
+      "health",
+      "ready",
+      "status",
+      "telemetry"
+    ],
+    "Import & export": [
+      "import",
+      "export"
+    ],
+    "Runtime switches & capabilities": [
+      "toggles",
+      "capabilities"
+    ],
+    "Standalone cutover": [
+      "standalone",
+      "cutover"
+    ],
+    "Updater & rollback": [
+      "updater"
+    ]
+  },
+  "domain": "platform-lifecycle-ops",
+  "entries": [
+    {
+      "id": "restart-when-idle",
+      "status": "Live & Wired",
+      "summary": "**Restart when idle** · {status}. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle [--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. `GET /v1/updater/status` reports what is still running and the result of the last restart.",
+      "title": "Restart when idle",
+      "wiring_checks": [
+        [
+          "web/index.html",
+          "/assets/restart_panel.js"
+        ],
+        [
+          "web/assets/restart_panel.js",
+          "postUpdaterRestartWhenIdle"
+        ],
+        [
+          "web/assets/restart_panel.js",
+          "postUpdaterRestartCancel"
+        ],
+        [
+          "web/assets/restart_panel.js",
+          "postUpdaterRestartForce"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "updater_restart_routes::"
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "restart.poll("
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "shutdown::finish("
+        ],
+        [
+          "rust/crates/fw-daemon/src/main.rs",
+          "--restart-when-idle"
+        ]
+      ]
+    }
+  ],
+  "order": 20,
+  "schema_version": 1,
+  "section": "Core Platform & Control Plane",
+  "source_modules": [
+    "updater"
+  ]
+}

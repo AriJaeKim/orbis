@@ -1,0 +1,128 @@
+{
+  "capabilities": {
+    "Custom cores": [
+      "cores"
+    ],
+    "Custom harnesses": [
+      "harness",
+      "harnesses"
+    ],
+    "Experiments": [
+      "experiments"
+    ],
+    "Model drift": [
+      "models/drift"
+    ],
+    "Multi-provider adapters & models": [
+      "providers",
+      "models",
+      "local-llm"
+    ],
+    "Polymath Packs": [
+      "packs",
+      "pack-removals"
+    ]
+  },
+  "domain": "orchestration-routing-models",
+  "entries": [
+    {
+      "id": "auto-classification",
+      "status": "Live & Wired",
+      "summary": "**Auto classification** · {status}. `POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). Standard daemon builds include GLiClass (`onnx-decision`). To opt in, set `FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. Restart after changes; the daemon caches the first load result. High-risk prompts bypass inference. Missing or incompatible artifacts, uncertain predictions and builds without `onnx-decision` keep deterministic policy rules and report `backend`, `confidence` and `fallback_reason`. Category suggestions cannot relax confirmation, provider restrictions or Claude ML isolation.",
+      "title": "Auto classification",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/auto_policy.rs",
+          "store.classify_with_backend(&req)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/auto_policy.rs",
+          "policy.classify_for_auto(Some(self)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/auto_policy/classification.rs",
+          "get_or_init(OnnxGliClassClassifier::configured)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/auto_policy/classification.rs",
+          "model.classify(&[question], &policy)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/decision_model/onnx_gliclass.rs",
+          "impl Backend for OnnxGliClassClassifier"
+        ]
+      ]
+    },
+    {
+      "id": "oss-reuse-check",
+      "status": "Live & Wired",
+      "summary": "**OSS reuse check** · {status}. Settings > General saves `oss_reuse_check` (default on) through /v1/toggles. Implementation and fix workers receive a pre-build search directive. Workers perform the search, locally only in air-gap mode. The daemon does not download code. Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) returns THANKS.md and NOTICE metadata for exact matches only.",
+      "title": "OSS reuse check",
+      "wiring_checks": [
+        [
+          "web/assets/bundles/dashboard/09-save-maximize-usage.js",
+          "bindDaemonSwitch($(\"ossReuseCheck\"), \"oss_reuse_check\""
+        ],
+        [
+          "rust/crates/fw-daemon/src/toggles/store.rs",
+          "next.oss_reuse_check = enabled"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/dispatch_evaluate.rs",
+          "plan.oss_reuse_check = reuse"
+        ],
+        [
+          "rust/crates/fw-daemon/src/delegate_placement.rs",
+          "crate::oss_reuse::append"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/prompt_preparation.rs",
+          "crate::oss_reuse::append"
+        ]
+      ]
+    },
+    {
+      "id": "model-drift-panel",
+      "status": "Live & Wired",
+      "summary": "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, records observed turns and probes models. Alert acknowledgments last for the browser tab.",
+      "title": "Model Drift panel"
+    },
+    {
+      "id": "auto-routing-tiers",
+      "status": "Live & Wired",
+      "summary": "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
+      "title": "Auto routing tiers"
+    },
+    {
+      "id": "never-hold",
+      "status": "Live & Wired",
+      "summary": "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.",
+      "title": "Never hold pacing"
+    },
+    {
+      "id": "model-discovery",
+      "status": "Live & Wired",
+      "summary": "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. Reported capabilities and successful prompt or delegate completions confirm provider-specific models. Only measured samples contribute to performance profiles. A name alone stays pending. Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.",
+      "title": "Model discovery"
+    },
+    {
+      "id": "auto-classification-boundary",
+      "status": "Live & Wired",
+      "summary": "Auto classification stays in process. The loopback logprob classifier and decision receipt writer remain unused here to avoid forwarding prompts or creating a second log. Policy-only callers use the full risk and touched-path rules, since the generic heuristic predicts tiers. Dispatch uses `fw_core::routing_receipt::prepare_eligible_menu`. `revalidate_and_decide` handles provider selections, which GLiClass never makes.",
+      "title": "Auto classification in-process boundary"
+    },
+    {
+      "id": "custom-core-verification",
+      "status": "Live & Wired",
+      "summary": "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
+      "title": "Custom core verification"
+    }
+  ],
+  "order": 20,
+  "schema_version": 1,
+  "section": "Multi-Agent Orchestration & Routing",
+  "source_modules": [
+    "auto_router",
+    "cores"
+  ]
+}

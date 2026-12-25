@@ -1,0 +1,78 @@
+{
+  "capabilities": {
+    "Authentication & sessions": [
+      "auth",
+      "devices"
+    ],
+    "Browser pairing (origin-bound)": [
+      "pairing"
+    ],
+    "Licensing": [
+      "license"
+    ],
+    "Secrets request flow": [
+      "secrets"
+    ],
+    "Tailscale & Serve proxy": [
+      "tailscale"
+    ],
+    "Team & cloud collaboration": [
+      "team"
+    ]
+  },
+  "domain": "platform-auth-access",
+  "entries": [
+    {
+      "id": "auth-pairing-secrets",
+      "status": "Live & Wired",
+      "summary": "**Authentication, browser pairing & secrets** · {status}. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane.",
+      "title": "Authentication, browser pairing & secrets",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/auth.rs",
+          "auth_store::init("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "auth::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "peer_verify::respond_pairing("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/route_pipeline.rs",
+          "respond_secrets_prompt("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "crate::tailscale::respond("
+        ],
+        [
+          "web/auth_gate.js",
+          "/v1/auth/login"
+        ],
+        [
+          "web/assets/connect_onboarding.js",
+          "V1_ROUTES.postPairingBegin"
+        ],
+        [
+          "web/assets/t3_visuals_and_secrets.js",
+          "V1_ROUTES.getSecretsPending"
+        ],
+        [
+          "web/assets/bundles/dashboard/58-render-live-tailscale-status.js",
+          "/v1/tailscale/status"
+        ]
+      ]
+    }
+  ],
+  "order": 10,
+  "schema_version": 1,
+  "section": "Core Platform & Control Plane",
+  "source_modules": [
+    "auth_store",
+    "tailscale",
+    "secrets_prompt"
+  ]
+}

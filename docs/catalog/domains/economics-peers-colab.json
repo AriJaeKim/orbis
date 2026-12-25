@@ -1,0 +1,66 @@
+{
+  "capabilities": {
+    "Authenticated peer computers": [
+      "peers"
+    ],
+    "Colab pacing": [
+      "colab/pacing"
+    ],
+    "Colab runtime pool, leases & aggregate CU": [
+      "colab"
+    ]
+  },
+  "domain": "economics-peers-colab",
+  "entries": [
+    {
+      "id": "colab-pacing-and-leases",
+      "status": "Live & Wired",
+      "summary": "**Colab pacing & runtime leases** · {status}. `GET /v1/colab/pacing` and the Colab runtime routes coordinate lease pacing, probe checks and lock recovery across Colab compute units. See [Colab offload](COLAB_OFFLOAD.md).",
+      "title": "Colab pacing & runtime leases",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "crate::colab_pacing::evaluate_colab_pacing_from_paths("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "respond_colab_status("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "respond_colab_start("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "crate::colab_clear_lock::respond_colab_clear_lock("
+        ],
+        [
+          "rust/crates/fw-daemon/src/live_routes/live_payload.rs",
+          "build_live_colab_pacing("
+        ],
+        [
+          "web/assets/model_catalog_panel.js",
+          "/v1/colab/pacing"
+        ],
+        [
+          "web/assets/bundles/dashboard/52-live-data.js",
+          "/v1/colab/start"
+        ],
+        [
+          "web/assets/bundles/dashboard/52-live-data.js",
+          "/v1/colab/clear-lock"
+        ],
+        [
+          "desktop/src/components/colab-controls/colabControlsApi.ts",
+          "/v1/colab/status"
+        ]
+      ]
+    }
+  ],
+  "order": 20,
+  "schema_version": 1,
+  "section": "Token Economics, Meters & Pacing",
+  "source_modules": [
+    "colab_pacing"
+  ]
+}
