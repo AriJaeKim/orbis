@@ -197,6 +197,24 @@ pub(crate) fn unlink(parent: &File, name: &OsStr, pinned: &File) -> io::Result<(
     Ok(())
 }
 
+pub(crate) enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+pub(crate) fn unlink_symlink(parent: &File, name: &OsStr) -> io::Result<()> {
+    let name = component(name)?;
+    if stat_child(parent, &name)?.st_mode & libc::S_IFMT != libc::S_IFLNK {
+        return Err(io::Error::other("symlink entry changed"));
+    }
+    // SAFETY: parent and the NUL-terminated child name remain live; flags=0 never removes dirs or follows symlinks.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn stat_child(parent: &File, name: &CStr) -> io::Result<libc::stat> {
     let mut stat = std::mem::MaybeUninit::uninit();
     // SAFETY: both arguments live through fstatat, which initializes stat on success.
@@ -259,6 +277,41 @@ pub(crate) fn entries<E: From<io::Error>>(
             OsStr::from_bytes(name.to_bytes()).to_owned(),
             kind == libc::S_IFDIR,
         ));
+    }
+}
+
+pub(crate) fn graveyard_entries<E: From<io::Error>>(
+    dir: &File,
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<(OsString, EntryKind)>, E> {
+    let mut children = Vec::new();
+    let copy = dir.try_clone()?;
+    // SAFETY: transfer ownership of the duplicate only on success.
+    let raw = unsafe { libc::fdopendir(copy.as_raw_fd()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    std::mem::forget(copy);
+    let stream = Stream(raw);
+    loop {
+        // SAFETY: exclusive stream; use d_name only until the next readdir.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            return Ok(children);
+        }
+        // SAFETY: the non-null entry owns a terminated name valid until readdir/closedir.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        charge()?;
+        let kind = match stat_child(dir, name)?.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => EntryKind::Dir,
+            libc::S_IFREG => EntryKind::File,
+            libc::S_IFLNK => EntryKind::Symlink,
+            _ => return Err(io::Error::other("unsafe quarantine entry").into()),
+        };
+        children.push((OsStr::from_bytes(name.to_bytes()).to_owned(), kind));
     }
 }
 

@@ -267,7 +267,7 @@ impl WorktreeService {
             let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else { continue; };
             let Some(guard) = QuarantineGuard::acquire(&record.hidden) else { continue; };
             let hidden_present = entry_present(&record.hidden)?;
-            let admin_same = record.admin_matches_identity();
+            let Ok(admin_same) = record.admin_matches_identity() else { continue; };
             if !hidden_present {
                 if !admin_same || entry_present(&record.original)? {
                     let _ = storage::remove_if_present(&ticket);
@@ -491,7 +491,7 @@ impl WorktreeService {
         validate_worktree_id(id)?;
         verify_direct_child(root, &record.original, id)?;
         let hidden_present = entry_present(&hidden)?;
-        let admin_same = record.admin_matches_identity();
+        let admin_same = record.admin_matches_identity()?;
         if !hidden_present && (!admin_same || entry_present(&record.original)?) {
             if !dry_run { let _ = storage::remove_if_present(ticket); }
             return Ok(false);

@@ -251,8 +251,12 @@ impl Record {
 
     pub(in crate::worktrees) fn is_graveyard(&self) -> bool { self.contents.is_none() }
 
-    pub(in crate::worktrees) fn admin_matches_identity(&self) -> bool {
-        matches!(Directory::capture(&self.admin), Ok(d) if d.identity == self.admin_identity)
+    pub(in crate::worktrees) fn admin_matches_identity(&self) -> io::Result<bool> {
+        match Directory::capture(&self.admin) {
+            Ok(d) => Ok(d.identity == self.admin_identity),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     pub(in crate::worktrees) fn preflight(&self) -> Result<bool, WorktreeError> {
@@ -614,9 +618,9 @@ pub(in crate::worktrees) fn drain_graveyard_ticket(
 ) -> Result<(), WorktreeError> {
     #[cfg(windows)]
     let _root_pin = pin_directory(root)?;
-    if !admin_removed && record.admin_matches_identity() { verify_admin_without_record(record)?; }
+    if !admin_removed && record.admin_matches_identity()? { verify_admin_without_record(record)?; }
     drain_hidden_tree(root, record, record.preflight_hidden()?)?;
-    if !admin_removed && record.admin_matches_identity() { remove_admin_without_record(record)?; }
+    if !admin_removed && record.admin_matches_identity()? { remove_admin_without_record(record)?; }
     crate::storage::remove_if_present(ticket_path)?;
     Ok(())
 }
@@ -745,8 +749,7 @@ fn directory_handle(path: &Path, delete: bool) -> io::Result<fs::File> {
 pub(in crate::worktrees) fn remove_tree(
     root: &Path, target: &Path, identity: FileIdentity, contents: Option<&Inventory>,
 ) -> Result<(), WorktreeError> {
-    use crate::unix_dir::{entries, open, open_regular, open_root, unlink};
-    use crate::worktrees::service::{UnixEntryKind, graveyard_unix_entries, unlink_unix_symlink};
+    use crate::unix_dir::{EntryKind, entries, graveyard_entries, open, open_regular, open_root, unlink, unlink_symlink};
     fn walk(
         dir: &fs::File, relative: &Path, depth: usize, left: &mut usize, contents: Option<&Inventory>,
     ) -> Result<(), WorktreeError> {
@@ -759,21 +762,16 @@ pub(in crate::worktrees) fn remove_tree(
             Ok(())
         };
         let children = if contents.is_some() {
-            entries(dir, charge)?
-                .into_iter()
-                .map(|(n, d)| (n, if d { UnixEntryKind::Dir } else { UnixEntryKind::File }))
-                .collect()
+            entries(dir, charge)?.into_iter()
+                .map(|(n, d)| (n, if d { EntryKind::Dir } else { EntryKind::File })).collect()
         } else {
-            graveyard_unix_entries(dir, charge)?
+            graveyard_entries(dir, charge)?
         };
         for (name, kind) in children {
             crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
             let child = name.as_os_str();
-            if matches!(kind, UnixEntryKind::Symlink) {
-                unlink_unix_symlink(dir, child)?;
-                continue;
-            }
-            let is_dir = matches!(kind, UnixEntryKind::Dir);
+            if matches!(kind, EntryKind::Symlink) { unlink_symlink(dir, child)?; continue; }
+            let is_dir = matches!(kind, EntryKind::Dir);
             let next = relative.join(child);
             let pinned = if is_dir { open(dir, child)? } else { open_regular(dir, child)? };
             verify_entry(contents, &next, &pinned, is_dir)?;
