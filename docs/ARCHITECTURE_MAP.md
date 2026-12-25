@@ -37,9 +37,9 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs (1146)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 24 | `lib.rs (352)`, `thread_api.rs (749)`, `work.rs (705)`, `delegation_contract.rs (545)` |
-| fw-core | `lib fw_core` | 110 | `lib.rs (74)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1122 | `lib.rs (184)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
+| fw-contract | `lib fw_contract` | 25 | `lib.rs (353)`, `thread_api.rs (749)`, `work.rs (705)`, `delegation_contract.rs (545)` |
+| fw-core | `lib fw_core` | 111 | `lib.rs (76)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1126 | `lib.rs (185)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 68 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -648,7 +648,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (91 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (97 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -665,6 +665,12 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (91 
 | `prompt-turns.sqlite3` | state_dir | CanonicalSqlite | `web_host_routes::durable_turn` |
 | `pairing.json` | state_dir | CanonicalJson | `pairing` |
 | `pairing.json.lock` | state_dir | LockOrLog | `pairing` |
+| `peer_identity/host_key.json` | state_dir | CanonicalJson | `peer_identity::keys` |
+| `peer_identity/host_key.json.lock` | state_dir | LockOrLog | `peer_identity::keys` |
+| `peer_identity/trust_store.json` | state_dir | CanonicalJson | `peer_identity::trust` |
+| `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
+| `peer_identity/replay_cache.json` | state_dir | CanonicalJson | `peer_identity::replay` |
+| `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
 | `execution-unknown-*.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |

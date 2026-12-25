@@ -1,0 +1,556 @@
+#![forbid(unsafe_code)]
+//! Per-host Ed25519 peer signing key store.
+//!
+//! Private signing keys stay on the local host, are stored with owner-only
+//! permissions (`storage::atomic_private`), never serialize into public view or
+//! status structs, never appear in `Debug` or `Display` output, are wiped with
+//! volatile zeroization on drop/exit, and are strictly separated from the
+//! embedded release-signing key.
+//!
+//! Rotation supports a two-phase staged flow (`stage_rotation` -> distribute
+//! public key to peers -> `activate_staged_rotation`) so the host keeps signing
+//! with its active key during the overlap window.
+
+use super::PEER_IDENTITY_DIR;
+use crate::storage;
+use ed25519_dalek::SigningKey;
+use fw_contract::peer_identity::{HostIdentityView, PEER_IDENTITY_SCHEMA_VERSION};
+use fw_core::peer_envelope::{
+    CanonicalRequest, NONCE_BYTES, PeerEnvelope, PeerEnvelopeError, decode_hex_exact,
+    derive_key_id, encode_hex, valid_peer_id, validate_peer_public_key,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+};
+use zeroize::Zeroize;
+
+static PUBLIC_VIEW_CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<HostIdentityView>>>> =
+    LazyLock::new(Mutex::default);
+
+fn cache_public_view(root: &Path, view: Option<HostIdentityView>) {
+    PUBLIC_VIEW_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(root.to_path_buf(), view);
+}
+
+const HOST_KEY_FILE: &str = "host_key.json";
+const HOST_KEY_LOCK: &str = "host_key.json.lock";
+const HOST_KEY_LIMIT_BYTES: usize = 8 * 1024;
+const KEY_GENERATION_ATTEMPTS: usize = 4;
+
+/// RAII wrapper that zeroizes a `Vec<u8>` buffer (including spare capacity) on drop.
+struct SecretBuf(Vec<u8>);
+
+impl Drop for SecretBuf {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// RAII wrapper that zeroizes a 32-byte private seed on drop.
+struct SecretSeed([u8; 32]);
+
+impl Drop for SecretSeed {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Errors returned by the per-host Ed25519 key store.
+#[derive(Debug)]
+pub enum KeyStoreError {
+    InvalidPeerId,
+    PeerIdMismatch,
+    RotationAlreadyStaged,
+    NoStagedRotation,
+    CorruptKeyStore(String),
+    Envelope(PeerEnvelopeError),
+    Io(io::Error),
+}
+
+impl fmt::Display for KeyStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPeerId => f.write_str("invalid local peer ID"),
+            Self::PeerIdMismatch => f.write_str("stored host key belongs to a different peer ID"),
+            Self::RotationAlreadyStaged => f.write_str("a staged host rotation key already exists"),
+            Self::NoStagedRotation => f.write_str("no staged host rotation key to activate"),
+            Self::CorruptKeyStore(msg) => write!(f, "corrupt host key store: {msg}"),
+            Self::Envelope(err) => write!(f, "envelope signing error: {err}"),
+            Self::Io(err) => write!(f, "host key store I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for KeyStoreError {}
+
+impl From<PeerEnvelopeError> for KeyStoreError {
+    fn from(value: PeerEnvelopeError) -> Self {
+        Self::Envelope(value)
+    }
+}
+
+impl From<io::Error> for KeyStoreError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredStagedKey {
+    key_id: String,
+    seed_hex: String,
+    public_key_hex: String,
+    staged_at_secs: u64,
+}
+
+impl Drop for StoredStagedKey {
+    fn drop(&mut self) {
+        self.seed_hex.zeroize();
+    }
+}
+
+/// On-disk owner-only host key record. Intentionally omits `Debug` and is never exported.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredHostKey {
+    schema_version: u8,
+    peer_id: String,
+    key_id: String,
+    seed_hex: String,
+    public_key_hex: String,
+    created_at_secs: u64,
+    rotated_at_secs: Option<u64>,
+    #[serde(default)]
+    staged_key: Option<StoredStagedKey>,
+}
+
+impl Drop for StoredHostKey {
+    fn drop(&mut self) {
+        self.seed_hex.zeroize();
+    }
+}
+
+struct StagedKeyMaterial {
+    key_id: String,
+    seed: SecretSeed,
+    public_key: [u8; 32],
+    staged_at_secs: u64,
+}
+
+/// Local host's Ed25519 signing identity. Private seed bytes are volatile-zeroed
+/// on drop and redacted in `Debug` and `Display`.
+pub struct HostSigningKey {
+    peer_id: String,
+    key_id: String,
+    seed: SecretSeed,
+    public_key: [u8; 32],
+    created_at_secs: u64,
+    rotated_at_secs: Option<u64>,
+    staged: Option<StagedKeyMaterial>,
+}
+
+impl fmt::Debug for HostSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostSigningKey")
+            .field("peer_id", &self.peer_id)
+            .field("key_id", &self.key_id)
+            .field("public_key_hex", &encode_hex(&self.public_key))
+            .field("private_key", &"[REDACTED]")
+            .field("created_at_secs", &self.created_at_secs)
+            .field("rotated_at_secs", &self.rotated_at_secs)
+            .field("staged_key_id", &self.staged.as_ref().map(|s| &s.key_id))
+            .finish()
+    }
+}
+
+impl fmt::Display for HostSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "HostSigningKey(peer_id={}, key_id={}, private_key=[REDACTED])",
+            self.peer_id, self.key_id
+        )
+    }
+}
+
+impl HostSigningKey {
+    pub fn peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.public_key
+    }
+
+    /// Return a serializable public-only view of this host's identity.
+    pub fn public_view(&self) -> HostIdentityView {
+        HostIdentityView {
+            schema_version: PEER_IDENTITY_SCHEMA_VERSION,
+            peer_id: self.peer_id.clone(),
+            active_key_id: self.key_id.clone(),
+            public_key_hex: encode_hex(&self.public_key),
+            created_at_secs: self.created_at_secs,
+            rotated_at_secs: self.rotated_at_secs,
+            staged_key_id: self.staged.as_ref().map(|s| s.key_id.clone()),
+            staged_public_key_hex: self.staged.as_ref().map(|s| encode_hex(&s.public_key)),
+        }
+    }
+
+    /// Sign a canonical peer request without exposing the private seed outside this struct.
+    pub fn sign_request(
+        &self,
+        request: CanonicalRequest<'_>,
+        receiver_peer_id: &str,
+        timestamp_secs: u64,
+        nonce: [u8; NONCE_BYTES],
+    ) -> Result<PeerEnvelope, PeerEnvelopeError> {
+        let signing_key = SigningKey::from_bytes(&self.seed.0);
+        PeerEnvelope::sign(
+            request,
+            &self.peer_id,
+            receiver_peer_id,
+            &self.key_id,
+            timestamp_secs,
+            nonce,
+            &signing_key,
+        )
+    }
+}
+
+fn dir_path(root: &Path) -> PathBuf {
+    root.join(PEER_IDENTITY_DIR)
+}
+
+fn key_path(root: &Path) -> PathBuf {
+    dir_path(root).join(HOST_KEY_FILE)
+}
+
+fn lock_path(root: &Path) -> PathBuf {
+    dir_path(root).join(HOST_KEY_LOCK)
+}
+
+fn generate_fresh_seed() -> Result<(SecretSeed, [u8; 32], String), KeyStoreError> {
+    for _ in 0..KEY_GENERATION_ATTEMPTS {
+        let mut seed = SecretSeed([0u8; 32]);
+        getrandom::fill(&mut seed.0).map_err(|_| PeerEnvelopeError::RandomFailed)?;
+        let signing_key = SigningKey::from_bytes(&seed.0);
+        let public_key = signing_key.verifying_key().to_bytes();
+        if validate_peer_public_key(&public_key).is_ok() {
+            let key_id = derive_key_id(&public_key);
+            return Ok((seed, public_key, key_id));
+        }
+    }
+    Err(KeyStoreError::Envelope(PeerEnvelopeError::InvalidPublicKey))
+}
+
+fn decode_seed_and_verify(
+    seed_hex: &str,
+    public_key_hex: &str,
+    key_id: &str,
+) -> Result<(SecretSeed, [u8; 32]), KeyStoreError> {
+    let seed = SecretSeed(
+        decode_hex_exact::<32>(seed_hex)
+            .map_err(|_| KeyStoreError::CorruptKeyStore("invalid seed hex".into()))?,
+    );
+    let expected_pub: [u8; 32] = decode_hex_exact(public_key_hex)
+        .map_err(|_| KeyStoreError::CorruptKeyStore("invalid public key hex".into()))?;
+    let derived_pub = SigningKey::from_bytes(&seed.0).verifying_key().to_bytes();
+    if derived_pub != expected_pub {
+        return Err(KeyStoreError::CorruptKeyStore(
+            "public key does not match private seed".into(),
+        ));
+    }
+    validate_peer_public_key(&derived_pub)?;
+    if key_id != derive_key_id(&derived_pub) {
+        return Err(KeyStoreError::CorruptKeyStore(
+            "key_id does not match public key".into(),
+        ));
+    }
+    Ok((seed, derived_pub))
+}
+
+fn load_locked(root: &Path) -> Result<Option<HostSigningKey>, KeyStoreError> {
+    let path = key_path(root);
+    if !storage::regular_exists_no_follow(&path)? {
+        return Ok(None);
+    }
+    let raw = SecretBuf(storage::read(&path, HOST_KEY_LIMIT_BYTES)?);
+    let stored: StoredHostKey = serde_json::from_slice(&raw.0)
+        .map_err(|e| KeyStoreError::CorruptKeyStore(e.to_string()))?;
+    if stored.schema_version != PEER_IDENTITY_SCHEMA_VERSION {
+        return Err(KeyStoreError::CorruptKeyStore(
+            "unsupported host key schema version".into(),
+        ));
+    }
+    if !valid_peer_id(&stored.peer_id) {
+        return Err(KeyStoreError::CorruptKeyStore("invalid peer_id".into()));
+    }
+    let (seed, derived_pub) =
+        decode_seed_and_verify(&stored.seed_hex, &stored.public_key_hex, &stored.key_id)?;
+    let staged = match stored.staged_key.as_ref() {
+        Some(s) => {
+            let (s_seed, s_pub) =
+                decode_seed_and_verify(&s.seed_hex, &s.public_key_hex, &s.key_id)?;
+            Some(StagedKeyMaterial {
+                key_id: s.key_id.clone(),
+                seed: s_seed,
+                public_key: s_pub,
+                staged_at_secs: s.staged_at_secs,
+            })
+        }
+        None => None,
+    };
+    Ok(Some(HostSigningKey {
+        peer_id: stored.peer_id.clone(),
+        key_id: stored.key_id.clone(),
+        seed,
+        public_key: derived_pub,
+        created_at_secs: stored.created_at_secs,
+        rotated_at_secs: stored.rotated_at_secs,
+        staged,
+    }))
+}
+
+fn save_locked(root: &Path, key: &HostSigningKey) -> Result<(), KeyStoreError> {
+    let stored = StoredHostKey {
+        schema_version: PEER_IDENTITY_SCHEMA_VERSION,
+        peer_id: key.peer_id.clone(),
+        key_id: key.key_id.clone(),
+        seed_hex: encode_hex(&key.seed.0),
+        public_key_hex: encode_hex(&key.public_key),
+        created_at_secs: key.created_at_secs,
+        rotated_at_secs: key.rotated_at_secs,
+        staged_key: key.staged.as_ref().map(|s| StoredStagedKey {
+            key_id: s.key_id.clone(),
+            seed_hex: encode_hex(&s.seed.0),
+            public_key_hex: encode_hex(&s.public_key),
+            staged_at_secs: s.staged_at_secs,
+        }),
+    };
+    let mut bytes = SecretBuf(Vec::with_capacity(HOST_KEY_LIMIT_BYTES));
+    serde_json::to_writer_pretty(&mut bytes.0, &stored).map_err(io::Error::other)?;
+    if bytes.0.len() > HOST_KEY_LIMIT_BYTES {
+        return Err(KeyStoreError::CorruptKeyStore(
+            "serialized host key exceeds size cap".into(),
+        ));
+    }
+    storage::atomic_private(&key_path(root), &bytes.0)?;
+    Ok(())
+}
+
+/// Per-host Ed25519 key store backed by owner-only atomic files.
+pub struct HostKeyStore;
+
+impl HostKeyStore {
+    /// Load this host's existing peer signing key, or generate and persist a new one.
+    pub fn load_or_create(
+        root: &Path,
+        peer_id: &str,
+        now_secs: u64,
+    ) -> Result<HostSigningKey, KeyStoreError> {
+        if !valid_peer_id(peer_id) {
+            return Err(KeyStoreError::InvalidPeerId);
+        }
+        storage::ensure_dir_no_reparse(&dir_path(root))?;
+        let _lock = storage::store_lock(&lock_path(root))?;
+        if let Some(existing) = load_locked(root)? {
+            if existing.peer_id != peer_id {
+                return Err(KeyStoreError::PeerIdMismatch);
+            }
+            cache_public_view(root, Some(existing.public_view()));
+            return Ok(existing);
+        }
+        let (seed, public_key, key_id) = generate_fresh_seed()?;
+        let key = HostSigningKey {
+            peer_id: peer_id.to_owned(),
+            key_id,
+            seed,
+            public_key,
+            created_at_secs: now_secs,
+            rotated_at_secs: None,
+            staged: None,
+        };
+        save_locked(root, &key)?;
+        cache_public_view(root, Some(key.public_view()));
+        Ok(key)
+    }
+
+    /// Stage a replacement keypair while keeping the current active key for signing
+    /// until peers have pinned the staged public key.
+    pub fn stage_rotation(
+        root: &Path,
+        peer_id: &str,
+        now_secs: u64,
+    ) -> Result<HostIdentityView, KeyStoreError> {
+        if !valid_peer_id(peer_id) {
+            return Err(KeyStoreError::InvalidPeerId);
+        }
+        storage::ensure_dir_no_reparse(&dir_path(root))?;
+        let _lock = storage::store_lock(&lock_path(root))?;
+        let mut current = match load_locked(root)? {
+            Some(existing) => {
+                if existing.peer_id != peer_id {
+                    return Err(KeyStoreError::PeerIdMismatch);
+                }
+                existing
+            }
+            None => {
+                let (seed, public_key, key_id) = generate_fresh_seed()?;
+                HostSigningKey {
+                    peer_id: peer_id.to_owned(),
+                    key_id,
+                    seed,
+                    public_key,
+                    created_at_secs: now_secs,
+                    rotated_at_secs: None,
+                    staged: None,
+                }
+            }
+        };
+        if current.staged.is_some() {
+            return Err(KeyStoreError::RotationAlreadyStaged);
+        }
+        let (seed, public_key, key_id) = generate_fresh_seed()?;
+        current.staged = Some(StagedKeyMaterial {
+            key_id,
+            seed,
+            public_key,
+            staged_at_secs: now_secs,
+        });
+        save_locked(root, &current)?;
+        let view = current.public_view();
+        cache_public_view(root, Some(view.clone()));
+        Ok(view)
+    }
+
+    /// Discard a pending staged rotation key so a fresh one can be staged.
+    /// Returns `true` if a staged key was present and removed.
+    pub fn discard_staged_rotation(root: &Path, peer_id: &str) -> Result<bool, KeyStoreError> {
+        if !valid_peer_id(peer_id) {
+            return Err(KeyStoreError::InvalidPeerId);
+        }
+        storage::ensure_dir_no_reparse(&dir_path(root))?;
+        let _lock = storage::store_lock(&lock_path(root))?;
+        let Some(mut current) = load_locked(root)? else {
+            return Ok(false);
+        };
+        if current.peer_id != peer_id {
+            return Err(KeyStoreError::PeerIdMismatch);
+        }
+        if current.staged.take().is_none() {
+            return Ok(false);
+        }
+        save_locked(root, &current)?;
+        cache_public_view(root, Some(current.public_view()));
+        Ok(true)
+    }
+
+    /// Promote the staged keypair to active and return `(new_active_key, previous_key_id)`.
+    pub fn activate_staged_rotation(
+        root: &Path,
+        peer_id: &str,
+        now_secs: u64,
+    ) -> Result<(HostSigningKey, String), KeyStoreError> {
+        if !valid_peer_id(peer_id) {
+            return Err(KeyStoreError::InvalidPeerId);
+        }
+        storage::ensure_dir_no_reparse(&dir_path(root))?;
+        let _lock = storage::store_lock(&lock_path(root))?;
+        let current = load_locked(root)?.ok_or(KeyStoreError::NoStagedRotation)?;
+        if current.peer_id != peer_id {
+            return Err(KeyStoreError::PeerIdMismatch);
+        }
+        let staged = current.staged.ok_or(KeyStoreError::NoStagedRotation)?;
+        let previous_key_id = current.key_id;
+        let promoted = HostSigningKey {
+            peer_id: current.peer_id,
+            key_id: staged.key_id,
+            seed: staged.seed,
+            public_key: staged.public_key,
+            created_at_secs: staged.staged_at_secs,
+            rotated_at_secs: Some(now_secs),
+            staged: None,
+        };
+        save_locked(root, &promoted)?;
+        cache_public_view(root, Some(promoted.public_view()));
+        Ok((promoted, previous_key_id))
+    }
+
+    /// Immediately rotate this host's peer signing key and return `(new_key, previous_key_id)`.
+    pub fn rotate(
+        root: &Path,
+        peer_id: &str,
+        now_secs: u64,
+    ) -> Result<(HostSigningKey, Option<String>), KeyStoreError> {
+        if !valid_peer_id(peer_id) {
+            return Err(KeyStoreError::InvalidPeerId);
+        }
+        storage::ensure_dir_no_reparse(&dir_path(root))?;
+        let _lock = storage::store_lock(&lock_path(root))?;
+        let previous_key_id = match load_locked(root)? {
+            Some(existing) => {
+                if existing.peer_id != peer_id {
+                    return Err(KeyStoreError::PeerIdMismatch);
+                }
+                Some(existing.key_id.clone())
+            }
+            None => None,
+        };
+        let (seed, public_key, key_id) = generate_fresh_seed()?;
+        let key = HostSigningKey {
+            peer_id: peer_id.to_owned(),
+            key_id,
+            seed,
+            public_key,
+            created_at_secs: now_secs,
+            rotated_at_secs: Some(now_secs),
+            staged: None,
+        };
+        save_locked(root, &key)?;
+        cache_public_view(root, Some(key.public_view()));
+        Ok((key, previous_key_id))
+    }
+
+    /// Read the public identity view without returning private key material to callers.
+    pub fn load_public_view(root: &Path) -> Result<Option<HostIdentityView>, KeyStoreError> {
+        if !storage::regular_exists_no_follow(&key_path(root))? {
+            return Ok(None);
+        }
+        let _lock = storage::store_lock(&lock_path(root))?;
+        Ok(load_locked(root)?.map(|k| k.public_view()))
+    }
+
+    /// Memory-cached read-only public identity view for high-frequency polling
+    /// endpoints (such as `GET /v1/peers`). Populates lazily once and stays
+    /// synchronized with in-process `HostKeyStore` mutations, avoiding sidecar
+    /// locks and seed decoding on repeat polls.
+    pub fn load_public_view_cached(root: &Path) -> Option<HostIdentityView> {
+        if let Some(cached) = PUBLIC_VIEW_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(root)
+            .cloned()
+        {
+            return cached;
+        }
+        let loaded = Self::load_public_view(root).ok()?;
+        let mut cache = PUBLIC_VIEW_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry(root.to_path_buf())
+            .or_insert_with(|| loaded)
+            .clone()
+    }
+}

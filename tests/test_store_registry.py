@@ -196,6 +196,13 @@ class StoreRegistry(unittest.TestCase):
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),
             ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
+            # Written on first host key, pin, or replay record only.
+            ("peer_identity_host_key", "peer_identity/host_key.json", "CanonicalJson", "peer_identity::keys"),
+            ("peer_identity_host_key_lock", "peer_identity/host_key.json.lock", "LockOrLog", "peer_identity::keys"),
+            ("peer_identity_trust_store", "peer_identity/trust_store.json", "CanonicalJson", "peer_identity::trust"),
+            ("peer_identity_trust_store_lock", "peer_identity/trust_store.json.lock", "LockOrLog", "peer_identity::trust"),
+            ("peer_identity_replay_cache", "peer_identity/replay_cache.json", "CanonicalJson", "peer_identity::replay"),
+            ("peer_identity_replay_cache_lock", "peer_identity/replay_cache.json.lock", "LockOrLog", "peer_identity::replay"),
             # Written on the first accepted steer only.
             ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
