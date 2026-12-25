@@ -305,6 +305,8 @@ pub(super) fn representation_for(
         | Resource::PreviewStatus
         | Resource::PreviewOpen
         | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch
         | Resource::PreviewHtmlValidate => {
             unreachable!("route handled by dedicated responder")
         }

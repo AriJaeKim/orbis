@@ -132,6 +132,8 @@ export const V1_ROUTES = Object.freeze({
   postPeersIdentityRevoke: "/v1/peers/identity/revoke",
   postPeersIdentityRotate: "/v1/peers/identity/rotate",
   postPeersPairingCode: "/v1/peers/pairing-code",
+  postPreviewFetch: "/v1/preview/fetch",
+  postPreviewSnapshot: "/v1/preview/snapshot",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -390,22 +392,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postProvidersPacingMode); },
   async postProvidersTest<T>(request: Request<"POST", typeof V1_ROUTES.postProvidersTest, T>) {
     return request("POST", V1_ROUTES.postProvidersTest); },
-  async getPrs<T>(request: Request<"GET", typeof V1_ROUTES.getPrs, T>) {
-    return request("GET", V1_ROUTES.getPrs); },
-  async postPrsLinks<T>(request: Request<"POST", typeof V1_ROUTES.postPrsLinks, T>) {
-    return request("POST", V1_ROUTES.postPrsLinks); },
-  async deletePrsLinksId<T>(request: Request<"DELETE", string, T>, id: string) {
-    return request("DELETE", bind(V1_ROUTES.deletePrsLinksId, id)); },
-  async putPrsSettings<T>(request: Request<"PUT", typeof V1_ROUTES.putPrsSettings, T>) {
-    return request("PUT", V1_ROUTES.putPrsSettings); },
-  async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
-    return request("POST", V1_ROUTES.postPrsWatch); },
-  async deletePrsWatchId<T>(request: Request<"DELETE", string, T>, id: string) {
-    return request("DELETE", bind(V1_ROUTES.deletePrsWatchId, id)); },
-  async getPrsIdCiLogs<T>(request: Request<"GET", string, T>, id: string) {
-    return request("GET", bind(V1_ROUTES.getPrsIdCiLogs, id)); },
-  async postPrsIdCiRerun<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postPrsIdCiRerun, id)); },
   async getRagContents<T>(request: Request<"GET", typeof V1_ROUTES.getRagContents, T>) {
     return request("GET", V1_ROUTES.getRagContents); },
   async postRagDocument<T>(request: Request<"POST", typeof V1_ROUTES.postRagDocument, T>) {

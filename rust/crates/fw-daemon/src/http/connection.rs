@@ -621,43 +621,27 @@ impl LoopbackServer {
                 }
                 return;
             }
-            if res == Resource::PreviewScreenshot {
-                let Some(slot) =
-                    try_acquire_slot(&self.active_preview_ops, MAX_CONCURRENT_PREVIEW_OPS)
-                else {
+            if matches!(res, Resource::PreviewScreenshot | Resource::PreviewSnapshot | Resource::PreviewFetch) {
+                let Some(slot) = try_acquire_slot(&self.active_preview_ops, MAX_CONCURRENT_PREVIEW_OPS) else {
                     write_response(&mut stream, error(429, "preview_busy"));
                     return;
                 };
-                let preview_store = self.preview_sessions.clone();
-                let web_host_owned = self.web_host.clone();
-                let daemon_dir_owned = self
-                    .rw_options
-                    .as_ref()
-                    .map(|r| r.daemon_dir.clone())
+                let op = (res == Resource::PreviewScreenshot, res == Resource::PreviewSnapshot);
+                let (preview_store, web_host_owned, raw_owned) = (self.preview_sessions.clone(), self.web_host.clone(), raw);
+                let daemon_dir_owned = self.rw_options.as_ref().map(|r| r.daemon_dir.clone())
                     .or_else(|| self.live_services.as_ref().and_then(|s| s.daemon_dir.clone()));
-                let raw_owned = raw;
-                if std::thread::Builder::new()
-                    .name("fw-preview-shot".into())
-                    .spawn(move || {
-                        let _conn_slot = conn_slot;
-                        let _slot = slot;
-                        let response = match parse_head(&raw_owned) {
-                            Ok(parsed_head) => crate::preview_routes::respond_screenshot(
-                                parsed_head.query,
-                                parsed_head.body,
-                                &preview_store,
-                                Some(&web_host_owned),
-                                daemon_dir_owned.as_deref(),
-                                Utc::now(),
-                            ),
-                            Err(err_resp) => err_resp,
-                        };
-                        write_response(&mut stream, response);
-                    })
-                    .is_err()
-                {
-                    // Guards drop if spawn failed.
-                }
+                let _ = std::thread::Builder::new().name("fw-preview-op".into()).spawn(move || {
+                    let (_conn_slot, _slot) = (conn_slot, slot);
+                    let response = match parse_head(&raw_owned) {
+                        Ok(h) if op.0 => crate::preview_routes::respond_screenshot(
+                            h.query, h.body, &preview_store, Some(&web_host_owned), daemon_dir_owned.as_deref(), Utc::now(),
+                        ),
+                        Ok(h) if op.1 => crate::preview_routes::respond_snapshot(h.query, h.body, &preview_store),
+                        Ok(h) => crate::preview_routes::respond_fetch(h.query, h.body),
+                        Err(err_resp) => err_resp,
+                    };
+                    write_response(&mut stream, response);
+                });
                 return;
             }
             if (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))

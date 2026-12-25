@@ -143,10 +143,97 @@ fn preview_policy_allows_local_lan_tailscale_and_public() {
         assert_eq!(check_preview_url(url), Ok(()), "{url}");
         assert!(validate_preview_url(url).is_ok(), "{url}");
     }
-    // The policy allows the dotted spelling; the older syntax check in the route refuses it.
+    // Unified WHATWG parsing eliminates the old manual-vs-WHATWG differential: both accept
+    // and canonicalize the dotted IPv4-mapped IPv6 spelling for local previews.
     let dotted = "http://[::ffff:192.168.1.10]/";
     assert_eq!(check_preview_url(dotted), Ok(()));
-    assert_eq!(validate_preview_url(dotted), Err("invalid_preview_url"));
+    assert_eq!(
+        validate_preview_url(dotted).as_deref(),
+        Ok("http://[::ffff:c0a8:10a]/")
+    );
+}
+
+#[test]
+fn public_policy_blocks_loopback_private_cgnat_link_local_metadata_and_embedded_v6() {
+    for url in METADATA {
+        assert_eq!(parse_public_url(url), Err(UrlBlock::Metadata), "{url}");
+    }
+    for url in LINK_LOCAL {
+        assert_eq!(parse_public_url(url), Err(UrlBlock::LinkLocal), "{url}");
+    }
+    for host in [
+        "localhost:3000",
+        "app.localhost:3000",
+        "127.0.0.1:8447",
+        "127.255.255.254",
+        "2130706433",
+        "0x7f000001",
+        "0.0.0.0:3000",
+        "[::1]:5173",
+        "[::]",
+        "10.0.0.5",
+        "172.16.4.1:8080",
+        "192.168.1.10",
+        "100.64.0.1",
+        "100.127.255.254",
+        "198.18.0.1",
+        "240.0.0.1",
+        "[fd7a:115c:a1e0::1]",
+        "[fc00::1]",
+        "[fec0::1]",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:10.0.0.1]",
+        "[::ffff:192.168.1.10]",
+        "[::ffff:100.64.0.1]",
+        "[64:ff9b::127.0.0.1]",
+        "[2002:7f00:0001::1]",
+        "intranet",
+        "printer.local",
+        "service.internal",
+        "router.lan",
+        "nas.home.arpa",
+    ] {
+        let url = format!("http://{host}/");
+        assert_eq!(
+            parse_public_url(&url),
+            Err(UrlBlock::PrivateAddress),
+            "{url}"
+        );
+    }
+    for url in [
+        "https://example.com/",
+        "https://x.com/user/status/123",
+        "https://github.com/AriJaeKim/orbis",
+        "https://1.1.1.1/",
+        "https://[2606:4700:4700::1111]/",
+    ] {
+        assert!(parse_public_url(url).is_ok(), "{url}");
+    }
+    // Post-DNS IP checks match URL checks.
+    assert_eq!(
+        check_public_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+        Err(UrlBlock::PrivateAddress)
+    );
+    assert_eq!(
+        check_public_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+        Err(UrlBlock::PrivateAddress)
+    );
+    assert_eq!(
+        check_public_ip(IpAddr::V4(Ipv4Addr::new(100, 100, 1, 1))),
+        Err(UrlBlock::PrivateAddress)
+    );
+    assert_eq!(
+        check_public_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
+        Err(UrlBlock::Metadata)
+    );
+    assert_eq!(
+        check_public_ip(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))),
+        Err(UrlBlock::LinkLocal)
+    );
+    assert_eq!(
+        check_public_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+        Ok(())
+    );
 }
 
 #[test]

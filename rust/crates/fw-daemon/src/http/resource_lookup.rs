@@ -230,6 +230,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         PREVIEW_STATUS_PATH => Some(Resource::PreviewStatus),
         PREVIEW_OPEN_PATH => Some(Resource::PreviewOpen),
         PREVIEW_SCREENSHOT_PATH => Some(Resource::PreviewScreenshot),
+        PREVIEW_SNAPSHOT_PATH => Some(Resource::PreviewSnapshot),
+        PREVIEW_FETCH_PATH => Some(Resource::PreviewFetch),
         PREVIEW_HTML_VALIDATE_PATH => Some(Resource::PreviewHtmlValidate),
         SCHEDULE_PREVIEW_PATH => Some(Resource::SchedulePreview),
         "/v1/wake/status" => Some(Resource::WakeStatus),

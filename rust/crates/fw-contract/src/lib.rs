@@ -14,6 +14,7 @@ pub mod operations;
 pub mod pairing;
 pub mod payload;
 pub mod peer_identity;
+pub mod preview;
 pub mod project_memory;
 pub mod schedule_incidents;
 pub mod schedule_state;
@@ -340,6 +341,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PUT", "/v1/schedules/blueprints/{id}", Ui, "Replace a custom blueprint", true),
     route("DELETE", "/v1/schedules/blueprints/{id}", Ui, "Delete a custom blueprint", true),
     route("POST", "/v1/schedules/blueprints/{id}/instantiate", Ui, "Create a schedule from a blueprint", true),
+    route("POST", preview::PREVIEW_SNAPSHOT, Operator, "Extract readable DOM text from a public URL in an isolated headless browser", true),
+    route("POST", preview::PREVIEW_FETCH, Operator, "Fetch and extract readable text from a public HTTP or HTTPS URL", true),
     route("GET", "/v1/prompt/budget", Ui, "Read the size of daemon-added prompt parts", true),
     route("GET", "/v1/prompt/history", Ui, "Read recent prompt history", true),
     route("GET", "/v1/prompt/steer", Ui, "Read pending prompt steering", true),
