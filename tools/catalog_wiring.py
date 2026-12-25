@@ -282,10 +282,20 @@ def registrations(cli, registry, aliases):
         return result
     values = dict(re.findall(r'const (\w+): &str = "(\w+)"', registry))
     modes = registry.partition("const HOOK_MODES:")[2].partition("];")[0]
-    supported = re.search(r'Client::Claude => &\[([^]]+)]', fn(registry, "events"))
+    events_fn = fn(registry, "events")
+    supported = re.search(r'Client::Claude => &\[([^]]+)]', events_fn)
+    codex_events = re.search(r'Client::Codex => &\[([^]]+)]', events_fn)
+    agy_events = re.search(r'Client::Antigravity => &\[([^]]+)]', events_fn)
+    if not (supported and codex_events and agy_events):
+        return result
+    codex_allowed = set(re.findall(r'\w+', codex_events[1]))
+    agy_allowed = set(re.findall(r'\w+', agy_events[1]))
+    if not (codex_allowed and agy_allowed and "PRE_INVOCATION" in agy_allowed
+            and "STATUS_LINE" not in codex_allowed and "STATUS_LINE" not in agy_allowed):
+        return result
     for entry in re.split(r'(?m)^    (?=guard\(|independent\(|HookMode \{)', modes)[1:]:
         call = re.search(r'(guard|independent)\(\s*("[\w]+"|[\w:]+),', entry)
-        if not call or not supported:
+        if not call:
             continue
         key = aliases.get(call[2], call[2].strip('"'))
         guard = call[1] == "guard"
@@ -470,7 +480,7 @@ def token_efficiency(wiring_status):
         ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "token_efficiency::respond"),
     ))
     return (
-        f"**Token Efficiency ({efficiency_status}).** In Settings under Safety & Hooks, "
+        f"**Token Efficiency ({efficiency_status}).** On the Monitor / Safety tab under Safety & Hooks, "
         "[Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude "
         "and Codex limits. Gemini and rtk are inspection only. "
         "[fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same "
