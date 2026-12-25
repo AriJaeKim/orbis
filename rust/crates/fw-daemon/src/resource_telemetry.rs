@@ -1,7 +1,10 @@
 //! Sample the daemon process outside the HTTP request path.
 #![forbid(unsafe_code)]
 
-use crate::http::SCHEMA_VERSION;
+use crate::{
+    analytics_sqlite::{AnalyticsEmitter, AnalyticsEvent, HostSampleFact, try_emit_global},
+    http::SCHEMA_VERSION,
+};
 use fw_meters::resource_monitor::{HISTORY_RETENTION_MS, History, ProcessSampler, Snapshot};
 use serde_json::{Value, json};
 use std::{
@@ -11,6 +14,8 @@ use std::{
 };
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const RAM_GUARD_PCT: f64 = 85.0;
+const CPU_GUARD_PCT: f64 = 90.0;
 
 pub(crate) fn empty_history() -> Value {
     json!({ "schema_version": SCHEMA_VERSION, "samples": [] })
@@ -31,6 +36,14 @@ pub(crate) struct ResourceTelemetry {
 
 impl ResourceTelemetry {
     pub(crate) fn spawn() -> Self {
+        Self::spawn_with_analytics(None, "local".to_owned(), 100)
+    }
+
+    pub(crate) fn spawn_with_analytics(
+        analytics: Option<AnalyticsEmitter>,
+        node_label: String,
+        weight_bp: i64,
+    ) -> Self {
         let published = Arc::new(RwLock::new(Arc::new(empty_history())));
         let (stop, receiver) = mpsc::channel();
         let output = Arc::clone(&published);
@@ -42,16 +55,27 @@ impl ResourceTelemetry {
                 let mut sampler = None;
                 let mut history = History::default();
                 while matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    let ram_pct = crate::host::sample_memory().map(|sample| sample.used_percent);
+                    let cpu_pct = crate::host::sample_cpu_pct();
                     *host_output
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HostLoad {
                         sampled_at: std::time::Instant::now(),
-                        ram_pct: crate::host::sample_memory().map(|sample| sample.used_percent),
-                        cpu_pct: crate::host::sample_cpu_pct(),
+                        ram_pct,
+                        cpu_pct,
                     });
                     sampler = sampler.or_else(|| ProcessSampler::attach(std::process::id()));
                     let sample = sampler.as_mut().and_then(ProcessSampler::sample);
-                    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    let now_i64 = chrono::Utc::now().timestamp_millis().max(0);
+                    let now = now_i64 as u64;
+                    Self::emit_host_sample_if_ready(
+                        analytics.as_ref(),
+                        &node_label,
+                        weight_bp,
+                        ram_pct,
+                        cpu_pct,
+                        now_i64,
+                    );
                     if let Some(sample) = sample {
                         history.record(Snapshot {
                             sampled_at_ms: now,
@@ -127,6 +151,36 @@ impl ResourceTelemetry {
             .unwrap_or_default()
     }
 
+    pub(crate) fn emit_host_sample_if_ready(
+        emitter: Option<&AnalyticsEmitter>,
+        node: &str,
+        weight_bp: i64,
+        ram_pct: Option<f64>,
+        cpu_pct: Option<f64>,
+        now_ms: i64,
+    ) {
+        if ram_pct.is_none() && cpu_pct.is_none() {
+            return;
+        }
+        let ram = ram_pct.unwrap_or(0.0);
+        let cpu = cpu_pct.unwrap_or(0.0);
+        let event = AnalyticsEvent::HostSample(HostSampleFact {
+            ts_ms: now_ms.max(0),
+            node: node.to_owned(),
+            ram_pct: ram,
+            cpu_pct: cpu,
+            weight_bp: weight_bp.max(1),
+            heavy_jobs_cnt: 0,
+            guard_breached: ram >= RAM_GUARD_PCT || cpu >= CPU_GUARD_PCT,
+            peer_idle: false,
+        });
+        if let Some(tx) = emitter {
+            tx.emit(event);
+        } else {
+            try_emit_global(event);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> Arc<Value> {
         Arc::clone(
             &self
@@ -143,5 +197,62 @@ impl Drop for ResourceTelemetry {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analytics_sqlite::{
+        AnalyticsStore, AnalyticsWorker, GroupBy, ScorecardQuery, day_range_to_utc_ms,
+    };
+    use crate::storage::tests::TempDir;
+
+    #[test]
+    fn host_sample_emission_persists_fairness_and_fails_open() {
+        let state = TempDir::new("fw-res-telemetry-analytics");
+        let worker = AnalyticsWorker::spawn(state.path().to_path_buf());
+        let ts_ms = day_range_to_utc_ms(20261225, 20261225).unwrap().0 + 60_000;
+        let tx = worker.emitter();
+        ResourceTelemetry::emit_host_sample_if_ready(
+            Some(&tx),
+            "node_1",
+            100,
+            Some(42.0),
+            Some(38.0),
+            ts_ms,
+        );
+        ResourceTelemetry::emit_host_sample_if_ready(
+            Some(&tx),
+            "node_2",
+            100,
+            Some(42.0),
+            Some(38.0),
+            ts_ms,
+        );
+        // Empty sample is skipped; disconnected emitter fails open.
+        ResourceTelemetry::emit_host_sample_if_ready(Some(&tx), "node_1", 100, None, None, ts_ms);
+        let dead = AnalyticsEmitter::disconnected_for_test();
+        ResourceTelemetry::emit_host_sample_if_ready(
+            Some(&dead),
+            "node_1",
+            100,
+            Some(92.0),
+            Some(95.0),
+            ts_ms,
+        );
+        tx.flush_for_test();
+
+        let sc = AnalyticsStore::for_state_dir(state.path())
+            .query_scorecard(&ScorecardQuery {
+                window_label: "7d".into(),
+                start_day: 20261220,
+                end_day: 20261225,
+                repo: None,
+                group_by: GroupBy::None,
+            })
+            .unwrap();
+        assert_eq!(sc.data_completeness.hosts_sampled, 2);
+        assert!((sc.kpis.load_balance_jain_index.unwrap() - 1.0).abs() < 1e-6);
     }
 }

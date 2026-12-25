@@ -144,6 +144,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("x_watch_lock", "<fw>/x-watch-config.json.lock", LockOrLog, "x_watch", None),
     // Created by the first recorded tool call or subagent trace.
     store!("trace_history", "trace-history.sqlite3", CanonicalSqlite, "trace_history::store", None),
+    store!("analytics", "analytics.sqlite3", CanonicalSqlite, "analytics_sqlite", None),
     store!("generated_media", "media/*.png", StagedMedia, "storage::local_paths", None),
     store!("backlog_queue", "<fw>/backlog-queue.json", ExternalJson, "backlog::queue", None),
     store!("hook_outputs", "<spill-dir>/<session>/*.txt", ExternalText, "fw_hooks::output_spill", None),

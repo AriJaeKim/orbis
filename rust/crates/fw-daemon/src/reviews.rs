@@ -7,7 +7,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::worktrees::{WorktreeError, WorktreeService};
+use crate::{
+    analytics_sqlite::{
+        AnalyticsEmitter, AnalyticsEvent, ReviewOutcomeFact, ReviewVerdict, try_emit_global,
+    },
+    worktrees::{WorktreeError, WorktreeService},
+};
 
 pub(crate) const MAX_REVIEW_BODY_BYTES: usize = 4096;
 pub(crate) const MAX_RECEIPTS: usize = 4096;
@@ -53,6 +58,7 @@ struct ReceiptStore {
 pub(crate) struct ReviewReceipts {
     store: Mutex<ReceiptStore>,
     capacity: usize,
+    analytics: Option<AnalyticsEmitter>,
 }
 
 impl Default for ReviewReceipts {
@@ -86,6 +92,21 @@ impl ReviewReceipts {
         Self {
             store: Mutex::default(),
             capacity,
+            analytics: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_analytics(mut self, emitter: AnalyticsEmitter) -> Self {
+        self.analytics = Some(emitter);
+        self
+    }
+
+    fn emit_analytics(&self, event: AnalyticsEvent) {
+        if let Some(emitter) = self.analytics.as_ref() {
+            emitter.emit(event);
+        } else {
+            try_emit_global(event);
         }
     }
 
@@ -144,7 +165,64 @@ impl ReviewReceipts {
         }
         receipts.insertion_order.push_back(review_id.clone());
         receipts.by_id.insert(review_id, receipt.clone());
+        drop(receipts);
+        self.emit_analytics(AnalyticsEvent::ReviewOutcome(ReviewOutcomeFact {
+            review_id: receipt.review_id.clone(),
+            ts_ms: receipt.created_at_ms.max(0),
+            repo: receipt.repo_id.clone().unwrap_or_else(|| "unknown".to_owned()),
+            wave: "untagged".to_owned(),
+            author_provider: "unknown".to_owned(),
+            author_model: "unknown".to_owned(),
+            author_family: "unknown".to_owned(),
+            reviewer_family: receipt
+                .reviewer_profile
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            task_class: "review".to_owned(),
+            round_num: 1,
+            coverage_complete: receipt.coverage_complete,
+            verdict: ReviewVerdict::Recorded,
+            turnaround_min: 0,
+        }));
         Ok(receipt)
+    }
+
+    /// Record a blind-review verdict (`ACCEPT` / `REVISE`) for an existing receipt and emit a
+    /// non-blocking fail-open analytics fact without blocking callers.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn record_verdict(
+        &self,
+        review_id: &str,
+        author_provider: &str,
+        author_model: &str,
+        author_family: &str,
+        reviewer_family: &str,
+        task_class: &str,
+        wave: &str,
+        round_num: u32,
+        verdict: ReviewVerdict,
+        now_ms: i64,
+    ) -> Result<bool, WorktreeError> {
+        let Some(receipt) = self.get(review_id)? else {
+            return Ok(false);
+        };
+        let turnaround_min = now_ms.saturating_sub(receipt.created_at_ms).max(0) as u64 / 60_000;
+        self.emit_analytics(AnalyticsEvent::ReviewOutcome(ReviewOutcomeFact {
+            review_id: format!("{review_id}:v{round_num}"),
+            ts_ms: now_ms.max(0),
+            repo: receipt.repo_id.unwrap_or_else(|| "unknown".to_owned()),
+            wave: wave.to_owned(),
+            author_provider: author_provider.to_owned(),
+            author_model: author_model.to_owned(),
+            author_family: author_family.to_owned(),
+            reviewer_family: reviewer_family.to_owned(),
+            task_class: task_class.to_owned(),
+            round_num,
+            coverage_complete: receipt.coverage_complete,
+            verdict,
+            turnaround_min,
+        }));
+        Ok(true)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ReviewReceipt>, WorktreeError> {
@@ -628,5 +706,62 @@ mod tests {
         let tiny_cap = receipts.create(&svc, input(32), 0).unwrap();
         assert!(tiny_cap.truncated);
         assert!(!tiny_cap.coverage_complete);
+    }
+
+    #[test]
+    fn review_analytics_emission_persists_verdicts_and_fails_open() {
+        use crate::analytics_sqlite::{
+            AnalyticsStore, AnalyticsWorker, GroupBy, ScorecardQuery, day_range_to_utc_ms,
+        };
+        use crate::storage::tests::TempDir;
+
+        let fix = TempGitFixture::new("fw-review-analytics");
+        let head = run_test_git(&fix.repo, &["rev-parse", "HEAD"]);
+        let svc = WorktreeService::new(fix.worktree_root.clone(), fix.repo.clone()).unwrap();
+        let state = TempDir::new("fw-review-analytics-state");
+        let worker = AnalyticsWorker::spawn(state.path().to_path_buf());
+        let receipts = ReviewReceipts::default().with_analytics(worker.emitter());
+        let base_ms = day_range_to_utc_ms(20261225, 20261225).unwrap().0 + 60_000;
+
+        let receipt = receipts
+            .create(&svc, request("default", head.trim(), head.trim()), base_ms)
+            .unwrap();
+        assert!(
+            receipts
+                .record_verdict(
+                    &receipt.review_id,
+                    "anthropic",
+                    "claude-opus-5-6",
+                    "claude",
+                    "gemini",
+                    "rust",
+                    "w3",
+                    1,
+                    ReviewVerdict::Accept,
+                    base_ms + 600_000,
+                )
+                .unwrap()
+        );
+        worker.emitter().flush_for_test();
+        let sc = AnalyticsStore::for_state_dir(state.path())
+            .query_scorecard(&ScorecardQuery {
+                window_label: "7d".into(),
+                start_day: 20261220,
+                end_day: 20261225,
+                repo: None,
+                group_by: GroupBy::None,
+            })
+            .unwrap();
+        assert_eq!(sc.data_completeness.reviews_total, 1);
+        assert_eq!(sc.kpis.first_pass_accept_rate, Some(1.0));
+
+        // Disconnected emitter never blocks or fails receipt creation.
+        let fail_open =
+            ReviewReceipts::default().with_analytics(AnalyticsEmitter::disconnected_for_test());
+        assert!(
+            fail_open
+                .create(&svc, request("default", head.trim(), head.trim()), base_ms)
+                .is_ok()
+        );
     }
 }

@@ -2,6 +2,8 @@
 mod api;
 pub mod auth_store;
 pub mod ad_hoc;
+pub mod analytics_routes;
+pub mod analytics_sqlite;
 pub mod approval_inbox;
 pub mod auto_policy;
 pub mod auto_router;
