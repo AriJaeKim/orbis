@@ -55,7 +55,7 @@ fn db_error(err: rusqlite::Error) -> ScheduleError {
 /// How a transaction uses the database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
-    /// Takes no write lock and changes no byte.
+    /// Changes no row.
     Read,
     /// Changes rows of an existing database.
     Edit,
@@ -66,8 +66,8 @@ pub(super) enum Access {
 impl Access {
     fn flags(self) -> OpenFlags {
         let mode = match self {
-            Self::Read => OpenFlags::SQLITE_OPEN_READ_ONLY,
-            Self::Edit => OpenFlags::SQLITE_OPEN_READ_WRITE,
+            // A read-only connection that closes last would leave the WAL file behind.
+            Self::Read | Self::Edit => OpenFlags::SQLITE_OPEN_READ_WRITE,
             Self::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         };
         mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -169,6 +169,9 @@ fn open(path: &Path, access: Access) -> Result<Option<Connection>, StateError> {
     let conn = Connection::open_with_flags(path, access.flags())?;
     sqlite_pool::configure(&conn, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
     initialize(&conn, access)?;
+    if access == Access::Read {
+        conn.pragma_update(None, "query_only", true)?;
+    }
     Ok(Some(conn))
 }
 
@@ -370,4 +373,24 @@ pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome 
     crate::db_maintenance::maintain_with_opener(dir, STATE_DB_FILE_NAME, |path, flags| {
         Connection::open_with_flags(path, flags)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reader_that_closes_last_removes_the_wal_file() {
+        let dir = crate::storage::tests::TempDir::new("schedule-state-wal");
+        let path = dir.path().join(STATE_DB_FILE_NAME);
+        let open = |access| open(&path, access).ok().flatten().unwrap();
+        let writer = open(Access::Create);
+        let reader = open(Access::Read);
+        assert!(reader.execute("DELETE FROM schedule_notepad", []).is_err());
+        let wal = path.with_file_name(format!("{STATE_DB_FILE_NAME}-wal"));
+        assert!(wal.exists());
+        drop(writer);
+        drop(reader);
+        assert!(!wal.exists());
+    }
 }

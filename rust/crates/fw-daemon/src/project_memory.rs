@@ -123,12 +123,15 @@ impl Store {
             return Err(Error::Unavailable);
         }
         let flags = match access {
-            Access::Read => OpenFlags::SQLITE_OPEN_READ_ONLY,
-            Access::WriteExisting => OpenFlags::SQLITE_OPEN_READ_WRITE,
+            // A read-only connection that closes last would leave the WAL file behind.
+            Access::Read | Access::WriteExisting => OpenFlags::SQLITE_OPEN_READ_WRITE,
             Access::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         };
         let db = Connection::open_with_flags(&self.0, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         sqlite_pool::configure(&db, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
+        if matches!(access, Access::Read) {
+            db.pragma_update(None, "query_only", true)?;
+        }
         // Imported index triggers must never copy private rows into general RAG.
         db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
@@ -461,7 +464,10 @@ mod tests {
         let other = store.open(Access::Read).unwrap().unwrap();
         store.delete("a", &memory.id).unwrap();
         assert_eq!(copies(), 0);
+        assert!(other.execute("DELETE FROM project_memories", []).is_err());
         drop(other);
+        let wal = dir.join("index").join(format!("{DATABASE}-wal"));
+        assert!(!wal.exists(), "a reader that closes last removes the WAL file");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

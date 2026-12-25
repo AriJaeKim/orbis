@@ -56,8 +56,9 @@ pub(crate) struct DbPool {
     schema: &'static str,
     busy: Duration,
     durability: Durability,
-    writer: Mutex<Option<Connection>>,
     idle_readers: Mutex<Vec<Connection>>,
+    /// Declared last so that it closes last: a reader cannot remove the WAL file.
+    writer: Mutex<Option<Connection>>,
 }
 
 impl std::fmt::Debug for DbPool {

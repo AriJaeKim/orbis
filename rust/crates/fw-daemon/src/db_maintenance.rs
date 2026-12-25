@@ -318,9 +318,12 @@ impl DbMaintenanceTicker {
             .spawn(move || {
                 let _guard = (InFlightGuard(flag), permit);
                 for report in maintain_runtime_stores(&dir, fw_dir.as_deref()) {
-                    if let StoreOutcome::Failed { hint } = report.outcome {
-                        eprintln!("db-maintenance [{}]: {hint}", report.id);
-                    }
+                    let hint = match report.outcome {
+                        StoreOutcome::Failed { hint } => hint,
+                        StoreOutcome::Maintained(Checkpoint::Busy) => "a reader or writer kept the WAL in use",
+                        _ => continue,
+                    };
+                    eprintln!("db-maintenance [{}]: {hint}", report.id);
                 }
             });
         if spawned.is_err() {
