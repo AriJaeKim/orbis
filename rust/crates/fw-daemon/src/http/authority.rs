@@ -38,7 +38,8 @@ impl Authority {
 }
 
 /// Parses `name[:port]` or `[ipv6][:port]`. Refuses empty names, userinfo,
-/// paths, stray brackets, empty or non-decimal ports, and ports outside 1..=65535.
+/// paths, stray brackets, empty or non-decimal ports, ports outside 1..=65535, and
+/// ports with a leading zero, which other parsers read as octal or as another authority.
 pub(crate) fn parse_authority(raw: &str) -> Option<Authority> {
     let (name, rest) = if raw.starts_with('[') {
         let close = raw.find(']')?;
@@ -58,9 +59,10 @@ pub(crate) fn parse_authority(raw: &str) -> Option<Authority> {
         None => return None,
         Some(p)
             if (1..=MAX_PORT_DIGITS).contains(&p.len())
+                && !p.starts_with('0')
                 && p.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            Some(p.parse::<u16>().ok().filter(|&n| n != 0)?)
+            Some(p.parse::<u16>().ok()?)
         }
         Some(_) => return None,
     };
@@ -157,6 +159,11 @@ mod tests {
             ":80",
             "127.0.0.1:",
             "127.0.0.1:0",
+            "127.0.0.1:00080",
+            "127.0.0.1:080",
+            "127.0.0.1:00",
+            "[::1]:080",
+            "box.tail1234.ts.net:0443",
             "127.0.0.1:65536",
             "127.0.0.1:99999",
             "127.0.0.1:+80",
@@ -186,7 +193,7 @@ mod tests {
         ] {
             assert!(loopback_host(host), "{host}");
         }
-        for host in ["127.0.0.1:99999", "127.0.0.1:0", "box.tail1234.ts.net:"] {
+        for host in ["127.0.0.1:99999", "127.0.0.1:0", "127.0.0.1:00080", "box.tail1234.ts.net:"] {
             assert!(!loopback_host(host), "{host}");
             assert!(!is_strict_loopback_host(Some(host)), "{host}");
         }
@@ -216,6 +223,7 @@ mod tests {
             Some("http://127.0.0.1:7777/"),
             Some("http://user@127.0.0.1:7777"),
             Some("http://127.0.0.1:07777x"),
+            Some("http://127.0.0.1:07777"),
         ] {
             assert!(!origin_matches_host(origin, "http", host), "{origin:?}");
         }

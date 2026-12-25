@@ -9,11 +9,12 @@
 #![forbid(unsafe_code)]
 
 use crate::{
+    browser_url_policy::{EgressPolicy, UrlResolveError},
     live_routes::RawRagProbeHit,
     modular_choices::{
         DEFAULT_EXTERNAL_RAG_COLLECTION, DEFAULT_EXTERNAL_RAG_TIMEOUT_MS, ExternalRagAdapter,
         MAX_EXTERNAL_RAG_TIMEOUT_MS, MIN_EXTERNAL_RAG_TIMEOUT_MS, RagEngineConfig,
-        is_forbidden_external_rag_ip, validate_external_rag_url, validate_rag_api_key_env,
+        validate_external_rag_url, validate_rag_api_key_env,
     },
     rag_vector_provider::DEFAULT_EMBED_MODEL,
 };
@@ -22,10 +23,11 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, TcpStream},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+use url::Host;
 
 /// Maximum response bytes accepted from an external RAG service (512 KiB).
 const MAX_EXTERNAL_RESPONSE_BYTES: usize = 512 * 1024;
@@ -153,21 +155,23 @@ fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint, ExternalRagError> {
     })
 }
 
-fn resolve_safe_addrs(endpoint: &ParsedEndpoint) -> Result<Vec<SocketAddr>, ExternalRagError> {
-    let addrs: Vec<SocketAddr> = (endpoint.host.as_str(), endpoint.port)
-        .to_socket_addrs()
-        .map_err(|_| ExternalRagError::TransportFailed)?
-        .collect();
-    if addrs.is_empty() {
-        return Err(ExternalRagError::TransportFailed);
-    }
-    if addrs
-        .iter()
-        .any(|addr| is_forbidden_external_rag_ip(addr.ip()))
-    {
-        return Err(ExternalRagError::ForbiddenHost);
-    }
-    Ok(addrs)
+/// Resolve the endpoint and check every address. The caller connects to these addresses only.
+fn resolve_safe_addrs(
+    endpoint: &ParsedEndpoint,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, ExternalRagError> {
+    let host = match endpoint.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => Host::Ipv4(ip),
+        Ok(IpAddr::V6(ip)) => Host::Ipv6(ip),
+        Err(_) => Host::Domain(endpoint.host.as_str()),
+    };
+    EgressPolicy::Endpoint
+        .resolve(&host, endpoint.port, deadline)
+        .map_err(|err| match err {
+            UrlResolveError::Blocked(_) => ExternalRagError::ForbiddenHost,
+            UrlResolveError::DnsFailed => ExternalRagError::TransportFailed,
+            UrlResolveError::Timeout => ExternalRagError::Timeout,
+        })
 }
 
 /// Resolve an optional configured API key env var, failing closed if the transport is
@@ -289,7 +293,7 @@ fn send_http_request(
     adapter: ExternalRagAdapter,
     deadline: Instant,
 ) -> Result<(u16, Vec<u8>), ExternalRagError> {
-    let addrs = resolve_safe_addrs(endpoint)?;
+    let addrs = resolve_safe_addrs(endpoint, deadline)?;
     let mut last_err = ExternalRagError::TransportFailed;
     let mut tcp = None;
     for addr in addrs {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_url_policy::{EgressPolicy, UrlBlock};
 use crate::model_catalog_routes::is_denied_model;
 use fw_core::secrets::{has_url_credentials, is_forbidden_secret_field, looks_like_raw_secret};
 use serde_json::Value;
@@ -74,23 +75,6 @@ fn is_valid_dns_label(label: &str) -> bool {
         && label
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.octets()[0] == 0
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_link_local
-        }
-    }
 }
 
 fn validate_url_path(raw_path: &str) -> Result<(), &'static str> {
@@ -173,19 +157,23 @@ pub(super) fn parse_validated_url(raw: &str) -> Result<ValidatedUrl, &'static st
     if host.is_empty() {
         return Err("invalid_base_url");
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_forbidden_ip(ip) {
-            return Err("forbidden_url_host");
-        }
-    } else if host.len() > 253 || !host.split('.').all(is_valid_dns_label) {
+    if host.parse::<IpAddr>().is_err()
+        && (host.len() > 253 || !host.split('.').all(is_valid_dns_label))
+    {
         return Err("invalid_base_url");
     }
+    EgressPolicy::Endpoint
+        .check_host_text(&host)
+        .map_err(|block| match block {
+            UrlBlock::Unparseable => "invalid_base_url",
+            _ => "forbidden_url_host",
+        })?;
 
     let explicit_port = match raw_port {
         None => None,
         Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
             let parsed = p.parse::<u16>().map_err(|_| "invalid_base_url")?;
-            if parsed == 0 {
+            if p.starts_with('0') {
                 return Err("invalid_base_url");
             }
             Some(parsed)

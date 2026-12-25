@@ -15,6 +15,11 @@ const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+/// A crash ends the process instead of waiting on an error dialog nobody will see.
+const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0000_0400;
 /// `JOBOBJECTINFOCLASS::JobObjectExtendedLimitInformation`.
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 /// `JOBOBJECTINFOCLASS::JobObjectBasicAccountingInformation`.
@@ -262,15 +267,36 @@ impl Job {
         }
         // SAFETY: CreateJobObjectW returned a valid, uniquely owned handle.
         let job = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
-        let mut limits = ExtendedLimitInformation::default();
-        limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        job.set_limits(ExtendedLimitInformation::default(), 0)?;
+        Ok(job)
+    }
+
+    /// Caps committed memory, for each process and for the job, and the number of live
+    /// processes. Call it before [`Self::assign`].
+    pub(super) fn limit(&self, memory_bytes: usize, max_processes: u32) -> io::Result<()> {
+        let mut limits = ExtendedLimitInformation {
+            process_memory_limit: memory_bytes,
+            job_memory_limit: memory_bytes,
+            ..ExtendedLimitInformation::default()
+        };
+        limits.basic_limit_information.active_process_limit = max_processes;
+        let flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        self.set_limits(limits, flags)
+    }
+
+    /// Replaces the job's limits. Kill-on-close always stays on.
+    fn set_limits(&self, mut limits: ExtendedLimitInformation, flags: u32) -> io::Result<()> {
+        limits.basic_limit_information.limit_flags = flags | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let len = size_of::<ExtendedLimitInformation>() as u32;
-        // SAFETY: `job` is a live job handle; `limits` is a properly laid out
+        // SAFETY: `self` owns a live job handle; `limits` is a properly laid out
         // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` that outlives the call, and `len`
         // is its exact size. The call only reads from the buffer.
         let ok = unsafe {
             SetInformationJobObject(
-                job.raw(),
+                self.raw(),
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 ptr::from_ref(&limits).cast(),
                 len,
@@ -279,7 +305,7 @@ impl Job {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(job)
+        Ok(())
     }
 
     pub(super) fn assign(&self, child: &Child) -> io::Result<()> {

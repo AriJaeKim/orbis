@@ -1,6 +1,7 @@
 //! Authenticated management of user-level MCP registrations in local CLI configs.
 
 use crate::{
+    browser_url_policy::EgressPolicy,
     http::{Head, Response, SCHEMA_VERSION, error, json_response},
 };
 use fw_core::json::{Limits, parse_strict};
@@ -209,7 +210,8 @@ pub(crate) fn valid_url(url: &str) -> bool {
         return false;
     }
     match scheme {
-        "https" => crate::http::parse_authority(authority).is_some(),
+        "https" => crate::http::parse_authority(authority)
+            .is_some_and(|a| EgressPolicy::Endpoint.check_host_text(&a.name).is_ok()),
         "http" => crate::http::is_strict_loopback_host(Some(authority)),
         _ => false,
     }

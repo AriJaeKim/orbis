@@ -14,8 +14,26 @@ pub(super) fn valid_value(s: &str) -> bool {
 pub(super) fn valid_target(s: &str) -> bool {
     s.starts_with('/') && s.bytes().all(|b| (0x21..0x7f).contains(&b))
 }
+
+/// Whether a proxy's `X-Forwarded-Proto` may mark this request as HTTPS.
+///
+/// The header is a claim, and the peer that sent it is not known here. The one proxy in
+/// front of this daemon, Tailscale Serve, ends TLS for a MagicDNS name or on loopback, so
+/// a claim for any other authority is ignored. A repeated or list value is ignored too:
+/// Serve overwrites the header, so a second value came from someone else. The result only
+/// picks the cookie's `Secure` attribute and the expected `Origin` scheme. It never
+/// authenticates; `peer_source` and `peer_verify` do that from the socket.
+fn forwarded_https(host: Option<&str>, claim: Option<&str>) -> bool {
+    claim.is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
+        && (authority::is_strict_loopback_host(host)
+            || host
+                .and_then(authority::parse_authority)
+                .is_some_and(|a| authority::is_tailscale_magicdns_host(&a.name)))
+}
+
 pub(crate) struct Head<'a> {
     pub(crate) tls_group: &'static str,
+    /// True for a TLS socket, set by the caller, or a [`forwarded_https`] claim.
     pub(crate) secure_cookie: bool,
     pub(crate) host: Option<&'a str>,
     pub(crate) origin: Option<&'a str>,
@@ -76,7 +94,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     let mut origin = None;
     let mut if_match = None;
     let mut if_none_match = None;
-    let mut secure_cookie = false;
+    let mut forwarded_proto = None;
     let mut if_modified_since = None;
     let mut authorization = None;
     let mut cookie = None;
@@ -108,7 +126,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             // Repeated Origin fields can never identify a single caller.
             origin = Some(if origin.is_some() { "" } else { value });
         } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
-            secure_cookie |= value.eq_ignore_ascii_case("https");
+            forwarded_proto = Some(if forwarded_proto.is_some() { "" } else { value });
         } else if name.eq_ignore_ascii_case("if-modified-since") {
             // Repeated dates are invalid. Keep an unparseable sentinel for all repeats.
             if_modified_since = Some(if if_modified_since.is_some() { "" } else { value });
@@ -189,7 +207,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     };
     Ok(Head {
         tls_group: "unknown",
-        secure_cookie,
+        secure_cookie: forwarded_https(host, forwarded_proto),
         host,
         origin,
         method,
@@ -271,4 +289,50 @@ pub(super) fn local_llm_browser_bearer(token: &BearerToken) -> String {
     digest.update(b"orbis.local-llm.browser.v1\0");
     digest.update(token.raw_token().as_bytes());
     hex::encode(digest.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_head;
+
+    fn secure(host: &str, headers: &str) -> bool {
+        let raw = format!("GET / HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n");
+        parse_head(raw.as_bytes()).ok().unwrap().secure_cookie
+    }
+
+    #[test]
+    fn forwarded_proto_counts_only_for_hosts_the_local_proxy_serves() {
+        const HTTPS: &str = "X-Forwarded-Proto: https\r\n";
+        for host in ["127.0.0.1:7777", "localhost", "[::1]:7777", "box.tail1234.ts.net"] {
+            assert!(secure(host, HTTPS), "{host}");
+            assert!(!secure(host, ""), "{host}");
+        }
+        // No proxy ends TLS for a raw tailnet address: the sender made this up.
+        for host in ["100.64.0.9:39180", "[fd7a:115c:a1e0::9]:39180"] {
+            assert!(!secure(host, HTTPS), "{host}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_forwarded_proto_is_not_https() {
+        const HOST: &str = "box.tail1234.ts.net";
+        for headers in [
+            "X-Forwarded-Proto: http\r\n",
+            "X-Forwarded-Proto: https, http\r\n",
+            "X-Forwarded-Proto: http\r\nX-Forwarded-Proto: https\r\n",
+            "X-Forwarded-Proto: https\r\nx-forwarded-proto: https\r\n",
+            "X-Forwarded-Proto: https\r\nx-forwarded-proto: https\r\nX-Forwarded-Proto: https\r\n",
+            "X-Forwarded-Scheme: https\r\n",
+        ] {
+            assert!(!secure(HOST, headers), "{headers}");
+        }
+    }
+
+    #[test]
+    fn leading_zero_port_is_refused() {
+        for host in ["127.0.0.1:00080", "[::1]:080", "box.tail1234.ts.net:0443"] {
+            let raw = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            assert!(parse_head(raw.as_bytes()).is_err(), "{host}");
+        }
+    }
 }

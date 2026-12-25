@@ -74,6 +74,30 @@ pub const BASELINE_ENV_VARS: &[&str] = &[
 /// Inherited even when a value resembles a credential: a child cannot start without them.
 const RUNTIME_ENV_VARS: &[&str] = &["COMSPEC", "PATHEXT", "SHELL", "TEMP", "TMP"];
 
+/// Variables that change what a linker, interpreter or shell loads. No script or timer
+/// may set or inherit them.
+pub const FORBIDDEN_ENV_KEYS: [&str; 19] = [
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "JAVA_TOOL_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "SHELL",
+];
+
 /// Prefixes of variables owned by this product.
 const DAEMON_PREFIXES: &[&str] = &["FW_", "ORBIS_", "FLEET_WATCH_"];
 
@@ -101,6 +125,9 @@ const SECRET_SEGMENTS: &[&str] = &[
 
 /// Trailing segments that say how a key is encoded, as in `SIGNING_KEY_HEX`.
 const ENCODING_SEGMENTS: &[&str] = &["BASE64", "BASE64URL", "B64", "BASE32", "HEX", "PEM", "DER", "JWK"];
+
+/// Shorter values are switches or counts, and would match ordinary text.
+const MIN_HELD_SECRET_BYTES: usize = 16;
 
 /// Who is being started, and therefore which credentials it may inherit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,21 +244,65 @@ fn is_secret_name(name: &str) -> bool {
         || segments
             .windows(2)
             .any(|w| matches!(w, ["API" | "ACCESS" | "PRIVATE", "KEY"]))
+        // Extra request headers usually carry the login, as in `ANTHROPIC_CUSTOM_HEADERS`.
+        || segments.ends_with(&["CUSTOM", "HEADERS"])
 }
 
 fn is_daemon_name(name: &str) -> bool {
     DAEMON_PREFIXES.iter().any(|p| starts_with(name, p))
 }
 
+fn is_proxy_name(name: &str) -> bool {
+    name.to_ascii_uppercase().ends_with("_PROXY")
+}
+
 /// A proxy URL may hold a login, but the child cannot reach the network without it.
 fn is_secret_value(name: &str, value: &OsStr) -> bool {
     if contains(BASELINE_ENV_VARS, name)
         || contains(RUNTIME_ENV_VARS, name)
-        || (name.to_ascii_uppercase().ends_with("_PROXY") && !is_daemon_name(name))
+        || (is_proxy_name(name) && !is_daemon_name(name))
     {
         return false;
     }
     env_value_has_secret(&value.to_string_lossy())
+}
+
+/// The value of `name` in this process when a user-named passthrough list may copy it into
+/// a child that starts from `env_clear()`.
+///
+/// Refuses every daemon-owned name whatever its value, credential names, values that look
+/// like credentials (a proxy login too), and [`FORBIDDEN_ENV_KEYS`]. No setting overrides this, including
+/// [`PASSTHROUGH_ENV`]: the program receiving the value is user content, not a provider CLI.
+pub fn passthrough_value(name: &str) -> Option<OsString> {
+    passthrough_from(name, |key| std::env::var_os(key))
+}
+
+fn passthrough_from(name: &str, lookup: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    if is_daemon_name(name) || is_secret_name(name) || contains(&FORBIDDEN_ENV_KEYS, name) {
+        return None;
+    }
+    lookup(name).filter(|value| {
+        let value = value.to_string_lossy();
+        // Proxy settings also accept `user:password@host` without a scheme.
+        !env_value_has_secret(&value) && !(is_proxy_name(name) && value.contains('@'))
+    })
+}
+
+/// Values of this process's credential variables, for checking that text about to leave
+/// the daemon carries none of them. Never log or return them to a caller.
+pub fn held_secrets() -> Vec<String> {
+    held_secrets_from(std::env::vars_os())
+}
+
+fn held_secrets_from(env: impl Iterator<Item = (OsString, OsString)>) -> Vec<String> {
+    env.filter_map(|(name, value)| {
+        let name = name.to_string_lossy();
+        let value = value.into_string().ok()?;
+        let trimmed = value.trim();
+        (is_secret_name(&name) && trimmed.len() >= MIN_HELD_SECRET_BYTES)
+            .then(|| trimmed.to_owned())
+    })
+    .collect()
 }
 
 /// The names in `env` that `child` must not inherit.
@@ -301,3 +372,87 @@ pub fn command(program: impl AsRef<OsStr>, child: Child) -> Command {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+
+    /// Not a real credential: only its length and its variable's name matter.
+    const CANARY: &str = "canary-value-0123456789";
+
+    #[test]
+    fn passthrough_denies_daemon_and_credential_names_whatever_the_value() {
+        for name in [
+            "FW_LOCAL_API_TOKEN",
+            "fw_local_api_token",
+            "FW_DAEMON_DIR",
+            "FW_CHILD_ENV_PASSTHROUGH",
+            "ORBIS_HOME",
+            "FLEET_WATCH_STATE",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "SIGNING_KEY_HEX",
+            "SESSION_COOKIE",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "my_custom_headers",
+            "PATH",
+            "Node_Options",
+            "LD_PRELOAD",
+        ] {
+            assert_eq!(passthrough_from(name, |_| Some("1".into())), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn passthrough_denies_a_credential_under_a_plain_name_and_keeps_the_rest() {
+        let leaked = "postgres://user:hunter2@db.example/app";
+        assert_eq!(passthrough_from("APP_DB", |_| Some(leaked.into())), None);
+        let kept = passthrough_from("APP_MODE", |key| (key == "APP_MODE").then(|| "fast".into()));
+        assert_eq!(kept, Some(OsString::from("fast")));
+        assert_eq!(passthrough_from("APP_MODE", |_| None), None);
+    }
+
+    #[test]
+    fn passthrough_denies_a_proxy_login_and_keeps_a_plain_proxy() {
+        let key = format!("sk-{}", "a1B2".repeat(5));
+        for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "CORP_PROXY"] {
+            for leaked in [
+                "http://user:hunter2@proxy.example:8080",
+                "http://user@proxy.example:8080",
+                "socks5h://user:hunter2@proxy.example:1080",
+                "user:hunter2@proxy.example:8080",
+                key.as_str(),
+            ] {
+                assert_eq!(passthrough_from(name, |_| Some(leaked.into())), None, "{name}: {leaked}");
+            }
+            for plain in ["http://proxy.example:8080", "proxy.example:8080", "localhost,.example"] {
+                assert_eq!(passthrough_from(name, |_| Some(plain.into())), Some(plain.into()), "{name}: {plain}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_headers_reach_only_claude_and_programs_the_operator_names() {
+        const NAME: &str = "ANTHROPIC_CUSTOM_HEADERS";
+        let held = [(OsString::from(NAME), OsString::from("X-Team: demo"))];
+        assert!(withheld(Child::Claude, &held).is_empty());
+        for child in [Child::Codex, Child::Operator, Child::Tool] {
+            assert_eq!(withheld(child, &held), [NAME], "{child:?}");
+        }
+        let opted_in = [held[0].clone(), (PASSTHROUGH_ENV.into(), NAME.into())];
+        assert!(!withheld(Child::Operator, &opted_in).contains(&NAME.into()));
+        assert!(withheld(Child::Tool, &opted_in).contains(&NAME.into()));
+    }
+
+    #[test]
+    fn held_secrets_come_only_from_credential_names_with_real_values() {
+        let env = [
+            ("FW_LOCAL_API_TOKEN", CANARY),
+            ("APP_MODE", CANARY),
+            ("DEMO_TOKEN", "1"),
+        ];
+        let env = env.map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        assert_eq!(held_secrets_from(env.into_iter()), [CANARY]);
+    }
+}
