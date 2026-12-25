@@ -1156,11 +1156,10 @@ fn runtime_permission_flags(invocation: InvocationMethod, perms: &ScriptPermissi
             flags
         }
         InvocationMethod::Node if perms.read_only_fs => {
-            let (supported, gates_network) = node_permission_support(&probe_node_version().unwrap_or_default());
-            let mut flags = Vec::new();
-            if supported {
-                flags.extend(["--permission", "--allow-fs-read=*"]);
-            }
+            let (supported, gates_network) =
+                probe_node_version().map_or((false, false), |v| node_permission_support(&v));
+            let mut flags =
+                if supported { vec!["--permission", "--allow-fs-read=*"] } else { Vec::new() };
             if gates_network && perms.allow_network {
                 flags.push("--allow-net");
             }
@@ -1979,7 +1978,7 @@ mod tests {
     fn a_run_reports_and_applies_its_enforcement() {
         let root = temp_root("script-enforcement");
         let store = CustomScriptsStore::new(&root);
-        let node = node_permission_support(&probe_node_version().unwrap_or_default()).0;
+        let node = probe_node_version().is_some_and(|v| node_permission_support(&v).0);
         write_script(store.default_scripts_dir(), "w.py", "open('py.txt', 'w')");
         write_script(store.default_scripts_dir(), "w.js", "require('fs').writeFileSync('js.txt', '')");
         for (file, invocation, by_runtime) in
