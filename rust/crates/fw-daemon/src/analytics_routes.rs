@@ -114,18 +114,18 @@ pub(crate) fn build_kpis(
     v: &[i64; 17], flk: &QuantileSketch, jain: Option<f64>, asym: Option<f64>, cost_ok: bool,
 ) -> FleetKpis {
     let (merged, tok, c_den) = (v[0], v[2] + v[3] + v[4] + v[5] + v[6], v[2] + v[3]);
-    let priced_usd = (merged > 0 && v[7] > 0).then(|| (v[7] as f64) / 1_000_000.0 / (merged as f64));
+    let priced_usd = (merged > 0 && v[7] > 0).then_some((v[7] as f64) / 1_000_000.0 / (merged as f64));
     FleetKpis {
-        first_pass_accept_rate: (v[10] > 0).then(|| (v[11] as f64) / (v[10] as f64)),
-        rework_ratio: (merged > 0).then(|| ((v[12] + v[13]) as f64) / (merged as f64)),
-        tokens_per_merged_pr: (merged > 0 && tok > 0).then(|| (tok as f64) / (merged as f64)),
+        first_pass_accept_rate: (v[10] > 0).then_some((v[11] as f64) / (v[10] as f64)),
+        rework_ratio: (merged > 0).then_some(((v[12] as f64) + (v[13] as f64)) / (merged as f64)),
+        tokens_per_merged_pr: (merged > 0 && tok > 0).then_some((tok as f64) / (merged as f64)),
         usd_per_merged_pr: if cost_ok { priced_usd } else { None },
         priced_usd_per_merged_pr: priced_usd,
-        cache_net_savings_usd: (c_den + v[4] > 0 || v[8] != 0).then(|| (v[8] as f64) / 1_000_000.0),
-        cache_hit_pct: (c_den > 0).then(|| 100.0 * (v[3] as f64) / (c_den as f64)),
+        cache_net_savings_usd: (c_den + v[4] > 0 || v[8] != 0).then_some((v[8] as f64) / 1_000_000.0),
+        cache_hit_pct: (c_den > 0).then_some(100.0 * (v[3] as f64) / (c_den as f64)),
         ci_flake_delay_ms_total: (v[14] > 0).then_some(v[16]),
         ci_flake_delay_ms_p50: flk.p50(), ci_flake_delay_ms_p95: flk.p95(),
-        ci_flake_rate: (v[14] > 0).then(|| (v[15] as f64) / (v[14] as f64)),
+        ci_flake_rate: (v[14] > 0).then_some((v[15] as f64) / (v[14] as f64)),
         load_balance_jain_index: jain, guard_breach_asymmetry_pct: asym,
     }
 }
@@ -240,9 +240,9 @@ fn query_host_fairness(conn: &Connection, start_ms: i64, end_ms: i64) -> Result<
     let n = loads.len() as u64;
     if n == 0 { return Ok((0, None, None)); }
     let (su, su2): (f64, f64) = (loads.iter().sum(), loads.iter().map(|u| u * u).sum());
-    let jain = (su2 > 0.0).then(|| (su * su) / ((n as f64) * su2));
+    let jain = (su2 > 0.0).then_some((su * su) / ((n as f64) * su2));
     let secs = (tot_s * HOST_SAMPLE_INTERVAL_SECS) as f64;
-    Ok((n, jain, (secs > 0.0).then(|| (100.0 * (tot_idle as f64) / secs).min(100.0))))
+    Ok((n, jain, (secs > 0.0).then_some((100.0 * (tot_idle as f64) / secs).min(100.0))))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

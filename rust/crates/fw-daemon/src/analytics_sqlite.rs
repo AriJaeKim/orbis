@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, RwLock, atomic::{AtomicBool, Ordering}, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -185,24 +185,31 @@ enum EmitterCommand {
 #[derive(Debug, Clone)]
 pub struct AnalyticsEmitter { tx: mpsc::SyncSender<EmitterCommand> }
 
-pub struct AnalyticsWorker { emitter: AnalyticsEmitter, handle: Option<JoinHandle<()>> }
+pub struct AnalyticsWorker {
+    emitter: AnalyticsEmitter,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
 
 impl AnalyticsWorker {
     pub fn spawn(state_dir: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel::<EmitterCommand>(EMITTER_CHANNEL_CAPACITY);
         let emitter = AnalyticsEmitter { tx };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
         let store = AnalyticsStore::for_state_dir(&state_dir);
         let handle = thread::Builder::new().name("fw-analytics-writer".into()).spawn(move || {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    EmitterCommand::Event(ev) => store.apply_event_fail_open(&ev),
+            while !stop_flag.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(EmitterCommand::Event(ev)) => store.apply_event_fail_open(&ev),
                     #[cfg(test)]
-                    EmitterCommand::Flush(ack) => { let _ = ack.send(()); }
-                    EmitterCommand::Shutdown => break,
+                    Ok(EmitterCommand::Flush(ack)) => { let _ = ack.send(()); }
+                    Ok(EmitterCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
         }).ok();
-        Self { emitter, handle }
+        Self { emitter, stop, handle }
     }
     #[must_use]
     pub fn emitter(&self) -> AnalyticsEmitter { self.emitter.clone() }
@@ -210,6 +217,7 @@ impl AnalyticsWorker {
 
 impl Drop for AnalyticsWorker {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         let _ = self.emitter.tx.try_send(EmitterCommand::Shutdown);
         if let Some(h) = self.handle.take() { let _ = h.join(); }
     }
