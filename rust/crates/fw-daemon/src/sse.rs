@@ -62,6 +62,8 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_WRITE_TI
 const SHUTDOWN_POLL_INTERVAL_MS: u64 = 250;
 /// Hard per-event serialized JSON byte cap enforced before retaining or broadcasting.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Room for the `id:`/`event:`/`data:` framing around one payload.
+const MAX_FRAME_OVERHEAD_BYTES: usize = 128;
 /// Control SSE `event:` name emitted when `Last-Event-ID` cannot be seamlessly resumed.
 pub const STREAM_RESET_EVENT: &str = "stream_reset";
 /// Recovery metadata for a missing cursor or slow reader.
@@ -218,7 +220,7 @@ impl SubscriberInner {
     fn new(capacity: usize) -> Self {
         Self {
             state: Mutex::new(SubscriberQueue {
-                queue: LiveStreamCoalescer::new(capacity, capacity.saturating_mul(MAX_EVENT_PAYLOAD_BYTES)),
+                queue: LiveStreamCoalescer::new(capacity, capacity.saturating_mul(MAX_EVENT_PAYLOAD_BYTES + MAX_FRAME_OVERHEAD_BYTES)),
                 last_reading: None,
                 closed: false,
                 lagged: false,

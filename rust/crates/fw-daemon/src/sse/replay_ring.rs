@@ -79,7 +79,8 @@ impl ReplayRing {
 
     /// Retained events after `seq`, oldest first.
     pub(super) fn after(&self, seq: u64) -> impl Iterator<Item = &Arc<Broadcast>> {
-        let mut held = self.latest_reading.as_ref().filter(|held| held.id > seq);
+        let after = seq.max(self.evicted_through);
+        let mut held = self.latest_reading.as_ref().filter(|held| held.id > after);
         let mut ring = self.entries.iter().filter(move |entry| entry.id > seq).peekable();
         std::iter::from_fn(move || {
             let held_first = held.is_some_and(|h| ring.peek().is_none_or(|next| h.id < next.id));
@@ -129,6 +130,16 @@ mod tests {
         assert_eq!(ring.len(), 3);
         assert_eq!(ring.oldest().unwrap().event.id, 1);
         assert_eq!(ids(&ring, 3), [4]);
+    }
+
+    #[test]
+    fn held_reading_behind_an_eviction_is_not_replayed() {
+        let mut ring = ReplayRing::new(1, 1_000);
+        ring.push(entry(1, Some(1)));
+        ring.push(entry(2, None));
+        ring.push(entry(3, None));
+        assert_eq!(ring.oldest().unwrap().event.id, 3);
+        assert_eq!(ring.after(0).map(|b| b.event.id).collect::<Vec<_>>(), [3]);
     }
 
     #[test]

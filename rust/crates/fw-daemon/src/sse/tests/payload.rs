@@ -463,3 +463,27 @@ fn idle_only_heartbeats_suppress_keepalive_during_event_flow_and_emit_when_idle(
         "idle heartbeat must remain unsequenced: {idle_text:?}"
     );
 }
+
+#[test]
+fn a_single_max_size_event_fits_a_one_slot_queue_with_its_framing() {
+    let bus = EventBus::with_config(BusConfig {
+        subscriber_queue_capacity: 1,
+        ..BusConfig::default()
+    })
+    .unwrap();
+    let mut sub = bus.subscribe(None).unwrap();
+    // The first length that publishes unchanged is the largest accepted payload.
+    let largest = (0..=MAX_EVENT_PAYLOAD_BYTES)
+        .rev()
+        .find_map(|len| {
+            bus.try_publish(LiveEvent::ThreadMessageDelta {
+                thread_id: "t".into(),
+                message_id: "m".into(),
+                delta: "a".repeat(len),
+                done: false,
+            })
+            .ok()
+        })
+        .unwrap();
+    assert_eq!(sub.try_recv(), Some(RecvOutcome::Event(Box::new(largest))));
+}

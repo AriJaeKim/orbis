@@ -60,9 +60,18 @@ fn read_http_head(reader: &mut BufReader<TcpStream>) -> String {
         assert!(n > 0, "unexpected EOF while reading HTTP response headers");
         head.push_str(&line);
         if line == "\r\n" {
-            return head;
+            break;
         }
     }
+    // An accepted stream opens with the reconnect delay, before any event.
+    if head.starts_with("HTTP/1.1 200 ") && head.contains("text/event-stream") {
+        let mut retry = String::new();
+        for _ in 0..2 {
+            reader.read_line(&mut retry).unwrap();
+        }
+        assert_eq!(retry, "retry: 3000\n\n");
+    }
+    head
 }
 
 /// Next bus frame. Skips `open_requests`, which `sse_replay.rs` covers.
@@ -471,7 +480,7 @@ fn tcp_sse_slow_consumer_backpressure_evicts_and_closes_cleanly() {
         assert!(received.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(
             received
-                .contains("\r\n\r\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
+                .contains("\r\n\r\nretry: 3000\n\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
             "lagged subscriber must receive terminal lagged frame and disconnect: {received:?}"
         );
         assert!(

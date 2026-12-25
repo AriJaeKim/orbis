@@ -137,6 +137,7 @@ impl Daemon {
         let mut frames = Frames(BufReader::new(stream));
         let head = frames.until("\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(frames.next(), "retry: 3000\n\n");
         frames
     }
 }
@@ -296,7 +297,7 @@ fn t4_adjacent_readings_coalesce_without_forcing_a_resync() {
 }
 
 #[test]
-fn t5_older_undated_and_separated_readings_are_kept() {
+fn t5_older_and_undated_readings_are_kept_and_the_latest_is_held_once() {
     let bus = EventBus::new();
     reading(&bus, "2026-12-01T00:00:05Z");
     reading(&bus, "2026-12-01T00:00:04Z"); // older
@@ -304,10 +305,12 @@ fn t5_older_undated_and_separated_readings_are_kept() {
     reading(&bus, "2026-12-01T00:00:06Z"); // follows an undated one
     delegate(&bus, "barrier");
     reading(&bus, "2026-12-01T00:00:07Z");
-    assert_eq!(bus.replay_len(), 6);
+    // The older and undated readings and the barrier stay; 06 and then 07 replace
+    // the held reading even across other events.
+    assert_eq!(bus.replay_len(), 4);
     // 02:00:07+02:00 is the same instant as 00:00:07Z, so it replaces.
     reading(&bus, "2026-12-01T02:00:07+02:00");
-    assert_eq!(drain(&mut resume(&bus, 0)), [1, 2, 3, 4, 5, 7]);
+    assert_eq!(drain(&mut resume(&bus, 0)), [2, 3, 5, 7]);
 }
 
 #[test]
