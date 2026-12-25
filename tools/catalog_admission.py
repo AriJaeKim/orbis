@@ -119,7 +119,8 @@ def notes(wiring_status):
     yield (
         f"**Signed peer requests** \u00b7 {signing_status}. Each computer can hold an Ed25519 key and pin the public keys of "
         "linked computers. It signs outgoing peer requests and config sync replies. The `peer_verify_mode` toggle is `observe` "
-        "(default, logs failures) or `require` (refuses peer sessions with HTTP 403 and a reason). Set up with "
+        "(default, logs failures) or `require` (refuses unsigned peer sessions and unsigned remote/forwarded bearer requests "
+        "with HTTP 403 and a reason). Set up with "
         "`fleet-watch ops peer-host`, `peer-pin`, `peer-rotate` and `peer-revoke`. There is no web or desktop screen for it yet. See [Signed peer requests](PEER_NODES.md)."
     )
     host_status = wiring_status((

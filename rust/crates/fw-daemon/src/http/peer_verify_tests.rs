@@ -262,10 +262,28 @@ fn peer_sender_mismatch_rejects_peer_b_signing_on_peer_a_session() {
     // In Observe mode, peer B signing on peer A's session is logged as peer_sender_mismatch and allowed.
     let snap2 = peer_snapshot(&mesh.root, 2);
     assert_eq!(mesh.send(&sign_with(&peer_b, "POST", PEER_SYNC, &snap2)), (200, String::new()));
+    let extra_scopes = [
+        ("GET", "/v1/peers?scope=projects", &b""[..]),
+        ("GET", "/v1/peers?scope=result&id=r1", &b""[..]),
+        ("GET", "/v1/peers?scope=local", &b""[..]),
+        ("POST", "/v1/peers?scope=delegate", &b"{}"[..]),
+        ("POST", "/v1/peers?scope=schedule", &b"{}"[..]),
+        ("POST", "/v1/peers?scope=handoff", &b"{}"[..]),
+    ];
+    for (method, path, body) in extra_scopes {
+        let (st, code) = mesh.send(&sign_with(&peer_b, method, path, body));
+        assert_ne!(code, "peer_sender_mismatch", "observe must not block {path} ({st})");
+    }
     let (_, view) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers/identity", &mesh.owner));
-    assert!(view["recent_failures"].as_array().unwrap().iter().any(|f| {
-        f["code"] == "peer_sender_mismatch" && f["mode"] == "observe"
-    }), "{view}");
+    let logged = view["recent_failures"].as_array().unwrap();
+    for (_, path, _) in extra_scopes {
+        assert!(
+            logged.iter().any(|f| {
+                f["code"] == "peer_sender_mismatch" && f["mode"] == "observe" && f["path"] == path
+            }),
+            "missing observe mismatch for {path}: {view}"
+        );
+    }
 
     // In Require mode, peer B's valid Ed25519 signature on peer A's session/IP is refused on every linked-peer route.
     mesh.set_mode("require");
@@ -277,6 +295,13 @@ fn peer_sender_mismatch_rejects_peer_b_signing_on_peer_a_session() {
     assert_eq!(mesh.send(&sign_with(&peer_b, "POST", "/v1/peers?scope=t3_checkpoints", b"{}")), (403, "peer_sender_mismatch".into()));
     assert_eq!(mesh.send(&sign_with(&peer_b, "POST", "/v1/peers?scope=backlog_claim", claim_body.as_bytes())),
         (403, "peer_sender_mismatch".into()));
+    for (method, path, body) in extra_scopes {
+        assert_eq!(
+            mesh.send(&sign_with(&peer_b, method, path, body)),
+            (403, "peer_sender_mismatch".into()),
+            "require must refuse mismatch on {path}"
+        );
+    }
 
     // Verify peer B could not advance config_sync or claim the backlog item as peer A.
     let (_, peers_view) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers", &mesh.owner));
@@ -288,18 +313,31 @@ fn peer_sender_mismatch_rejects_peer_b_signing_on_peer_a_session() {
     );
     assert_eq!((status, claimed["claimed_by_host"].as_str()), (200, Some(SENDER_ID)), "{claimed}");
 
-    // Ambiguous linked names at the same IP are refused even with a valid signature.
+    // Ambiguous linked names at the same IP (100.64.0.9) and an allowed unlinked tailnet peer (100.64.0.10).
+    struct TailnetNodes;
+    impl crate::live_routes::FleetPeersBackend for TailnetNodes {
+        fn list_peers(&self) -> Vec<crate::live_routes::FleetPeer> {
+            crate::live_routes::parse_tailscale_status_json(br#"{"Peer":{
+                "a":{"HostName":"amb","Online":true,"TailscaleIPs":["100.64.0.9"]},
+                "b":{"HostName":"unlinked","Online":true,"TailscaleIPs":["100.64.0.10"]}
+            }}"#)
+        }
+    }
     let (amb_root, amb_svc, _) = session_harness();
     let amb_svc = Arc::new(amb_svc);
     crate::auth_store::init(&amb_root, "owner", "test").unwrap();
     let dup = serde_json::to_vec(&json!([
-        {"name": SENDER_ID, "ip": "127.0.0.1", "port": 8444, "session": null},
-        {"name": "peer-b.example.org", "ip": "127.0.0.1", "port": 8444, "session": null}
+        {"name": SENDER_ID, "ip": "100.64.0.9", "port": 8444, "session": null},
+        {"name": "peer-b.example.org", "ip": "100.64.0.9", "port": 8444, "session": null}
     ])).unwrap();
     crate::auth_store::peer_links::save(&amb_root, &dup).unwrap();
     let amb_bal = Arc::new(crate::workload_balancer::WorkloadBalancer::new(amb_root.clone()));
+    assert_eq!(amb_bal.linked_names_at("100.64.0.9").len(), 2);
     let mut amb_server = LoopbackServer::bind(0, Some(bearer())).unwrap();
     amb_server.workload_balancer = Some(amb_bal);
+    amb_server.live_services = Some(
+        crate::live_routes::LiveServices::default().with_fleet_peers(Arc::new(TailnetNodes)),
+    );
     amb_server.web_host.core_dir = Some(amb_root.clone());
     amb_server.toggles = Some(ToggleStore::new(&amb_root));
     let (st, _) = balance_request(&amb_server, &amb_svc, &post("/v1/peers/identity/host", &mesh.owner,
@@ -308,18 +346,46 @@ fn peer_sender_mismatch_rejects_peer_b_signing_on_peer_a_session() {
     let (st, _) = balance_request(&amb_server, &amb_svc, &post("/v1/peers/identity/pin", &mesh.owner,
         json!({"peer_id":SENDER_ID,"public_key_hex":fw_core::peer_envelope::encode_hex(&mesh.sender.public_key())}).to_string().as_bytes()));
     assert_eq!(st, 200);
+    let peer_login_at = |ip: &str| {
+        let proxy = format!("X-Forwarded-Proto: https\r\nX-Forwarded-For: {ip}\r\n");
+        let (st, login) = balance_request(&amb_server, &amb_svc, &post("/v1/auth/login", &proxy,
+            br#"{"username":"owner","password":"test","scope":"peer"}"#));
+        assert_eq!(st, 200, "{login}");
+        format!("{proxy}{}", auth(&format!("Peer {}", login["peer_session"].as_str().unwrap())))
+    };
+    let amb_hdr = peer_login_at("100.64.0.9");
+    let unlinked_hdr = peer_login_at("100.64.0.10");
+    let sign_for = |base: &str, path: &str| {
+        let env = mesh.envelope("GET", path, b"", RECEIVER_ID, epoch_secs());
+        let mut extra = base.to_owned();
+        for (name, value) in crate::peer_identity::headers::encode(&env) {
+            extra.push_str(&format!("{name}: {value}\r\n"));
+        }
+        get(path, &extra)
+    };
+    // Default Observe mode logs ambiguous links on GET scope=config_sync without refusing.
+    let (status, _, _) = peer_wire(&amb_server, &amb_svc, &sign_for(&amb_hdr, PEER_SYNC));
+    assert_eq!(status, 200);
+    let (_, amb_id) = balance_request(&amb_server, &amb_svc, &get("/v1/peers/identity", &mesh.owner));
+    assert!(
+        amb_id["recent_failures"].as_array().unwrap().iter().any(|f| {
+            f["code"] == "unlinked_peer" && f["mode"] == "observe" && f["path"] == PEER_SYNC
+        }),
+        "{amb_id}"
+    );
+    // Switching to Require mode refuses ambiguous links on config_sync and other scopes,
+    // while an allowed unlinked tailnet peer still succeeds on scope=local.
     let (st, _) = balance_request(&amb_server, &amb_svc, &json_request("PATCH", "/v1/toggles", &mesh.owner,
         br#"{"peer_verify_mode":"require"}"#));
     assert_eq!(st, 200);
-    let (_, amb_login) = balance_request(&amb_server, &amb_svc, &post("/v1/auth/login", "",
-        br#"{"username":"owner","password":"test","scope":"peer"}"#));
-    let amb_peer = auth(&format!("Peer {}", amb_login["peer_session"].as_str().unwrap()));
-    let env = mesh.envelope("GET", PEER_SYNC, b"", RECEIVER_ID, epoch_secs());
-    let mut extra = amb_peer;
-    for (name, value) in crate::peer_identity::headers::encode(&env) {
-        extra.push_str(&format!("{name}: {value}\r\n"));
+    for path in [PEER_SYNC, "/v1/peers?scope=local"] {
+        let (status, _, body) = peer_wire(&amb_server, &amb_svc, &sign_for(&amb_hdr, path));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((status, body["error"]["code"].as_str()), (403, Some("unlinked_peer")), "{path}: {body}");
     }
-    let (status, _, body) = peer_wire(&amb_server, &amb_svc, &get(PEER_SYNC, &extra));
+    let (status, _, body) = peer_wire(&amb_server, &amb_svc, &sign_for(&unlinked_hdr, "/v1/peers?scope=local"));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = peer_wire(&amb_server, &amb_svc, &sign_for(&unlinked_hdr, PEER_SYNC));
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!((status, body["error"]["code"].as_str()), (403, Some("unlinked_peer")), "{body}");
 }
@@ -453,4 +519,210 @@ fn peer_guard_runs_before_estop_and_skips_recording_on_auth_exempt_routes() {
         br#"{"task_kind":"implementation","risk_level":"medium"}"#,
     );
     assert_eq!(mesh.send(&forwarded), (403, "peer_signature_missing".into()));
+}
+
+#[test]
+fn peer_verify_is_remote_or_forwarded_covers_non_loopback_host() {
+    let check = |loopback: bool, raw: &str| {
+        let head = parse_head(raw.as_bytes()).unwrap();
+        peer_verify::is_remote_or_forwarded(loopback, &head, raw.as_bytes())
+    };
+    for host in ["127.0.0.1:39180", "localhost", "[::1]:8444"] {
+        let req = format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        assert!(!check(true, &req), "strict loopback {host}");
+        assert!(check(false, &req), "non-loopback source {host}");
+    }
+    for req in [
+        "GET /v1/status HTTP/1.1\r\nHost: box.tail1234.ts.net:8444\r\n\r\n",
+        "GET /v1/status HTTP/1.1\r\nHost: 100.64.0.1:8444\r\n\r\n",
+        "GET /v1/status HTTP/1.0\r\n\r\n",
+        "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:39180\r\nX-Forwarded-For: 100.64.0.9\r\n\r\n",
+        "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:39180\r\nTailscale-User-Login: a@b\r\n\r\n",
+    ] {
+        assert!(check(true, req), "must treat as remote/forwarded: {req}");
+    }
+    // End-to-end: TCP forwarder with non-loopback Host cannot bypass Require mode.
+    let mesh = PeerMesh::new();
+    mesh.set_mode("require");
+    let toggles = ToggleStore::new(&mesh.root);
+    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let tcp_fwd = format!(
+        "GET /v1/status HTTP/1.1\r\nHost: box.tail1234.ts.net:8444\r\n{}\r\n",
+        mesh.owner
+    );
+    assert_eq!(mesh.send(tcp_fwd.as_bytes()), (403, "peer_signature_missing".into()));
+    let piped = route_full(
+        tcp_fwd.as_bytes(),
+        &snap,
+        RouteServices { toggles: Some(&toggles), web_host: Some(&mesh.server.web_host), ..Default::default() },
+        Some(&bearer()),
+        &T3QuotaConfig::default(),
+        Utc::now(),
+    );
+    let parsed: Value = serde_json::from_slice(&piped.body).unwrap();
+    assert_eq!((piped.status, parsed["error"]["code"].as_str()), (403, Some("peer_signature_missing")));
+}
+
+#[test]
+fn peer_require_blocks_unsigned_remote_bearer_on_pairing_routes() {
+    let mesh = PeerMesh::new();
+    mesh.set_mode("require");
+    let toggles = ToggleStore::new(&mesh.root);
+    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let pipe = |raw: &[u8]| {
+        let res = route_full(
+            raw,
+            &snap,
+            RouteServices { toggles: Some(&toggles), web_host: Some(&mesh.server.web_host), ..Default::default() },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        );
+        let parsed: Value = serde_json::from_slice(&res.body).unwrap();
+        (res.status, parsed["error"]["code"].as_str().unwrap_or_default().to_owned())
+    };
+    let (st, grant) = mesh.owner_post("/v1/pairing/begin", json!({"origin":"https://app.example.com"}));
+    assert_eq!(st, 200, "{grant}");
+    let approve_body = json!({"grant_id": grant["grant_id"]}).to_string();
+    let disconnect_body = json!({"session_id": "missing"}).to_string();
+
+    let fwd_hdr = format!("{}Tailscale-User-Login: peer@example.org\r\n", mesh.owner);
+    let cases = [
+        get("/v1/pairing/sessions", &fwd_hdr),
+        post("/v1/pairing/approve", &fwd_hdr, approve_body.as_bytes()),
+        post("/v1/pairing/disconnect", &fwd_hdr, disconnect_body.as_bytes()),
+        format!(
+            "GET /v1/pairing/sessions HTTP/1.1\r\nHost: box.tail1234.ts.net:8444\r\n{}\r\n",
+            mesh.owner
+        )
+        .into_bytes(),
+    ];
+    for raw in &cases {
+        assert_eq!(mesh.send(raw), (403, "peer_signature_missing".into()));
+        assert_eq!(pipe(raw), (403, "peer_signature_missing".into()));
+    }
+    let failures = peer_verify::recent_failures(&mesh.root);
+    for path in ["/v1/pairing/sessions", "/v1/pairing/approve", "/v1/pairing/disconnect"] {
+        assert!(
+            failures.iter().any(|f| f.code == "peer_signature_missing" && f.path == path),
+            "missing recorded pairing failure for {path}: {failures:?}"
+        );
+    }
+    // Loopback unsigned bearer and signed forwarded bearer still work on /v1/pairing/sessions.
+    assert_eq!(mesh.send(&get("/v1/pairing/sessions", &mesh.owner)).0, 200);
+    let env = mesh.envelope("GET", "/v1/pairing/sessions", b"", RECEIVER_ID, epoch_secs());
+    let mut signed = fwd_hdr;
+    for (name, value) in crate::peer_identity::headers::encode(&env) {
+        signed.push_str(&format!("{name}: {value}\r\n"));
+    }
+    assert_eq!(mesh.send(&get("/v1/pairing/sessions", &signed)).0, 200);
+}
+
+#[test]
+fn peer_require_exempts_cookie_with_scoped_browser_bearer_only() {
+    let mut mesh = PeerMesh::new();
+    mesh.server.web_host.web_ui_index_path = Some(mesh.root.join("index.html"));
+    let fw_dir = mesh.root.join(".fleet-watch");
+    std::fs::create_dir_all(&fw_dir).unwrap();
+    std::fs::write(fw_dir.join("SHARED_AGENT_RULES.md"), "# Rules\n").unwrap();
+    let mut live = crate::live_routes::LiveServices::default();
+    live.fw_dir = Some(fw_dir);
+    mesh.server.live_services = Some(live.clone());
+    mesh.server.rag_policy = Some(RagPolicyStore::new(&mesh.root));
+    mesh.set_mode("require");
+
+    let (st, head, _) = peer_wire(&mesh.server, &mesh.svc, &post(
+        "/v1/auth/login", "", br#"{"username":"owner","password":"test"}"#,
+    ));
+    assert_eq!(st, 200);
+    let cookie = std::str::from_utf8(&head)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .unwrap()
+        .split_once(';')
+        .unwrap()
+        .0
+        .to_owned();
+
+    let toggles = ToggleStore::new(&mesh.root);
+    let rag_policy = RagPolicyStore::new(&mesh.root);
+    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let pipe = |raw: &[u8]| {
+        let res = route_full(
+            raw,
+            &snap,
+            RouteServices {
+                toggles: Some(&toggles),
+                rag_policy: Some(&rag_policy),
+                web_host: Some(&mesh.server.web_host),
+                live_services: Some(&live),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        );
+        let parsed: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
+        (res.status, parsed["error"]["code"].as_str().unwrap_or_default().to_owned())
+    };
+    let tok = bearer();
+    let fwd = "Tailscale-User-Login: owner@example.org\r\n";
+    let file_hdr = format!(
+        "Cookie: {cookie}\r\nAuthorization: Bearer {}\r\n{fwd}",
+        file_session(&tok)
+    );
+    let llm_hdr = format!(
+        "Cookie: {cookie}\r\nOrigin: http://127.0.0.1:7777\r\nAuthorization: Bearer {}\r\n{fwd}",
+        local_llm_browser_bearer(&tok)
+    );
+    let primary_only = format!("{}{fwd}", mesh.owner);
+    let cookie_and_primary = format!(
+        "Cookie: {cookie}\r\nOrigin: http://127.0.0.1:7777\r\n{}{fwd}",
+        mesh.owner
+    );
+
+    let ok_cases = [
+        get("/v1/file-policy", &file_hdr),
+        get("/v1/agent-rules", &file_hdr),
+        json_request("PUT", "/v1/local-llm/config", &llm_hdr, b"{}"),
+    ];
+    for raw in &ok_cases {
+        assert_eq!(mesh.send(raw).0, 200, "socket scoped bearer failed");
+        assert_eq!(pipe(raw).0, 200, "pipeline scoped bearer failed");
+    }
+    let denied_cases = [
+        get("/v1/file-policy", &primary_only),
+        get("/v1/file-policy", &cookie_and_primary),
+        get("/v1/agent-rules", &primary_only),
+        get("/v1/agent-rules", &cookie_and_primary),
+        json_request("PUT", "/v1/local-llm/config", &primary_only, b"{}"),
+        json_request("PUT", "/v1/local-llm/config", &cookie_and_primary, b"{}"),
+    ];
+    for raw in &denied_cases {
+        assert_eq!(mesh.send(raw), (403, "peer_signature_missing".into()));
+        assert_eq!(pipe(raw), (403, "peer_signature_missing".into()));
+    }
+}
+
+#[test]
+fn peer_recent_failures_are_isolated_per_root() {
+    let root_a = crate::storage::tests::temp_root("fw-recent-a");
+    let root_b = crate::storage::tests::temp_root("fw-recent-b");
+    let mode = fw_contract::peer_identity::PeerVerifyMode::Observe;
+    peer_verify::record_external_failure(
+        &root_a, 1, "peer_signature_missing", "a".into(), "GET", "/v1/a", mode,
+    );
+    for i in 0..40u64 {
+        peer_verify::record_external_failure(
+            &root_b, i + 1, "peer_signature_missing", "b".into(), "GET", "/v1/b", mode,
+        );
+    }
+    let a = peer_verify::recent_failures(&root_a);
+    let b = peer_verify::recent_failures(&root_b);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].path, "/v1/a");
+    assert_eq!(b.len(), 32);
+    assert_eq!(b[0].at_secs, 9);
+    assert_eq!(b[31].at_secs, 40);
 }

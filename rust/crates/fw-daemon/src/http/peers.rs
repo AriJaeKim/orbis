@@ -497,22 +497,57 @@ pub(super) fn respond(
     }
     let handle = || -> Result<Response, Response> {
         let owner = || auth::peer_id(head).ok_or_else(|| error(403, "peer_session_required"));
-        let linked_peer = |missing: &'static str| -> Result<String, Response> {
+        let peer_names = || -> Result<Vec<String>, Response> {
             owner()?;
             let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
                 return Err(error(403, "peer_session_required"));
             };
-            let names = b.linked_names_at(&source.to_canonical().to_string());
+            Ok(b.linked_names_at(&source.to_canonical().to_string()))
+        };
+        let linked_peer = |missing: &'static str| -> Result<String, Response> {
+            let names = peer_names()?;
             let [name] = names.as_slice() else {
                 return Err(error(403, missing));
             };
             peer_verify::check_sender(toggles, verified, name, head)?;
             Ok(name.clone())
         };
+        // Allowed unlinked tailnet peers (admitted via Tailscale discovery in
+        // `inbound_allowed`) have no local link entry and skip linked-name binding;
+        // whenever any linked peer name resolves at the source IP, require a single
+        // unique match and bind the verified signer to it.
+        let bind_linked_if_present = || -> Result<(), Response> {
+            let names = peer_names()?;
+            match names.as_slice() {
+                [] => Ok(()),
+                [name] => peer_verify::check_sender(toggles, verified, name, head),
+                _ => peer_verify::check_link_uniqueness(
+                    toggles,
+                    head,
+                    "unlinked_peer",
+                    format!("source address matches {} linked peers", names.len()),
+                ),
+            }
+        };
         let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
         match (head.method, head.query) {
             ("GET", Some("scope=config_sync")) => {
-                linked_peer("unlinked_peer")?;
+                let names = peer_names()?;
+                match names.as_slice() {
+                    [name] => peer_verify::check_sender(toggles, verified, name, head)?,
+                    [] => peer_verify::check_link_uniqueness(
+                        toggles,
+                        head,
+                        "unlinked_peer",
+                        "source address has no linked peer".into(),
+                    )?,
+                    _ => peer_verify::check_link_uniqueness(
+                        toggles,
+                        head,
+                        "unlinked_peer",
+                        format!("source address matches {} linked peers", names.len()),
+                    )?,
+                }
                 Ok(json_response(200, &json!(b.serve_config().map_err(sync_error)?)))
             }
             ("POST", Some("scope=config_sync")) => {
@@ -543,7 +578,7 @@ pub(super) fn respond(
                 Ok(crate::backlog::receive(store, &name, &projects, head.body))
             }
             ("GET", Some("scope=projects")) => {
-                owner()?;
+                bind_linked_if_present()?;
                 if sharing.shared_project_ids.is_empty() {
                     return Err(error(403, "peer_projects_disabled"));
                 }
@@ -555,6 +590,7 @@ pub(super) fn respond(
             }
             ("GET", Some(q)) if result_id(q).is_some() => {
                 let owner = owner()?;
+                bind_linked_if_present()?;
                 let missing = || error(404, "unknown_delegate");
                 let run = service()?
                     .get_delegate(result_id(q).unwrap())
@@ -584,27 +620,35 @@ pub(super) fn respond(
                     &json!(WorkerResult::new(agent, &run, logs)),
                 ))
             }
-            ("GET", Some("scope=local")) => report(
-                owner()?,
-                shared_projects(toggles, &sharing.shared_project_ids)?,
-                snap,
-                b,
-                sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
-                telemetry,
-            ),
-            ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => receive(
-                head,
-                owner()?,
-                &sharing.shared_project_ids,
-                b,
-                sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
-                snap,
-                toggles,
-                policy,
-                live,
-                telemetry,
-                now,
-            ),
+            ("GET", Some("scope=local")) => {
+                let peer = owner()?;
+                bind_linked_if_present()?;
+                report(
+                    peer,
+                    shared_projects(toggles, &sharing.shared_project_ids)?,
+                    snap,
+                    b,
+                    sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
+                    telemetry,
+                )
+            }
+            ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => {
+                let peer = owner()?;
+                bind_linked_if_present()?;
+                receive(
+                    head,
+                    peer,
+                    &sharing.shared_project_ids,
+                    b,
+                    sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
+                    snap,
+                    toggles,
+                    policy,
+                    live,
+                    telemetry,
+                    now,
+                )
+            }
             _ => Err(error(400, "invalid_peer_request")),
         }
     };

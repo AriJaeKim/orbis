@@ -8,8 +8,8 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 69 |
-| API paths | 286 |
-| API operations (excluding HEAD) | 373 |
+| API paths | 291 |
+| API operations (excluding HEAD) | 378 |
 | MCP tools | 74 |
 | CLI commands | 17 |
 | Web tabs | 5 |
@@ -31,7 +31,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **241 of 245** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **375** entries. Manifest overrides determine **8** entries.
+Found client requests for **246 of 250** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **375** entries. Manifest overrides determine **8** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -175,6 +175,8 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 
 **Main and backup configuration** · Live & Wired. Choose Main, Backup or Worker for each computer in Peer computers on the web or Fleet settings on desktop. Main shares auto routing rules, safety guardrails, slot refill and provider pacing with linked peers. Credentials, account data and local paths are never included. Followers reject changed, stale or conflicting snapshots. Backup serves its last verified copy while Main is offline. Use POST /v1/peers with `set_role` or `sync_config`. GET /v1/peers reports the revision and sync status. See [Main and backup configuration](PEER_NODES.md).
 
+**Signed peer requests** · Live & Wired. Each computer can hold an Ed25519 key and pin the public keys of linked computers. It signs outgoing peer requests and config sync replies. The `peer_verify_mode` toggle is `observe` (default, logs failures) or `require` (refuses unsigned peer sessions and unsigned remote/forwarded bearer requests with HTTP 403 and a reason). Set up with `fleet-watch ops peer-host`, `peer-pin`, `peer-rotate` and `peer-revoke`. There is no web or desktop screen for it yet. See [Signed peer requests](PEER_NODES.md).
+
 **Computer labels** · Live & Wired. Running now, thread rows and thread headers on web and desktop name the computer that runs the work. Thread and delegate API replies carry the same name in the optional `host_name` field.
 
 **Dynamic multi-project elastic worker pools** · Live & Wired. Set each project's minimum, optional maximum, priority, stretching, preferred computers and refill mode (`always` or `burn_until_on_pace`) under Multi-Project Elastic Pools in web Engine settings or the desktop Refill Hook panel. A busy project borrows idle slots. When another project gets work, budgets change and extra workers finish normally. Projects in `burn_until_on_pace` mode only admit new refill starts on providers in explicit `burn` mode or behind weekly pace (`catch_up`), fail closed on `even`, `step_down`, `hold` or unknown weekly posture, and balance across healthy eligible providers by pace deficit and headroom; empty backlogs pause refill with `empty_backlog_paused`. Computer limits hold new work at a CPU or RAM percentage. An unknown reading also holds new work when a limit is set. GET /v1/slot-refill/pools reports budgets, stretched slots, limits, `empty_backlog_paused` and placement recommendations for local and linked computers. PATCH /v1/toggles saves `project_pools` and `host_guards` in `engine_settings.slot_refill` and preserves saved `refill_mode` values when omitted by older clients. Automatic refill starts work on the local computer only. Dispatch evaluation can place work on linked computers. Without saved pools, refill keeps its normal target.
@@ -231,7 +233,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 
 | Capability | API entry points |
 | --- | --- |
-| Authenticated peer computers | `/v1/peers`, `/v1/peers/pairing-code` |
+| Authenticated peer computers | `/v1/peers`, `/v1/peers/identity`, `/v1/peers/identity/host`, `/v1/peers/identity/pin`, `/v1/peers/identity/revoke`, `/v1/peers/identity/rotate`, `/v1/peers/pairing-code` |
 | Colab pacing | `/v1/colab/pacing` |
 | Colab runtime pool, leases & aggregate CU | `/v1/colab/clear-lock`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
 | Delegation balance policy | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |

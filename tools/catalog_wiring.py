@@ -34,13 +34,14 @@ def authenticated(http, key, resource, method, handler):
     route = fn(http, "resource")
     method_arm = re.search(rf'{tag}\b[^=]*=> (matches!\(method, [^)]+\)|method == "\w+")', fn(http, "method_allowed"))
     pre = fn(http, "preflight_head")
-    guarded = re.search(r'else if !matches!\( res, (.*?)\) && \(matches!\( res, (.*?)\) && token.is_none\(\)'
+    exempt = fn(http, "is_auth_exempt")
+    guarded = re.search(r'else if !is_auth_exempt\(res\) && \(matches!\( res, (.*?)\) && token.is_none\(\)'
                         r' \|\| token.is_some_and\(\|token\| !authorized\(head, token, web_host_cookie_auth\)\)\)'
                         r' \{ return Err\(error\(401, "unauthorized"\)\)', pre)
     full = fn(http, "route_full")
     if not (re.search(rf'\b{key}\b[^=,]*=> Some\({tag}\)', route)
             and method_arm and f'"{method}"' in method_arm[1]
-            and guarded and tag not in guarded[1] and re.search(rf'{tag}\b', guarded[2])
+            and exempt and tag not in exempt and guarded and re.search(rf'{tag}\b', guarded[1])
             and 'token.authorizes(head.authorization)' in fn(http, "authorized")
             and has(pre, "worktree_routes::request_resource(head)", "if !method_allowed(res, head.method)")
             and has(full, "match preflight_head(", "Ok(res) =>", "respond_preflighted(")):

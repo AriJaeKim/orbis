@@ -111,18 +111,7 @@ pub(super) fn preflight_head<'a>(
         if !valid {
             return Err(error(401, "unauthorized"));
         }
-    } else if !matches!(
-        res,
-        Resource::Health
-            | Resource::WebUiIndex
-            | Resource::WebUiSpaFallback
-            | Resource::WebUiAsset(_)
-            | Resource::WebUiVendorThree(_)
-            | Resource::ApkDownload
-            | Resource::ApkDownloadNamed(_)
-            | Resource::ApkManifest
-            | Resource::Healthz
-    )
+    } else if !is_auth_exempt(res)
         && (matches!(
             res,
             Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus

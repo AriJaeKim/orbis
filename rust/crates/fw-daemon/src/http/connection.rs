@@ -46,14 +46,11 @@ impl LoopbackServer {
             let until = Instant::now() + body_read_deadline(length);
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let caller = pairing_routes::Caller {
-                    root,
-                    source: &source,
-                    now: Utc::now().timestamp().max(0) as u64,
-                    tls: secure,
-                    token: self.token.as_ref(),
-                    cookie_ui: self.web_host.has_web_ui(),
+                    root, source: &source, now: Utc::now().timestamp().max(0) as u64,
+                    tls: secure, token: self.token.as_ref(), cookie_ui: self.web_host.has_web_ui(),
                 };
-                write_response(&mut stream, pairing_routes::respond(&raw, &caller));
+                let resp = peer_verify::respond_pairing(self.toggles.as_ref(), &raw, peer.ip().is_loopback(), &caller);
+                write_response(&mut stream, resp);
             }
             return;
         }
@@ -120,9 +117,8 @@ impl LoopbackServer {
                 self.web_host.ui_dir.is_some(),
             ) {
                 Ok(res) => {
-                    let remote = !peer.ip().is_loopback()
-                        || auth::has_forwarded_or_tailscale_header(&raw[..head.body_start]);
-                    if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, remote, &mut stream) { return; }
+                    let remote = peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), &head, &raw);
+                    if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, remote, request_token, &mut stream) { return; }
                     if res == Resource::HarnessPrompt
                         && (self.harness.is_none() || self.token.is_none())
                     {
@@ -268,9 +264,8 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
-            let remote = !peer.ip().is_loopback()
-                || auth::has_forwarded_or_tailscale_header(&raw[..head.body_start]);
-            let verified = match peer_verify::guard(self.toggles.as_ref(), res, &head, &raw, remote) {
+            let remote = peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), &head, &raw);
+            let verified = match peer_verify::guard(self.toggles.as_ref(), Some(res), &head, &raw, remote, request_token) {
                 Ok(verified) => verified,
                 Err(mut r) => {
                     encode_api_json(&head, &mut r);

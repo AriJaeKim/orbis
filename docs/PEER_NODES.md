@@ -137,12 +137,14 @@ The CLI calls the same routes: `fleet-watch ops peer-identity`, and `peer-host`,
 HTTP 403 and an `error.code` such as `peer_signature_missing`, `peer_sender_mismatch`,
 `peer_request_replayed` or `peer_key_revoked`. Private keys stay on the computer that made them.
 
-The check covers peer sessions, non-loopback or forwarded/Tailscale requests carrying an
-`Authorization: Bearer` header, and any request with `x-orbis-peer-*` headers. Local loopback
-bearer clients and browser cookie sessions remain unsigned. On linked-peer scoped routes
-(`config_sync`, `lease`, `lease_handoff`, `t3_checkpoints`, `backlog_claim`), the verified signer's
-`peer_id` must match the unique linked computer name for that peer's address, or the request fails
-with `peer_sender_mismatch`.
+The check covers peer sessions, non-loopback or forwarded/Tailscale requests (including
+non-loopback `Host` headers) carrying an `Authorization: Bearer` header (including `/v1/pairing/*`),
+and any request with `x-orbis-peer-*` headers. Direct loopback bearer clients, browser cookie
+sessions, and browser sessions carrying a route's derived scoped browser bearer remain unsigned.
+Whenever a peer request resolves to linked computer names at the source address, the verified
+signer's `peer_id` must match that unique linked computer name across all peer scopes
+(`config_sync`, `lease`, `lease_handoff`, `t3_checkpoints`, `backlog_claim`, `projects`, `result`,
+`local`, `delegate`, `schedule`, `handoff`), or the request fails with `peer_sender_mismatch`.
 
 To replace a key: `stage` it on its computer, give the new public key to the other computer with
 `POST /v1/peers/identity/rotate`, then `activate`. The old key keeps working for 900 seconds unless

@@ -11,9 +11,9 @@ use crate::peer_identity::{
 use fw_contract::peer_identity::{DEFAULT_MAX_CLOCK_SKEW_SECS, PeerVerifyMode};
 use fw_core::peer_envelope::{CanonicalRequest, PeerEnvelopeError};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
 };
 
 /// Failures kept in memory for `GET /v1/peers/identity`.
@@ -31,17 +31,17 @@ pub(crate) struct Failure {
     pub(crate) mode: PeerVerifyMode,
 }
 
-static RECENT: Mutex<VecDeque<(PathBuf, Failure)>> = Mutex::new(VecDeque::new());
+static RECENT: LazyLock<Mutex<HashMap<PathBuf, VecDeque<Failure>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Failures recorded for this state directory since the daemon started.
 pub(crate) fn recent_failures(root: &Path) -> Vec<Failure> {
     RECENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter(|(dir, _)| dir == root)
-        .map(|(_, failure)| failure.clone())
-        .collect()
+        .get(root)
+        .map(|entries| entries.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Record a peer verification failure from outside the HTTP guard (such as a config reply).
@@ -73,14 +73,68 @@ fn has_bearer_auth(head: &Head<'_>) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
 }
 
+/// True when the request is not a direct loopback call: non-loopback peer IP,
+/// proxy/Tailscale forwarding headers, or a non-loopback `Host` header (such as
+/// local TCP forwarders like `tailscale serve --tcp` or SSH `-L`).
+pub(super) fn is_remote_or_forwarded(
+    is_loopback_source: bool,
+    head: &Head<'_>,
+    raw: &[u8],
+) -> bool {
+    let head_bytes = &raw[..head.body_start.min(raw.len())];
+    !is_loopback_source
+        || auth::has_forwarded_or_tailscale_header(head_bytes)
+        || !is_strict_loopback_host(head.host)
+}
+
+/// True only when the request carries a valid browser session cookie AND its
+/// `Authorization: Bearer` is the derived scoped browser bearer accepted for `res`.
+/// Never exempts the primary daemon bearer.
+fn is_scoped_browser_bearer(
+    res: Option<Resource<'_>>,
+    head: &Head<'_>,
+    token: Option<&BearerToken>,
+) -> bool {
+    let (Some(res), Some(token)) = (res, token) else {
+        return false;
+    };
+    if !token.authorizes_cookie(head.cookie) {
+        return false;
+    }
+    let derived = if matches!(
+        res,
+        Resource::FilePolicy | Resource::FileCheck | Resource::FileSession | Resource::AgentRules
+    ) {
+        file_session(token)
+    } else if res
+        .local_llm_action()
+        .is_some_and(|action| action != crate::local_llm::Action::Status)
+    {
+        local_llm_browser_bearer(token)
+    } else {
+        return false;
+    };
+    BearerToken::new(&derived).is_ok_and(|scoped| scoped.authorizes(head.authorization))
+}
+
+fn verify_mode(toggles: Option<&ToggleStore>) -> PeerVerifyMode {
+    // Unreadable settings fail closed: the owner may have chosen `require`.
+    toggles.map_or(PeerVerifyMode::Observe, |store| {
+        store
+            .load()
+            .map_or(PeerVerifyMode::Require, |state| state.peer_verify_mode)
+    })
+}
+
 /// Call once per request, after authentication and after the whole body is read.
 /// A second call would report the nonce as replayed.
 pub(super) fn guard(
     toggles: Option<&ToggleStore>,
-    res: Resource<'_>,
+    res: Option<Resource<'_>>,
     head: &Head<'_>,
     raw: &[u8],
     remote_or_forwarded: bool,
+    token: Option<&BearerToken>,
 ) -> Result<Option<VerifiedPeerRequest>, Response> {
     let Some(store) = toggles else {
         return Ok(None);
@@ -88,7 +142,9 @@ pub(super) fn guard(
     let head_bytes = &raw[..head.body_start.min(raw.len())];
     let target = request_target(head_bytes).unwrap_or(head.path);
     let envelope = headers::parse(head_bytes, head.method, target);
-    let bearer_peer = remote_or_forwarded && has_bearer_auth(head);
+    let bearer_peer = remote_or_forwarded
+        && has_bearer_auth(head)
+        && !is_scoped_browser_bearer(res, head, token);
     if matches!(envelope, Ok(None)) && auth::peer_id(head).is_none() && !bearer_peer {
         return Ok(None);
     }
@@ -124,11 +180,8 @@ pub(super) fn guard(
         Ok(verified) => return Ok(Some(verified)),
         Err(failure) => failure,
     };
-    // Unreadable settings fail closed: the owner may have chosen `require`.
-    let mode = store
-        .load()
-        .map_or(PeerVerifyMode::Require, |state| state.peer_verify_mode);
-    if !preflight::is_auth_exempt(res) {
+    let mode = verify_mode(Some(store));
+    if !res.is_some_and(preflight::is_auth_exempt) {
         record(
             root,
             Failure {
@@ -148,6 +201,63 @@ pub(super) fn guard(
         403,
         &json!({"schema_version":SCHEMA_VERSION,"error":{"code":code,"message":reason}}),
     ))
+}
+
+/// Run `peer_verify::guard` before `pairing_routes::respond` on both request paths.
+pub(super) fn respond_pairing(
+    toggles: Option<&ToggleStore>,
+    raw: &[u8],
+    is_loopback_source: bool,
+    caller: &pairing_routes::Caller<'_>,
+) -> Response {
+    let mut head = match parse_head(raw) {
+        Ok(head) => head,
+        Err(response) => return response,
+    };
+    head.secure_cookie |= caller.tls;
+    match pairing_routes::preflight(&head) {
+        Ok(n) if head.body.len() == n => {}
+        Ok(_) => return error(400, "malformed_request"),
+        Err(response) => return response,
+    }
+    let remote = is_remote_or_forwarded(is_loopback_source, &head, raw);
+    if let Err(mut response) = guard(toggles, None, &head, raw, remote, caller.token) {
+        encode_api_json(&head, &mut response);
+        return response;
+    }
+    pairing_routes::respond(raw, caller)
+}
+
+/// Log a non-unique linked-peer address resolution in `Observe` mode and refuse it in `Require`.
+pub(super) fn check_link_uniqueness(
+    toggles: Option<&ToggleStore>,
+    head: &Head<'_>,
+    code: &'static str,
+    reason: String,
+) -> Result<(), Response> {
+    let mode = verify_mode(toggles);
+    if let Some(store) = toggles {
+        let now = Utc::now().timestamp().max(0) as u64;
+        let path = match head.query {
+            Some(query) => format!("{}?{query}", head.path),
+            None => head.path.to_owned(),
+        };
+        record(
+            store.state_dir(),
+            Failure {
+                at_secs: now,
+                code,
+                reason,
+                method: head.method.to_owned(),
+                path: path.chars().take(RECORDED_PATH_CHARS).collect(),
+                mode,
+            },
+        );
+    }
+    if mode == PeerVerifyMode::Observe {
+        return Ok(());
+    }
+    Err(error(403, code))
 }
 
 /// Enforce that a verified Ed25519 signer matches the resolved linked peer name.
@@ -206,6 +316,7 @@ pub(super) fn refuses_stream(
     head: &Head<'_>,
     raw: &[u8],
     remote_or_forwarded: bool,
+    token: Option<&BearerToken>,
     stream: &mut crate::tls::HttpStream,
 ) -> bool {
     let streaming = head.method == "GET"
@@ -220,7 +331,7 @@ pub(super) fn refuses_stream(
     if !streaming {
         return false;
     }
-    match guard(toggles, res, head, raw, remote_or_forwarded) {
+    match guard(toggles, Some(res), head, raw, remote_or_forwarded, token) {
         Ok(_) => false,
         Err(response) => {
             reject_from_head(stream, &response);
@@ -267,10 +378,11 @@ fn record(root: &Path, failure: Failure) {
     let mut recent = RECENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if recent.len() == RECENT_FAILURES {
-        recent.pop_front();
+    let entries = recent.entry(root.to_path_buf()).or_default();
+    if entries.len() == RECENT_FAILURES {
+        entries.pop_front();
     }
-    recent.push_back((root.to_path_buf(), failure));
+    entries.push_back(failure);
 }
 
 fn code(error: &PeerVerifyError) -> &'static str {

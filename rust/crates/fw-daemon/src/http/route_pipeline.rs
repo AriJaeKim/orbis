@@ -39,7 +39,7 @@ pub(super) fn route_full(
     if pairing_routes::is_route(&head) {
         let cookie_ui = services.web_host.is_some_and(WebHostConfig::has_web_ui);
         let caller = pairing_routes::Caller { root, source: &source, now: seconds, tls: false, token, cookie_ui };
-        return pairing_routes::respond(raw, &caller);
+        return peer_verify::respond_pairing(services.toggles, raw, source == "loopback", &caller);
     }
     let env_token = token.filter(|t| t.environment != environment).map(|t| BearerToken {
         environment,
@@ -62,8 +62,7 @@ pub(super) fn route_full(
         .web_host
         .and_then(|cfg| cfg.ui_dir.as_ref())
         .is_some();
-    let remote_or_forwarded = source != "loopback"
-        || auth::has_forwarded_or_tailscale_header(&raw[..head.body_start.min(raw.len())]);
+    let remote_or_forwarded = peer_verify::is_remote_or_forwarded(source == "loopback", &head, raw);
     let mut verified = None;
     let mut response = match preflight_head(
         &head,
@@ -81,7 +80,7 @@ pub(super) fn route_full(
             {
                 error(400, "malformed_request")
             } else if let Err(response) =
-                peer_verify::guard(services.toggles, res, &head, raw, remote_or_forwarded)
+                peer_verify::guard(services.toggles, Some(res), &head, raw, remote_or_forwarded, token)
                     .map(|peer| verified = peer)
             {
                 response
