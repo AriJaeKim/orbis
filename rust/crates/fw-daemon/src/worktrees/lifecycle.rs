@@ -421,7 +421,6 @@ fn create_worktree_locked(
 
 /// Number of reusable external `CARGO_TARGET_DIR` slots per host pool.
 pub(crate) const CARGO_TARGET_POOL_SLOTS: usize = 2;
-type LeaseCache = std::collections::HashMap<(PathBuf, usize), (String, PathBuf)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CargoTargetLease {
@@ -544,11 +543,6 @@ impl CargoTargetPool {
         matches!(fs::symlink_metadata(&rec.worktree_path), Ok(m) if m.is_dir() && !is_reparse_or_symlink(&m))
     }
 
-    fn mem_leases() -> &'static std::sync::Mutex<LeaseCache> {
-        static MAP: std::sync::OnceLock<std::sync::Mutex<LeaseCache>> = std::sync::OnceLock::new();
-        MAP.get_or_init(Default::default)
-    }
-
     /// Acquire a free slot (`slot-0` or `slot-1`) for `worktree_id`. Returns `Ok(None)` when
     /// both slots are currently held by live worktrees.
     pub(crate) fn acquire(&self, worktree_id: &str, worktree_path: &Path) -> io::Result<Option<CargoTargetLease>> {
@@ -563,8 +557,6 @@ impl CargoTargetPool {
                 {
                     let dir = self.slot_dir(slot);
                     crate::storage::ensure_dir_no_reparse(&dir)?;
-                    Self::mem_leases().lock().unwrap_or_else(|e| e.into_inner())
-                        .insert((self.root.clone(), slot), (worktree_id.to_owned(), norm_path.clone()));
                     return Ok(Some(CargoTargetLease { slot, target_dir: dir, worktree_id: worktree_id.to_owned() }));
                 }
             }
@@ -587,8 +579,6 @@ impl CargoTargetPool {
                     use std::io::Write;
                     f.write_all(&bytes)
                 })?;
-                Self::mem_leases().lock().unwrap_or_else(|e| e.into_inner())
-                    .insert((self.root.clone(), slot), (worktree_id.to_owned(), norm_path.clone()));
                 return Ok(Some(CargoTargetLease { slot, target_dir: dir, worktree_id: worktree_id.to_owned() }));
             }
             Ok(None)
@@ -601,26 +591,13 @@ impl CargoTargetPool {
         let norm_path = worktree_path.map(Self::normalize_path);
         self.with_pool_lock(|| {
             let mut released = false;
-            let mut map = Self::mem_leases().lock().unwrap_or_else(|e| e.into_inner());
             for slot in 0..CARGO_TARGET_POOL_SLOTS {
-                let key = (self.root.clone(), slot);
-                match self.read_lease(slot) {
-                    Ok(Some(rec))
-                        if rec.worktree_id == worktree_id
-                            && norm_path.as_deref().is_none_or(|p| rec.worktree_path == p) =>
-                    {
-                        crate::storage::remove_if_present(&self.lease_file(slot))?;
-                        map.remove(&key);
-                        released = true;
-                    }
-                    Ok(None)
-                        if map.get(&key).is_some_and(|(id, p)| {
-                            id == worktree_id && norm_path.as_deref().is_none_or(|np| p == np)
-                        }) =>
-                    {
-                        map.remove(&key);
-                    }
-                    _ => {}
+                if let Ok(Some(rec)) = self.read_lease(slot)
+                    && rec.worktree_id == worktree_id
+                    && norm_path.as_deref().is_none_or(|p| rec.worktree_path == p)
+                {
+                    crate::storage::remove_if_present(&self.lease_file(slot))?;
+                    released = true;
                 }
             }
             Ok(released)
@@ -650,7 +627,6 @@ impl CargoTargetPool {
         self.with_pool_lock(|| {
             verify_dir_no_reparse(&self.root)?;
             let mut reclaimed = 0;
-            let mut map = Self::mem_leases().lock().unwrap_or_else(|e| e.into_inner());
             for slot in 0..CARGO_TARGET_POOL_SLOTS {
                 let path = self.lease_file(slot);
                 let stale = match self.read_lease(slot) {
@@ -661,7 +637,6 @@ impl CargoTargetPool {
                 };
                 if stale {
                     crate::storage::remove_if_present(&path)?;
-                    map.remove(&(self.root.clone(), slot));
                     reclaimed += 1;
                 }
             }

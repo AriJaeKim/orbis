@@ -561,6 +561,15 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+struct WorkerGuard<'a>(&'a GraveyardPool);
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.workers = state.workers.saturating_sub(1);
+        self.0.cvar.notify_all();
+    }
+}
+
 fn graveyard_pool() -> &'static std::sync::Arc<GraveyardPool> {
     static POOL: std::sync::OnceLock<std::sync::Arc<GraveyardPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -572,18 +581,19 @@ fn graveyard_pool() -> &'static std::sync::Arc<GraveyardPool> {
             }),
             cvar: std::sync::Condvar::new(),
         });
-        let mut spawned = 0usize;
-        for idx in 0..GRAVEYARD_WORKERS {
-            let worker_pool = std::sync::Arc::clone(&pool);
-            match std::thread::Builder::new()
-                .name(format!("fw-worktree-graveyard-{idx}"))
-                .spawn(move || graveyard_worker(worker_pool))
-            {
-                Ok(_) => spawned += 1,
-                Err(err) => eprintln!("fw-worktree-graveyard-{idx} spawn failed: {err}"),
+        {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in 0..GRAVEYARD_WORKERS {
+                let worker_pool = std::sync::Arc::clone(&pool);
+                match std::thread::Builder::new()
+                    .name(format!("fw-worktree-graveyard-{idx}"))
+                    .spawn(move || graveyard_worker(worker_pool))
+                {
+                    Ok(_) => state.workers += 1,
+                    Err(err) => eprintln!("fw-worktree-graveyard-{idx} spawn failed: {err}"),
+                }
             }
         }
-        pool.state.lock().unwrap_or_else(|e| e.into_inner()).workers = spawned;
         pool
     })
 }
@@ -608,6 +618,7 @@ fn run_graveyard_job(job: GraveyardJob) {
 }
 
 fn graveyard_worker(pool: std::sync::Arc<GraveyardPool>) {
+    let _worker = WorkerGuard(&pool);
     loop {
         let job = {
             let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -618,7 +629,11 @@ fn graveyard_worker(pool: std::sync::Arc<GraveyardPool>) {
             state.queue.pop_front().expect("non-empty graveyard queue")
         };
         let _in_flight = InFlightGuard(&pool);
-        run_graveyard_job(job);
+        let hidden = job.record.hidden.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_graveyard_job(job))).is_err()
+        {
+            eprintln!("fw-worktree-graveyard panicked for {}", hidden.display());
+        }
     }
 }
 

@@ -4,11 +4,12 @@ use super::{TempGitFixture, run_test_git};
 use crate::runner::SessionService;
 use crate::storage::tests::RedirectGuard;
 use crate::worktrees::cleanup::{
-    GRAVEYARD_WORKERS, QUARANTINE_PREFIX, graveyard_worker_count, wait_for_graveyard_idle,
+    GRAVEYARD_WORKERS, QUARANTINE_PREFIX, QuarantineGuard, Request as PruneRequest,
+    graveyard_worker_count, wait_for_graveyard_idle,
 };
 use crate::worktrees::lifecycle::{
-    CARGO_TARGET_POOL_SLOTS, CargoTargetPool, Directory, GRAVEYARD_DIR, RECORD, Record, inventory,
-    remove_tree, remove_worktree_with_options,
+    CARGO_TARGET_POOL_SLOTS, CargoTargetPool, Directory, GRAVEYARD_DIR, RECORD, Record,
+    drain_graveyard_ticket, inventory, remove_tree, remove_worktree_with_options,
 };
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::{
@@ -483,4 +484,87 @@ fn multi_repo_fast_remove_verifies_backlink_before_selecting_repo() {
     assert!(!fix_b.repo.join(".git/worktrees/wt_shared").exists());
     assert!(decoy.is_dir(), "decoy in unrelated repo A must remain untouched");
     assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
+}
+
+#[test]
+fn prune_retries_graveyard_ticket_and_recovers_partial_admin_unlink() {
+    let fix = TempGitFixture::new("fw-wt-prune-ticket");
+    let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+    service.create("wt_retry", "feat/retry", Some("main"), None).unwrap();
+    let root = fs::canonicalize(&fix.worktree_root).unwrap();
+    let original = fs::canonicalize(root.join("wt_retry")).unwrap();
+    let admin = fs::canonicalize(fix.repo.join(".git/worktrees/wt_retry")).unwrap();
+    let qname = format!("{QUARANTINE_PREFIX}retry-0001");
+    let hidden = root.join(&qname);
+    let dir_id = Directory::capture(&original).unwrap();
+    let record = Record::write_pinned(&admin, &original, &hidden, &dir_id).unwrap();
+    fs::remove_file(admin.join(RECORD)).unwrap();
+    let graveyard = fix.repo.join(".git").join(GRAVEYARD_DIR);
+    fs::create_dir_all(&graveyard).unwrap();
+    let ticket = graveyard.join(format!("{qname}.json"));
+    fs::write(&ticket, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    // Holding QuarantineGuard before rename_to_hidden must prevent recover_graveyard from deleting ticket.
+    let guard = QuarantineGuard::acquire(&hidden).expect("acquire in-flight guard");
+    assert_eq!(service.recover_graveyard().unwrap(), 0);
+    assert!(ticket.is_file(), "in-flight ticket must not be deleted while guard is held");
+    drop(guard);
+
+    // Simulate quarantine rename followed by partial admin unlink (`gitdir` already unlinked).
+    fs::rename(&original, &hidden).unwrap();
+    fs::remove_file(admin.join("gitdir")).unwrap();
+
+    // Tampering with admin must still fail closed.
+    let extra = admin.join("injected.txt");
+    fs::write(&extra, b"bad").unwrap();
+    assert!(drain_graveyard_ticket(&root, &record, &ticket, false).is_err());
+    assert!(extra.is_file());
+    fs::remove_file(&extra).unwrap();
+
+    // Periodic prune discovers `.git/orbis-graveyard/*.json`, previews on dry_run, and drains subset admin.
+    let dry = serde_json::to_value(
+        service.prune(PruneRequest { dry_run: true, min_idle_secs: Some(60) }).unwrap(),
+    ).unwrap();
+    let candidates = dry["candidates"].as_array().unwrap();
+    assert!(candidates.iter().any(|v| v.as_str() == Some(qname.as_str())), "dry_run must list graveyard ticket: {dry}");
+    let ran = serde_json::to_value(
+        service.prune(PruneRequest { dry_run: false, min_idle_secs: Some(60) }).unwrap(),
+    ).unwrap();
+    assert_eq!(ran["removed_count"].as_u64(), Some(1));
+    assert!(!hidden.exists());
+    assert!(!admin.exists());
+    assert!(!ticket.exists());
+}
+
+#[test]
+fn prune_retries_failed_graveyard_drain_without_touching_recreated_worktree() {
+    let fix = TempGitFixture::new("fw-wt-prune-recreated");
+    let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+    service.create("wt_reuse", "feat/reuse", Some("main"), None).unwrap();
+    let root = fs::canonicalize(&fix.worktree_root).unwrap();
+    let original = fs::canonicalize(root.join("wt_reuse")).unwrap();
+    let admin = fs::canonicalize(fix.repo.join(".git/worktrees/wt_reuse")).unwrap();
+    let qname = format!("{QUARANTINE_PREFIX}retry-0002");
+    let hidden = root.join(&qname);
+    let dir_id = Directory::capture(&original).unwrap();
+    let record = Record::write_pinned(&admin, &original, &hidden, &dir_id).unwrap();
+    fs::remove_file(admin.join(RECORD)).unwrap();
+    let graveyard = fix.repo.join(".git").join(GRAVEYARD_DIR);
+    fs::create_dir_all(&graveyard).unwrap();
+    let ticket = graveyard.join(format!("{qname}.json"));
+    fs::write(&ticket, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    // Simulate synchronous quarantine + admin removal, then immediate same-id recreation while drain failed.
+    fs::rename(&original, &hidden).unwrap();
+    fs::remove_dir_all(&admin).unwrap();
+    let recreated = service.checkout_branch("wt_reuse", "feat/reuse", None, None).unwrap();
+    assert!(PathBuf::from(&recreated.path).is_dir());
+
+    let ran = serde_json::to_value(
+        service.prune(PruneRequest { dry_run: false, min_idle_secs: Some(60) }).unwrap(),
+    ).unwrap();
+    assert_eq!(ran["removed_count"].as_u64(), Some(1));
+    assert!(!hidden.exists(), "prune must retry and drain failed graveyard checkout");
+    assert!(!ticket.exists(), "prune must remove drained ticket");
+    assert!(PathBuf::from(&recreated.path).is_dir(), "recreated worktree must remain intact");
 }
