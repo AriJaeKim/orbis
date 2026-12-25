@@ -4,12 +4,15 @@
 //! Trust-on-first-use is explicitly forbidden: every peer public key must be
 //! pinned during pairing (`pin_peer`). Key rotation supports a bounded overlap
 //! window during which both the retiring key and the new active key are accepted.
-//! Revocation of a key or peer takes effect immediately.
+//! Revocation of a key or peer takes effect immediately. Public keys and key IDs
+//! are globally unique across peers so a key revoked for peer A cannot be pinned
+//! under peer B.
 
+use super::PEER_IDENTITY_DIR;
 use crate::storage;
 use fw_contract::peer_identity::{
-    MAX_ROTATION_OVERLAP_SECS, PEER_IDENTITY_SCHEMA_VERSION, PeerKeyState, PeerPublicKeyView,
-    PeerTrustSnapshot, TrustedPeerView,
+    MAX_LABEL_BYTES, MAX_ROTATION_OVERLAP_SECS, PEER_IDENTITY_SCHEMA_VERSION, PeerKeyState,
+    PeerPublicKeyView, PeerTrustSnapshot, TrustedPeerView,
 };
 use fw_core::peer_envelope::{
     PeerEnvelopeError, decode_hex_exact, derive_key_id, encode_hex, valid_key_id, valid_peer_id,
@@ -21,7 +24,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PEER_IDENTITY_DIR: &str = "peer_identity";
 const TRUST_STORE_FILE: &str = "trust_store.json";
 const TRUST_STORE_LOCK: &str = "trust_store.json.lock";
 const TRUST_STORE_LIMIT_BYTES: usize = 256 * 1024;
@@ -35,10 +37,13 @@ pub const MAX_KEYS_PER_PEER: usize = 8;
 pub enum TrustStoreError {
     InvalidPeerId,
     InvalidKeyId,
+    KeyIdMismatch,
+    InvalidLabel,
     InvalidOverlapWindow,
     PeerAlreadyPinned,
     TooManyPeers,
     TooManyKeys,
+    StoreLimitExceeded,
     DuplicateKey,
     UnknownPeer,
     PeerRevoked,
@@ -55,11 +60,14 @@ impl fmt::Display for TrustStoreError {
         match self {
             Self::InvalidPeerId => f.write_str("invalid peer ID"),
             Self::InvalidKeyId => f.write_str("invalid key ID"),
+            Self::KeyIdMismatch => f.write_str("supplied key ID does not match public key"),
+            Self::InvalidLabel => f.write_str("invalid peer label"),
             Self::InvalidOverlapWindow => f.write_str("rotation overlap window exceeds maximum"),
             Self::PeerAlreadyPinned => f.write_str("peer is already pinned"),
             Self::TooManyPeers => f.write_str("trusted peer limit reached"),
             Self::TooManyKeys => f.write_str("per-peer key limit reached"),
-            Self::DuplicateKey => f.write_str("key ID or public key is already present for peer"),
+            Self::StoreLimitExceeded => f.write_str("trust store serialized size limit exceeded"),
+            Self::DuplicateKey => f.write_str("key ID or public key is already present in trust store"),
             Self::UnknownPeer => f.write_str("peer is not pinned in trust store"),
             Self::PeerRevoked => f.write_str("peer has been revoked"),
             Self::UnknownKey => f.write_str("key ID is not pinned for peer"),
@@ -127,20 +135,41 @@ fn save_locked(root: &Path, peers: Vec<TrustedPeerView>) -> Result<(), TrustStor
         peers,
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
+    if bytes.len() > TRUST_STORE_LIMIT_BYTES {
+        return Err(TrustStoreError::StoreLimitExceeded);
+    }
     storage::atomic_private(&store_path(root), &bytes)?;
     Ok(())
 }
 
-fn resolve_key_id(public_key: &[u8; 32], explicit: Option<String>) -> Result<String, TrustStoreError> {
-    match explicit {
-        Some(id) => {
-            if !valid_key_id(&id) {
-                return Err(TrustStoreError::InvalidKeyId);
-            }
-            Ok(id)
-        }
-        None => Ok(derive_key_id(public_key)),
+fn validate_label(label: Option<&str>) -> Result<(), TrustStoreError> {
+    if let Some(text) = label
+        && (text.len() > MAX_LABEL_BYTES || text.chars().any(char::is_control))
+    {
+        return Err(TrustStoreError::InvalidLabel);
     }
+    Ok(())
+}
+
+fn resolve_key_id(public_key: &[u8; 32], explicit: Option<String>) -> Result<String, TrustStoreError> {
+    let derived = derive_key_id(public_key);
+    if let Some(id) = explicit {
+        if !valid_key_id(&id) {
+            return Err(TrustStoreError::InvalidKeyId);
+        }
+        if id != derived {
+            return Err(TrustStoreError::KeyIdMismatch);
+        }
+    }
+    Ok(derived)
+}
+
+fn key_exists_anywhere(peers: &[TrustedPeerView], key_id: &str, pk_hex: &str) -> bool {
+    peers.iter().any(|peer| {
+        peer.keys
+            .iter()
+            .any(|k| k.key_id == key_id || k.public_key_hex == pk_hex)
+    })
 }
 
 /// Persistent pin/rotate/revoke peer trust store.
@@ -148,7 +177,8 @@ pub struct PeerTrustStore;
 
 impl PeerTrustStore {
     /// Pin a new remote peer's Ed25519 public key during explicit pairing.
-    /// Rejects already-pinned peers (never silently overwrites).
+    /// Rejects already-pinned peers (never silently overwrites) and enforces
+    /// global key uniqueness across all peers.
     pub fn pin_peer(
         root: &Path,
         peer_id: &str,
@@ -160,14 +190,19 @@ impl PeerTrustStore {
         if !valid_peer_id(peer_id) {
             return Err(TrustStoreError::InvalidPeerId);
         }
+        validate_label(label.as_deref())?;
         validate_peer_public_key(&public_key)?;
         let key_id = resolve_key_id(&public_key, key_id)?;
+        let pk_hex = encode_hex(&public_key);
 
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
         let mut peers = load_locked(root)?;
         if peers.iter().any(|p| p.peer_id == peer_id) {
             return Err(TrustStoreError::PeerAlreadyPinned);
+        }
+        if key_exists_anywhere(&peers, &key_id, &pk_hex) {
+            return Err(TrustStoreError::DuplicateKey);
         }
         if peers.len() >= MAX_TRUSTED_PEERS {
             return Err(TrustStoreError::TooManyPeers);
@@ -181,7 +216,7 @@ impl PeerTrustStore {
             pinned_at_secs: now_secs,
             keys: vec![PeerPublicKeyView {
                 key_id,
-                public_key_hex: encode_hex(&public_key),
+                public_key_hex: pk_hex,
                 state: PeerKeyState::Active,
                 pinned_at_secs: now_secs,
                 valid_until_secs: None,
@@ -191,6 +226,24 @@ impl PeerTrustStore {
         peers.push(view.clone());
         save_locked(root, peers)?;
         Ok(view)
+    }
+
+    /// Explicitly remove a peer from the trust store (e.g., to reclaim a slot or
+    /// re-pair a previously revoked peer). Returns `true` if the peer existed.
+    pub fn unpin_peer(root: &Path, peer_id: &str) -> Result<bool, TrustStoreError> {
+        if !valid_peer_id(peer_id) {
+            return Err(TrustStoreError::InvalidPeerId);
+        }
+        storage::ensure_dir_no_reparse(&dir_path(root))?;
+        let _lock = storage::store_lock(&lock_path(root))?;
+        let mut peers = load_locked(root)?;
+        let before = peers.len();
+        peers.retain(|p| p.peer_id != peer_id);
+        if peers.len() == before {
+            return Ok(false);
+        }
+        save_locked(root, peers)?;
+        Ok(true)
     }
 
     /// Rotate a pinned peer's key with a bounded overlap window (`0..=MAX_ROTATION_OVERLAP_SECS`).
@@ -217,6 +270,9 @@ impl PeerTrustStore {
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
         let mut peers = load_locked(root)?;
+        if key_exists_anywhere(&peers, &new_key_id, &new_pk_hex) {
+            return Err(TrustStoreError::DuplicateKey);
+        }
         let peer = peers
             .iter_mut()
             .find(|p| p.peer_id == peer_id)
@@ -224,21 +280,28 @@ impl PeerTrustStore {
         if peer.revoked {
             return Err(TrustStoreError::PeerRevoked);
         }
-        if peer
-            .keys
-            .iter()
-            .any(|k| k.key_id == new_key_id || k.public_key_hex == new_pk_hex)
-        {
-            return Err(TrustStoreError::DuplicateKey);
-        }
 
-        // Drop already-expired retiring keys before enforcing the per-peer key cap.
+        // Drop already-expired retiring keys first.
         peer.keys.retain(|k| {
             !(k.state == PeerKeyState::Retiring
                 && k.valid_until_secs.is_some_and(|until| now_secs >= until))
         });
-        if peer.keys.len() >= MAX_KEYS_PER_PEER {
-            return Err(TrustStoreError::TooManyKeys);
+        // If still at the per-peer cap, evict the oldest revoked key(s) so rotation
+        // never permanently locks out a peer. Evicted keys fail closed as UnknownKey.
+        while peer.keys.len() >= MAX_KEYS_PER_PEER {
+            let oldest_revoked = peer
+                .keys
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| k.state == PeerKeyState::Revoked)
+                .min_by_key(|(_, k)| (k.revoked_at_secs.unwrap_or(0), k.pinned_at_secs))
+                .map(|(idx, _)| idx);
+            match oldest_revoked {
+                Some(idx) => {
+                    peer.keys.remove(idx);
+                }
+                None => return Err(TrustStoreError::TooManyKeys),
+            }
         }
 
         for key in &mut peer.keys {

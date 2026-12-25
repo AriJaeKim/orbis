@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Ed25519 signed peer mesh core foundation (F5.0-F5.3).
 //!
 //! Combines per-host signing keys (`keys`), pinned peer trust with bounded rotation
@@ -8,6 +8,8 @@
 pub mod keys;
 pub mod replay;
 pub mod trust;
+
+const PEER_IDENTITY_DIR: &str = "peer_identity";
 
 use fw_core::peer_envelope::{CanonicalRequest, PeerEnvelope, PeerEnvelopeError};
 use replay::{ReplayCache, ReplayError};
@@ -569,5 +571,169 @@ mod tests {
         cache
             .check_and_record("ariels-pc", &[4; NONCE_BYTES], later, later)
             .expect("expired entries pruned");
+    }
+
+    #[test]
+    fn peer_host_staged_rotation_keeps_active_key_until_activated() {
+        let now = 1_760_000_000;
+        let (sdir, rdir, initial_key) = setup_pair("staged-rot", now);
+
+        // Stage a replacement keypair without switching the active signing key.
+        let view = HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5)
+            .expect("stage rotation");
+        assert_eq!(view.active_key_id, initial_key.key_id());
+        let staged_key_id = view.staged_key_id.expect("staged_key_id present");
+        let staged_pk_hex = view
+            .staged_public_key_hex
+            .expect("staged_public_key_hex present");
+        let staged_pk: [u8; 32] = fw_core::peer_envelope::decode_hex_exact(&staged_pk_hex)
+            .expect("decode staged pk");
+
+        // Reloaded host key still signs with the initial active key while peers pin the staged key.
+        let still_active =
+            HostKeyStore::load_or_create(&sdir.0, "ariels-pc", now + 6).expect("reload");
+        assert_eq!(still_active.key_id(), initial_key.key_id());
+        let req = CanonicalRequest {
+            method: "POST",
+            path: "/v1/delegates",
+            raw_body: b"pre-activate",
+        };
+        let env_before = still_active
+            .sign_request(req, "desktop-5pr6m9a", now + 6, generate_nonce().expect("nonce"))
+            .expect("sign with active");
+        verify_incoming_envelope(
+            &rdir.0,
+            "desktop-5pr6m9a",
+            &env_before,
+            req,
+            now + 6,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+        .expect("old active key verified before activation");
+
+        // Receiver pins the staged key with an overlap window.
+        PeerTrustStore::rotate_peer_key(
+            &rdir.0,
+            "ariels-pc",
+            staged_pk,
+            Some(staged_key_id.clone()),
+            300,
+            now + 7,
+        )
+        .expect("peer pins staged key");
+
+        // Now host activates the staged rotation and signs with the new key.
+        let (activated, prev_id) =
+            HostKeyStore::activate_staged_rotation(&sdir.0, "ariels-pc", now + 8)
+                .expect("activate staged");
+        assert_eq!(prev_id, initial_key.key_id());
+        assert_eq!(activated.key_id(), staged_key_id);
+        let env_after = activated
+            .sign_request(req, "desktop-5pr6m9a", now + 8, generate_nonce().expect("nonce"))
+            .expect("sign with activated");
+        verify_incoming_envelope(
+            &rdir.0,
+            "desktop-5pr6m9a",
+            &env_after,
+            req,
+            now + 8,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+        .expect("activated key verified");
+
+        // Activating again without a new staged key fails closed.
+        assert!(matches!(
+            HostKeyStore::activate_staged_rotation(&sdir.0, "ariels-pc", now + 9),
+            Err(keys::KeyStoreError::NoStagedRotation)
+        ));
+    }
+
+    #[test]
+    fn peer_trust_enforces_key_id_match_label_bounds_global_uniqueness_and_recovery() {
+        let now = 1_760_000_000;
+        let dir = TempDir::new("trust-hardening");
+        let s1 = TempDir::new("trust-s1");
+        let k1 = HostKeyStore::load_or_create(&s1.0, "peer-a", now).expect("k1");
+
+        // Oversized or control-char labels are rejected.
+        let too_long = "x".repeat(fw_contract::peer_identity::MAX_LABEL_BYTES + 1);
+        assert!(matches!(
+            PeerTrustStore::pin_peer(&dir.0, "peer-a", Some(too_long), k1.public_key(), None, now),
+            Err(TrustStoreError::InvalidLabel)
+        ));
+        assert!(matches!(
+            PeerTrustStore::pin_peer(
+                &dir.0,
+                "peer-a",
+                Some("bad\nlabel".into()),
+                k1.public_key(),
+                None,
+                now
+            ),
+            Err(TrustStoreError::InvalidLabel)
+        ));
+
+        // Mismatched explicit key_id is rejected.
+        assert!(matches!(
+            PeerTrustStore::pin_peer(
+                &dir.0,
+                "peer-a",
+                None,
+                k1.public_key(),
+                Some("0000000000000000".into()),
+                now
+            ),
+            Err(TrustStoreError::KeyIdMismatch)
+        ));
+
+        // Pin peer-a, revoke its key, and confirm peer-b cannot pin that same key.
+        PeerTrustStore::pin_peer(&dir.0, "peer-a", Some("Host A".into()), k1.public_key(), None, now)
+            .expect("pin peer-a");
+        PeerTrustStore::revoke_key(&dir.0, "peer-a", k1.key_id(), now + 1).expect("revoke k1");
+        assert!(matches!(
+            PeerTrustStore::pin_peer(&dir.0, "peer-b", None, k1.public_key(), None, now + 2),
+            Err(TrustStoreError::DuplicateKey)
+        ));
+
+        // Rotating past MAX_KEYS_PER_PEER with zero-overlap evicts oldest revoked keys
+        // without locking out the peer, while evicted keys remain rejected.
+        for i in 0..(trust::MAX_KEYS_PER_PEER + 2) {
+            let (rot, _) = HostKeyStore::rotate(&s1.0, "peer-a", now + 10 + i as u64)
+                .expect("rotate host");
+            PeerTrustStore::rotate_peer_key(
+                &dir.0,
+                "peer-a",
+                rot.public_key(),
+                None,
+                0,
+                now + 10 + i as u64,
+            )
+            .expect("zero-overlap rotation should not hit TooManyKeys");
+        }
+        assert!(matches!(
+            PeerTrustStore::resolve_verification_key(&dir.0, "peer-a", k1.key_id(), now + 100),
+            Err(TrustStoreError::UnknownKey | TrustStoreError::KeyRevoked)
+        ));
+
+        // Unpinning a revoked peer allows explicit re-pairing.
+        PeerTrustStore::revoke_peer(&dir.0, "peer-a", now + 200).expect("revoke peer-a");
+        assert!(PeerTrustStore::unpin_peer(&dir.0, "peer-a").expect("unpin"));
+        let (fresh, _) = HostKeyStore::rotate(&s1.0, "peer-a", now + 201).expect("fresh key");
+        PeerTrustStore::pin_peer(&dir.0, "peer-a", Some("Re-paired".into()), fresh.public_key(), None, now + 201)
+            .expect("re-pair after explicit unpin");
+
+        // Single-source-of-truth lockstep between fw-contract and fw-core constants.
+        assert_eq!(
+            fw_contract::peer_identity::PEER_ENVELOPE_DOMAIN,
+            fw_core::peer_envelope::DOMAIN_SEPARATION_TAG
+        );
+        assert_eq!(
+            fw_contract::peer_identity::MAX_PEER_ID_BYTES,
+            fw_core::peer_envelope::MAX_PEER_ID_BYTES
+        );
+        assert_eq!(
+            fw_contract::peer_identity::MAX_KEY_ID_BYTES,
+            fw_core::peer_envelope::MAX_KEY_ID_BYTES
+        );
     }
 }

@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 //! Bounded, persistent, restart-safe nonce + timestamp replay cache.
 //!
-//! Rejects timestamps outside `now_secs +/- max_skew_secs` and any nonce already
-//! seen for the same sender peer within its validity window, including after a
-//! daemon restart. Fails closed if the cache reaches capacity with unexpired entries.
+//! Rejects timestamps outside `now_secs +/- max_skew_secs`, persists a monotonic
+//! high-water timestamp so clock rollback cannot reopen previously pruned nonces,
+//! and rejects any nonce already seen for the same sender peer within its validity
+//! window, including after a daemon restart. Fails closed if the cache reaches
+//! capacity with unexpired entries.
 
+use super::PEER_IDENTITY_DIR;
 use crate::storage;
 use fw_contract::peer_identity::DEFAULT_MAX_CLOCK_SKEW_SECS;
 use fw_core::peer_envelope::{NONCE_BYTES, encode_hex};
@@ -14,11 +17,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PEER_IDENTITY_DIR: &str = "peer_identity";
 const REPLAY_CACHE_FILE: &str = "replay_cache.json";
 const REPLAY_CACHE_LOCK: &str = "replay_cache.json.lock";
 const REPLAY_SCHEMA_VERSION: u8 = 1;
-const REPLAY_CACHE_LIMIT_BYTES: usize = 512 * 1024;
+/// Hard cap on serialized replay cache size (2 MiB, comfortably above worst-case
+/// 4096 entries with 128-byte peer IDs ~940 KiB).
+const REPLAY_CACHE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 /// Default hard cap on unexpired nonce entries persisted in the replay cache.
 pub const MAX_REPLAY_ENTRIES: usize = 4096;
 
@@ -68,6 +72,9 @@ struct ReplayEntry {
 #[serde(deny_unknown_fields)]
 struct StoredReplayFile {
     schema_version: u8,
+    /// Monotonic high-water UTC Unix timestamp so clock rollback cannot reopen pruned nonces.
+    #[serde(default)]
+    high_water_secs: u64,
     entries: Vec<ReplayEntry>,
 }
 
@@ -120,14 +127,19 @@ impl ReplayCache {
     }
 
     /// Verify timestamp freshness only (without touching disk or recording the nonce).
-    pub fn check_timestamp_fresh(&self, timestamp_secs: u64, now_secs: u64) -> Result<(), ReplayError> {
+    pub fn check_timestamp_fresh(
+        &self,
+        timestamp_secs: u64,
+        now_secs: u64,
+    ) -> Result<(), ReplayError> {
         if timestamp_secs.abs_diff(now_secs) > self.max_skew_secs {
             return Err(ReplayError::StaleTimestamp);
         }
         Ok(())
     }
 
-    /// Atomically verify timestamp freshness, reject any replayed `(sender_peer_id, nonce)`,
+    /// Atomically verify timestamp freshness (against both `now_secs` and the persisted
+    /// monotonic high-water mark), reject any replayed `(sender_peer_id, nonce)`,
     /// prune expired entries, and persist the newly accepted nonce to disk.
     pub fn check_and_record(
         &self,
@@ -140,18 +152,24 @@ impl ReplayCache {
 
         storage::ensure_dir_no_reparse(&self.dir_path())?;
         let _lock = storage::store_lock(&self.lock_path())?;
-        let mut entries = load_locked(&self.cache_path())?;
-        entries.retain(|entry| entry.expires_at_secs > now_secs);
+        let mut state = load_locked(&self.cache_path())?;
+        let effective_now = now_secs.max(state.high_water_secs);
+        self.check_timestamp_fresh(timestamp_secs, effective_now)?;
+
+        state
+            .entries
+            .retain(|entry| entry.expires_at_secs > effective_now);
 
         let nonce_hex = encode_hex(nonce);
-        if entries
+        if state
+            .entries
             .iter()
             .any(|e| e.sender_peer_id == sender_peer_id && e.nonce_hex == nonce_hex)
         {
             return Err(ReplayError::ReplayedNonce);
         }
 
-        if entries.len() >= self.max_entries {
+        if state.entries.len() >= self.max_entries {
             return Err(ReplayError::CapacityExceeded);
         }
 
@@ -159,19 +177,24 @@ impl ReplayCache {
         let expires_at_secs = timestamp_secs
             .saturating_add(self.max_skew_secs)
             .saturating_add(1);
-        entries.push(ReplayEntry {
+        state.high_water_secs = effective_now;
+        state.entries.push(ReplayEntry {
             sender_peer_id: sender_peer_id.to_owned(),
             nonce_hex,
             expires_at_secs,
         });
-        save_locked(&self.cache_path(), entries)?;
+        save_locked(&self.cache_path(), state)?;
         Ok(())
     }
 }
 
-fn load_locked(path: &Path) -> Result<Vec<ReplayEntry>, ReplayError> {
+fn load_locked(path: &Path) -> Result<StoredReplayFile, ReplayError> {
     if !storage::regular_exists_no_follow(path)? {
-        return Ok(Vec::new());
+        return Ok(StoredReplayFile {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            high_water_secs: 0,
+            entries: Vec::new(),
+        });
     }
     let bytes = storage::read(path, REPLAY_CACHE_LIMIT_BYTES)?;
     let file: StoredReplayFile = serde_json::from_slice(&bytes)
@@ -181,15 +204,111 @@ fn load_locked(path: &Path) -> Result<Vec<ReplayEntry>, ReplayError> {
             "unsupported replay cache schema version".into(),
         ));
     }
-    Ok(file.entries)
+    Ok(file)
 }
 
-fn save_locked(path: &Path, entries: Vec<ReplayEntry>) -> Result<(), ReplayError> {
-    let file = StoredReplayFile {
-        schema_version: REPLAY_SCHEMA_VERSION,
-        entries,
-    };
-    let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
+fn save_locked(path: &Path, state: StoredReplayFile) -> Result<(), ReplayError> {
+    let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+    if bytes.len() > REPLAY_CACHE_LIMIT_BYTES {
+        return Err(ReplayError::CapacityExceeded);
+    }
     storage::atomic_private(path, &bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fw_contract::peer_identity::MAX_PEER_ID_BYTES;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut nonce = [0u8; 8];
+            getrandom::fill(&mut nonce).expect("random dir suffix");
+            let dir = std::env::temp_dir().join(format!(
+                "orbis-peer-replay-{tag}-{}",
+                hex::encode(nonce)
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn peer_replay_cache_full_capacity_max_peer_id_saves_and_reloads() {
+        let dir = TempDir::new("full-cap-128b");
+        let cache = ReplayCache::new(dir.0.clone(), DEFAULT_MAX_CLOCK_SKEW_SECS);
+        let now = 1_760_000_000;
+        let max_peer = "p".repeat(MAX_PEER_ID_BYTES);
+
+        storage::ensure_dir_no_reparse(&cache.dir_path()).expect("dir");
+        let mut entries = Vec::with_capacity(MAX_REPLAY_ENTRIES - 1);
+        for i in 0..(MAX_REPLAY_ENTRIES - 1) {
+            let mut nonce = [0u8; NONCE_BYTES];
+            nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            entries.push(ReplayEntry {
+                sender_peer_id: max_peer.clone(),
+                nonce_hex: encode_hex(&nonce),
+                expires_at_secs: now + DEFAULT_MAX_CLOCK_SKEW_SECS + 1,
+            });
+        }
+        save_locked(
+            &cache.cache_path(),
+            StoredReplayFile {
+                schema_version: REPLAY_SCHEMA_VERSION,
+                high_water_secs: now,
+                entries,
+            },
+        )
+        .expect("seed 4095 max-length entries");
+
+        // 4096th entry succeeds and persists cleanly under REPLAY_CACHE_LIMIT_BYTES.
+        let last_nonce = [0xff; NONCE_BYTES];
+        cache
+            .check_and_record(&max_peer, &last_nonce, now, now)
+            .expect("4096th entry fits and saves");
+
+        // Fresh instance reloads the full 4096-entry cache without hitting the size cap.
+        let reloaded = ReplayCache::new(dir.0.clone(), DEFAULT_MAX_CLOCK_SKEW_SECS);
+        let err = reloaded
+            .check_and_record(&max_peer, &last_nonce, now, now)
+            .expect_err("replayed 4096th nonce must fail after reload");
+        assert!(matches!(err, ReplayError::ReplayedNonce));
+
+        let cap_err = reloaded
+            .check_and_record(&max_peer, &[0xfe; NONCE_BYTES], now, now)
+            .expect_err("4097th unexpired entry must fail closed");
+        assert!(matches!(cap_err, ReplayError::CapacityExceeded));
+    }
+
+    #[test]
+    fn peer_replay_cache_clock_rollback_cannot_reopen_pruned_nonces() {
+        let dir = TempDir::new("rollback");
+        let cache = ReplayCache::new(dir.0.clone(), 60);
+        let t0 = 1_760_000_000;
+
+        cache
+            .check_and_record("ariels-pc", &[0x01; NONCE_BYTES], t0, t0)
+            .expect("initial nonce accepted");
+
+        // Advance past expiry so the first nonce is pruned and high_water advances to t1.
+        let t1 = t0 + 120;
+        cache
+            .check_and_record("ariels-pc", &[0x02; NONCE_BYTES], t1, t1)
+            .expect("later nonce accepted and prunes t0");
+
+        // Simulate system clock rolling back to t0; replaying the pruned t0 nonce must fail.
+        let err = cache
+            .check_and_record("ariels-pc", &[0x01; NONCE_BYTES], t0, t0)
+            .expect_err("clock rollback must not reopen pruned nonce");
+        assert!(matches!(err, ReplayError::StaleTimestamp));
+    }
 }

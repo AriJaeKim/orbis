@@ -38,6 +38,8 @@ pub enum PeerEnvelopeError {
     InvalidNonce,
     InvalidHex,
     InvalidPublicKey,
+    /// Embedded release-signing trust anchor failed to decode.
+    InvalidReleaseKeyAnchor,
     /// Peer keys must remain strictly separate from release-signing keys.
     ReleaseKeyConflict,
     SamePeer,
@@ -59,6 +61,7 @@ impl fmt::Display for PeerEnvelopeError {
             Self::InvalidNonce => "invalid nonce",
             Self::InvalidHex => "invalid hex encoding",
             Self::InvalidPublicKey => "invalid Ed25519 public key",
+            Self::InvalidReleaseKeyAnchor => "embedded release signing key anchor is invalid",
             Self::ReleaseKeyConflict => "peer key must not match release signing key",
             Self::SamePeer => "sender and receiver peer IDs must differ",
             Self::BodyHashMismatch => "raw body SHA-256 digest mismatch",
@@ -110,18 +113,20 @@ pub fn derive_key_id(public_key: &[u8; 32]) -> String {
     encode_hex(&digest[..KEY_ID_DIGEST_BYTES])
 }
 
-/// Decode the embedded release-signing public key (32 bytes) if present in hex form.
-pub fn embedded_release_public_key() -> Option<[u8; 32]> {
-    let text = std::str::from_utf8(EMBEDDED_UPDATE_KEY).ok()?.trim();
-    decode_hex_exact::<32>(text).ok()
+/// Decode the embedded release-signing public key (32 bytes) from hex.
+/// Fails closed if the embedded anchor cannot be decoded.
+pub fn embedded_release_public_key() -> Result<[u8; 32], PeerEnvelopeError> {
+    let text = std::str::from_utf8(EMBEDDED_UPDATE_KEY)
+        .map_err(|_| PeerEnvelopeError::InvalidReleaseKeyAnchor)?
+        .trim();
+    decode_hex_exact::<32>(text).map_err(|_| PeerEnvelopeError::InvalidReleaseKeyAnchor)
 }
 
 /// Validate that `public_key` is a canonical prime-order Ed25519 point and is
 /// strictly distinct from the embedded release-signing trust anchor.
 pub fn validate_peer_public_key(public_key: &[u8; 32]) -> Result<(), PeerEnvelopeError> {
-    if let Some(release_key) = embedded_release_public_key()
-        && constant_time_eq_slice(public_key, &release_key)
-    {
+    let release_key = embedded_release_public_key()?;
+    if constant_time_eq_slice(public_key, &release_key) {
         return Err(PeerEnvelopeError::ReleaseKeyConflict);
     }
     if !prime_order(public_key) {

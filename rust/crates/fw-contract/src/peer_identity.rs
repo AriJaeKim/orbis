@@ -37,6 +37,8 @@ pub const MAX_ROTATION_OVERLAP_SECS: u64 = 24 * 60 * 60;
 pub const MAX_PEER_ID_BYTES: usize = 128;
 /// Maximum byte length of a key identifier.
 pub const MAX_KEY_ID_BYTES: usize = 64;
+/// Maximum byte length of a human-readable peer label.
+pub const MAX_LABEL_BYTES: usize = 128;
 /// Exact byte length of a hex-encoded 16-byte nonce.
 pub const NONCE_HEX_BYTES: usize = 32;
 /// Exact byte length of a hex-encoded 32-byte Ed25519 public key.
@@ -85,6 +87,12 @@ pub struct HostIdentityView {
     pub created_at_secs: u64,
     /// UTC Unix seconds of the most recent host key rotation, if any.
     pub rotated_at_secs: Option<u64>,
+    /// Public key ID of a staged rotation key awaiting peer distribution, if any.
+    #[serde(default)]
+    pub staged_key_id: Option<String>,
+    /// 64 lowercase hex characters of a staged rotation public key, if any.
+    #[serde(default)]
+    pub staged_public_key_hex: Option<String>,
 }
 
 /// Public view of a trusted remote peer and its pinned keys.
@@ -168,6 +176,8 @@ mod tests {
             public_key_hex: "ab".repeat(32),
             created_at_secs: 1_760_000_000,
             rotated_at_secs: None,
+            staged_key_id: None,
+            staged_public_key_hex: None,
         };
         let encoded = serde_json::to_string(&view).expect("serialize HostIdentityView");
         assert!(!encoded.contains("private_key"));
