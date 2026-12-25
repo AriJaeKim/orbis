@@ -1293,9 +1293,7 @@
     "5073c2837c2e81aa93aa",
     "9facf201454e22cd7c86",
     "ee0b64c7609ddfb588ca",
-    "2e57c3605256b2f1c34b",
-    "680c8e24026d7e3e4168",
-    "05920a7217581d22b6c5"
+    "2e57c3605256b2f1c34b"
   ],
   "crates/fw-daemon/src/worktrees/tests/diff.rs": [
     "f205439396b206b21999",

@@ -7,8 +7,8 @@ use crate::worktrees::cleanup::{
     GRAVEYARD_WORKERS, QUARANTINE_PREFIX, graveyard_worker_count, wait_for_graveyard_idle,
 };
 use crate::worktrees::lifecycle::{
-    CARGO_TARGET_POOL_SLOTS, CargoTargetPool, Directory, RECORD, Record, inventory, remove_tree,
-    remove_worktree_with_options,
+    CARGO_TARGET_POOL_SLOTS, CargoTargetPool, Directory, GRAVEYARD_DIR, RECORD, Record, inventory,
+    remove_tree, remove_worktree_with_options,
 };
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::{
@@ -48,12 +48,22 @@ fn destructive_walk_rechecks_replaced_files_and_directories() {
 
 fn populate_synthetic_files(root: &std::path::Path, dirs: usize, files_per_dir: usize) {
     let base = root.join("rust").join("target").join("debug").join("deps");
+    let mut last_path = None;
     for d in 0..dirs {
         let sub = base.join(format!("shard_{d:02}"));
         fs::create_dir_all(&sub).unwrap();
         for f in 0..files_per_dir {
-            fs::write(sub.join(format!("obj_{f:03}.rlib")), b"synthetic-artifact").unwrap();
+            let p = sub.join(format!("obj_{f:03}.rlib"));
+            fs::write(&p, b"synthetic-artifact").unwrap();
+            last_path = Some(p);
         }
+    }
+    // Commit the test fixture's own 5,000-file creation batch to the filesystem journal before
+    // timing `remove()`, so the benchmark measures removal latency rather than flushing setup writes.
+    if let Some(p) = last_path
+        && let Ok(f) = fs::OpenOptions::new().write(true).open(p)
+    {
+        let _ = f.sync_all();
     }
 }
 
@@ -97,18 +107,31 @@ fn fast_remove_5000_file_worktree_returns_under_15ms_and_graveyard_drains() {
         let _ = fs::read(wt_path.join(".git"));
 
         let started = Instant::now();
-        let removed = service.remove_fast(&id, true).unwrap();
+        let removed = service.remove(&id, true).unwrap();
         let elapsed = started.elapsed();
         assert!(removed.removed);
         assert!(!wt_path.exists(), "worktree path must disappear immediately");
+        let admin = fix.repo.join(".git").join("worktrees").join(&id);
+        assert!(
+            !admin.exists(),
+            "admin registration must be synchronously removed BEFORE remove() returns"
+        );
         best = best.min(elapsed);
 
-        // Background 4-worker graveyard finishes deleting both quarantine and git admin dir.
+        // Immediately recreate the SAME worktree_id on the SAME branch while graveyard drains!
+        let recreated = service.checkout_branch(&id, &branch, None, None).unwrap();
+        assert!(PathBuf::from(&recreated.path).is_dir());
+        assert!(admin.is_dir());
+
+        // Background 4-worker graveyard drains the old hidden tree without touching recreated wt.
         assert!(
             wait_for_graveyard_idle(Duration::from_secs(30)),
             "graveyard did not drain within 30s"
         );
-        let admin = fix.repo.join(".git").join("worktrees").join(&id);
+        assert!(PathBuf::from(&recreated.path).is_dir());
+        assert!(admin.is_dir());
+        assert!(service.remove(&id, true).unwrap().removed);
+        assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
         assert!(!admin.exists(), "admin registration must be deleted");
         let leftovers: Vec<_> = fs::read_dir(&fix.worktree_root)
             .unwrap()
@@ -126,17 +149,6 @@ fn fast_remove_5000_file_worktree_returns_under_15ms_and_graveyard_drains() {
         best < Duration::from_millis(15),
         "expected fast removal on 5,000-file tree < 15ms, best elapsed was {best:?}"
     );
-
-    // Also verify WorktreeService::remove on a 5,000-file tree drains cleanly via graveyard.
-    let info2 = service
-        .create("wt_5k_svc", "feat/fast-5k-svc", Some("main"), None)
-        .unwrap();
-    let wt2_path = PathBuf::from(&info2.path);
-    populate_synthetic_files(&wt2_path, 50, 100);
-    assert!(service.remove("wt_5k_svc", true).unwrap().removed);
-    assert!(!wt2_path.exists());
-    assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
-    assert!(!fix.repo.join(".git/worktrees/wt_5k_svc").exists());
 }
 
 #[test]
@@ -158,10 +170,31 @@ fn graveyard_aborts_fail_closed_on_deep_nested_reparse_in_large_tree() {
         .join("shard_00");
     let _link = RedirectGuard::new(deep.join("escape_link"), &fix.outside);
 
-    // Either rejected synchronously OR quarantined and aborted fail-closed by the graveyard
-    // worker before any deletion — in both cases the outside sentinel is never touched.
-    let _ = service.remove_fast("wt_big_rep", true);
-    assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
+    // Either rejected synchronously with ForbiddenPath OR quarantined and aborted fail-closed
+    // by the graveyard worker (preserving the quarantine dir + ticket and leaving outside intact).
+    match service.remove("wt_big_rep", true) {
+        Err(WorktreeError::ForbiddenPath(_)) => {
+            assert!(wt_path.is_dir(), "rejected worktree must remain intact");
+        }
+        Ok(res) => {
+            assert!(res.removed);
+            assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
+            let hidden_left = fs::read_dir(&fix.worktree_root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with(QUARANTINE_PREFIX));
+            assert!(
+                hidden_left,
+                "graveyard must abort fail-closed and leave quarantined tree intact on nested reparse"
+            );
+            let tickets = fs::read_dir(fix.repo.join(".git").join(GRAVEYARD_DIR))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .count();
+            assert!(tickets >= 1, "graveyard ticket must remain on aborted drain");
+        }
+        Err(other) => panic!("unexpected error on nested reparse in large tree: {other:?}"),
+    }
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
 }
 
@@ -352,5 +385,102 @@ fn cargo_target_pool_leases_two_slots_reuses_artifacts_and_reclaims_stale() {
     assert!(service.cargo_target_dir("wt_slot2").is_none());
 
     let _ = wt1;
+    assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
+}
+
+#[test]
+fn non_force_remove_keeps_cargo_slot_on_failure_and_preserves_dirty_subdir() {
+    let fix = TempGitFixture::new("fw-wt-nonforce-slot");
+    let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+    let info = service
+        .create("wt_dirty", "feat/dirty", Some("main"), None)
+        .unwrap();
+    let wt_path = PathBuf::from(&info.path);
+    let slot = service
+        .cargo_target_dir("wt_dirty")
+        .expect("wt_dirty should lease a cargo slot");
+
+    let sub = wt_path.join("nested").join("dir");
+    fs::create_dir_all(&sub).unwrap();
+    let uncommitted = sub.join("wip.rs");
+    fs::write(&uncommitted, "fn wip() {}\n").unwrap();
+
+    // Non-force removal must fail with Conflict and MUST NOT release the live worktree's slot.
+    let err = service.remove("wt_dirty", false).unwrap_err();
+    assert!(matches!(err, WorktreeError::Conflict(_)));
+    assert_eq!(fs::read_to_string(&uncommitted).unwrap(), "fn wip() {}\n");
+    assert_eq!(service.cargo_target_dir("wt_dirty"), Some(slot));
+
+    // Stale reclamation must NOT evict a live worktree's slot.
+    let pool = CargoTargetPool::for_worktree_root(&fix.worktree_root).unwrap();
+    assert_eq!(pool.reclaim_stale().unwrap(), 0);
+    assert!(service.cargo_target_dir("wt_dirty").is_some());
+}
+
+#[test]
+fn case_insensitive_admin_marker_rejected_and_per_worktree_ref_cached() {
+    let fix = TempGitFixture::new("fw-wt-markers-refs");
+    let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+    let info = service
+        .create("wt_marker", "feat/marker", Some("main"), None)
+        .unwrap();
+    let wt_path = PathBuf::from(&info.path);
+    let admin = fix.repo.join(".git").join("worktrees").join("wt_marker");
+
+    // Mixed/upper-case admin marker must be rejected fail-closed even on force removal.
+    let marker = admin.join("LOCKED");
+    fs::write(&marker, "held\n").unwrap();
+    let err = service.remove("wt_marker", true).unwrap_err();
+    assert!(matches!(err, WorktreeError::Conflict(_)));
+    assert!(wt_path.is_dir());
+    fs::remove_file(&marker).unwrap();
+
+    // Per-worktree ref namespace (`refs/worktree/*`) resolves from git_dir (not common_dir).
+    let head_sha = info.head_sha.clone();
+    let wt_ref_dir = admin.join("refs").join("worktree");
+    fs::create_dir_all(&wt_ref_dir).unwrap();
+    fs::write(wt_ref_dir.join("local-head"), format!("{head_sha}\n")).unwrap();
+    fs::write(admin.join("HEAD"), "ref: refs/worktree/local-head\n").unwrap();
+
+    WORKTREE_LIST_LAUNCHES.with(|c| c.set(0));
+    let first = service.diff("wt_marker", None).unwrap();
+    assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 1);
+
+    WORKTREE_LIST_LAUNCHES.with(|c| c.set(0));
+    let second = service.diff("wt_marker", None).unwrap();
+    assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 0);
+    assert_eq!(first, second);
+
+    assert!(service.remove("wt_marker", true).unwrap().removed);
+    assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
+}
+
+#[test]
+fn multi_repo_fast_remove_verifies_backlink_before_selecting_repo() {
+    let fix_a = TempGitFixture::new("fw-wt-multi-a");
+    let fix_b = TempGitFixture::new("fw-wt-multi-b");
+    let root = fix_b.worktree_root.clone();
+    let service = WorktreeService::with_allowed_repos(
+        &root,
+        vec![fix_a.repo.clone(), fix_b.repo.clone()],
+        Some(fix_b.repo.clone()),
+    )
+    .unwrap();
+    let info = service
+        .create("wt_shared", "feat/shared", Some("main"), None)
+        .unwrap();
+    assert!(PathBuf::from(&info.path).is_dir());
+
+    // Plant a decoy `.git/worktrees/wt_shared/gitdir` inside repo A pointing elsewhere.
+    let decoy = fix_a.repo.join(".git").join("worktrees").join("wt_shared");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join("gitdir"), fix_a.outside.join(".git").to_string_lossy().as_bytes())
+        .unwrap();
+
+    // remove() must verify backlink, skip repo A's decoy, and cleanly remove repo B's worktree.
+    assert!(service.remove("wt_shared", true).unwrap().removed);
+    assert!(!PathBuf::from(&info.path).exists());
+    assert!(!fix_b.repo.join(".git/worktrees/wt_shared").exists());
+    assert!(decoy.is_dir(), "decoy in unrelated repo A must remain untouched");
     assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
 }

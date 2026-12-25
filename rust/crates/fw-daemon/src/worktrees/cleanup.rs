@@ -2,51 +2,26 @@
 use super::{git::*, lifecycle::*, validation::*, *};
 use crate::{runner::SessionService, slot_refill_publisher as slots, storage};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Instant,
 };
 
-/// Write a small JSON state/quarantine record atomically without synchronous
-/// `FlushFileBuffers` / `MOVEFILE_WRITE_THROUGH` disk barriers so interactive
-/// worktree operations stay well below the 15ms latency budget.
-pub(in crate::worktrees) fn write_record_fast(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::storage::verify_parent_no_reparse(path)?;
-    write_record_fast_verified(path, bytes)
-}
-
-pub(in crate::worktrees) fn write_record_fast_verified(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut file) => {
-            file.write_all(bytes)?;
-            return Ok(());
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(err),
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("missing record parent"))?;
-    let tmp = parent.join(format!(".orbis-qrec-{}.tmp", crate::storage::nonce()?));
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-    let guard = Cleanup(tmp.clone());
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    file.write_all(bytes)?;
-    drop(file);
-    fs::rename(&tmp, path)?;
-    std::mem::forget(guard);
-    Ok(())
-}
-
 pub(in crate::worktrees) const QUARANTINE_PREFIX: &str = ".orbis-gc-deleting-";
+
+pub(in crate::worktrees) fn quarantine_name() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("randomness unavailable"))?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Ok(format!(
+        "{QUARANTINE_PREFIX}{}-{}-{}-{}-{}",
+        &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]
+    ))
+}
 
 /// Process-wide set of quarantine directories currently being deleted by a live owner.
 fn in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
@@ -84,120 +59,11 @@ impl Drop for QuarantineGuard {
     }
 }
 
-pub(in crate::worktrees) const GRAVEYARD_WORKERS: usize = 4;
-const GRAVEYARD_QUEUE_BOUND: usize = 64;
-
-struct GraveyardJob {
-    root: PathBuf,
-    record: Record,
-    _guard: QuarantineGuard,
-}
-
-struct GraveyardState {
-    queue: VecDeque<GraveyardJob>,
-    in_flight: usize,
-}
-
-struct GraveyardPool {
-    state: Mutex<GraveyardState>,
-    cvar: Condvar,
-}
-
-fn graveyard_pool() -> &'static Arc<GraveyardPool> {
-    static POOL: OnceLock<Arc<GraveyardPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let pool = Arc::new(GraveyardPool {
-            state: Mutex::new(GraveyardState {
-                queue: VecDeque::new(),
-                in_flight: 0,
-            }),
-            cvar: Condvar::new(),
-        });
-        for idx in 0..GRAVEYARD_WORKERS {
-            let worker_pool = Arc::clone(&pool);
-            let _ = std::thread::Builder::new()
-                .name(format!("fw-worktree-graveyard-{idx}"))
-                .spawn(move || graveyard_worker(worker_pool));
-        }
-        pool
-    })
-}
-
-fn graveyard_worker(pool: Arc<GraveyardPool>) {
-    loop {
-        let job = {
-            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.queue.is_empty() {
-                state = pool.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-            state.in_flight += 1;
-            state.queue.pop_front().expect("non-empty graveyard queue")
-        };
-        let _ = resume_quarantine(&job.root, &job.record);
-        drop(job);
-        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.in_flight -= 1;
-        pool.cvar.notify_all();
-    }
-}
-
-/// Enqueue a quarantined worktree onto the bounded 4-worker `fw-worktree-graveyard` pool.
-/// If the queue is at its hard bound, drains synchronously on the caller thread so work is
-/// never dropped and memory remains bounded.
-pub(in crate::worktrees) fn enqueue_graveyard(
-    root: PathBuf,
-    record: Record,
-    guard: QuarantineGuard,
-) {
-    let pool = graveyard_pool();
-    let overflow = {
-        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.queue.len() < GRAVEYARD_QUEUE_BOUND {
-            state.queue.push_back(GraveyardJob {
-                root,
-                record,
-                _guard: guard,
-            });
-            pool.cvar.notify_one();
-            None
-        } else {
-            Some((root, record, guard))
-        }
-    };
-    if let Some((root, record, _guard)) = overflow {
-        let _ = resume_quarantine(&root, &record);
-    }
-}
-
+pub(in crate::worktrees) use super::service::enqueue_graveyard_ticket;
 #[cfg(test)]
-pub(in crate::worktrees) fn wait_for_graveyard_idle(timeout: Duration) -> bool {
-    let pool = graveyard_pool();
-    let deadline = Instant::now() + timeout;
-    let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-    while !state.queue.is_empty() || state.in_flight > 0 {
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        if left.is_zero() {
-            return false;
-        }
-        let (next, res) = pool
-            .cvar
-            .wait_timeout(state, left)
-            .unwrap_or_else(|e| e.into_inner());
-        state = next;
-        if res.timed_out() && (!state.queue.is_empty() || state.in_flight > 0) {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg(test)]
-pub(in crate::worktrees) fn graveyard_worker_count() -> usize {
-    let _ = graveyard_pool();
-    GRAVEYARD_WORKERS
-}
+pub(in crate::worktrees) use super::service::{
+    GRAVEYARD_WORKERS, graveyard_worker_count, wait_for_graveyard_idle,
+};
 
 const DEFAULT_MIN_IDLE_SECS: u64 = 1800;
 const DEFAULT_INTERVAL_SECS: u64 = 900;
@@ -322,8 +188,10 @@ impl WorktreeService {
         *c.last.lock().unwrap() = storage::read(&dir.join(SUMMARY), 65536)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
-        if !shared {
-            let _ = self.recover_graveyard();
+        if !shared
+            && let Err(err) = self.recover_graveyard()
+        {
+            eprintln!("worktree graveyard recovery skipped: {err}");
         }
         if c.enabled && !shared {
             let weak = Arc::downgrade(self);
@@ -357,8 +225,8 @@ impl WorktreeService {
         }
         Ok(())
     }
-    /// Crash-resumable startup sweep: discover interrupted graveyard quarantine records
-    /// left by a prior crash and enqueue them onto the bounded `fw-worktree-graveyard` pool.
+    /// Crash-resumable startup sweep: discover interrupted graveyard tickets and pinned
+    /// quarantine records left by a prior crash and enqueue them onto `fw-worktree-graveyard`.
     pub(crate) fn recover_graveyard(&self) -> Result<usize, WorktreeError> {
         if self.cleanup.shared() {
             return Ok(0);
@@ -367,40 +235,89 @@ impl WorktreeService {
         if let Some(pool) = CargoTargetPool::for_worktree_root(&root) {
             let _ = pool.reclaim_stale();
         }
+        let mut enqueued = self.recover_graveyard_tickets(&root)?;
         let records = self.recovery_records(&root, self.git_timeout())?;
-        let mut enqueued = 0usize;
         for (name, (_repo, admin)) in records {
             let hidden = root.join(&name);
-            if verify_direct_child(&root, &hidden, &name).is_err() {
-                continue;
-            }
-            let Ok(record) = Record::read(&admin) else {
-                continue;
-            };
+            if verify_direct_child(&root, &hidden, &name).is_err() { continue; }
+            let Ok(record) = Record::read(&admin) else { continue; };
             if !record.is_graveyard() || record.hidden != hidden || record.admin != admin {
                 continue;
             }
-            let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+            let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else { continue; };
             if validate_worktree_id(id).is_err()
                 || verify_direct_child(&root, &record.original, id).is_err()
                 || verify_worktree_absent(&record.original, id).is_err()
+                || self.while_idle(&[&record.original, &hidden], || Ok(())).is_err()
             {
                 continue;
             }
-            if self
-                .while_idle(&[&record.original, &hidden], || Ok(()))
-                .is_err()
-            {
-                continue;
-            }
-            let Some(guard) = QuarantineGuard::acquire(&hidden) else {
-                continue;
-            };
+            let Some(guard) = QuarantineGuard::acquire(&hidden) else { continue; };
             release_cargo_target_slot(&root, id, Some(&record.original));
-            enqueue_graveyard(root.clone(), record, guard);
+            enqueue_graveyard_ticket(root.clone(), record, None, false, guard);
             enqueued += 1;
+        }
+        Ok(enqueued)
+    }
+
+    fn recover_graveyard_tickets(&self, root: &Path) -> Result<usize, WorktreeError> {
+        let timeout = self.git_timeout();
+        let mut enqueued = 0usize;
+        for repo in self.project_paths() {
+            verify_repo_root(repo, timeout)?;
+            let common = resolve_repo_common_git_dir_fast(repo, timeout)?;
+            let graveyard = common.join(GRAVEYARD_DIR);
+            storage::verify_dir_no_reparse(&graveyard)?;
+            if !entry_present(&graveyard)? { continue; }
+            let registrations = common.join("worktrees");
+            for (i, entry) in fs::read_dir(&graveyard)?.enumerate() {
+                if i >= MAX_REMOVE_WALK_ENTRIES { break; }
+                let ticket = entry?.path();
+                if ticket.extension().and_then(|e| e.to_str()) != Some("json")
+                    || !matches!(storage::regular_exists_no_follow(&ticket), Ok(true))
+                {
+                    continue;
+                }
+                let Ok(record) = Record::read_file(&ticket) else { continue; };
+                let Some(name) = record.hidden.file_name().and_then(|n| n.to_str()) else { continue; };
+                let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else { continue; };
+                if !name.starts_with(QUARANTINE_PREFIX)
+                    || record.hidden != root.join(name)
+                    || validate_worktree_id(id).is_err()
+                    || verify_direct_child(root, &record.original, id).is_err()
+                    || record.admin.parent() != Some(registrations.as_path())
+                {
+                    continue;
+                }
+                let hidden_present = entry_present(&record.hidden)?;
+                let admin_same = record.admin_matches_identity();
+                if !hidden_present {
+                    if !admin_same || entry_present(&record.original)? {
+                        let _ = storage::remove_if_present(&ticket);
+                        continue;
+                    }
+                    if self.while_idle(&[&record.original, &record.hidden], || Ok(())).is_err() {
+                        continue;
+                    }
+                } else {
+                    if record.pin_hidden().is_err() { continue; }
+                    if admin_same
+                        && (verify_worktree_absent(&record.original, id).is_err()
+                            || self.while_idle(&[&record.original, &record.hidden], || Ok(())).is_err())
+                    {
+                        continue;
+                    }
+                    if !admin_same && self.while_idle(&[&record.hidden], || Ok(())).is_err() {
+                        continue;
+                    }
+                }
+                let Some(guard) = QuarantineGuard::acquire(&record.hidden) else { continue; };
+                if admin_same {
+                    release_cargo_target_slot(root, id, Some(&record.original));
+                }
+                enqueue_graveyard_ticket(root.to_path_buf(), record, Some(ticket), !admin_same, guard);
+                enqueued += 1;
+            }
         }
         Ok(enqueued)
     }

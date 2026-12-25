@@ -6,8 +6,9 @@ use std::{
     path::{Component, Path, Prefix},
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
@@ -82,6 +83,7 @@ fn is_disposition_ex_unsupported(err: &io::Error) -> bool {
                 | ERROR_NOT_SUPPORTED
                 | ERROR_INVALID_PARAMETER
                 | ERROR_CALL_NOT_IMPLEMENTED
+                | ERROR_INVALID_LEVEL
         )
     )
 }
@@ -281,6 +283,7 @@ mod tests {
             ERROR_NOT_SUPPORTED,
             ERROR_INVALID_PARAMETER,
             ERROR_CALL_NOT_IMPLEMENTED,
+            ERROR_INVALID_LEVEL,
         ] {
             assert!(is_disposition_ex_unsupported(&io::Error::from_raw_os_error(
                 code as i32

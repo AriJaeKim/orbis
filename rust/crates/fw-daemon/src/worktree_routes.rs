@@ -70,10 +70,17 @@ pub(super) fn respond_worktree(
                 input.base_ref.as_deref(),
                 input.repo_path.as_deref().map(std::path::Path::new),
             ) {
-                Ok(worktree) => json_response(
-                    201,
-                    &json!({"schema_version": SCHEMA_VERSION, "worktree": worktree}),
-                ),
+                Ok(worktree) => {
+                    let cargo_target_dir = svc.cargo_target_dir(&worktree.id);
+                    json_response(
+                        201,
+                        &json!({
+                            "schema_version": SCHEMA_VERSION,
+                            "worktree": worktree,
+                            "cargo_target_dir": cargo_target_dir,
+                        }),
+                    )
+                }
                 Err(e) => map_worktree_error(e),
             }
         }

@@ -1,5 +1,129 @@
 use super::*;
 
+pub(super) fn remove_worktree_locked_with_admin(
+    canonical_repo: &Path,
+    canonical_root: &Path,
+    candidate: &Path,
+    worktree_id: &str,
+    force: bool,
+    timeout: Duration,
+    known_admin: Option<PathBuf>,
+) -> Result<WorktreeRemoval, WorktreeError> {
+    use crate::worktrees::cleanup::verify_registration;
+    use crate::worktrees::git::{
+        collect_filter_drivers, git_command, neutralize_filter_drivers, removal_command,
+    };
+    use crate::worktrees::lifecycle::{
+        Directory, check_admin_markers, check_ignored_untracked, entry_present,
+        execute_quarantine_removal, inventory, repo_has_regular_dot_git_dir,
+    };
+    use crate::worktrees::{MAX_COMMAND_STDOUT_BYTES, MAX_REMOVE_WALK_DEPTH, MAX_REMOVE_WALK_ENTRIES};
+
+    let fast_repo = known_admin.is_some() || repo_has_regular_dot_git_dir(canonical_repo);
+    if !fast_repo {
+        verify_repo_root(canonical_repo, timeout)?;
+    }
+
+    let sym_meta = match fs::symlink_metadata(candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(WorktreeError::NotFound(format!("worktree '{worktree_id}' does not exist")));
+        }
+        Err(err) => return Err(WorktreeError::Io(err)),
+    };
+    if is_reparse_or_symlink(&sym_meta) {
+        return Err(WorktreeError::ForbiddenPath(
+            "worktree target is a symlink or reparse point".into(),
+        ));
+    }
+    if !sym_meta.is_dir() {
+        return Err(WorktreeError::InvalidInput("worktree target is not a directory".into()));
+    }
+    let identity = if known_admin.is_some() {
+        Directory::capture_verified(candidate)?
+    } else {
+        Directory::capture(candidate)?
+    };
+    let canonical_target = if known_admin.is_some() {
+        candidate.to_path_buf()
+    } else {
+        fs::canonicalize(candidate)?
+    };
+    verify_direct_child(canonical_root, &canonical_target, worktree_id)?;
+    if canonical_target == canonical_repo {
+        return Err(WorktreeError::ForbiddenPath("refusing to remove primary repository".into()));
+    }
+    let dot_git_meta = match fs::symlink_metadata(canonical_target.join(".git")) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(WorktreeError::NotFound(
+                "target directory is not a linked git worktree".into(),
+            ));
+        }
+        Err(err) => return Err(WorktreeError::Io(err)),
+    };
+    if is_reparse_or_symlink(&dot_git_meta) || !dot_git_meta.is_file() {
+        return Err(WorktreeError::ForbiddenPath(
+            "target directory does not contain a regular linked-worktree .git file".into(),
+        ));
+    }
+
+    let wt_git_dir = match known_admin {
+        Some(dir) => dir,
+        None if fast_repo => {
+            registered_worktree_metadata(canonical_repo, &canonical_target, timeout)?
+        }
+        None => resolve_registered_worktree_git_dir(canonical_repo, &canonical_target, timeout)?,
+    };
+    verify_registration(&canonical_target, &wt_git_dir)?;
+
+    if force {
+        verify_tree_no_reparse_fast(
+            &canonical_target, MAX_REMOVE_WALK_ENTRIES, MAX_REMOVE_WALK_DEPTH, true, Some(16),
+        )?;
+    } else {
+        crate::worktrees::validation::verify_tree_no_reparse_bounded(
+            &canonical_target, MAX_REMOVE_WALK_ENTRIES, MAX_REMOVE_WALK_DEPTH, false,
+        )?;
+    }
+    if entry_present(&canonical_target.join(".gitmodules"))? {
+        return Err(WorktreeError::Conflict("submodule worktree".into()));
+    }
+    let contents = if !force {
+        check_admin_markers(&wt_git_dir)?;
+        let mut drivers = std::collections::BTreeSet::new();
+        collect_filter_drivers(git_command(canonical_repo), &mut drivers, timeout)?;
+        collect_filter_drivers(
+            removal_command(&wt_git_dir, &canonical_target), &mut drivers, timeout,
+        )?;
+        check_ignored_untracked(&wt_git_dir, &canonical_target, timeout)?;
+        let inv = inventory(&canonical_target)?;
+        check_ignored_untracked(&wt_git_dir, &canonical_target, timeout)?;
+        crate::worktrees::git::check_removal_index(
+            &wt_git_dir, &canonical_target, &drivers, timeout,
+        )?;
+        let mut status = removal_command(&wt_git_dir, &canonical_target);
+        neutralize_filter_drivers(&mut status, &drivers);
+        status.args([
+            "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
+        ]);
+        let out = run_git_bounded_with_timeout(
+            status, MAX_COMMAND_STDOUT_BYTES, MAX_STDERR_BYTES, timeout,
+        )?;
+        if !out.status.success() || out.stdout_truncated || !out.stdout.is_empty() {
+            return Err(WorktreeError::Conflict("dirty or unreadable worktree".into()));
+        }
+        verify_registration(&canonical_target, &wt_git_dir)?;
+        Some(inv)
+    } else {
+        None
+    };
+    execute_quarantine_removal(
+        canonical_repo, canonical_root, &canonical_target, worktree_id, wt_git_dir, contents,
+        &identity,
+    )
+}
+
 fn is_valid_git_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64)
         && s.bytes()
@@ -20,6 +144,18 @@ fn resolve_head_fast(git_dir: &Path) -> Option<String> {
             || ref_name.contains('\\')
             || ref_name.bytes().any(|b| b < 0x20 || b == 0x7f)
         {
+            return None;
+        }
+        let is_per_worktree_ref = ref_name.starts_with("refs/worktree/")
+            || ref_name.starts_with("refs/bisect/")
+            || ref_name.starts_with("refs/rewritten/");
+        if is_per_worktree_ref {
+            let loose = git_dir.join(ref_name);
+            if crate::storage::regular_exists_no_follow(&loose).ok()? {
+                let val = crate::storage::read(&loose, 128).ok()?;
+                let sha = std::str::from_utf8(&val).ok()?.trim();
+                return is_valid_git_sha(sha).then(|| sha.to_owned());
+            }
             return None;
         }
         let common_bytes = crate::storage::read(
@@ -126,7 +262,7 @@ impl WorktreeService {
                 "worktree target is not a directory".into(),
             ));
         }
-        let canonical_target = candidate;
+        let canonical_target = fs::canonicalize(&candidate)?;
         verify_direct_child(canonical_root, &canonical_target, worktree_id)?;
 
         let mut found = None;
@@ -144,11 +280,11 @@ impl WorktreeService {
                     && let Ok(em) = fs::symlink_metadata(&direct)
                     && !is_reparse_or_symlink(&em)
                     && em.is_dir()
-                    && direct.join("gitdir").is_file()
+                    && let Ok(canon_direct) = fs::canonicalize(&direct)
+                    && crate::worktrees::cleanup::verify_backlink(&canonical_target, &canon_direct)
+                        .is_ok()
                 {
-                    // `remove_worktree_locked_with_admin` enforces full bidirectional
-                    // `verify_registration(&canonical_target, &direct)` under the lease.
-                    found = Some((repo.clone(), Some(direct)));
+                    found = Some((repo.clone(), Some(canon_direct)));
                     break;
                 }
             }
@@ -173,7 +309,7 @@ impl WorktreeService {
             &canonical_target,
             self.bridge_db.as_deref(),
             || {
-                crate::worktrees::lifecycle::remove_worktree_locked_with_admin(
+                remove_worktree_locked_with_admin(
                     &owner_repo,
                     canonical_root,
                     &canonical_target,
