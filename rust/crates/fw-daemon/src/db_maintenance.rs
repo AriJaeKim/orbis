@@ -112,34 +112,28 @@ pub(crate) fn maintain_with_opener(
     rel_path: &str,
     opener: impl FnOnce(&Path, OpenFlags) -> Result<Connection>,
 ) -> StoreOutcome {
+    let refused = StoreOutcome::Failed { hint: cannot_open_hint() };
+    let failed = |err: rusqlite::Error| StoreOutcome::Failed {
+        hint: crate::user_facing_errors::database_error(&err),
+    };
     let path = state_dir.join(rel_path);
     if crate::storage::verify_dir_no_reparse(state_dir).is_err() {
-        return StoreOutcome::Failed {
-            hint: cannot_open_hint(),
-        };
+        return refused;
     }
     if let Some(parent) = path.parent()
         && parent != state_dir
         && crate::storage::verify_dir_no_reparse(parent).is_err()
     {
-        return StoreOutcome::Failed {
-            hint: cannot_open_hint(),
-        };
+        return refused;
     }
     match crate::storage::regular_exists_no_follow(&path) {
         Ok(false) => return StoreOutcome::SkippedMissing,
         Ok(true) => {}
-        Err(_) => {
-            return StoreOutcome::Failed {
-                hint: cannot_open_hint(),
-            };
-        }
+        Err(_) => return refused,
     }
     for suffix in ["-wal", "-shm", "-journal"] {
         if crate::storage::regular_exists_no_follow(&sidecar_path(&path, suffix)).is_err() {
-            return StoreOutcome::Failed {
-                hint: cannot_open_hint(),
-            };
+            return refused;
         }
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -147,42 +141,26 @@ pub(crate) fn maintain_with_opener(
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let mut conn = match opener(&path, flags) {
         Ok(conn) => conn,
-        Err(err) => {
-            return StoreOutcome::Failed {
-                hint: crate::user_facing_errors::database_error(&err),
-            };
-        }
+        Err(err) => return failed(err),
     };
-    if let Err(err) = conn
+    let checked = conn
         .busy_timeout(MAINTENANCE_BUSY_TIMEOUT)
         .and_then(|()| conn.pragma_update(None, "trusted_schema", "OFF"))
-    {
-        return StoreOutcome::Failed {
-            hint: crate::user_facing_errors::database_error(&err),
-        };
-    }
-    match first_visit_check(&mut conn, &path) {
+        .and_then(|()| first_visit_check(&mut conn, &path));
+    match checked {
         Ok(Health::Damaged) => {
             let probe = conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0));
             let not_a_database = probe.is_err_and(|e| {
                 e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase)
             });
-            return StoreOutcome::Failed {
+            StoreOutcome::Failed {
                 hint: hint_for(if not_a_database { ffi::SQLITE_NOTADB } else { ffi::SQLITE_CORRUPT }),
-            };
+            }
         }
-        Ok(Health::Healthy | Health::Unchecked) => {}
-        Err(err) => {
-            return StoreOutcome::Failed {
-                hint: crate::user_facing_errors::database_error(&err),
-            };
+        Ok(Health::Healthy | Health::Unchecked) => {
+            maintain(&conn).map_or_else(failed, StoreOutcome::Maintained)
         }
-    }
-    match maintain(&conn) {
-        Ok(cp) => StoreOutcome::Maintained(cp),
-        Err(err) => StoreOutcome::Failed {
-            hint: crate::user_facing_errors::database_error(&err),
-        },
+        Err(err) => failed(err),
     }
 }
 
@@ -475,7 +453,7 @@ fn checkpoint(conn: &Connection) -> Result<Checkpoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::storage::tests::TempDir;
 
     fn pragma(conn: &Connection, name: &str) -> i64 {
         conn.pragma_query_value(None, name, |row| row.get(0))
@@ -500,13 +478,24 @@ mod tests {
         .unwrap();
     }
 
+    fn outcome(reports: &[StoreReport], id: &str) -> StoreOutcome {
+        reports.iter().find(|r| r.id == id).unwrap().outcome
+    }
+
+    fn failure_hint(reports: &[StoreReport], id: &str) -> &'static str {
+        match outcome(reports, id) {
+            StoreOutcome::Failed { hint } => hint,
+            other => panic!("{id}: expected a failure, got {other:?}"),
+        }
+    }
+
     fn wal_len(path: &Path) -> u64 {
         std::fs::metadata(sidecar_path(path, "-wal")).unwrap().len()
     }
 
     #[test]
     fn wal_size_decides_how_far_a_pass_escalates() {
-        let dir = crate::storage::tests::TempDir::new("orbis-dbm-tiers");
+        let dir = TempDir::new("orbis-dbm-tiers");
         let run = |name: &str, mib| {
             let path = dir.path().join(name);
             let db = Connection::open(&path).unwrap();
@@ -529,7 +518,7 @@ mod tests {
     /// Sustained writes with a pass between batches, as the ticker does.
     #[test]
     fn repeated_writes_keep_the_wal_file_bounded() {
-        let dir = crate::storage::tests::TempDir::new("orbis-dbm-steady");
+        let dir = TempDir::new("orbis-dbm-steady");
         let path = dir.path().join("steady.sqlite3");
         let db = Connection::open(&path).unwrap();
         for _ in 0..6 {
@@ -542,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_lasting_reader_is_waited_for_only_after_several_passes() {
-        let dir = crate::storage::tests::TempDir::new("orbis-dbm-pinned");
+        let dir = TempDir::new("orbis-dbm-pinned");
         let path = dir.path().join("pinned.sqlite3");
         let db = Connection::open(&path).unwrap();
         db.busy_timeout(Duration::ZERO).unwrap();
@@ -561,7 +550,7 @@ mod tests {
     #[test]
     fn a_blocked_truncate_waits_briefly_and_restores_the_callers_timeout() {
         const CALLER_TIMEOUT: Duration = Duration::from_secs(30);
-        let dir = crate::storage::tests::TempDir::new("orbis-dbm-defer");
+        let dir = TempDir::new("orbis-dbm-defer");
         let path = dir.path().join("defer.sqlite3");
         let db = Connection::open(&path).unwrap();
         db.busy_timeout(CALLER_TIMEOUT).unwrap();
@@ -584,7 +573,7 @@ mod tests {
 
     #[test]
     fn a_pass_shrinks_a_fragmented_file_and_checks_it_within_the_budget() {
-        let dir = crate::storage::tests::TempDir::new("orbis-dbm-reclaim");
+        let dir = TempDir::new("orbis-dbm-reclaim");
         let path = dir.path().join("telemetry.sqlite");
         let db = Connection::open(&path).unwrap();
         coach_sqlite::enable_wal(&db, Duration::ZERO).unwrap();
@@ -600,8 +589,7 @@ mod tests {
         assert!(started.elapsed() < QUICK_CHECK_BUDGET);
 
         let reports = maintain_runtime_stores(dir.path(), None);
-        let telemetry = reports.iter().find(|r| r.id == "telemetry").unwrap();
-        assert!(matches!(telemetry.outcome, StoreOutcome::Maintained(_)));
+        assert!(matches!(outcome(&reports, "telemetry"), StoreOutcome::Maintained(_)));
         assert_eq!(free - pragma(&db, "freelist_count"), RECLAIM_PAGES_PER_PASS);
         assert!(pragma(&db, "page_count") < pages);
         let kept = check.query_row("SELECT x FROM keep", [], |r| r.get::<_, i64>(0));
@@ -610,7 +598,7 @@ mod tests {
 
     #[test]
     fn a_damaged_store_is_reported_and_not_written_to() {
-        let dir = crate::storage::tests::TempDir::new("orbis-dbm-damaged");
+        let dir = TempDir::new("orbis-dbm-damaged");
         let path = dir.path().join("telemetry.sqlite");
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
@@ -626,10 +614,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         for _ in 0..2 {
             let reports = maintain_runtime_stores(dir.path(), None);
-            let telemetry = reports.iter().find(|r| r.id == "telemetry").unwrap();
-            let StoreOutcome::Failed { hint } = telemetry.outcome else {
-                panic!("damage was not reported: {telemetry:?}");
-            };
+            let hint = failure_hint(&reports, "telemetry");
             assert!(hint.contains("SQLITE_CORRUPT"), "unexpected hint: {hint}");
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
@@ -637,8 +622,8 @@ mod tests {
 
     #[test]
     fn runtime_pass_covers_the_index_and_lesson_stores() {
-        let state = crate::storage::tests::TempDir::new("orbis-dbm-state");
-        let fw = crate::storage::tests::TempDir::new("orbis-dbm-fw");
+        let state = TempDir::new("orbis-dbm-state");
+        let fw = TempDir::new("orbis-dbm-fw");
         std::fs::create_dir_all(fw.path().join("index/vectors")).unwrap();
         std::fs::create_dir_all(fw.path().join("lessons")).unwrap();
         for rel in [
@@ -676,11 +661,8 @@ mod tests {
         let freed = before - pragma(&db, "freelist_count");
         assert_eq!(freed, RECLAIM_PAGES_PER_PASS);
         assert_eq!(pragma(&db, "journal_size_limit"), JOURNAL_SIZE_LIMIT_BYTES);
-        assert_eq!(
-            db.query_row("SELECT value FROM keep", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "retained"
-        );
+        let kept = db.query_row("SELECT value FROM keep", [], |r| r.get::<_, String>(0));
+        assert_eq!(kept.unwrap(), "retained");
     }
 
     #[test]
@@ -693,8 +675,8 @@ mod tests {
 
     #[test]
     fn wal_checkpoint_retries_after_reader_releases_snapshot() {
-        let path =
-            std::env::temp_dir().join(format!("orbis-wal-{:x}.sqlite", getrandom::u64().unwrap()));
+        let dir = TempDir::new("orbis-dbm-retry");
+        let path = dir.path().join("retry.sqlite");
         let db = Connection::open(&path).unwrap();
         db.busy_timeout(Duration::ZERO).unwrap();
         db.execute_batch(
@@ -705,30 +687,21 @@ mod tests {
         reader.execute_batch("BEGIN; SELECT * FROM items;").unwrap();
         db.execute("INSERT INTO items VALUES(2)", []).unwrap();
         grow_wal(&db, 18);
-        let wal = path.with_extension("sqlite-wal");
         assert_eq!(maintain(&db).unwrap(), Checkpoint::Busy);
-        assert!(std::fs::metadata(&wal).unwrap().len() > WAL_STEADY_BYTES);
+        assert!(wal_len(&path) > WAL_STEADY_BYTES);
         reader.execute_batch("COMMIT").unwrap();
         assert_eq!(maintain(&db).unwrap(), Checkpoint::Truncated);
-        assert_eq!(std::fs::metadata(wal).unwrap().len(), 0);
+        assert_eq!(wal_len(&path), 0);
         assert_eq!(pragma(&db, "journal_size_limit"), JOURNAL_SIZE_LIMIT_BYTES);
         assert_eq!(pragma(&db, "auto_vacuum"), 0);
-        assert_eq!(
-            reader
-                .query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-        drop(reader);
-        drop(db);
-        std::fs::remove_file(path).unwrap();
+        let rows = reader.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0));
+        assert_eq!(rows.unwrap(), 2);
     }
 
     #[test]
     fn canonical_store_pass_skips_missing_and_checkpoints_existing_wal() {
-        let dir = std::env::temp_dir()
-            .join(format!("orbis-dbm-stores-{:x}", getrandom::u64().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TempDir::new("orbis-dbm-stores");
+        let dir = temp.path();
         let turns_path = dir.join("prompt-turns.sqlite3");
         let db = Connection::open(&turns_path).unwrap();
         db.execute_batch(
@@ -737,44 +710,30 @@ mod tests {
         .unwrap();
         grow_wal(&db, 2);
 
-        let reports = maintain_canonical_stores(&dir);
-        let turns = reports.iter().find(|r| r.id == "prompt_turns").unwrap();
-        assert_eq!(turns.outcome, StoreOutcome::Maintained(Checkpoint::Passive));
+        let reports = maintain_canonical_stores(dir);
+        assert_eq!(outcome(&reports, "prompt_turns"), StoreOutcome::Maintained(Checkpoint::Passive));
         drop(db);
-        let backlog = reports.iter().find(|r| r.id == "backlog").unwrap();
-        assert_eq!(backlog.outcome, StoreOutcome::SkippedMissing);
+        assert_eq!(outcome(&reports, "backlog"), StoreOutcome::SkippedMissing);
         assert!(!dir.join("backlog.sqlite3").exists());
-        let docs = reports.iter().find(|r| r.id == "project_memory").unwrap();
-        assert_eq!(docs.outcome, StoreOutcome::SkippedMissing);
+        assert_eq!(outcome(&reports, "project_memory"), StoreOutcome::SkippedMissing);
         assert!(!dir.join("index").exists());
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn canonical_store_pass_maps_corrupt_file_to_user_facing_hint() {
-        let dir = std::env::temp_dir()
-            .join(format!("orbis-dbm-bad-{:x}", getrandom::u64().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TempDir::new("orbis-dbm-bad");
+        let dir = temp.path();
         std::fs::write(dir.join("backlog.sqlite3"), b"not a valid sqlite database").unwrap();
 
-        let reports = maintain_canonical_stores(&dir);
-        let backlog = reports.iter().find(|r| r.id == "backlog").unwrap();
-        match backlog.outcome {
-            StoreOutcome::Failed { hint } => {
-                assert!(hint.contains("SQLITE_NOTADB"), "unexpected hint: {hint}");
-            }
-            other => panic!("expected Failed(SQLITE_NOTADB), got {other:?}"),
-        }
-
-        std::fs::remove_dir_all(&dir).unwrap();
+        let reports = maintain_canonical_stores(dir);
+        let hint = failure_hint(&reports, "backlog");
+        assert!(hint.contains("SQLITE_NOTADB"), "unexpected hint: {hint}");
     }
 
     #[test]
     fn ticker_respects_interval_and_runs_background_pass() {
-        let dir = std::env::temp_dir()
-            .join(format!("orbis-dbm-tick-{:x}", getrandom::u64().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TempDir::new("orbis-dbm-tick");
+        let dir = temp.path();
         let db_path = dir.join("backlog.sqlite3");
         let db = Connection::open(&db_path).unwrap();
         db.execute_batch(
@@ -783,16 +742,12 @@ mod tests {
         )
         .unwrap();
         grow_wal(&db, 18);
-        let wal = sidecar_path(&db_path, "-wal");
-        assert!(
-            std::fs::metadata(&wal).unwrap().len() > 0,
-            "WAL must be non-empty before background maintenance runs"
-        );
+        assert!(wal_len(&db_path) > 0, "WAL must be non-empty before the pass");
 
-        let future = DbMaintenanceTicker::with_interval(dir.clone(), Duration::from_secs(3600));
+        let future = DbMaintenanceTicker::with_interval(dir.to_owned(), Duration::from_secs(3600));
         assert!(!future.spawn_tick_if_due(()));
 
-        let due = DbMaintenanceTicker::with_interval(dir.clone(), Duration::ZERO);
+        let due = DbMaintenanceTicker::with_interval(dir.to_owned(), Duration::ZERO);
         due.in_flight.store(true, Ordering::Release);
         assert!(!due.spawn_tick_if_due(()), "must not overlap in-flight pass");
         due.in_flight.store(false, Ordering::Release);
@@ -805,16 +760,14 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!due.in_flight.load(Ordering::Acquire));
-        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert_eq!(wal_len(&db_path), 0);
         drop(db);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn canonical_store_pass_fails_closed_on_dangling_parent_and_sidecar_redirects() {
-        let dir = std::env::temp_dir()
-            .join(format!("orbis-dbm-redir-{:x}", getrandom::u64().unwrap()));
+        let temp = TempDir::new("orbis-dbm-redir");
+        let dir = temp.path();
         let target = dir.join("real-target");
         std::fs::create_dir_all(&target).unwrap();
 
@@ -827,38 +780,20 @@ mod tests {
         let _wal_redirect =
             crate::storage::tests::RedirectGuard::new(sidecar_path(&db_path, "-wal"), &target);
 
-        let reports = maintain_canonical_stores(&dir);
-        let docs = reports.iter().find(|r| r.id == "project_memory").unwrap();
-        match docs.outcome {
-            StoreOutcome::Failed { hint } => assert!(hint.contains("SQLITE_CANTOPEN")),
-            other => panic!("dangling index redirect must fail closed, got {other:?}"),
-        }
-        let backlog = reports.iter().find(|r| r.id == "backlog").unwrap();
-        match backlog.outcome {
-            StoreOutcome::Failed { hint } => assert!(hint.contains("SQLITE_CANTOPEN")),
-            other => panic!("redirected -wal sidecar must fail closed, got {other:?}"),
-        }
-
-        drop(_wal_redirect);
-        drop(_dangling_index);
-        std::fs::remove_dir_all(&dir).unwrap();
+        let reports = maintain_canonical_stores(dir);
+        assert!(failure_hint(&reports, "project_memory").contains("SQLITE_CANTOPEN"));
+        assert!(failure_hint(&reports, "backlog").contains("SQLITE_CANTOPEN"));
     }
 
     #[test]
     fn every_canonical_sqlite_store_has_an_owner_dispatcher() {
-        let dir = std::env::temp_dir()
-            .join(format!("orbis-dbm-cov-{:x}", getrandom::u64().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TempDir::new("orbis-dbm-cov");
+        let dir = temp.path();
         for spec in crate::store_registry::active_stores()
             .filter(|s| s.authority == crate::store_registry::Authority::CanonicalSqlite)
         {
-            assert_eq!(
-                dispatch_canonical_store(&dir, spec.id),
-                Some(StoreOutcome::SkippedMissing),
-                "missing maintenance dispatcher for canonical sqlite store {}",
-                spec.id
-            );
+            let found = dispatch_canonical_store(dir, spec.id);
+            assert_eq!(found, Some(StoreOutcome::SkippedMissing), "no dispatcher for {}", spec.id);
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
