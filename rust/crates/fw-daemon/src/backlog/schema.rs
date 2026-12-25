@@ -92,6 +92,7 @@ pub(super) fn receipt_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str
 }
 
 pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
     // The newest receipt kind marks a current table. Older ones lack lease columns too.
     let legacy = || {
         conn.prepare(

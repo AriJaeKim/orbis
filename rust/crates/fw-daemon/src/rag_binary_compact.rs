@@ -242,7 +242,7 @@ impl BinaryCompactStore {
         .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS binary_vectors (
                  id TEXT PRIMARY KEY,
                  project_id TEXT NOT NULL,
@@ -279,6 +279,8 @@ impl BinaryCompactStore {
         let conn = Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
+        conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+            .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         Ok(Some(conn))
     }
 
@@ -459,6 +461,8 @@ impl BinaryCompactStore {
         let src = Connection::open_with_flags(symbols_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         let _ = src.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
+        src.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+            .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         let mut stmt = match src.prepare(
             "SELECT rowid, repo, file, name, kind, COALESCE(start_line, 0),
                     COALESCE(signature, ''), COALESCE(doc_summary, '')

@@ -13,6 +13,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const PROBE: Duration = Duration::from_millis(180);
 const LIMIT: usize = 256 * 1024;
@@ -20,7 +21,11 @@ const LIMIT: usize = 256 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
     port: u16,
-    token: String,
+    #[serde(
+        serialize_with = "serialize_token",
+        deserialize_with = "deserialize_token"
+    )]
+    token: Zeroizing<String>,
     instance: String,
     /// Port of the loopback HTTP v1 API, present only while it is enabled. HTTP
     /// clients send this record's `token` as `Authorization: Bearer <token>`.
@@ -30,6 +35,20 @@ struct Endpoint {
     /// while `phone_pwa` is enabled. Clients send `token` as `Authorization: Bearer <token>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phone_pwa_port: Option<u16>,
+}
+
+/// The pinned `zeroize` build has no serde support.
+fn serialize_token<S: serde::Serializer>(
+    token: &Zeroizing<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(token)
+}
+
+fn deserialize_token<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
 }
 
 pub(crate) struct Api {
@@ -122,7 +141,7 @@ impl Api {
         };
         let endpoint = Endpoint {
             port: listener.local_addr()?.port(),
-            token,
+            token: Zeroizing::new(token),
             instance: nonce()?,
             http_port: http
                 .as_ref()
@@ -326,7 +345,7 @@ pub fn live_status_conditional(
 fn exchange(dir: &Path, extra: serde_json::Map<String, Value>) -> io::Result<(Endpoint, Value)> {
     verify_dir_no_reparse(dir)?;
     let ep: Endpoint = serde_json::from_slice(&read(&dir.join("local-api.json"), 512)?)?;
-    if [&ep.token, &ep.instance]
+    if [ep.token.as_str(), ep.instance.as_str()]
         .iter()
         .any(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -337,7 +356,7 @@ fn exchange(dir: &Path, extra: serde_json::Map<String, Value>) -> io::Result<(En
     stream.set_write_timeout(Some(PROBE))?;
     // Token first; an empty `extra` sends the unchanged v1 request.
     let mut req = serde_json::Map::new();
-    req.insert("status".into(), Value::String(ep.token.clone()));
+    req.insert("status".into(), Value::String(ep.token.to_string()));
     req.extend(extra);
     writeln!(stream, "{}", Value::Object(req))?;
     let response: Value = serde_json::from_slice(&line(&mut stream, LIMIT)?)?;
@@ -352,7 +371,7 @@ pub(crate) fn http_endpoint(dir: &Path) -> io::Result<(u16, String)> {
     let port = ep.http_port.ok_or_else(|| {
         io::Error::new(io::ErrorKind::Unsupported, "the daemon HTTP API is disabled")
     })?;
-    Ok((port, ep.token))
+    Ok((port, ep.token.to_string()))
 }
 
 fn verify_heartbeat(ep: &Endpoint, response: &mut Value) -> io::Result<Value> {
@@ -535,7 +554,7 @@ mod tests {
         let dir = temp_root("fw-api-blocking");
         let api = Api::bind(&dir).unwrap();
         let port = api.endpoint.port;
-        let token = api.endpoint.token.clone();
+        let token = api.endpoint.token.to_string();
         let instance = api.endpoint.instance.clone();
         let status = serde_json::json!({
             "pid": std::process::id(),

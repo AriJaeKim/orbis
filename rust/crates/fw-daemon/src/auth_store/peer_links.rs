@@ -3,6 +3,7 @@ use super::*;
 
 const LINKS: &str = "links.enc";
 const LINKS_KEY: &str = "links.key";
+const LINKS_CONTEXT: &str = "peer-links/links.key";
 
 fn private_read(dir: &Path, file: &str) -> io::Result<Vec<u8>> {
     let path = dir.join(file);
@@ -17,10 +18,8 @@ fn private_read(dir: &Path, file: &str) -> io::Result<Vec<u8>> {
     read(dir, file)
 }
 
-fn key(dir: &Path) -> io::Result<Key> {
-    wrap(&private_read(dir, LINKS_KEY)?, false)?
-        .try_into()
-        .map_err(|_| invalid("invalid link key"))
+fn key(root: &Path, dir: &Path) -> io::Result<Zeroizing<Key>> {
+    unwrap_key(root, LINKS_CONTEXT, &private_read(dir, LINKS_KEY)?)
 }
 
 pub(crate) fn load(root: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -31,7 +30,8 @@ pub(crate) fn load(root: &Path) -> io::Result<Option<Vec<u8>>> {
     }
     let _guard = lock(&dir)?;
     let mut data = private_read(&dir, LINKS)?;
-    Ok(Some(open(&key(&dir)?, &mut data)?.to_vec()))
+    let key = key(root, &dir)?;
+    Ok(Some(open(&key, &mut data)?.to_vec()))
 }
 
 pub(crate) fn save(root: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -41,10 +41,11 @@ pub(crate) fn save(root: &Path, bytes: &[u8]) -> io::Result<()> {
     let _guard = lock(&dir)?;
     let path = dir.join(LINKS_KEY);
     let key = if storage::regular_exists_no_follow(&path)? {
-        key(&dir)?
+        key(root, &dir)?
     } else {
-        let key = random()?;
-        storage::atomic_private(&path, &wrap(&key, true)?)?;
+        let key = Zeroizing::new(random()?);
+        let wrapped = SecretKeyVault::new(root).wrap(LINKS_CONTEXT, &*key)?;
+        storage::atomic_private(&path, &wrapped)?;
         key
     };
     storage::atomic_private(&dir.join(LINKS), &seal(&key, bytes)?)

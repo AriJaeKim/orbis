@@ -95,13 +95,12 @@ pub(super) fn is_route(path: &str) -> bool {
     matches!(path, STATUS | INIT | LOGIN | LOGOUT | RESET | GATE_JS | PAIRING)
 }
 pub(super) fn preflight(head: &Head<'_>) -> Result<usize, Response> {
+    // Before any other rule, so a scoped token always gets the same answer here.
+    super::deny_scoped_credential(head)?;
+
     let expected = if matches!(head.path, STATUS | GATE_JS) { "GET" } else { "POST" };
     if head.method != expected {
-        return Err(super::error_with_allow(
-            405,
-            "method_not_allowed",
-            Some(expected),
-        ));
+        return Err(super::error_with_allow(405, "method_not_allowed", Some(expected)));
     }
     if head.query.is_some() {
         return Err(error(400, "unexpected_query"));

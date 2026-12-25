@@ -69,6 +69,7 @@ mod experiment_routes;
 pub mod http;
 pub mod http_guards;
 pub mod keep_awake;
+mod key_vault;
 pub mod launcher_watch;
 mod ledger;
 mod license;

@@ -607,12 +607,10 @@ fn upsert(
         let mut conn = Connection::open(&path)?;
         conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
         conn.pragma_update(None, "trusted_schema", false)?;
+        conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
         let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
-        conn.pragma_update(
-            None,
-            "max_page_count",
-            MAX_VECTOR_FILE_BYTES as i64 / page_size,
-        )?;
+        let max_pages = MAX_VECTOR_FILE_BYTES as i64 / page_size;
+        conn.pragma_update(None, "max_page_count", max_pages)?;
         let tx = conn.transaction()?;
         // Legacy files are readable but belong to their original indexer. Do not
         // mix model data or replace legacy rows in an unowned database.

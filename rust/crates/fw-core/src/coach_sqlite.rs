@@ -31,7 +31,9 @@ fn open(path: &Path, flags: OpenFlags) -> Result<Connection> {
         }
     }
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;",
+    )?;
     Ok(db)
 }
 

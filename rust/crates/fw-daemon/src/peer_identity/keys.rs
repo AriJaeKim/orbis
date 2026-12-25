@@ -12,7 +12,7 @@
 //! with its active key during the overlap window.
 
 use super::PEER_IDENTITY_DIR;
-use crate::storage;
+use crate::{key_vault::SecretKeyVault, storage};
 use ed25519_dalek::SigningKey;
 use fw_contract::peer_identity::{HostIdentityView, PEER_IDENTITY_SCHEMA_VERSION};
 use fw_core::peer_envelope::{
@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 static PUBLIC_VIEW_CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<HostIdentityView>>>> =
     LazyLock::new(Mutex::default);
@@ -42,6 +42,8 @@ const HOST_KEY_FILE: &str = "host_key.json";
 const HOST_KEY_LOCK: &str = "host_key.json.lock";
 const HOST_KEY_LIMIT_BYTES: usize = 8 * 1024;
 const KEY_GENERATION_ATTEMPTS: usize = 4;
+/// `seed_hex` starts with this when it holds a hex vault envelope instead of a plain seed.
+const WRAPPED_SEED_PREFIX: &str = "wrapped:";
 
 /// RAII wrapper that zeroizes a `Vec<u8>` buffer (including spare capacity) on drop.
 struct SecretBuf(Vec<u8>);
@@ -254,15 +256,42 @@ fn generate_fresh_seed() -> Result<(SecretSeed, [u8; 32], String), KeyStoreError
     Err(KeyStoreError::Envelope(PeerEnvelopeError::InvalidPublicKey))
 }
 
+/// Binds a wrapped seed to its own key record.
+fn seed_context(key_id: &str) -> String {
+    format!("{PEER_IDENTITY_DIR}/{HOST_KEY_FILE}#{key_id}")
+}
+
+fn wrap_seed(root: &Path, key_id: &str, seed: &SecretSeed) -> Result<String, KeyStoreError> {
+    let wrapped = SecretKeyVault::new(root).wrap(&seed_context(key_id), &seed.0)?;
+    Ok(format!("{WRAPPED_SEED_PREFIX}{}", encode_hex(&wrapped)))
+}
+
+/// Read a wrapped seed, or the plain hex seed written by older builds.
+fn read_seed(root: &Path, key_id: &str, stored: &str) -> Result<SecretSeed, KeyStoreError> {
+    let corrupt = || KeyStoreError::CorruptKeyStore("invalid seed hex".into());
+    let Some(wrapped) = stored.strip_prefix(WRAPPED_SEED_PREFIX) else {
+        return decode_hex_exact::<32>(stored)
+            .map(SecretSeed)
+            .map_err(|_| corrupt());
+    };
+    let wrapped = hex::decode(wrapped).map_err(|_| corrupt())?;
+    let bytes: Zeroizing<Vec<u8>> =
+        SecretKeyVault::new(root).decrypt(&seed_context(key_id), &wrapped)?;
+    let mut seed = SecretSeed([0; 32]);
+    if bytes.len() != seed.0.len() {
+        return Err(corrupt());
+    }
+    seed.0.copy_from_slice(&bytes);
+    Ok(seed)
+}
+
 fn decode_seed_and_verify(
+    root: &Path,
     seed_hex: &str,
     public_key_hex: &str,
     key_id: &str,
 ) -> Result<(SecretSeed, [u8; 32]), KeyStoreError> {
-    let seed = SecretSeed(
-        decode_hex_exact::<32>(seed_hex)
-            .map_err(|_| KeyStoreError::CorruptKeyStore("invalid seed hex".into()))?,
-    );
+    let seed = read_seed(root, key_id, seed_hex)?;
     let expected_pub: [u8; 32] = decode_hex_exact(public_key_hex)
         .map_err(|_| KeyStoreError::CorruptKeyStore("invalid public key hex".into()))?;
     let derived_pub = SigningKey::from_bytes(&seed.0).verifying_key().to_bytes();
@@ -296,12 +325,16 @@ fn load_locked(root: &Path) -> Result<Option<HostSigningKey>, KeyStoreError> {
     if !valid_peer_id(&stored.peer_id) {
         return Err(KeyStoreError::CorruptKeyStore("invalid peer_id".into()));
     }
-    let (seed, derived_pub) =
-        decode_seed_and_verify(&stored.seed_hex, &stored.public_key_hex, &stored.key_id)?;
+    let (seed, derived_pub) = decode_seed_and_verify(
+        root,
+        &stored.seed_hex,
+        &stored.public_key_hex,
+        &stored.key_id,
+    )?;
     let staged = match stored.staged_key.as_ref() {
         Some(s) => {
             let (s_seed, s_pub) =
-                decode_seed_and_verify(&s.seed_hex, &s.public_key_hex, &s.key_id)?;
+                decode_seed_and_verify(root, &s.seed_hex, &s.public_key_hex, &s.key_id)?;
             Some(StagedKeyMaterial {
                 key_id: s.key_id.clone(),
                 seed: s_seed,
@@ -323,20 +356,24 @@ fn load_locked(root: &Path) -> Result<Option<HostSigningKey>, KeyStoreError> {
 }
 
 fn save_locked(root: &Path, key: &HostSigningKey) -> Result<(), KeyStoreError> {
+    let staged_key = match key.staged.as_ref() {
+        Some(s) => Some(StoredStagedKey {
+            key_id: s.key_id.clone(),
+            seed_hex: wrap_seed(root, &s.key_id, &s.seed)?,
+            public_key_hex: encode_hex(&s.public_key),
+            staged_at_secs: s.staged_at_secs,
+        }),
+        None => None,
+    };
     let stored = StoredHostKey {
         schema_version: PEER_IDENTITY_SCHEMA_VERSION,
         peer_id: key.peer_id.clone(),
         key_id: key.key_id.clone(),
-        seed_hex: encode_hex(&key.seed.0),
+        seed_hex: wrap_seed(root, &key.key_id, &key.seed)?,
         public_key_hex: encode_hex(&key.public_key),
         created_at_secs: key.created_at_secs,
         rotated_at_secs: key.rotated_at_secs,
-        staged_key: key.staged.as_ref().map(|s| StoredStagedKey {
-            key_id: s.key_id.clone(),
-            seed_hex: encode_hex(&s.seed.0),
-            public_key_hex: encode_hex(&s.public_key),
-            staged_at_secs: s.staged_at_secs,
-        }),
+        staged_key,
     };
     let mut bytes = SecretBuf(Vec::with_capacity(HOST_KEY_LIMIT_BYTES));
     serde_json::to_writer_pretty(&mut bytes.0, &stored).map_err(io::Error::other)?;
@@ -552,5 +589,82 @@ impl HostKeyStore {
             .entry(root.to_path_buf())
             .or_insert_with(|| loaded)
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER_ID: &str = "alpha-pc";
+
+    fn temp_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("fw-host-key-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn stored(root: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(key_path(root)).unwrap()).unwrap()
+    }
+
+    fn store(root: &Path, value: &serde_json::Value) {
+        storage::atomic_private(&key_path(root), &serde_json::to_vec(value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn active_and_staged_seeds_are_wrapped_on_disk() {
+        let root = temp_root();
+        let key = HostKeyStore::load_or_create(&root, PEER_ID, 1).unwrap();
+        HostKeyStore::stage_rotation(&root, PEER_ID, 2).unwrap();
+        let loaded = load_locked(&root).unwrap().unwrap();
+        assert_eq!(loaded.seed.0, key.seed.0);
+        let text = std::fs::read_to_string(key_path(&root)).unwrap();
+        for seed in [&loaded.seed, &loaded.staged.as_ref().unwrap().seed] {
+            assert!(!text.contains(&encode_hex(&seed.0)));
+        }
+        let value = stored(&root);
+        for seed in [&value["seed_hex"], &value["staged_key"]["seed_hex"]] {
+            assert!(seed.as_str().unwrap().starts_with(WRAPPED_SEED_PREFIX));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plain_seed_from_an_older_build_loads_and_is_wrapped_on_the_next_write() {
+        let root = temp_root();
+        let key = HostKeyStore::load_or_create(&root, PEER_ID, 1).unwrap();
+        let mut value = stored(&root);
+        value["seed_hex"] = encode_hex(&key.seed.0).into();
+        store(&root, &value);
+        let loaded = HostKeyStore::load_or_create(&root, PEER_ID, 2).unwrap();
+        assert_eq!(loaded.public_key, key.public_key);
+        assert_eq!(stored(&root)["seed_hex"], value["seed_hex"]);
+        HostKeyStore::stage_rotation(&root, PEER_ID, 3).unwrap();
+        let wrapped = stored(&root)["seed_hex"].as_str().unwrap().to_owned();
+        assert!(wrapped.starts_with(WRAPPED_SEED_PREFIX));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changed_or_swapped_seed_envelopes_are_rejected() {
+        let root = temp_root();
+        HostKeyStore::load_or_create(&root, PEER_ID, 1).unwrap();
+        HostKeyStore::stage_rotation(&root, PEER_ID, 2).unwrap();
+        let good = stored(&root);
+        let mut changed = good.clone();
+        let mut seed = good["seed_hex"].as_str().unwrap().to_owned();
+        let last = if seed.pop() == Some('0') { '1' } else { '0' };
+        seed.push(last);
+        changed["seed_hex"] = seed.into();
+        let mut swapped = good.clone();
+        swapped["seed_hex"] = good["staged_key"]["seed_hex"].clone();
+        for bad in [changed, swapped] {
+            store(&root, &bad);
+            assert!(load_locked(&root).is_err());
+        }
+        store(&root, &good);
+        assert!(load_locked(&root).unwrap().is_some());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

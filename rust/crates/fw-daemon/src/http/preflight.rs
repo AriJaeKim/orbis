@@ -1,6 +1,87 @@
 //! HTTP preflight (extracted from `http.rs`).
 
 use super::*;
+use fw_contract::capabilities::{INSUFFICIENT_SCOPE, SCOPED_TOKEN_PREFIX, TokenScope};
+
+fn scoped_credential<'a>(head: &Head<'a>) -> Option<&'a str> {
+    pairing_routes::bearer_credential(head.authorization)
+        .filter(|credential| credential.starts_with(SCOPED_TOKEN_PREFIX))
+}
+
+/// `/v1/auth/*` never accepts a scoped token, whatever it holds: signing in and creating the
+/// login need the person or the primary bearer.
+pub(super) fn deny_scoped_credential(head: &Head<'_>) -> Result<(), Response> {
+    scoped_credential(head).map_or(Ok(()), |_| Err(error(403, INSUFFICIENT_SCOPE)))
+}
+
+/// The scopes that open a route; any one is enough. Routes not listed need `admin:control`, so
+/// a new route starts closed. An empty list means only the primary bearer works.
+fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
+    use TokenScope::{AdminControl, AdminDeploy, AdminEstop, HookIngest, McpTool, UiRead, WorkerDelegate};
+    let read = matches!(method, "GET" | "HEAD");
+    match res {
+        Resource::Estop => &[AdminEstop],
+        Resource::UpdaterStatus | Resource::UpdaterCheck | Resource::UpdaterRemove
+        | Resource::UpdaterRestore | Resource::UpdaterRestart(_) => &[AdminDeploy],
+        // These handlers check the primary bearer again themselves.
+        Resource::Reviews | Resource::EventsStream | Resource::HarnessPrompt => &[],
+        Resource::RagProbe | Resource::RagThreadsSearch => &[McpTool, HookIngest],
+        // Each of these can start, stop or place agent work.
+        Resource::Delegates | Resource::Delegate(_) | Resource::DelegateCancel(_)
+        | Resource::DelegateLogs(_) | Resource::DispatchT3 | Resource::WebPrompt
+        | Resource::ThreadInterrupt(_) => &[WorkerDelegate],
+        Resource::Threads | Resource::Schedules | Resource::Schedule(_)
+        | Resource::Worktrees | Resource::Worktree(_) if !read => &[WorkerDelegate],
+        Resource::DispatchEvaluate | Resource::BacklogLease => &[McpTool, WorkerDelegate],
+        Resource::Backlog | Resource::BacklogSummary | Resource::Pacing | Resource::Projects
+        | Resource::Providers | Resource::Status | Resource::UiTheme if read => &[UiRead, McpTool],
+        Resource::Capabilities | Resource::DashboardSnapshot | Resource::Doctor
+        | Resource::HooksHealth | Resource::Live | Resource::LocalMedia | Resource::Ready
+        | Resource::RegressionSummary | Resource::T3Attachment(_) | Resource::T3Quota
+        | Resource::TelemetryResources | Resource::TokenEconomics if read => &[UiRead],
+        Resource::ProviderAuth | Resource::RagEngine | Resource::Schedules | Resource::Schedule(_)
+        | Resource::Thread(_) | Resource::Threads | Resource::ThreadTail(_)
+        | Resource::Worktrees if read => &[McpTool],
+        Resource::Devices | Resource::DeviceAction(_) | Resource::DeviceScreenshot(_)
+        | Resource::Messages | Resource::MessageAck(_)
+        | Resource::PreviewFetch | Resource::PreviewHtmlValidate | Resource::PreviewOpen
+        | Resource::PreviewScreenshot | Resource::PreviewSnapshot | Resource::PreviewStatus
+        | Resource::PrCiLogs(_) | Resource::PrCiRerun(_) | Resource::PrLinkCreate
+        | Resource::PrUnlink(_) | Resource::PrUnwatch(_) | Resource::PrWatchCreate
+        | Resource::PrWatches
+        | Resource::ProjectMemories(_) | Resource::ProjectMemory(..) | Resource::ProjectRules(_)
+        | Resource::RagDocument | Resource::ScheduleNotepad(_) | Resource::SecretsRequest
+        | Resource::UiTheme => &[McpTool],
+        _ => &[AdminControl],
+    }
+}
+
+/// True when a scoped token opens this request. An invalid or expired one gets 401 and one
+/// without a matching scope gets 403. Every other credential returns false, and the primary
+/// bearer and cookie rules decide.
+fn scoped_grant(
+    head: &Head<'_>,
+    token: Option<&BearerToken>,
+    res: Resource<'_>,
+) -> Result<bool, Response> {
+    let (Some(token), Some(credential)) = (token, scoped_credential(head)) else {
+        return Ok(false);
+    };
+    if is_auth_exempt(res) || token.matches(credential) {
+        return Ok(false);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |elapsed| elapsed.as_secs());
+    let scopes = token
+        .verify_scoped(credential, now)
+        .ok_or_else(|| error(401, "unauthorized"))?;
+    if scopes.allows_any(accepted_scopes(res, head.method)) {
+        Ok(true)
+    } else {
+        Err(error(403, INSUFFICIENT_SCOPE))
+    }
+}
 
 /// Resources reachable without API bearer, browser cookie, or peer authentication.
 pub(super) fn is_auth_exempt(res: Resource<'_>) -> bool {
@@ -55,6 +136,7 @@ pub(super) fn preflight_head<'a>(
     {
         return Err(error(403, "local_session_required"));
     }
+    let scoped = scoped_grant(head, token, res)?;
     // Configuration and control routes require the private local API bearer even when
     // this listener also accepts browser cookies. Selected dashboard GETs are allowed
     // over authenticated browser sessions; writes remain strictly bearer-only.
@@ -77,12 +159,14 @@ pub(super) fn preflight_head<'a>(
     // Only signed-in, non-worker console sessions can use cookie auth here.
     // The general cookie and mutation Origin checks below still apply.
     let mailbox_bearer = mailbox && !(web_host_cookie_auth && prompt_routes::user_input(head, token));
-    if (bearer_only || mailbox_bearer) && !token.is_some_and(|token| token.authorizes(head.authorization)) {
+    if !scoped && (bearer_only || mailbox_bearer) && !token.is_some_and(|token| token.authorizes(head.authorization)) {
         return Err(error(401, "unauthorized"));
     }
     // Authentication precedes method and body handling so an unauthenticated
     // client cannot force body buffering or probe protected routes.
-    if matches!(
+    if scoped {
+        // The signature, lifetime and scope were checked above.
+    } else if matches!(
         res,
         Resource::FilePolicy | Resource::FileCheck | Resource::FileSession | Resource::AgentRules
     ) {
@@ -414,6 +498,99 @@ mod tests {
                 let denied = preflight_head(&head, Some(token), false, false, true, false).err().unwrap();
                 assert_eq!(denied.status, status, "{route}");
             }
+        }
+    }
+
+    /// Status and error code of one request, or `(200, "")` when preflight lets it through.
+    fn send(token: Option<&BearerToken>, method: &str, path: &str, credential: &str) -> (u16, String) {
+        let raw = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {credential}\r\nContent-Length: 0\r\n\r\n");
+        let head = parse_head(raw.as_bytes()).unwrap();
+        let result = if auth::is_route(head.path) {
+            auth::preflight(&head).map(|_| ())
+        } else {
+            preflight_head(&head, token, false, false, true, false).map(|_| ())
+        };
+        result.map_or_else(
+            |denied| {
+                let body: Value = serde_json::from_slice(&denied.body).unwrap();
+                (denied.status, body["error"]["code"].as_str().unwrap().to_owned())
+            },
+            |()| (200, String::new()),
+        )
+    }
+
+    fn mint(token: &BearerToken, scopes: &[TokenScope]) -> String {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        token.mint_scoped(scopes, 60, now).unwrap().to_string()
+    }
+
+    #[test]
+    fn worker_and_tool_tokens_cannot_reach_control_routes() {
+        let token = BearerToken::new(TOK).unwrap();
+        let denied = (403, INSUFFICIENT_SCOPE.to_owned());
+        for scopes in [&[TokenScope::McpTool][..], &[TokenScope::WorkerDelegate], &[TokenScope::McpTool, TokenScope::WorkerDelegate]] {
+            let credential = mint(&token, scopes);
+            for (method, path) in [
+                ("GET", "/v1/estop"), ("POST", "/v1/estop"), ("DELETE", "/v1/estop"),
+                ("GET", "/v1/auth/status"), ("POST", "/v1/auth/init"), ("POST", "/v1/auth/login"),
+                ("POST", "/v1/auth/logout"), ("POST", "/v1/auth/reset"), ("POST", "/v1/peers/pairing-code"),
+                ("POST", "/v1/mcp/servers"), ("PATCH", "/v1/mcp/servers/docs"), ("DELETE", "/v1/mcp/servers/docs"),
+                ("GET", "/v1/packs"), ("POST", "/v1/packs"), ("DELETE", "/v1/packs/one"),
+                ("POST", "/v1/updater/check"), ("POST", "/v1/toggles"), ("POST", "/v1/providers/ingest"),
+            ] {
+                assert_eq!(send(Some(&token), method, path, &credential), denied, "{scopes:?} {method} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_scope_opens_its_own_routes_only() {
+        use TokenScope::{AdminControl, AdminDeploy, AdminEstop, HookIngest, McpTool, UiRead, WorkerDelegate};
+        let token = BearerToken::new(TOK).unwrap();
+        for (method, path, accepted) in [
+            ("GET", "/v1/status", &[UiRead, McpTool][..]),
+            ("GET", "/v1/dashboard/snapshot", &[UiRead]),
+            ("GET", "/v1/threads", &[McpTool]),
+            ("POST", "/v1/threads", &[WorkerDelegate]),
+            ("POST", "/v1/delegates", &[WorkerDelegate]),
+            ("POST", "/v1/prompt", &[WorkerDelegate]),
+            ("POST", "/v1/messages", &[McpTool]),
+            ("POST", "/v1/dispatch/evaluate", &[McpTool, WorkerDelegate]),
+            ("GET", "/v1/rag/probe", &[McpTool, HookIngest]),
+            ("GET", "/v1/packs", &[AdminControl]),
+            ("GET", "/v1/mcp", &[AdminControl]),
+            ("GET", "/v1/file-policy", &[AdminControl]),
+            ("POST", "/v1/estop", &[AdminEstop]),
+            ("POST", "/v1/updater/check", &[AdminDeploy]),
+            ("POST", "/v1/reviews", &[]),
+        ] {
+            for scope in TokenScope::ALL {
+                let expected = if accepted.contains(&scope) {
+                    (200, String::new())
+                } else {
+                    (403, INSUFFICIENT_SCOPE.to_owned())
+                };
+                assert_eq!(send(Some(&token), method, path, &mint(&token, &[scope])), expected, "{scope:?} {method} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_tokens_keep_method_rules_and_fail_closed() {
+        let token = BearerToken::new(TOK).unwrap();
+        let good = mint(&token, &[TokenScope::UiRead]);
+        assert_eq!(send(Some(&token), "GET", "/v1/doctor", &good).0, 200);
+        assert_eq!(send(Some(&token), "POST", "/v1/rag/probe", &mint(&token, &[TokenScope::HookIngest])).0, 405);
+        let foreign = mint(&BearerToken::new(&"b".repeat(MIN_TOKEN_LEN)).unwrap(), &TokenScope::ALL);
+        let expired = token.mint_scoped(&TokenScope::ALL, 60, 1_000).unwrap();
+        for bad in [foreign.as_str(), expired.as_str(), &good[..good.len() - 2], SCOPED_TOKEN_PREFIX] {
+            assert_eq!(send(Some(&token), "GET", "/v1/status", bad), (401, "unauthorized".into()));
+            assert_eq!(send(Some(&token), "GET", "/v1/health", bad).0, 200, "health needs no credential");
+        }
+        assert_eq!(send(None, "GET", "/v1/doctor", &good).0, 401, "no daemon token to verify with");
+        // The primary bearer keeps full access.
+        for (method, path) in [("POST", "/v1/estop"), ("GET", "/v1/packs"), ("POST", "/v1/mcp/servers"), ("GET", "/v1/auth/status"), ("POST", "/v1/reviews")] {
+            assert_eq!(send(Some(&token), method, path, TOK).0, 200, "{method} {path}");
         }
     }
 

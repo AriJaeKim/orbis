@@ -129,6 +129,7 @@ impl Store {
         let db = Connection::open_with_flags(&self.0, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.busy_timeout(Duration::from_millis(rag_sqlite::SQLITE_BUSY_TIMEOUT_MS))?;
         db.pragma_update(None, "trusted_schema", false)?;
+        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
         // Imported index triggers must never copy private rows into general RAG.
         db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
@@ -402,4 +403,49 @@ pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome 
     crate::db_maintenance::maintain_with_opener(dir, "index/docs.sqlite3", |path, flags| {
         Connection::open_with_flags(path, flags)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleted_memory_leaves_no_bytes_on_disk() {
+        const CANARY: &str = "canary-project-memory-7be2a9";
+        let dir = std::env::temp_dir().join(format!("fw-memory-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir);
+        let copies = || -> usize {
+            ["", "-wal", "-journal"]
+                .iter()
+                .filter_map(|suffix| {
+                    std::fs::read(dir.join("index").join(format!("{DATABASE}{suffix}"))).ok()
+                })
+                .map(|bytes| {
+                    bytes
+                        .windows(CANARY.len())
+                        .filter(|window| *window == CANARY.as_bytes())
+                        .count()
+                })
+                .sum()
+        };
+        let memory = store
+            .create(
+                "a",
+                CreateProjectMemory {
+                    key: "compile".into(),
+                    category: "build".into(),
+                    content: format!("{CANARY} {}", "x".repeat(3000)),
+                    evidence_ref: None,
+                    commit_sha: None,
+                    pinned: false,
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(copies(), 1);
+        store.delete("a", &memory.id).unwrap();
+        assert_eq!(copies(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
