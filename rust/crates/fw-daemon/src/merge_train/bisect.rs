@@ -122,13 +122,27 @@ where
         Ok(Culprit { index: low, detail })
     }
 
-    /// Which `earlier` slices `suspect` clashes with, or `None` when it also fails alone.
+    /// Which `earlier` slices `suspect` clashes with. `None` unless `suspect` is known to merge
+    /// and pass alone, which includes having no checks left to find out.
     fn interference(
         &mut self,
         earlier: &[Step],
         suspect: &TrainSlice,
     ) -> Result<Option<String>, MergeTrainError> {
-        if self.first_failing(&[vec![]], suspect)?.is_some() {
+        if self.ddmin_checks_left == 0 {
+            return Ok(None);
+        }
+        self.ddmin_checks_left -= 1;
+        let mut dropped = Vec::new();
+        let alone = extend_chain(
+            self.repo_path,
+            self.base_sha,
+            Vec::new(),
+            std::slice::from_ref(suspect),
+            self.git,
+            &mut dropped,
+        )?;
+        if !dropped.is_empty() || self.run_one(&alone)?.is_err() {
             return Ok(None);
         }
         let all: Vec<TrainSlice> = earlier.iter().map(|step| step.slice.clone()).collect();
@@ -229,7 +243,93 @@ fn ddmin<T: Clone, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::convert::Infallible;
+    use crate::merge_train::{MergeTreeOutcome, TouchedPath};
+    use std::{
+        convert::Infallible,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    const BASE: &str = "0000000000000000000000000000000000000000";
+
+    /// Merges everything, except that nothing merges onto the base when `base_conflicts`.
+    #[derive(Default)]
+    struct FakeGit {
+        base_conflicts: bool,
+        commits: AtomicU32,
+    }
+
+    impl GitMergeTreeOps for FakeGit {
+        fn merge_tree(
+            &self,
+            _: &Path,
+            left: &str,
+            right: &str,
+            _: Option<&str>,
+        ) -> Result<MergeTreeOutcome, MergeTrainError> {
+            Ok(if self.base_conflicts && left == BASE {
+                MergeTreeOutcome::Conflict { detail: "clash".into() }
+            } else {
+                MergeTreeOutcome::Clean { tree_oid: right.to_owned() }
+            })
+        }
+
+        fn commit_tree(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &[&str],
+            _: &str,
+        ) -> Result<String, MergeTrainError> {
+            Ok(format!("{:040x}", self.commits.fetch_add(1, Ordering::Relaxed) + 1))
+        }
+
+        fn touched_paths(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<Vec<TouchedPath>>, MergeTrainError> {
+            Ok(None)
+        }
+    }
+
+    /// The interference report for PR 3 after PRs 1 and 2, and the checks it ran. The check
+    /// fails when PRs 1 and 3 are together.
+    fn interference_of_pr_3(git: &FakeGit, checks_left: u32) -> (Option<String>, u32) {
+        let slice = |pr_number: u64| TrainSlice {
+            pr_number,
+            pr_url: format!("https://github.com/example/orbis/pull/{pr_number}"),
+            head_sha: format!("{pr_number:040x}"),
+            title: String::new(),
+            priority: 0,
+        };
+        let (repo, first) = (Path::new("."), "f".repeat(40));
+        let earlier =
+            extend_chain(repo, &first, Vec::new(), &[slice(1), slice(2)], git, &mut Vec::new())
+                .unwrap();
+        let check = |_: &str, slices: &[TrainSlice]| {
+            let has = |pr| slices.iter().any(|slice| slice.pr_number == pr);
+            if has(1) && has(3) { Err(CheckFailure::Failed("clash".into())) } else { Ok(()) }
+        };
+        let mut checker = Checker::new(repo, BASE, git, &check);
+        checker.ddmin_checks_left = checks_left;
+        let report = checker.interference(&earlier, &slice(3)).unwrap();
+        (report, checker.checks_run)
+    }
+
+    #[test]
+    fn interference_is_reported_only_when_the_suspect_is_known_to_pass_alone() {
+        let git = FakeGit::default();
+        let (report, _) = interference_of_pr_3(&git, MAX_DDMIN_CHECKS);
+        assert_eq!(report.as_deref(), Some("passes alone, fails together with #1"));
+        assert_eq!(interference_of_pr_3(&git, 0), (None, 0), "no checks left");
+        let conflicting = FakeGit { base_conflicts: true, ..FakeGit::default() };
+        assert_eq!(
+            interference_of_pr_3(&conflicting, MAX_DDMIN_CHECKS),
+            (None, 0),
+            "the suspect does not merge alone"
+        );
+    }
 
     #[test]
     fn cut_points_stay_strictly_inside_and_cover_small_ranges() {

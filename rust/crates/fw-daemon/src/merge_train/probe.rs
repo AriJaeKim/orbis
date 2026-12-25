@@ -51,17 +51,22 @@ fn is_ancestor(dir: &str, path: &str) -> bool {
 ///
 /// `None` means the path list is unknown, which always needs a probe. Paths only a generator
 /// writes are skipped here: the cumulative merge resolves them and reports the regeneration.
+/// A deleted one is kept on both sides, because a delete against an edit is a real conflict.
 /// A delete on one side with an add on the other is probed because `git` may read the
 /// deletes as a directory rename and move the added file.
 pub(super) fn needs_probe(a: Option<&[TouchedPath]>, b: Option<&[TouchedPath]>) -> bool {
     let (Some(a), Some(b)) = (a, b) else {
         return true;
     };
-    let source = |side: &[TouchedPath]| -> Vec<TouchedPath> {
-        side.iter().filter(|t| !is_generated(&t.path)).cloned().collect()
-    };
-    let (a, b) = (source(a), source(b));
-    let has = |side: &[TouchedPath], kind| side.iter().any(|t| t.kind == kind);
+    fn relevant<'a>(side: &'a [TouchedPath], other: &[TouchedPath]) -> Vec<&'a TouchedPath> {
+        let deleted = |t: &TouchedPath| {
+            t.kind == TouchKind::Deleted
+                || other.iter().any(|o| o.kind == TouchKind::Deleted && o.path == t.path)
+        };
+        side.iter().filter(|t| !is_generated(&t.path) || deleted(t)).collect()
+    }
+    let (a, b) = (relevant(a, b), relevant(b, a));
+    let has = |side: &[&TouchedPath], kind| side.iter().any(|t| t.kind == kind);
     if (has(&a, TouchKind::Deleted) && has(&b, TouchKind::Added))
         || (has(&b, TouchKind::Deleted) && has(&a, TouchKind::Added))
     {
@@ -159,6 +164,8 @@ mod tests {
             // `old/` may have been renamed to `new/` while the other side adds to `old/`.
             (vec![("old/x", Deleted), ("new/x", Added)], vec![("old/y", Added)], true),
             (vec![("docs/ARCHITECTURE_MAP.md", Changed)], vec![("docs/ARCHITECTURE_MAP.md", Changed)], false),
+            (vec![("docs/ARCHITECTURE_MAP.md", Deleted)], vec![("docs/ARCHITECTURE_MAP.md", Changed)], true),
+            (vec![("docs/ARCHITECTURE_MAP.md", Deleted)], vec![("a.rs", Changed)], false),
             (
                 vec![("docs/ARCHITECTURE_MAP.md", Changed), ("a.rs", Changed)],
                 vec![("docs/ARCHITECTURE_MAP.md", Changed), ("a.rs", Changed)],

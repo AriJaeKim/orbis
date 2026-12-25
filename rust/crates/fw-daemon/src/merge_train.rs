@@ -43,7 +43,10 @@ const MAX_CONFLICT_DETAIL_CHARS: usize = 240;
 /// Exit code of `git diff-tree --check` when it found a problem.
 const DIFF_CHECK_FOUND_EXIT: i32 = 2;
 /// `--check` also reports whitespace, which would drop PRs over CRLF or trailing spaces.
-const WHITESPACE_RULES_OFF: &str = "core.whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof";
+const WHITESPACE_RULES_OFF: &str = "core.whitespace=-blank-at-eol,-blank-at-eof,\
+    -space-before-tab,-indent-with-non-tab,-tab-in-indent";
+/// An empty global config, so personal Git settings cannot change a result.
+const NO_GLOBAL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 /// Git's own wording, stable because the child runs with `LC_ALL=C`.
 const MARKER_FOUND: &str = "leftover conflict marker";
 
@@ -155,6 +158,7 @@ impl SystemGitMergeTree {
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", NO_GLOBAL_CONFIG)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_AUTHOR_NAME", "orbis-merge-train")
@@ -230,11 +234,12 @@ impl SystemGitMergeTree {
         drop(child);
         let _ = h_out.join();
         let _ = h_err.join();
+        // Output that could not be read counts as cut off, never as complete.
         let (out_bytes, stdout_truncated) = rx_out
             .try_recv()
             .ok()
             .and_then(Result::ok)
-            .unwrap_or_default();
+            .unwrap_or_else(|| (Vec::new(), true));
         let (err_bytes, _) = rx_err
             .try_recv()
             .ok()
@@ -249,7 +254,8 @@ impl SystemGitMergeTree {
     }
 
     /// The first conflict marker `commit` adds on top of `base`, as `path:line: ...`.
-    /// Whitespace problems, which `git diff-tree --check` also lists, are not reported.
+    /// Whitespace problems, which `git diff-tree --check` also lists, are not reported. If
+    /// they fill the output before a marker shows up, the answer is an error, not "clean".
     pub(crate) fn conflict_markers(
         &self,
         repo_path: &Path,
@@ -266,7 +272,11 @@ impl SystemGitMergeTree {
         match out.code {
             Some(0) => Ok(None),
             Some(DIFF_CHECK_FOUND_EXIT) => {
-                Ok(out.stdout.lines().find(|line| line.contains(MARKER_FOUND)).map(str::to_owned))
+                let marker = out.stdout.lines().find(|line| line.contains(MARKER_FOUND));
+                if marker.is_none() && out.stdout_truncated {
+                    return Err(MergeTrainError::GitFailed("diff_tree_output_truncated".into()));
+                }
+                Ok(marker.map(str::to_owned))
             }
             other => Err(unexpected_exit("diff_tree", other, &out.stdout, &out.stderr)),
         }
@@ -719,7 +729,8 @@ mod safety_invariant_tests {
                 assert!(
                     !lower.contains("command::new(\"gh")
                         && !lower.contains("command::new(\"python")
-                        && !lower.contains("child_env::command(\"gh"),
+                        && !lower.contains("child_env::command(\"gh")
+                        && !lower.contains("child_env::command(\"python"),
                     "forbidden subprocess spawn in {}:{line_no}: {line}",
                     path.display(),
                 );

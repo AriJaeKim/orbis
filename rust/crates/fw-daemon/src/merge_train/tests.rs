@@ -181,18 +181,23 @@ fn a_conflict_outside_generated_files_still_drops_the_slice() {
     assert!(mixed.regenerate.is_empty(), "the dropped slice needs no regeneration");
 
     // Deleting a generated file against an edit has no text to keep, so it stays a conflict.
+    // The delete clashes with both edits and goes last, although it has the best priority.
     run_git(repo, &["checkout", "-B", "pr-3", &base]);
     run_git(repo, &["rm", ARCHITECTURE_MAP]);
     run_git(repo, &["commit", "-m", "drop the map"]);
     let deleted = slice(3, run_git(repo, &["rev-parse", "HEAD"]));
     run_git(repo, &["checkout", "dev"]);
-    let edited =
-        slice(4, commit_branch_change(repo, &base, "pr-4", ARCHITECTURE_MAP, "modules: 4\n"));
-    let report = plan_train(repo, &base, &[deleted, edited], &git).unwrap();
-    assert_eq!(numbers(&report.plan.ordered_slices), vec![3]);
+    let edited = |pr: u64| {
+        let map = format!("modules: {pr}\n");
+        slice(pr, commit_branch_change(repo, &base, &format!("pr-{pr}"), ARCHITECTURE_MAP, &map))
+    };
+    let report = plan_train(repo, &base, &[deleted, edited(4), edited(5)], &git).unwrap();
+    assert_eq!(numbers(&report.plan.ordered_slices), vec![4, 5]);
+    assert_eq!((report.pair_probes_run, report.pair_probes_skipped), (2, 1));
+    assert_eq!(report.plan.dropped[0].slice.pr_number, 3);
     assert!(matches!(
         report.plan.dropped[0].reason,
-        TrainDropReason::RollupMergeConflict { .. }
+        TrainDropReason::PairwiseConflict { conflicts_with_pr: 4, .. }
     ));
 }
 
@@ -215,6 +220,32 @@ fn conflict_marker_check_ignores_whitespace_and_finds_markers() {
         git.conflict_markers(repo, &base, &"f".repeat(40)),
         Err(MergeTrainError::MissingObject(_))
     ));
+}
+
+#[test]
+fn conflict_marker_check_fails_closed_when_whitespace_fills_the_output() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let git = SystemGitMergeTree::default();
+    // More than MAX_STDOUT_BYTES of whitespace reports, with a marker after them.
+    let flood = "trailing  \n".repeat(MAX_STDOUT_BYTES / 16);
+    let content = format!("{flood}{LEFTOVER_MARKERS}");
+
+    // Personal and repository config cannot turn the reports on.
+    run_git(repo, &["config", "core.whitespace", "trailing-space,tab-in-indent"]);
+    let commit = commit_branch_change(repo, &root, "pr-1", "a.txt", &content);
+    let found = git.conflict_markers(repo, &root, &commit).unwrap().unwrap();
+    assert!(found.contains(MARKER_FOUND), "{found}");
+
+    // A `whitespace` attribute outranks config, so the marker falls past the read limit.
+    let rule = "*.txt whitespace=trailing-space\n";
+    let base = commit_branch_change(repo, &root, "dev", ".gitattributes", rule);
+    let commit = commit_branch_change(repo, &base, "pr-2", "a.txt", &content);
+    assert_eq!(
+        git.conflict_markers(repo, &base, &commit),
+        Err(MergeTrainError::GitFailed("diff_tree_output_truncated".into()))
+    );
 }
 
 struct Server {

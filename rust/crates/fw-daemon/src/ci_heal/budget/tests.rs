@@ -93,8 +93,8 @@ fn concurrent_active_attempts_per_pr_are_tracked_and_completed_independently() {
 
     let state = store.state_for(PR).unwrap().unwrap();
     assert_eq!(state.active_attempts.len(), 2);
-    assert!(store.complete_active(PR, SHA_1, "job-a", now()).unwrap());
-    assert!(!store.complete_active(PR, SHA_1, "job-a", now()).unwrap());
+    assert!(store.complete_active(PR, SHA_1, "job-a", AttemptKind::Rerun, now()).unwrap());
+    assert!(!store.complete_active(PR, SHA_1, "job-a", AttemptKind::Rerun, now()).unwrap());
     let state = store.state_for(PR).unwrap().unwrap();
     assert_eq!(state.active_attempts.len(), 1);
     assert!(state.active_attempts.contains_key("job-b"));
@@ -102,7 +102,7 @@ fn concurrent_active_attempts_per_pr_are_tracked_and_completed_independently() {
     // Advancing SHA cancels remaining active job-b.
     let report = store.observe_head_sha(PR, SHA_2, now()).unwrap();
     assert_eq!(report.cancelled_active, 1);
-    assert!(!store.complete_active(PR, SHA_1, "job-b", now()).unwrap());
+    assert!(!store.complete_active(PR, SHA_1, "job-b", AttemptKind::Rerun, now()).unwrap());
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn refund_returns_an_unused_rerun_but_never_a_repair_or_a_settled_attempt() {
     assert!(store.refund_rerun(PR, SHA_1, "job-a", now()).unwrap());
     assert!(!store.refund_rerun(PR, SHA_1, "job-a", now()).unwrap());
     assert!(store.try_consume_rerun(PR, SHA_1, "job-a", now()).unwrap().is_allowed());
-    assert!(store.complete_active(PR, SHA_1, "job-a", now()).unwrap());
+    assert!(store.complete_active(PR, SHA_1, "job-a", AttemptKind::Rerun, now()).unwrap());
     assert!(!store.refund_rerun(PR, SHA_1, "job-a", now()).unwrap());
 
     assert!(store.try_consume_repair(PR, SHA_1, "job-b", now()).unwrap().is_allowed());
@@ -269,4 +269,54 @@ fn refund_returns_an_unused_rerun_but_never_a_repair_or_a_settled_attempt() {
     assert_eq!(state.job_reruns["job-a"], 1);
     assert_eq!(state.repair_attempts, 1);
     assert!(state.active_attempts.contains_key("job-b"));
+}
+
+#[test]
+fn a_live_attempt_blocks_a_second_one_and_only_its_own_kind_completes_it() {
+    let store = BudgetStore::new(None).unwrap();
+    let in_flight = BudgetDecision::Denied { reason: DenialReason::AttemptInFlight };
+    let complete = |kind| store.complete_active(PR, SHA_1, "job", kind, now()).unwrap();
+    let state = || store.state_for(PR).unwrap().unwrap();
+
+    assert!(store.try_consume_rerun(PR, SHA_1, "job", now()).unwrap().is_allowed());
+    assert_eq!(store.try_consume_repair(PR, SHA_1, "job", now()).unwrap(), in_flight);
+    assert_eq!(state().repair_attempts, 0);
+    assert!(!complete(AttemptKind::Repair));
+    assert_eq!(state().active_attempts["job"].kind, AttemptKind::Rerun);
+    assert!(complete(AttemptKind::Rerun));
+
+    assert!(store.try_consume_repair(PR, SHA_1, "job", now()).unwrap().is_allowed());
+    assert_eq!(store.try_consume_repair(PR, SHA_1, "job", now()).unwrap(), in_flight);
+    assert_eq!(state().repair_attempts, 1);
+    assert!(!complete(AttemptKind::Rerun));
+    assert_eq!(state().active_attempts["job"].kind, AttemptKind::Repair);
+    assert!(complete(AttemptKind::Repair));
+
+    // A rerun may not replace a live repair either.
+    assert!(store.try_consume_repair(PR, SHA_1, "other", now()).unwrap().is_allowed());
+    assert_eq!(store.try_consume_rerun(PR, SHA_1, "other", now()).unwrap(), in_flight);
+    assert!(!state().job_reruns.contains_key("other"));
+}
+
+#[test]
+fn capacity_evicts_only_the_oldest_stale_idle_entry() {
+    let store = BudgetStore::new(None).unwrap();
+    let key = |i: usize| format!("https://github.com/acme/repo/pull/{i}");
+    for i in 1..=MAX_TRACKED_PRS {
+        // PR 1 is oldest but has a live attempt. PR 2 is the oldest idle one.
+        let at = now() + chrono::Duration::seconds(i64::try_from(i).unwrap());
+        store.observe_head_sha(&key(i), SHA_1, at).unwrap();
+    }
+    assert!(store.try_consume_rerun(&key(1), SHA_1, "job", now()).unwrap().is_allowed());
+
+    let extra = key(MAX_TRACKED_PRS + 1);
+    let fresh = now() + chrono::Duration::days(STALE_ENTRY_DAYS);
+    assert_eq!(
+        store.observe_head_sha(&extra, SHA_1, fresh).unwrap_err(),
+        BudgetError::CapacityReached
+    );
+    let later = fresh + chrono::Duration::days(1);
+    store.observe_head_sha(&extra, SHA_1, later).unwrap();
+    let tracked = |i| store.state_for(&key(i)).unwrap().is_some();
+    assert!(tracked(1) && !tracked(2) && tracked(3) && tracked(MAX_TRACKED_PRS + 1));
 }

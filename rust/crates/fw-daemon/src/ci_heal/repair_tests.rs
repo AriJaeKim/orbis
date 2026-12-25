@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod suite {
     use super::super::*;
-    use crate::ci_heal::classify::classify_log;
+    use crate::ci_heal::{AttemptKind, classify::classify_log};
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const PR_URL: &str = "https://github.com/example/orbis/pull/42";
@@ -56,6 +56,14 @@ mod suite {
                 .all(|s| !s.to_ascii_lowercase().contains("ignore previous"))
         );
 
+        // A job holds one live repair at a time, so each attempt ends before the next.
+        let finish = || {
+            let req = sample_req();
+            let kind = AttemptKind::Repair;
+            assert!(budget.complete_active(req.pr_url, req.head_sha, req.job_name, kind, now).unwrap());
+        };
+        finish();
+
         // Second attempt succeeds with 0 remaining.
         let out2 = draft_repair_packet(&sample_req(), &classification, &clean_gates(), &budget, now);
         let RepairDraftOutcome::Drafted { spec: spec2 } = out2 else {
@@ -63,6 +71,8 @@ mod suite {
         };
         assert_eq!(spec2.attempt_number, 2);
         assert_eq!(spec2.remaining_attempts, 0);
+
+        finish();
 
         // Third attempt is denied by budget.
         let out3 = draft_repair_packet(&sample_req(), &classification, &clean_gates(), &budget, now);

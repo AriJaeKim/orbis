@@ -9,7 +9,9 @@
 //! - Concurrent active attempts per PR keyed by job name.
 //! - Attempts whose daemon process has died are cleared at startup and by the watch tick.
 //!   Their spent rerun and repair counts stay spent.
-//! - Fail-closed capacity enforcement at [`MAX_TRACKED_PRS`] (no silent eviction of active PRs).
+//! - A job holds at most one live attempt, and only its own kind can complete it.
+//! - Fail-closed capacity enforcement at [`MAX_TRACKED_PRS`]. Only idle entries unchanged for
+//!   [`STALE_ENTRY_DAYS`] days make room for a new PR.
 #![forbid(unsafe_code)]
 
 use crate::execution_journal::Owner;
@@ -29,6 +31,8 @@ pub const DEFAULT_MAX_RERUNS_PER_JOB_PER_SHA: u32 = 1;
 pub const DEFAULT_MAX_REPAIRS_PER_PR: u32 = 2;
 /// Maximum number of PRs tracked simultaneously in the budget store.
 pub const MAX_TRACKED_PRS: usize = 256;
+/// Days without a budget change after which an idle entry may be evicted at capacity.
+pub const STALE_ENTRY_DAYS: i64 = 30;
 /// Maximum distinct CI jobs tracked per PR for a single head SHA.
 pub const MAX_JOBS_PER_PR: usize = 128;
 /// Maximum superseded SHAs remembered per PR to block stale SHA rewinds.
@@ -143,6 +147,13 @@ impl PrBudgetState {
             updated_at,
         }
     }
+
+    /// The in-flight attempt of `job_name`, unless its daemon process is known to be dead.
+    pub(crate) fn live_attempt(&self, job_name: &str) -> Option<&ActiveAttempt> {
+        self.active_attempts
+            .get(job_name)
+            .filter(|attempt| !attempt.owner.as_ref().is_some_and(AttemptOwner::gone))
+    }
 }
 
 /// Reason a rerun or repair request was denied.
@@ -153,6 +164,8 @@ pub enum DenialReason {
     RepairBudgetExhausted,
     StaleHeadSha,
     JobLimitReached,
+    /// The job already has a live rerun or repair.
+    AttemptInFlight,
 }
 
 /// Outcome of a budget check/consumption request.
@@ -349,13 +362,26 @@ impl BudgetStore {
         Ok(())
     }
 
+    /// Make room for a new PR by evicting the oldest stale idle entry, or fail closed.
     fn ensure_capacity(
-        prs: &BTreeMap<String, PrBudgetState>,
+        prs: &mut BTreeMap<String, PrBudgetState>,
         pr_key: &str,
+        now: DateTime<Utc>,
     ) -> Result<(), BudgetError> {
-        if prs.len() >= MAX_TRACKED_PRS && !prs.contains_key(pr_key) {
-            return Err(BudgetError::CapacityReached);
+        if prs.len() < MAX_TRACKED_PRS || prs.contains_key(pr_key) {
+            return Ok(());
         }
+        let cutoff = now - chrono::Duration::days(STALE_ENTRY_DAYS);
+        let stale = prs
+            .iter()
+            .filter(|(_, entry)| entry.active_attempts.is_empty())
+            .filter_map(|(key, entry)| {
+                let updated = DateTime::parse_from_rfc3339(&entry.updated_at).ok()?;
+                (updated < cutoff).then(|| (updated, key.clone()))
+            })
+            .min()
+            .ok_or(BudgetError::CapacityReached)?;
+        prs.remove(&stale.1);
         Ok(())
     }
 
@@ -431,7 +457,7 @@ impl BudgetStore {
             };
         }
 
-        Self::ensure_capacity(&next, &pr_key)?;
+        Self::ensure_capacity(&mut next, &pr_key, now)?;
         next.insert(
             pr_key.clone(),
             PrBudgetState::new(pr_key, head_sha.clone(), stamp),
@@ -465,12 +491,16 @@ impl BudgetStore {
             {
                 return Err(DenialReason::JobLimitReached);
             }
+            if entry.live_attempt(job_name).is_some() {
+                return Err(DenialReason::AttemptInFlight);
+            }
             entry.job_reruns.insert(job_name.to_owned(), used + 1);
             Ok(limit - used - 1)
         })
     }
 
     /// Attempt to consume one PR-level repair attempt slot (max 2 per PR by default).
+    /// Denied without spending while the job has a live rerun or repair.
     pub fn try_consume_repair(
         &self,
         pr_key: &str,
@@ -480,6 +510,9 @@ impl BudgetStore {
     ) -> Result<BudgetDecision, BudgetError> {
         let limit = self.limits.max_repairs_per_pr;
         self.consume(pr_key, head_sha, job_name, AttemptKind::Repair, now, |entry| {
+            if entry.live_attempt(job_name).is_some() {
+                return Err(DenialReason::AttemptInFlight);
+            }
             if entry.repair_attempts >= limit {
                 return Err(DenialReason::RepairBudgetExhausted);
             }
@@ -507,7 +540,7 @@ impl BudgetStore {
         let _guard = self.refresh(&mut live)?;
         let mut next = live.clone();
 
-        Self::ensure_capacity(&next, &pr_key)?;
+        Self::ensure_capacity(&mut next, &pr_key, now)?;
         let entry = next
             .entry(pr_key.clone())
             .or_insert_with(|| PrBudgetState::new(pr_key, head_sha.clone(), stamp.clone()));
@@ -518,7 +551,7 @@ impl BudgetStore {
             Ok(remaining) => remaining,
             Err(reason) => return Ok(BudgetDecision::Denied { reason }),
         };
-        entry.active_attempts.insert(
+        let replaced = entry.active_attempts.insert(
             job_name.to_owned(),
             ActiveAttempt {
                 kind,
@@ -528,21 +561,27 @@ impl BudgetStore {
                 owner: Some(self.owner.clone()),
             },
         );
+        // `spend` refuses a live attempt, so anything replaced here belonged to a dead process.
+        if replaced.is_some() {
+            entry.orphaned_attempts = entry.orphaned_attempts.saturating_add(1);
+        }
         entry.updated_at = stamp;
         self.commit(&mut live, next)?;
         Ok(BudgetDecision::Allowed { remaining_for_scope, cancelled_previous: 0 })
     }
 
-    /// Mark an in-flight attempt completed if it matches `(head_sha, job_name)`.
-    /// Returns `Ok(false)` if the attempt was already cancelled by a head-SHA advance.
+    /// Mark an in-flight attempt completed if it matches `(head_sha, job_name, kind)`.
+    /// Returns `Ok(false)` if the attempt was already cancelled by a head-SHA advance, or if
+    /// the job's active attempt is of the other kind.
     pub fn complete_active(
         &self,
         pr_key: &str,
         head_sha: &str,
         job_name: &str,
+        kind: AttemptKind,
         now: DateTime<Utc>,
     ) -> Result<bool, BudgetError> {
-        self.settle(pr_key, head_sha, job_name, now, |_| true)
+        self.settle(pr_key, head_sha, job_name, kind, now, |_| {})
     }
 
     /// Give back the slot of an in-flight rerun that never reached GitHub.
@@ -554,28 +593,25 @@ impl BudgetStore {
         job_name: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, BudgetError> {
-        self.settle(pr_key, head_sha, job_name, now, |entry| {
-            if entry.active_attempts[job_name].kind != AttemptKind::Rerun {
-                return false;
-            }
+        self.settle(pr_key, head_sha, job_name, AttemptKind::Rerun, now, |entry| {
             if let Some(used) = entry.job_reruns.get_mut(job_name) {
                 *used = used.saturating_sub(1);
                 if *used == 0 {
                     entry.job_reruns.remove(job_name);
                 }
             }
-            true
         })
     }
 
-    /// Remove the matching active attempt when `accept` agrees. `accept` may adjust counters.
+    /// Remove the active attempt matching head SHA, job and kind. `adjust` may change counters.
     fn settle(
         &self,
         pr_key: &str,
         head_sha: &str,
         job_name: &str,
+        kind: AttemptKind,
         now: DateTime<Utc>,
-        accept: impl FnOnce(&mut PrBudgetState) -> bool,
+        adjust: impl FnOnce(&mut PrBudgetState),
     ) -> Result<bool, BudgetError> {
         let pr_key = normalize_pr_key(pr_key)?;
         let head_sha = normalize_head_sha(head_sha)?;
@@ -589,10 +625,11 @@ impl BudgetStore {
         let matches = entry
             .active_attempts
             .get(job_name)
-            .is_some_and(|a| a.head_sha == head_sha);
-        if !matches || !accept(entry) {
+            .is_some_and(|a| a.head_sha == head_sha && a.kind == kind);
+        if !matches {
             return Ok(false);
         }
+        adjust(entry);
         entry.active_attempts.remove(job_name);
         entry.updated_at = now.to_rfc3339();
         self.commit(&mut live, next)?;

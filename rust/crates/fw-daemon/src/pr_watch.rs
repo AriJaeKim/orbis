@@ -400,7 +400,8 @@ impl PrWatcher {
         Ok(body)
     }
 
-    /// `DELETE /v1/prs/watch/{id}`.
+    /// `DELETE /v1/prs/watch/{id}`. The CI-heal budget stays, so watching the PR again does
+    /// not grant new reruns or repairs. [`Self::tick`] drops it once the PR merges or closes.
     pub fn unwatch(&self, id: &str) -> Result<Value, PrWatchError> {
         let mut live = lock(&self.watches);
         let _guard = self.refresh(&mut live)?;
@@ -412,9 +413,6 @@ impl PrWatcher {
         let mut next = live.clone();
         let removed = next.watches.remove(index);
         self.commit(&mut live, next)?;
-        if !live.watches.iter().any(|w| w.pr == removed.pr) {
-            let _ = self.ci_heal_budget.remove_pr(&removed.pr.url());
-        }
         let mut body = removed.to_json();
         body["watching"] = json!(false);
         Ok(body)

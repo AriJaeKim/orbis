@@ -9,8 +9,8 @@ use super::{
     PrWatcher, snapshot_from_view,
 };
 use crate::ci_heal::{
-    self, AttemptKind, BudgetDecision, BudgetError, BudgetStore, DenialReason, RepairDraftOutcome,
-    RepairGateContext, RepairPolicyViolation, RepairRequest,
+    self, ActiveAttempt, AttemptKind, BudgetDecision, BudgetError, BudgetStore, DenialReason,
+    RepairDenialReason, RepairDraftOutcome, RepairGateContext, RepairPolicyViolation, RepairRequest,
 };
 use chrono::{DateTime, Utc};
 use fw_core::slot_refill::ProviderGateDecision;
@@ -21,6 +21,15 @@ use std::{path::Path, time::Instant};
 /// SHA finds the spent slot.
 fn run_job(run: u64) -> String {
     format!("run-{run}")
+}
+
+fn active_body(run: u64, attempt: &ActiveAttempt) -> Value {
+    json!({
+        "status": "active",
+        "run_id": run,
+        "kind": attempt.kind,
+        "started_at": attempt.started_at,
+    })
 }
 
 fn budget_error(err: BudgetError) -> PrWatchError {
@@ -80,7 +89,7 @@ impl PrWatcher {
             let _ = if matches!(result, Err(GhError::Unavailable | GhError::Failed(_))) {
                 budget.refund_rerun(&url, &head_sha, &job, now)
             } else {
-                budget.complete_active(&url, &head_sha, &job, now)
+                budget.complete_active(&url, &head_sha, &job, AttemptKind::Rerun, now)
             };
             match result {
                 Ok(()) => rerun.push(*run),
@@ -105,7 +114,8 @@ impl PrWatcher {
 
     /// Draft a repair for a run whose rerun is already spent on the current head SHA.
     /// A run holds at most one repair at a time, so a repeated request reports the active
-    /// one instead of spending another of the PR's repair attempts.
+    /// one instead of spending another of the PR's repair attempts. A rerun still being
+    /// submitted is reported the same way: its result is not known yet.
     pub fn draft_exhausted_repair(
         &self,
         id: &str,
@@ -123,26 +133,16 @@ impl PrWatcher {
             .map_err(budget_error)?
             .filter(|state| state.head_sha.eq_ignore_ascii_case(&view.head_sha))
             .ok_or(missing)?;
-        let repair_of = |run: u64| {
-            budget
-                .active_attempts
-                .get(&run_job(run))
-                .filter(|attempt| attempt.kind == AttemptKind::Repair)
-        };
         let mut spent = run_id.map_or(view.failed_runs, |run| vec![run]);
         spent.retain(|run| budget.job_reruns.contains_key(&run_job(*run)));
         let run = spent
             .iter()
             .copied()
-            .find(|run| repair_of(*run).is_none())
+            .find(|run| budget.live_attempt(&run_job(*run)).is_none())
             .or(spent.first().copied())
             .ok_or(missing)?;
-        if let Some(active) = repair_of(run) {
-            return Ok(json!({
-                "status": "active",
-                "run_id": run,
-                "started_at": active.started_at,
-            }));
+        if let Some(active) = budget.live_attempt(&run_job(run)) {
+            return Ok(active_body(run, active));
         }
         let log = self.gh.run_log_failed(&pr, run, DEFAULT_LOG_BYTES)?;
         let outcome = self.draft_repair_at(
@@ -154,6 +154,14 @@ impl PrWatcher {
             open_pr_count,
             now,
         )?;
+        let in_flight = RepairDenialReason::BudgetDenied { reason: DenialReason::AttemptInFlight };
+        if outcome == (RepairDraftOutcome::Denied { denial: in_flight }) {
+            // A concurrent request took the run while this one read the log.
+            let latest = self.ci_heal_budget.state_for(&pr.url()).map_err(budget_error)?;
+            if let Some(active) = latest.as_ref().and_then(|s| s.live_attempt(&run_job(run))) {
+                return Ok(active_body(run, active));
+            }
+        }
         let mut body = json!(outcome);
         body["run_id"] = json!(run);
         Ok(body)
