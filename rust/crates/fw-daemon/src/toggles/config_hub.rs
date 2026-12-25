@@ -84,22 +84,17 @@ pub(super) fn committed(store: &ToggleStore, state: &ToggleState) {
     }
 }
 
-/// Copy the settings a rollback must never undo from `current` into `target`.
+/// `current` with only the settings a rollback may undo taken from `good`.
+/// Anything not listed stays as the user left it, including fields added later. List a
+/// field only if undoing it cannot spend, start work, loosen security or change a connection.
 /// ESTOP is not a toggle: it lives in its own marker files, which rollback never touches.
-fn keep_protected(target: &mut ToggleState, current: &ToggleState) {
-    target.air_gap_mode = current.air_gap_mode;
-    // Reverting these could loosen security, resume sharing or restart paused spending.
-    target.pq_tls = current.pq_tls;
-    target.peer_verify_mode = current.peer_verify_mode;
-    target.safety_guardrails = current.safety_guardrails;
-    target.multi_family_approval = current.multi_family_approval.clone();
-    target.fleet_sharing = current.fleet_sharing.clone();
-    target.share_tailscale_local_llms = current.share_tailscale_local_llms;
-    target.auto_dispatch_feature_requests = current.auto_dispatch_feature_requests;
-    // Pacing modes are mirrored in config.json, so reverting only this copy would split them.
-    target.provider_pacing = current.provider_pacing.clone();
-    target.providers = current.providers.clone();
-    target.persisted_revision = current.persisted_revision;
+fn revertible_from(current: &ToggleState, good: &ToggleState) -> ToggleState {
+    ToggleState {
+        auto_clear: good.auto_clear,
+        auto_restore: good.auto_restore,
+        token_cache_economics_enabled: good.token_cache_economics_enabled,
+        ..current.clone()
+    }
 }
 
 impl ConfigHub {
@@ -209,7 +204,7 @@ impl ConfigHub {
     }
 
     /// Record a handler panic. Repeated panics inside the canary window restore the
-    /// last known good settings. Returns whether they were restored.
+    /// [revertible](revertible_from) last known good settings. Returns whether any changed.
     pub(crate) fn report_fault(&self, now: Instant, now_ms: i64) -> Result<bool, ToggleError> {
         let suspect = {
             let mut life = self.lifecycle();
@@ -231,7 +226,8 @@ impl ConfigHub {
         self.roll_back(suspect, now_ms)
     }
 
-    /// Persist and publish the newest last-known-good settings that still validate.
+    /// Persist and publish the revertible part of the newest last-known-good settings
+    /// that still validate.
     /// A change made after the `suspect` generation wins over the rollback.
     fn roll_back(&self, suspect: u64, now_ms: i64) -> Result<bool, ToggleError> {
         let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -253,8 +249,11 @@ impl ConfigHub {
             .cloned()
             .collect();
         for target in targets {
-            let mut next = target.toggles.clone();
-            keep_protected(&mut next, &current);
+            let next = revertible_from(&current, &target.toggles);
+            if next == current {
+                // The suspect change touched only protected settings, so there is nothing to undo.
+                return Ok(false);
+            }
             let saved = self.store.commit(next, policy.as_ref(), now_ms, |_| Ok(()));
             if saved.is_ok() {
                 self.lifecycle().canary = Canary::Settled;
@@ -374,6 +373,73 @@ mod tests {
                 "restored settings are not on trial"
             );
         }
+    }
+
+    #[test]
+    fn canary_rollback_keeps_every_setting_outside_the_allowlist() {
+        let engine = |refill: bool| {
+            json!({
+                "disk_free_gb": null, "tailscale_enabled": false, "tailscale_hosts": "",
+                "phone_https_bridge": false, "parallel_streams": null,
+                "slot_refill": {"enabled": refill, "min_active_streams": 1},
+                "limits": {"max_concurrent_agents": null, "max_open_prs": null, "max_backlog_items": null},
+            })
+        };
+        let on = json!({
+            "auto_delegation": {"enabled": true, "mode": "smart"},
+            "engine_settings": engine(true),
+            "burn_mode_models": {"model-a": true},
+            "pq_tls": "standard",
+            "peer_verify_mode": "observe",
+            "safety_guardrails": {"signed_junit_merge_receipts": false},
+            "provider_pacing": {"claude": {"mode": "burn"}},
+        });
+        let off = json!({
+            "auto_delegation": {"enabled": false, "mode": "off"},
+            "engine_settings": engine(false),
+            "burn_mode_models": {"model-a": false},
+            "pq_tls": "hybrid_required",
+            "peer_verify_mode": "require",
+            "safety_guardrails": {"signed_junit_merge_receipts": true},
+            "provider_pacing": {"claude": {"mode": "hold"}},
+        });
+        for (name, before, after) in [("hub-off", &on, &off), ("hub-on", &off, &on)] {
+            let dir = TempDir::new(name);
+            let store = ToggleStore::new(dir.path());
+            let good = json!(apply(&store, before.clone()).unwrap());
+            let hub = ConfigHub::for_store(&store).unwrap();
+
+            let mut patch = after.clone();
+            patch["auto_clear"] = json!(true);
+            let mut expected = json!(apply(&store, patch).unwrap());
+            for key in after.as_object().unwrap().keys() {
+                assert_ne!(
+                    good[key], expected[key],
+                    "{key} must change before the rollback"
+                );
+            }
+            assert_eq!(fail_canary(&hub), Ok(true));
+            let mut restored = json!(hub.snapshot().toggles);
+            assert_eq!(restored["auto_clear"], json!(false));
+            for key in ["auto_clear", "persisted_revision", "updated_at_ms"] {
+                expected[key].take();
+                restored[key].take();
+            }
+            assert_eq!(restored, expected);
+            assert_eq!(json!(store.load().unwrap()), json!(hub.snapshot().toggles));
+        }
+    }
+
+    #[test]
+    fn a_failed_canary_with_only_protected_changes_restores_nothing() {
+        let dir = TempDir::new("hub-protected");
+        let store = ToggleStore::new(dir.path());
+        let hub = ConfigHub::for_store(&store).unwrap();
+        apply(&store, json!({"air_gap_mode": true})).unwrap();
+        let before = hub.snapshot();
+        assert_eq!(fail_canary(&hub), Ok(false));
+        assert!(Arc::ptr_eq(&before, &hub.snapshot()));
+        assert_eq!(store.load().unwrap(), before.toggles);
     }
 
     #[test]
