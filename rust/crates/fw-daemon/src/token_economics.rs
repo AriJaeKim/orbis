@@ -545,45 +545,6 @@ fn rollup_value(r: &Rollup) -> Option<Value> {
     }))
 }
 
-/// Token histogram rows for one range, one per start time and provider.
-/// `uncached_input_tokens` includes cache writes so rows add up to processed.
-fn histogram(buckets: &[&Bucket], hourly: bool) -> Option<Vec<Value>> {
-    let mut rows = BTreeMap::<(&str, &str), [u64; 3]>::new();
-    for bucket in buckets {
-        let day = bucket.day.as_deref().filter(|d| valid_day(d).is_some());
-        let hour = bucket
-            .hour_start
-            .as_deref()
-            .filter(|_| hourly)
-            .and_then(valid_timestamp);
-        let Some(start_at) = hour.or(day) else {
-            continue;
-        };
-        let row = rows.entry((start_at, bucket.provider.label())).or_default();
-        let totals = &bucket.totals;
-        let uncached = totals
-            .uncached_input_tokens
-            .checked_add(totals.cache_write_tokens)?;
-        let amounts = [totals.cached_input_tokens, uncached, totals.output_tokens];
-        for (total, amount) in row.iter_mut().zip(amounts) {
-            *total = total.checked_add(amount)?;
-        }
-    }
-    Some(
-        rows.into_iter()
-            .map(|((start_at, provider), [cached, uncached, output])| {
-                json!({
-                    "start_at": start_at,
-                    "provider": provider,
-                    "cached_input_tokens": cached,
-                    "uncached_input_tokens": uncached,
-                    "output_tokens": output,
-                })
-            })
-            .collect(),
-    )
-}
-
 fn hour_of(bucket: &Bucket) -> Option<DateTime<Utc>> {
     bucket.hour_start.as_deref()?.parse().ok()
 }
@@ -627,7 +588,7 @@ fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
     let mut by_range = BTreeMap::new();
     by_range.insert("all", rollup_value(&all_rollup)?);
     let mut buckets_by_range = BTreeMap::new();
-    buckets_by_range.insert("all", histogram(&all_refs, false)?);
+    buckets_by_range.insert("all", cost_ledger::histogram(&all_refs, false)?);
 
     let anchor = summary
         .buckets
@@ -650,7 +611,7 @@ fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
             if !slice.is_empty() {
                 let r = build_rollup(&slice)?;
                 by_range.insert(label, rollup_value(&r)?);
-                buckets_by_range.insert(label, histogram(&slice, label == "3d")?);
+                buckets_by_range.insert(label, cost_ledger::histogram(&slice, label == "3d")?);
             }
         }
     }
@@ -667,7 +628,7 @@ fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
             .collect();
         let r = build_rollup(&slice)?;
         by_range.insert("24h", rollup_value(&r)?);
-        buckets_by_range.insert("24h", histogram(&slice, true)?);
+        buckets_by_range.insert("24h", cost_ledger::histogram(&slice, true)?);
     }
 
     let window = json!({
@@ -924,39 +885,6 @@ impl Drop for TokenEconomicsCache {
     }
 }
 
-/// Side inputs outside the T3 summary, and their generations.
-#[derive(PartialEq)]
-struct Attribution {
-    dir: PathBuf,
-    budgets: Vec<PathBuf>,
-    generations: Vec<FileGeneration>,
-}
-
-impl Attribution {
-    fn probe(dir: &Path) -> Self {
-        let budgets = crate::colab_pacing::default_budget_paths();
-        let generations = ["open_prs_cache.json", "merged_prs_cache.json"]
-            .iter()
-            .map(|name| probe_generation(&dir.join(name)))
-            .chain(budgets.iter().map(|path| probe_generation(path)))
-            .collect();
-        Self {
-            dir: dir.to_path_buf(),
-            budgets,
-            generations,
-        }
-    }
-
-    fn attach(&self, value: &mut Value) {
-        if value["available"] != true {
-            return;
-        }
-        let daily = value["daily"].as_array().map_or(&[][..], Vec::as_slice);
-        value["cost_per_merged_pr"] = cost_ledger::rollup(&self.dir, daily);
-        value["colab"] = crate::colab_pacing::cu_attribution(&self.budgets, Utc::now());
-    }
-}
-
 fn run_worker(
     path: PathBuf,
     rate_path: Option<PathBuf>,
@@ -1029,7 +957,7 @@ fn run_worker(
             last_generation = Some(generation);
         }
 
-        let attribution = pr_dir.get().map(|dir| Attribution::probe(dir));
+        let attribution = pr_dir.get().map(|dir| cost_ledger::Attribution::probe(dir));
         if summary_changed || attribution != last_attribution {
             let mut value = projected.clone();
             if let Some(attribution) = &attribution {
@@ -1467,20 +1395,5 @@ pub(crate) mod tests {
     fn hit_rate_matches_the_turn_meter_formula() {
         let projected = project_fixture(&summary_fixture()).unwrap();
         assert_eq!(projected["cache_hit_pct"].as_f64(), cache_hit_pct(60, 100));
-    }
-
-    #[test]
-    fn state_directory_attaches_merged_pr_cost() {
-        let dir = storage::tests::temp_root("fw-token-econ-state");
-        let path = dir.join("summary.json");
-        fs::write(&path, serde_json::to_vec(&summary_fixture()).unwrap()).unwrap();
-        let cache = TokenEconomicsCache::spawn(Some(path), None);
-        cache.wait_for_idle();
-        assert!(cache.snapshot().get("cost_per_merged_pr").is_none());
-        cache.set_pr_dir(&dir);
-        cache.wait_for_idle();
-        assert_eq!(cache.snapshot()["cost_per_merged_pr"]["status"], "no_data");
-        drop(cache);
-        fs::remove_dir_all(dir).unwrap();
     }
 }

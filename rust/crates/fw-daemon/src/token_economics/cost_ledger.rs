@@ -1,7 +1,9 @@
-//! Append-only, BLAKE3 hash-chained record of daily spend and merged pull
-//! requests, used to roll up cost per merged PR beyond the summary window.
+//! Rollups beside the summary projection: histogram rows, Colab CU and cost
+//! per merged PR. The last comes from an append-only, BLAKE3 hash-chained record
+//! of daily spend and merged pull requests that outlives the summary window.
 #![forbid(unsafe_code)]
 
+use super::{Bucket, FileGeneration, probe_generation, valid_day, valid_timestamp};
 use crate::{
     live_routes::{LocalPrSnapshotBackend, MergedPrItem, PrSnapshotBackend},
     storage,
@@ -13,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const LEDGER_FILE: &str = "token-cost-ledger.jsonl";
@@ -215,14 +217,88 @@ fn update(dir: &Path, daily: &[Value], merged: &[MergedPrItem]) -> io::Result<Va
 
 /// Record the projected daily spend and the cached merged PR list, then report
 /// cost per merged PR. Unknown inputs stay unknown.
-pub(super) fn rollup(dir: &Path, daily: &[Value]) -> Value {
+fn rollup(dir: &Path, daily: &[Value]) -> Value {
     let snapshot = LocalPrSnapshotBackend::cache_only().pr_snapshot(Some(dir), Utc::now(), false);
     update(dir, daily, &snapshot.merged_prs.items).unwrap_or_else(|_| report("unavailable", None))
 }
 
+/// Token histogram rows for one range, one per start time and provider.
+/// `uncached_input_tokens` includes cache writes so rows add up to processed.
+pub(super) fn histogram(buckets: &[&Bucket], hourly: bool) -> Option<Vec<Value>> {
+    let mut rows = BTreeMap::<(&str, &str), [u64; 3]>::new();
+    for bucket in buckets {
+        let day = bucket.day.as_deref().filter(|d| valid_day(d).is_some());
+        let hour = bucket
+            .hour_start
+            .as_deref()
+            .filter(|_| hourly)
+            .and_then(valid_timestamp);
+        let Some(start_at) = hour.or(day) else {
+            continue;
+        };
+        let row = rows.entry((start_at, bucket.provider.label())).or_default();
+        let totals = &bucket.totals;
+        let uncached = totals
+            .uncached_input_tokens
+            .checked_add(totals.cache_write_tokens)?;
+        let amounts = [totals.cached_input_tokens, uncached, totals.output_tokens];
+        for (total, amount) in row.iter_mut().zip(amounts) {
+            *total = total.checked_add(amount)?;
+        }
+    }
+    Some(
+        rows.into_iter()
+            .map(|((start_at, provider), [cached, uncached, output])| {
+                json!({
+                    "start_at": start_at,
+                    "provider": provider,
+                    "cached_input_tokens": cached,
+                    "uncached_input_tokens": uncached,
+                    "output_tokens": output,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Side inputs outside the T3 summary, and their generations.
+#[derive(PartialEq)]
+pub(super) struct Attribution {
+    dir: PathBuf,
+    budgets: Vec<PathBuf>,
+    generations: Vec<FileGeneration>,
+}
+
+impl Attribution {
+    pub(super) fn probe(dir: &Path) -> Self {
+        let budgets = crate::colab_pacing::default_budget_paths();
+        let generations = ["open_prs_cache.json", "merged_prs_cache.json"]
+            .iter()
+            .map(|name| probe_generation(&dir.join(name)))
+            .chain(budgets.iter().map(|path| probe_generation(path)))
+            .collect();
+        Self {
+            dir: dir.to_path_buf(),
+            budgets,
+            generations,
+        }
+    }
+
+    pub(super) fn attach(&self, value: &mut Value) {
+        if value["available"] != true {
+            return;
+        }
+        let daily = value["daily"].as_array().map_or(&[][..], Vec::as_slice);
+        value["cost_per_merged_pr"] = rollup(&self.dir, daily);
+        value["colab"] = crate::colab_pacing::cu_attribution(&self.budgets, Utc::now());
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::{TokenEconomicsCache, tests::summary_fixture};
     use super::*;
+    use std::fs;
 
     fn day(day: u32, cost: Option<f64>) -> Value {
         json!({ "day": format!("2026-12-{day:02}"), "total_cost_usd": cost })
@@ -286,5 +362,20 @@ mod tests {
         assert_eq!(update(&dir, &daily, &[]).unwrap()["status"], "corrupt");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn state_directory_attaches_merged_pr_cost() {
+        let dir = storage::tests::temp_root("fw-token-econ-state");
+        let path = dir.join("summary.json");
+        fs::write(&path, serde_json::to_vec(&summary_fixture()).unwrap()).unwrap();
+        let cache = TokenEconomicsCache::spawn(Some(path), None);
+        cache.wait_for_idle();
+        assert!(cache.snapshot().get("cost_per_merged_pr").is_none());
+        cache.set_pr_dir(&dir);
+        cache.wait_for_idle();
+        assert_eq!(cache.snapshot()["cost_per_merged_pr"]["status"], "no_data");
+        drop(cache);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
