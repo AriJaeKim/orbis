@@ -74,8 +74,8 @@
     --danger-soft: rgba(249, 161, 158, 0.13);
     --danger-line: rgba(249, 161, 158, 0.36);
 
-    --violet: #BDAEFF;
-    --violet-soft: rgba(189, 174, 255, 0.14);
+    --violet: #BDB1F8;
+    --violet-soft: rgba(189, 177, 248, 0.14);
 
     --track: #1E2228;
     --dot-grid: rgba(255, 255, 255, 0.06);
@@ -173,8 +173,8 @@
     --danger-soft: rgba(251, 175, 174, 0.20);
     --danger-line: rgba(251, 175, 174, 0.75);
 
-    --violet: #CDC1FF;
-    --violet-soft: rgba(205, 193, 255, 0.20);
+    --violet: #CDC3FD;
+    --violet-soft: rgba(205, 195, 253, 0.20);
 
     --track: #171B20;
     --dot-grid: rgba(255, 255, 255, 0.16);
@@ -199,9 +199,9 @@
     --ok: #7AF7AB;
     --amber: #FEDB6D;
     --warn: #FEDB6D;
-    --danger: #FBAFA9;
-    --bad: #FBAFA9;
-    --violet: #D3C3FF;
+    --danger: #FCB8B3;
+    --bad: #FCB8B3;
+    --violet: #D2C6FC;
     --line: rgba(246, 251, 252, 0.42);
     --line-strong: rgba(246, 251, 252, 0.72);
     --line-focus: #57F4EF;

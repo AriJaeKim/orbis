@@ -476,7 +476,7 @@ pub const PRESET_SPECS: [PresetSpec; 8] = [
         accent: Oklch::new(0.885, 0.130, 192.0),
         ok: Oklch::new(0.885, 0.155, 155.0),
         warn: Oklch::new(0.900, 0.135, 92.0),
-        bad: Oklch::new(0.825, 0.090, 24.0),
+        bad: Oklch::new(0.845, 0.080, 24.0),
         violet: Oklch::new(0.855, 0.075, 295.0),
     },
 ];
@@ -638,9 +638,12 @@ mod tests {
         for (name, color) in [
             ("ink", spec.ink),
             ("ink2", spec.ink2),
+            ("ink3", spec.ink3),
             ("accent", spec.accent),
             ("ok", spec.ok),
             ("warn", spec.warn),
+            ("bad", spec.bad),
+            ("violet", spec.violet),
         ] {
             let fg = oklch_to_srgb(color);
             for (surf_name, surf) in [("bg", canvas), ("card", card)] {
@@ -695,7 +698,7 @@ mod tests {
         assert_eq!(xreal.accent, "#57F4EF");
         assert_eq!(xreal.ok, "#7AF7AB");
         assert_eq!(xreal.warn, "#FEDB6D");
-        assert_eq!(xreal.bad, "#FBAFA9");
+        assert_eq!(xreal.bad, "#FCB8B3");
         let hud = xreal.xreal_hud.expect("xreal_hud metadata");
         assert_eq!(hud.font_size_px, 13);
         assert_eq!(hud.font_weight, 600);

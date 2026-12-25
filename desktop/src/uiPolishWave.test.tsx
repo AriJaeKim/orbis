@@ -130,21 +130,21 @@ describe("Pre-OSS UI Polish Wave — Theme Token Propagation Across Active Surfa
     const alabaster = reduceThemeStudioState(base, { type: "select_preset", presetId: "alabaster" });
     const vars = themeTokensToCssVars(alabaster);
 
-    expect(vars["--bg"]).toBe("#f5f2eb");
-    expect(vars["--bg-well"]).toBe("#f5f2eb");
-    expect(vars["--fw-canvas"]).toBe("#f5f2eb");
-    expect(vars["--gem-bg"]).toBe("#f5f2eb");
-    expect(vars["--surface"]).toBe("#f5f2eb");
-    expect(vars["--panel"]).toBe("#ffffff");
-    expect(vars["--bg-card"]).toBe("#ffffff");
-    expect(vars["--fw-surface-1"]).toBe("#ffffff");
-    expect(vars["--gem-surface"]).toBe("#ffffff");
+    expect(vars["--bg"]).toBe("#f2f0ea");
+    expect(vars["--bg-well"]).toBe("#f2f0ea");
+    expect(vars["--fw-canvas"]).toBe("#f2f0ea");
+    expect(vars["--gem-bg"]).toBe("#f2f0ea");
+    expect(vars["--surface"]).toBe("#f2f0ea");
+    expect(vars["--panel"]).toBe("#fdfcf9");
+    expect(vars["--bg-card"]).toBe("#fdfcf9");
+    expect(vars["--fw-surface-1"]).toBe("#fdfcf9");
+    expect(vars["--gem-surface"]).toBe("#fdfcf9");
     expect(vars["--panel-2"]).toBeTruthy();
     expect(vars["--fw-surface-2"]).toBe(vars["--panel-2"]);
     expect(vars["--gem-surface-2"]).toBe(vars["--panel-2"]);
-    expect(vars["--accent"]).toBe("#0f766e");
-    expect(vars["--gem-accent"]).toBe("#0f766e");
-    expect(vars["--fw-accent"]).toBe("#0f766e");
+    expect(vars["--accent"]).toBe("#1159b8");
+    expect(vars["--gem-accent"]).toBe("#1159b8");
+    expect(vars["--fw-accent"]).toBe("#1159b8");
     expect(vars["--accent-ink"]).toBeTruthy();
     expect(vars["--fw-color-scheme"]).toBe("light");
 
@@ -163,8 +163,8 @@ describe("Pre-OSS UI Polish Wave — Theme Token Propagation Across Active Surfa
     };
 
     applyThemeVarsToElement(alabaster, fakeEl);
-    expect(applied.get("--bg")).toBe("#f5f2eb");
-    expect(applied.get("--gem-surface")).toBe("#ffffff");
+    expect(applied.get("--bg")).toBe("#f2f0ea");
+    expect(applied.get("--gem-surface")).toBe("#fdfcf9");
     expect(fakeEl.style.colorScheme).toBe("light");
     expect(attrs.get("data-theme-mode")).toBe("light");
 

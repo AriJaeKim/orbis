@@ -19,7 +19,7 @@ const palettes = {
   },
   'xreal-hud': {
     bg: '#000000', card: '#040406', text: '#F6FBFC', muted: '#DAE5E7', line: '#57F4EF',
-    accent: '#57F4EF', onAccent: '#000000', error: '#FBAFA9',
+    accent: '#57F4EF', onAccent: '#000000', error: '#FCB8B3',
   },
 };
 export type ThemeName = keyof typeof palettes;

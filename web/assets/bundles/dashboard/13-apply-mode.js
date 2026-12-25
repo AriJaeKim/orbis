@@ -95,12 +95,12 @@
       ok: "#68DDA4",
       amber: "#F7BE58",
       danger: "#F9A19E",
-      violet: "#BDAEFF",
+      violet: "#BDB1F8",
       track: "#1E2228",
       orbAccent: "#FF7A1A",
       orbRingInner: "#F7BE58",
       orbRingMid: "#7DC9FC",
-      orbRingOuter: "#BDAEFF"
+      orbRingOuter: "#BDB1F8"
     },
     alabaster: {
       id: "alabaster",
@@ -147,12 +147,12 @@
       ok: "#5AE6AF",
       amber: "#FAC757",
       danger: "#FD9DA6",
-      violet: "#CEAAFD",
+      violet: "#CCAEF2",
       track: "#1B1F38",
       orbAccent: "#FF4FD8",
       orbRingInner: "#FF4FD8",
       orbRingMid: "#62D5F9",
-      orbRingOuter: "#CEAAFD"
+      orbRingOuter: "#CCAEF2"
     },
     "forest-calm": {
       id: "forest-calm",
@@ -197,14 +197,14 @@
       lineFocus: "rgba(255, 186, 82, 0.45)",
       accent: "#FBB74A",
       ok: "#A3DD7C",
-      amber: "#FFB272",
+      amber: "#FBB682",
       danger: "#FAA39D",
       violet: "#E9CA65",
       track: "#2E1F10",
       orbAccent: "#FBB74A",
       orbRingInner: "#E9CA65",
       orbRingMid: "#FBB74A",
-      orbRingOuter: "#FFB272"
+      orbRingOuter: "#FBB682"
     },
     "sakura-anime": {
       id: "sakura-anime",
@@ -225,11 +225,11 @@
       ok: "#6CE5CC",
       amber: "#F5CE6C",
       danger: "#FDA0A3",
-      violet: "#D4B5FE",
+      violet: "#D2B8F6",
       track: "#2F1D2C",
       orbAccent: "#FAA2C9",
       orbRingInner: "#FAA2C9",
-      orbRingMid: "#D4B5FE",
+      orbRingMid: "#D2B8F6",
       orbRingOuter: "#6CE5CC"
     },
     "high-contrast": {
@@ -251,7 +251,7 @@
       ok: "#70F6B0",
       amber: "#FDD674",
       danger: "#FBAFAE",
-      violet: "#CDC1FF",
+      violet: "#CDC3FD",
       track: "#171B20",
       orbAccent: "#FDD674",
       orbRingInner: "#FDD674",
@@ -276,8 +276,8 @@
       accent: "#57F4EF",
       ok: "#7AF7AB",
       amber: "#FEDB6D",
-      danger: "#FBAFA9",
-      violet: "#D3C3FF",
+      danger: "#FCB8B3",
+      violet: "#D2C6FC",
       track: "#0D1013",
       orbAccent: "#57F4EF",
       orbRingInner: "#FEDB6D",
@@ -394,7 +394,7 @@
     const ok = ensureContrast(core.ok || (isLight ? "#14744D" : "#68DDA4"), card, 4.5);
     const amber = ensureContrast(core.amber || (isLight ? "#86581D" : "#F7BE58"), card, 4.5);
     const danger = ensureContrast(core.danger || (isLight ? "#B02429" : "#F9A19E"), card, 4.5);
-    const violet = ensureContrast(core.violet || (isLight ? "#5E47A9" : "#BDAEFF"), card, 4.5);
+    const violet = ensureContrast(core.violet || (isLight ? "#5E47A9" : "#BDB1F8"), card, 4.5);
     const line = core.line || rgbaFromHex(isLight ? "#111317" : "#FFFFFF", isLight ? 0.10 : 0.11);
     const lineStrong = core.lineStrong || rgbaFromHex(isLight ? "#111317" : "#FFFFFF", isLight ? 0.20 : 0.22);
     const lineFocus = core.lineFocus || rgbaFromHex(accent, 0.55);
