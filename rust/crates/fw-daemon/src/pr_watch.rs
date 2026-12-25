@@ -555,12 +555,14 @@ impl PrWatcher {
 
     /// Draft a bounded, fixed-vocabulary CI repair task packet for a watched PR after
     /// checking ESTOP, provider pacing, the 30-PR open cap, and the per-PR repair budget.
+    /// `open_pr_count` must be the repository's live open PR count (`None` fails closed).
     pub fn ci_heal_draft_repair(
         &self,
         id: &str,
         raw_log: &str,
         job_name: &str,
         pacing: ProviderGateDecision,
+        open_pr_count: Option<usize>,
         now: DateTime<Utc>,
     ) -> Result<RepairDraftOutcome, PrWatchError> {
         let live = self.snapshot()?;
@@ -575,14 +577,19 @@ impl PrWatcher {
             .map(|s| s.head_sha.as_str())
             .filter(|sha| !sha.is_empty())
             .ok_or(PrWatchError::new(409, "missing_head_sha"))?;
-        let open_prs: std::collections::HashSet<_> =
-            live.watches.iter().map(|w| w.pr.url()).collect();
-        let toggle_state = self.toggles.as_ref().and_then(|s| s.load().ok());
+        let toggle_state = match &self.toggles {
+            Some(store) => Some(
+                store
+                    .load()
+                    .map_err(|_| PrWatchError::new(503, "engine_settings_unavailable"))?,
+            ),
+            None => None,
+        };
         let state_dir = self.lock_path.as_deref().and_then(Path::parent);
         let gates = RepairGateContext::from_runtime(
             state_dir,
             pacing,
-            Some(open_prs.len()),
+            open_pr_count,
             toggle_state.as_ref(),
         );
         let classification = ci_heal::classify_log(raw_log);
@@ -745,6 +752,7 @@ impl PrWatcher {
 fn map_train_err(err: MergeTrainError) -> PrWatchError {
     match err {
         MergeTrainError::InvalidInput(_) => PrWatchError::new(400, "invalid_merge_train_input"),
+        MergeTrainError::MissingObject(_) => PrWatchError::new(400, "missing_git_object"),
         MergeTrainError::GitUnavailable => PrWatchError::new(503, "git_unavailable"),
         MergeTrainError::GitTimedOut => PrWatchError::new(504, "git_timeout"),
         MergeTrainError::GitFailed(_) => PrWatchError::new(502, "git_failed"),

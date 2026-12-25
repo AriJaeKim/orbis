@@ -45,6 +45,7 @@ pub enum MergeTreeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeTrainError {
     InvalidInput(&'static str),
+    MissingObject(String),
     GitUnavailable,
     GitTimedOut,
     GitFailed(String),
@@ -54,6 +55,7 @@ impl fmt::Display for MergeTrainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(code) => write!(f, "invalid_input:{code}"),
+            Self::MissingObject(detail) => write!(f, "missing_object:{detail}"),
             Self::GitUnavailable => write!(f, "git_unavailable"),
             Self::GitTimedOut => write!(f, "git_timed_out"),
             Self::GitFailed(detail) => write!(f, "git_failed:{detail}"),
@@ -117,21 +119,17 @@ impl SystemGitMergeTree {
         if !repo_path.is_dir() {
             return Err(MergeTrainError::InvalidInput("invalid_repo_path"));
         }
-        let mut cmd = Command::new("git");
-        cmd.env_clear();
-        for key in fw_core::child_env::BASELINE_ENV_VARS {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
+        let mut cmd = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_AUTHOR_NAME", "orbis-merge-train")
             .env("GIT_AUTHOR_EMAIL", "merge-train@example.com")
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
             .env("GIT_COMMITTER_NAME", "orbis-merge-train")
             .env("GIT_COMMITTER_EMAIL", "merge-train@example.com")
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
             .arg("-C")
             .arg(repo_path)
             .arg("--no-replace-objects")
@@ -243,13 +241,29 @@ impl GitMergeTreeOps for SystemGitMergeTree {
                     .map_err(|_| MergeTrainError::GitFailed("invalid_tree_oid".into()))?;
                 Ok(MergeTreeOutcome::Clean { tree_oid })
             }
-            Some(1) => Ok(MergeTreeOutcome::Conflict {
-                detail: summarize_conflict(&stdout, &stderr),
-            }),
-            other => Err(MergeTrainError::GitFailed(format!(
-                "merge_tree_exit_{}",
-                other.map_or_else(|| "signal".to_owned(), |c| c.to_string())
-            ))),
+            Some(1) => {
+                if let Some(missing) = detect_missing_object(&stdout, &stderr) {
+                    return Err(MergeTrainError::MissingObject(missing));
+                }
+                let first_line = stdout.lines().next().unwrap_or_default();
+                if normalize_oid(first_line).is_err() {
+                    return Err(MergeTrainError::GitFailed(summarize_conflict(
+                        &stdout, &stderr,
+                    )));
+                }
+                Ok(MergeTreeOutcome::Conflict {
+                    detail: summarize_conflict(&stdout, &stderr),
+                })
+            }
+            other => {
+                if let Some(missing) = detect_missing_object(&stdout, &stderr) {
+                    return Err(MergeTrainError::MissingObject(missing));
+                }
+                Err(MergeTrainError::GitFailed(format!(
+                    "merge_tree_exit_{}",
+                    other.map_or_else(|| "signal".to_owned(), |c| c.to_string())
+                )))
+            }
         }
     }
 
@@ -299,6 +313,31 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>>
         }
     }
     Ok(out)
+}
+
+fn detect_missing_object(stdout: &str, stderr: &str) -> Option<String> {
+    const MISSING_MARKERS: &[&str] = &[
+        "not something we can merge",
+        "invalid object name",
+        "not a valid object name",
+        "unknown revision",
+        "bad object",
+        "ambiguous argument",
+    ];
+    stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            MISSING_MARKERS.iter().any(|m| lower.contains(m))
+        })
+        .map(|line| {
+            line.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_CONFLICT_DETAIL_CHARS)
+                .collect()
+        })
 }
 
 fn summarize_conflict(stdout: &str, stderr: &str) -> String {

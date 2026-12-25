@@ -80,6 +80,7 @@ pub struct MergeTrainPlan {
 pub enum TrainBuildStatus {
     Passed,
     Empty,
+    BaseCheckFailed,
     Failed,
 }
 
@@ -122,7 +123,9 @@ impl RepairSafetyPolicy {
             forbidden_path_prefixes: vec![
                 ".github/workflows/".to_owned(),
                 "tools/file_size_baseline.json".to_owned(),
-                "tools/file_size.py".to_owned(),
+                "tools/file_size_policy.json".to_owned(),
+                "tools/file_size_waivers.json".to_owned(),
+                "tools/file_size/".to_owned(),
             ],
         }
     }

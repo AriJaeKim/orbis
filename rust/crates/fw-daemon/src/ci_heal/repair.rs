@@ -101,6 +101,7 @@ impl RepairDraftOutcome {
 pub enum RepairPolicyViolation {
     WorkflowEditForbidden { path: String },
     FileSizeCapEditForbidden { path: String },
+    UnsafePathTraversal { path: String },
     TestDeletionForbidden { detail: String },
     TestSkipForbidden { detail: String },
     MergeCommandForbidden { detail: String },
@@ -288,13 +289,104 @@ fn budget_error_code(err: BudgetError) -> String {
     err.to_string()
 }
 
-fn normalize_repo_path(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches("a/")
-        .trim_start_matches("b/")
-        .to_ascii_lowercase()
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Normalize a repo-relative path from caller input or a git diff header.
+/// Fails closed with `Err` if any `..` traversal segment is present.
+fn normalize_repo_path(path: &str) -> Result<String, RepairPolicyViolation> {
+    let without_ts = path.split('\t').next().unwrap_or(path);
+    let unquoted = unquote_git_path(without_ts);
+    let replaced = unquoted.replace('\\', "/");
+    let mut s = replaced.as_str().trim();
+    if let Some(rest) = s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")) {
+        s = rest;
+    }
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    if s.split('/').any(|seg| seg == "..") {
+        return Err(RepairPolicyViolation::UnsafePathTraversal {
+            path: path.trim().to_owned(),
+        });
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
+fn check_forbidden_path(raw_path: &str) -> Result<String, RepairPolicyViolation> {
+    let norm = normalize_repo_path(raw_path)?;
+    if norm.starts_with(".github/workflows/") || norm == ".github/workflows" {
+        return Err(RepairPolicyViolation::WorkflowEditForbidden {
+            path: raw_path.trim().to_owned(),
+        });
+    }
+    if norm == "tools/file_size_baseline.json"
+        || norm == "tools/file_size_policy.json"
+        || norm == "tools/file_size_waivers.json"
+        || norm == "tools/file_size"
+        || norm.starts_with("tools/file_size/")
+    {
+        return Err(RepairPolicyViolation::FileSizeCapEditForbidden {
+            path: raw_path.trim().to_owned(),
+        });
+    }
+    Ok(norm)
+}
+
+fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("diff --git ")?.trim();
+    if rest.starts_with('"') {
+        let mut idx = 1;
+        let bytes = rest.as_bytes();
+        while idx < bytes.len() {
+            if bytes[idx] == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if bytes[idx] == b'"' {
+                let first = rest[..=idx].to_owned();
+                let second = rest[idx + 1..].trim().to_owned();
+                return Some((first, second));
+            }
+            idx += 1;
+        }
+        None
+    } else {
+        let (first, second) = rest.split_once(' ')?;
+        Some((first.to_owned(), second.trim().to_owned()))
+    }
 }
 
 fn is_test_path(normalized: &str) -> bool {
@@ -312,61 +404,100 @@ const TEST_SKIP_PATTERNS: &[&str] = &[
     "#[ignore =",
     "#[ignore=",
     "@unittest.skip",
+    "@unittest.expectedfailure",
     "@pytest.mark.skip",
+    "pytest.skip(",
+    "pytest.mark.xfail",
     "self.skiptest(",
     "test.skip(",
     "it.skip(",
     "describe.skip(",
+    "xit(",
+    "xdescribe(",
 ];
 
-fn line_has_forbidden_merge(lower: &str) -> bool {
-    let gh_merge = concat!("gh pr ", "merge");
-    if lower.contains(gh_merge) {
+fn line_has_test_skip(lower: &str) -> bool {
+    if TEST_SKIP_PATTERNS.iter().any(|p| lower.contains(p)) {
         return true;
     }
+    lower.contains("#[cfg_attr(") && lower.contains("ignore")
+}
+
+fn line_has_forbidden_merge(lower: &str) -> bool {
+    let code_part = lower.split('#').next().unwrap_or("");
+    let gh_merge = concat!("gh pr ", "merge");
+    if code_part.contains(gh_merge) {
+        return true;
+    }
+    // Catch `gh pr ... merge` and array/argv forms like `["gh", "pr", "merge"]`.
+    if let Some(gh_idx) = code_part.find("gh") {
+        let after_gh = &code_part[gh_idx + 2..];
+        if let Some(pr_idx) = after_gh.find("pr") {
+            let after_pr = &after_gh[pr_idx + 2..];
+            if after_pr.contains("merge")
+                && (code_part.contains("gh pr ")
+                    || (code_part.contains("\"gh\"") && code_part.contains("\"pr\""))
+                    || (code_part.contains("'gh'") && code_part.contains("'pr'")))
+            {
+                return true;
+            }
+        }
+    }
     let neon_merge = concat!("neon_", "merge.py");
-    lower.contains(neon_merge) && !lower.contains("--dry-run")
+    code_part.contains(neon_merge) && !code_part.contains("--dry-run")
+}
+
+fn is_test_definition_line(trimmed: &str) -> bool {
+    trimmed == "#[test]"
+        || trimmed == "#[tokio::test]"
+        || trimmed.starts_with("def test_")
+        || trimmed.starts_with("async def test_")
+        || trimmed.starts_with("it(")
+        || trimmed.starts_with("test(")
 }
 
 /// Validate proposed repair file paths and unified diff text against [`RepairSafetyPolicy`].
-/// Enforces: no `.github/workflows/` edits, no file-size cap raises, no test deletions or
-/// skips, and no merge command invocations.
+/// Enforces: no `.github/workflows/` edits, no file-size cap raises, no `..` path
+/// traversal, no test deletions or skips, and no merge command invocations.
 pub fn validate_repair_diff(
     changed_paths: &[&str],
     unified_diff: &str,
 ) -> Result<(), RepairPolicyViolation> {
     for raw_path in changed_paths {
-        let norm = normalize_repo_path(raw_path);
-        if norm.starts_with(".github/workflows/") || norm == ".github/workflows" {
-            return Err(RepairPolicyViolation::WorkflowEditForbidden {
-                path: (*raw_path).to_owned(),
-            });
-        }
-        if norm == "tools/file_size_baseline.json" || norm == "tools/file_size.py" {
-            return Err(RepairPolicyViolation::FileSizeCapEditForbidden {
-                path: (*raw_path).to_owned(),
-            });
-        }
+        check_forbidden_path(raw_path)?;
     }
 
     let mut current_old_path: Option<String> = None;
-    let mut removed_test_attrs: usize = 0;
-    let mut added_test_attrs: usize = 0;
+    let mut removed_tests: usize = 0;
+    let mut added_tests: usize = 0;
 
     for line in unified_diff.lines() {
+        if let Some((a_path, b_path)) = parse_diff_git_paths(line) {
+            check_forbidden_path(&a_path)?;
+            check_forbidden_path(&b_path)?;
+            continue;
+        }
         if let Some(old_path) = line.strip_prefix("--- ") {
-            current_old_path = Some(normalize_repo_path(old_path));
+            let trimmed = old_path.split('\t').next().unwrap_or(old_path).trim();
+            if trimmed == "/dev/null" {
+                current_old_path = None;
+            } else {
+                current_old_path = Some(check_forbidden_path(trimmed)?);
+            }
             continue;
         }
         if let Some(new_path) = line.strip_prefix("+++ ") {
-            let trimmed = new_path.trim();
-            if trimmed == "/dev/null"
-                && let Some(old) = &current_old_path
-                && is_test_path(old)
-            {
-                return Err(RepairPolicyViolation::TestDeletionForbidden {
-                    detail: format!("deleted test file: {old}"),
-                });
+            let trimmed = new_path.split('\t').next().unwrap_or(new_path).trim();
+            if trimmed == "/dev/null" {
+                if let Some(old) = &current_old_path
+                    && is_test_path(old)
+                {
+                    return Err(RepairPolicyViolation::TestDeletionForbidden {
+                        detail: format!("deleted test file: {old}"),
+                    });
+                }
+            } else {
+                check_forbidden_path(trimmed)?;
             }
             continue;
         }
@@ -375,7 +506,7 @@ pub fn validate_repair_diff(
         }
         if let Some(added) = line.strip_prefix('+') {
             let lower = added.to_ascii_lowercase();
-            if TEST_SKIP_PATTERNS.iter().any(|p| lower.contains(p)) {
+            if line_has_test_skip(&lower) {
                 return Err(RepairPolicyViolation::TestSkipForbidden {
                     detail: "proposed diff introduces a test skip/ignore attribute".to_owned(),
                 });
@@ -392,22 +523,20 @@ pub fn validate_repair_diff(
                         .unwrap_or_else(|| "unknown".to_owned()),
                 });
             }
-            let trimmed = added.trim();
-            if trimmed == "#[test]" || trimmed == "#[tokio::test]" {
-                added_test_attrs += 1;
+            if is_test_definition_line(added.trim()) {
+                added_tests += 1;
             }
-        } else if let Some(removed) = line.strip_prefix('-') {
-            let trimmed = removed.trim();
-            if trimmed == "#[test]" || trimmed == "#[tokio::test]" {
-                removed_test_attrs += 1;
-            }
+        } else if let Some(removed) = line.strip_prefix('-')
+            && is_test_definition_line(removed.trim())
+        {
+            removed_tests += 1;
         }
     }
 
-    if removed_test_attrs > added_test_attrs {
+    if removed_tests > added_tests {
         return Err(RepairPolicyViolation::TestDeletionForbidden {
             detail: format!(
-                "removed {removed_test_attrs} test attribute(s) while adding {added_test_attrs}"
+                "removed {removed_tests} test definition(s) while adding {added_tests}"
             ),
         });
     }
@@ -610,5 +739,59 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn repair_safety_policy_catches_evasions_diff_headers_and_real_cap_files() {
+        for path in [
+            "tools/file_size_policy.json",
+            "tools/file_size_waivers.json",
+            "tools/file_size/policy.py",
+        ] {
+            assert!(matches!(
+                validate_repair_diff(&[path], ""),
+                Err(RepairPolicyViolation::FileSizeCapEditForbidden { .. })
+            ));
+        }
+        assert!(matches!(
+            validate_repair_diff(&["a/./.github/workflows/ci.yml"], ""),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+        assert!(matches!(
+            validate_repair_diff(&["/.github/workflows/ci.yml"], ""),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+        assert!(matches!(
+            validate_repair_diff(&["../.github/workflows/ci.yml"], ""),
+            Err(RepairPolicyViolation::UnsafePathTraversal { .. })
+        ));
+        let wf_diff = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n\
+                       --- a/.github/workflows/ci.yml\t2026-01-01\n\
+                       +++ b/.github/workflows/ci.yml\t2026-01-01\n";
+        assert!(matches!(
+            validate_repair_diff(&[], wf_diff),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+        for del in ["-def test_safety():\n", "-it('works', () => {});\n"] {
+            assert!(matches!(
+                validate_repair_diff(&[], del),
+                Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+            ));
+        }
+        for skip in ["+pytest.skip(\"flaky\")\n", "+#[cfg_attr(windows, ignore)]\n"] {
+            assert!(matches!(
+                validate_repair_diff(&[], skip),
+                Err(RepairPolicyViolation::TestSkipForbidden { .. })
+            ));
+        }
+        for merge in [
+            "+cmd.args([\"gh\", \"pr\", \"merge\"])\n",
+            concat!("+python ", "neon_", "merge.py 42 # --dry-run\n"),
+        ] {
+            assert!(matches!(
+                validate_repair_diff(&[], merge),
+                Err(RepairPolicyViolation::MergeCommandForbidden { .. })
+            ));
+        }
     }
 }

@@ -69,11 +69,22 @@ pub fn plan_train(
         valid_slices.push(normalized);
     }
 
-    // Phase 1: Filter out slices that conflict directly with `base_sha`.
-    let mut base_clean = Vec::new();
+    // Phase 1: Merge each candidate against `base_sha` into a virtual base-merged commit so
+    // Phase 2 compares only each PR's delta on top of `base_sha` (preventing false conflicts
+    // for branches behind `base_sha`).
+    let mut base_clean: Vec<(TrainSlice, String)> = Vec::new();
     for slice in valid_slices {
         match git.merge_tree(repo_path, &base_sha, &slice.head_sha, None)? {
-            MergeTreeOutcome::Clean { .. } => base_clean.push(slice),
+            MergeTreeOutcome::Clean { tree_oid } => {
+                let msg = format!("rollup plan base-merge #{}", slice.pr_number);
+                let rebased = git.commit_tree(
+                    repo_path,
+                    &tree_oid,
+                    &[&base_sha, &slice.head_sha],
+                    &msg,
+                )?;
+                base_clean.push((slice, rebased));
+            }
             MergeTreeOutcome::Conflict { detail } => {
                 dropped.push(DroppedTrainSlice {
                     slice,
@@ -83,15 +94,16 @@ pub fn plan_train(
         }
     }
 
-    // Phase 2: Pairwise non-mutating `merge-tree --write-tree --merge-base=<base>` probes.
+    // Phase 2: Pairwise non-mutating `merge-tree --write-tree --merge-base=<base>` probes
+    // using the Phase-1 base-merged virtual commits.
     let mut pairwise_conflicts = Vec::new();
     let mut conflict_map: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
     for i in 0..base_clean.len() {
         for j in (i + 1)..base_clean.len() {
-            let a = &base_clean[i];
-            let b = &base_clean[j];
+            let (a, a_merged) = &base_clean[i];
+            let (b, b_merged) = &base_clean[j];
             if let MergeTreeOutcome::Conflict { detail } =
-                git.merge_tree(repo_path, &a.head_sha, &b.head_sha, Some(&base_sha))?
+                git.merge_tree(repo_path, a_merged, b_merged, Some(&base_sha))?
             {
                 let (pr_a, pr_b) = if a.pr_number <= b.pr_number {
                     (a.pr_number, b.pr_number)
@@ -117,7 +129,7 @@ pub fn plan_train(
 
     // Phase 3: Deterministic ordering — prefer fewer conflicts first so one noisy PR does
     // not displace multiple clean PRs, then by priority ASC, then pr_number ASC.
-    base_clean.sort_by_key(|s| {
+    base_clean.sort_by_key(|(s, _)| {
         let degree = conflict_map.get(&s.pr_number).map_or(0, BTreeMap::len);
         (degree, s.priority, s.pr_number)
     });
@@ -127,7 +139,7 @@ pub fn plan_train(
     let mut current_commit = base_sha.clone();
     let mut rollup_tree_oid: Option<String> = None;
 
-    for slice in base_clean {
+    for (slice, _) in base_clean {
         if let Some((&blocking_pr, detail)) = conflict_map
             .get(&slice.pr_number)
             .and_then(|neighbors| {
@@ -314,6 +326,50 @@ mod tests {
             plan.dropped
                 .iter()
                 .any(|d| d.slice.pr_number == 22 && matches!(d.reason, TrainDropReason::InvalidSlice { .. }))
+        );
+    }
+
+    #[test]
+    fn behind_base_branch_does_not_falsely_conflict_with_pr_editing_dev_line() {
+        let dir = TempDir::new().unwrap();
+        let old_base = init_base_repo(dir.path());
+        // PR S branches from old_base (behind dev) and touches an independent file.
+        let pr_s = commit_branch_change(dir.path(), &old_base, "pr-s", "independent.txt", "ok\n");
+        // dev advances and edits shared.txt line 1.
+        std::fs::write(dir.path().join("shared.txt"), "dev-line1\nline2\nline3\n").unwrap();
+        run_git(dir.path(), &["add", "shared.txt"]);
+        run_git(dir.path(), &["commit", "-m", "dev edits shared.txt"]);
+        let new_base = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        // PR A branches from new_base and edits the dev-touched line in shared.txt.
+        let pr_a = commit_branch_change(
+            dir.path(),
+            &new_base,
+            "pr-a",
+            "shared.txt",
+            "pr-a-line1\nline2\nline3\n",
+        );
+
+        let candidates = vec![make_slice(30, pr_s, 0), make_slice(31, pr_a, 1)];
+        let git = SystemGitMergeTree::default();
+        let plan = plan_train(dir.path(), &new_base, &candidates, &git).unwrap();
+
+        assert!(plan.pairwise_conflicts.is_empty());
+        assert!(plan.dropped.is_empty());
+        let ordered_prs: Vec<u64> = plan.ordered_slices.iter().map(|s| s.pr_number).collect();
+        assert_eq!(ordered_prs, vec![30, 31]);
+    }
+
+    #[test]
+    fn missing_object_returns_error_instead_of_base_conflict() {
+        let dir = TempDir::new().unwrap();
+        let base_sha = init_base_repo(dir.path());
+        let nonexistent = "f".repeat(40);
+        let git = SystemGitMergeTree::default();
+        let err = plan_train(dir.path(), &base_sha, &[make_slice(99, nonexistent, 0)], &git)
+            .unwrap_err();
+        assert!(
+            matches!(err, MergeTrainError::MissingObject(_)),
+            "expected MissingObject error, got: {err:?}"
         );
     }
 }

@@ -473,12 +473,25 @@ fn pr_watcher_drafts_ci_repair_and_plans_builds_merge_train() {
         .unwrap()
         .to_owned();
 
+    let denied = watcher
+        .ci_heal_draft_repair(
+            &id,
+            "error: clippy::needless_return",
+            "rust-clippy",
+            ProviderGateDecision::Allow,
+            None,
+            now(),
+        )
+        .unwrap();
+    assert!(!denied.is_drafted(), "None open_pr_count must fail closed: {denied:?}");
+
     let draft = watcher
         .ci_heal_draft_repair(
             &id,
             "error: clippy::needless_return",
             "rust-clippy",
             ProviderGateDecision::Allow,
+            Some(5),
             now(),
         )
         .unwrap();

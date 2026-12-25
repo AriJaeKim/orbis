@@ -158,6 +158,7 @@ where
     let mut dropped = plan.dropped.clone();
     let mut checks_run: u32 = 0;
     let mut bisect_rounds: u32 = 0;
+    let mut base_verified = false;
 
     loop {
         if active.is_empty() {
@@ -205,6 +206,24 @@ where
                 });
             }
             Err(err) => {
+                // Before bisecting, verify `base_sha` itself once so a broken base or
+                // environment does not falsely drop every slice as `CheckFailed`.
+                if !base_verified {
+                    base_verified = true;
+                    checks_run = checks_run.saturating_add(1);
+                    if check(&base_sha, &[]).is_err() {
+                        return Ok(TrainBuildOutcome {
+                            base_sha,
+                            status: TrainBuildStatus::BaseCheckFailed,
+                            included_slices: Vec::new(),
+                            dropped_slices: dropped,
+                            rollup_commit_sha: None,
+                            rollup_tree_oid: None,
+                            checks_run,
+                            bisect_rounds,
+                        });
+                    }
+                }
                 if bisect_rounds >= MAX_BISECT_ROUNDS {
                     for slice in active.drain(..) {
                         dropped.push(DroppedTrainSlice {
@@ -368,8 +387,12 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = build_rollup(dir.path(), &plan, &git, |_commit, _slices| {
-            Err("always fails".into())
+        let outcome = build_rollup(dir.path(), &plan, &git, |_commit, slices| {
+            if slices.is_empty() {
+                Ok(())
+            } else {
+                Err("slice fails".into())
+            }
         })
         .unwrap();
 
@@ -377,5 +400,32 @@ mod tests {
         assert!(outcome.included_slices.is_empty());
         assert_eq!(outcome.dropped_slices.len(), 2);
         assert!(outcome.rollup_commit_sha.is_none());
+    }
+
+    #[test]
+    fn broken_base_returns_base_check_failed_without_dropping_slices() {
+        let dir = TempDir::new().unwrap();
+        let base_sha = init_base_repo(dir.path());
+        let sha1 = commit_branch_change(dir.path(), &base_sha, "pr-1", "a.txt", "a\n");
+        let sha2 = commit_branch_change(dir.path(), &base_sha, "pr-2", "b.txt", "b\n");
+        let git = SystemGitMergeTree::default();
+        let plan = plan_train(
+            dir.path(),
+            &base_sha,
+            &[make_slice(1, sha1), make_slice(2, sha2)],
+            &git,
+        )
+        .unwrap();
+
+        let outcome = build_rollup(dir.path(), &plan, &git, |_commit, _slices| {
+            Err("base environment broken".into())
+        })
+        .unwrap();
+
+        assert_eq!(outcome.status, TrainBuildStatus::BaseCheckFailed);
+        assert!(outcome.included_slices.is_empty());
+        assert!(outcome.dropped_slices.is_empty());
+        assert_eq!(outcome.bisect_rounds, 0);
+        assert_eq!(outcome.checks_run, 2);
     }
 }
