@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
+import { KeepAlive } from "../KeepAlive";
 import { changePeerConfigSync, fetchPeerConfigSync, parsePeerConfigSync } from "../peerConfigSyncApi";
 import { PeerConfigSyncCard } from "./PeerConfigSyncCard";
 
@@ -34,6 +35,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -77,6 +79,58 @@ describe("PeerConfigSyncCard", () => {
     render(<PeerConfigSyncCard load={load} save={() => Promise.reject(new Error("HTTP 409"))} />);
     fireEvent.click(await screen.findByRole("button", { name: "Sync Now" }));
     expect((await screen.findByRole("alert")).textContent).toContain("Could not update config sync");
+  });
+
+  it("does not livelock or stack concurrent peer config sync polls when latency exceeds 10s", async () => {
+    vi.useFakeTimers();
+    let resolveFirst!: (value: ReturnType<typeof parsePeerConfigSync>) => void;
+    const load = vi.fn()
+      .mockImplementationOnce(() => new Promise<ReturnType<typeof parsePeerConfigSync>>((res) => { resolveFirst = res; }))
+      .mockResolvedValue(parsePeerConfigSync(reply({ config_revision: 9 })));
+
+    render(<PeerConfigSyncCard load={load} />);
+    expect(load).toHaveBeenCalledTimes(1);
+
+    // Advance past 2.5 poll intervals while the first request is still pending.
+    await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+    expect(load).toHaveBeenCalledTimes(1);
+
+    // Resolving the slow response updates the card instead of being discarded by a newer tick.
+    await act(async () => { resolveFirst(parsePeerConfigSync(reply({ config_revision: 7 }))); });
+    expect(screen.getByRole("status").textContent).toContain("In Sync · Revision 7");
+
+    // Next poll runs 10s after the first request settled.
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("status").textContent).toContain("Revision 9");
+  });
+
+  it("pauses 10s background polling while hidden in KeepAlive and resumes when shown", async () => {
+    vi.useFakeTimers();
+    const load = vi.fn(async () => parsePeerConfigSync(reply()));
+    const { rerender } = render(
+      <KeepAlive active={true}>
+        <PeerConfigSyncCard load={load} />
+      </KeepAlive>,
+    );
+    await act(async () => { await Promise.resolve(); });
+    expect(load).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <KeepAlive active={false}>
+        <PeerConfigSyncCard load={load} />
+      </KeepAlive>,
+    );
+    await act(async () => { await vi.advanceTimersByTimeAsync(35_000); });
+    expect(load).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <KeepAlive active={true}>
+        <PeerConfigSyncCard load={load} />
+      </KeepAlive>,
+    );
+    await act(async () => { await Promise.resolve(); });
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });
 

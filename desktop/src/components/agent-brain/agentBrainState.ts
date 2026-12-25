@@ -1,10 +1,9 @@
+import { deriveMcpServerId, slugifyMcpServerName } from "./mcpServerKey";
 export const AGENT_BRAIN_STORAGE_KEY = "fw_desktop_agent_brain_v1";
-
 export type AgentBrainTab = "rules" | "personality" | "agents" | "skills" | "mcp";
 
 export type RuleScope = "global" | "project";
 export type RuleCategory = "standing" | "never_do" | "custom";
-
 export interface RuleEntry {
   id: string;
   title: string;
@@ -474,7 +473,8 @@ export function agentBrainReducer(state: AgentBrainState, action: AgentBrainActi
         }),
       };
     case "add_mcp_server": {
-      const id = nextId("mcp", state.mcpServers.map((m) => m.id));
+      const ids = state.mcpServers.map((m) => m.id);
+      const id = deriveMcpServerId(action.server.name, ids, () => nextId("mcp", ids), SAMPLE_MCP_IDS);
       const server = parseMcpServer({ ...action.server, id }, false);
       return server ? { ...state, mcpServers: [...state.mcpServers, server] } : state;
     }
@@ -569,6 +569,9 @@ export function containsMcpCredentials(value: string): boolean {
 export function validateMcpDraft(server: Omit<McpServerEntry, "id">): string | null {
   const { name, transport, endpoint, args = [], tools, credentialRef } = server;
   if (!name.trim()) return "Enter a server name.";
+  if (slugifyMcpServerName(name) === null) {
+    return "Enter a server name containing ASCII letters, digits, underscores, or hyphens.";
+  }
   if ([name, endpoint, args.join("\n"), ...tools, credentialRef ?? ""].some(containsMcpCredentials)) {
     return CREDENTIAL_ERROR;
   }

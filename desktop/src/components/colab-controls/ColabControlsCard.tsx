@@ -1,5 +1,6 @@
 import { useOnReshow } from "../../KeepAlive";
 import { useCallback, useEffect, useState } from "react";
+import { isLiveTauri } from "../../api";
 import { isBrowserDaemonActive } from "../../browserDaemonTransport";
 import { CollapsibleCard } from "../../CollapsibleCard";
 import {
@@ -72,11 +73,13 @@ export function ColabControlsCard({
 
   useEffect(() => {
     if (initialStatus) return;
-    if (!fetchImpl && !isBrowserDaemonActive()) return;
-    if (typeof fetch !== "function" && !fetchImpl) return;
+    if (!fetchImpl && !isLiveTauri() && !isBrowserDaemonActive()) return;
+    if (!fetchImpl && !isLiveTauri() && typeof fetch !== "function") return;
     void refresh();
   }, [fetchImpl, initialStatus, refresh]);
-  useOnReshow(() => { if (!initialStatus && (fetchImpl || isBrowserDaemonActive())) void refresh(); });
+  useOnReshow(() => {
+    if (!initialStatus && (fetchImpl || isLiveTauri() || isBrowserDaemonActive())) void refresh();
+  });
 
   const handleStart = useCallback(async () => {
     setBusy("start");

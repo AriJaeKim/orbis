@@ -2,6 +2,7 @@ import { V1_ROUTES } from "./generated/v1-client";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "./browserDaemonTransport";
+import { MCP_SERVER_NAME_PATTERN, resolveMcpServerKey } from "./components/agent-brain/mcpServerKey";
 import type { McpServerEntry, McpStatusById } from "./components/agent-brain/agentBrainState";
 import type { OrbitNode, OrbitRoute } from "./components/orbit/types";
 import type { StorageSweeperTelemetry, SweeperCandidate, TokenEfficiencyTelemetry } from "./components/pro-power/types";
@@ -60,7 +61,7 @@ function requiredCount(value: unknown, what: string): number {
 /// The harness configs an MCP draft is written to. Antigravity is read-only here.
 export const MCP_APPLY_TARGETS = ["claude", "codex"] as const;
 /// The daemon's server-name rule.
-export const MCP_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+export const MCP_NAME_PATTERN = MCP_SERVER_NAME_PATTERN;
 
 interface McpInventory {
   complete: boolean;
@@ -95,7 +96,9 @@ export function mcpStatusesFor(servers: readonly McpServerEntry[], inventory: Mc
   const statuses: Record<string, "standby" | "disabled"> = {};
   if (!inventory.complete) return statuses;
   for (const server of servers) {
-    const transports = inventory.servers.get(server.id);
+    const key = resolveMcpServerKey(server);
+    if (!key) continue;
+    const transports = inventory.servers.get(key);
     if (server.enabled && server.transport === "stdio" &&
         MCP_APPLY_TARGETS.every((target) => transports?.get(target) === "stdio")) {
       statuses[server.id] = "standby";
@@ -108,10 +111,11 @@ export function mcpStatusesFor(servers: readonly McpServerEntry[], inventory: Mc
 /// The MCP server creation body for an enabled stdio draft, or null when the daemon cannot take it.
 /// Credential references are never sent: the env map stays empty.
 export function mcpAddBody(server: McpServerEntry): Json | null {
-  if (!server.enabled || server.transport !== "stdio" || !MCP_NAME_PATTERN.test(server.id)) return null;
+  const name = resolveMcpServerKey(server);
+  if (!server.enabled || server.transport !== "stdio" || !name) return null;
   const command = server.endpoint.trim();
   if (!command) return null;
-  return { name: server.id, command, args: server.args ?? [], env: {}, targets: [...MCP_APPLY_TARGETS] };
+  return { name, command, args: server.args ?? [], env: {}, targets: [...MCP_APPLY_TARGETS] };
 }
 
 // ---- Safety hooks host state ----

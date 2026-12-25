@@ -6,11 +6,18 @@ import {
 } from "./safetyGuardrails";
 
 function GuardrailSwitches({ initial }: { initial: Guardrails }) {
+  const [prevInitial, setPrevInitial] = useState(initial);
   const [values, setValues] = useState(initial);
+  const [interacted, setInteracted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  if (initial !== prevInitial) {
+    setPrevInitial(initial);
+    if (!interacted) setValues(initial);
+  }
 
   function toggle(key: GuardrailKey, label: string, next: boolean) {
+    setInteracted(true);
     setSaving(true);
     setError(null);
     saveGuardrail(key, next).then(
@@ -49,7 +56,7 @@ export function SafetyGuardrailsCard() {
     <section data-testid="safety-guardrails-card" aria-label="Safety guardrails">
       <h3>Safety guardrails</h3>
       <LiveFeed source="Safety guardrails" load={loadGuardrails}
-        render={(values) => values && <GuardrailSwitches initial={values} />} />
+        render={(values, _reload, _rev, refreshRev) => values && <GuardrailSwitches key={refreshRev} initial={values} />} />
     </section>
   );
 }

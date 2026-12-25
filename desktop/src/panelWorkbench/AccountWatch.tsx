@@ -90,9 +90,9 @@ export default function AccountWatch() {
   return <section className="monitor-panel">
     <p role="status">{message}</p>
     <fieldset disabled={busy}>
-      <LiveFeed key={revision} source="Account Watch" load={load} render={data => data && <>
+      <LiveFeed key={revision} source="Account Watch" load={load} render={(data, _reload, feedRevision) => data && <>
         <p><strong>{data.status}</strong> · Delivers to {data.target ?? "unknown"}</p>
-        {data.accounts.map(a => <form key={a.handle} onSubmit={e => { e.preventDefault(); void save(e.currentTarget, a.handle); }}>
+        {data.accounts.map(a => <form key={`${a.handle}-${feedRevision}`} onSubmit={e => { e.preventDefault(); void save(e.currentTarget, a.handle); }}>
           <h3>@{a.handle.replace(/^@/, "")}</h3>
           <p>{a.enabled ? a.x : "Disabled"} · Last check {a.last ?? "unknown"} · Next {a.next ?? "unknown"}</p>
           <p>Seen posts {a.posts ?? "unknown"} · Feed items {a.items ?? "unknown"}</p>

@@ -1,5 +1,5 @@
 import { readView, writeView } from "../viewCache";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 /// Loads one daemon feed for a workbench panel and renders the panel with it.
 ///
@@ -7,24 +7,42 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 /// fail-closed "unavailable" state. A failure is reported with a retry button. Nothing is ever filled in with
 /// sample data.
 
-type FeedState<T> = { kind: "loading" } | { kind: "ready" | "stale" | "cached"; data: T } | { kind: "error" };
+type FeedState<T> =
+  | { kind: "loading"; revision: number; refreshRevision: number }
+  | { kind: "ready" | "stale" | "cached"; data: T; revision: number; refreshRevision: number }
+  | { kind: "error"; revision: number; refreshRevision: number };
 
 export interface LiveFeedProps<T> {
   /// Short name of the daemon source, shown in status text ("RAG index", "Provider sign-in status").
   source: string;
   load: () => Promise<T>;
   pollMs?: number;
-  /// `reload` reads the feed again, for example after a write.
-  render: (data: T | null, reload: () => void) => ReactNode;
+  /// `reload` reads the feed again. `revision` increments on every live load; `refreshRevision` increments on explicit reload.
+  render: (data: T | null, reload: () => void, revision: number, refreshRevision: number) => ReactNode;
 }
 
-function lastReading<T>(load: () => Promise<T>): FeedState<T> {
+function lastReading<T>(load: () => Promise<T>, revision: number, refreshRevision: number): FeedState<T> {
   const data = readView<T>(load);
-  return data === null ? { kind: "loading" } : { kind: "cached", data };
+  return data === null
+    ? { kind: "loading", revision, refreshRevision }
+    : { kind: "cached", data, revision, refreshRevision };
+}
+
+function serializeReading(data: unknown): string | null {
+  if (data === null || data === undefined) return null;
+  try {
+    return JSON.stringify(data);
+  } catch {
+    return null;
+  }
 }
 
 export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) {
-  const [state, setState] = useState<FeedState<T>>(() => lastReading(load));
+  const revisionRef = useRef(0);
+  const refreshRevRef = useRef(0);
+  const prevLoadRef = useRef(load);
+  const lastJsonRef = useRef<string | null>(serializeReading(readView<T>(load)));
+  const [state, setState] = useState<FeedState<T>>(() => lastReading(load, 0, 0));
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
@@ -32,19 +50,44 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let isManualRefresh = attempt > 0;
+    if (prevLoadRef.current !== load) {
+      prevLoadRef.current = load;
+      lastJsonRef.current = serializeReading(readView<T>(load));
+    }
     async function refresh() {
       try {
         const data = await load();
         writeView(load, data);
-        if (alive) setState({ kind: "ready", data });
+        if (alive) {
+          const nextJson = serializeReading(data);
+          const contentChanged = nextJson === null || nextJson !== lastJsonRef.current;
+          lastJsonRef.current = nextJson;
+          if (contentChanged) {
+            revisionRef.current += 1;
+          }
+          if (isManualRefresh) {
+            refreshRevRef.current += 1;
+            isManualRefresh = false;
+          }
+          setState({ kind: "ready", data, revision: revisionRef.current, refreshRevision: refreshRevRef.current });
+        }
       } catch {
         writeView(load, null);
         // Only data this mount saw live may show as stale; an unverified cached reading fails closed.
-        if (alive) setState((prev) => (prev.kind === "ready" || prev.kind === "stale") ? { kind: "stale", data: prev.data } : { kind: "error" });
+        if (alive) {
+          setState((prev) => {
+            if (prev.kind === "ready" || prev.kind === "stale") {
+              return { kind: "stale", data: prev.data, revision: prev.revision, refreshRevision: prev.refreshRevision };
+            }
+            lastJsonRef.current = null;
+            return { kind: "error", revision: revisionRef.current, refreshRevision: refreshRevRef.current };
+          });
+        }
       }
       if (alive && pollMs) timer = setTimeout(refresh, pollMs);
     }
-    if (!pollMs) setState(lastReading(load));
+    if (!pollMs) setState(lastReading(load, revisionRef.current, refreshRevRef.current));
     void refresh();
     return () => { alive = false; clearTimeout(timer); };
   }, [load, attempt, pollMs]);
@@ -69,7 +112,7 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
           Live from the daemon. <button type="button" onClick={retry}>Refresh</button>
         </p>
       )}
-      {render("data" in state ? state.data : null, retry)}
+      {render("data" in state ? state.data : null, retry, state.revision, state.refreshRevision)}
     </div>
   );
 }

@@ -1,7 +1,11 @@
-// Browser-mode same-origin API helper for `/v1/colab/*` routes in `fw-daemon`.
+// API helper for `/v1/colab/*` routes in `fw-daemon`.
+// Routes through Tauri `daemon_panel_request` when running inside Tauri desktop,
+// and uses same-origin `fetch` with `credentials: "same-origin"` in browser daemon mode.
 // Strictly matches `ColabStartRequest` (`#[serde(deny_unknown_fields)]`) and
-// `ColabSettingsRequest`, uses `credentials: "same-origin"`, and unwraps structured
-// `{ error: { code, message } }` responses so `[object Object]` can never render.
+// `ColabSettingsRequest`, and unwraps structured `{ error: { code, message } }`
+// responses so `[object Object]` can never render.
+import { isLiveTauri } from "../../api";
+import { apiJson } from "../../panelWorkbench/panelFeeds";
 
 export const COLAB_STATUS_PATH = "/v1/colab/status";
 export const COLAB_START_PATH = "/v1/colab/start";
@@ -128,8 +132,12 @@ export function unwrapDaemonError(payload: unknown, httpStatus?: number): string
     }
   }
 
+  const daemonCode = nonEmptyString(payload.daemon_code);
+  if (daemonCode && Object.prototype.hasOwnProperty.call(FRIENDLY_ERROR_MESSAGES, daemonCode)) {
+    return FRIENDLY_ERROR_MESSAGES[daemonCode];
+  }
   const topMessage = nonEmptyString(payload.message);
-  const topCode = nonEmptyString(payload.code);
+  const topCode = daemonCode ?? nonEmptyString(payload.code);
   if (topMessage && topCode) return `${topMessage} (${topCode})`;
   if (topMessage) return topMessage;
   if (topCode) return FRIENDLY_ERROR_MESSAGES[topCode] ?? `Daemon error: ${topCode}`;
@@ -169,8 +177,17 @@ export function normalizeColabStatus(raw: unknown): ColabStatusSnapshot {
 async function colabRequest(
   path: string,
   init: { method: "GET" | "POST" | "PATCH"; body?: Record<string, unknown> },
-  fetchImpl: FetchLike = fetch,
+  fetchImpl?: FetchLike,
 ): Promise<ColabStatusSnapshot> {
+  if (!fetchImpl && isLiveTauri()) {
+    try {
+      const reply = await apiJson(init.method, path, init.body);
+      return normalizeColabStatus(reply);
+    } catch (err) {
+      throw new Error(unwrapDaemonError(err));
+    }
+  }
+  const doFetch = fetchImpl ?? fetch;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), COLAB_FETCH_TIMEOUT_MS) : null;
 
@@ -183,7 +200,7 @@ async function colabRequest(
 
   let response: Response;
   try {
-    response = await fetchImpl(path, {
+    response = await doFetch(path, {
       method: init.method,
       headers,
       credentials: "same-origin",

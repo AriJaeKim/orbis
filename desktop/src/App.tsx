@@ -26,6 +26,7 @@ import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
 import { KeepAlive } from "./KeepAlive";
+import { persistEnvelopeToDaemon, useOnboardingDaemonSync } from "./onboardingSync";
 import { useIdlePreload } from "./useIdlePreload";
 import { scheduleClient } from "./components/scheduled-tasks/scheduleClient";
 import {
@@ -279,18 +280,14 @@ export function App(
   const modeSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const shellBgRef = useRef<HTMLDivElement | null>(null);
 
-  const handleSelectMode = useCallback((nextMode: ExperienceMode) => {
-    setMode(nextMode);
-    saveMode(nextMode);
-  }, []);
+  const handleSelectMode = useCallback((nextMode: ExperienceMode) => { setMode(nextMode); saveMode(nextMode); }, []);
 
   const handleCompleteOnboarding = useCallback((chosenMode: ExperienceMode, proEnvelope: ProOperatorEnvelope) => {
     const nextState: OnboardingState = { completed: true, skipped: false, mode: chosenMode, proEnvelope };
-    setMode(chosenMode);
-    saveMode(chosenMode);
-    setOnboarding(nextState);
-    saveOnboardingState(nextState);
+    setMode(chosenMode); saveMode(chosenMode);
+    setOnboarding(nextState); saveOnboardingState(nextState);
     setOnboardingOpen(false);
+    if (chosenMode === "pro") void persistEnvelopeToDaemon(proEnvelope, { setOnboarding });
   }, []);
 
   const handleSkipOnboarding = useCallback(() => {
@@ -496,6 +493,7 @@ export function App(
 
   useIdlePreload(IDLE_PRELOADS);
   const live = prompterLive(source, connStatus);
+  useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
   const visited = useRef({ prompter: false, workbench: false });

@@ -21,6 +21,7 @@ import {
   validateAddProviderDraft,
   type ProviderCapabilityReport,
 } from "./index";
+import { slugifyProviderId } from "./addProviderModel";
 import { App } from "../../App";
 
 afterEach(() => {
@@ -89,6 +90,23 @@ describe("addProviderModel", () => {
     expect(defaultSlotsForCategory("colab")).toBe(DEFAULT_LOCAL_COLAB_SLOTS);
     expect(defaultSlotsForCategory("cloud")).toBe(DEFAULT_CLOUD_CUSTOM_SLOTS);
     expect(defaultSlotsForCategory("custom")).toBe(DEFAULT_CLOUD_CUSTOM_SLOTS);
+  });
+
+  it("slugifies dots out of provider names and rejects dotted provider_id to match Rust is_provider_id", () => {
+    expect(slugifyProviderId("Qwen 3.5")).toBe("qwen-3-5");
+    expect(slugifyProviderId("llama.cpp")).toBe("llama-cpp");
+    expect(slugifyProviderId("vLLM 0.8.2")).toBe("vllm-0-8-2");
+
+    const dotted = makeValidReport({
+      provider: { ...makeValidReport().provider, provider_id: "llama.cpp" },
+    });
+    const rejected = parseAndValidateCapabilityJson(JSON.stringify(dotted));
+    expect(rejected.ok).toBe(false);
+
+    const hyphenated = makeValidReport({
+      provider: { ...makeValidReport().provider, provider_id: "llama-cpp" },
+    });
+    expect(parseAndValidateCapabilityJson(JSON.stringify(hyphenated)).ok).toBe(true);
   });
 
   it("builds a v1 ProviderCapabilityProbeTemplate matching fw-core schema", () => {
