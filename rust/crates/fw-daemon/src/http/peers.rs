@@ -478,7 +478,10 @@ pub(super) fn respond(
     if head.method == "GET" && head.query.is_none() {
         let mut peers = b.views();
         let config_sync = b.config_sync_view(&mut peers);
+        let peer_identity = toggles
+            .and_then(|store| crate::peer_identity::keys::HostKeyStore::load_public_view(store.state_dir()).ok().flatten());
         return json_response(200, &json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,
+            "peer_identity":peer_identity,
             "t3":live.and_then(|l| crate::t3_handoff::view(l, b.linked()))}));
     }
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);

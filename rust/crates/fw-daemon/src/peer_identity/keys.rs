@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 //! Per-host Ed25519 peer signing key store.
 //!
 //! Private signing keys stay on the local host, are stored with owner-only
@@ -23,45 +23,29 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt, io,
     path::{Path, PathBuf},
-    sync::atomic::{Ordering, compiler_fence},
 };
+use zeroize::Zeroize;
 
 const HOST_KEY_FILE: &str = "host_key.json";
 const HOST_KEY_LOCK: &str = "host_key.json.lock";
 const HOST_KEY_LIMIT_BYTES: usize = 8 * 1024;
 const KEY_GENERATION_ATTEMPTS: usize = 4;
 
-#[allow(unsafe_code)]
-fn wipe_bytes(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference.
-        unsafe {
-            std::ptr::write_volatile(byte, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-fn wipe_string(secret: &mut String) {
-    let mut bytes = std::mem::take(secret).into_bytes();
-    wipe_bytes(&mut bytes);
-}
-
-/// RAII wrapper that volatile-zeroes a `Vec<u8>` buffer on drop.
+/// RAII wrapper that zeroizes a `Vec<u8>` buffer (including spare capacity) on drop.
 struct SecretBuf(Vec<u8>);
 
 impl Drop for SecretBuf {
     fn drop(&mut self) {
-        wipe_bytes(&mut self.0);
+        self.0.zeroize();
     }
 }
 
-/// RAII wrapper that volatile-zeroes a 32-byte private seed on drop.
+/// RAII wrapper that zeroizes a 32-byte private seed on drop.
 struct SecretSeed([u8; 32]);
 
 impl Drop for SecretSeed {
     fn drop(&mut self) {
-        wipe_bytes(&mut self.0);
+        self.0.zeroize();
     }
 }
 
@@ -70,6 +54,7 @@ impl Drop for SecretSeed {
 pub enum KeyStoreError {
     InvalidPeerId,
     PeerIdMismatch,
+    RotationAlreadyStaged,
     NoStagedRotation,
     CorruptKeyStore(String),
     Envelope(PeerEnvelopeError),
@@ -81,6 +66,7 @@ impl fmt::Display for KeyStoreError {
         match self {
             Self::InvalidPeerId => f.write_str("invalid local peer ID"),
             Self::PeerIdMismatch => f.write_str("stored host key belongs to a different peer ID"),
+            Self::RotationAlreadyStaged => f.write_str("a staged host rotation key already exists"),
             Self::NoStagedRotation => f.write_str("no staged host rotation key to activate"),
             Self::CorruptKeyStore(msg) => write!(f, "corrupt host key store: {msg}"),
             Self::Envelope(err) => write!(f, "envelope signing error: {err}"),
@@ -114,7 +100,7 @@ struct StoredStagedKey {
 
 impl Drop for StoredStagedKey {
     fn drop(&mut self) {
-        wipe_string(&mut self.seed_hex);
+        self.seed_hex.zeroize();
     }
 }
 
@@ -135,7 +121,7 @@ struct StoredHostKey {
 
 impl Drop for StoredHostKey {
     fn drop(&mut self) {
-        wipe_string(&mut self.seed_hex);
+        self.seed_hex.zeroize();
     }
 }
 
@@ -340,7 +326,8 @@ fn save_locked(root: &Path, key: &HostSigningKey) -> Result<(), KeyStoreError> {
             staged_at_secs: s.staged_at_secs,
         }),
     };
-    let bytes = SecretBuf(serde_json::to_vec_pretty(&stored).map_err(io::Error::other)?);
+    let mut bytes = SecretBuf(Vec::with_capacity(HOST_KEY_LIMIT_BYTES));
+    serde_json::to_writer_pretty(&mut bytes.0, &stored).map_err(io::Error::other)?;
     if bytes.0.len() > HOST_KEY_LIMIT_BYTES {
         return Err(KeyStoreError::CorruptKeyStore(
             "serialized host key exceeds size cap".into(),
@@ -417,6 +404,9 @@ impl HostKeyStore {
                 }
             }
         };
+        if current.staged.is_some() {
+            return Err(KeyStoreError::RotationAlreadyStaged);
+        }
         let (seed, public_key, key_id) = generate_fresh_seed()?;
         current.staged = Some(StagedKeyMaterial {
             key_id,
@@ -426,6 +416,27 @@ impl HostKeyStore {
         });
         save_locked(root, &current)?;
         Ok(current.public_view())
+    }
+
+    /// Discard a pending staged rotation key so a fresh one can be staged.
+    /// Returns `true` if a staged key was present and removed.
+    pub fn discard_staged_rotation(root: &Path, peer_id: &str) -> Result<bool, KeyStoreError> {
+        if !valid_peer_id(peer_id) {
+            return Err(KeyStoreError::InvalidPeerId);
+        }
+        storage::ensure_dir_no_reparse(&dir_path(root))?;
+        let _lock = storage::store_lock(&lock_path(root))?;
+        let Some(mut current) = load_locked(root)? else {
+            return Ok(false);
+        };
+        if current.peer_id != peer_id {
+            return Err(KeyStoreError::PeerIdMismatch);
+        }
+        if current.staged.take().is_none() {
+            return Ok(false);
+        }
+        save_locked(root, &current)?;
+        Ok(true)
     }
 
     /// Promote the staged keypair to active and return `(new_active_key, previous_key_id)`.

@@ -20,6 +20,7 @@ use fw_core::peer_envelope::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fmt, io,
     path::{Path, PathBuf},
 };
@@ -31,6 +32,8 @@ const TRUST_STORE_LIMIT_BYTES: usize = 256 * 1024;
 pub const MAX_TRUSTED_PEERS: usize = 64;
 /// Maximum number of key records retained per peer.
 pub const MAX_KEYS_PER_PEER: usize = 8;
+/// Maximum number of revoked key ID tombstones retained across rotations/unpins.
+pub const MAX_REVOKED_KEY_TOMBSTONES: usize = 256;
 
 /// Errors returned by the peer trust store.
 #[derive(Debug)]
@@ -99,6 +102,8 @@ impl From<io::Error> for TrustStoreError {
 struct StoredTrustFile {
     schema_version: u8,
     peers: Vec<TrustedPeerView>,
+    #[serde(default)]
+    revoked_key_ids: BTreeSet<String>,
 }
 
 fn dir_path(root: &Path) -> PathBuf {
@@ -113,10 +118,14 @@ fn lock_path(root: &Path) -> PathBuf {
     dir_path(root).join(TRUST_STORE_LOCK)
 }
 
-fn load_locked(root: &Path) -> Result<Vec<TrustedPeerView>, TrustStoreError> {
+fn load_locked(root: &Path) -> Result<StoredTrustFile, TrustStoreError> {
     let path = store_path(root);
     if !storage::regular_exists_no_follow(&path)? {
-        return Ok(Vec::new());
+        return Ok(StoredTrustFile {
+            schema_version: PEER_IDENTITY_SCHEMA_VERSION,
+            peers: Vec::new(),
+            revoked_key_ids: BTreeSet::new(),
+        });
     }
     let bytes = storage::read(&path, TRUST_STORE_LIMIT_BYTES)?;
     let file: StoredTrustFile = serde_json::from_slice(&bytes)
@@ -126,20 +135,27 @@ fn load_locked(root: &Path) -> Result<Vec<TrustedPeerView>, TrustStoreError> {
             "unsupported trust store schema version".into(),
         ));
     }
-    Ok(file.peers)
+    Ok(file)
 }
 
-fn save_locked(root: &Path, peers: Vec<TrustedPeerView>) -> Result<(), TrustStoreError> {
-    let file = StoredTrustFile {
-        schema_version: PEER_IDENTITY_SCHEMA_VERSION,
-        peers,
-    };
+fn save_locked(root: &Path, mut file: StoredTrustFile) -> Result<(), TrustStoreError> {
+    file.schema_version = PEER_IDENTITY_SCHEMA_VERSION;
+    while file.revoked_key_ids.len() > MAX_REVOKED_KEY_TOMBSTONES {
+        file.revoked_key_ids.pop_first();
+    }
     let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
     if bytes.len() > TRUST_STORE_LIMIT_BYTES {
         return Err(TrustStoreError::StoreLimitExceeded);
     }
     storage::atomic_private(&store_path(root), &bytes)?;
     Ok(())
+}
+
+fn record_revoked_tombstone(tombstones: &mut BTreeSet<String>, key_id: &str) {
+    tombstones.insert(key_id.to_owned());
+    while tombstones.len() > MAX_REVOKED_KEY_TOMBSTONES {
+        tombstones.pop_first();
+    }
 }
 
 fn validate_label(label: Option<&str>) -> Result<(), TrustStoreError> {
@@ -197,14 +213,17 @@ impl PeerTrustStore {
 
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
-        let mut peers = load_locked(root)?;
-        if peers.iter().any(|p| p.peer_id == peer_id) {
+        let mut state = load_locked(root)?;
+        if state.revoked_key_ids.contains(&key_id) {
+            return Err(TrustStoreError::KeyRevoked);
+        }
+        if state.peers.iter().any(|p| p.peer_id == peer_id) {
             return Err(TrustStoreError::PeerAlreadyPinned);
         }
-        if key_exists_anywhere(&peers, &key_id, &pk_hex) {
+        if key_exists_anywhere(&state.peers, &key_id, &pk_hex) {
             return Err(TrustStoreError::DuplicateKey);
         }
-        if peers.len() >= MAX_TRUSTED_PEERS {
+        if state.peers.len() >= MAX_TRUSTED_PEERS {
             return Err(TrustStoreError::TooManyPeers);
         }
 
@@ -223,26 +242,31 @@ impl PeerTrustStore {
                 revoked_at_secs: None,
             }],
         };
-        peers.push(view.clone());
-        save_locked(root, peers)?;
+        state.peers.push(view.clone());
+        save_locked(root, state)?;
         Ok(view)
     }
 
     /// Explicitly remove a peer from the trust store (e.g., to reclaim a slot or
-    /// re-pair a previously revoked peer). Returns `true` if the peer existed.
+    /// re-pair a previously revoked peer). Any revoked keys belonging to the
+    /// removed peer are preserved in `revoked_key_ids` tombstones.
     pub fn unpin_peer(root: &Path, peer_id: &str) -> Result<bool, TrustStoreError> {
         if !valid_peer_id(peer_id) {
             return Err(TrustStoreError::InvalidPeerId);
         }
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
-        let mut peers = load_locked(root)?;
-        let before = peers.len();
-        peers.retain(|p| p.peer_id != peer_id);
-        if peers.len() == before {
+        let mut state = load_locked(root)?;
+        let Some(pos) = state.peers.iter().position(|p| p.peer_id == peer_id) else {
             return Ok(false);
+        };
+        let removed = state.peers.remove(pos);
+        for key in &removed.keys {
+            if removed.revoked || key.state == PeerKeyState::Revoked {
+                record_revoked_tombstone(&mut state.revoked_key_ids, &key.key_id);
+            }
         }
-        save_locked(root, peers)?;
+        save_locked(root, state)?;
         Ok(true)
     }
 
@@ -269,11 +293,15 @@ impl PeerTrustStore {
 
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
-        let mut peers = load_locked(root)?;
-        if key_exists_anywhere(&peers, &new_key_id, &new_pk_hex) {
+        let mut state = load_locked(root)?;
+        if state.revoked_key_ids.contains(&new_key_id) {
+            return Err(TrustStoreError::KeyRevoked);
+        }
+        if key_exists_anywhere(&state.peers, &new_key_id, &new_pk_hex) {
             return Err(TrustStoreError::DuplicateKey);
         }
-        let peer = peers
+        let peer = state
+            .peers
             .iter_mut()
             .find(|p| p.peer_id == peer_id)
             .ok_or(TrustStoreError::UnknownPeer)?;
@@ -286,8 +314,8 @@ impl PeerTrustStore {
             !(k.state == PeerKeyState::Retiring
                 && k.valid_until_secs.is_some_and(|until| now_secs >= until))
         });
-        // If still at the per-peer cap, evict the oldest revoked key(s) so rotation
-        // never permanently locks out a peer. Evicted keys fail closed as UnknownKey.
+        // If still at the per-peer cap, evict the oldest revoked key(s) into tombstones
+        // so rotation never permanently locks out a peer and evicted keys can never be re-pinned.
         while peer.keys.len() >= MAX_KEYS_PER_PEER {
             let oldest_revoked = peer
                 .keys
@@ -298,7 +326,8 @@ impl PeerTrustStore {
                 .map(|(idx, _)| idx);
             match oldest_revoked {
                 Some(idx) => {
-                    peer.keys.remove(idx);
+                    let evicted = peer.keys.remove(idx);
+                    record_revoked_tombstone(&mut state.revoked_key_ids, &evicted.key_id);
                 }
                 None => return Err(TrustStoreError::TooManyKeys),
             }
@@ -310,6 +339,7 @@ impl PeerTrustStore {
                     key.state = PeerKeyState::Revoked;
                     key.valid_until_secs = None;
                     key.revoked_at_secs = Some(now_secs);
+                    record_revoked_tombstone(&mut state.revoked_key_ids, &key.key_id);
                 } else {
                     key.state = PeerKeyState::Retiring;
                     key.valid_until_secs = Some(now_secs.saturating_add(overlap_secs));
@@ -325,7 +355,7 @@ impl PeerTrustStore {
             revoked_at_secs: None,
         });
         let updated = peer.clone();
-        save_locked(root, peers)?;
+        save_locked(root, state)?;
         Ok(updated)
     }
 
@@ -338,8 +368,9 @@ impl PeerTrustStore {
     ) -> Result<TrustedPeerView, TrustStoreError> {
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
-        let mut peers = load_locked(root)?;
-        let peer = peers
+        let mut state = load_locked(root)?;
+        let peer = state
+            .peers
             .iter_mut()
             .find(|p| p.peer_id == peer_id)
             .ok_or(TrustStoreError::UnknownPeer)?;
@@ -351,8 +382,9 @@ impl PeerTrustStore {
         key.state = PeerKeyState::Revoked;
         key.valid_until_secs = None;
         key.revoked_at_secs = Some(now_secs);
+        record_revoked_tombstone(&mut state.revoked_key_ids, key_id);
         let updated = peer.clone();
-        save_locked(root, peers)?;
+        save_locked(root, state)?;
         Ok(updated)
     }
 
@@ -364,8 +396,9 @@ impl PeerTrustStore {
     ) -> Result<TrustedPeerView, TrustStoreError> {
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
-        let mut peers = load_locked(root)?;
-        let peer = peers
+        let mut state = load_locked(root)?;
+        let peer = state
+            .peers
             .iter_mut()
             .find(|p| p.peer_id == peer_id)
             .ok_or(TrustStoreError::UnknownPeer)?;
@@ -375,9 +408,10 @@ impl PeerTrustStore {
             key.state = PeerKeyState::Revoked;
             key.valid_until_secs = None;
             key.revoked_at_secs.get_or_insert(now_secs);
+            record_revoked_tombstone(&mut state.revoked_key_ids, &key.key_id);
         }
         let updated = peer.clone();
-        save_locked(root, peers)?;
+        save_locked(root, state)?;
         Ok(updated)
     }
 
@@ -390,8 +424,9 @@ impl PeerTrustStore {
         key_id: &str,
         now_secs: u64,
     ) -> Result<[u8; 32], TrustStoreError> {
-        let peers = load_locked(root)?;
-        let peer = peers
+        let state = load_locked(root)?;
+        let peer = state
+            .peers
             .iter()
             .find(|p| p.peer_id == peer_id)
             .ok_or(TrustStoreError::UnknownPeer)?;
@@ -423,10 +458,10 @@ impl PeerTrustStore {
 
     /// Read a snapshot of all pinned peers and their key states.
     pub fn snapshot(root: &Path) -> Result<PeerTrustSnapshot, TrustStoreError> {
-        let peers = load_locked(root)?;
+        let state = load_locked(root)?;
         Ok(PeerTrustSnapshot {
             schema_version: PEER_IDENTITY_SCHEMA_VERSION,
-            peers,
+            peers: state.peers,
         })
     }
 }

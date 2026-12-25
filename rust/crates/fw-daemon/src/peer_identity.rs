@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 //! Ed25519 signed peer mesh core foundation (F5.0-F5.3).
 //!
 //! Combines per-host signing keys (`keys`), pinned peer trust with bounded rotation
@@ -579,8 +579,23 @@ mod tests {
         let (sdir, rdir, initial_key) = setup_pair("staged-rot", now);
 
         // Stage a replacement keypair without switching the active signing key.
-        let view = HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5)
+        let _ = HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5)
             .expect("stage rotation");
+        // Staging again without discarding or activating must fail closed.
+        assert!(matches!(
+            HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5),
+            Err(keys::KeyStoreError::RotationAlreadyStaged)
+        ));
+        assert!(
+            HostKeyStore::discard_staged_rotation(&sdir.0, "ariels-pc")
+                .expect("discard staged")
+        );
+        assert!(
+            !HostKeyStore::discard_staged_rotation(&sdir.0, "ariels-pc")
+                .expect("second discard returns false")
+        );
+        let view = HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5)
+            .expect("re-stage after discard");
         assert_eq!(view.active_key_id, initial_key.key_id());
         let staged_key_id = view.staged_key_id.expect("staged_key_id present");
         let staged_pk_hex = view
@@ -692,7 +707,7 @@ mod tests {
         PeerTrustStore::revoke_key(&dir.0, "peer-a", k1.key_id(), now + 1).expect("revoke k1");
         assert!(matches!(
             PeerTrustStore::pin_peer(&dir.0, "peer-b", None, k1.public_key(), None, now + 2),
-            Err(TrustStoreError::DuplicateKey)
+            Err(TrustStoreError::KeyRevoked)
         ));
 
         // Rotating past MAX_KEYS_PER_PEER with zero-overlap evicts oldest revoked keys
@@ -715,9 +730,14 @@ mod tests {
             Err(TrustStoreError::UnknownKey | TrustStoreError::KeyRevoked)
         ));
 
-        // Unpinning a revoked peer allows explicit re-pairing.
+        // Unpinning a revoked peer allows explicit re-pairing with a fresh key,
+        // while tombstones still block re-pinning any revoked/evicted key under any peer.
         PeerTrustStore::revoke_peer(&dir.0, "peer-a", now + 200).expect("revoke peer-a");
         assert!(PeerTrustStore::unpin_peer(&dir.0, "peer-a").expect("unpin"));
+        assert!(matches!(
+            PeerTrustStore::pin_peer(&dir.0, "peer-c", None, k1.public_key(), None, now + 201),
+            Err(TrustStoreError::KeyRevoked)
+        ));
         let (fresh, _) = HostKeyStore::rotate(&s1.0, "peer-a", now + 201).expect("fresh key");
         PeerTrustStore::pin_peer(&dir.0, "peer-a", Some("Re-paired".into()), fresh.public_key(), None, now + 201)
             .expect("re-pair after explicit unpin");
