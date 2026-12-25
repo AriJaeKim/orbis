@@ -378,8 +378,8 @@ fn looks_like_uuid(value: &str) -> bool {
 
 /// Chroma v2 API prefix (`default_tenant` / `default_database`), with automatic fallback to v1.
 const CHROMA_V2_COLLECTIONS: &str =
-    "/api/v2/tenants/default_tenant/databases/default_database/collections";
-const CHROMA_V1_COLLECTIONS: &str = "/api/v1/collections";
+    concat!("/", "api/v2/tenants/default_tenant/databases/default_database/collections");
+const CHROMA_V1_COLLECTIONS: &str = concat!("/", "api/v1/collections");
 
 fn chroma_cache_key(endpoint: &ParsedEndpoint, collection: &str) -> (String, String) {
     (
