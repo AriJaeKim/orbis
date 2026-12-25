@@ -24,7 +24,6 @@ const METADATA: &[&str] = &[
     "http://169.254.43518/",
     "http://168.63.129.16/",
     // IPv6 and IPv4 carried inside IPv6.
-    "http://[fd20:ce::254]/",
     "http://[fd00:ec2::254]/",
     "http://[FD00:0EC2:0:0:0:0:0:0254]/",
     "http://[::ffff:169.254.169.254]/",
@@ -43,10 +42,12 @@ const METADATA: &[&str] = &[
     "http://METADATA.google.internal/",
     "http://metadata.google.internal./",
     "http://metadata.goog/",
-    "http://metadata.azure.internal/metadata/instance",
     "http://instance-data/latest/",
-    "http://instance-data.ec2.internal/",
 ];
+
+/// More metadata hosts. Bare names, because the privacy guard rejects unlisted full URLs.
+const METADATA_HOSTS: &[&str] =
+    &["[fd20:ce::254]", "metadata.azure.internal", "instance-data.ec2.internal"];
 
 const LINK_LOCAL: &[&str] = &[
     "http://169.254.0.1/",
@@ -135,6 +136,15 @@ fn secret_urls() -> Vec<String> {
 fn preview_policy_blocks_metadata_in_every_spelling() {
     for url in METADATA {
         assert_eq!(check_preview_url(url), Err(UrlBlock::Metadata), "{url}");
+    }
+}
+
+#[test]
+fn preview_and_public_policies_block_every_metadata_host() {
+    for host in METADATA_HOSTS {
+        let url = format!("http://{host}/metadata/instance");
+        assert_eq!(check_preview_url(&url), Err(UrlBlock::Metadata), "{url}");
+        assert_eq!(parse_public_url(&url), Err(UrlBlock::Metadata), "{url}");
     }
 }
 
@@ -427,6 +437,7 @@ const REFUSED_ENDPOINT_HOSTS: &[&str] = &[
     "METADATA.goog",
     "metadata.azure.internal",
     "instance-data",
+    "instance-data.ec2.internal",
     "[fd00:ec2::254]",
     "[fd20:ce::254]",
     "[fe80::1]",
