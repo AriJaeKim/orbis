@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { Suspense, type JSX } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Suspense, type ComponentProps, type JSX } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -12,6 +12,24 @@ vi.mock("@tauri-apps/api/core", () => ({
   isTauri: tauriMocks.isTauri,
   invoke: tauriMocks.invoke,
 }));
+
+/// Stands in for a modal chunk that cannot load: it fails whether the modal is open or closed.
+const broken = vi.hoisted(() => ({ modals: false }));
+
+vi.mock("./components/add-provider/AddProviderModal", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./components/add-provider/AddProviderModal")>();
+  return { ...real, AddProviderModal: (props: ComponentProps<typeof real.AddProviderModal>) => {
+    if (broken.modals) throw new Error("chunk missing");
+    return <real.AddProviderModal {...props} />;
+  } };
+});
+vi.mock("./components/project-create/NewProjectModal", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./components/project-create/NewProjectModal")>();
+  return { ...real, NewProjectModal: (props: ComponentProps<typeof real.NewProjectModal>) => {
+    if (broken.modals) throw new Error("chunk missing");
+    return <real.NewProjectModal {...props} />;
+  } };
+});
 
 import { App } from "./App";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
@@ -77,8 +95,36 @@ const unreachable = () => Promise.reject({ code: "unreachable", message: "down" 
 /// A failed live view falls back to the snapshot command, so a down daemon has to fail both.
 const DAEMON_DOWN = { get_daemon_live_view: unreachable, get_dashboard_snapshot: unreachable };
 
+const THREAD = {
+  id: "thr-1", title: "Reply thread", provider: "codex", model: "gpt-6.3-astra",
+  created_at: "2026-12-07T18:00:00Z", updated_at: "2026-12-07T18:01:00Z", messages: [],
+};
+const ONE_THREAD = {
+  daemon_list_thread_summaries: async () => {
+    const { messages, ...row } = THREAD;
+    return { schema_version: 1, has_more: false, next_cursor: null, threads: [{ ...row, message_count: messages.length }] };
+  },
+  daemon_get_thread_page: async () => ({ thread: THREAD, older_cursor: null, has_more: false }),
+  daemon_get_toggles: async () => ({ toggles: {} }),
+};
+
+async function openThread() {
+  fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
+  fireEvent.click(await screen.findByText(THREAD.title));
+  await screen.findByLabelText("Prompt");
+}
+
+const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+
+/// A poll that returns like the native one does. A stopped stream closes only after its pending poll settles.
+const POLL_MS = 5;
+const poll = (frames: unknown[] = []) => new Promise((resolve) => {
+  setTimeout(() => resolve({ frames, last_event_id: frames.length ? "1" : null, eof: false }), POLL_MS);
+});
+
 beforeEach(() => {
   hidden = false;
+  broken.modals = false;
   localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify({ completed: true }));
   tauriMocks.invoke.mockReset();
   vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
@@ -140,6 +186,59 @@ describe("hidden window", () => {
     expect(tauriMocks.invoke.mock.calls.length).toBe(paused);
   });
 
+  it("keeps the stream open until a queued follow-up has been sent and answered", async () => {
+    const replies: (() => void)[] = [];
+    serveDaemon({
+      ...ONE_THREAD,
+      daemon_poll_events: () => poll(),
+      daemon_web_prompt: () => new Promise((resolve) => { replies.push(() => resolve({ ok: true })); }),
+    });
+    render(<App />);
+    await openThread();
+    const send = (text: string, button = "Send") => {
+      fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: text } });
+      fireEvent.click(screen.getByRole("button", { name: button }));
+    };
+    send("First task");
+    await waitFor(() => expect(replies).toHaveLength(1));
+    send("Second task", "Queue");
+    expect(screen.getByText(/1 queued locally/)).toBeTruthy();
+
+    setHidden(true);
+    await nextTask();
+    expect(calls("daemon_close_events")).toBe(0);
+
+    await act(async () => { replies[0](); });
+    await waitFor(() => expect(replies).toHaveLength(2));
+    expect(calls("daemon_close_events")).toBe(0);
+
+    await act(async () => { replies[1](); });
+    await waitFor(() => expect(calls("daemon_close_events")).toBe(1));
+  });
+
+  it("keeps the stream open while the selected thread is still streaming", async () => {
+    let sent = false;
+    const data = JSON.stringify({ type: "thread_message_delta", thread_id: THREAD.id, message_id: "m1", delta: "Partial reply" });
+    serveDaemon({
+      ...ONE_THREAD,
+      daemon_poll_events: () => {
+        const frames = sent ? [] : [{ event: "message", id: "1", data }];
+        sent = true;
+        return poll(frames);
+      },
+    });
+    render(<App />);
+    await openThread();
+    expect(await screen.findByText("Partial reply")).toBeTruthy();
+
+    setHidden(true);
+    await nextTask();
+    expect(calls("daemon_close_events")).toBe(0);
+    const polled = calls("daemon_poll_events");
+    await nextTask();
+    expect(calls("daemon_poll_events")).toBeGreaterThan(polled);
+  });
+
   it("arms no reconnect retry while hidden", async () => {
     vi.useFakeTimers();
     hidden = true;
@@ -177,6 +276,27 @@ describe("desktop shell wiring", () => {
 });
 
 describe("cold lazy load", () => {
+  it.each([
+    ["Add provider", "+ Add Provider"],
+    ["New project", "+ New Project"],
+  ])("dismisses the %s alert when its modal cannot load", async (name, opener) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    broken.modals = true;
+    serveDaemon();
+    render(<App initialView="providers" />);
+    const open = async () => fireEvent.click(await screen.findByRole("button", { name: opener }));
+    const close = () => screen.queryByRole("button", { name: `Close ${name}` });
+
+    await open();
+    fireEvent.click(await screen.findByRole("button", { name: `Close ${name}` }));
+    await nextTask();
+    expect(close()).toBeNull();
+
+    // Opening it again still reports the failure.
+    await open();
+    expect(await screen.findByRole("button", { name: `Close ${name}` })).toBeTruthy();
+  });
+
   it("shows the fallback, survives a failed chunk and loads on retry", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const load = vi.fn<() => Promise<{ default: () => JSX.Element }>>()

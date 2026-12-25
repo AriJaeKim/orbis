@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
 
 // Nothing is preloaded at idle: a chunk is fetched on intent (hover or focus) or on first use.
-// The hidden-window rule lives here too: no interval or event stream runs while the page is hidden.
+// The hidden-window rule lives here too: no interval runs while the page is hidden, and the event stream stays
+// open only while a reply is still arriving.
 
 export function intentProps(preload: () => void) {
   return { onMouseEnter: preload, onFocus: preload };
@@ -23,12 +24,12 @@ export function usePageHidden(): boolean {
 /// `setInterval` that is cleared while the page is hidden. On return it ticks once (unless the caller already
 /// refreshes on visibility) and restarts. Returns the stop function.
 export function startVisibleInterval(tick: () => void, ms: number, tickOnResume = true): () => void {
-  let timer: number | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
   const pause = () => {
-    if (timer !== null) window.clearInterval(timer);
+    if (timer !== null) clearInterval(timer);
     timer = null;
   };
-  const resume = () => { timer = window.setInterval(tick, ms); };
+  const resume = () => { timer = setInterval(tick, ms); };
   const onVisibility = () => {
     if (isPageHidden()) pause();
     else if (timer === null) {

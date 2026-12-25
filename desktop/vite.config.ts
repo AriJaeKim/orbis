@@ -22,7 +22,7 @@ function planEagerChunks(ids: Iterable<string>, node: (id: string) => ModuleNode
   const stack: string[] = [];
   const onStack = new Set<string>();
   const keepInEntry = new Set<string>();
-  const isVendor = (id: string) => id.startsWith("\0") || id.includes("/node_modules/");
+  const isVendor = (id: string) => id.startsWith("\0") || /[\\/]node_modules[\\/]/.test(id);
   let slice = 0;
   let sliceChars = 0;
   const visit = (id: string) => {

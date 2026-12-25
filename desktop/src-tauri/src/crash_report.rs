@@ -143,25 +143,39 @@ fn redact_secrets(text: &str) -> String {
     let is_delimiter = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '?' | '(' | ')');
     let mut out = String::new();
     let mut hide_next = false;
+    // Set after a secret name that stands alone, as in `"password":` or `password =`, until its separator.
+    let mut pending_secret_key = false;
     for piece in text.split_inclusive(is_delimiter) {
         let word = piece.trim_end_matches(is_delimiter);
         let tail = &piece[word.len()..];
-        if word.is_empty() || word == ":" || word == "=" {
+        // `\"` in a Debug-formatted string leaves a backslash on the word.
+        let bare = word.trim_end_matches('\\');
+        if bare.is_empty() || bare == ":" || bare == "=" {
+            if !bare.is_empty() && std::mem::take(&mut pending_secret_key) {
+                hide_next = true;
+            }
             out.push_str(piece);
             continue;
         }
         let lower = word.to_ascii_lowercase();
         let name = lower.trim_end_matches([':', '=']);
+        // `password =value`: the separator is stuck to the value.
+        let joined = std::mem::take(&mut pending_secret_key) && word.len() > 1 && word.starts_with([':', '=']);
         if name.ends_with("bearer") || (name.len() < lower.len() && SECRET_NAMES.iter().any(|n| name.ends_with(n))) {
             hide_next = true;
             out.push_str(word);
         } else if hide_next {
             hide_next = false;
             out.push_str(REDACTED);
+        } else if joined {
+            out.push_str(&word[..1]);
+            out.push_str(REDACTED);
         } else if let Some(at) = named_value_start(&lower) {
             out.push_str(&word[..at]);
             out.push_str(REDACTED);
         } else {
+            let key = lower.trim_end_matches('\\');
+            pending_secret_key = SECRET_NAMES.iter().any(|name| key.ends_with(name));
             out.push_str(&redact_long_runs(word));
         }
         out.push_str(tail);
@@ -218,6 +232,21 @@ mod tests {
         assert_eq!(redact("Bearer short", None), format!("Bearer {REDACTED}"));
         assert_eq!(redact("password: hunter2", None), format!("password: {REDACTED}"));
         assert_eq!(redact("index out of bounds: the len is 3", None), "index out of bounds: the len is 3");
+    }
+
+    #[test]
+    fn redacts_short_secrets_behind_a_standalone_separator() {
+        for (text, expected) in [
+            (r#"{"password":"hunter2"}"#, r#"{"password":"[REDACTED]"}"#),
+            (r#"{"token":"short"}"#, r#"{"token":"[REDACTED]"}"#),
+            (r#"{"password": "hunter2"}"#, r#"{"password": "[REDACTED]"}"#),
+            ("password = hunter2", "password = [REDACTED]"),
+            ("password =hunter2", "password =[REDACTED]"),
+            (r#"{\"password\":\"hunter2\"}"#, r#"{\"password\":\"[REDACTED]"}"#),
+        ] {
+            assert_eq!(redact(text, None), expected);
+        }
+        assert_eq!(redact("the token was rejected: 401", None), "the token was rejected: 401");
     }
 
     #[test]

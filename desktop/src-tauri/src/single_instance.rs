@@ -31,7 +31,7 @@ pub struct Request {
 #[cfg(windows)]
 pub fn claim(dir: Option<&Path>, view: Option<&str>) -> Option<Instance> {
     use std::os::windows::fs::OpenOptionsExt;
-    let Some(dir) = dir.filter(|dir| std::fs::create_dir_all(dir).is_ok()) else {
+    let Some(dir) = dir.filter(|dir| std::fs::create_dir_all(dir).is_ok() && crate::is_dir_non_reparse(dir)) else {
         return Some(Instance::default());
     };
     let opened =
@@ -43,13 +43,29 @@ pub fn claim(dir: Option<&Path>, view: Option<&str>) -> Option<Instance> {
             Some(Instance { held: Some((file, dir.to_path_buf())) })
         }
         Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
-            match std::fs::write(dir.join(REQUEST_FILE), view.unwrap_or_default()) {
+            match write_request(dir, view.unwrap_or_default()) {
                 Ok(()) => None,
                 Err(_) => Some(Instance::default()),
             }
         }
         Err(_) => Some(Instance::default()),
     }
+}
+
+/// The first process polls for the request, so it appears whole: a sibling temp file renamed into place.
+#[cfg(windows)]
+fn write_request(dir: &Path, view: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = dir.join(format!("{REQUEST_FILE}.{}.tmp", std::process::id()));
+    // A leftover or planted file at the temp name is removed, never written through.
+    let _ = std::fs::remove_file(&temp);
+    let written = std::fs::File::create_new(&temp)
+        .and_then(|mut file| file.write_all(view.as_bytes()))
+        .and_then(|()| std::fs::rename(&temp, dir.join(REQUEST_FILE)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 #[cfg(not(windows))]
@@ -104,6 +120,8 @@ mod tests {
         assert_eq!(first.take_request(), None);
         assert!(claim(Some(&dir), Some("graph")).is_none());
         assert_eq!(first.take_request(), Some(Request { view: Some("graph") }));
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, [LOCK_FILE], "the request and its temp file are gone");
         assert!(claim(Some(&dir), None).is_none());
         assert_eq!(first.take_request(), Some(Request { view: None }));
         std::fs::write(dir.join(REQUEST_FILE), "not-a-view").unwrap();

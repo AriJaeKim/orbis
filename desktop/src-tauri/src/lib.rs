@@ -1,5 +1,7 @@
 //! Fleet Watch desktop shell: typed Tauri commands over the headless Fleet Watch JSON contracts.
 
+#![forbid(unsafe_code)]
+
 pub mod contract;
 pub mod crash_report;
 pub mod daemon_client;

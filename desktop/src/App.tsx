@@ -563,10 +563,14 @@ export function App(
     void requestLatest.current?.();
   }, [live, workspace.selectedThreadId, snapshotRevision]);
 
-  // A hidden page holds no event stream; the stream resumes from the last event id when it is shown.
-  const pageHidden = usePageHidden();
+  // A hidden page holds no event stream; the stream resumes from the last event id when it is shown. It stays
+  // open while a reply is still arriving: a local send in flight (follow-ups queue only behind one) or the
+  // selected thread streaming.
+  const replying = Boolean(workspace.localPromptCount
+    || (workspace.selectedThreadId && workspace.streamingMessages[workspace.selectedThreadId]));
+  const streamPaused = usePageHidden() && !replying;
   useEffect(() => {
-    if ((!isLiveTauri() && !isBrowserDaemonActive()) || !live || pageHidden) return undefined;
+    if ((!isLiveTauri() && !isBrowserDaemonActive()) || !live || streamPaused) return undefined;
     let disposed = false;
     const active = () => !disposed;
     const refreshThreads = coalesceSnapshots(async () => {
@@ -647,7 +651,7 @@ export function App(
       deltas.flush();
       delegateDetails.dispose();
     };
-  }, [live, pageHidden]);
+  }, [live, streamPaused]);
 
   const handleSelectThread = useCallback((threadId: string) => {
     const { threads, delegates } = workspaceRef.current;
@@ -1495,7 +1499,7 @@ export function App(
                   onBack={() => setSelectedSubagentId(null)}
                   onStop={live ? (nodeId) => handleCancelDelegate(nodeId, true) : undefined}
                   renderDetail={(id) => live && id.startsWith("t3:")
-                    ? <PanelErrorBoundary name="Transcript"><T3ThreadTranscript threadId={id} /></PanelErrorBoundary>
+                    ? <PanelErrorBoundary key={id} name="Transcript"><T3ThreadTranscript threadId={id} /></PanelErrorBoundary>
                     : null}
                   disableEscape={Boolean(onboardingOpen) || cmdkOpen || addProviderOpen}
                   onClose={closeAgents}
@@ -1528,7 +1532,10 @@ export function App(
         actions={commandPaletteActions}
       />
       {openedModals.current.addProvider && (
-        <PanelErrorBoundary name="Add provider" onDismiss={() => setAddProviderOpen(false)}>
+        <PanelErrorBoundary name="Add provider" onDismiss={() => {
+          openedModals.current.addProvider = false;
+          setAddProviderOpen(false);
+        }}>
           <Suspense fallback={null}>
             <AddProviderModal
               open={addProviderOpen}
@@ -1539,7 +1546,10 @@ export function App(
         </PanelErrorBoundary>
       )}
       {openedModals.current.newProject && (
-        <PanelErrorBoundary name="New project" onDismiss={() => setNewProjectOpen(false)}>
+        <PanelErrorBoundary name="New project" onDismiss={() => {
+          openedModals.current.newProject = false;
+          setNewProjectOpen(false);
+        }}>
           <Suspense fallback={null}>
             <NewProjectModal
               open={newProjectOpen}
