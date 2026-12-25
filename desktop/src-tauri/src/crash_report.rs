@@ -225,9 +225,9 @@ mod tests {
         let home = Path::new(r"D:\Profiles\Jane Doe");
         let out = redact(r"open d:\profiles\jane doe\.claude\x and D:/Profiles/Jane Doe/y failed", Some(home));
         assert!(!out.to_ascii_lowercase().contains("jane"), "{out}");
-        for text in [r"C:\Users\jdoe\file", "/home/jdoe/file", "/Users/jdoe/file", r#""C:\\Users\\jdoe\\file""#] {
+        for text in [r"C:\Users\example-user\file", "/home/example-user/file", "/Users/example-user/file", r#""C:\\Users\\example-user\\file""#] {
             let out = redact(text, None);
-            assert!(!out.contains("jdoe"), "{out}");
+            assert!(!out.contains("example-user"), "{out}");
             assert!(out.contains(USER_PLACEHOLDER) && out.contains("file"), "{out}");
         }
     }
@@ -237,13 +237,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fw-crash-report-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let report = render(
-            &format!("request with Bearer {TOKEN} failed at /home/jdoe/x"),
-            "/home/jdoe/src/lib.rs:7",
-            Some(Path::new("/home/jdoe")),
+            &format!("request with Bearer {TOKEN} failed at /home/example-user/x"),
+            "/home/example-user/src/lib.rs:7",
+            Some(Path::new("/home/example-user")),
         );
         write_report(&dir, &report).unwrap();
         let written = std::fs::read_to_string(dir.join(PANIC_FILE)).unwrap();
-        assert!(!written.contains(TOKEN) && !written.contains("jdoe"), "{written}");
+        assert!(!written.contains(TOKEN) && !written.contains("example-user"), "{written}");
         assert!(written.contains("location=<home>/src/lib.rs:7"), "{written}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

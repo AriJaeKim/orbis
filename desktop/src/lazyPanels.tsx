@@ -88,57 +88,49 @@ export const { Panel: PanelWorkbench, preload: preloadWorkbench } = lazyPanel(
 );
 
 // Modals, settings views and cards that the Overview never needs.
-const addProvider = lazyPanel(
+export const { Panel: AddProviderModal, preload: preloadAddProvider, ready: addProviderReady } = lazyPanel(
   () => import("./components/add-provider/AddProviderModal").then((module) => ({ default: module.AddProviderModal })),
 );
-const newProject = lazyPanel(
+export const { Panel: NewProjectModal, preload: preloadNewProject, ready: newProjectReady } = lazyPanel(
   () => import("./components/project-create/NewProjectModal").then((module) => ({ default: module.NewProjectModal })),
 );
-const burnModeModels = lazyPanel(
+export const { Panel: BurnModeModelsCard, preload: preloadBurnModeModels, ready: burnModeModelsReady } = lazyPanel(
   () => import("./components/burn-mode-models/BurnModeModelsCard").then((module) => ({ default: module.BurnModeModelsCard })),
 );
-const colabControls = lazyPanel(
+export const { Panel: ColabControlsCard, preload: preloadColabControls, ready: colabControlsReady } = lazyPanel(
   () => import("./components/colab-controls/ColabControlsCard").then((module) => ({ default: module.ColabControlsCard })),
 );
-const providersPacing = lazyPanel(
+export const { Panel: ProvidersPacing, preload: preloadProvidersPacing, ready: providersPacingReady } = lazyPanel(
   () => import("./ProvidersPacingPanel").then((module) => ({ default: module.ProvidersPacing })),
 );
-const fleetSettings = lazyPanel(
+export const { Panel: FleetSettingsView, preload: preloadFleetSettings, ready: fleetSettingsReady } = lazyPanel(
   () => import("./settings/FleetSettingsView").then((module) => ({ default: module.FleetSettingsView })),
 );
-const safetySettings = lazyPanel(
+export const { Panel: SafetySettingsView, preload: preloadSafetySettings, ready: safetySettingsReady } = lazyPanel(
   () => import("./settings/SafetySettingsView").then((module) => ({ default: module.SafetySettingsView })),
 );
 
-export const { Panel: AddProviderModal, preload: preloadAddProvider } = addProvider;
-export const { Panel: NewProjectModal, preload: preloadNewProject } = newProject;
-export const { Panel: BurnModeModelsCard } = burnModeModels;
-export const { Panel: ColabControlsCard } = colabControls;
-export const { Panel: ProvidersPacing } = providersPacing;
-export const { Panel: FleetSettingsView } = fleetSettings;
-export const { Panel: SafetySettingsView } = safetySettings;
-
 /// Resolves once every deferred modal, settings view and card is loaded (used by the test setup).
 export async function preloadDeferred(): Promise<void> {
-  await Promise.allSettled(
-    [addProvider, newProject, burnModeModels, colabControls, providersPacing, fleetSettings, safetySettings]
-      .map((panel) => panel.ready()),
-  );
+  await Promise.allSettled([
+    addProviderReady, newProjectReady, burnModeModelsReady, colabControlsReady,
+    providersPacingReady, fleetSettingsReady, safetySettingsReady,
+  ].map((ready) => ready()));
 }
 
 const viewPreloaders: Partial<Record<View, () => void>> = {
   providers: () => {
     preloadTimeline();
-    providersPacing.preload();
-    burnModeModels.preload();
-    colabControls.preload();
-    addProvider.preload();
-    newProject.preload();
+    preloadProvidersPacing();
+    preloadBurnModeModels();
+    preloadColabControls();
+    preloadAddProvider();
+    preloadNewProject();
   },
   graph: preloadGraph,
   flowchart: preloadFlowchart,
-  diagnostics: () => { safetySettings.preload(); preloadDiagnostics(); },
-  updates: () => { fleetSettings.preload(); preloadUpdates(); preloadThemeStudio(); },
+  diagnostics: () => { preloadSafetySettings(); preloadDiagnostics(); },
+  updates: () => { preloadFleetSettings(); preloadUpdates(); preloadThemeStudio(); },
   schedules: () => { preloadSchedules(); preloadLoops(); },
   panels: preloadWorkbench,
 };
