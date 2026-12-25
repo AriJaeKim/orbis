@@ -212,7 +212,7 @@ fn may_supply(node: &Map<String, Value>, name: &str, depth: usize) -> bool {
         .any(|sub| may_supply(sub, name, depth + 1))
 }
 
-/// Drop only `required` entries that nothing on the node can supply.
+/// Drop `required` entries that nothing on the node can supply, omitting empty `"required": []`.
 pub(super) fn retain_satisfiable_required(node: &mut Map<String, Value>) {
     let kept: Vec<Value> = node
         .get("required")
@@ -225,5 +225,9 @@ pub(super) fn retain_satisfiable_required(node: &mut Map<String, Value>) {
                 .collect()
         })
         .unwrap_or_default();
-    node.insert("required".to_owned(), Value::Array(kept));
+    if kept.is_empty() {
+        node.remove("required");
+    } else {
+        node.insert("required".to_owned(), Value::Array(kept));
+    }
 }

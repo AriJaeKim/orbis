@@ -11,12 +11,12 @@ const LIMITED: [&str; 7] =
     ["read_only", "supervised", "auto_accept_edits", "auto", "unknown", "", "  "];
 
 /// Tools that change state. The list is explicit so a wrong `readOnlyHint` fails here too.
-const MUTATING: [&str; 40] = [
+const MUTATING: [&str; 38] = [
     "backlog_claim", "backlog_claim_next", "backlog_complete", "backlog_heartbeat", "backlog_release",
     "ci_rerun", "collab_post", "create_threads", "delegate_task", "device_action",
     "device_screenshot", "dispatch_t3", "environment_link", "html_render", "lesson_propose",
-    "lesson_verify", "link_pull_request", "mcp_server_update", "message_send", "pr_unwatch",
-    "pr_watch", "preview_open", "preview_screenshot", "project_memory_delete",
+    "lesson_verify", "link_pull_request", "mcp_server_update", "message_send",
+    "preview_open", "preview_screenshot", "project_memory_delete",
     "project_memory_upsert", "request_secret", "schedule_delete", "schedule_notepad",
     "schedule_task", "task_cancel", "theme_set", "thread_interrupt", "thread_launch", "thread_organize", "thread_send",
     "unlink_pull_request", "unwatch_pull_request", "watch_pull_request", "worktree_create",
@@ -63,7 +63,7 @@ impl FullCatalog {
     }
 
     fn server(&self, profile: ToolProfile, mode: Option<&str>) -> McpServer {
-        let mut config = ServerConfig::new(self.0.clone());
+        let mut config = ServerConfig::eager(self.0.clone());
         config.collab_file = Some(self.collab());
         config.pinned_agent = Some("N".into());
         config.tool_profile = profile;
@@ -115,6 +115,14 @@ fn every_tool_without_a_read_only_hint_is_refused_to_limited_callers() {
     }
     refused.sort();
     assert_eq!(refused, MUTATING);
+    // Legacy aliases omitted from tools/list remain mutating and refused to limited callers.
+    for alias in ["pr_watch", "pr_unwatch"] {
+        for mode in LIMITED {
+            let out = fixture.call(alias, Some(mode)).unwrap_or_else(|_| panic!("{alias} {mode:?}"));
+            assert!(out.is_error, "{alias} {mode:?}");
+            assert_eq!(out.payload["reason"], "tool_requires_full_access", "{alias} {mode:?}");
+        }
+    }
 }
 
 #[test]
@@ -201,5 +209,67 @@ fn blocked_tools_are_hidden_from_read_only_and_supervised_sessions() {
     let research = listed(&mut fixture.server(ToolProfile::Research, Some("supervised")));
     for tool in ["message_poll", "message_ack", "task_status"] {
         assert!(research.iter().any(|listed| listed == tool), "{tool}");
+    }
+}
+
+#[test]
+fn deferred_proxy_tool_call_refuses_mutating_tools_for_read_only_supervised_and_auto() {
+    let fixture = FullCatalog::new();
+    let proxy = "tool_call";
+    let hidden = "worktree_remove";
+    let read_tool = "worktree_list";
+    for mode in ["read_only", "supervised", "auto"] {
+        let mut config = ServerConfig::new(fixture.0.clone());
+        config.collab_file = Some(fixture.collab());
+        config.pinned_agent = Some("N".into());
+        config.tool_profile = ToolProfile::Implementation;
+        config.permission_mode = Some(mode.to_owned());
+        let mut server = McpServer::new(config);
+
+        let blocked = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": proxy,
+                    "arguments": { "name": hidden, "arguments": { "id": "main" } }
+                }
+            }))
+            .unwrap();
+        if mode == "auto" {
+            assert_eq!(blocked["result"]["isError"], json!(true), "{mode}: {blocked}");
+            assert_eq!(
+                blocked["result"]["structuredContent"]["reason"],
+                "tool_requires_full_access",
+                "{mode}: {blocked}"
+            );
+        } else {
+            assert_eq!(
+                blocked["error"]["code"],
+                json!(crate::protocol::ERR_INVALID_PARAMS),
+                "{mode}: {blocked}"
+            );
+            assert_eq!(blocked["error"]["message"], "unknown tool", "{mode}: {blocked}");
+        }
+
+        // Read-only tool remains callable through tool_call in all three modes.
+        let allowed = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": proxy,
+                    "arguments": { "name": read_tool, "arguments": {} }
+                }
+            }))
+            .unwrap();
+        assert!(allowed.get("error").is_none(), "{mode}: {allowed}");
+        assert_ne!(
+            allowed["result"]["structuredContent"]["reason"],
+            "tool_requires_full_access",
+            "{mode}: {allowed}"
+        );
     }
 }

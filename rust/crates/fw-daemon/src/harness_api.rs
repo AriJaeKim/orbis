@@ -121,6 +121,7 @@ struct PromptBody {
 }
 
 mod context;
+#[cfg(test)]
 use context::assemble_thread_messages;
 pub(crate) use context::{Pending, recorded_history, recorded_ml_context, resolve_model_policy};
 
@@ -461,15 +462,26 @@ impl HarnessService {
                 let budget = input
                     .max_context_bytes
                     .unwrap_or(DEFAULT_THREAD_CONTEXT_BYTES);
-                let system = context::thread_system(self, &thread, &input, budget)?;
+                let ctx = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
                 let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
                 let policy = source.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
-                let assembly = assemble_thread_messages(
-                    &thread, system, input.prompt.clone(), budget, &input, &policy, &source, chrono::Utc::now(),
+                let assembly = context::assemble_thread_messages_with_tail(
+                    &thread,
+                    ctx.system,
+                    input.prompt.clone(),
+                    &ctx.volatile_tail,
+                    budget,
+                    &input,
+                    &policy,
+                    &source,
+                    chrono::Utc::now(),
                 )?;
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {
+                    if let Some(prev_window) = window.as_deref() {
+                        qwen::rotate_generation_nonce(prev_window);
+                    }
                     window = Some(format!("{thread_id}:{}:{}", thread.created_at, plan.at.to_rfc3339()));
                     pending_lifecycle = Some(context::NativePlan(store, thread.id, Pending::Clear(Box::new(plan))));
                 } else if let Some(pending) = assembly.projection {

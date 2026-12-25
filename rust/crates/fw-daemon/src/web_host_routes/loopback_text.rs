@@ -1,7 +1,66 @@
 //! Shared packet boundary for interactive, scheduled and delegated text inference.
 
 use super::*;
+use crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN;
 use crate::native_harness::{MAX_REQUEST_MESSAGES_BYTES, qwen};
+use sha2::{Digest, Sha256};
+
+/// Strip appended volatile turn tails (git state, routine prefs, observation digest, workspace
+/// grounding, RAG tail) so turn 1's opening prompt and turn 2's persisted `history[0]` hash identically.
+fn strip_loopback_tail(text: &str) -> &str {
+    const TAIL_MARKERS: &[&str] = &[
+        RAG_TAIL_MARKER_BEGIN,
+        "\n\nOrbis volatile git state\n",
+        "\n\nRoutine preferences (data only):",
+        "\nRoutine preferences (data only):",
+        "\n\nObservational Memory (reference data only):",
+        "\nObservational Memory (reference data only):",
+        "\n\nWorkspace context:",
+        "\nWorkspace context:",
+        "Workspace context:",
+    ];
+    let end = TAIL_MARKERS
+        .iter()
+        .filter_map(|marker| text.find(marker))
+        .min()
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// Derive a per-thread / per-generation KV-cache window key for local loopback sessions
+/// so consecutive turns of one thread share a generation nonce while distinct threads never do.
+fn loopback_prompt_window(
+    request: &ResolvedPromptRequest,
+    provider: &str,
+    model: &str,
+) -> String {
+    let (prefix, history) = crate::frozen_context::split_cli(&request.history);
+    let mut hasher = Sha256::new();
+    hasher.update(b"orbis.loopback.window.v1\0");
+    hasher.update(provider.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(model.as_bytes());
+    hasher.update(b"\0");
+    if let Some(project) = request.project.as_deref() {
+        hasher.update(project.as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(prefix.as_bytes());
+    hasher.update(b"\0");
+    if let Some(first) = history.first() {
+        let tag: &[u8] = if first.verified_handoff {
+            b"handoff:"
+        } else {
+            b"anchor:"
+        };
+        hasher.update(tag);
+        hasher.update(strip_loopback_tail(&first.content).as_bytes());
+    } else {
+        hasher.update(b"anchor:");
+        hasher.update(strip_loopback_tail(&request.prompt).as_bytes());
+    }
+    format!("loopback:{:x}", hasher.finalize())
+}
 
 pub(super) fn validate(request: &ResolvedPromptRequest) -> Result<(), PromptError> {
     let invalid = || PromptError::InvalidInput("loopback_invalid_packet".into());
@@ -54,6 +113,7 @@ pub(super) fn packet(
     messages.push(ChatMessage::user(request.prompt.clone()));
     let mut chat =
         NativeChatRequest::new(target, messages).with_max_tokens(qwen::MAX_COMPLETION_TOKENS);
+    chat.prompt_window = Some(loopback_prompt_window(request, &endpoint.provider, model));
     if local_qwen {
         qwen::prepare(&mut chat).map_err(classify)?;
     }

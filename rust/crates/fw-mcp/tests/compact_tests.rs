@@ -107,7 +107,7 @@ fn rust_frame(server: &mut McpServer, request: Value) -> (Value, Vec<u8>) {
 }
 
 fn server(tmp: &TempDir, queue: Option<PathBuf>, compact: CompactOptions) -> McpServer {
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     cfg.queue_file = queue;
     cfg.compact = compact;

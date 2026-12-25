@@ -1,6 +1,7 @@
 //! Shared Fleet Watch data contracts and verified local storage.
 pub mod arg_coercion;
 pub mod backoff;
+pub mod bm25;
 pub mod cache_warming;
 pub mod child_checkpoint;
 pub mod child_env;
@@ -36,6 +37,7 @@ pub mod peer_envelope;
 pub mod policy_eval;
 pub mod project_config;
 pub mod project_trust;
+pub mod prompt_compiler;
 pub mod provider_capabilities;
 pub mod providers;
 pub mod pulse_spectrum;

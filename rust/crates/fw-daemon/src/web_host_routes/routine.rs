@@ -112,6 +112,20 @@ impl PromptTurn<'_> {
     }
 }
 
+/// Insert volatile turn context (git state, routine preferences, observation digest) into
+/// `prompt` BEFORE any `RAG_TAIL_MARKER_BEGIN` so `qwen::prepare` never wraps trusted user
+/// preferences inside an untrusted `<tail-data-*>` RAG block.
+pub(crate) fn insert_before_rag_tail(prompt: &mut String, extra: &str) {
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(at) = prompt.find(crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN) {
+        prompt.insert_str(at, extra);
+    } else {
+        prompt.push_str(extra);
+    }
+}
+
 pub(crate) fn assemble(
     store: &Arc<crate::frozen_context::Store>,
     core: &mut crate::frozen_context::Core,
@@ -122,15 +136,29 @@ pub(crate) fn assemble(
     use crate::context_packet::{Audience, Packet};
     let project = request.project.as_deref();
     let prefs = crate::project_memory::Store::new(&store.source.0).preferences(project, thread);
+    let obs_tail = core.take_observation_tail().unwrap_or_default();
     let packet = Packet::new(Audience::Orchestrator, project, Some(&store.source), None);
-    core.include_packet(store, project, "");
-    // Reserve all protected history before selecting optional preferences.
+    let envelope_overhead = if core.text().is_empty() {
+        crate::frozen_context::EMPTY_ENVELOPE_BYTES
+    } else {
+        0
+    };
+    // Reserve all protected history and frozen envelope framing before selecting volatile items.
     let spent = supplement_bytes(request, raw.len());
-    let block = packet
-        .build(core.text(), spent, &[("routine", &prefs)])
+    let split = packet
+        .build_split(
+            core.text(),
+            spent.saturating_add(envelope_overhead),
+            &[("routine", &prefs), ("observation_digest", &obs_tail)],
+        )
         .map_err(|e| error(413, e))?;
-    let remaining = Audience::Orchestrator.bytes() - spent - core.len() - block.len();
-    core.include_packet(store, project, &block);
+    core.include_packet(store, project, &split.stable_header);
+    insert_before_rag_tail(&mut request.prompt, &split.volatile_tail);
+    let remaining = Audience::Orchestrator
+        .bytes()
+        .saturating_sub(spent)
+        .saturating_sub(core.len())
+        .saturating_sub(split.volatile_tail.len());
     select_history(request, remaining);
     Ok(())
 }
@@ -165,4 +193,129 @@ fn select_history(request: &mut ResolvedPromptRequest, mut remaining: usize) {
         true
     });
     request.history.reverse();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routine_prefs_and_observation_digest_move_to_volatile_tail_leaving_frozen_core_identical() {
+        let root = crate::storage::tests::TempDir::new("routine-kv-stable");
+        std::fs::write(
+            root.path().join("projects.json"),
+            serde_json::json!([{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":"Keep prefix stable"}]}]).to_string(),
+        )
+        .unwrap();
+        let store = crate::frozen_context::Store::new(crate::project_rules::Source(
+            root.path().to_path_buf(),
+            Default::default(),
+        ));
+        let mem_files = crate::memory_files::MemoryFileStore::new(root.path());
+        let slot = crate::memory_files::MemorySlot::ProjectShared {
+            project_id: "demo".into(),
+        };
+
+        let run_turn = |pref_prompt: &str, obs_text: &str| {
+            Capture::parse(Some(root.path()), pref_prompt, Some("demo"), Some("thr-1"))
+                .expect("valid preference capture")
+                .save(1_000, None)
+                .unwrap();
+            let prev = mem_files.get(&slot).unwrap();
+            let content = format!(
+                "<!-- orbis:frozen-context:v1 -->\n{}\n<!-- /orbis:frozen-context -->",
+                serde_json::json!({"project_id":"demo","architecture_summary":"Arch v1","observation_digest":obs_text})
+            );
+            mem_files
+                .save(&slot, &content, prev.sha256.as_deref(), !prev.exists, 1)
+                .unwrap();
+
+            let mut core = crate::frozen_context::Core::load(Some(&store), Some("demo")).unwrap();
+            let mut req = ResolvedPromptRequest {
+                provider: "claude".into(),
+                model: Some("claude-opus-5-6".into()),
+                prompt: "User task".into(),
+                project: Some("demo".into()),
+                attachments: vec![],
+                prompt_id: None,
+                effort: None,
+                permission_mode: None,
+                agy_mode: Default::default(),
+                history: vec![],
+            };
+            assemble(&store, &mut core, &mut req, "User task", Some("thr-1")).unwrap();
+            (core.text().to_owned(), req.prompt)
+        };
+
+        let (frozen1, prompt1) = run_turn("For this project, I prefer concise answers.", "obs turn 1");
+        let (frozen2, prompt2) = run_turn("For this project, I prefer bullet points.", "obs turn 2");
+
+        assert_eq!(
+            frozen1.as_bytes(),
+            frozen2.as_bytes(),
+            "mutating routine prefs and observation_digest must keep Bands 0-1 byte-identical"
+        );
+        assert!(!frozen1.contains("concise answers") && !frozen1.contains("obs turn 1"));
+        assert!(!frozen1.contains("routine"));
+        assert!(prompt1.starts_with("User task"));
+        assert!(prompt1.contains("concise answers") && prompt1.contains("obs turn 1"));
+        assert!(prompt2.contains("bullet points") && prompt2.contains("obs turn 2"));
+    }
+
+    #[test]
+    fn routine_preferences_stay_before_rag_tail_marker_and_outside_untrusted_qwen_block() {
+        let root = crate::storage::tests::TempDir::new("routine-before-rag");
+        std::fs::write(
+            root.path().join("projects.json"),
+            serde_json::json!([{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":"Rule 1"}]}]).to_string(),
+        )
+        .unwrap();
+        let store = crate::frozen_context::Store::new(crate::project_rules::Source(
+            root.path().to_path_buf(),
+            Default::default(),
+        ));
+        Capture::parse(
+            Some(root.path()),
+            "For this project, I prefer concise answers.",
+            Some("demo"),
+            Some("thr-rag"),
+        )
+        .unwrap()
+        .save(1_000, None)
+        .unwrap();
+
+        let rag_marker = crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN;
+        let mut core = crate::frozen_context::Core::load(Some(&store), Some("demo")).unwrap();
+        let mut req = ResolvedPromptRequest {
+            provider: "qwen4".into(),
+            model: Some(crate::native_harness::DEFAULT_QWEN4_LOCAL_MODEL.into()),
+            prompt: format!("User question{rag_marker}\nretrieved snippet"),
+            project: Some("demo".into()),
+            attachments: vec![],
+            prompt_id: Some("p-rag-1".into()),
+            effort: None,
+            permission_mode: None,
+            agy_mode: Default::default(),
+            history: vec![],
+        };
+        assemble(&store, &mut core, &mut req, "User question", Some("thr-rag")).unwrap();
+
+        let pref_pos = req.prompt.find("concise answers").expect("routine pref present");
+        let rag_pos = req.prompt.find(rag_marker).expect("rag marker present");
+        assert!(
+            pref_pos < rag_pos,
+            "routine preferences must be placed BEFORE RAG_TAIL_MARKER_BEGIN: {}",
+            req.prompt
+        );
+
+        let endpoint = &default_loopback_prompt_endpoints()[0];
+        let (chat, local_qwen) = super::loopback_text::packet(&req, endpoint).unwrap();
+        assert!(local_qwen);
+        let user_msg = &chat.messages.last().unwrap().content;
+        let tail_start = user_msg.find("<tail-data-").expect("tail spotlight present");
+        assert!(
+            user_msg.find("concise answers").unwrap() < tail_start,
+            "routine preferences must stay OUTSIDE untrusted <tail-data-*> block: {user_msg}"
+        );
+    }
 }

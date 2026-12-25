@@ -38,10 +38,10 @@ Line counts include inline tests.
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs (1146)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
 | fw-contract | `lib fw_contract` | 28 | `lib.rs (368)`, `thread_api.rs (749)`, `work.rs (705)`, `operations.rs (582)` |
-| fw-core | `lib fw_core` | 111 | `lib.rs (76)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
+| fw-core | `lib fw_core` | 115 | `lib.rs (78)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1164 | `lib.rs (191)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
-| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 70 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
+| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `lesson_prompt_inject.rs (1667)` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 70 | `lib.rs (47)`, `main.rs (300)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
 
 ## Daemon HTTP API Surface
@@ -379,7 +379,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | --- | --- | --- |
 | fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `backlog`, `compact-output` |
 | fw-daemon | fw-daemon/src/main.rs | `--apply-update`, `--background-run`, `--bundle`, `--config`, `--deadline-s`, `--demo`, `--doctor`, `--install-dir`, `--install-service`, `--json`, `--no-task`, `--port`, `--recover-update`, `--relaunch-after`, `--reset-update-rollbacks`, `--restart-when-idle`, `--run`, `--shared-state`, `--skill-dir`, `--staging`, `--start`, `--state-dir`, `--status`, `--stop`, `--version`, `--web`, `--web-index` |
-| fw-mcp | fw-mcp/src/main.rs | `--agent`, `--collab-file`, `--compact-default`, `--defer-tools`, `--help`, `--keep-delivery-receipts`, `--keep-empty-metadata`, `--max-line-bytes`, `--max-output-bytes`, `--max-tool-text-bytes`, `--omit-empty-metadata`, `--queue-file`, `--server-name`, `--skill-dir`, `--sources-config`, `--tool-profile`, `--version` |
+| fw-mcp | fw-mcp/src/main.rs | `--agent`, `--collab-file`, `--compact-default`, `--defer-tools`, `--eager-tools`, `--help`, `--keep-delivery-receipts`, `--keep-empty-metadata`, `--max-line-bytes`, `--max-output-bytes`, `--max-tool-text-bytes`, `--omit-empty-metadata`, `--queue-file`, `--server-name`, `--skill-dir`, `--sources-config`, `--tool-profile`, `--version` |
 | fw-hook-shim | fw-hooks/src/main.rs → registry.rs | clients: `claude`, `codex`, `antigravity`; `--module` (14): `guard_protected_branches`, `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan`, `usage_hook`, `usage_statusline`, `dispatch_gate_hook`, `auto_refill`, `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` |
 | fw-golden | fw-daemon/src/bin/fw-golden.rs | `golden::main` |
 | fw-golden-worker | fw-daemon/src/bin/fw-golden-worker.rs | `golden::worker_main` |
@@ -399,7 +399,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | message_tools.rs | `message_ack`, `message_poll`, `message_send` |
 | orchestrator_tools.rs | `orchestrator_capabilities` |
 | pace_status.rs | `pace_status` |
-| pr_tools.rs | `ci_logs`, `ci_rerun`, `link_pull_request`, `pr_list`, `pr_unwatch`, `pr_watch`, `unlink_pull_request`, `unwatch_pull_request`, `watch_pull_request` |
+| pr_tools.rs | `ci_logs`, `ci_rerun`, `link_pull_request`, `pr_list`, `unlink_pull_request`, `unwatch_pull_request`, `watch_pull_request` |
 | preview_tools.rs | `fetch_url`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status` |
 | project_memory.rs | `project_memory_delete`, `project_memory_list`, `project_memory_upsert` |
 | queue_status.rs | `queue_status` |

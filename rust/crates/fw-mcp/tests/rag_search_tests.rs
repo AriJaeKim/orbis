@@ -394,7 +394,7 @@ fn rag_search_queries_loopback_daemon_redacts_and_reports_provenance() {
         .to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -490,7 +490,7 @@ fn rag_search_enforces_max_rag_mcp_bytes_bound() {
         &json!({"http_port": port, "token": token}).to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -524,7 +524,7 @@ fn rag_search_enforces_max_rag_mcp_bytes_bound() {
 #[test]
 fn rag_search_never_reports_unknown_as_zero_and_handles_offline_daemon() {
     let tmp = TempSkill::new("offline");
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
 
     // Missing local-api.json -> engine and latency_ms are null, never 0.
     let missing = server
@@ -622,7 +622,7 @@ fn rag_search_caps_10kb_engine_and_enforces_last_resort_byte_budget() {
         &json!({"http_port": port, "token": token}).to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -720,7 +720,7 @@ fn rag_search_redacts_source_kind_and_created_at_and_masks_endpoint_debug() {
         &json!({"http_port": port, "token": token}).to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
