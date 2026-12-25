@@ -252,7 +252,7 @@ pub fn meter_pace(
 ) -> MeterPace {
     let length = window_minutes * 60.;
     let opened = reset_at - length;
-    if ![used, observed_at, reset_at, length, now]
+    if ![used, observed_at, reset_at, length, opened, now]
         .iter()
         .all(|v| v.is_finite())
         || !(0.0..=100.).contains(&used)
@@ -383,5 +383,18 @@ mod pre_reset_tests {
             0.0,
             DEFAULT_PRE_RESET_BURN_WINDOW_MINS
         ));
+    }
+
+    #[test]
+    fn a_window_that_opened_at_negative_infinity_has_no_pace() {
+        const UNKNOWN: MeterPace = MeterPace { elapsed_pct: None, gap_pts: None, level: "unknown" };
+        // Every input is finite, but reset - length is below f64::MIN.
+        let window_minutes = 1.7e308_f64 / 60.;
+        assert!((window_minutes * 60.).is_finite());
+        assert_eq!(meter_pace(50., -1.6e308, -1e308, window_minutes, -1.5e308), UNKNOWN);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(meter_pace(50., 100., bad, 60., 200.), UNKNOWN);
+            assert_eq!(meter_pace(50., 100., 300., bad, 200.), UNKNOWN);
+        }
     }
 }

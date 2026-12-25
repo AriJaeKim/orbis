@@ -189,7 +189,7 @@ fn replay_needs_consent_and_supersedes_the_old_row() {
 #[test]
 fn missing_messages_cancel_open_rows_only() {
     let dir = TempDir::new("ledger-missing");
-    let ledger = Ledger::open(dir.path()).unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
     for id in ["gone", "queued"] {
         ledger.ensure(id, TARGET, NOW, NOW).unwrap();
     }
@@ -199,6 +199,64 @@ fn missing_messages_cancel_open_rows_only() {
     let gone = ledger.get(&obligation_id("gone", TARGET, 0)).unwrap().unwrap();
     assert_eq!(gone.state, DeliveryState::Cancelled);
     assert_eq!(gone.last_code, Some(DeliveryCode::MessageGone));
+}
+
+#[test]
+fn a_row_updated_after_the_queue_read_is_not_cancelled() {
+    let dir = TempDir::new("ledger-missing-race");
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    let mut other = Ledger::open(dir.path()).unwrap();
+    let read_ms = NOW + 5;
+    let row = ledger.ensure("m1", TARGET, NOW, NOW).unwrap().record;
+    // Another daemon holds the write lock and touches the row after the queue was read.
+    let tx = other.write().unwrap();
+    std::thread::scope(|scope| {
+        let cancel = scope.spawn(|| ledger.cancel_missing(&HashSet::new(), read_ms, NOW + 20));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        tx.execute(
+            "UPDATE delivery_obligations SET updated_ms=?2 WHERE obligation_id=?1",
+            params![row.id, read_ms],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(cancel.join().unwrap().unwrap(), 0);
+    });
+    assert_eq!(other.get(&row.id).unwrap().unwrap().state, DeliveryState::Pending);
+    assert_eq!(other.cancel_missing(&HashSet::new(), read_ms + 1, NOW + 20).unwrap(), 1);
+}
+
+#[test]
+fn concurrent_replays_start_one_generation() {
+    let dir = TempDir::new("ledger-replay-race");
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    let mut other = Ledger::open(dir.path()).unwrap();
+    let old = attempt(&ledger, &Owner::new().unwrap(), SendOutcome::Conflict, NOW).record;
+    assert_eq!(old.state, DeliveryState::DeadLetter);
+    // The other daemon replays while this one waits for the write lock.
+    let tx = other.write().unwrap();
+    std::thread::scope(|scope| {
+        let late = scope.spawn(|| ledger.replay(&old.id, true, NOW));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        tx.execute(
+            "INSERT INTO delivery_obligations(obligation_id, transport, message_id, target,
+                generation, state, created_ms, updated_ms)
+             VALUES(?1, ?2, 'm1', ?3, 1, 'pending', ?4, ?4)",
+            params![obligation_id("m1", TARGET, 1), TRANSPORT, TARGET, NOW],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        // The old row still says dead_letter. Only a check under the lock sees the new one.
+        assert!(matches!(late.join().unwrap(), Err(ActionError::Superseded)));
+    });
+    assert_eq!(other.replayed().unwrap(), [("m1".to_owned(), 1)]);
+}
+
+#[test]
+fn deleted_rows_are_overwritten() {
+    let dir = TempDir::new("ledger-secure-delete");
+    let ledger = Ledger::open(dir.path()).unwrap();
+    let on: i64 = ledger.db.query_row("PRAGMA secure_delete", [], |row| row.get(0)).unwrap();
+    assert_eq!(on, 1);
 }
 
 #[test]
@@ -266,12 +324,33 @@ fn pruning_keeps_open_rows_and_bounds_settled_ones() {
             params![MAX_SETTLED_ROWS + 10, NOW],
         )
         .unwrap();
-    assert_eq!(schema::prune(&ledger.db, NOW).unwrap(), 10);
+    assert_eq!(schema::prune(&ledger.db, NOW + OBLIGATION_MAX_AGE_MS).unwrap(), 10);
     assert!(ledger.get("o10").unwrap().is_none() && ledger.get("o11").unwrap().is_some());
     let later = NOW + SETTLED_RETENTION_MS + MAX_SETTLED_ROWS + 100;
     schema::prune(&ledger.db, later).unwrap();
     let counts = ledger.counts().unwrap();
     assert_eq!((counts.pending, counts.delivered), (Some(1), Some(0)));
+}
+
+#[test]
+fn the_row_cap_never_revives_a_delivered_message() {
+    let dir = TempDir::new("ledger-cap-delivered");
+    let ledger = Ledger::open(dir.path()).unwrap();
+    ledger
+        .db
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO delivery_obligations(obligation_id, transport, message_id, target,
+                generation, state, created_ms, updated_ms, settled_ms)
+             SELECT 'o'||i, 't3', 's'||i, 't3:one', 0, 'delivered', ?2, ?2, ?2+i FROM n",
+            params![MAX_SETTLED_ROWS + 10, NOW],
+        )
+        .unwrap();
+    let young = NOW + OBLIGATION_MAX_AGE_MS - 1;
+    assert_eq!(schema::prune(&ledger.db, NOW).unwrap(), 0);
+    assert_eq!(schema::prune(&ledger.db, young).unwrap(), 0);
+    let oldest = ledger.ensure("s1", TARGET, NOW, young).unwrap().record;
+    assert_eq!(oldest.state, DeliveryState::Delivered);
 }
 
 #[test]
