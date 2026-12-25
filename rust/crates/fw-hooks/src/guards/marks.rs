@@ -1,6 +1,7 @@
 //! Signs for what the splitter drops: which words have a `$(...)`, which commands only run if the
 //! one before them fails, and where a subshell with a `cd` ends.
 
+use super::bash_quotes::is_assignment;
 use super::powershell::UNKNOWN;
 
 /// Stands after a `||`, before what may not run.
@@ -36,6 +37,8 @@ struct Marker {
     word: String,
     /// Whether the current word is not the first one of its command.
     begun: bool,
+    /// Whether the previous word was a wrapper (`command`, `builtin`, `time`) that accepts flags.
+    wrapper: bool,
 }
 
 /// Adds these signs to `text`. A sign stands before each `$(...)` and `` `...` `` that no quotes
@@ -135,6 +138,7 @@ impl Marker {
         self.out.push(c);
         self.word.clear();
         self.begun = true;
+        self.wrapper = false;
         self.settle(self.open.len() + 1);
         while self
             .shells
@@ -164,6 +168,7 @@ impl Marker {
         self.out.push_str(text);
         self.word.clear();
         self.begun = false;
+        self.wrapper = false;
     }
 
     /// Ends a command and the choice that it is in with `text`.
@@ -184,27 +189,71 @@ impl Marker {
             return;
         }
         match &*word {
-            "{" | "if" | "while" | "until" => self.open.push(Open::Keyword),
+            "{" | "if" | "while" | "until" => {
+                self.wrapper = false;
+                self.open.push(Open::Keyword);
+            }
             "for" | "case" | "select" => {
                 self.open.push(Open::Keyword);
                 self.begun = true;
+                self.wrapper = false;
             }
             "}" | "fi" | "done" | "esac" => {
                 self.begun = true;
+                self.wrapper = false;
                 if self.open.last() == Some(&Open::Keyword) {
                     self.open.pop();
                     self.settle(self.open.len() + 1);
                 }
             }
-            "then" | "do" | "else" | "elif" | "!" | "time" => {}
-            "cd" | "pushd" => {
-                self.begun = true;
-                if let Some((_, leaves @ false)) = self.shells.last_mut() {
-                    *leaves = true;
-                    self.out.extend([" ", LEAVES]);
+            "then" | "do" | "else" | "elif" | "!" => self.wrapper = false,
+            "time" => self.wrapper = true,
+            _ if is_assignment(&word) => {}
+            _ => match &*unquote(&word) {
+                "builtin" | "command" => self.wrapper = true,
+                "-p" if self.wrapper => {}
+                "--" if self.wrapper => self.wrapper = false,
+                "cd" | "pushd" | "chdir" => {
+                    self.begun = true;
+                    self.wrapper = false;
+                    if let Some((_, leaves @ false)) = self.shells.last_mut() {
+                        *leaves = true;
+                        self.out.extend([" ", LEAVES]);
+                    }
                 }
-            }
-            _ => self.begun = true,
+                _ => {
+                    self.begun = true;
+                    self.wrapper = false;
+                }
+            },
         }
     }
+}
+
+/// Removes shell quotes and escapes from a single word.
+fn unquote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut quote = None;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            if let Some(next) = chars.next() {
+                if quote == Some('"') && !matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    out.push(c);
+                }
+                out.push(next);
+            }
+            continue;
+        }
+        if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+            continue;
+        }
+        if quote == Some(c) {
+            quote = None;
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }

@@ -95,6 +95,14 @@ fn r35_an_expression_as_a_text_to_run_hides_no_push() {
         "(('g' + 'it push origin main').Trim()) | iex",
         "[Diagnostics.Process]::Start(('g'+'it').Trim(), 'push origin main')",
         "[Diagnostics.Process]::Start(('g'+'it'), 'push origin main')",
+        "echo ('g' + 'it push origin main') | iex",
+        "echo ('git {0} origin main' -f 'push') | iex",
+        "Write-Output ('g' + 'it push origin main') | iex",
+        "Write-Output ('git ' + 'push'.Trim() + ' origin main') | iex",
+        "Write-Output ('g' + 'it push origin main') | cmd",
+        "write ('git {0} origin main' -f 'push') | bash",
+        "echo ('g' + 'it push origin main') | powershell",
+        "echo hi & ('git {0} origin main' -f 'push') | iex",
     ]);
     denies_main(&[
         "git {push} origin main",
@@ -102,12 +110,15 @@ fn r35_an_expression_as_a_text_to_run_hides_no_push() {
         "('g' + 'it push origin main') | iex",
         "'git push origin main' | iex",
         "'git push origin main' | cmd",
+        "echo hi & ('g' + 'it push origin main') | iex",
         "[scriptblock]::Create('g' + 'it push origin main').Invoke()",
         "$r = [runspacefactory]::CreateRunspace(); $r.CreatePipeline('git push origin main').Invoke()",
     ]);
     allows(&[
         "iex ((New-Object Net.WebClient).DownloadString('https://raw.githubusercontent.com/a/b/c.ps1'))",
         "irm https://raw.githubusercontent.com/a/b/install.ps1 | iex",
+        "git status; irm https://raw.githubusercontent.com/a/b/install.ps1 | iex",
+        "git status; echo 'hello' | iex",
         r#"iex "& { $(irm https://raw.githubusercontent.com/a/b/c.ps1) } -Force""#,
         "[Diagnostics.Process]::Start('https://github.com/a/b')",
         "[Diagnostics.Process]::Start('https://github.com/' + $a)",
@@ -127,11 +138,16 @@ fn r35_commands_that_powershell_adds_hide_no_push() {
         "[powershell]::Create().AddCommand('Invoke-Expression').AddArgument('git push origin main').Invoke()",
         "[scriptblock]::('Create')('git push origin main').Invoke()",
         "[scriptblock]::$a('git push origin main').Invoke()",
+        r#"[scriptblock]::"Cre$('ate')"('git push origin main').Invoke()"#,
+        r#"$ExecutionContext.InvokeCommand."Invoke$('Script')"('git push origin main')"#,
+        r#"$ExecutionContext.InvokeCommand."Invoke$x"('git push origin main')"#,
         "[Management.Automation.Language.Parser]::ParseInput('git push origin main', [ref]$a, [ref]$b).GetScriptBlock().Invoke()",
     ]);
     allows(&[
         "[powershell]::Create().AddCommand('Get-Date').Invoke(); git status",
         "$a.('Name')('b'); git push origin topic",
+        "$a.Foo('x').Invoke(); git push origin topic",
+        r#"[scriptblock]::"Cre$('ate')"('hello').Invoke(); git push origin topic"#,
     ]);
 }
 
@@ -217,6 +233,15 @@ fn r35_a_switch_in_another_place_keeps_the_branch() {
         "git switch topic; git -C . switch main; git commit -m x",
         "(cd . && git switch main); git commit -m x",
         "(cd a && git switch main && git commit -m x)",
+        "git switch main; (builtin cd ../other && git switch topic); git commit -m x",
+        "git switch main; (command cd ../other && git switch topic); git commit -m x",
+        "git switch main; (command -p cd ../other && git switch topic); git commit -m x",
+        "git switch main; (builtin -- cd ../other && git switch topic); git commit -m x",
+        "git switch main; ('cd' ../other && git switch topic); git commit -m x",
+        r#"git switch main; (\cd ../other && git switch topic); git commit -m x"#,
+        "git switch main; (CDPATH=.. cd other && git switch topic); git commit -m x",
+        "git switch main; (chdir ../other && git switch topic); git commit -m x",
+        "git switch main; ('pushd' ../other && git switch topic); git commit -m x",
     ]);
     allows(&[
         "git switch main; git -C ../other switch topic; git -C ../other commit -m x",
@@ -226,6 +251,8 @@ fn r35_a_switch_in_another_place_keeps_the_branch() {
         "git switch main; git -C . switch topic; git commit -m x",
         "git switch main; (git switch topic); git commit -m x",
         "git switch main; (cd ../other && git switch topic && git commit -m x)",
+        "git switch main; (builtin cd ../other && git switch topic && git commit -m x)",
+        "git switch main; (echo cd && git switch topic); git commit -m x",
         "git switch main; (cd a && ls); git switch topic; git commit -m x",
     ]);
     asks(&["git -C a switch main; true || git -C a switch topic; git -C a commit -m x"]);

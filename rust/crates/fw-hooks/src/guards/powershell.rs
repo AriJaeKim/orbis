@@ -11,8 +11,7 @@ mod runners;
 mod statement;
 mod suspects;
 
-use std::cell::Cell;
-use std::sync::LazyLock;
+use std::{cell::Cell, sync::LazyLock};
 
 use regex::Regex;
 
@@ -357,6 +356,7 @@ impl Reader<'_> {
                     now.restart(Mode::Command);
                 } else {
                     self.finish(now)?;
+                    self.from = self.at;
                     now.next(block);
                 }
             }
