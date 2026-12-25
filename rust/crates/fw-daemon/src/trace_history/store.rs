@@ -250,6 +250,7 @@ pub(super) fn list(
     before_id: Option<i64>,
     limit: usize,
 ) -> rusqlite::Result<Vec<TraceSummaryRow>> {
+    let thread_id = thread_id.map(field);
     let filter = if thread_id.is_some() {
         "thread_id=?3"
     } else {

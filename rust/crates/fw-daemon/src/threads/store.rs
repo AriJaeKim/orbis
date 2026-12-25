@@ -136,6 +136,8 @@ impl ThreadStore {
         };
         self.initialize_log(&record)?;
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -521,6 +523,8 @@ impl ThreadStore {
             self.initialize_log(&record)?;
         }
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -583,6 +587,8 @@ impl ThreadStore {
         };
         self.initialize_log(&record)?;
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 

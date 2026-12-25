@@ -482,3 +482,115 @@ fn an_offset_past_the_end_returns_an_empty_last_page() {
         );
     }
 }
+
+#[test]
+fn late_writes_for_deleted_thread_are_dropped_until_recreated() {
+    let dir = TempDir::new("trace-late-after-delete");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let thread = store
+        .create_thread(
+            NewThread {
+                id: Some("thr_deleted".into()),
+                title: "Deleted".into(),
+                provider: "codex".into(),
+                model: "m".into(),
+                project_id: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let live = PromptTraceStore::new();
+    live.attach_history(dir.path());
+    live.bind_thread("prompt-1", Some(&thread.id));
+    let event = |kind, status, detail, elapsed_ms| {
+        let mut event = PromptTraceEvent::new(kind, "Bash", detail, status, elapsed_ms);
+        event.tool_call_id = Some("call-1".into());
+        event.tool_name = Some("Bash".into());
+        event
+    };
+    live.push_event("prompt-1", event("tool_call", "running", "input", 10));
+    store.delete_thread(&thread.id).unwrap();
+    // Late tool_result arrives after the thread was deleted.
+    live.push_event("prompt-1", event("tool_result", "ok", "late result", 40));
+
+    let history = TraceHistory::shared(dir.path());
+    assert!(history.list(Some(&thread.id), None, 10).unwrap().is_empty());
+
+    // Unrelated threads keep recording normally.
+    history.record(&result("run-other", "call-2", "kept"));
+    assert_eq!(history.list(Some("thread-1"), None, 10).unwrap().len(), 1);
+
+    // Explicitly recreating the same thread ID clears the deleted marker.
+    store
+        .create_thread(
+            NewThread {
+                id: Some(thread.id.clone()),
+                title: "Recreated".into(),
+                provider: "codex".into(),
+                model: "m".into(),
+                project_id: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    history.record(&TraceRecord {
+        thread_id: Some(&thread.id),
+        ..result("run-new", "call-3", "fresh")
+    });
+    assert_eq!(history.list(Some(&thread.id), None, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn maintain_store_enforces_retention_even_when_recording_disabled() {
+    use crate::db_maintenance::StoreOutcome;
+
+    let empty = TempDir::new("trace-maintain-empty");
+    assert_eq!(
+        super::maintain_store(empty.path()),
+        StoreOutcome::SkippedMissing
+    );
+    assert!(!empty.path().join(store::FILE_NAME).exists());
+
+    let dir = TempDir::new("trace-maintain-disabled");
+    let history = TraceHistory::shared(dir.path());
+    history.record(&result("run-1", "call-1", "stale output"));
+    assert_eq!(
+        history
+            .update_policy(TraceRetentionPolicy {
+                enabled: false,
+                retention_days: 7,
+                ..TraceRetentionPolicy::default()
+            })
+            .unwrap(),
+        0
+    );
+    assert!(!history.policy().enabled);
+
+    let db = rusqlite::Connection::open(dir.path().join(store::FILE_NAME)).unwrap();
+    db.execute("UPDATE entries SET updated_at = 0", []).unwrap();
+    drop(db);
+
+    assert_eq!(history.list(None, None, 10).unwrap().len(), 1);
+    assert!(matches!(
+        super::maintain_store(dir.path()),
+        StoreOutcome::Maintained(_)
+    ));
+    assert!(history.list(None, None, 10).unwrap().is_empty());
+}
+
+#[test]
+fn list_normalizes_thread_id_filter_like_record_and_delete() {
+    let dir = TempDir::new("trace-list-norm");
+    let history = history(&dir);
+    let long_id = format!("{}-tail", "t".repeat(300));
+    history.record(&TraceRecord {
+        thread_id: Some(&long_id),
+        ..result("run-1", "call-1", "output")
+    });
+
+    let rows = history.list(Some(&long_id), None, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].thread_id.len(), 256);
+    assert_eq!(history.delete_thread(&long_id).unwrap(), 1);
+    assert!(history.list(Some(&long_id), None, 10).unwrap().is_empty());
+}

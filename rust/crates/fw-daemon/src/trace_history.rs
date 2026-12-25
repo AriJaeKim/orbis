@@ -11,7 +11,7 @@ mod store;
 mod tests;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
@@ -22,9 +22,55 @@ use std::{
 use fw_contract::trace_history::{TraceDetailPage, TraceRetentionPolicy, TraceSummaryRow};
 use rusqlite::Connection;
 
-pub(crate) use store::maintain_store;
+use crate::db_maintenance::StoreOutcome;
 
 pub(crate) const UNKNOWN: &str = "unknown";
+const MAX_DELETED_THREADS: usize = 1024;
+
+#[derive(Default)]
+struct DeletedThreads {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl DeletedThreads {
+    fn mark(&mut self, thread_id: String) {
+        if self.set.insert(thread_id.clone()) {
+            self.order.push_back(thread_id);
+            while self.order.len() > MAX_DELETED_THREADS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, thread_id: &str) -> bool {
+        self.set.contains(thread_id)
+    }
+
+    fn clear(&mut self, thread_id: &str) {
+        if self.set.remove(thread_id) {
+            self.order.retain(|id| id != thread_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DbState {
+    conn: Option<Connection>,
+    deleted_threads: DeletedThreads,
+}
+
+/// Enforce retention on an existing trace history database (even if recording is
+/// disabled) and run bounded SQLite maintenance without creating a missing file.
+pub(crate) fn maintain_store(state_dir: &Path) -> StoreOutcome {
+    let path = state_dir.join(store::FILE_NAME);
+    if matches!(store::exists(&path), Ok(true)) {
+        let _ = TraceHistory::shared(state_dir).enforce_retention();
+    }
+    store::maintain_store(state_dir)
+}
 
 /// One observation of a tool call or subagent. Text is redacted by the store.
 #[derive(Debug, Clone, Copy)]
@@ -51,7 +97,7 @@ pub enum Timing {
 pub struct TraceHistory {
     path: PathBuf,
     policy: Mutex<TraceRetentionPolicy>,
-    db: Mutex<Option<Connection>>,
+    db: Mutex<DbState>,
     warned: AtomicBool,
 }
 
@@ -77,7 +123,7 @@ impl TraceHistory {
         let history = Self {
             path: state_dir.join(store::FILE_NAME),
             policy: Mutex::new(policy),
-            db: Mutex::new(None),
+            db: Mutex::new(DbState::default()),
             warned: AtomicBool::new(false),
         };
         // A policy saved earlier outlives the process.
@@ -127,10 +173,15 @@ impl TraceHistory {
         if !policy.enabled {
             return;
         }
-        let written = self.with_db(true, |db| {
-            store::record(db, &policy, record, now_ms())?;
-            retention::enforce(db, &policy, now_ms())
-        });
+        let thread_id = record.thread_id.map(store::field);
+        let written = self.with_db_checked(
+            true,
+            |deleted| thread_id.as_deref().is_some_and(|id| deleted.contains(id)),
+            |db| {
+                store::record(db, &policy, record, now_ms())?;
+                retention::enforce(db, &policy, now_ms())
+            },
+        );
         if written.is_err() && !self.warned.swap(true, Ordering::Relaxed) {
             eprintln!("fw-daemon: trace history write failed");
         }
@@ -170,8 +221,19 @@ impl TraceHistory {
     }
 
     pub fn delete_thread(&self, thread_id: &str) -> rusqlite::Result<usize> {
-        self.with_db(false, |db| retention::delete(db, Some(thread_id)))
-            .map(Option::unwrap_or_default)
+        let normalized = store::field(thread_id);
+        let mut state = lock(&self.db);
+        state.deleted_threads.mark(normalized);
+        Self::run_with_state(&self.path, &mut state, false, |db| {
+            retention::delete(db, Some(thread_id))
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn clear_deleted_thread(&self, thread_id: &str) {
+        lock(&self.db)
+            .deleted_threads
+            .clear(&store::field(thread_id));
     }
 
     /// `None` when nothing was ever recorded and `create` is off.
@@ -180,17 +242,38 @@ impl TraceHistory {
         create: bool,
         run: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<Option<T>> {
-        let mut slot = lock(&self.db);
+        self.with_db_checked(create, |_| false, run)
+    }
+
+    fn with_db_checked<T>(
+        &self,
+        create: bool,
+        skip: impl FnOnce(&DeletedThreads) -> bool,
+        run: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Option<T>> {
+        let mut state = lock(&self.db);
+        if skip(&state.deleted_threads) {
+            return Ok(None);
+        }
+        Self::run_with_state(&self.path, &mut state, create, run)
+    }
+
+    fn run_with_state<T>(
+        path: &Path,
+        state: &mut DbState,
+        create: bool,
+        run: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Option<T>> {
         // A removed state directory must not leave writes going to an unlinked file.
-        if !store::exists(&self.path)? {
-            *slot = None;
+        if !store::exists(path)? {
+            state.conn = None;
             if !create {
                 return Ok(None);
             }
         }
-        let db = match slot.as_mut() {
+        let db = match state.conn.as_mut() {
             Some(db) => db,
-            None => slot.insert(store::open(&self.path)?),
+            None => state.conn.insert(store::open(path)?),
         };
         run(db).map(Some)
     }

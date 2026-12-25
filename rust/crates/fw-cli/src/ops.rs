@@ -38,14 +38,14 @@ Actions:
   thread-output        GET  /v1/thread-output?id=<id> (--id ID)
   thread-tail          GET  /v1/threads/<id>/tail (--id ID)
   traces               GET  /v1/traces (--id THREAD_ID filters)
-  trace                GET  /v1/traces/<id> (--id RUN_ID)
+  trace                GET  /v1/traces/<id> (--id TRACE_ID)
   traces-delete        DELETE /v1/traces?thread_id=<id> (--id THREAD_ID)
   traces-clear         DELETE /v1/traces (every stored trace)
   traces-policy        GET  /v1/traces/policy
   traces-policy-set    PUT  /v1/traces/policy (--body JSON)
 
 Options:
-  --id ID              Resource identifier (thread or trace run, as listed above)
+  --id ID              Resource identifier (thread or numeric trace ID, as listed above)
   --body JSON          JSON request payload (for POST/PUT actions)
   --skill-dir DIR      Fleet Watch data directory
   --endpoint URL       Loopback daemon URL override
@@ -127,9 +127,20 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         Err(()) => return invalid_args("--endpoint must be an HTTP loopback origin", as_json),
     };
     let validated_id = match action {
-        "t3-thread" | "thread-output" | "thread-tail" | "trace" | "traces-delete" => match id.filter(|s| valid_segment(s)) {
+        "t3-thread" | "thread-output" | "thread-tail" | "traces-delete" => match id.filter(|s| valid_segment(s)) {
             Some(tid) => Some(tid),
             None => return invalid_args(&format!("{action} requires a valid --id"), as_json),
+        },
+        "trace" => match id.filter(|s| {
+            s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok_and(|n| n > 0)
+        }) {
+            Some(tid) => Some(tid),
+            None => {
+                return invalid_args(
+                    "trace requires a positive numeric --id (trace ID)",
+                    as_json,
+                );
+            }
         },
         "traces" if id.is_some_and(|s| !valid_segment(s)) => {
             return invalid_args("traces requires a valid --id", as_json)
@@ -199,8 +210,8 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
             daemon_request("GET", list_route, port, &token, "", timeout)
         }
         "trace" => {
-            let run_id = validated_id.unwrap_or_default();
-            let detail_route = format!("/v1/traces/{run_id}");
+            let trace_id = validated_id.unwrap_or_default();
+            let detail_route = format!("/v1/traces/{trace_id}");
             daemon_request("GET", detail_route, port, &token, "", timeout)
         }
         "traces-delete" => {
@@ -229,12 +240,21 @@ mod tests {
         let help = run(&["--help".into()]);
         assert_eq!(help.exit_code, crate::EXIT_OK);
         assert!(help.stdout.contains("cutover-readiness"));
+        assert!(help.stdout.contains("--id TRACE_ID"));
+        assert!(!help.stdout.contains("--id RUN_ID"));
 
         let missing = run(&[]);
         assert_eq!(missing.exit_code, crate::EXIT_INVALID_ARGS);
 
         let bad_id = run(&["thread-output".into(), "--id".into(), "../etc".into()]);
         assert_eq!(bad_id.exit_code, crate::EXIT_INVALID_ARGS);
+
+        for bad_trace_id in ["run-123", "0", "-5", "+5"] {
+            let bad_trace = run(&["trace".into(), "--id".into(), bad_trace_id.into()]);
+            assert_eq!(bad_trace.exit_code, crate::EXIT_INVALID_ARGS);
+            assert!(bad_trace.stderr.contains("numeric"));
+        }
+        assert_eq!(run(&["trace".into()]).exit_code, crate::EXIT_INVALID_ARGS);
 
         // A bare delete must never widen to every stored trace.
         let bare_delete = run(&["traces-delete".into()]);
