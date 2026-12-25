@@ -409,6 +409,9 @@ impl PrWatcher {
         let mut next = live.clone();
         let removed = next.watches.remove(index);
         self.commit(&mut live, next)?;
+        if !live.watches.iter().any(|w| w.pr == removed.pr) {
+            let _ = self.ci_heal_budget.remove_pr(&removed.pr.url());
+        }
         let mut body = removed.to_json();
         body["watching"] = json!(false);
         Ok(body)
@@ -612,14 +615,15 @@ impl PrWatcher {
                     report.wakes += 1;
                 }
             }
-            if !snapshot.head_sha.is_empty() {
-                let _ = self.ci_heal_budget.observe_head_sha(&watch.pr.url(), &snapshot.head_sha, now);
-            }
-            watch.snapshot = Some(snapshot);
+            watch.snapshot = Some(snapshot.clone());
             if ends {
                 let _ = self.ci_heal_budget.remove_pr(&watch.pr.url());
                 watches.remove(index);
                 report.unwatched += 1;
+            } else if !snapshot.head_sha.is_empty() {
+                let _ = self
+                    .ci_heal_budget
+                    .observe_head_sha(&watch.pr.url(), &snapshot.head_sha, now);
             }
         }
         // Inbox delivery precedes removal. A failed commit may replay a wake,

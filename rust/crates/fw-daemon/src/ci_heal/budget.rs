@@ -36,8 +36,7 @@ const LOCK_FILE: &str = "ci_heal_budget.lock";
 const STATE_VERSION: u32 = 1;
 const MAX_STATE_BYTES: usize = 1024 * 1024;
 const MAX_PR_KEY_LEN: usize = 512;
-const MIN_SHA_LEN: usize = 7;
-const MAX_SHA_LEN: usize = 40;
+const FULL_SHA_LEN: usize = 40;
 const MAX_JOB_NAME_LEN: usize = 256;
 
 /// Configurable retry and repair budget limits.
@@ -186,12 +185,9 @@ fn normalize_pr_key(pr_key: &str) -> Result<String, BudgetError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Validate a git commit SHA (7..=40 ASCII hex characters) and normalize to lowercase.
+/// Validate a full 40-character git commit SHA (ASCII hex) and normalize to lowercase.
 fn normalize_head_sha(head_sha: &str) -> Result<String, BudgetError> {
-    if head_sha.len() < MIN_SHA_LEN
-        || head_sha.len() > MAX_SHA_LEN
-        || !head_sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if head_sha.len() != FULL_SHA_LEN || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(BudgetError::InvalidInput("invalid_head_sha"));
     }
     Ok(head_sha.to_ascii_lowercase())
@@ -435,30 +431,19 @@ impl BudgetStore {
                 updated_at: stamp.clone(),
             });
 
-        let (sha_changed, cancelled_previous) =
-            match Self::advance_sha_if_needed(entry, &head_sha, &stamp) {
-                ShaAdvance::Unchanged => (false, 0),
-                ShaAdvance::Stale => {
-                    return Ok(BudgetDecision::Denied {
-                        reason: DenialReason::StaleHeadSha,
-                    });
-                }
-                ShaAdvance::Advanced { cancelled } => (true, cancelled),
-            };
+        if entry.head_sha != head_sha {
+            return Ok(BudgetDecision::Denied {
+                reason: DenialReason::StaleHeadSha,
+            });
+        }
 
         let used = entry.job_reruns.get(job_name).copied().unwrap_or(0);
         if used >= self.limits.max_reruns_per_job_per_sha {
-            if sha_changed {
-                self.commit(&mut live, next)?;
-            }
             return Ok(BudgetDecision::Denied {
                 reason: DenialReason::RerunBudgetExhausted,
             });
         }
         if entry.job_reruns.len() >= MAX_JOBS_PER_PR && !entry.job_reruns.contains_key(job_name) {
-            if sha_changed {
-                self.commit(&mut live, next)?;
-            }
             return Ok(BudgetDecision::Denied {
                 reason: DenialReason::JobLimitReached,
             });
@@ -479,7 +464,7 @@ impl BudgetStore {
         self.commit(&mut live, next)?;
         Ok(BudgetDecision::Allowed {
             remaining_for_scope: self.limits.max_reruns_per_job_per_sha - new_used,
-            cancelled_previous,
+            cancelled_previous: 0,
         })
     }
 
@@ -513,21 +498,13 @@ impl BudgetStore {
                 updated_at: stamp.clone(),
             });
 
-        let (sha_changed, cancelled_previous) =
-            match Self::advance_sha_if_needed(entry, &head_sha, &stamp) {
-                ShaAdvance::Unchanged => (false, 0),
-                ShaAdvance::Stale => {
-                    return Ok(BudgetDecision::Denied {
-                        reason: DenialReason::StaleHeadSha,
-                    });
-                }
-                ShaAdvance::Advanced { cancelled } => (true, cancelled),
-            };
+        if entry.head_sha != head_sha {
+            return Ok(BudgetDecision::Denied {
+                reason: DenialReason::StaleHeadSha,
+            });
+        }
 
         if entry.repair_attempts >= self.limits.max_repairs_per_pr {
-            if sha_changed {
-                self.commit(&mut live, next)?;
-            }
             return Ok(BudgetDecision::Denied {
                 reason: DenialReason::RepairBudgetExhausted,
             });
@@ -548,7 +525,7 @@ impl BudgetStore {
         self.commit(&mut live, next)?;
         Ok(BudgetDecision::Allowed {
             remaining_for_scope: remaining,
-            cancelled_previous,
+            cancelled_previous: 0,
         })
     }
 
@@ -626,8 +603,10 @@ mod tests {
     fn rerun_budget_enforces_once_per_job_per_sha_across_restart_and_normalizes_keys() {
         let root = temp_root("ci-heal-rerun-restart");
         let first = BudgetStore::new(Some(&root)).unwrap();
+        let sha_upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        let sha_lower = "abcdef0123456789abcdef0123456789abcdef01";
 
-        let d1 = first.try_consume_rerun(PR, "ABCDEF1", "rust-test", now()).unwrap();
+        let d1 = first.try_consume_rerun(PR, sha_upper, "rust-test", now()).unwrap();
         assert_eq!(
             d1,
             BudgetDecision::Allowed {
@@ -635,13 +614,13 @@ mod tests {
                 cancelled_previous: 0
             }
         );
-        let d_other = first.try_consume_rerun(PR_LOWER, "abcdef1", "clippy", now()).unwrap();
+        let d_other = first.try_consume_rerun(PR_LOWER, sha_lower, "clippy", now()).unwrap();
         assert!(d_other.is_allowed());
         drop(first);
 
         let reloaded = BudgetStore::new(Some(&root)).unwrap();
         let d2 = reloaded
-            .try_consume_rerun(PR_LOWER, "abcdef1", "rust-test", now())
+            .try_consume_rerun(PR_LOWER, sha_lower, "rust-test", now())
             .unwrap();
         assert_eq!(
             d2,
@@ -653,11 +632,26 @@ mod tests {
     }
 
     #[test]
-    fn stale_sha_after_advance_is_rejected_without_rewinding_or_cancelling_current_sha() {
+    fn consume_never_advances_sha_and_stale_sha_after_advance_is_rejected() {
         let root = temp_root("ci-heal-stale-sha");
         let store = BudgetStore::new(Some(&root)).unwrap();
 
         assert!(store.try_consume_rerun(PR, SHA_1, "rust-test", now()).unwrap().is_allowed());
+        // Consuming with a new SHA before observe_head_sha must be denied as StaleHeadSha.
+        assert_eq!(
+            store.try_consume_rerun(PR, SHA_2, "rust-test", now()).unwrap(),
+            BudgetDecision::Denied {
+                reason: DenialReason::StaleHeadSha
+            }
+        );
+        assert_eq!(
+            store.try_consume_repair(PR, SHA_2, "rust-test", now()).unwrap(),
+            BudgetDecision::Denied {
+                reason: DenialReason::StaleHeadSha
+            }
+        );
+        assert_eq!(store.state_for(PR).unwrap().unwrap().head_sha, SHA_1);
+
         let adv = store.observe_head_sha(PR, SHA_2, now()).unwrap();
         assert!(adv.changed && !adv.stale && adv.cancelled_active == 1);
         assert!(store.try_consume_rerun(PR, SHA_2, "rust-test", now()).unwrap().is_allowed());
@@ -709,16 +703,20 @@ mod tests {
                 cancelled_previous: 0
             }
         );
+        let adv2 = store.observe_head_sha(PR, SHA_2, now()).unwrap();
+        assert!(adv2.changed && adv2.cancelled_active == 1);
         assert_eq!(
             store.try_consume_repair(PR, SHA_2, "rust-test", now()).unwrap(),
             BudgetDecision::Allowed {
                 remaining_for_scope: 0,
-                cancelled_previous: 1
+                cancelled_previous: 0
             }
         );
         drop(store);
 
         let reloaded = BudgetStore::new(Some(&root)).unwrap();
+        let adv3 = reloaded.observe_head_sha(PR, SHA_3, now()).unwrap();
+        assert!(adv3.changed && adv3.cancelled_active == 1);
         assert_eq!(
             reloaded.try_consume_repair(PR, SHA_3, "rust-test", now()).unwrap(),
             BudgetDecision::Denied {
@@ -765,7 +763,7 @@ mod tests {
             store.try_consume_rerun("", SHA_1, "job", now()).unwrap_err(),
             BudgetError::InvalidInput("invalid_pr_key")
         );
-        for bad_sha in ["short", "zzzzzzz", "1234567!", &"a".repeat(41)] {
+        for bad_sha in ["short", "abcdef1", "zzzzzzz", "1234567!", &"a".repeat(39), &"a".repeat(41)] {
             assert_eq!(
                 store.try_consume_rerun(PR, bad_sha, "job", now()).unwrap_err(),
                 BudgetError::InvalidInput("invalid_head_sha"),
