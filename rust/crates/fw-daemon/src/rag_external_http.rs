@@ -381,6 +381,21 @@ const CHROMA_V2_COLLECTIONS: &str =
     "/api/v2/tenants/default_tenant/databases/default_database/collections";
 const CHROMA_V1_COLLECTIONS: &str = "/api/v1/collections";
 
+fn chroma_cache_key(endpoint: &ParsedEndpoint, collection: &str) -> (String, String) {
+    (
+        format!("{}{}", endpoint.host_header, endpoint.base_path),
+        collection.to_owned(),
+    )
+}
+
+fn evict_chroma_collection(endpoint: &ParsedEndpoint, collection: &str) {
+    if let Some(cache) = CHROMA_COLLECTION_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(&chroma_cache_key(endpoint, collection));
+    }
+}
+
 /// Resolve a Chroma collection name to `(api_prefix, collection_uuid)` via Chroma v2
 /// (`GET /api/v2/tenants/default_tenant/databases/default_database/collections/<name>`)
 /// with automatic fallback to v1 (`GET /api/v1/collections/<name>`) on HTTP 404/410.
@@ -393,10 +408,7 @@ fn resolve_chroma_collection(
     if looks_like_uuid(collection) {
         return Ok((CHROMA_V2_COLLECTIONS, collection.to_owned()));
     }
-    let cache_key = (
-        format!("{}{}", endpoint.host_header, endpoint.base_path),
-        collection.to_owned(),
-    );
+    let cache_key = chroma_cache_key(endpoint, collection);
     let cache = CHROMA_COLLECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(&cache_key)
@@ -562,16 +574,24 @@ pub fn query_external_rag(
         adapter,
         deadline,
     )?;
-    // When a Chroma UUID was supplied directly and v2 returns 404/410, retry against v1.
-    if adapter == ExternalRagAdapter::Chroma
-        && chroma_prefix == CHROMA_V2_COLLECTIONS
-        && matches!(status, 404 | 410)
-    {
-        let (v1_path, v1_payload) = build_adapter_request(
+    // When a Chroma query returns 404/410, either retry v1 for a direct UUID or evict a
+    // stale cached collection UUID and re-resolve once.
+    if adapter == ExternalRagAdapter::Chroma && matches!(status, 404 | 410) {
+        let (retry_prefix, retry_id) = if looks_like_uuid(collection) {
+            if chroma_prefix == CHROMA_V2_COLLECTIONS {
+                (CHROMA_V1_COLLECTIONS, collection_id)
+            } else {
+                return Err(ExternalRagError::HttpStatus(status));
+            }
+        } else {
+            evict_chroma_collection(&endpoint, collection);
+            resolve_chroma_collection(&endpoint, collection, api_key.as_deref(), deadline)?
+        };
+        let (retry_path, retry_payload) = build_adapter_request(
             adapter,
             &endpoint.base_path,
-            CHROMA_V1_COLLECTIONS,
-            &collection_id,
+            retry_prefix,
+            &retry_id,
             query,
             project_id,
             limit,
@@ -580,8 +600,8 @@ pub fn query_external_rag(
         let retry = send_http_request(
             &endpoint,
             "POST",
-            &v1_path,
-            Some(&v1_payload),
+            &retry_path,
+            Some(&retry_payload),
             api_key.as_deref(),
             adapter,
             deadline,

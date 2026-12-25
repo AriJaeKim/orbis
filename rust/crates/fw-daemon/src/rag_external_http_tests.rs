@@ -209,6 +209,23 @@ fn chroma_adapter_supports_v2_primary_and_automatic_v1_fallback() {
     let body_json2: Value =
         serde_json::from_str(reqs2[2].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body_json2["query_texts"], json!(["readme"]));
+
+    // 3. Stale cached Chroma UUID returning 404 is evicted and re-resolved once.
+    let stale_uuid = "11111111-1111-1111-1111-111111111111";
+    let fresh_uuid = "22222222-2222-2222-2222-222222222222";
+    let (url3, captured3, handle3) = start_mock_sequence(vec![
+        ("200 OK", json!({ "id": stale_uuid }).to_string(), Duration::ZERO),
+        ("404 Not Found", "{}".into(), Duration::ZERO),
+        ("200 OK", json!({ "id": fresh_uuid }).to_string(), Duration::ZERO),
+        ("200 OK", json!({ "ids": [["doc-fresh"]], "documents": [["recovered"]], "metadatas": [[{"path":"fresh.md"}]], "distances": [[0.1]] }).to_string(), Duration::ZERO),
+    ]);
+    let hits3 =
+        query_external_rag(&cfg(&url3, ExternalRagAdapter::Chroma), "readme", None, 4, None)
+            .unwrap();
+    handle3.join().unwrap();
+    assert_eq!(hits3.len(), 1);
+    assert_eq!(hits3[0].path, "fresh.md");
+    assert_eq!(captured3.lock().unwrap().len(), 4);
 }
 
 #[test]

@@ -23,6 +23,9 @@ pub const BINARY_COMPACT_DB_REL: &str = "index/binary_compact.sqlite3";
 pub const DEFAULT_BINARY_DIMS: usize = 384;
 /// Maximum supported vector dimensionality.
 pub const MAX_BINARY_DIMS: usize = 4096;
+/// Minimum normalized Hamming similarity (`[-1.0, 1.0]`) required to return a binary hit,
+/// preventing unrelated random noise from entering RRF.
+pub const BINARY_MIN_SIMILARITY: f32 = 0.25;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 2_000;
 
 /// Errors returned by 1-bit binary quantization or store operations.
@@ -404,6 +407,9 @@ impl BinaryCompactStore {
             let Ok(sim) = query.similarity(&vec) else {
                 continue;
             };
+            if sim < BINARY_MIN_SIMILARITY {
+                continue;
+            }
             hits.push(RawRagProbeHit {
                 path,
                 symbol,
@@ -560,6 +566,15 @@ impl BinaryCompactStore {
             .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         Ok(total_synced)
     }
+}
+
+/// Run bounded SQLite WAL/reclaim maintenance on `index/binary_compact.sqlite3`.
+pub(crate) fn maintain_store(state_dir: &Path) -> crate::db_maintenance::StoreOutcome {
+    crate::db_maintenance::maintain_with_opener(
+        state_dir,
+        BINARY_COMPACT_DB_REL,
+        |path, flags| Connection::open_with_flags(path, flags),
+    )
 }
 
 /// Rescore lexical FTS5 candidates with 1-bit SimHash Hamming similarity and fuse via RRF.
@@ -721,9 +736,15 @@ mod tests {
         let hits = reloaded
             .search_text("bearer authentication token", Some("orbis"), 5)
             .unwrap();
-        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "src/auth.rs");
         assert!(hits.iter().all(|h| h.source == "orbis"));
+
+        // Completely unrelated query falls below BINARY_MIN_SIMILARITY and returns 0 hits.
+        let noise = reloaded
+            .search_text("quantum xylophone astrophysics giraffe", Some("orbis"), 5)
+            .unwrap();
+        assert!(noise.is_empty(), "unrelated noise should be filtered: {noise:?}");
     }
 
     #[test]

@@ -218,7 +218,12 @@ export type PromptThreadCreate = {
   title?: string | null;
 };
 export type RagEngineConfig = {
+  bge_model_dir?: string | null;
   engine: RagEngineType;
+  external_adapter?: ExternalRagAdapter | null;
+  external_api_key_env?: string | null;
+  external_collection?: string | null;
+  external_timeout_ms?: number | null;
   external_url?: string | null;
   schema_version: number;
   updated_at_ms: number;
@@ -231,22 +236,41 @@ export type RagEngineOption = {
   requires_url: boolean;
 };
 export type RagEngineResponse = {
+  bge_model_dir?: string | null;
+  bge_status?: BgeModelAvailability | null;
   choices: Array<RagEngineOption>;
   config: RagEngineConfig;
   engine: RagEngineType;
+  external_adapter?: ExternalRagAdapter | null;
+  external_api_key_env?: string | null;
+  external_collection?: string | null;
+  external_health?: ExternalRagProbeResult | null;
+  external_timeout_ms?: number | null;
   external_url?: string | null;
   schema_version: number;
   updated_at_ms: number;
 };
 export type RagEngineType = "hybrid_bge_small" | "binary_compact_1bit" | "fts5_keyword_only" | "external_http" | "tree_index" | "hybrid" | "off";
 export type RagEngineUpdate = {
+  bge_model_dir?: string | null;
   engine: RagEngineType;
+  external_adapter?: ExternalRagAdapter | null;
+  external_api_key_env?: string | null;
+  external_collection?: string | null;
+  external_timeout_ms?: number | null;
   external_url?: string | null;
 };
 export type RagEngineUpdated = {
+  bge_model_dir?: string | null;
+  bge_status?: BgeModelAvailability | null;
   choices: Array<RagEngineOption>;
   config: RagEngineConfig;
   engine: RagEngineType;
+  external_adapter?: ExternalRagAdapter | null;
+  external_api_key_env?: string | null;
+  external_collection?: string | null;
+  external_health?: ExternalRagProbeResult | null;
+  external_timeout_ms?: number | null;
   external_url?: string | null;
   ok: boolean;
   schema_version: number;

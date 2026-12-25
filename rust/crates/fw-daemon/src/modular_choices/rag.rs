@@ -301,14 +301,13 @@ pub struct RagEngineUpdate {
 }
 
 /// Validate an optional local BGE-Small model directory path.
-/// Rejects UNC / SMB paths (`\\...`, `//...`) and `..` traversal segments.
+/// Rejects UNC / SMB paths (`\\`, `//`, `\/`, `/\`) and `..` traversal segments.
 #[must_use]
 pub fn validate_bge_model_dir(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_BGE_MODEL_DIR_LEN
-        || trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
+        || matches!(trimmed.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
         || looks_like_raw_secret(trimmed, false)
     {
