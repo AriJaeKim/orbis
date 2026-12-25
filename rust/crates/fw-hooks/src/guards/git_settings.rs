@@ -188,6 +188,7 @@ fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, String)> {
             let colon = env_colon(word);
             let rest = &word[colon.unwrap_or(0)..];
             let rest = rest.trim_start_matches(['\\', '/', '{']);
+            let mut handled_assign = false;
             if let Some((name, value)) = rest.split_once('=') {
                 let raw_name = name.trim_end_matches(' ');
                 let (raw_name, appends) = match raw_name.strip_suffix('+') {
@@ -201,8 +202,27 @@ fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, String)> {
                 let value = if appends { value } else { value.trim_start() };
                 let name = named(raw_name.trim_end_matches(['}', ' ']), colon.is_some());
                 record_var(&mut found, &mut live, name, value.to_owned(), appends);
-            } else if colon.is_some() {
-                let base_name = rest.trim_end_matches('}');
+                handled_assign = true;
+            }
+            if handled_assign && (colon.is_some() || !ps || !word.contains(',')) {
+                continue;
+            }
+            let env_parts: Vec<&str> = word
+                .split(',')
+                .filter_map(|part| {
+                    let c = env_colon(part)?;
+                    Some(
+                        part[c..]
+                            .trim_start_matches(['\\', '/', '{'])
+                            .trim_end_matches('}'),
+                    )
+                })
+                .collect();
+            if env_parts.is_empty() {
+                continue;
+            }
+            if !word.contains(',') {
+                let base_name = env_parts[0];
                 if let Some(next) = words.get(at + 1) {
                     if let Some(rest_val) = next.strip_prefix("+=") {
                         let val = if rest_val.is_empty() {
@@ -239,7 +259,13 @@ fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, String)> {
                         continue;
                     }
                 }
-                let (opt_name, opt_value, positional_after) = parse_drive_args(words, at);
+            }
+            let (opt_name, opt_value, positional_after) = parse_drive_args(words, at);
+            let appends = words.first().is_some_and(|cmd| {
+                let cmd = cmd.rsplit('\\').next().unwrap_or(cmd);
+                cmd.eq_ignore_ascii_case("add-content") || cmd.eq_ignore_ascii_case("ac")
+            });
+            for base_name in env_parts {
                 let (var_name, var_value) = if base_name.is_empty() {
                     if let Some(name) = opt_name {
                         (Some(name), opt_value.or(positional_after))
@@ -252,10 +278,6 @@ fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, String)> {
                     (Some(base_name), opt_value.or(positional_after))
                 };
                 if let (Some(name), Some(value)) = (var_name, var_value) {
-                    let appends = words.first().is_some_and(|cmd| {
-                        let cmd = cmd.rsplit('\\').next().unwrap_or(cmd);
-                        cmd.eq_ignore_ascii_case("add-content") || cmd.eq_ignore_ascii_case("ac")
-                    });
                     record_var(
                         &mut found,
                         &mut live,
@@ -337,22 +359,58 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
     let mut positional_before = None;
     let mut positional_after = None;
     let mut opts_done = false;
+    let mut path_after_opts_done = false;
     let mut i = 1;
-    let is_dash = |s: &str| s.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2015}']);
+    let is_dash_char = |c: char| matches!(c, '-' | '\u{2013}' | '\u{2014}' | '\u{2015}');
+    let is_dash = |s: &str| s.starts_with(is_dash_char);
+    let is_bare_flag = |s: &str| is_dash(s) && !s.contains(':');
+    let is_path_flag = |s: &str| {
+        let Some(option) = s.strip_prefix(is_dash_char) else {
+            return false;
+        };
+        let opt = option.split_once(':').map_or(option, |(opt, _)| opt);
+        let opt_low = opt.to_ascii_lowercase();
+        !opt_low.is_empty()
+            && ("path".starts_with(&opt_low)
+                || "literalpath".starts_with(&opt_low)
+                || "pspath".starts_with(&opt_low)
+                || opt_low == "lp")
+    };
+    let mut list_start = path_at;
+    while list_start > 1 {
+        let prev = &words[list_start - 1];
+        let curr = &words[list_start];
+        if prev.ends_with(',') || (curr.starts_with(',') && !is_bare_flag(prev)) {
+            list_start -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut list_end = path_at;
+    while list_end + 1 < words.len() {
+        let curr = &words[list_end];
+        let next = &words[list_end + 1];
+        if curr.ends_with(',') || (next.starts_with(',') && !is_bare_flag(curr)) {
+            list_end += 1;
+        } else {
+            break;
+        }
+    }
     while i < words.len() {
         let w = &words[i];
-        if i == path_at {
+        if (list_start..=list_end).contains(&i) {
+            if i == list_start {
+                path_after_opts_done = opts_done;
+            }
             i += 1;
             continue;
         }
-        if !opts_done && w == "--" {
+        if !opts_done && w.chars().count() == 2 && w.chars().all(is_dash_char) {
             opts_done = true;
             i += 1;
             continue;
         }
-        let opt_word = (!opts_done)
-            .then(|| w.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']))
-            .flatten();
+        let opt_word = (!opts_done).then(|| w.strip_prefix(is_dash_char)).flatten();
         if let Some(option) = opt_word {
             let (opt, glued, has_colon) = match option.split_once(':') {
                 Some((opt, val)) => (opt, Some(val).filter(|v| !v.is_empty()), true),
@@ -361,12 +419,16 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
             let opt_low = opt.to_ascii_lowercase();
             let is = |full: &str| !opt_low.is_empty() && full.starts_with(&opt_low);
             let is_name = is("name");
-            let is_value = is("value");
+            let is_value = is("value") || (opt_low.len() >= 2 && is("target"));
             if !is_name && !is_value {
                 let is_switch =
                     SWITCHES.into_iter().any(is) || (opt_low.len() >= 2 && is("nonewline"));
                 if is_switch {
-                    if has_colon && glued.is_none() && i + 1 < words.len() && i + 1 != path_at {
+                    if has_colon
+                        && glued.is_none()
+                        && i + 1 < words.len()
+                        && !(list_start..=list_end).contains(&(i + 1))
+                    {
                         i += 1;
                     }
                     i += 1;
@@ -378,7 +440,7 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
                 Some(v) => Some(v),
                 None => {
                     if i + 1 < words.len()
-                        && i + 1 != path_at
+                        && !(list_start..=list_end).contains(&(i + 1))
                         && (is_name || is_value || is_valued || !is_dash(&words[i + 1]))
                     {
                         i += 1;
@@ -397,15 +459,17 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
             continue;
         }
         if !w.is_empty() {
-            if i > path_at && positional_after.is_none() {
+            if i > list_end && positional_after.is_none() {
                 positional_after = Some(w.as_str());
-            } else if i < path_at && positional_before.is_none() {
+            } else if i < list_start && positional_before.is_none() {
                 positional_before = Some(w.as_str());
             }
         }
         i += 1;
     }
-    let path_named = is_dash(&words[path_at]) || (path_at > 1 && is_dash(&words[path_at - 1]));
+    let path_named = !path_after_opts_done
+        && (is_path_flag(&words[list_start])
+            || (list_start > 1 && is_path_flag(&words[list_start - 1])));
     let positional = positional_after.or(if path_named { positional_before } else { None });
     (name, value, positional)
 }

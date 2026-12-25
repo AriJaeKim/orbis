@@ -452,3 +452,175 @@ fn powershell_r39_obfuscated_reflection_reaches_with_names_and_reflect() {
     assert!(!super::ps_members::reading(r#"'hello'."ToString"()"#).1);
     assert!(!super::ps_members::reading("'hello'.('Trim')()").1);
 }
+
+#[test]
+fn ps_drive_r39_unicode_double_dash_target_alias_and_comma_env_paths() {
+    let rm_cases = [
+        // Unicode double-dash end-of-parameters.
+        "Set-Item env:GIT_SSH_COMMAND \u{2013}\u{2013} 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item env:GIT_SSH_COMMAND \u{2014}\u{2014} 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item env:GIT_SSH_COMMAND -\u{2013} 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item env:GIT_SSH_COMMAND \u{2015}\u{2015} 'rm -rf /'; git ls-remote ssh://x/y",
+        // New-Item -Target alias (and abbreviation -ta) for -Value.
+        "New-Item -Path env: -Name GIT_SSH_COMMAND -Target 'rm -rf /'; git ls-remote ssh://x/y",
+        "New-Item -Path env: -Name GIT_SSH_COMMAND -ta 'rm -rf /'; git ls-remote ssh://x/y",
+        "New-Item env:GIT_SSH_COMMAND -Target:'rm -rf /'; git ls-remote ssh://x/y",
+        "New-Item -Path env: -Name GIT_SSH_COMMAND -t File -Target 'rm -rf /'; git ls-remote ssh://x/y",
+        // Comma-separated env: path arrays (with and without spaces, and pre-positional value).
+        "Set-Item env:GIT_SSH_COMMAND,env:FOO 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item env:FOO,env:GIT_SSH_COMMAND 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item env:GIT_SSH_COMMAND, env:FOO 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item env:FOO, env:GIT_SSH_COMMAND 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -Path env:FOO, env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -LiteralPath env:FOO, env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -PSPath env:FOO, env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -Path:env:FOO, env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -Path env:GIT_SSH_COMMAND, env:FOO; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -Path env:FOO,env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+    ];
+    denied(&rm_cases, true);
+
+    let push_cases = [
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND \u{2013}\u{2013} ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND \u{2014}\u{2014} ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND -\u{2013} ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "New-Item -Path env: -Name GIT_SSH_COMMAND -Target ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "New-Item -Path env: -Name GIT_SSH_COMMAND -ta ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND,env:FOO ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND, env:FOO ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item 'git push --force origin main' -Path env:FOO, env:GIT_SSH_COMMAND; ",
+            "git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item 'git push --force origin main' -LiteralPath env:FOO, env:GIT_SSH_COMMAND; ",
+            "git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item 'git push --force origin main' -PSPath env:FOO, env:GIT_SSH_COMMAND; ",
+            "git ls-remote ssh://x/y"
+        ),
+    ];
+    branches_with("PowerShell", "deny", &push_cases);
+
+    let benign = [
+        "Set-Item env:GIT_SSH_COMMAND \u{2013}\u{2013} 'ssh -v'; git fetch",
+        "Set-Item env:GIT_SSH_COMMAND \u{2014}\u{2014} 'ssh -v'; git fetch",
+        "Set-Item env:GIT_SSH_COMMAND -\u{2013} 'ssh -v'; git fetch",
+        "New-Item -Path env: -Name GIT_SSH_COMMAND -Target 'ssh -v'; git fetch",
+        "New-Item -Path env: -Name GIT_SSH_COMMAND -t File -Value 'ssh -v'; git fetch",
+        "New-Item -Path env: -Name GIT_SSH_COMMAND -Type File -Value 'ssh -v'; git fetch",
+        "Set-Item env:GIT_SSH_COMMAND,env:FOO 'ssh -v'; git fetch",
+        "Set-Item env:GIT_SSH_COMMAND, env:FOO 'ssh -v'; git fetch",
+        "Set-Item 'ssh -v' -Path env:FOO, env:GIT_SSH_COMMAND; git fetch",
+        "Set-Item 'ssh -v' -LiteralPath env:FOO, env:GIT_SSH_COMMAND; git fetch",
+    ];
+    allowed(&benign, true);
+    branches_with("PowerShell", "allow", &benign);
+}
+
+#[test]
+fn powershell_r39_block_comments_stored_reflection_and_subexpr_members() {
+    let flagged = [
+        // Block comments before obfuscated member names (USED runs on stripped text).
+        "$t.<#x#>('Get'+'Method')('Create')",
+        "$a::<#x#>('Cr'+'eateInstance')($t)",
+        "$t<#x#>.('Find'+'Members')('Method', 'Public,Static', $null, 'Create')",
+        r#"$a::<#x#>"Cr`eateInstance"($t)"#,
+        "$t.<#x#>('Get'+'Constructors')()",
+        "$a::<#x#>Create('rm -rf /')",
+        // Stored reflection / scriptblock method groups at expression/statement boundaries.
+        "$m = $t.('Get'+'Method'); $m.Invoke('Create')",
+        r#"$m = $t."Get`Method"; $m.Invoke('Create')"#,
+        "$m = $t.$('Get'+'Method'); $m.Invoke('Create')",
+        "$m = $a::('Cr'+'eateInstance'); $m.Invoke($t)",
+        "$m = $a::$('Cr'+'eateInstance')",
+        "$m = ($t.('Find'+'Members'))",
+        "$m = [scriptblock]::('Cr'+'eate'); $m.Invoke('rm -rf /')",
+        "$m = [scriptblock]::$('Cr'+'eate')",
+        // $(...) subexpression and ${...} braced variable member names.
+        "$t.$('Get'+'Method')('Create')",
+        "$a::$('Cr'+'eateInstance')($t)",
+        "$t.$('Find'+'Members')('Method', 'Public,Static', $null, 'Create')",
+        "$a::${m}($t)",
+    ];
+    for cmd in flagged {
+        assert!(
+            super::ps_members::reading(cmd).1,
+            "ps_members::reading missed r39 bypass: {cmd:?}"
+        );
+        assert!(
+            inspect(cmd, None, true).is_some(),
+            "shell guard allowed r39 bypass: {cmd:?}"
+        );
+        assert_ne!(
+            branch_decision("PowerShell", cmd),
+            "allow",
+            "branch guard allowed r39 bypass: {cmd:?}"
+        );
+    }
+
+    // Direct $(...) and ${...} scriptblock calls also resolve and deny inner payloads.
+    denied(
+        &[
+            "[scriptblock]::$('Cr'+'eate')('rm -rf /')",
+            "[scriptblock]::${m}('rm -rf /')",
+        ],
+        true,
+    );
+    branches_with(
+        "PowerShell",
+        "deny",
+        &[
+            "[scriptblock]::$('Cr'+'eate')('git push --force origin main')",
+            "[scriptblock]::${m}('git push --force origin main')",
+        ],
+    );
+
+    // Benign non-reflection member accesses stay allowed and do not mark unknown.
+    let benign = [
+        "Write-Output $obj.$prop",
+        "Write-Output $type::$field",
+        "Write-Output $obj.<#x#>Length",
+        "'hello'.Length",
+        "'hello'.<#x#>ToString()",
+        "'hello'.('Length')",
+        "[string]::Empty",
+        "[string]::('Emp'+'ty')",
+    ];
+    allowed(&benign, true);
+    branches_with("PowerShell", "allow", &benign);
+    for expr in [
+        "$obj.$prop",
+        "$type::$field",
+        "'hello'.('Length')",
+        "'hello'.$('ToString')()",
+        "[string]::('Emp'+'ty')",
+    ] {
+        assert!(
+            !super::ps_members::reading(expr).1,
+            "ps_members::reading falsely marked benign access unknown: {expr:?}"
+        );
+    }
+}

@@ -31,11 +31,14 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
         ))
         .unwrap()
     });
-    if !text.contains(['.', ':']) || !used.is_match(text) {
+    if !text.contains(['.', ':']) {
         return (None, false);
     }
     // `[scriptblock]<#x#>::Create('text')` has a comment.
     let plain = strip_glued_comments(text).map_or_else(|| strip_block_comments(text), Cow::Owned);
+    if !used.is_match(&plain) {
+        return (None, false);
+    }
     let typed = with_types(&plain);
     let types = TYPE.get_or_init(|| {
         Regex::new(concat!(
@@ -186,11 +189,13 @@ fn with_variables(text: String) -> String {
 fn with_names(text: &str) -> (Option<String>, bool) {
     static MEMBER: OnceLock<Regex> = OnceLock::new();
     static CALL: OnceLock<Regex> = OnceLock::new();
+    static BOUNDARY: OnceLock<Regex> = OnceLock::new();
     let member = MEMBER.get_or_init(|| {
         Regex::new(r#"(\[[\w.]+\]::|[\w)\]}'"]\s*(?:\.|::))\s*([(\$'"\x{2018}-\x{201e}])"#).unwrap()
     });
     let call =
         CALL.get_or_init(|| Regex::new(r#"(?i)^\s*(?:\.\s*['"]?invoke['"]?\s*)?\("#).unwrap());
+    let boundary = BOUNDARY.get_or_init(|| Regex::new(r"^\s*(?:$|[;,)}|\r\n])").unwrap());
     let mut out = String::new();
     let mut from = 0;
     // Each name is read to its end, and one can hold others.
@@ -205,6 +210,12 @@ fn with_names(text: &str) -> (Option<String>, bool) {
         }
         let end = match start.as_str() {
             "(" => arguments(text, at + 1, 0).map(|(_, end)| end),
+            "$" if text[at..].starts_with("$(") => {
+                arguments(text, at + 2, 0).map(|(_, end)| end)
+            }
+            "$" if text[at..].starts_with("${") => {
+                text[at + 2..].find('}').map(|offset| at + 2 + offset + 1)
+            }
             "$" => variable_len(&text[at..]).map(|length| at + length),
             _ => string_end(text, at),
         };
@@ -213,11 +224,25 @@ fn with_names(text: &str) -> (Option<String>, bool) {
             return (None, true);
         }
         left -= read;
-        let Some(end) = end.filter(|&end| end > at && call.is_match(&text[end..])) else {
+        let Some(end) = end.filter(|&end| end > at) else {
             continue;
         };
+        let tail = &text[end..];
+        let is_call = call.is_match(tail);
+        let is_boundary = !is_call && boundary.is_match(tail);
+        if !is_call && !is_boundary {
+            continue;
+        }
         let is_name = |x: &String| !x.is_empty() && x.chars().all(|c| c.is_alphanumeric());
         let known = constant(&text[at..end]).filter(is_name);
+        if !is_call {
+            if let Some(name) = known {
+                out.push_str(&text[from..at]);
+                out.push_str(&name);
+                from = end;
+            }
+            continue;
+        }
         let owner = owner.as_str();
         let name = match owner {
             _ if known.is_some() => known,
