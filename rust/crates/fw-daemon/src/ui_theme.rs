@@ -6,6 +6,8 @@
 //! UI and MCP agents (`theme_set`) stay in sync without editing raw configs.
 #![forbid(unsafe_code)]
 
+pub mod color_tokens;
+
 use crate::{
     http::{Response, SCHEMA_VERSION, error, json_response},
     storage,
@@ -35,7 +37,7 @@ pub const DEFAULT_THEME_PRESET: &str = "obsidian";
 pub const DEFAULT_INTERFACE_STYLE: &str = "glass";
 pub const DEFAULT_SIDEBAR_DENSITY: &str = "comfortable";
 
-pub const THEME_PRESETS: [&str; 7] = [
+pub const THEME_PRESETS: [&str; 8] = [
     "obsidian",
     "alabaster",
     "midnight-neon",
@@ -43,6 +45,7 @@ pub const THEME_PRESETS: [&str; 7] = [
     "amber-terminal",
     "sakura-anime",
     "high-contrast",
+    "xreal-hud",
 ];
 pub const INTERFACE_STYLES: [&str; 3] = ["gallery", "instrument", "glass"];
 pub const SIDEBAR_DENSITIES: [&str; 3] = ["compact", "comfortable", "spacious"];
@@ -328,6 +331,7 @@ impl UiThemeStore {
 }
 
 fn state_response(state: &UiThemeState) -> Response {
+    let tokens = color_tokens::resolve_preset_tokens(&state.theme_preset);
     json_response(
         200,
         &json!({
@@ -338,6 +342,7 @@ fn state_response(state: &UiThemeState) -> Response {
             "theme_preset": state.theme_preset,
             "interface_style": state.interface_style,
             "sidebar_rows": state.sidebar_rows,
+            "tokens": tokens,
             "supported_theme_presets": THEME_PRESETS,
             "supported_interface_styles": INTERFACE_STYLES,
             "supported_sidebar_densities": SIDEBAR_DENSITIES,

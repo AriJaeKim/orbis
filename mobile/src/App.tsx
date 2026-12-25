@@ -37,7 +37,15 @@ export default function App() {
       SecureStore.getItemAsync(THEME_KEY, KEYCHAIN_OPTIONS),
     ]).then(([saved, appearance]) => {
       if (!mounted) return;
-      if (appearance.status === 'fulfilled' && appearance.value === 'light') setTheme('light');
+      if (
+        appearance.status === 'fulfilled'
+        && (appearance.value === 'light'
+          || appearance.value === 'dark'
+          || appearance.value === 'high-contrast'
+          || appearance.value === 'xreal-hud')
+      ) {
+        setTheme(appearance.value);
+      }
       if (saved.status === 'rejected') setError('Could not open the saved connection. Enter your connection in Settings.');
       if (saved.status === 'fulfilled') setConnection(saved.value);
       if (saved.status === 'rejected' || !saved.value) setTab('Settings');
@@ -71,7 +79,7 @@ export default function App() {
 
   return <SafeAreaProvider><Theme.Provider value={colors}>
     <SafeAreaView style={[styles.fill, { backgroundColor: colors.bg }]}>
-      <StatusBar barStyle={theme === 'dark' ? 'light-content' : 'dark-content'} />
+      <StatusBar barStyle={theme === 'light' ? 'dark-content' : 'light-content'} />
       <KeyboardAvoidingView style={styles.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         {!loaded ? <Page title="Orbis"><Copy>Opening Orbis…</Copy></Page> : <>
           {!!error && <Copy tone="error">{error}</Copy>}

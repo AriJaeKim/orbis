@@ -65,6 +65,8 @@ export function SettingsScreen({ connection, client, makeClient, save, clear, th
       <View style={styles.row}>
         <Button label="Obsidian" selected={theme === 'dark'} onPress={() => setTheme('dark')} />
         <Button label="Alabaster" selected={theme === 'light'} onPress={() => setTheme('light')} />
+        <Button label="High Contrast" selected={theme === 'high-contrast'} onPress={() => setTheme('high-contrast')} />
+        <Button label="XREAL HUD" selected={theme === 'xreal-hud'} onPress={() => setTheme('xreal-hud')} />
       </View>
     </Card>
     {client && <GrantsEditor client={client} />}

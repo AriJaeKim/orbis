@@ -1,11 +1,11 @@
 :root {
-  --bg: #0b0f17; --panel: #121826; --panel-2: #182032; --line: #243049; --line-strong: rgba(255, 255, 255, 0.14); --text: #e6ebf5; --muted: #8b97ad;
-  --bg-well: var(--bg); --bg-shell: var(--panel); --bg-card: var(--panel); --bg-raised: var(--panel-2); --bg-hover: #1e283e; --bg-inset: var(--bg);
-  --ink: var(--text); --ink-2: var(--muted); --ink-3: #6c788f;
-  --accent: #38d39f; --accent-ink: #06231a; --accent-soft: rgba(56, 211, 159, 0.14); --accent-line: rgba(56, 211, 159, 0.4);
-  --ok: #38d39f; --info: #5aa9ff; --info-soft: rgba(90, 169, 255, 0.14); --info-line: rgba(90, 169, 255, 0.38);
-  --warn: #f5b84b; --warn-soft: rgba(245, 184, 75, 0.14); --warn-line: rgba(245, 184, 75, 0.4);
-  --bad: #f2686b; --bad-soft: rgba(242, 104, 107, 0.14); --bad-line: rgba(242, 104, 107, 0.45);
+  --bg: #080A0E; --panel: #12151A; --panel-2: #181B21; --line: rgba(255, 255, 255, 0.08); --line-strong: rgba(255, 255, 255, 0.15); --text: #EDF0F6; --muted: #C9D0D9;
+  --bg-well: var(--bg); --bg-shell: #0D1014; --bg-card: var(--panel); --bg-raised: var(--panel-2); --bg-hover: #1E2228; --bg-inset: var(--bg);
+  --ink: var(--text); --ink-2: var(--muted); --ink-3: #B3BAC2;
+  --accent: #7DC9FC; --accent-ink: #080A0E; --accent-soft: rgba(125, 201, 252, 0.14); --accent-line: rgba(125, 201, 252, 0.38);
+  --ok: #68DDA4; --info: #7DC9FC; --info-soft: rgba(125, 201, 252, 0.14); --info-line: rgba(125, 201, 252, 0.38);
+  --warn: #F7BE58; --warn-soft: rgba(247, 190, 88, 0.14); --warn-line: rgba(247, 190, 88, 0.4);
+  --bad: #F9A19E; --bad-soft: rgba(249, 161, 158, 0.14); --bad-line: rgba(249, 161, 158, 0.45);
   --gem-bg: var(--bg); --gem-surface: var(--panel); --gem-surface-2: var(--panel-2); --gem-accent: var(--accent); --gem-ink: var(--text); --gem-muted: var(--muted); --gem-line: var(--line);
   --radius: 12px;
   /* Elevated dark glass scrim for floating popovers/menus only (Tools, delegate, pickers).

@@ -4,26 +4,26 @@
  */
 
 :root {
-  /* Monochrome surface ladder */
-  --fw-canvas: #0b0d10;
-  --fw-surface-1: #111419;
-  --fw-surface-2: #171b22;
-  --fw-surface-hover: #1e232c;
+  /* Monochrome surface ladder (canonical OKLCH Obsidian) */
+  --fw-canvas: #080A0E;
+  --fw-surface-1: #12151A;
+  --fw-surface-2: #181B21;
+  --fw-surface-hover: #1E2228;
 
   /* Tonal hairline border */
-  --fw-border-color: rgba(255, 255, 255, 0.07);
+  --fw-border-color: rgba(255, 255, 255, 0.08);
   --fw-border-hairline: 1px solid var(--fw-border-color);
 
-  /* Text hierarchy */
-  --fw-text-primary: #e6ebf5;
-  --fw-text-secondary: #a8b2c3;
-  --fw-text-muted: #7c8698;
+  /* Text hierarchy (APCA |Lc| >= 90 / 75 / 60, WCAG >= 4.5:1) */
+  --fw-text-primary: #EDF0F6;
+  --fw-text-secondary: #C9D0D9;
+  --fw-text-muted: #B3BAC2;
 
   /* Semantic-only signals + 1 primary action accent */
-  --fw-ok: #38d39f;
-  --fw-warn: #f5b84b;
-  --fw-bad: #f2686b;
-  --fw-accent: #5aa9ff;
+  --fw-ok: #68DDA4;
+  --fw-warn: #F7BE58;
+  --fw-bad: #F9A19E;
+  --fw-accent: #7DC9FC;
   --fw-focus-ring: var(--fw-accent);
 
   /* Strict 4px / 8px spacing scale */

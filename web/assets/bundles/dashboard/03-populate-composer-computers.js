@@ -419,7 +419,7 @@
     return null;
   }
 
-  const CURATED_THEME_IDS = ["obsidian", "alabaster", "midnight-neon", "forest-calm", "amber-terminal", "sakura-anime", "high-contrast"];
+  const CURATED_THEME_IDS = ["obsidian", "alabaster", "midnight-neon", "forest-calm", "amber-terminal", "sakura-anime", "high-contrast", "xreal-hud"];
   function normalizePrefThemeId(raw) {
     const s = String(raw || "").trim().toLowerCase();
     if (s === "dark") return "obsidian";
