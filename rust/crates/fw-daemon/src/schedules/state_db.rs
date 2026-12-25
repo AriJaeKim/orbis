@@ -4,6 +4,7 @@
 //! writes and cascade deletes run under its writer lock, so no row can appear
 //! for a schedule that a concurrent delete has already removed.
 use super::*;
+use crate::sqlite_pool;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ fn db_error(err: rusqlite::Error) -> ScheduleError {
 /// How a transaction uses the database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
-    /// Takes no write lock and changes no byte.
+    /// Changes no row.
     Read,
     /// Changes rows of an existing database.
     Edit,
@@ -65,8 +66,8 @@ pub(super) enum Access {
 impl Access {
     fn flags(self) -> OpenFlags {
         let mode = match self {
-            Self::Read => OpenFlags::SQLITE_OPEN_READ_ONLY,
-            Self::Edit => OpenFlags::SQLITE_OPEN_READ_WRITE,
+            // A read-only connection that closes last would leave the WAL file behind.
+            Self::Read | Self::Edit => OpenFlags::SQLITE_OPEN_READ_WRITE,
             Self::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         };
         mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -119,15 +120,23 @@ where
 
 fn initialize(conn: &Connection, access: Access) -> Result<(), StateError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match version {
-        SCHEMA_VERSION => Ok(()),
-        0 if access == Access::Create => {
-            Ok(conn.execute_batch(&format!("BEGIN IMMEDIATE;{SCHEMA}COMMIT;"))?)
-        }
-        other => Err(StateError::Unreadable(ScheduleError::Io(format!(
-            "schedule state database has unsupported version {other}"
-        )))),
+    let create = version == 0 && access == Access::Create;
+    if version != SCHEMA_VERSION && !create {
+        return Err(StateError::Unreadable(ScheduleError::Io(format!(
+            "schedule state database has unsupported version {version}"
+        ))));
     }
+    if !create {
+        // A database without its tables is damaged. Fail before the journal switch writes to it.
+        conn.prepare("SELECT 1 FROM schedule_notepad, schedule_monitor_state")?;
+    }
+    if access != Access::Read {
+        sqlite_pool::enable_wal(conn, BUSY_TIMEOUT)?;
+    }
+    if create {
+        conn.execute_batch(&format!("BEGIN IMMEDIATE;{SCHEMA}COMMIT;"))?;
+    }
+    Ok(())
 }
 
 /// Open the database next to `schedules.json`. `None` when it is missing or
@@ -158,9 +167,11 @@ fn open(path: &Path, access: Access) -> Result<Option<Connection>, StateError> {
         crate::storage::regular_exists_no_follow(Path::new(&sidecar)).map_err(unreadable)?;
     }
     let conn = Connection::open_with_flags(path, access.flags())?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
+    sqlite_pool::configure(&conn, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
     initialize(&conn, access)?;
+    if access == Access::Read {
+        conn.pragma_update(None, "query_only", true)?;
+    }
     Ok(Some(conn))
 }
 
@@ -362,4 +373,24 @@ pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome 
     crate::db_maintenance::maintain_with_opener(dir, STATE_DB_FILE_NAME, |path, flags| {
         Connection::open_with_flags(path, flags)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reader_that_closes_last_removes_the_wal_file() {
+        let dir = crate::storage::tests::TempDir::new("schedule-state-wal");
+        let path = dir.path().join(STATE_DB_FILE_NAME);
+        let open = |access| open(&path, access).ok().flatten().unwrap();
+        let writer = open(Access::Create);
+        let reader = open(Access::Read);
+        assert!(reader.execute("DELETE FROM schedule_notepad", []).is_err());
+        let wal = path.with_file_name(format!("{STATE_DB_FILE_NAME}-wal"));
+        assert!(wal.exists());
+        drop(writer);
+        drop(reader);
+        assert!(!wal.exists());
+    }
 }

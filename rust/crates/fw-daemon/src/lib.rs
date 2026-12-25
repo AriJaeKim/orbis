@@ -145,6 +145,7 @@ pub mod sse;
 pub mod standalone_cutover_route;
 pub mod settings_handle;
 mod shared_skills;
+mod sqlite_pool;
 mod storage;
 mod execution_journal;
 pub mod store_registry;

@@ -69,7 +69,8 @@ fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    db.busy_timeout(std::time::Duration::ZERO)?;
+    db.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)?;
+    db.pragma_update(None, "trusted_schema", false)?;
     let tx = db.transaction()?;
     let count: i64 = tx.query_row(
         "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",

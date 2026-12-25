@@ -1,6 +1,9 @@
 //! `fleet-watch diagnostics [--json] [--export PATH] [--skill-dir DIR]`
 //!
 //! Manual, read-only, redacted diagnostics inspector and deterministic `.zip` bundle exporter.
+//! Every run also checks the daemon's SQLite databases for damage. An export path that ends
+//! in `.sqlite` gets a copy of the local trace database instead of the bundle. That copy
+//! holds only timings, counts and fixed labels.
 //! Optional read-only local trace view. No network calls or Python/Tkinter dependencies.
 
 use std::collections::BTreeMap;
@@ -8,10 +11,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[cfg(windows)]
 use caseless::default_case_fold_str;
 use chrono::{DateTime, FixedOffset, Utc};
+use fw_core::coach_sqlite::{self, Health};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -37,6 +43,25 @@ const JSON_SOURCES: &[(&str, &str)] = &[
 ];
 const TAIL_SOURCES: &[(&str, &str)] = &[("daemon/events.jsonl", "files/daemon/events.jsonl")];
 const TEXT_SOURCES: &[(&str, &str)] = &[("VERSION", "files/VERSION")];
+const TRACE_DB: &str = "daemon/telemetry.sqlite";
+const SQLITE_STORES: &[&str] = &[
+    TRACE_DB,
+    "daemon/analytics.sqlite3",
+    "daemon/backlog.sqlite3",
+    "daemon/delivery-obligations.sqlite3",
+    "daemon/prompt-turns.sqlite3",
+    "daemon/provider-outages.sqlite3",
+    "daemon/schedule-state.sqlite3",
+    "daemon/trace-history.sqlite3",
+    "daemon/index/binary_compact.sqlite3",
+    "daemon/index/docs.sqlite3",
+    "daemon/index/symbols.sqlite3",
+];
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Per database. A larger one is reported as unchecked.
+const QUICK_CHECK_BUDGET: Duration = Duration::from_millis(150);
+/// A copy must be checked in full before it is handed over.
+const SNAPSHOT_CHECK_BUDGET: Duration = Duration::from_secs(30);
 
 pub struct DiagnosticsConfig {
     pub max_file_bytes: usize,
@@ -71,7 +96,6 @@ struct TraceRow {
 
 /// Reject untrusted labels and never echo SQLite errors or user paths.
 pub fn render_trace(dir: &Path, selector: &str) -> Result<String, &'static str> {
-    use rusqlite::OpenFlags;
     const ERROR: &str = "local trace unavailable";
     let id = match selector {
         "latest" => None,
@@ -84,7 +108,7 @@ pub fn render_trace(dir: &Path, selector: &str) -> Result<String, &'static str> 
     if dir.to_string_lossy().starts_with(r"\\") || dir.to_string_lossy().starts_with("//") {
         return Err(ERROR);
     }
-    let path = dir.join("daemon/telemetry.sqlite");
+    let path = dir.join(TRACE_DB);
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let file = path.with_file_name(format!("telemetry.sqlite{suffix}"));
         let (_, exists) = path_safety::prepare_safe_path(&file, false).map_err(|_| ERROR)?;
@@ -98,6 +122,7 @@ pub fn render_trace(dir: &Path, selector: &str) -> Result<String, &'static str> 
     )
     .map_err(|_| ERROR)?;
     db.execute_batch("PRAGMA trusted_schema=OFF")
+        .and_then(|()| db.busy_timeout(SQLITE_BUSY_TIMEOUT))
         .map_err(|_| ERROR)?;
     let mut query=db.prepare("SELECT trace,id,parent,op,start_ms,duration_ms,failed FROM spans
          WHERE trace=coalesce(?1,(SELECT trace FROM spans ORDER BY start_ms DESC,rowid DESC LIMIT 1))
@@ -369,14 +394,96 @@ fn create_exclusive_tmp(parent: &Path, prefix: &str) -> Result<(PathBuf, File), 
     }))
 }
 
-fn write_atomic_zip(output_path: &Path, data: &[u8]) -> Result<(), String> {
+/// Open one of the daemon's databases read-only. `Err` is its status in the report.
+fn open_store(root: &Path, rel_path: &str) -> Result<Connection, &'static str> {
+    let path = match path_safety::prepare_safe_path(&root.join(rel_path), false) {
+        Ok((path, true)) => path,
+        Ok((_, false)) => return Err("missing"),
+        Err(kind) => return Err(map_read_state(kind)),
+    };
+    let unreadable = |_| map_read_state(ReadErrorKind::Unreadable);
+    let db = coach_sqlite::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(unreadable)?;
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(unreadable)?;
+    Ok(db)
+}
+
+fn sqlite_health(root: &Path) -> Vec<Value> {
+    let check = |rel_path: &str| {
+        let mut db = match open_store(root, rel_path) {
+            Ok(db) => db,
+            Err(status) => return status,
+        };
+        match coach_sqlite::quick_check(&mut db, QUICK_CHECK_BUDGET) {
+            Ok(Health::Healthy) => "healthy",
+            Ok(Health::Damaged) => "damaged",
+            Ok(Health::Unchecked) => "unchecked",
+            Err(_) => map_read_state(ReadErrorKind::Unreadable),
+        }
+    };
+    let row = |rel_path: &&str| json!({"source": rel_path, "status": check(rel_path)});
+    SQLITE_STORES.iter().map(row).collect()
+}
+
+/// Copy the trace database without blocking the daemon, check the copy, then move it into
+/// place. Returns the copy's bytes.
+fn export_snapshot(root: &Path, output_path: &Path) -> Result<Vec<u8>, String> {
+    let db = open_store(root, TRACE_DB).map_err(|status| format!("trace database: {status}"))?;
+    let (tmp_path, file) = create_export_tmp(output_path)?;
+    // SQLite fills the empty file, which keeps its owner-only permissions.
+    drop(file);
+    let copy = || -> rusqlite::Result<Health> {
+        db.execute("VACUUM INTO ?1", [tmp_path.to_string_lossy()])?;
+        let mut copy = coach_sqlite::open(&tmp_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        coach_sqlite::quick_check(&mut copy, SNAPSHOT_CHECK_BUDGET)
+    };
+    let bytes = match copy() {
+        Ok(Health::Healthy) => fs::read(&tmp_path).map_err(|e| e.to_string()),
+        Ok(_) => Err("the copy did not pass its integrity check".to_owned()),
+        Err(e) => Err(e.to_string()),
+    };
+    match bytes {
+        Ok(bytes) => finalize_export(&tmp_path, output_path).map(|()| bytes),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!("cannot copy the trace database: {e}"))
+        }
+    }
+}
+
+fn run_snapshot_export(root: &Path, output_path: &Path) -> DiagnosticsOutcome {
+    let bytes = match export_snapshot(root, output_path) {
+        Ok(bytes) => bytes,
+        Err(msg) => return fail_closed_diagnostics(&msg),
+    };
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let output = output_path.to_string_lossy();
+    DiagnosticsOutcome {
+        exit_code: 0,
+        json_output: json!({
+            "ok": true,
+            "schema": DIAGNOSTICS_SCHEMA,
+            "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
+            "exported": true,
+            "source": TRACE_DB,
+            "output": output,
+            "snapshot_bytes": bytes.len(),
+            "sha256": sha256,
+        }),
+        text_output: format!("Trace database copy: {output}\nSize: {} bytes\nSHA256: {sha256}", bytes.len()),
+    }
+}
+
+fn create_export_tmp(output_path: &Path) -> Result<(PathBuf, File), String> {
     let parent = output_path
         .parent()
         .ok_or_else(|| "output path has no parent directory".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create output directory: {e}"))?;
+    create_exclusive_tmp(parent, ".diagnostics-export")
+        .map_err(|e| format!("cannot write diagnostics archive: {e}"))
+}
 
-    let (tmp_path, mut f) = create_exclusive_tmp(parent, ".diagnostics-export")
-        .map_err(|e| format!("cannot write diagnostics archive: {e}"))?;
+fn write_atomic_zip(output_path: &Path, data: &[u8]) -> Result<(), String> {
+    let (tmp_path, mut f) = create_export_tmp(output_path)?;
 
     let write_res = (|| -> Result<(), std::io::Error> {
         f.write_all(data)?;
@@ -389,21 +496,25 @@ fn write_atomic_zip(output_path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("cannot write diagnostics archive: {e}"));
     }
+    finalize_export(&tmp_path, output_path)
+}
 
+/// Move a finished file into place, or delete it.
+fn finalize_export(tmp_path: &Path, output_path: &Path) -> Result<(), String> {
     match path_safety::is_reparse_or_symlink(output_path) {
         Ok(true) => {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
             return Err("output path became an unsafe reparse point".to_owned());
         }
         Ok(false) | Err(ReadErrorKind::Missing) => {}
         Err(_) => {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
             return Err("output path is unreadable".to_owned());
         }
     }
 
-    if let Err(e) = replace_file_atomic(&tmp_path, output_path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(e) = replace_file_atomic(tmp_path, output_path) {
+        let _ = fs::remove_file(tmp_path);
         return Err(format!("cannot finalize diagnostics archive: {e}"));
     }
     Ok(())
@@ -453,6 +564,11 @@ pub fn run_diagnostics(
         },
         None => None,
     };
+    if let Some(path) = validated_export.as_deref() {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sqlite")) {
+            return run_snapshot_export(&safe_root, path);
+        }
+    }
 
     let stamp = now_fixed.to_rfc3339();
     let now_utc = now_fixed.with_timezone(&Utc);
@@ -602,6 +718,15 @@ pub fn run_diagnostics(
     members.insert("metadata.json".to_owned(), serialize_pretty_sorted(&metadata));
 
     let scrubbed_skill = redact::scrub_paths(&safe_root.to_string_lossy(), None);
+    let sqlite_health = sqlite_health(&safe_root);
+    let count = |status: &str| sqlite_health.iter().filter(|row| row["status"] == status).count();
+    let sqlite_line = format!(
+        "SQLite: {} healthy | {} damaged | {} unreadable | {} too large to check",
+        count("healthy"),
+        count("damaged"),
+        count(map_read_state(ReadErrorKind::Unreadable)),
+        count("unchecked")
+    );
     let manifest = json!({
         "schema": DIAGNOSTICS_SCHEMA,
         "exported_at": stamp,
@@ -614,6 +739,7 @@ pub fn run_diagnostics(
             "max_tail_lines": cfg.max_tail_lines,
         },
         "entries": entries,
+        "sqlite_health": sqlite_health,
     });
     members.insert("manifest.json".to_owned(), serialize_pretty_sorted(&manifest));
 
@@ -646,9 +772,10 @@ pub fn run_diagnostics(
             "missing_count": missing_count,
             "skipped_count": skipped_count,
             "entries": entries,
+            "sqlite_health": sqlite_health,
         });
         let text_output = format!(
-            "Diagnostics bundle: {out_str}\nIncluded: {included_count} | Skipped: {skipped_count} | Missing: {missing_count} | Size: {} bytes\nSHA256: {sha256}",
+            "Diagnostics bundle: {out_str}\nIncluded: {included_count} | Skipped: {skipped_count} | Missing: {missing_count} | Size: {} bytes\nSHA256: {sha256}\n{sqlite_line}",
             zip_bytes.len()
         );
         DiagnosticsOutcome {
@@ -670,10 +797,11 @@ pub fn run_diagnostics(
             "missing_count": missing_count,
             "skipped_count": skipped_count,
             "entries": entries,
+            "sqlite_health": sqlite_health,
             "metadata": metadata,
         });
         let text_output = format!(
-            "Diagnostics summary (read-only, telemetry disabled)\nWatcher: {watcher} | Included: {included_count} | Skipped: {skipped_count} | Missing: {missing_count}"
+            "Diagnostics summary (read-only, telemetry disabled)\nWatcher: {watcher} | Included: {included_count} | Skipped: {skipped_count} | Missing: {missing_count}\n{sqlite_line}"
         );
         DiagnosticsOutcome {
             exit_code: 0,
@@ -821,6 +949,76 @@ mod tests {
                 "lowercase variant should be rejected: {err_lower}"
             );
         }
+    }
+
+    fn diagnose(td: &DiagTestDir, export: Option<&Path>) -> DiagnosticsOutcome {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T00:00:00+00:00").unwrap();
+        run_diagnostics(&td.path, export, now, &DiagnosticsConfig::default())
+    }
+
+    /// A write connection to a new database with `rows` rows of 2 KB, kept in WAL mode.
+    fn seed_db(path: &Path, rows: i64) -> Connection {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        let db = coach_sqlite::open(path, flags).unwrap();
+        coach_sqlite::enable_wal(&db, Duration::ZERO).unwrap();
+        db.execute_batch("CREATE TABLE spans(x)").unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO spans SELECT randomblob(2000) FROM n",
+            [rows],
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn diagnostics_reports_healthy_damaged_and_missing_databases() {
+        let td = DiagTestDir::new("health");
+        let healthy = seed_db(&td.path.join(TRACE_DB), 10);
+        let damaged = td.path.join("daemon/backlog.sqlite3");
+        drop(seed_db(&damaged, 200));
+        let mut bytes = fs::read(&damaged).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle..middle + 8192].fill(0xA5);
+        fs::write(&damaged, bytes).unwrap();
+
+        let outcome = diagnose(&td, None);
+        assert_eq!(outcome.exit_code, 0);
+        let rows = outcome.json_output["sqlite_health"].as_array().unwrap();
+        assert_eq!(rows.len(), SQLITE_STORES.len());
+        let status = |rel: &str| rows.iter().find(|row| row["source"] == rel).unwrap()["status"].clone();
+        assert_eq!(status(TRACE_DB), "healthy");
+        assert_eq!(status("daemon/backlog.sqlite3"), "damaged");
+        assert_eq!(status("daemon/analytics.sqlite3"), "missing");
+        assert!(outcome.text_output.contains("SQLite: 1 healthy | 1 damaged"));
+        drop(healthy);
+    }
+
+    #[test]
+    fn sqlite_export_copies_the_trace_database_while_it_is_being_written() {
+        let td = DiagTestDir::new("snapshot-src");
+        let out = DiagTestDir::new("snapshot-out");
+        // The quote would break a path pasted into the SQL text.
+        let target = out.path.join("it's a copy.sqlite");
+        assert_eq!(diagnose(&td, Some(&target)).exit_code, 1);
+        assert!(!target.exists());
+
+        let writer = seed_db(&td.path.join(TRACE_DB), 50);
+        writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO spans VALUES('uncommitted')").unwrap();
+        for _ in 0..2 {
+            let outcome = diagnose(&td, Some(&target));
+            assert_eq!(outcome.exit_code, 0, "{}", outcome.text_output);
+            let bytes = fs::read(&target).unwrap();
+            assert_eq!(outcome.json_output["snapshot_bytes"], bytes.len());
+            assert_eq!(outcome.json_output["sha256"], hex::encode(Sha256::digest(&bytes)));
+        }
+        let mut copy = coach_sqlite::open(&target, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(coach_sqlite::quick_check(&mut copy, SNAPSHOT_CHECK_BUDGET).unwrap(), Health::Healthy);
+        let rows = copy.query_row("SELECT count(*) FROM spans", [], |r| r.get::<_, i64>(0));
+        assert_eq!(rows.unwrap(), 50);
+        drop(copy);
+        assert_eq!(fs::read_dir(&out.path).unwrap().count(), 1, "a temporary file was left");
     }
 
     #[test]

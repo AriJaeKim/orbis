@@ -34,7 +34,6 @@ pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 const MAX_TITLE_CHARS: i64 = 160;
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const PAGE: usize = 100;
 const RECENT_OUTPUTS_PER_THREAD: i64 = 6;
 const OUTPUT_PREVIEW_CHARS: i64 = 1200;
@@ -55,10 +54,22 @@ pub(crate) fn valid(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b":_-.".contains(&c))
 }
-pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
-    let db =
+mod connection {
+    use super::*;
+
+    /// No open transaction, so waiting between queries never holds back T3's WAL.
+    pub(super) fn open(dir: &Path) -> rusqlite::Result<Connection> {
+        let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        db.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        Ok(db)
+    }
+}
+/// One snapshot for several queries. T3 cannot reset its WAL until it is dropped, so
+/// drop it before any other work.
+pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
+    let db = connection::open(dir)?;
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
@@ -314,12 +325,13 @@ pub(crate) fn respond(
         return error(503, "t3_state_unavailable");
     };
     if head.method != "POST" {
-        return cache::read(dir, target.cache_key(head.query), || match active_db(dir, id) {
+        let snapshot = || active_db(open(dir), id);
+        return cache::read(dir, target.cache_key(head.query), || match snapshot() {
             Ok(db) => request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable")),
             Err(response) => response,
         });
     }
-    let db = match active_db(dir, id) {
+    let db = match active_db(connection::open(dir), id) {
         Ok(db) => db,
         Err(response) => return response,
     };
@@ -425,7 +437,7 @@ pub(crate) fn respond(
     }
     let eligible = || {
         !(waiting && mode == DeliveryMode::Steer) && id.is_none_or(|thread| {
-            (waiting || open(dir)
+            (waiting || connection::open(dir)
                 .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
                 && state.is_none_or(|root| sendable(root, thread))
         })
@@ -460,9 +472,9 @@ pub(crate) fn respond(
     response
 }
 
-fn active_db(dir: &Path, id: Option<&str>) -> Result<Connection, Response> {
+fn active_db(db: rusqlite::Result<Connection>, id: Option<&str>) -> Result<Connection, Response> {
     let unavailable = || error(503, "t3_state_unavailable");
-    let db = open(dir).map_err(|_| unavailable())?;
+    let db = db.map_err(|_| unavailable())?;
     if let Some(id) = id
         && !db
             .prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
