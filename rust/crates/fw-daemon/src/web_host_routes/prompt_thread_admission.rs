@@ -199,7 +199,7 @@ pub(super) fn admit_thread<'a>(
             crate::threads::project_assignment::lead_id(row) == Some(id)
         });
         if let Some(row) = &project {
-            let ids = if interactive && lead {
+            let ids = if !config.is_some_and(|cfg| cfg.scheduled_turn) && lead {
                 crate::threads::project_assignment::lead_assignment(row)
             } else {
                 crate::threads::project_assignment::assignment(row)
@@ -265,22 +265,22 @@ pub(super) fn admit_thread<'a>(
                 if provider != "auto" && !schedule_runner::admission::scheduled_allowed(provider, managed) {
                     return true;
                 }
+                let toggles = config
+                    .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+                    .map(ToggleStore::load)
+                    .transpose();
+                let toggle_unavailable = toggles.is_err();
+                let state = toggles.ok().flatten();
+                let pacing_status = schedule_runner::admission::overlay_pacing_status(
+                    snap.status,
+                    state.as_ref(),
+                    toggle_unavailable,
+                );
+                let admit_snap = Snapshot {
+                    status: pacing_status.as_ref().unwrap_or(snap.status),
+                    providers: snap.providers,
+                };
                 if (pinned || orchestrator) && provider != "auto" {
-                    let toggles = config
-                        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-                        .map(ToggleStore::load)
-                        .transpose();
-                    let toggle_unavailable = toggles.is_err();
-                    let state = toggles.ok().flatten();
-                    let pacing_status = schedule_runner::admission::overlay_pacing_status(
-                        snap.status,
-                        state.as_ref(),
-                        toggle_unavailable,
-                    );
-                    let admit_snap = Snapshot {
-                        status: pacing_status.as_ref().unwrap_or(snap.status),
-                        providers: snap.providers,
-                    };
                     let mut policy = AutoRoutePolicy::from_stores(
                         services.auto_policy, services.provider_eval, &req.prompt, &req.touched_paths, now,
                     );
@@ -302,12 +302,20 @@ pub(super) fn admit_thread<'a>(
                     )
                     .is_err()
                 } else {
-                    !schedule_runner::admission::project_available(
-                        snap,
-                        provider,
-                        orchestrator,
-                        now,
-                    )
+                    (!orchestrator
+                        && (toggle_unavailable
+                            || endpoint_is_held(
+                                admit_snap.status,
+                                admit_snap.providers,
+                                state.as_ref(),
+                                provider,
+                            )))
+                        || !schedule_runner::admission::project_available(
+                            &admit_snap,
+                            provider,
+                            orchestrator,
+                            now,
+                        )
                 }
             })
         {
@@ -509,11 +517,10 @@ pub(super) fn admit_thread<'a>(
             }
         }
         if let Some(row) = resolved_project.as_ref() {
-            let interactive = recovery.is_none() && !config.is_some_and(|cfg| cfg.scheduled_turn);
             let lead = thread_id.is_some_and(|id| {
                 crate::threads::project_assignment::lead_id(row) == Some(id)
             });
-            let ids = if interactive && lead {
+            let ids = if !config.is_some_and(|cfg| cfg.scheduled_turn) && lead {
                 crate::threads::project_assignment::lead_assignment(row)
             } else {
                 crate::threads::project_assignment::assignment(row)

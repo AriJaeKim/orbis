@@ -171,11 +171,28 @@ fn workspace_allowed(
     let Some(roots) = roots else {
         return false;
     };
+    if raw.trim() != raw {
+        return false;
+    }
     if roots.permits_project(raw, policy) {
         return true;
     }
-    let candidate = Path::new(raw.trim());
-    if !candidate.is_absolute() || storage::verify_dir_no_reparse(candidate).is_err() {
+    if !crate::personal_rag::valid_path(raw) {
+        return false;
+    }
+    let candidate = Path::new(raw);
+    if !candidate.is_absolute()
+        || candidate.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+        || raw.split(['/', '\\']).any(|seg| matches!(seg, "." | ".."))
+        || storage::verify_local_path(candidate, false).is_err()
+        || !crate::file_policy::visible_path(candidate, policy)
+        || storage::verify_dir_no_reparse(candidate).is_err()
+    {
         return false;
     }
     let Ok(canonical_candidate) = std::fs::canonicalize(candidate) else {
@@ -604,5 +621,47 @@ mod tests {
             json!({"workspace": other_full_path}),
         );
         assert_eq!(r7.status, 403, "{}", String::from_utf8_lossy(&r7.body));
+    }
+
+    #[test]
+    fn workspace_allowed_rejects_traversal_unc_redirect_and_untrimmed_paths() {
+        let temp = crate::storage::tests::TempDir::new("projects-ws-hardening");
+        let root = temp.path();
+        let allowed_dir = root.join("orbis");
+        let forbidden_dir = root.join("forbidden_dir");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&forbidden_dir).unwrap();
+
+        let redirect_path = root.join("orbis-link");
+        let _redirect = crate::storage::tests::RedirectGuard::new(redirect_path.clone(), &allowed_dir);
+
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("orbis", allowed_dir.clone());
+        let policy = fw_core::file_policy::FilePolicy::default();
+
+        let allowed_str = allowed_dir.to_string_lossy().replace('\\', "/");
+        let root_str = root.to_string_lossy().replace('\\', "/");
+        assert!(workspace_allowed(Some(&roots), &policy, "orbis"));
+        assert!(workspace_allowed(Some(&roots), &policy, &allowed_str));
+
+        // Traversal (`forbidden_dir/../orbis` and `./` segments) rejected before filesystem probe.
+        let traversal = format!("{root_str}/forbidden_dir/../orbis");
+        assert!(!workspace_allowed(Some(&roots), &policy, &traversal));
+        let curdir = format!("{root_str}/./orbis");
+        assert!(!workspace_allowed(Some(&roots), &policy, &curdir));
+
+        // UNC paths rejected without touching the network/filesystem.
+        assert!(!workspace_allowed(Some(&roots), &policy, r"\\host\share\dir"));
+        assert!(!workspace_allowed(Some(&roots), &policy, "//host/share/dir"));
+
+        // Symlink/junction pointing to an allowed root is rejected.
+        let redirect_str = redirect_path.to_string_lossy().replace('\\', "/");
+        assert!(!workspace_allowed(Some(&roots), &policy, &redirect_str));
+
+        // Untrimmed whitespace and control characters are rejected.
+        assert!(!workspace_allowed(Some(&roots), &policy, &format!(" {allowed_str}")));
+        assert!(!workspace_allowed(Some(&roots), &policy, &format!("{allowed_str} ")));
+        assert!(!workspace_allowed(Some(&roots), &policy, " orbis "));
+        assert!(!workspace_allowed(Some(&roots), &policy, &format!("{allowed_str}\0")));
     }
 }

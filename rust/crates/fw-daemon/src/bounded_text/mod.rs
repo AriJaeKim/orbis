@@ -145,6 +145,7 @@ fn check_host(
         .as_ref()
         .and_then(|f| f())
         .ok_or(HELD)?;
+    let status = admission::overlay_pacing_status(&status, Some(&state), false).unwrap_or(status);
     let age = std::fs::metadata(store.state_dir().join("status.json"))
         .and_then(|m| m.modified())
         .ok()

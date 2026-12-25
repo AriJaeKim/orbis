@@ -439,6 +439,64 @@ fn real_harness_checks_holds_staleness_and_slot_before_managed_io() {
 }
 
 #[test]
+fn check_host_overlays_persisted_pacing_modes_before_hold_checks() {
+    let temp = TempDir::new("bounded-pacing-overlay");
+    let dir = temp.path();
+    std::fs::write(dir.join("status.json"), "{}").unwrap();
+    let toggles = crate::toggles::ToggleStore::new(dir);
+
+    let make_dispatcher = |status: Value| {
+        PromptExecutorScheduleDispatcher::new(Arc::new(Never))
+            .with_schedule_test_memory()
+            .with_toggle_store(toggles.clone())
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({})))))
+    };
+
+    let stale_hold = json!({
+        "provider_pacing_modes": { "qwen4_local": "hold", "qwen4_colab": "hold" }
+    });
+
+    // Without a toggle override, stale hold blocks both endpoints.
+    let d_stale = make_dispatcher(stale_hold.clone());
+    assert_eq!(check_host(&d_stale, Endpoint::Local).err(), Some(HELD));
+    assert_eq!(check_host(&d_stale, Endpoint::T4).err(), Some(HELD));
+
+    // Persisted toggle `burn` overlays the stale snapshot hold and admits both endpoints.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "provider_pacing": {
+                    "qwen4_local": { "mode": "burn" },
+                    "qwen4_colab": { "mode": "burn" }
+                }
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let d_burn = make_dispatcher(stale_hold);
+    assert!(check_host(&d_burn, Endpoint::Local).is_ok());
+    assert!(check_host(&d_burn, Endpoint::T4).is_ok());
+
+    // Persisted toggle `hold` blocks both endpoints even when the snapshot status is clean.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "provider_pacing": {
+                    "qwen4_local": { "mode": "hold" },
+                    "qwen4_colab": { "mode": "hold" }
+                }
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    let d_hold = make_dispatcher(json!({}));
+    assert_eq!(check_host(&d_hold, Endpoint::Local).err(), Some(HELD));
+    assert_eq!(check_host(&d_hold, Endpoint::T4).err(), Some(HELD));
+}
+
+#[test]
 fn canary_detects_escaped_leak_and_never_copies_it_into_history() {
     let dir = TempDir::new("bounded-canary");
     write_case(dir.path(), Task::Canary, "synthetic", None, 1);
