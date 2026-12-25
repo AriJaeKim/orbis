@@ -101,7 +101,11 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
         "gettype",
         "getmethod",
         "getmember",
+        "findmembers",
+        "getconstructor",
+        "getruntimemethod",
         "invokemember",
+        "activator",
         "createinstance",
     ]
     .iter()

@@ -25,7 +25,8 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
         Regex::new(concat!(
             r"(?i)script`?block|powershell|process|runspace|wscript|shell\.application",
             r"|invoke|progid|new-object|executioncontext|setenvironmentvariable",
-            r"|type\s*\]|gettype|getmethod|getmember|activator|::\W*(?:create|start)"
+            r"|type\s*\]|gettype|getmethod|getmember|findmembers|getconstructor",
+            r"|getruntimemethod|activator|createinstance|::\W*(?:create|start)"
         ))
         .unwrap()
     });
@@ -103,9 +104,10 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
     // Reflection member lookup/invocation and Activator::CreateInstance can run arbitrary code.
     let reflect = REFLECT.get_or_init(|| {
         Regex::new(concat!(
-            r#"(?i)\.\s*['"]?(?:getmethods?|getmembers?|invokemember)['"]?"#,
+            r#"(?i)(?:\.|::)\s*['"]?(?:getmethods?|getmembers?|findmembers|getconstructors?"#,
+            r#"|getruntimemethods?|invokemember)['"]?"#,
             r#"\s*(?:$|[;,)}|\r\n]|\.\s*['"]?invoke|\()"#,
-            r#"|\[\s*(?:system\s*\.\s*)?activator\s*\](?:\s*\))*\s*::\s*['"]?createinstance['"]?\b"#
+            r#"|(?:[\w)\]}'"])\s*::\s*['"]?createinstance['"]?\b"#
         ))
         .unwrap()
     });

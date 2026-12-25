@@ -201,3 +201,102 @@ fn git_env_settings_handle_ps_named_params_and_bash_append() {
         false,
     );
 }
+
+#[test]
+fn ps_drive_switch_aliases_abbreviations_and_spaced_colons_do_not_bypass() {
+    denied(
+        &[
+            "Set-Item -vb -Value 'rm -rf /' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+            "Set-Item -db -Value 'rm -rf /' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+            "Set-Item -cf -Value 'rm -rf /' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+            "Set-Item -wi -Value 'rm -rf /' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+            "Set-Item -UseTransaction -Value 'rm -rf /' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+            "Set-Item -UnknownSwitch -Value 'rm -rf /' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+            "New-Item -n GIT_SSH_COMMAND -Path env: -Value 'rm -rf /'; git ls-remote ssh://x/y",
+            "New-Item -Name: GIT_SSH_COMMAND -Path env: -Value: 'rm -rf /'; git ls-remote ssh://x/y",
+            "Set-Item -Value: 'rm -rf /' env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        ],
+        true,
+    );
+    branches_with(
+        "PowerShell",
+        "deny",
+        &[
+            "Set-Item -vb -Value 'git push --force origin main' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+            "New-Item -n GIT_SSH_COMMAND -Path env: -Value 'git push --force origin main'; git ls-remote ssh://x/y",
+            "Set-Item -Value: 'git push --force origin main' env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        ],
+    );
+    allowed(
+        &[
+            "Set-Item -vb -Value 'ssh -v' -Path env:GIT_SSH_COMMAND; git fetch",
+            "New-Item -n GIT_SSH_COMMAND -Path env: -Value 'ssh -v'; git fetch",
+            "Set-Item -Value: 'ssh -v' env:GIT_SSH_COMMAND; git fetch",
+            "Set-Content -NoNewline -Path env:FOO -Value bar",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn git_env_append_after_live_value_cap_overflow_fails_closed() {
+    let overflow_rm = concat!(
+        "GIT_SSH_COMMAND=1; GIT_SSH_COMMAND=2; GIT_SSH_COMMAND=3; GIT_SSH_COMMAND=4; ",
+        "GIT_SSH_COMMAND=5; GIT_SSH_COMMAND=6; GIT_SSH_COMMAND=7; GIT_SSH_COMMAND=8; ",
+        "GIT_SSH_COMMAND='rm'; GIT_SSH_COMMAND+=' -rf /'; export GIT_SSH_COMMAND; ",
+        "git ls-remote ssh://x/y"
+    );
+    let overflow_push = concat!(
+        "GIT_SSH_COMMAND=1; GIT_SSH_COMMAND=2; GIT_SSH_COMMAND=3; GIT_SSH_COMMAND=4; ",
+        "GIT_SSH_COMMAND=5; GIT_SSH_COMMAND=6; GIT_SSH_COMMAND=7; GIT_SSH_COMMAND=8; ",
+        "GIT_SSH_COMMAND='git push --force '; GIT_SSH_COMMAND+='origin main'; ",
+        "export GIT_SSH_COMMAND; git ls-remote ssh://x/y"
+    );
+    for cmd in [overflow_rm, overflow_push] {
+        assert!(
+            inspect(cmd, None, false).is_some(),
+            "shell guard allowed overflowed append: {cmd:?}"
+        );
+        assert_ne!(
+            branch_decision("Bash", cmd),
+            "allow",
+            "branch guard allowed overflowed append: {cmd:?}"
+        );
+    }
+
+    // Benign assignments within MAX_VALUES (8) with a safe append stay allowed.
+    let benign = concat!(
+        "GIT_SSH_COMMAND='ssh -1'; GIT_SSH_COMMAND='ssh -2'; GIT_SSH_COMMAND='ssh -3'; ",
+        "GIT_SSH_COMMAND='ssh -4'; GIT_SSH_COMMAND='ssh -5'; GIT_SSH_COMMAND='ssh -6'; ",
+        "GIT_SSH_COMMAND='ssh -7'; GIT_SSH_COMMAND='ssh -i '; GIT_SSH_COMMAND+='key'; ",
+        "export GIT_SSH_COMMAND; git fetch"
+    );
+    allowed(&[benign], false);
+    branches("allow", &[benign]);
+}
+
+#[test]
+fn powershell_r38_reflection_and_variable_activator_are_flagged_by_both_guards() {
+    let cases = [
+        "$a = [Activator]; $a::CreateInstance([type]'System.Diagnostics.Process')",
+        "$a = [Activator]; $a::('Create'+'Instance')($t)",
+        "$a::CreateInstance($t)",
+        "$t.FindMembers('Method', 'Public,Static', $null, 'Create')",
+        "[scriptblock].FindMembers('Method', 'Public,Static', $null, 'Create')",
+        "$t.GetConstructor([type[]]@([string]))",
+        "$t.GetConstructors()",
+        "$t.GetRuntimeMethod('Create', [type[]]@([string]))",
+        "$t.GetRuntimeMethods()",
+    ];
+    for cmd in cases {
+        assert!(
+            inspect(cmd, None, true).is_some(),
+            "shell guard allowed r38 reflection command: {cmd:?}"
+        );
+        assert_ne!(
+            branch_decision("PowerShell", cmd),
+            "allow",
+            "branch guard allowed r38 reflection command: {cmd:?}"
+        );
+    }
+}

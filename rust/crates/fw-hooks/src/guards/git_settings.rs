@@ -139,7 +139,7 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
 /// `Set-Item env:NAME value`. The names are in upper case when the case does not matter.
 fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    let mut live: HashMap<String, Vec<String>> = HashMap::new();
+    let mut live: HashMap<String, (Vec<String>, bool)> = HashMap::new();
     let named = |name: &str, on_drive: bool| match ps || on_drive {
         true => name.to_ascii_uppercase(),
         false => name.to_owned(),
@@ -276,6 +276,7 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
     let mut value = None;
     let mut positional_after = None;
     let mut i = 1;
+    let is_dash = |s: &str| s.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2015}']);
     while i < words.len() {
         let w = &words[i];
         if i == path_at {
@@ -284,29 +285,42 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
         }
         if let Some(option) = w.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']) {
             let (opt, glued) = match option.split_once(':') {
-                Some((opt, val)) => (opt, Some(val)),
+                Some((opt, val)) => (opt, Some(val).filter(|v| !v.is_empty())),
                 None => (option, None),
             };
-            let is = |full: &str| !opt.is_empty() && full.starts_with(&opt.to_ascii_lowercase());
-            let is_switch = [
-                "force",
-                "passthru",
-                "confirm",
-                "whatif",
-                "verbose",
-                "debug",
-                "nonewline",
-            ]
-            .into_iter()
-            .any(is);
-            if is_switch {
-                i += 1;
-                continue;
+            let opt_low = opt.to_ascii_lowercase();
+            let is = |full: &str| !opt_low.is_empty() && full.starts_with(&opt_low);
+            let is_name = is("name");
+            let is_value = is("value");
+            if !is_name && !is_value {
+                let is_switch = [
+                    "force",
+                    "passthru",
+                    "confirm",
+                    "whatif",
+                    "verbose",
+                    "debug",
+                    "vb",
+                    "db",
+                    "cf",
+                    "wi",
+                    "usetransaction",
+                ]
+                .into_iter()
+                .any(is)
+                    || (opt_low.len() >= 2 && is("nonewline"));
+                if is_switch {
+                    i += 1;
+                    continue;
+                }
             }
             let arg = match glued {
                 Some(v) => Some(v),
                 None => {
-                    if i + 1 < words.len() && i + 1 != path_at {
+                    if i + 1 < words.len()
+                        && i + 1 != path_at
+                        && (is_name || is_value || !is_dash(&words[i + 1]))
+                    {
                         i += 1;
                         Some(words[i].as_str())
                     } else {
@@ -314,9 +328,9 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
                     }
                 }
             };
-            if is("name") {
+            if is_name {
                 name = arg;
-            } else if is("value") {
+            } else if is_value {
                 value = arg;
             }
             i += 1;
@@ -330,8 +344,8 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
     (name, value, positional_after)
 }
 
-fn flush_live(found: &mut Vec<(String, String)>, live: &HashMap<String, Vec<String>>) {
-    for (name, values) in live {
+fn flush_live(found: &mut Vec<(String, String)>, live: &HashMap<String, (Vec<String>, bool)>) {
+    for (name, (values, _)) in live {
         for value in values {
             if !found.iter().any(|(k, v)| k == name && v == value) {
                 found.push((name.clone(), value.clone()));
@@ -342,7 +356,7 @@ fn flush_live(found: &mut Vec<(String, String)>, live: &HashMap<String, Vec<Stri
 
 fn record_var(
     found: &mut Vec<(String, String)>,
-    live: &mut HashMap<String, Vec<String>>,
+    live: &mut HashMap<String, (Vec<String>, bool)>,
     name: String,
     value: String,
     appends: bool,
@@ -351,7 +365,7 @@ fn record_var(
         return;
     }
     if !appends {
-        if let Some(existing) = live.get(&name) {
+        if let Some((existing, _)) = live.get(&name) {
             for val in existing {
                 if !found.iter().any(|(k, v)| k == &name && v == val) {
                     found.push((name.clone(), val.clone()));
@@ -359,9 +373,13 @@ fn record_var(
             }
         }
         found.push((name.clone(), value.clone()));
-        let active = live.entry(name).or_default();
-        if active.len() < MAX_VALUES && !active.contains(&value) {
-            active.push(value);
+        let (active, live_overflow) = live.entry(name).or_default();
+        if !active.contains(&value) {
+            if active.len() < MAX_VALUES {
+                active.push(value);
+            } else {
+                *live_overflow = true;
+            }
         }
         return;
     }
@@ -373,8 +391,8 @@ fn record_var(
     let is_open = value
         .trim_start_matches(['"', ' '])
         .starts_with(['$', '`']);
-    if let Some(active) = live.get_mut(&name) {
-        let mut overflowed = is_open;
+    if let Some((active, live_overflow)) = live.get_mut(&name) {
+        let mut overflowed = is_open || *live_overflow;
         for current in active.iter_mut() {
             if current.len().saturating_add(value.len()) <= MAX_VAR_LEN {
                 current.push_str(&value);
@@ -389,7 +407,7 @@ fn record_var(
         // Appending to a variable not set earlier in this text depends on inherited state.
         found.push((name.clone(), value.clone()));
         found.push((name.clone(), unknown_val));
-        live.insert(name, vec![value]);
+        live.insert(name, (vec![value], false));
     }
 }
 
