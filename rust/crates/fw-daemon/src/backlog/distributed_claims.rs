@@ -336,6 +336,7 @@ pub(super) fn refill_conflict(tx: &Transaction, id: &str, now: DateTime<Utc>) ->
 
 /// Reopens tasks whose lease ran out. The event keeps the last holder.
 pub(super) fn sweep(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
+    schema::follow_clock(tx)?;
     let expired = tx
         .prepare("SELECT id FROM backlog_items WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?")?
         .query_map([now.timestamp_millis()], |r| r.get::<_, String>(0))?
@@ -351,7 +352,7 @@ pub(super) fn sweep_expired(db: &mut Ledger, now: DateTime<Utc>) -> Result<()> {
         .0
         .prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?")?
         .exists([now.timestamp_millis()])?;
-    if due { db.write(|tx| sweep(tx, now)) } else { Ok(()) }
+    if due || schema::clock_due(&db.0)? { db.write(|tx| sweep(tx, now)) } else { Ok(()) }
 }
 fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<()> {
     let stamp = now.to_rfc3339();
@@ -380,7 +381,8 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     let changed = tx.execute(
         &format!(
             "UPDATE backlog_items AS q SET status='in_progress',claim_lease_id=?3,claim_owner_host=?4,
-             claim_worker_id=?5,claim_expires_at=?6,claim_pr_url=NULL,updated_at=?7 WHERE id=?2 AND {OPEN}"
+             claim_worker_id=?5,claim_expires_at=?6,claim_pr_url=NULL,updated_at=?7,
+             claim_fence_epoch=claim_fence_epoch+1 WHERE id=?2 AND {OPEN}"
         ),
         params![now.timestamp_millis(), id, lease, by.host, by.id, expires, stamp],
     )?;
@@ -391,6 +393,7 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     Ok(Some((200, json!({
         "ok": true, "item": caller.view(tx, id)?, "lease_id": lease,
         "claimed_by_host": by.host, "worker_id": by.id, "expires_at": timestamp(expires)?,
+        "claim_fence_epoch": schema::fence_epoch(tx, id)?,
     }))))
 }
 
@@ -753,7 +756,7 @@ fn split(tx: &Transaction, r: SplitSliceRequest, now: DateTime<Utc>, caller: &Ca
 /// Runs lease operations via any `LedgerAccess` (`&mut Ledger` or `&Mutex<Ledger>`), ensuring git
 /// probes run outside both SQLite `BEGIN IMMEDIATE` and `Mutex<Ledger>` when given a mutex.
 pub(super) fn execute<A: LedgerAccess>(
-    mut access: A, op: Op, id: Option<&str>, request: Value, caller: Caller,
+    mut access: A, op: Op, id: Option<&str>, mut request: Value, caller: Caller,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<Reply> {
     fn body<T: serde::de::DeserializeOwned>(request: Value) -> Result<T> {
@@ -776,6 +779,10 @@ pub(super) fn execute<A: LedgerAccess>(
             db.write(|tx| {
                 let now = clock();
                 sweep(tx, now)?;
+                if op != Op::SplitSlice && let Some(token) = schema::take_fence(&mut request)? {
+                    load(tx, req_id()?, &caller)?;
+                    if let Some(stale) = schema::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
+                }
                 match op {
                     Op::SplitSlice => split(tx, body(request)?, now, &caller),
                     Op::Heartbeat => heartbeat(tx, req_id()?, body(request)?, now, &caller),

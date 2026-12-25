@@ -2,6 +2,7 @@
 pub mod arg_coercion;
 pub mod backoff;
 pub mod bm25;
+pub mod boot_clock;
 pub mod cache_warming;
 pub mod child_checkpoint;
 pub mod child_env;
