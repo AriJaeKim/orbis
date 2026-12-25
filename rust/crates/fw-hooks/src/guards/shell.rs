@@ -1,60 +1,36 @@
 //! Literal shell inspection only. No expansion, filesystem access or subprocesses.
-use super::{envelope, protected_branches::shell_command, Checked, Failure, COMMANDS};
+#![forbid(unsafe_code)]
+use super::{
+    command_context::readings,
+    directories::{self, Tracker},
+    hardline, heredoc,
+    lex_words::{self, is_windows_backslash, take_descriptor},
+    ps_parens, ps_text,
+    redirects::{self, Redirect},
+    self_repo::{
+        holds_grants, is_dotnet_file_op, is_dotnet_folder_op, names_controls, protected,
+        self_repo_guard,
+    },
+    start_process, text_readings, unicode,
+    wrappers::{shell_command, wrapper_dir},
+    Checked, Failure,
+};
+
+pub(super) use super::finding::Finding;
 
 pub(super) const PARAM_PREFIX: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
 const BYTES: usize = 64 * 1024;
 const STEPS: usize = 48 * 1024;
 const TOKENS: usize = 4096;
-const NESTING: usize = 32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Finding {
-    ParserBudgetExceeded,
-    Invisible,
-    Escape,
-    Windows,
-    SelfRepo,
-    Syntax,
-}
-
-impl Finding {
-    pub(super) fn response(self) -> String {
-        let (code, message) = match self {
-            Self::ParserBudgetExceeded => (
-                "ParserBudgetExceeded",
-                "Shell inspection exceeded its work limit.",
-            ),
-            Self::Invisible => (
-                "invisible-control",
-                "Hidden Unicode control in shell input.",
-            ),
-            Self::Escape => ("shell-escape", "Encoded shell escape requires review."),
-            Self::Windows => (
-                "windows-evasion",
-                "Shell indirection or escaped command requires review.",
-            ),
-            Self::SelfRepo => (
-                "self_repo_guard",
-                "Command may modify protected Orbis controls.",
-            ),
-            Self::Syntax => ("shell-syntax", "Incomplete shell quoting requires review."),
-        };
-        envelope(
-            COMMANDS,
-            if self == Self::SelfRepo {
-                "deny"
-            } else {
-                "ask"
-            },
-            code,
-            message,
-        )
-    }
-}
+pub(super) const NESTING: usize = 32;
 
 struct Budget {
     steps: usize,
     tokens: usize,
+    /// Substitutions inside `${...}` that are being read.
+    nested: usize,
+    /// Report where a subshell starts and ends, for [`Tracker::command`].
+    scopes: bool,
 }
 
 impl Default for Budget {
@@ -62,8 +38,25 @@ impl Default for Budget {
         Self {
             steps: STEPS,
             tokens: TOKENS,
+            nested: 0,
+            scopes: false,
         }
     }
+}
+
+/// Text to read, with its depth, directory, whether PowerShell reads it, and whether it was
+/// rewritten and so only shows denied commands.
+type Pending = (String, usize, directories::Dir, bool, bool);
+
+/// Read the command text that a command of `body` carries.
+fn nest(pending: &mut Vec<Pending>, body: &str, inner: Pending) {
+    if !inner.0.is_empty() && inner.0 != body {
+        pending.push(inner);
+    }
+}
+
+fn push_raw(word: &mut String, raw: &str) {
+    word.extend(raw.chars().filter(|&ch| ch != redirects::MARK));
 }
 
 // Keep the original word and separator semantics for branch and Coach callers.
@@ -81,39 +74,27 @@ fn lex(
     }
     let (mut cmds, mut words, mut word) = (Vec::new(), Vec::new(), String::new());
     let (mut quote, mut started, mut depth) = (None, false, 0usize);
-    let mut chars = text.chars().peekable();
+    let mut chars = text.char_indices().peekable();
     let mut comment = false;
-    let mut here = false;
+    let mut here: Option<char> = None;
     let mut line_start = true;
     let mut escaped = false;
     let mut substitutions = 0usize;
-    while let Some(c) = chars.next() {
+    // The current PowerShell word is one string so far.
+    let mut sole = false;
+    while let Some((index, c)) = chars.next() {
         budget.steps = budget.steps.checked_sub(1).ok_or(Exhausted)?;
-        let next = chars.peek().copied();
+        if c == redirects::MARK {
+            continue;
+        }
+        let c = if powershell {
+            ps_text::quote_kind(c).unwrap_or(c)
+        } else {
+            c
+        };
+        let next = chars.peek().map(|&(_, ch)| ch);
         let at_start = line_start;
         line_start = matches!(c, '\n' | '\r');
-        // Check controls even in comments, here-strings and escaped text.
-        if scan {
-            match c {
-                // A presentation selector after an emoji is ordinary display text.
-                '\u{fe0e}' | '\u{fe0f}'
-                    if matches!(
-                        word.chars().next_back(),
-                        Some('\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
-                    ) => {}
-                '\u{ad}'
-                | '\u{61c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}' => *review = Some(Finding::Invisible),
-                _ => {}
-            }
-        }
         if comment && !line_start {
             continue;
         }
@@ -123,80 +104,212 @@ fn lex(
             escaped = false;
             continue;
         }
-        if here {
-            if at_start && c == '\'' && next == Some('@') {
-                here = false;
-                quote = None;
-                escaped = true;
+        if let Some(hq) = here {
+            if at_start && c == hq && next == Some('@') {
+                here = None;
+                chars.next();
             } else {
                 word.push(c);
             }
             continue;
         }
-        if quote.is_none() && !started && c == '#' {
+        if sole && quote.is_none() && matches!(c, '#' | '<' | '-') {
+            // A PowerShell argument that starts with a string ends with it.
+            budget.tokens = budget.tokens.checked_sub(1).ok_or(Exhausted)?;
+            words.push(std::mem::take(&mut word));
+            started = false;
+        }
+        sole &= started && quote.is_some();
+        if quote.is_none()
+            && !started
+            && c == '#'
+            && (powershell || super::ansi_c::is_shell_comment_start(text, index))
+        {
             comment = true;
             continue;
         }
-        if c == '\\'
-            && !powershell
-            && quote != Some('\'')
-            && (next == Some('"') || (quote.is_none() && next == Some('\'')))
-        {
-            started = true;
-            escaped = true;
+        if powershell && quote.is_none() && c == '<' && next == Some('#') {
+            if started {
+                word.push(c);
+                continue;
+            }
+            chars.next();
+            let mut last = ' ';
+            let closed = loop {
+                let Some((_, ch)) = chars.next() else {
+                    break false;
+                };
+                budget.steps = budget.steps.checked_sub(1).ok_or(Exhausted)?;
+                if last == '#' && ch == '>' {
+                    break true;
+                }
+                last = ch;
+            };
+            if !closed {
+                if !scan {
+                    return Err(Finding::Syntax);
+                }
+                review.get_or_insert(Finding::Syntax);
+            }
             continue;
         }
-        if c == '\'' && quote.is_none() && word == "@" && matches!(next, Some('\r' | '\n')) {
-            here = true;
+        if scan
+            && c == '\\'
+            && matches!(next, Some('x' | 'u' | 'U' | '0'..='7'))
+            && chars
+                .clone()
+                .nth(1)
+                .is_some_and(|(_, v)| v.is_ascii_hexdigit())
+            && words
+                .first()
+                .is_some_and(|v: &String| match v.rsplit(['/', '\\']).next() {
+                    Some("printf") => true,
+                    Some("echo") => words.get(1).is_some_and(|v| {
+                        v.strip_prefix('-').is_some_and(|f| {
+                            f.contains('e') && f.bytes().all(|b| matches!(b, b'e' | b'n' | b'E'))
+                        })
+                    }),
+                    _ => false,
+                })
+        {
+            *review = Some(Finding::Escape);
         }
-        if scan {
+        if c == '\\' && !powershell && quote != Some('\'') {
             if quote == Some('"') {
-                if c == '$' && next == Some('(') {
-                    substitutions += 1;
-                    if substitutions + depth > NESTING {
-                        return Err(Exhausted);
-                    }
-                } else if c == ')' {
-                    substitutions = substitutions.saturating_sub(1);
-                }
-            }
-            match c {
-                '$' if quote.is_none() && next == Some('\'') => *review = Some(Finding::Escape),
-                '\\' if matches!(next, Some('x' | 'u' | 'U' | '0'..='7'))
-                    && chars.clone().nth(1).is_some_and(|v| v.is_ascii_hexdigit())
-                    && (words.first().is_some_and(|v: &String| v == "printf")
-                        || (words.first().is_some_and(|v| v == "echo")
-                            && words.get(1).is_some_and(|v| v == "-e"))) =>
-                {
-                    *review = Some(Finding::Escape)
-                }
-                '\x60' if quote != Some('\'') => {
-                    if !powershell || (words.is_empty() && quote.is_none() && started) {
+                if matches!(next, Some('"' | '\\' | '$' | '\x60')) {
+                    if scan && next == Some('\x60') {
                         *review = Some(Finding::Windows);
                     }
-                    if powershell && next.is_some() {
-                        escaped = true;
-                        started = true;
-                        continue;
-                    }
+                    started = true;
+                    escaped = true;
+                    continue;
                 }
-                _ => {}
+            } else if next == Some('\n') {
+                chars.next();
+                continue;
+            } else if next.is_some()
+                && !is_windows_backslash(&word, next, chars.clone().nth(1).map(|(_, ch)| ch))
+            {
+                started = true;
+                escaped = true;
+                continue;
+            } else if next == Some('\\') {
+                // A pair is one separator, so the second one never escapes what follows.
+                word.push_str(r"\\");
+                chars.next();
+                started = true;
+                continue;
+            }
+        }
+        if c == '$' && next == Some('$') && !powershell && quote != Some('\'') {
+            // The process ID. The second `$` never starts an expansion.
+            word.push_str("$$");
+            chars.next();
+            started = true;
+            continue;
+        }
+        if c == '$' && next == Some('{') && quote != Some('\'') {
+            let quoted = quote.is_some();
+            let param = lex_words::param(text, index + 1, quoted, powershell, &mut budget.steps)
+                .map_err(|_| Exhausted)?;
+            // Without inner quotes, a quoted expansion reads the same one character at a time.
+            if let Some(param) =
+                param.filter(|p| !quoted || (!powershell && text[index..p.end].contains('"')))
+            {
+                let raw = &text[index..=param.end];
+                if scan && !powershell && raw.contains('\x60') {
+                    review.get_or_insert(Finding::Windows);
+                } else if scan && !powershell && raw.contains("$'") {
+                    review.get_or_insert(Finding::Escape);
+                }
+                push_raw(&mut word, raw);
+                started = true;
+                while chars.next_if(|&(at, _)| at <= param.end).is_some() {}
+                budget.nested += 1;
+                if budget.nested > NESTING {
+                    return Err(Exhausted);
+                }
+                let scoped = budget.scopes && !powershell;
+                for body in param.bodies {
+                    cmds.extend(directories::boundary("(", 0).filter(|_| scoped));
+                    cmds.extend(lex(&text[body], budget, review, scan, powershell)?);
+                    cmds.extend(directories::boundary(")", 0).filter(|_| scoped));
+                }
+                budget.nested -= 1;
+                continue;
+            }
+        }
+        if matches!(c, '\'' | '"')
+            && quote.is_none()
+            && powershell
+            && word.ends_with('@')
+            && ps_text::opens_here_string(chars.peek().map_or("", |&(at, _)| &text[at..]))
+        {
+            here = Some(c);
+            started = true;
+            continue;
+        }
+        if scan && quote == Some('"') {
+            if c == '$' && next == Some('(') {
+                substitutions += 1;
+                if substitutions + depth > NESTING {
+                    return Err(Exhausted);
+                }
+            } else if c == ')' {
+                substitutions = substitutions.saturating_sub(1);
+            }
+        }
+        if scan && c == '$' && quote.is_none() && next == Some('\'') {
+            *review = Some(Finding::Escape);
+        }
+        if c == '\x60' && quote != Some('\'') {
+            if scan && (!powershell || (words.is_empty() && quote.is_none() && started)) {
+                *review = Some(Finding::Windows);
+            }
+            if powershell && quote.is_none() && matches!(next, Some('\r' | '\n')) {
+                // A line continuation.
+                if matches!(chars.next(), Some((_, '\r'))) {
+                    chars.next_if(|&(_, ch)| ch == '\n');
+                }
+                continue;
+            }
+            if powershell && next.is_some() {
+                escaped = true;
+                started = true;
+                continue;
+            }
+        }
+        if quote.is_none() && c == '{' && (started || next.is_some_and(|v| !v.is_whitespace())) {
+            if let Some(end) = lex_words::brace_word(text, index, powershell, &mut budget.steps)? {
+                push_raw(&mut word, &text[index..=end]);
+                started = true;
+                while chars.next_if(|&(at, _)| at <= end).is_some() {}
+                continue;
             }
         }
         if let Some(q) = quote {
-            if c == q {
+            if c == q && powershell && next.and_then(ps_text::quote_kind) == Some(q) {
+                // A doubled quote is a literal quote character.
+                chars.next();
+                word.push(c);
+            } else if c == q {
                 quote = None;
             } else {
                 word.push(c);
             }
         } else if matches!(c, '"' | '\'') {
+            sole = powershell && !started;
             started = true;
             quote = Some(c);
-        } else if c.is_ascii_whitespace()
-            || ";|&(){}".contains(c)
-            || c == '\x60'
-            || (scan && c == '>')
-        {
+        } else if c == '<' && next == Some('(') {
+            started = true;
+            word.push_str(redirects::PROCESS);
+        } else if c.is_ascii_whitespace() || ";|&(){}<>\x60".contains(c) {
+            let mut fd = None;
+            if matches!(c, '<' | '>') {
+                fd = take_descriptor(&mut word, powershell);
+                started &= fd.is_none();
+            }
             if started {
                 budget.tokens = budget.tokens.checked_sub(1).ok_or(Exhausted)?;
                 words.push(std::mem::take(&mut word));
@@ -215,17 +328,51 @@ fn lex(
                     _ => {}
                 }
             }
-            if scan && c == '>' {
-                words.push(">".into());
-            } else if !matches!(c, ' ' | '\t') && !words.is_empty() {
-                cmds.push(std::mem::take(&mut words));
+            let fd = fd.unwrap_or_default();
+            if c == '&' && next == Some('>') {
+                chars.next();
+                let appends = chars.next_if(|&(_, ch)| ch == '>').is_some();
+                words.push(Redirect::output(appends).word(&fd));
+            } else if c == '>' {
+                let mark = chars.next_if(|&(_, ch)| matches!(ch, '|' | '>' | '&'));
+                words.push(Redirect::output(mark.is_some_and(|(_, ch)| ch == '>')).word(&fd));
+            } else if c == '<' {
+                let kind = match next {
+                    Some('>') => Redirect::ReadWrite,
+                    Some('&') => Redirect::Duplicate,
+                    Some('<') => Redirect::HereDoc,
+                    _ => Redirect::Input,
+                };
+                if kind != Redirect::Input {
+                    chars.next();
+                }
+                let here_string =
+                    kind == Redirect::HereDoc && chars.next_if(|&(_, ch)| ch == '<').is_some();
+                if kind == Redirect::HereDoc && !here_string {
+                    chars.next_if(|&(_, ch)| ch == '-');
+                }
+                words.push(
+                    if here_string {
+                        Redirect::HereString
+                    } else {
+                        kind
+                    }
+                    .word(&fd),
+                );
+            } else if !matches!(c, ' ' | '\t') {
+                if !words.is_empty() {
+                    cmds.push(redirects::order(std::mem::take(&mut words)));
+                }
+                if budget.scopes && !powershell {
+                    cmds.extend(directories::boundary(text, index));
+                }
             }
         } else {
             started = true;
             word.push(c);
         }
     }
-    if quote.is_some() {
+    if quote.is_some() || here.is_some() {
         if !scan {
             return Err(Finding::Syntax);
         }
@@ -236,236 +383,384 @@ fn lex(
         words.push(word);
     }
     if !words.is_empty() {
-        cmds.push(words);
+        cmds.push(redirects::order(words));
     }
     Ok(cmds)
 }
 
 pub(super) fn split(text: &str) -> Checked<Vec<Vec<String>>> {
-    lex(text, &mut Budget::default(), &mut None, false, false).map_err(|reason| match reason {
+    split_dialect(text, false)
+}
+pub(super) fn split_dialect(text: &str, ps: bool) -> Checked<Vec<Vec<String>>> {
+    lex(text, &mut Budget::default(), &mut None, false, ps).map_err(|reason| match reason {
         Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
         _ => Failure::Invalid,
     })
 }
 
-#[derive(Clone, Copy, Default)]
-enum Location {
-    #[default]
-    Ordinary,
-    Controls,
-    Claude,
-    Grants,
+pub(super) fn split_lenient(text: &str, powershell: bool) -> Checked<Vec<Vec<String>>> {
+    lex(text, &mut Budget::default(), &mut None, true, powershell).map_err(|reason| match reason {
+        Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
+        _ => Failure::Invalid,
+    })
 }
 
-fn location(path: &str) -> Location {
-    if path
-        .split('/')
-        .any(|p| matches!(p, ".fleet-watch" | ".orbis" | "c-watchdog"))
-    {
-        Location::Controls
-    } else if path.ends_with("/.claude") || path == ".claude" {
-        Location::Claude
-    } else if path.ends_with("/.collab/ref") || path == ".collab/ref" {
-        Location::Grants
-    } else {
-        Location::Ordinary
-    }
-}
-
-fn protected(path: &str, local: Location) -> bool {
-    let path = path.replace('\\', "/");
-    let path = path.trim_end_matches('/');
-    let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
-    let name = leaf
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(['.', ' ']);
-    let glob = name.contains(['*', '?', '[']);
-    let relative = !path.starts_with('/') && !dir.contains(':') && !path.starts_with("~/");
-    let parent = match location(dir) {
-        Location::Ordinary if relative && matches!(dir, "" | ".") => local,
-        other => other,
+/// [`split_lenient`] with the subshell boundaries that [`Tracker::command`] reads.
+pub(super) fn split_scoped(text: &str, powershell: bool) -> Checked<Vec<Vec<String>>> {
+    let mut budget = Budget {
+        scopes: true,
+        ..Budget::default()
     };
-    matches!(
-        name,
-        ".fleet-watch" | ".orbis" | "c-watchdog" | "grants_approved.sha256"
-    ) || matches!(parent, Location::Controls)
-        || (relative && matches!(local, Location::Controls))
-        || (matches!(parent, Location::Claude) && (name == "settings.json" || glob))
-        || (matches!(parent, Location::Grants) && (name == "grants.md" || glob))
-        || (glob && name.starts_with("grant"))
+    lex(text, &mut budget, &mut None, true, powershell).map_err(|reason| match reason {
+        Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
+        _ => Failure::Invalid,
+    })
 }
 
-fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
-    if matches!(exe, "stop-process" | "taskkill" | "pkill" | "killall") {
-        return args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "fw-daemon" | "fw-daemon.exe" | "fw-hook-shim" | "fw-hook-shim.exe"
-            )
-        });
-    }
-    if exe == "dd" {
-        return args
-            .iter()
-            .filter_map(|a| a.strip_prefix("of="))
-            .any(|p| protected(p, local));
-    }
-    let write = matches!(
-        exe,
-        "rm" | "rmdir"
-            | "rd"
-            | "del"
-            | "erase"
-            | "mv"
-            | "cp"
-            | "move"
-            | "copy"
-            | "ren"
-            | "rename"
-            | "chmod"
-            | "chown"
-            | "truncate"
-            | "shred"
-            | "tee"
-            | "touch"
-            | "remove-item"
-            | "ri"
-            | "set-content"
-            | "sc"
-            | "add-content"
-            | "ac"
-            | "clear-content"
-            | "out-file"
-            | "move-item"
-            | "copy-item"
-            | "rename-item"
-            | "new-item"
-            | "set-item"
-            | "icacls"
-            | "ln"
-            | "install"
-    ) || (exe == "sed"
-        && args.iter().any(|a| {
-            a.starts_with("--in-place")
-                || a.strip_prefix('-')
-                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
-        }));
-    write && args.iter().any(|p| protected(p, local))
+fn budget_or_hardline(text: &str) -> Finding {
+    hardline::fallback_inspect(text).map_or(Finding::ParserBudgetExceeded, Finding::Hardline)
 }
 
+/// The strictest finding for the text and its other readings.
 pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
-    let local = cwd
+    let inspect = |reading: &str| inspect_text(reading, cwd, powershell);
+    text_readings::strictest(text, powershell, inspect, || budget_or_hardline(text))
+}
+
+fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
+    let cwd_dir: directories::Dir = cwd
         .filter(|p| p.len() <= 16384)
-        .map(|p| {
-            location(
-                p.to_ascii_lowercase()
-                    .replace('\\', "/")
-                    .trim_end_matches('/'),
-            )
-        })
-        .unwrap_or_default();
-    let mut budget = Budget::default();
+        .map(|p| p.to_ascii_lowercase().replace('\\', "/").into());
+    let mut budget = Budget {
+        scopes: true,
+        ..Budget::default()
+    };
     if text.len() > BYTES {
-        return Some(Finding::ParserBudgetExceeded);
+        return Some(budget_or_hardline(text));
     }
-    let mut review = None;
-    let mut pending = vec![(text.to_owned(), 0, local, powershell)];
-    while let Some((body, depth, mut local, powershell)) = pending.pop() {
+    let mut original_review = unicode::has_invisible_or_bidi(text).then_some(Finding::Invisible);
+    let lex_root = match heredoc::mask_inert_heredoc_bodies(text) {
+        Ok(masked) => masked,
+        Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
+        Err(_) => text.to_owned(),
+    };
+    let Ok(shadowed) = heredoc::redefines_commands(text) else {
+        return Some(budget_or_hardline(text));
+    };
+    let mut policy = super::command_policy::Policy::default();
+    let mut det_policy = super::command_policy::Policy::default();
+    let mut pending = Vec::new();
+    if let Ok(variants) = super::deobfuscate::deobfuscated_variants(&lex_root, powershell) {
+        pending.extend(
+            variants
+                .into_iter()
+                .map(|v| (v, 0, cwd_dir.clone(), powershell, true)),
+        );
+    }
+    pending.push((lex_root, 0, cwd_dir, powershell, false));
+    // Text over a limit is reported only when nothing else decides the command.
+    let mut budget_hit = false;
+    while let Some((raw_body, depth, local, powershell, detection_only)) = pending.pop() {
+        let mut dirs = Tracker::new(local.clone());
+        // Rewritten text can lose escape characters. Only the original source
+        // determines syntax review, but any variant can trigger a control deny.
+        let mut review = original_review;
         if depth > 4 {
-            return Some(Finding::ParserBudgetExceeded);
+            return Some(budget_or_hardline(text));
+        }
+        let (nested, truncated) = text_readings::nested(&raw_body, depth, powershell);
+        budget_hit |= truncated;
+        for (reading, depth) in nested {
+            pending.push((reading, depth, local.clone(), powershell, detection_only));
+        }
+        let body = if depth > 0 && !powershell && raw_body.contains("<<") {
+            match heredoc::mask_nested_heredoc_bodies(&raw_body, shadowed) {
+                Ok(masked) => masked.into_owned(),
+                Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
+                Err(_) => raw_body,
+            }
+        } else {
+            raw_body
+        };
+        let body = if powershell {
+            ps_text::strip_block_comments(&body).into_owned()
+        } else {
+            body
+        };
+        match lex_words::expose_param_hashes(&body, powershell) {
+            Ok(Some(exposed)) => {
+                pending.push((exposed, depth, local.clone(), powershell, detection_only));
+            }
+            Ok(None) => {}
+            Err(_) => budget_hit = true,
+        }
+        if let Some(stripped) = powershell.then(|| ps_text::second_reading(&body)).flatten() {
+            pending.push((stripped, depth, local.clone(), powershell, true));
+        }
+        // Detection-only text has lost the quotes that tell a value from a command.
+        if powershell && !detection_only {
+            if let Some(flat) = ps_parens::flatten(&body) {
+                pending.push((flat, depth, local.clone(), powershell, true));
+            }
+        }
+        let piped = body.replace("||", "").contains('|');
+        policy.piped |= piped;
+        det_policy.piped |= piped;
+        let Ok(dotnet) = ps_text::dotnet_calls(&body) else {
+            return Some(budget_or_hardline(text));
+        };
+        let writes_controls = |dir: Option<&str>| {
+            dotnet
+                .iter()
+                .filter(|call| is_dotnet_file_op(&call.name))
+                .any(|call| {
+                    call.literals().any(|item| {
+                        protected(&item, dir)
+                            || (is_dotnet_folder_op(&call.name) && holds_grants(&item, dir))
+                    })
+                })
+        };
+        if writes_controls(dirs.dir()) {
+            return Some(Finding::SelfRepo);
+        }
+        if !detection_only {
+            let (literal, reason) = super::pipelines::stdin_commands(&body, powershell, &local);
+            if let Some(reason) = reason {
+                if reason.is_deny() {
+                    return Some(reason);
+                }
+                review = Some(reason);
+            }
+            if powershell {
+                // `sh` may read it instead of PowerShell.
+                pending.extend(
+                    literal
+                        .iter()
+                        .map(|v| (v.clone(), depth + 1, local.clone(), false, true)),
+                );
+            }
+            pending.extend(
+                literal
+                    .into_iter()
+                    .map(|v| (v, depth + 1, local.clone(), powershell, false)),
+            );
+            if body.contains("& (") || body.contains("&(") {
+                review.get_or_insert(Finding::Windows);
+            }
+        }
+        let mut sub_budget = super::deobfuscate::ScanBudget::default();
+        match super::deobfuscate::extract_double_quoted_substitutions(
+            &body,
+            powershell,
+            &mut sub_budget,
+        ) {
+            Ok(subs) => {
+                pending.extend(
+                    subs.into_iter()
+                        .map(|v| (v, depth + 1, local.clone(), powershell, detection_only)),
+                );
+            }
+            Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
+            Err(_) => {}
+        }
+        if !powershell {
+            match heredoc::hidden_commands(&body, &mut sub_budget) {
+                Ok(hidden) => pending.extend(
+                    hidden
+                        .into_iter()
+                        .map(|v| (v, depth + 1, local.clone(), powershell, true)),
+                ),
+                Err(_) => return Some(budget_or_hardline(text)),
+            }
         }
         let commands = match lex(&body, &mut budget, &mut review, true, powershell) {
             Ok(commands) => commands,
+            Err(Finding::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
             Err(reason) => return Some(reason),
         };
         let creates_script = body.to_ascii_lowercase().contains("[scriptblock]::create");
-        for mut words in commands {
-            for word in &mut words {
-                word.make_ascii_lowercase();
+        let whatif_ok = body.to_ascii_lowercase().contains("whatif")
+            && super::whatif::whatif_preview_is_real(&body, powershell);
+        for (nth, raw_words) in commands
+            .into_iter()
+            .flat_map(|words| readings(words, &mut budget_hit).into_iter().enumerate())
+        {
+            if dirs.command(nth, &raw_words) {
+                continue;
             }
-            if words
-                .windows(2)
-                .any(|pair| pair[0] == ">" && protected(&pair[1], local))
-            {
-                return Some(Finding::SelfRepo);
+            let lower_words: Vec<String> =
+                raw_words.iter().map(|w| w.to_ascii_lowercase()).collect();
+            for target in redirects::outputs(&lower_words) {
+                if protected(target, dirs.dir()) {
+                    return Some(Finding::SelfRepo);
+                }
+                if super::command_policy::is_startup_path(target, dirs.dir()) {
+                    if detection_only {
+                        original_review.get_or_insert(Finding::Startup);
+                    } else {
+                        review.get_or_insert(Finding::Startup);
+                    }
+                }
             }
-            let mut parts = words.as_slice();
-            while let Some((program, args)) = parts.split_first() {
+            let end = redirects::plain(&lower_words).len();
+            let mut offset = 0usize;
+            // The directory that the options of a wrapper such as `env -C` name.
+            let mut wrapped: directories::Dir = None;
+            while offset < end {
+                let program = &lower_words[offset];
+                let args = &lower_words[offset + 1..end];
+                let all_args = &lower_words[offset + 1..];
+                let raw_args = &raw_words[offset + 1..];
+                let before = super::wrappers::keywords(&lower_words[offset..end]);
+                if before > 0 || (program.contains('=') && !program.starts_with('-')) {
+                    offset += before.max(1);
+                    continue;
+                }
                 let base = program.rsplit(['/', '\\']).next().unwrap_or("");
                 let exe = base.strip_suffix(".exe").unwrap_or(base);
                 if exe.contains('^') && exe.replace('^', "") == "cmd" {
                     review = Some(Finding::Windows);
                 }
-                if self_repo_guard(exe, args, local) {
+                let here = wrapped.clone().or_else(|| dirs.shared());
+                let local = here.as_deref();
+                let rules = if detection_only {
+                    &mut det_policy
+                } else {
+                    &mut policy
+                };
+                let reason = rules.inspect(
+                    program, exe, all_args, raw_args, local, powershell, whatif_ok,
+                );
+                if !detection_only {
+                    if let Some(reason) = reason {
+                        if reason.is_deny() {
+                            return Some(reason);
+                        }
+                        review.get_or_insert(reason);
+                    }
+                    if names_controls(exe, all_args, local) {
+                        review.get_or_insert(Finding::Syntax);
+                    }
+                } else if let Some(reason) = reason {
+                    if reason.is_deny() {
+                        return Some(reason);
+                    }
+                    if matches!(
+                        reason,
+                        Finding::SensitiveRead | Finding::Startup | Finding::Windows
+                    ) {
+                        original_review.get_or_insert(reason);
+                    }
+                }
+                if self_repo_guard(exe, args, redirects::plain(raw_args), local) {
                     return Some(Finding::SelfRepo);
                 }
+                if let Ok(inners) =
+                    super::command_context::embedded(exe, redirects::plain(raw_args))
+                {
+                    for inner in inners {
+                        nest(
+                            &mut pending,
+                            &body,
+                            (inner, depth + 1, here.clone(), false, detection_only),
+                        );
+                    }
+                }
                 match exe {
-                    "cd" | "pushd" | "set-location" => {
-                        if let Some(dir) = args.last() {
-                            let path = dir.replace('\\', "/");
-                            let dest = location(path.trim_end_matches('/'));
-                            if !matches!(dest, Location::Ordinary)
-                                || path.starts_with('/')
-                                || path.starts_with("~/")
-                                || path.contains(':')
-                            {
-                                local = dest;
-                            }
+                    e if dirs.follow(e, args) => {
+                        if writes_controls(dirs.dir()) {
+                            return Some(Finding::SelfRepo);
                         }
                     }
-                    "iex" | "invoke-expression" => review = Some(Finding::Windows),
+                    "iex" | "invoke-expression" => {
+                        review = Some(Finding::Windows);
+                        if let Ok(inner) = shell_command(exe, raw_args) {
+                            nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, true, detection_only),
+                            );
+                        }
+                    }
                     "invoke-command" | "icm" if creates_script => review = Some(Finding::Windows),
                     "cmd"
                         if args.iter().any(|a| {
                             a.starts_with('/')
-                                && a.split('/').any(|flag| flag.starts_with(['c', 'k']))
+                                && a.split('/').any(|flag| flag.starts_with(['c', 'k', 'r']))
                         }) =>
                     {
                         review = Some(Finding::Windows);
-                    }
-                    "pwsh" | "powershell" | "sh" | "bash" | "dash" | "zsh" | "eval" | "su" => {
-                        if matches!(exe, "pwsh" | "powershell")
-                            && args.iter().any(|arg| {
-                                let flag = arg
-                                    .trim_start_matches(PARAM_PREFIX)
-                                    .split([':', '='])
-                                    .next()
-                                    .unwrap_or("");
-                                flag.len() < arg.len()
-                                    && !flag.is_empty()
-                                    && (flag == "ec" || "encodedcommand".starts_with(flag))
-                            })
-                        {
-                            review = Some(Finding::Windows);
+                        if let Ok(inner) = shell_command(exe, raw_args) {
+                            if let Some(paths) = super::windows_hardline::cmd_literal_paths(&inner)
+                            {
+                                pending.push((paths, depth + 1, here.clone(), false, true));
+                            }
+                            nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, false, detection_only),
+                            );
                         }
-                        if let Ok(inner) = shell_command(exe, args) {
-                            if !inner.is_empty() {
-                                pending.push((
-                                    inner,
-                                    depth + 1,
-                                    local,
-                                    matches!(exe, "pwsh" | "powershell"),
-                                ));
+                    }
+                    e if super::wrappers::is_command_carrier(e, raw_args) => {
+                        let here = lowercase(wrapper_dir(&raw_words[offset..], local))
+                            .or_else(|| lowercase(start_process::dir(e, raw_args, local)))
+                            .or(here);
+                        match shell_command(e, raw_args) {
+                            Ok(inner) => nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, false, detection_only),
+                            ),
+                            Err(_) => {
+                                review.get_or_insert(Finding::Syntax);
                             }
                         }
                     }
-                    "sudo" | "env" | "command" | "exec" | "xargs" | "wsl" | "nice" | "timeout"
-                    | "nohup" | "time" | "busybox" | "start" => {
-                        let args = match (exe, args.split_first()) {
-                            ("time", Some((flag, rest))) if flag == "-p" => rest,
-                            _ => args,
-                        };
-                        let Ok(rest) = super::protected_branches::wrapper_args(exe, args) else {
-                            review.get_or_insert(Finding::Syntax);
-                            break;
-                        };
-                        parts = rest;
-                        continue;
+                    "pwsh" | "powershell" | "sh" | "trap" | "watch" | "tmux" | "script"
+                    | "fish" | "ash" | "csh" | "tcsh" | "bash" | "dash" | "zsh" | "ksh"
+                    | "eval" | "su" | "start-process" | "saps" | "forfiles" => {
+                        if matches!(exe, "pwsh" | "powershell")
+                            && super::windows_hardline::find_encoded_ps_arg(raw_args).is_some()
+                        {
+                            review = Some(Finding::Windows);
+                        }
+                        let here = lowercase(start_process::dir(exe, raw_args, local)).or(here);
+                        match shell_command(exe, raw_args) {
+                            Ok(inner) => {
+                                let ps = matches!(exe, "pwsh" | "powershell");
+                                nest(
+                                    &mut pending,
+                                    &body,
+                                    (inner, depth + 1, here, ps, detection_only),
+                                );
+                            }
+                            Err(_) => {
+                                review.get_or_insert(Finding::Syntax);
+                            }
+                        }
                     }
-                    _ if program.contains('=') && !program.starts_with('-') => {
-                        parts = args;
+                    e if super::tmux::is_send_keys(e) => {
+                        if let Ok(inner) = shell_command(e, raw_args) {
+                            nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, false, detection_only),
+                            );
+                        }
+                    }
+                    e if super::wrappers::is_wrapper(e) => {
+                        let rest = match super::wrappers::wrapper_args(exe, raw_args) {
+                            Ok(rest) => rest,
+                            Err(_) => {
+                                review.get_or_insert(Finding::Syntax);
+                                super::wrappers::fallback_wrapper_tail(exe, raw_args)
+                            }
+                        };
+                        let next = raw_words.len() - rest.len();
+                        wrapped =
+                            lowercase(wrapper_dir(&raw_words[offset..next], local)).or(wrapped);
+                        offset = next;
                         continue;
                     }
                     _ => {}
@@ -473,297 +768,27 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 break;
             }
         }
+        if !detection_only {
+            original_review = review;
+        }
     }
-    review
+    match hardline::inspect_hardline(text, powershell, cwd) {
+        Ok(Some(kind)) => return Some(Finding::Hardline(kind)),
+        Ok(None) => {}
+        Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
+        Err(_) => {}
+    }
+    if budget_hit {
+        return Some(budget_or_hardline(text));
+    }
+    original_review
+}
+
+/// File names are compared in lowercase.
+fn lowercase(dir: directories::Dir) -> directories::Dir {
+    dir.map(|dir| dir.to_ascii_lowercase().into())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guards::{config, evaluate, ALLOW};
-    use serde_json::{json, Value};
-
-    fn decision(tool: &str, cmd: &str) -> Value {
-        let cfg = config(&json!({"enabled":true,"modules":{"guard_commands":{
-            "enabled":true,"on_error":"allow","rules":[{"id":"publish","pattern":"deploy prod","action":"deny"}]
-        }}}),COMMANDS).unwrap();
-        let event = json!({"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":{"command":cmd},"cwd":"/src/orbis"});
-        serde_json::from_str(&evaluate(COMMANDS, &cfg, &event).unwrap()).unwrap()
-    }
-
-    fn check(tool: &str, cmd: &str, action: &str, code: &str) {
-        let out = &decision(tool, cmd)["hookSpecificOutput"];
-        assert_eq!(out["permissionDecision"], action, "{cmd:?}");
-        assert!(
-            out["permissionDecisionReason"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("guard_commands:{code}]")),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn ordinary_commands() {
-        for cmd in [
-            "git status && cargo test",
-            "git show HEAD^",
-            "echo '\u{2764}\u{fe0f}'",
-            "git diff HEAD^^",
-            "git rev-parse HEAD^{tree}",
-            "git log main^..feature",
-            r#"rg "^fn main" src"#,
-            r"Get-ChildItem .\x86\bin",
-            r"ls \\srv\x64share\file",
-            r"echo don\'t",
-            "ls # don't",
-            r"cat \x72m \162m \u0072m \U0000002eorbis/config.json",
-            "Get-Content C:\\users\\example\\x86\\file.txt",
-            "echo 'iex; cmd /c del grants.md'",
-            "rg -e '^foo' src",
-            "cat ~/.fleet-watch/config.json",
-            "Get-Content C:\\Users\\example\\orbis\\daemon\\daemon.lock",
-            "pwsh -NoProfile -Command 'Get-Date'",
-            "echo hello > out.txt",
-            "bash -c 'echo ok'",
-            "printf '%s' '你好'",
-            "echo 'rm .fleet-watch/hooks-config.json'",
-            "git commit -m 'fix hooks'",
-        ] {
-            assert_eq!(
-                decision("Bash", cmd),
-                serde_json::from_str::<Value>(ALLOW).unwrap(),
-                "{cmd}"
-            );
-        }
-        assert_eq!(inspect("rm config.json", Some("/tmp/project"), false), None);
-        assert_eq!(
-            inspect("rm /tmp/config.json", Some("/src/orbis"), false),
-            None
-        );
-    }
-
-    #[test]
-    fn powershell_literals() {
-        for cmd in [
-            r#"$x -match "^a""#,
-            "Write-Output \"a\x60tb\"",
-            "Write-Output a\x60tb",
-            "@'\r\ndon't\r\n'@",
-        ] {
-            assert_eq!(
-                decision("PowerShell", cmd),
-                serde_json::from_str::<Value>(ALLOW).unwrap(),
-                "{cmd}"
-            );
-        }
-    }
-
-    #[test]
-    fn repository_edits() {
-        for cwd in ["/src/orbis", "/src/claude-usage-watch", "/src/fleet-watch"] {
-            for cmd in [
-                "rm src/hooks/useFoo.ts",
-                "cp config.example.json config.json",
-                "cargo test 2>&1 | tee target/fw-hooks/log.txt",
-                "cp pre-commit .git/hooks/pre-commit",
-                "rm rust/crates/fw-hooks/src/guards.rs",
-                "rm daemon/daemon.lock",
-                "echo x>config.json",
-            ] {
-                assert_eq!(inspect(cmd, Some(cwd), false), None, "{cwd}: {cmd}");
-            }
-        }
-    }
-
-    #[test]
-    fn budget_does_not_override_denies() {
-        let pad = " ".repeat(60_000);
-        for (cmd, reason) in [
-            ("deploy prod", "publish"),
-            (
-                "python tools/coach_lessons.py approve L1",
-                "coach-owner-decision",
-            ),
-        ] {
-            check("Bash", &format!("{cmd}{pad}"), "deny", reason);
-            check("Bash", &format!("{pad}{cmd}"), "deny", reason);
-        }
-        let half = " ".repeat(30_000);
-        check(
-            "Bash",
-            &format!("{half}python tools/coach_lessons.py approve L1{half}"),
-            "deny",
-            "coach-owner-decision",
-        );
-    }
-
-    #[test]
-    fn review_does_not_override_control_denies() {
-        check(
-            "Bash",
-            "rm ~/.fleet-watch/hooks-config.json; echo '",
-            "deny",
-            "self_repo_guard",
-        );
-        check("Bash", "echo '", "ask", "shell-syntax");
-        for prefix in [
-            "git log HEAD^^",
-            "echo $'x'",
-            "iex $x",
-            "cmd /c dir",
-            "echo \u{200b}",
-            "pwsh -enc RwBlAHQALQBEAGEAdABlAA==",
-        ] {
-            check(
-                "Bash",
-                &format!("{prefix}; rm ~/.fleet-watch/hooks-config.json"),
-                "deny",
-                "self_repo_guard",
-            );
-        }
-    }
-
-    #[test]
-    fn each_limit_and_shared_wrapper_work() {
-        for cmd in [
-            "🦀".repeat(BYTES / 4 + 1),
-            "a".repeat(STEPS + 1),
-            "a ".repeat(TOKENS + 1),
-            ";".repeat(TOKENS + 1),
-            "$(".repeat(NESTING + 1),
-            format!("echo \"{}\"", "$(".repeat(NESTING + 1)),
-            "eval ".repeat(6) + "date",
-            format!("bash -c '{}'", "a".repeat(STEPS / 2)),
-        ] {
-            check("Monitor", &cmd, "ask", "ParserBudgetExceeded");
-        }
-        for cmd in [
-            "🦀".repeat(BYTES / 4),
-            "a".repeat(STEPS),
-            "a ".repeat(TOKENS),
-            "(".repeat(NESTING) + &")".repeat(NESTING),
-        ] {
-            assert_eq!(inspect(&cmd, None, false), None);
-        }
-    }
-
-    #[test]
-    fn invisible_ranges() {
-        check(
-            "PowerShell",
-            "@'\ntext\u{e0001}\n'@",
-            "ask",
-            "invisible-control",
-        );
-        for c in [
-            '\u{e0000}',
-            '\u{e007f}',
-            '\u{2028}',
-            '\u{2029}',
-            '\u{fe00}',
-            '\u{fe0f}',
-            '\u{e0100}',
-            '\u{e01ef}',
-            '\u{200b}',
-            '\u{200d}',
-            '\u{202e}',
-            '\u{2066}',
-            '\u{feff}',
-        ] {
-            check("Bash", &format!("r{c}m -rf x"), "ask", "invisible-control");
-            check(
-                "PowerShell",
-                &format!("tool --fo{c}rce"),
-                "ask",
-                "invisible-control",
-            );
-        }
-    }
-
-    #[test]
-    fn encoded_words_and_paths() {
-        for cmd in [
-            r"$'\x72m' file",
-            r"r$'\155' file",
-            r"rm $'\u002e'fleet-watch/config.json",
-            r"printf '\x72m'",
-            r"echo -e '\162m'",
-            r"printf \u0072m",
-            r"echo -e \U0000002e",
-        ] {
-            check("Bash", cmd, "ask", "shell-escape");
-        }
-    }
-
-    #[test]
-    fn windows_indirection_and_separators() {
-        check("Bash", "echo \"\x60date\x60\"", "ask", "windows-evasion");
-        for cmd in [
-            "c^md /c foo",
-            "cmd.exe /d /s /Cecho",
-            "cmd /c echo test ^& whoami",
-            "cmd /q/c dir",
-            "start cmd /c dir",
-            "Invoke-Command ([scriptblock]::Create($x))",
-            "icm ([scriptblock]::Create($x))",
-            "pwsh \u{2013}enc RwBlAHQALQBEAGEAdABlAA==",
-            "pwsh \u{2014}enc RwBlAHQALQBEAGEAdABlAA==",
-            "pwsh \u{2015}enc RwBlAHQALQBEAGEAdABlAA==",
-            "echo ok\r\nIeX $x",
-            "Get-Content file | Invoke-Expression",
-            "i\x60ex $x",
-            "pwsh -Command 'iex $x'",
-            "powershell.exe -NoProfile -EncodedCommand RwBlAHQALQBEAGEAdABlAA==",
-            "pwsh -enc RwBlAHQALQBEAGEAdABlAA==",
-            "pwsh -E RwBlAHQALQBEAGEAdABlAA==",
-        ] {
-            check("PowerShell", cmd, "ask", "windows-evasion");
-        }
-    }
-
-    #[test]
-    fn write_targets_and_wrappers() {
-        for cmd in [
-            "sudo rm -rf ~/.fleet-watch/hooks",
-            "echo x>~/.fleet-watch/config.json",
-            "ls # don't\nrm ~/.claude/settings.json",
-            "rm ~/.claude/settings.json:stream",
-            "echo x >> .collab/ref/grants.md",
-            "Set-Content C:\\Users\\example\\.fleet-watch\\daemon\\hooks_toggles.json false",
-            "sh -c 'rm ~/.fleet-watch/daemon/daemon.lock'",
-            "tee ~/.claude/c-watchdog/hooks-guard-config.json",
-            "del grants_approved.sha256",
-            "taskkill /IM fw-daemon.exe",
-            "env A=b rm ~/.fleet-watch/config.json",
-            "rm grant?.md",
-            "rm .collab/ref/grant?.md",
-            "rm .collab/ref/grant[s].md",
-            "rm ~/.fleet-watch/hooks*",
-            "sed -Ei 's/a/b/' ~/.claude/settings.json",
-            "nohup ln -s x ~/.fleet-watch/tools/run",
-            "time dd if=x of=.collab/ref/grants.md",
-            "time -p rm ~/.fleet-watch/tools/sample",
-            "busybox install x ~/.fleet-watch/tools/worker",
-            "del .collab/ref/grants.md::$DATA",
-            "del grants_approved.sha256:stream",
-        ] {
-            check("Monitor", cmd, "deny", "self_repo_guard");
-        }
-        assert_eq!(
-            inspect("cd ~/.fleet-watch && rm config.json", None, false),
-            Some(Finding::SelfRepo)
-        );
-    }
-
-    #[test]
-    fn existing_denies_win_over_review() {
-        check("Bash", "deploy prod; iex $x", "deny", "publish");
-        check(
-            "PowerShell",
-            "pwsh -enc invalid!",
-            "deny",
-            "coach-owner-decision",
-        );
-    }
-}
+#[path = "shell_tests.rs"]
+mod tests;

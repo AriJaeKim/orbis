@@ -103,6 +103,7 @@ def governance(wiring_status):
     return [
         provider_tool_permissions(wiring_status),
         redaction_and_spill(wiring_status),
+        command_guards(wiring_status),
         preview_url_policy(wiring_status),
         process_tree_teardown(wiring_status),
         handoff_lifecycle(wiring_status),
@@ -184,6 +185,40 @@ def tool_schema_sanitization(wiring_status):
         "top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold "
         "exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not "
         "unrenamed."
+    )
+
+
+COMMAND_GUARD_WIRING = (
+    ("rust/crates/fw-hooks/src/guards.rs", "pub fn preview_builtin_command("),
+    ("rust/crates/fw-hooks/src/guards/commands.rs", "deobfuscate::deobfuscated_variants("),
+    ("rust/crates/fw-hooks/src/guards/protected_branches.rs", "deobfuscate::deobfuscated_variants("),
+    ("rust/crates/fw-hooks/src/guards/shell.rs", "unicode::has_invisible_or_bidi("),
+    ("rust/crates/fw-hooks/src/guards/shell.rs", "heredoc::mask_inert_heredoc_bodies("),
+    ("rust/crates/fw-hooks/src/guards/shell.rs", "hardline::inspect_hardline("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "whatif::whatif_preview_is_real("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "fetch_exec::detect_fetch_exec("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "fetch_subst::runs_fetched_substitution("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "heredoc::hidden_commands("),
+    ("rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs", "guards::preview_builtin_command"),
+)
+
+
+def command_guards(wiring_status):
+    status = wiring_status(COMMAND_GUARD_WIRING)
+    return (
+        f"**Deobfuscated command guards** \u00b7 {status}. `guard_commands`, `guard_protected_branches`, "
+        "and `POST /v1/hooks/guard-preview` use bounded shell parsing. Commands and preview "
+        "also check destructive operations and sensitive paths. Credential reads and writes to "
+        "startup files, Git hooks or agent instructions require approval. "
+        "See [hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), "
+        "[windows_hardline](../rust/crates/fw-hooks/src/guards/windows_hardline.rs), "
+        "[fetch_exec](../rust/crates/fw-hooks/src/guards/fetch_exec.rs), "
+        "[fetch_subst](../rust/crates/fw-hooks/src/guards/fetch_subst.rs), "
+        "[guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs). "
+        "Checks cover fail-closed parser budget overflow, ANSI-C and quote/escape/`$IFS` "
+        "deobfuscation, conservative inert heredoc masking, invisible/variation-selector/bidi "
+        "Unicode controls, per-statement PowerShell `-WhatIf` validation and Windows destructive "
+        "commands, and remote fetch-and-execute chains (`curl|sh`, `sh <(curl ...)`, `irm|iex`)."
     )
 
 

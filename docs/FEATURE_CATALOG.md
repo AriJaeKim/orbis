@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 67 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 520 |
+| Test suites (files) | 521 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -267,6 +267,8 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 **Redaction hardening & hook output spill** · Live & Wired. Diagnostics export and feedback scrubbing fail closed with `[REDACTED_UNAVAILABLE]` on redaction or serialization failure. Labelled field dumps (`field password: CONCEALED = ...`, `db field ...`), exact-value streaming secrets on delegated subprocess output, and URL `sk-` path slug filtering share [fw-core redact](../rust/crates/fw-core/src/redact.rs). Hook `additionalContext` above `hooks.output_spill.max_chars` (default 10,000) is redacted before [output_spill](../rust/crates/fw-hooks/src/output_spill.rs) writes it for `usage_hook`, `rag_inject`, `lesson_prompt_inject`, and `auto_refill`. Spill files use exclusive creation. Unix requests owner-only mode `0600` and `O_NOFOLLOW`. Windows uses `FILE_FLAG_OPEN_REPARSE_POINT` for no-follow creation and inherits permissions without enforcing an owner-only DACL.
 
+**Deobfuscated command guards** · Live & Wired. `guard_commands`, `guard_protected_branches`, and `POST /v1/hooks/guard-preview` use bounded shell parsing. Commands and preview also check destructive operations and sensitive paths. Credential reads and writes to startup files, Git hooks or agent instructions require approval. See [hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), [windows_hardline](../rust/crates/fw-hooks/src/guards/windows_hardline.rs), [fetch_exec](../rust/crates/fw-hooks/src/guards/fetch_exec.rs), [fetch_subst](../rust/crates/fw-hooks/src/guards/fetch_subst.rs), [guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs). Checks cover fail-closed parser budget overflow, ANSI-C and quote/escape/`$IFS` deobfuscation, conservative inert heredoc masking, invisible/variation-selector/bidi Unicode controls, per-statement PowerShell `-WhatIf` validation and Windows destructive commands, and remote fetch-and-execute chains (`curl|sh`, `sh <(curl ...)`, `irm|iex`).
+
 **Preview URL safety** · Live & Wired. Preview open and screenshot requests check the URL with [browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) before a browser starts. Loopback, LAN, Tailscale and public addresses are allowed. Refusals return HTTP 400 without echoing the URL: `preview_url_metadata_blocked` (cloud metadata), `preview_url_link_local_blocked`, `preview_url_contains_secret` (userinfo or a key-shaped value) and `invalid_preview_url` (malformed, or not `http`/`https`). The check does not resolve hostnames or follow redirects, so a page that redirects to a blocked address, or a hostname that resolves to one, is not stopped.
 
 **Process-tree cleanup** · Live & Wired. Delegates, custom scripts and preview browsers share [stop.rs](../rust/crates/fw-meters/src/process/stop.rs). On Unix, delegate cancel sends SIGTERM to the parent, waits up to 750 ms, then kills the process group. Windows has no graceful step and kills the Job Object at once. Timeouts, custom scripts and preview capture also kill at once on every platform. The kill then waits up to 800 ms and reports what is left. A delegate summary or script result names the count, or says the exit could not be verified. Preview capture writes the same note to the daemon log. On Unix, a process that starts its own session or group is not killed or counted.
@@ -284,7 +286,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 78 | `tests/test_*.py` |
 | Web | 158 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 58 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 59 | `rust/crates/*/tests/*.rs` |
 | Desktop | 210 | `desktop/src/**/*.test.*` |
 | Mobile | 6 | `mobile/tests/*.test.*` |
 | Android Java | 8 | `android/*/test/**/*Test.java` |

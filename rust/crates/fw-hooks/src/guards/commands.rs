@@ -1,5 +1,10 @@
 //! Command text rules are bounded and never start a shell.
-use super::{ask, envelope, guarded, Checked, Config, Failure::Invalid, ALLOW, COMMANDS};
+#![forbid(unsafe_code)]
+use super::{
+    ask, deobfuscate, envelope, guarded, text_readings, Checked, Config,
+    Failure::{Invalid, ParserBudgetExceeded},
+    ALLOW, COMMANDS, PREVIEW_POWERSHELL_TOOL,
+};
 use regex::Regex;
 use serde_json::Value;
 
@@ -62,37 +67,6 @@ fn owner_verb(args: &[String]) -> bool {
     false
 }
 
-// PowerShell encodes the command as Base64 UTF-16LE. An opaque body must require an owner decision.
-fn encoded_body(arg: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let mut bits = 0;
-    let mut buffer = 0u16;
-    for c in arg.trim_end_matches('=').bytes() {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buffer = buffer << 6 | u16::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((buffer >> bits) as u8);
-        }
-    }
-    let (pairs, remainder) = bytes.as_chunks::<2>();
-    if bits == 6 || pairs.is_empty() || !remainder.is_empty() {
-        return None;
-    }
-    let units = pairs.iter().copied().map(u16::from_le_bytes);
-    char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .ok()
-}
-
 fn coach_owner_request(command: &str, depth: usize) -> bool {
     let literal = mentions_owner_decision(command);
     let lower = command.to_ascii_lowercase();
@@ -123,18 +97,8 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
             exe.as_str(),
             "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
         ) {
-            if let Some(i) = args.iter().position(|a| {
-                let flag = a
-                    .trim_start_matches(super::shell::PARAM_PREFIX)
-                    .to_ascii_lowercase();
-                flag.len() < a.len()
-                    && !flag.is_empty()
-                    && (flag == "ec" || "encodedcommand".starts_with(&flag))
-            }) {
-                return args
-                    .get(i + 1)
-                    .and_then(|s| encoded_body(s))
-                    .is_none_or(|body| coach_owner_request(&body, depth + 1));
+            if let Some(decoded) = super::windows_hardline::find_encoded_ps_arg(args) {
+                return decoded.is_none_or(|body| coach_owner_request(&body, depth + 1));
             }
         }
         if matches!(
@@ -151,7 +115,7 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
                 | "pwsh.exe"
                 | "eval"
         ) {
-            return super::protected_branches::shell_command(&exe, args)
+            return super::wrappers::shell_command(&exe, args)
                 .map_or(literal, |body| coach_owner_request(&body, depth + 1));
         }
         if is_coach_program(program) {
@@ -194,14 +158,17 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
 
 pub(super) fn evaluate(
     cfg: &Config,
-    tool: &str,
+    // The canonical shell name, and the name the client sent.
+    (tool, sent): (&str, &str),
     input: &Value,
     cwd: Option<&str>,
 ) -> Checked<String> {
     let shell = matches!(tool, "Bash" | "PowerShell" | "Monitor");
+    let powershell = matches!(tool, "PowerShell" | PREVIEW_POWERSHELL_TOOL);
     let rules = cfg.opts["rules"].as_array().ok_or(Invalid)?;
     let applicable = |rule: &Value| {
         guarded(rule, tool)
+            || guarded(rule, sent)
             || (tool == "Monitor" && (guarded(rule, "Bash") || guarded(rule, "PowerShell")))
     };
     if !shell && !rules.iter().any(applicable) {
@@ -209,18 +176,33 @@ pub(super) fn evaluate(
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
     let finding = if shell {
-        super::shell::inspect(cmd, cwd, tool == "PowerShell")
+        super::shell::inspect(cmd, cwd, powershell)
     } else {
         None
     };
     if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
         return Ok(reason.response());
     }
+    if let Some(reason) = finding.filter(|f| f.is_deny()) {
+        if !rules.iter().any(|r| r["action"] == "deny" && applicable(r)) {
+            if shell && cfg.opts["coach_decision"] == "deny" && coach_owner_request(cmd, 0) {
+                return Ok(envelope(
+                    COMMANDS,
+                    "deny",
+                    "coach-owner-decision",
+                    "Coach lesson approval and rejection require the owner.",
+                ));
+            }
+            return Ok(reason.response());
+        }
+    }
+    let readings = text_readings::others(cmd, powershell).texts;
+    let readings = || std::iter::once(cmd).chain(readings.iter().map(String::as_str));
     // Bound both normalization and Coach parsing after lexer exhaustion.
-    let inputs = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
+    let inputs: Vec<&str> = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
         windows(cmd).into_iter().map(|(text, _)| text).collect()
     } else {
-        vec![cmd]
+        readings().collect()
     };
     let malformed = inputs.iter().any(|s| s.contains('\0'));
     let variants: Vec<_> = inputs
@@ -228,10 +210,21 @@ pub(super) fn evaluate(
         .filter(|s| s.contains('\0'))
         .flat_map(|s| [s.replace('\0', ""), s.replace('\0', " ")])
         .collect();
+    let mut deobf_budget_exceeded = false;
+    let mut deobf_variants = Vec::new();
+    if finding != Some(super::shell::Finding::ParserBudgetExceeded) {
+        for text in readings() {
+            match deobfuscate::deobfuscated_variants(text, powershell) {
+                Ok(found) => deobf_variants.extend(found),
+                Err(failure) => deobf_budget_exceeded |= matches!(failure, ParserBudgetExceeded),
+            }
+        }
+    }
     let texts = inputs
         .iter()
         .copied()
-        .chain(variants.iter().map(String::as_str));
+        .chain(variants.iter().map(String::as_str))
+        .chain(deobf_variants.iter().map(String::as_str));
     let coach = shell
         && (coach_owner_request(cmd, 0) || texts.clone().any(|text| coach_owner_request(text, 0)));
     let owner = || {
@@ -253,6 +246,9 @@ pub(super) fn evaluate(
             if let Some(reason) = finding {
                 return Ok(reason.response());
             }
+            if deobf_budget_exceeded {
+                return Err(ParserBudgetExceeded);
+            }
             if rules.iter().any(applicable) && truncated {
                 return Ok(ask(COMMANDS));
             }
@@ -269,6 +265,9 @@ pub(super) fn evaluate(
             }
             for &(window, len) in &windows {
                 let Some(remaining) = budget.checked_sub(len) else {
+                    if let Some(reason) = finding.filter(|f| f.is_deny()) {
+                        return Ok(reason.response());
+                    }
                     return Ok(ask(COMMANDS));
                 };
                 budget = remaining;
@@ -280,6 +279,11 @@ pub(super) fn evaluate(
                         rule["message"].as_str().unwrap(),
                     ));
                 }
+            }
+        }
+        if action == "deny" {
+            if let Some(reason) = finding.filter(|f| f.is_deny()) {
+                return Ok(reason.response());
             }
         }
     }
