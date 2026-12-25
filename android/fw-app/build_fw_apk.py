@@ -320,7 +320,10 @@ def main(argv: list[str] | None = None) -> int:
 
     dex_path = os.path.join(dex_dir, "classes.dex")
     with zipfile.ZipFile(unaligned, "a", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(dex_path, "classes.dex")
+        dex_info = zipfile.ZipInfo("classes.dex", web_shell.ZIP_TIME)
+        dex_info.external_attr = 0o644 << 16
+        with open(dex_path, "rb") as dex_file:
+            zf.writestr(dex_info, dex_file.read(), compress_type=zipfile.ZIP_DEFLATED)
         try:
             packed = web_shell.add_to_apk(zf, Path(HERE).parents[1] / "web")
         except (OSError, ValueError) as exc:

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import test from 'node:test';
 import { type Connection, validateConnection, validateServerUrl } from '../src/api/connection';
 import { createDaemonClient, DaemonError, type DaemonFetch } from '../src/api/daemonClient';
@@ -521,6 +523,70 @@ test('secure connection record saves, loads, rejects invalid data, and clears at
   await assert.rejects(store.load(), /saved connection is invalid/);
   await store.clear();
   assert.equal(await store.load(), null);
+});
+
+test('secure connection store forwards device-only keychain options and app config enforces ATS/no-backup', async () => {
+  const seen: Array<{ op: string; key: string; options: unknown }> = [];
+  const values = new Map<string, string>();
+  const opts = { keychainAccessible: 5 };
+  const store = createConnectionStore({
+    getItemAsync: async (key, options) => { seen.push({ op: 'get', key, options }); return values.get(key) ?? null; },
+    setItemAsync: async (key, value, options) => { seen.push({ op: 'set', key, options }); values.set(key, value); },
+    deleteItemAsync: async (key, options) => { seen.push({ op: 'del', key, options }); values.delete(key); },
+  }, opts);
+  await store.save(connection);
+  await store.load();
+  await store.clear();
+  assert.deepEqual(seen, [
+    { op: 'set', key: 'orbis.connection.v2', options: opts },
+    { op: 'del', key: 'orbis.connection.v1', options: opts },
+    { op: 'get', key: 'orbis.connection.v2', options: opts },
+    { op: 'del', key: 'orbis.connection.v2', options: opts },
+    { op: 'del', key: 'orbis.connection.v1', options: opts },
+  ]);
+
+  const appJson = JSON.parse(readFileSync(resolve(__dirname, '../app.json'), 'utf8')) as {
+    expo: {
+      android: { allowBackup?: boolean };
+      ios: { infoPlist: { NSAppTransportSecurity: Record<string, unknown> } };
+    };
+  };
+  assert.equal(appJson.expo.android.allowBackup, false);
+  const ats = appJson.expo.ios.infoPlist.NSAppTransportSecurity;
+  assert.equal(ats.NSAllowsLocalNetworking, true);
+  assert.equal(ats.NSAllowsArbitraryLoads, undefined);
+
+  const appTsx = readFileSync(resolve(__dirname, '../src/App.tsx'), 'utf8');
+  assert.match(appTsx, /keychainAccessible:\s*SecureStore\.WHEN_UNLOCKED_THIS_DEVICE_ONLY/);
+  assert.match(appTsx, /createConnectionStore\(SecureStore,\s*KEYCHAIN_OPTIONS\)/);
+});
+
+test('secure connection store migrates legacy v1 key to v2 with options and clear deletes both keys', async () => {
+  const normalized = { ...connection, serverUrl: tailnetOrigin };
+  const values = new Map<string, string>([['orbis.connection.v1', JSON.stringify(connection)]]);
+  const ops: Array<{ op: string; key: string; options: unknown }> = [];
+  const opts = { keychainAccessible: 5 };
+  const store = createConnectionStore({
+    getItemAsync: async (key, options) => { ops.push({ op: 'get', key, options }); return values.get(key) ?? null; },
+    setItemAsync: async (key, value, options) => { ops.push({ op: 'set', key, options }); values.set(key, value); },
+    deleteItemAsync: async (key, options) => { ops.push({ op: 'del', key, options }); values.delete(key); },
+  }, opts);
+
+  assert.deepEqual(await store.load(), normalized);
+  assert.deepEqual(ops, [
+    { op: 'get', key: 'orbis.connection.v2', options: opts },
+    { op: 'get', key: 'orbis.connection.v1', options: opts },
+    { op: 'set', key: 'orbis.connection.v2', options: opts },
+    { op: 'del', key: 'orbis.connection.v1', options: opts },
+  ]);
+  assert.equal(values.has('orbis.connection.v1'), false);
+  assert.deepEqual(JSON.parse(values.get('orbis.connection.v2')!), normalized);
+
+  // Re-seed v1 alongside v2 to verify clear() removes both keys.
+  values.set('orbis.connection.v1', JSON.stringify(connection));
+  await store.clear();
+  assert.equal(values.has('orbis.connection.v2'), false);
+  assert.equal(values.has('orbis.connection.v1'), false);
 });
 
 test('sendPrompt uses stored routing for ordinary and role threads and surfaces executor errors', async () => {

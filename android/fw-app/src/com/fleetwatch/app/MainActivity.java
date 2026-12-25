@@ -22,8 +22,12 @@ import android.util.Rational;
 import android.view.HapticFeedbackConstants;
 import android.widget.ScrollView;
 import android.net.ConnectivityManager;
+import android.net.IpPrefix;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.RouteInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -63,6 +67,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -126,7 +132,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
-    private static final int REQUEST_STARTUP_NOTIFICATIONS = 4003;
+    private static final int REQUEST_STARTUP_NOTIFICATIONS = 4005;
     private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
     private static final String STATE_PENDING_FLOAT_BUBBLE = "pending_float_bubble";
     private static final String STATE_PENDING_BUBBLE_SETTINGS = "pending_bubble_settings";
@@ -311,7 +317,7 @@ public final class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
         settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(true);
+        settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
         CookieManager cookies = CookieManager.getInstance();
@@ -414,8 +420,14 @@ public final class MainActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
                 Uri uri = request != null ? request.getUrl() : null;
-                if (uri != null && "http".equalsIgnoreCase(uri.getScheme())
-                        && !hasActiveVpnTransport(MainActivity.this)) {
+                String saved = savedUrl(MainActivity.this);
+                String url = uri != null ? uri.toString() : null;
+                boolean allowed = uri != null && !saved.isEmpty() && (request.isForMainFrame()
+                        ? MicBridge.isSameOriginIgnoringFragment(saved, url)
+                        : BubblePage.isAllowedSubresource(saved, url));
+                boolean cleartextBlocked = uri != null && "http".equalsIgnoreCase(uri.getScheme())
+                        && !hasActiveVpnTransport(MainActivity.this);
+                if (!allowed || cleartextBlocked) {
                     return new WebResourceResponse(
                             "text/plain",
                             "utf-8",
@@ -424,7 +436,7 @@ public final class MainActivity extends Activity {
                             java.util.Collections.emptyMap(),
                             new ByteArrayInputStream(new byte[0]));
                 }
-                return webShell.intercept(savedUrl(MainActivity.this), request);
+                return webShell.intercept(saved, request);
             }
 
             @Override
@@ -1037,6 +1049,13 @@ public final class MainActivity extends Activity {
             showUrlDialog();
             return;
         }
+        if (!ApkUpdateVerifier.isValidHttpsUrl(base)) {
+            Toast.makeText(
+                    this,
+                    "In-app APK updates require an https:// Orbis URL",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         if (!getPackageManager().canRequestPackageInstalls()) {
             Toast.makeText(
                     this,
@@ -1124,11 +1143,8 @@ public final class MainActivity extends Activity {
         File stagedApk = null;
         PackageInstaller.Session session = null;
         try {
-            if (!ApkUpdateVerifier.isValidServerUrl(trustedBaseUrl)) {
-                throw new SecurityException("Invalid Fleet Watch server URL");
-            }
-            if (isCleartextUrl(trustedBaseUrl) && !hasActiveVpnTransport(this)) {
-                throw new SecurityException("Tailscale VPN must be active for direct IP updates");
+            if (!ApkUpdateVerifier.isValidHttpsUrl(trustedBaseUrl)) {
+                throw new SecurityException("In-app APK updates require an https:// Orbis URL");
             }
             String manifestUrl = trustedBaseUrl + "/download/fleet-watch.json";
             String manifestJson;
@@ -1326,15 +1342,60 @@ public final class MainActivity extends Activity {
             if (cm == null) {
                 return false;
             }
-            Network active = cm.getActiveNetwork();
-            if (active == null) {
-                return false;
+            if (isTailscaleCgnatVpn(cm, cm.getActiveNetwork())) {
+                return true;
             }
-            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+            @SuppressWarnings("deprecation")
+            Network[] networks = cm.getAllNetworks();
+            if (networks != null) {
+                for (Network net : networks) {
+                    if (isTailscaleCgnatVpn(cm, net)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         } catch (RuntimeException ignored) {
             return false;
         }
+    }
+
+    private static boolean isTailscaleCgnatVpn(ConnectivityManager cm, Network net) {
+        if (net == null) {
+            return false;
+        }
+        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        LinkProperties lp = cm.getLinkProperties(net);
+        if (lp == null) {
+            return false;
+        }
+        for (LinkAddress addr : lp.getLinkAddresses()) {
+            InetAddress inet = addr != null ? addr.getAddress() : null;
+            if (inet instanceof Inet4Address
+                    && ApkUpdateVerifier.isTailscaleCgnatIpv4Bytes(inet.getAddress())) {
+                return true;
+            }
+        }
+        for (RouteInfo route : lp.getRoutes()) {
+            if (route == null) {
+                continue;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && route.getType() != RouteInfo.RTN_UNICAST) {
+                continue;
+            }
+            IpPrefix dest = route.getDestination();
+            InetAddress inet = dest != null ? dest.getAddress() : null;
+            if (inet instanceof Inet4Address
+                    && ApkUpdateVerifier.isTailscaleCgnatRoute(
+                            inet.getAddress(), dest.getPrefixLength())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String primaryServer() {

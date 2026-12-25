@@ -129,9 +129,10 @@ def debug_keystore(keytool, env):
                 os.makedirs(folder)
                 if not IS_WIN:
                     os.chmod(folder, 0o700)
-            run([keytool, '-genkeypair', '-keystore', path, '-storepass', DEBUG_PASS, '-alias', DEBUG_ALIAS,
-                 '-keypass', DEBUG_PASS, '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
-                 '-dname', DEBUG_DNAME], env)
+            key_env = dict(env, CUW_DEBUG_KS_PASS=DEBUG_PASS, CUW_DEBUG_KEY_PASS=DEBUG_PASS)
+            run([keytool, '-genkeypair', '-keystore', path, '-storepass:env', 'CUW_DEBUG_KS_PASS', '-alias',
+                 DEBUG_ALIAS, '-keypass:env', 'CUW_DEBUG_KEY_PASS', '-keyalg', 'RSA', '-keysize', '2048', '-validity',
+                 '10000', '-dname', DEBUG_DNAME], key_env)
             if not IS_WIN:
                 os.chmod(path, 0o600)
         finally:
@@ -253,11 +254,13 @@ def build(a):
     if signing:
         say('5/6 apksigner sign (debug key)')
         keystore = debug_keystore(keytool, env)
+        sign_env = dict(env, CUW_DEBUG_KS_PASS=DEBUG_PASS, CUW_DEBUG_KEY_PASS=DEBUG_PASS)
         # Keep the candidate on the same filesystem without touching the final path until verification passes.
         with tempfile.TemporaryDirectory(prefix='signed-', dir=obj) as scratch:
             candidate = os.path.join(scratch, 'candidate.apk')
-            run([apksigner, 'sign', '--ks', keystore, '--ks-key-alias', DEBUG_ALIAS, '--ks-pass', 'pass:' + DEBUG_PASS,
-                 '--key-pass', 'pass:' + DEBUG_PASS, '--v4-signing-enabled', 'false', '--out', candidate, aligned], env)
+            run([apksigner, 'sign', '--ks', keystore, '--ks-key-alias', DEBUG_ALIAS, '--ks-pass',
+                 'env:CUW_DEBUG_KS_PASS', '--key-pass', 'env:CUW_DEBUG_KEY_PASS', '--v4-signing-enabled', 'false',
+                 '--out', candidate, aligned], sign_env)
 
             say('6/6 apksigner verify')
             verdict = run([apksigner, 'verify', '--verbose', candidate], env)

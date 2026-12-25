@@ -31,6 +31,9 @@ public final class ApkUpdateVerifier {
     private static final int TAILSCALE_CGNAT_FIRST_OCTET = 100;
     private static final int TAILSCALE_CGNAT_SECOND_OCTET_MIN = 64;
     private static final int TAILSCALE_CGNAT_SECOND_OCTET_MAX = 127;
+    private static final int TAILSCALE_CGNAT_PREFIX_LENGTH = 10;
+    private static final int IPV4_BYTE_LENGTH = 4;
+    private static final int IPV4_MAX_PREFIX_LENGTH = 32;
 
     private ApkUpdateVerifier() {
     }
@@ -91,6 +94,25 @@ public final class ApkUpdateVerifier {
         return octets[0] == TAILSCALE_CGNAT_FIRST_OCTET
                 && octets[1] >= TAILSCALE_CGNAT_SECOND_OCTET_MIN
                 && octets[1] <= TAILSCALE_CGNAT_SECOND_OCTET_MAX;
+    }
+
+    /** Returns true if {@code raw} is a 4-byte IPv4 address in {@code 100.64.0.0/10}. */
+    public static boolean isTailscaleCgnatIpv4Bytes(byte[] raw) {
+        if (raw == null || raw.length != IPV4_BYTE_LENGTH) {
+            return false;
+        }
+        int first = raw[0] & 0xFF;
+        int second = raw[1] & 0xFF;
+        return first == TAILSCALE_CGNAT_FIRST_OCTET
+                && second >= TAILSCALE_CGNAT_SECOND_OCTET_MIN
+                && second <= TAILSCALE_CGNAT_SECOND_OCTET_MAX;
+    }
+
+    /** Returns true if {@code destinationBytes/prefixLength} is an IPv4 route inside {@code 100.64.0.0/10}. */
+    public static boolean isTailscaleCgnatRoute(byte[] destinationBytes, int prefixLength) {
+        return prefixLength >= TAILSCALE_CGNAT_PREFIX_LENGTH
+                && prefixLength <= IPV4_MAX_PREFIX_LENGTH
+                && isTailscaleCgnatIpv4Bytes(destinationBytes);
     }
 
     public static boolean isValidDownloadUrl(String raw) {
