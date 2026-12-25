@@ -5,6 +5,7 @@ pub(crate) mod peer_links;
 mod stream_session;
 pub(crate) use stream_session::StreamSession;
 use crate::http::RuntimeEnvironment;
+use crate::key_vault::SecretKeyVault;
 use crate::storage::{self, invalid};
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -18,6 +19,7 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 const MAGIC: &[u8] = b"ORBS-AUTH-V1";
 const VERSION: u8 = 1;
@@ -52,6 +54,7 @@ const ABSOLUTE_SECS: u64 = 12 * 60 * 60;
 pub(crate) const PERSISTENT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const STORE: &str = "auth.enc";
 const KEY: &str = "auth.key";
+const KEY_CONTEXT: &str = "auth/auth.key";
 const FLOOR: &str = "auth.generation";
 type Key = [u8; KEY_BYTES];
 type Hash = [u8; DIGEST_BYTES];
@@ -98,11 +101,15 @@ fn open<'a>(key: &Key, data: &'a mut [u8]) -> io::Result<&'a [u8]> {
         .map(|p| &*p)
         .map_err(|_| invalid("auth integrity failure"))
 }
-#[cfg(windows)]
-use crate::codex_api::dpapi as wrap;
-#[cfg(not(windows))]
-fn wrap(bytes: &[u8], _: bool) -> io::Result<Vec<u8>> {
-    Ok(bytes.to_vec())
+/// Unwrap a stored master key. `context` names the file it belongs to.
+fn unwrap_key(root: &Path, context: &str, stored: &[u8]) -> io::Result<Zeroizing<Key>> {
+    let bytes = SecretKeyVault::new(root).decrypt(context, stored)?;
+    let mut key = Zeroizing::new([0; KEY_BYTES]);
+    if bytes.len() != KEY_BYTES {
+        return Err(invalid("bad master key"));
+    }
+    key.copy_from_slice(&bytes);
+    Ok(key)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,7 +254,7 @@ impl State {
 struct Transaction {
     dir: PathBuf,
     _lock: AuthLock,
-    key: Key,
+    key: Zeroizing<Key>,
     state: State,
 }
 fn directory(root: &Path) -> PathBuf {
@@ -317,9 +324,7 @@ impl Transaction {
                 return Err(invalid("auth key must be 0600"));
             }
         }
-        let key: Key = wrap(&read(&dir, KEY)?, false)?
-            .try_into()
-            .map_err(|_| invalid("bad master key"))?;
+        let key = unwrap_key(root, KEY_CONTEXT, &read(&dir, KEY)?)?;
         let mut data = read(&dir, STORE)?;
         let state: State = serde_json::from_slice(open(&key, &mut data)?)?;
         let floor = u64::from_be_bytes(
@@ -384,7 +389,7 @@ pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<Strin
     let mut tx = Transaction {
         dir,
         _lock: guard,
-        key: random()?,
+        key: Zeroizing::new(random()?),
         state: State {
             generation: 0,
             session_epoch: 0,
@@ -398,7 +403,10 @@ pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<Strin
         },
     };
     let codes = tx.state.rotate(password)?;
-    storage::atomic_private(&tx.dir.join(KEY), &wrap(&tx.key, true)?)?;
+    storage::atomic_private(
+        &tx.dir.join(KEY),
+        &SecretKeyVault::new(root).wrap(KEY_CONTEXT, &*tx.key)?,
+    )?;
     storage::atomic(&tx.dir.join(FLOOR), &0u64.to_be_bytes(), None)?;
     tx.save()?;
     Ok(codes)

@@ -236,9 +236,9 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
     reset_deadline(&mut conn, deadline)?;
     // The index owner chooses journal_mode. Never switch a read-only index to WAL.
-    conn.pragma_update(None, "trusted_schema", false).ok()?;
-    conn.pragma_update(None, "query_only", "ON").ok()?;
-    // Device-tier mmap_size / temp_store / cache_size (desktop keeps the original values).
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;").ok()?;
+    conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;").ok()?;
+    // Device-tier mmap_size / temp_store / cache_size. Low-memory tiers go back to FILE.
     memory_profile::active_profile()
         .apply_to_connection(&conn)
         .ok()?;

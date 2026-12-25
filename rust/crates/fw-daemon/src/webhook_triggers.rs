@@ -8,13 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use aws_lc_rs::{constant_time::verify_slices_are_equal, hmac};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-
-/// SHA-256 block size in bytes (the HMAC block size).
-const HMAC_BLOCK_BYTES: usize = 64;
-const HMAC_IPAD: u8 = 0x36;
-const HMAC_OPAD: u8 = 0x5c;
 
 /// Random bytes behind a webhook URL token (256 bits).
 pub const URL_TOKEN_BYTES: usize = 32;
@@ -83,31 +78,15 @@ impl WebhookRequest {
 /// Length is not secret (tags and tokens have fixed public lengths).
 #[must_use]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
-    std::hint::black_box(diff) == 0
+    verify_slices_are_equal(a, b).is_ok()
 }
 
 /// HMAC-SHA256 (RFC 2104) of `message` under `key`.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; HMAC_BLOCK_BYTES];
-    if key.len() > HMAC_BLOCK_BYTES {
-        let hashed = Sha256::digest(key);
-        block[..hashed.len()].copy_from_slice(&hashed);
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(block.map(|byte| byte ^ HMAC_IPAD));
-    inner.update(message);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(block.map(|byte| byte ^ HMAC_OPAD));
-    outer.update(inner_hash);
-    outer.finalize().into()
+    let mut tag = [0; 32];
+    tag.copy_from_slice(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), message).as_ref());
+    tag
 }
 
 /// How a sender encodes its signature tag.

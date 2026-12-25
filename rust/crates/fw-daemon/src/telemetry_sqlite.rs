@@ -8,6 +8,8 @@ const CAPACITY: usize = 256;
 const DAY_MS: i64 = 86_400_000;
 const SCHEMA: &str = "
 PRAGMA trusted_schema=OFF;
+PRAGMA secure_delete=ON;
+PRAGMA temp_store=MEMORY;
 PRAGMA journal_mode=WAL;
 PRAGMA wal_autocheckpoint=256;
 CREATE TABLE IF NOT EXISTS spans (

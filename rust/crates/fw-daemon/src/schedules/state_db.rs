@@ -159,6 +159,7 @@ fn open(path: &Path, access: Access) -> Result<Option<Connection>, StateError> {
     }
     let conn = Connection::open_with_flags(path, access.flags())?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
     initialize(&conn, access)?;
     Ok(Some(conn))
 }

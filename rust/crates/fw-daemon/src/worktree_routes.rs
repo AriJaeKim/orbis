@@ -19,11 +19,17 @@ pub(super) fn respond_worktree(
     let Some(tok) = token else {
         return error(503, "worktree_auth_required");
     };
-    if !authorized(
-        head,
-        tok,
-        cookie_auth_enabled && res != Resource::WorktreePrune,
-    ) {
+    let scoped = match preflight::scoped_grant(head, token, res) {
+        Ok(scoped) => scoped,
+        Err(denied) => return denied,
+    };
+    if !scoped
+        && !authorized(
+            head,
+            tok,
+            cookie_auth_enabled && res != Resource::WorktreePrune,
+        )
+    {
         return error(401, "unauthorized");
     }
     let Some(svc) = worktrees else {

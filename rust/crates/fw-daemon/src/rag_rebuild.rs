@@ -20,6 +20,9 @@ const REBUILD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound on post-commit maintenance (`PRAGMA optimize` + passive WAL checkpoint), in
 /// addition to the caller's own deadline. Maintenance is best-effort and never worth a long stall.
 const MAINTENANCE_BUDGET: Duration = Duration::from_secs(2);
+const WORD_INDEXES: [&str; 3] = ["symbols_fts", "fw_doc_fts", "chunks_fts"];
+/// Present while removed text still has to be merged out of the word indexes.
+const ERASE_PENDING: &str = "rag_pending_text_erase";
 
 #[derive(Default)]
 pub(crate) struct Rebuild(Mutex<Job>);
@@ -277,6 +280,11 @@ fn write_index<T>(
         .map_err(|_| "index_setup_failed")?;
     db.pragma_update(None, "trusted_schema", false)
         .map_err(|_| "index_setup_failed")?;
+    // Withdrawn projects must not stay readable in free pages. Low-memory tiers keep FILE.
+    let temp_store = crate::rag_sqlite::memory_profile::active_profile().temp_store;
+    db.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+        .and_then(|()| db.pragma_update(None, "temp_store", temp_store.pragma_value()))
+        .map_err(|_| "index_setup_failed")?;
     db.progress_handler(
         SQLITE_PROGRESS_VM_STEPS,
         Some(move || Instant::now() >= deadline),
@@ -311,17 +319,51 @@ fn write_index<T>(
             "unsupported_projection"
         });
     }
+    // Compare what is indexed before and after, so a removal shows even when the write adds more.
+    let (table, columns) = if symbols { ("files", "repo,file") } else { ("chunks_fts_docsize", "id") };
+    let tracked = tx.table_exists(None, table).map_err(fail)?;
+    let indexed = format!("SELECT {columns} FROM main.{table}");
+    if tracked {
+        tx.execute_batch(&format!("CREATE TEMP TABLE indexed_before AS {indexed}"))
+            .map_err(fail)?;
+    }
     let result = update(&tx).map_err(|err| match err {
         rusqlite::Error::QueryReturnedNoRows => "empty_symbol_inventory",
         other => fail(other),
     })?;
+    let removed = format!("SELECT EXISTS(SELECT * FROM temp.indexed_before EXCEPT {indexed})");
+    if tracked && tx.query_row(&removed, [], |r| r.get(0)).map_err(fail)? {
+        tx.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {ERASE_PENDING}(pending)"))
+            .map_err(fail)?;
+    }
     if Instant::now() >= deadline {
         return Err(timeout);
     }
     tx.commit().map_err(fail)?;
+    if let Err(error) = erase_removed_text(&mut db) {
+        eprintln!("removed index text is not erased yet: {error}");
+    }
     // The write is durable; maintenance can only help and must never fail the caller.
     run_post_commit_maintenance(&mut db, deadline);
     Ok(result)
+}
+
+/// FTS5 only marks a deleted row, so its words stay in the index until the segments merge and
+/// `secure_delete` cannot reach them. `optimize` merges them all and keeps the file format, unlike
+/// the FTS5 `secure-delete` option. The marker is committed with the removal and dropped with the
+/// merge, so an interrupted merge never undoes a removal and the next write tries again.
+fn erase_removed_text(db: &mut Connection) -> rusqlite::Result<()> {
+    if !db.table_exists(None, ERASE_PENDING)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for index in WORD_INDEXES {
+        if tx.table_exists(None, index)? {
+            tx.execute(&format!("INSERT INTO {index}({index}) VALUES('optimize')"), [])?;
+        }
+    }
+    tx.execute_batch(&format!("DROP TABLE IF EXISTS {ERASE_PENDING}"))?;
+    tx.commit()
 }
 
 /// Which best-effort maintenance steps completed after a commit.
@@ -604,6 +646,99 @@ mod tests {
                 .unwrap();
             assert_eq!(body, "retained");
         }
+    }
+
+    const CANARY: &str = "canarywithdrawn7be2a9";
+
+    fn canary_copies(path: &Path) -> usize {
+        ["", "-wal", "-journal"]
+            .iter()
+            .flat_map(|suffix| std::fs::read(format!("{}{suffix}", path.display())))
+            .map(|bytes| bytes.windows(CANARY.len()).filter(|w| *w == CANARY.as_bytes()).count())
+            .sum()
+    }
+
+    #[test]
+    fn withdrawn_project_and_deleted_file_leave_no_bytes_on_disk() {
+        let dir = temp_root("rebuild-withdrawn");
+        let path = seeded_index(&dir);
+        let fixture = crate::rag_indexer::Fixture::new();
+        let root = fixture.0.join("src");
+        std::fs::create_dir(&root).unwrap();
+        let write = |name: &str, word: &str| {
+            let code: String = (0..50).map(|n| format!("pub fn {word}_{n}() {{}}\n")).collect();
+            std::fs::write(root.join(format!("{name}.rs")), code).unwrap();
+            let text: String = (0..50).map(|n| format!("# {word} {n}\n\n{word}{n}\n\n")).collect();
+            std::fs::write(root.join(format!("{name}.md")), text).unwrap();
+        };
+        write("kept", "kept");
+        write("gone", CANARY);
+        let register = |sql: &str, args: &[&str]| {
+            let db = Connection::open(&path).unwrap();
+            db.execute(sql, rusqlite::params_from_iter(args)).unwrap()
+        };
+        let add = "INSERT OR REPLACE INTO repos VALUES('demo',?)";
+        register(add, &[root.to_str().unwrap()]);
+        let store = RagPolicyStore::new(&dir);
+        let reindex = || crate::rag_indexer::reindex(&path, &store, Some(&dir)).unwrap();
+
+        reindex();
+        assert!(canary_copies(&path) >= 100);
+        // One file goes while the same sync adds more text than it removes.
+        for name in ["gone.rs", "gone.md"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        write("new_one", "newer");
+        write("new_two", "newest");
+        reindex();
+        assert_eq!(canary_copies(&path), 0);
+
+        write("gone", CANARY);
+        reindex();
+        assert!(canary_copies(&path) >= 100);
+        assert_eq!(register("DELETE FROM repos WHERE name='demo'", &[]), 1);
+        reindex();
+        assert_eq!(canary_copies(&path), 0);
+    }
+
+    #[test]
+    fn interrupted_erase_keeps_the_removal_and_the_next_write_finishes_it() {
+        let dir = temp_root("rebuild-erase-retry");
+        let path = dir.join("docs.sqlite3");
+        let mut db = Connection::open(&path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let write = |sql: &'static str| {
+            write_immediate(&path, deadline, "t", false, |tx| tx.execute(sql, [])).unwrap()
+        };
+        // `table_exists` trusts the schema a connection has already read, so use a new one.
+        let pending = || Connection::open(&path).unwrap().table_exists(None, ERASE_PENDING).unwrap();
+
+        db.execute_batch(&format!(
+            "PRAGMA secure_delete=ON; CREATE VIRTUAL TABLE chunks_fts USING fts5(heading,body,path);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO chunks_fts SELECT '','{CANARY}'||i,'' FROM n;
+             DELETE FROM chunks_fts; CREATE TABLE {ERASE_PENDING}(pending)"
+        ))
+        .unwrap();
+        db.progress_handler(1, Some(|| true)).unwrap();
+        assert!(erase_removed_text(&mut db).is_err());
+        db.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert!(pending());
+        assert!(canary_copies(&path) > 0);
+        write("INSERT INTO chunks_fts VALUES('','other','')");
+        assert!(!pending());
+        assert_eq!(canary_copies(&path), 0);
+
+        // A write that removes nothing leaves no marker and does not merge.
+        let segments = |db: &Connection| {
+            let sql = "SELECT count(DISTINCT segid) FROM chunks_fts_idx";
+            db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        write("INSERT INTO chunks_fts VALUES('','more','')");
+        assert_eq!(segments(&db), 2);
+        assert_eq!(write("DELETE FROM chunks_fts WHERE body='more'"), 1);
+        assert!(!pending());
+        assert_eq!(segments(&db), 1);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! intended consumer, not an access control decision.
 
 pub mod backlog_claims;
+pub mod capabilities;
 pub mod delegation_contract;
 pub mod delivery;
 pub mod dispatch;

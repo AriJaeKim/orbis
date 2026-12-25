@@ -1,17 +1,18 @@
 use super::error::NativeHarnessError;
 use fw_core::secrets::{REDACTED, looks_like_raw_secret};
 use std::{collections::BTreeMap, fmt};
+use zeroize::Zeroizing;
 
 /// Opaque credential wrapper that never implements [`Serialize`] and always formats
 /// as [`REDACTED`] in both [`fmt::Debug`] and [`fmt::Display`].
 #[derive(Clone, PartialEq, Eq)]
-pub struct SecretValue(String);
+pub struct SecretValue(Zeroizing<String>);
 
 impl SecretValue {
     /// Construct a new secret value. Rejects empty/whitespace-only secrets and
     /// values containing CR, LF, or NUL bytes (HTTP header injection defense).
     pub fn new(raw: impl Into<String>) -> Result<Self, NativeHarnessError> {
-        let s = raw.into();
+        let s = Zeroizing::new(raw.into());
         if s.trim().is_empty() {
             return Err(NativeHarnessError::InvalidConfig(
                 "secret value must not be empty".into(),

@@ -97,7 +97,7 @@ fn recovery_rotates_once_and_revokes() {
     let id = issue(&root);
     let before = Transaction::load(&root).unwrap();
     let epoch = before.state.session_epoch;
-    let key = before.key;
+    let key = before.key.clone();
     drop(before);
     assert!(session(&root, Production, "a", 2, Some(&id), false).unwrap().0);
     assert!(matches!(
