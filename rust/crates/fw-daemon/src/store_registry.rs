@@ -62,6 +62,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("execution_lock", "execution-journal.lock", LockOrLog, "execution_journal", None),
     store!("pr_watches", "pr_watches.json", CanonicalJson, "pr_watch", None),
     store!("pr_watches_lock", "pr_watches.lock", LockOrLog, "pr_watch", None),
+    store!("ci_heal_budget", "ci_heal_budget.json", CanonicalJson, "ci_heal::budget", None),
+    store!("ci_heal_budget_lock", "ci_heal_budget.lock", LockOrLog, "ci_heal::budget", None),
     // The PR outbox shares the completion lock and sequence.
     store!("pr_wake_outbox", "pr-wake-outbox.json", CanonicalJson, "wake_inbox::durable", None),
     store!("pr_wake_events", "pr-wake-events.json", CanonicalJson, "wake_inbox::durable", None),

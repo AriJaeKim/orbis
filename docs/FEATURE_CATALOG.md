@@ -20,7 +20,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Hook modes | 14 |
 | Curated loops | 16 |
 | Mobile shells and screens | 7 |
-| Daemon stores (registered) | 97 |
+| Daemon stores (registered) | 99 |
 | Test suites (files) | 522 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
