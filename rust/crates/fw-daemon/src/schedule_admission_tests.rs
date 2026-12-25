@@ -121,7 +121,7 @@ mod schedule_admission_tests {
                 ("agy", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")] {
                 let result = schedule_runner::admission::admit_pin(
                     &Snapshot { status: &status, providers: &providers }, name, Some(model),
-                    &policy, store.load().ok().as_ref(), ComputeContext::default(), false, None, fixed_now());
+                    &policy, store.load().ok().as_ref(), phase == "corrupt", ComputeContext::default(), false, None, fixed_now());
                 if phase == "off" {
                     result.unwrap();
                 } else {
@@ -187,6 +187,7 @@ mod schedule_admission_tests {
                 None,
                 &AutoRoutePolicy::default(),
                 None,
+                false,
                 target().compute.unwrap(),
                 true,
                 None,
@@ -215,7 +216,7 @@ mod schedule_admission_tests {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let admit = |author| schedule_runner::admission::admit_pin(
             &Snapshot { status: &status, providers: &providers },
-            "claude", None, &AutoRoutePolicy::default(), None,
+            "claude", None, &AutoRoutePolicy::default(), None, false,
             ComputeContext { blind_review: true, author_provider: Some(author), ..Default::default() },
             false, None, fixed_now(),
         );
@@ -429,6 +430,7 @@ mod schedule_admission_tests {
                 None,
                 &AutoRoutePolicy::default(),
                 Some(&state),
+                false,
                 ComputeContext::default(),
                 false,
                 None,
@@ -482,6 +484,7 @@ mod schedule_admission_tests {
             None,
             &AutoRoutePolicy::default(),
             Some(&burn_state),
+            false,
             ComputeContext::default(),
             false,
             None,
@@ -505,6 +508,7 @@ mod schedule_admission_tests {
             &pace_status,
             &providers,
             None,
+            false,
             None,
             false,
             fixed_now(),
@@ -529,6 +533,7 @@ mod schedule_admission_tests {
             &pace_status,
             &providers,
             Some(&window_state),
+            false,
             None,
             false,
             fixed_now(),
@@ -595,6 +600,106 @@ mod schedule_admission_tests {
         let calls = exec.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_ne!(calls[0].0, "codex");
+    }
+
+    #[test]
+    fn corrupt_toggles_fail_closed_for_direct_pin_auto_and_compute_schedules() {
+        let dir = crate::storage::tests::TempDir::new("sched-corrupt-toggles");
+        fs::write(dir.path().join(crate::toggles::TOGGLES_FILE_NAME), "{corrupt").unwrap();
+        let toggles = crate::toggles::ToggleStore::new(dir.path());
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let exec = Arc::new(StubPromptExecutor::new("unexpected"));
+        let status_c = status.clone();
+        let providers_c = providers.clone();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_toggle_store(toggles)
+            .with_schedule_test_memory()
+            .with_now_fn(fixed_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || {
+                Some((status_c.clone(), providers_c.clone()))
+            }));
+
+        // 1. Direct pin fails closed when toggles.json is corrupt.
+        let mut pinned = schedule_run_for_fallback_test();
+        pinned.execution_mode = ExecutionMode::Direct;
+        pinned.provider = Some("codex".into());
+        assert_eq!(
+            dispatcher.dispatch(&pinned).unwrap_err(),
+            "scheduled_thread_provider_unavailable"
+        );
+
+        // 2. Direct auto fails closed when toggles.json is corrupt.
+        let mut auto_run = schedule_run_for_fallback_test();
+        auto_run.execution_mode = ExecutionMode::Direct;
+        auto_run.provider = None;
+        assert_eq!(
+            dispatcher.dispatch(&auto_run).unwrap_err(),
+            NO_TOOL_CAPABLE_PROVIDER
+        );
+
+        // 3. Direct compute fails closed even on non-ML prompts when toggles.json is corrupt.
+        let mut compute_run = schedule_run_for_fallback_test();
+        compute_run.execution_mode = ExecutionMode::Direct;
+        compute_run.compute = Some(ComputeContext {
+            phase: Phase::Observe,
+            ..Default::default()
+        });
+        assert_eq!(
+            dispatcher.dispatch(&compute_run).unwrap_err(),
+            NO_TOOL_CAPABLE_PROVIDER
+        );
+        assert!(exec.recorded.lock().unwrap().is_empty());
+
+        // 4. Helper-level parity: non-orchestrator fails closed; orchestrator stays exempt.
+        assert_eq!(
+            schedule_runner::admission::admit_pin(
+                &Snapshot { status: &status, providers: &providers },
+                "codex",
+                None,
+                &AutoRoutePolicy::default(),
+                None,
+                true,
+                ComputeContext::default(),
+                false,
+                None,
+                fixed_now(),
+            )
+            .unwrap_err(),
+            "scheduled_thread_provider_unavailable"
+        );
+        schedule_runner::admission::admit_pin(
+            &Snapshot { status: &status, providers: &providers },
+            "codex",
+            None,
+            &AutoRoutePolicy::default(),
+            None,
+            true,
+            ComputeContext::default(),
+            true,
+            None,
+            fixed_now(),
+        )
+        .expect("orchestrator remains exempt when toggles.json is corrupt");
+        assert!(schedule_runner::admission::auto_cli(
+            &status,
+            &providers,
+            None,
+            true,
+            None,
+            false,
+            fixed_now(),
+            &AutoRoutePolicy::default(),
+        ).is_none());
+        assert!(schedule_runner::admission::auto_cli(
+            &status,
+            &providers,
+            None,
+            true,
+            None,
+            true,
+            fixed_now(),
+            &AutoRoutePolicy::default(),
+        ).is_some());
     }
 }
 

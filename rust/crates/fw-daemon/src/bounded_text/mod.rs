@@ -155,7 +155,7 @@ fn check_host(
         admission::safe_memory(&status, &providers, (dispatcher.memory_fn)()).map_err(|_| HELD)?;
     if age > Duration::from_secs(300)
         || endpoint_is_held(&status, &providers, Some(&state), provider)
-        || !admission::scheduled_available(&status, &providers, Some(&state), provider, false)
+        || !admission::scheduled_available(&status, &providers, Some(&state), false, provider, false)
         || (endpoint == Endpoint::Local
             && memory.is_none_or(|m| !(0.0..85.0).contains(&m.used_percent)))
     {

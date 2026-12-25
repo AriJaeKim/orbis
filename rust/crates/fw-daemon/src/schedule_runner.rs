@@ -242,6 +242,7 @@ impl PromptExecutorScheduleDispatcher {
                 req.model.as_deref(),
                 &admission::schedule_policy(&req, toggle_state.as_ref()),
                 toggle_state.as_ref(),
+                toggle_unavailable,
                 run.compute.unwrap_or_default(),
                 is_orchestrator,
                 (self.memory_fn)(),

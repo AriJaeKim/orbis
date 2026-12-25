@@ -293,6 +293,7 @@ pub(super) fn admit_thread<'a>(
                         req.model.as_deref(),
                         &policy,
                         state.as_ref(),
+                        toggle_unavailable,
                         Default::default(),
                         orchestrator,
                         is_local_provider(provider)

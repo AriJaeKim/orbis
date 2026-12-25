@@ -188,6 +188,9 @@ impl PromptExecutorScheduleDispatcher {
         let toggles = self.toggles.as_ref().map(ToggleStore::load).transpose();
         let toggle_unavailable = toggles.is_err();
         let state = toggles.ok().flatten();
+        if toggle_unavailable && !is_orchestrator {
+            return Err(no_provider());
+        }
         let status = schedule_runner::admission::overlay_pacing_status(
             &status,
             state.as_ref(),
@@ -201,8 +204,8 @@ impl PromptExecutorScheduleDispatcher {
         let mut preferred = preferred.filter(|(provider, model)| {
             let admitted = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
-                provider, model.as_deref(), &policy, state.as_ref(), Default::default(),
-                is_orchestrator, memory, (self.now_fn)(),
+                provider, model.as_deref(), &policy, state.as_ref(), toggle_unavailable,
+                Default::default(), is_orchestrator, memory, (self.now_fn)(),
             ).is_ok();
             if !admitted {
                 disable_provider_in_map(&mut providers, provider);
@@ -213,7 +216,8 @@ impl PromptExecutorScheduleDispatcher {
         for _ in 0..attempts {
             let Some((provider, model)) = preferred.take().or_else(|| {
                 schedule_runner::admission::auto_cli(
-                    &status, &providers, state.as_ref(), memory, is_orchestrator, (self.now_fn)(), &policy,
+                    &status, &providers, state.as_ref(), toggle_unavailable,
+                    memory, is_orchestrator, (self.now_fn)(), &policy,
                 )
             }) else { break };
             let cloud_req = ResolvedPromptRequest {

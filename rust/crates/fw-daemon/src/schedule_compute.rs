@@ -85,6 +85,7 @@ impl PromptExecutorScheduleDispatcher {
                         &status,
                         &providers,
                         toggle_state.as_ref(),
+                        toggle_unavailable,
                         name,
                         is_orchestrator,
                     )

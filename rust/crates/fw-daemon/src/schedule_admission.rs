@@ -76,13 +76,15 @@ pub(super) fn scheduled_available(
     status: &Value,
     providers: &Value,
     toggle_state: Option<&ToggleState>,
+    toggle_unavailable: bool,
     name: &str,
     orchestrator: bool,
 ) -> bool {
-    crate::managed::load(None).is_ok_and(|policy| {
-        scheduled_allowed(name, policy.as_ref())
-            && endpoint_available(status, providers, toggle_state, name, orchestrator)
-    })
+    (!toggle_unavailable || orchestrator)
+        && crate::managed::load(None).is_ok_and(|policy| {
+            scheduled_allowed(name, policy.as_ref())
+                && endpoint_available(status, providers, toggle_state, name, orchestrator)
+        })
 }
 
 pub(crate) fn available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
@@ -199,12 +201,13 @@ pub(crate) fn admit_pin(
     model: Option<&str>,
     policy: &AutoRoutePolicy,
     toggle_state: Option<&ToggleState>,
+    toggle_unavailable: bool,
     context: ComputeContext,
     is_orchestrator: bool,
     live: Option<MemorySnapshot>,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    let pacing_status = overlay_pacing_status(snap.status, toggle_state, false);
+    let pacing_status = overlay_pacing_status(snap.status, toggle_state, toggle_unavailable);
     let status = pacing_status.as_ref().unwrap_or(snap.status);
     let memory = safe_memory(status, snap.providers, live)?;
     if model.is_some_and(is_forbidden_model) || (name == "bonsai" && is_qwen_model(model)) {
@@ -220,7 +223,14 @@ pub(crate) fn admit_pin(
     {
         return Err("ml_provider_excluded".into());
     }
-    if !scheduled_available(status, snap.providers, toggle_state, name, is_orchestrator) {
+    if !scheduled_available(
+        status,
+        snap.providers,
+        toggle_state,
+        toggle_unavailable,
+        name,
+        is_orchestrator,
+    ) {
         return Err("scheduled_thread_provider_unavailable".into());
     }
     if let Some(kind) = cloud_kind(name) {
@@ -265,16 +275,21 @@ pub(crate) fn admit_pin(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::web_host_routes) fn auto_cli(
     status: &Value,
     providers: &Value,
     toggle_state: Option<&ToggleState>,
+    toggle_unavailable: bool,
     memory: Option<MemorySnapshot>,
     is_orchestrator: bool,
     now: DateTime<Utc>,
     policy: &AutoRoutePolicy,
 ) -> Option<(String, Option<String>)> {
-    let pacing_status = overlay_pacing_status(status, toggle_state, false);
+    if toggle_unavailable && !is_orchestrator {
+        return None;
+    }
+    let pacing_status = overlay_pacing_status(status, toggle_state, toggle_unavailable);
     let status = pacing_status.as_ref().unwrap_or(status);
     let memory = safe_memory(status, providers, memory).ok()?;
     let decision = evaluate_for_tier(
@@ -290,7 +305,14 @@ pub(in crate::web_host_routes) fn auto_cli(
         },
         |kind| {
             SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind)
-                && scheduled_available(status, providers, toggle_state, kind.as_str(), is_orchestrator)
+                && scheduled_available(
+                    status,
+                    providers,
+                    toggle_state,
+                    toggle_unavailable,
+                    kind.as_str(),
+                    is_orchestrator,
+                )
         },
     );
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {

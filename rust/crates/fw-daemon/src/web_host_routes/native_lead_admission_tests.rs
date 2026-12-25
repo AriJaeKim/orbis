@@ -184,6 +184,89 @@ fn schedule_console_inherited_route_honors_toggle_hold_burn_and_corrupt_toggles(
     let corrupt_auto = admit(&json!({}), true).expect("schedule_auto reselects on corrupt toggles");
     assert_eq!(corrupt_auto.provider.as_deref(), Some("auto"));
     assert_eq!(corrupt_auto.model, None);
+
+    // 4. Corrupt toggles also fail closed on the pinned scheduled Console branch (prompt_thread_admission).
+    let now = Utc::now();
+    let as_of = now.to_rfc3339();
+    let reset = (now + chrono::Duration::hours(4)).to_rfc3339();
+    let live_status = json!({
+        "ok": true,
+        "stale": false,
+        "snapshot_at": as_of,
+        "ram_used_pct": 40.0,
+        "meters": {
+            "codex": {
+                "ok": true,
+                "as_of": as_of,
+                "five_hour": { "pct": 10.0, "resets_at": reset },
+                "weekly": { "pct": 20.0, "window_min": 10080, "resets_at": reset }
+            }
+        }
+    });
+    let live_providers = json!({
+        "codex": { "enabled": true, "available": true, "installed": true, "authenticated": true }
+    });
+    let mut pinned_cfg = WebHostConfig::new()
+        .with_prompt_threads(shared_store.clone())
+        .for_schedule();
+    pinned_cfg.task_routing_toggles = Some(toggles.clone());
+    let mut pinned_req: PromptRequest = serde_json::from_value(json!({
+        "prompt": "scheduled pinned console check",
+        "record_in_thread": true,
+        "thread_id": "chat",
+        "provider": "codex"
+    }))
+    .unwrap();
+    let Err(pinned_corrupt_err) = admit_thread(
+        &mut pinned_req,
+        Some("chat"),
+        &Snapshot {
+            status: &live_status,
+            providers: &live_providers,
+        },
+        PromptServices {
+            config: Some(&pinned_cfg),
+            auto_policy: None,
+            provider_eval: None,
+            now,
+        },
+        None,
+        None,
+    ) else {
+        panic!("pinned scheduled Console route must fail closed on corrupt toggles");
+    };
+    assert_eq!(pinned_corrupt_err.status, 503);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pinned_corrupt_err.body).unwrap()["error"]["code"],
+        "scheduled_thread_provider_unavailable"
+    );
+
+    // Orchestrator pinned turn stays exempt when toggles.json is corrupt.
+    pinned_cfg.schedule_orchestrator = true;
+    let mut orch_req: PromptRequest = serde_json::from_value(json!({
+        "prompt": "scheduled orchestrator pinned check",
+        "record_in_thread": true,
+        "thread_id": "chat",
+        "provider": "codex"
+    }))
+    .unwrap();
+    admit_thread(
+        &mut orch_req,
+        Some("chat"),
+        &Snapshot {
+            status: &live_status,
+            providers: &live_providers,
+        },
+        PromptServices {
+            config: Some(&pinned_cfg),
+            auto_policy: None,
+            provider_eval: None,
+            now,
+        },
+        None,
+        None,
+    )
+    .expect("orchestrator pinned scheduled Console route remains exempt on corrupt toggles");
 }
 
 #[test]
