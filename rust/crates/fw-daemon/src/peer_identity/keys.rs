@@ -21,10 +21,22 @@ use fw_core::peer_envelope::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fmt, io,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 use zeroize::Zeroize;
+
+static PUBLIC_VIEW_CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<HostIdentityView>>>> =
+    LazyLock::new(Mutex::default);
+
+fn cache_public_view(root: &Path, view: Option<HostIdentityView>) {
+    PUBLIC_VIEW_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(root.to_path_buf(), view);
+}
 
 const HOST_KEY_FILE: &str = "host_key.json";
 const HOST_KEY_LOCK: &str = "host_key.json.lock";
@@ -356,6 +368,7 @@ impl HostKeyStore {
             if existing.peer_id != peer_id {
                 return Err(KeyStoreError::PeerIdMismatch);
             }
+            cache_public_view(root, Some(existing.public_view()));
             return Ok(existing);
         }
         let (seed, public_key, key_id) = generate_fresh_seed()?;
@@ -369,6 +382,7 @@ impl HostKeyStore {
             staged: None,
         };
         save_locked(root, &key)?;
+        cache_public_view(root, Some(key.public_view()));
         Ok(key)
     }
 
@@ -415,7 +429,9 @@ impl HostKeyStore {
             staged_at_secs: now_secs,
         });
         save_locked(root, &current)?;
-        Ok(current.public_view())
+        let view = current.public_view();
+        cache_public_view(root, Some(view.clone()));
+        Ok(view)
     }
 
     /// Discard a pending staged rotation key so a fresh one can be staged.
@@ -436,6 +452,7 @@ impl HostKeyStore {
             return Ok(false);
         }
         save_locked(root, &current)?;
+        cache_public_view(root, Some(current.public_view()));
         Ok(true)
     }
 
@@ -466,6 +483,7 @@ impl HostKeyStore {
             staged: None,
         };
         save_locked(root, &promoted)?;
+        cache_public_view(root, Some(promoted.public_view()));
         Ok((promoted, previous_key_id))
     }
 
@@ -500,6 +518,7 @@ impl HostKeyStore {
             staged: None,
         };
         save_locked(root, &key)?;
+        cache_public_view(root, Some(key.public_view()));
         Ok((key, previous_key_id))
     }
 
@@ -510,5 +529,23 @@ impl HostKeyStore {
         }
         let _lock = storage::store_lock(&lock_path(root))?;
         Ok(load_locked(root)?.map(|k| k.public_view()))
+    }
+
+    /// Memory-cached read-only public identity view for high-frequency polling
+    /// endpoints (such as `GET /v1/peers`). Populates lazily once and stays
+    /// synchronized with in-process `HostKeyStore` mutations, avoiding sidecar
+    /// locks and seed decoding on repeat polls.
+    pub fn load_public_view_cached(root: &Path) -> Option<HostIdentityView> {
+        if let Some(cached) = PUBLIC_VIEW_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(root)
+            .cloned()
+        {
+            return cached;
+        }
+        let loaded = Self::load_public_view(root).ok()?;
+        cache_public_view(root, loaded.clone());
+        loaded
     }
 }

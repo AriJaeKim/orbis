@@ -20,7 +20,6 @@ use fw_core::peer_envelope::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     fmt, io,
     path::{Path, PathBuf},
 };
@@ -102,8 +101,9 @@ impl From<io::Error> for TrustStoreError {
 struct StoredTrustFile {
     schema_version: u8,
     peers: Vec<TrustedPeerView>,
+    /// FIFO-ordered revoked key ID tombstones (oldest first, capped at `MAX_REVOKED_KEY_TOMBSTONES`).
     #[serde(default)]
-    revoked_key_ids: BTreeSet<String>,
+    revoked_key_ids: Vec<String>,
 }
 
 fn dir_path(root: &Path) -> PathBuf {
@@ -124,7 +124,7 @@ fn load_locked(root: &Path) -> Result<StoredTrustFile, TrustStoreError> {
         return Ok(StoredTrustFile {
             schema_version: PEER_IDENTITY_SCHEMA_VERSION,
             peers: Vec::new(),
-            revoked_key_ids: BTreeSet::new(),
+            revoked_key_ids: Vec::new(),
         });
     }
     let bytes = storage::read(&path, TRUST_STORE_LIMIT_BYTES)?;
@@ -141,7 +141,7 @@ fn load_locked(root: &Path) -> Result<StoredTrustFile, TrustStoreError> {
 fn save_locked(root: &Path, mut file: StoredTrustFile) -> Result<(), TrustStoreError> {
     file.schema_version = PEER_IDENTITY_SCHEMA_VERSION;
     while file.revoked_key_ids.len() > MAX_REVOKED_KEY_TOMBSTONES {
-        file.revoked_key_ids.pop_first();
+        file.revoked_key_ids.remove(0);
     }
     let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
     if bytes.len() > TRUST_STORE_LIMIT_BYTES {
@@ -151,10 +151,12 @@ fn save_locked(root: &Path, mut file: StoredTrustFile) -> Result<(), TrustStoreE
     Ok(())
 }
 
-fn record_revoked_tombstone(tombstones: &mut BTreeSet<String>, key_id: &str) {
-    tombstones.insert(key_id.to_owned());
+fn record_revoked_tombstone(tombstones: &mut Vec<String>, key_id: &str) {
+    if !tombstones.iter().any(|id| id == key_id) {
+        tombstones.push(key_id.to_owned());
+    }
     while tombstones.len() > MAX_REVOKED_KEY_TOMBSTONES {
-        tombstones.pop_first();
+        tombstones.remove(0);
     }
 }
 
@@ -214,7 +216,7 @@ impl PeerTrustStore {
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
         let mut state = load_locked(root)?;
-        if state.revoked_key_ids.contains(&key_id) {
+        if state.revoked_key_ids.iter().any(|id| id == &key_id) {
             return Err(TrustStoreError::KeyRevoked);
         }
         if state.peers.iter().any(|p| p.peer_id == peer_id) {
@@ -294,7 +296,7 @@ impl PeerTrustStore {
         storage::ensure_dir_no_reparse(&dir_path(root))?;
         let _lock = storage::store_lock(&lock_path(root))?;
         let mut state = load_locked(root)?;
-        if state.revoked_key_ids.contains(&new_key_id) {
+        if state.revoked_key_ids.iter().any(|id| id == &new_key_id) {
             return Err(TrustStoreError::KeyRevoked);
         }
         if key_exists_anywhere(&state.peers, &new_key_id, &new_pk_hex) {
@@ -463,5 +465,31 @@ impl PeerTrustStore {
             schema_version: PEER_IDENTITY_SCHEMA_VERSION,
             peers: state.peers,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_trust_tombstone_eviction_is_fifo_not_lexical() {
+        let mut tombstones = Vec::new();
+        let oldest = "ffff000000000000".to_owned();
+        record_revoked_tombstone(&mut tombstones, &oldest);
+        for i in 1..MAX_REVOKED_KEY_TOMBSTONES {
+            record_revoked_tombstone(&mut tombstones, &format!("aaaa{i:012x}"));
+        }
+        assert_eq!(tombstones.len(), MAX_REVOKED_KEY_TOMBSTONES);
+        assert_eq!(tombstones[0], oldest);
+
+        // Inserting a newly revoked key with a lexically tiny ID must evict `oldest`,
+        // not drop the newly inserted low-ID entry.
+        let newest_low = "0000000000000001";
+        record_revoked_tombstone(&mut tombstones, newest_low);
+        assert_eq!(tombstones.len(), MAX_REVOKED_KEY_TOMBSTONES);
+        assert!(!tombstones.iter().any(|id| id == &oldest));
+        assert!(tombstones.iter().any(|id| id == newest_low));
+        assert_eq!(tombstones.last().map(String::as_str), Some(newest_low));
     }
 }

@@ -479,7 +479,7 @@ pub(super) fn respond(
         let mut peers = b.views();
         let config_sync = b.config_sync_view(&mut peers);
         let peer_identity = toggles
-            .and_then(|store| crate::peer_identity::keys::HostKeyStore::load_public_view(store.state_dir()).ok().flatten());
+            .and_then(|store| crate::peer_identity::keys::HostKeyStore::load_public_view_cached(store.state_dir()));
         return json_response(200, &json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,
             "peer_identity":peer_identity,
             "t3":live.and_then(|l| crate::t3_handoff::view(l, b.linked()))}));
@@ -641,4 +641,31 @@ fn inbound_peers_require_known_machine_and_apply_service_overrides() {
     assert!(!machine_allowed(&sharing, ip, &nodes, &[], false));
     sharing.peers.entry("worker".into()).or_default().services = Some(true);
     assert!(machine_allowed(&sharing, ip, &nodes, &[], false));
+}
+
+#[test]
+fn peer_identity_get_peers_view_is_public_only_and_handles_absent_and_present() {
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).expect("random suffix");
+    let dir = std::env::temp_dir().join(format!("orbis-http-peers-id-{}", hex::encode(suffix)));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Absent key returns None cleanly (serialized as null) without creating a key file.
+    let absent = crate::peer_identity::keys::HostKeyStore::load_public_view_cached(&dir);
+    assert!(absent.is_none());
+    assert!(!dir.join("peer_identity").join("host_key.json").exists());
+
+    // After creating a host key, the cached public view updates immediately and never leaks seeds.
+    let created = crate::peer_identity::keys::HostKeyStore::load_or_create(&dir, "ariels-pc", 1_760_000_000)
+        .expect("create host key");
+    let present = crate::peer_identity::keys::HostKeyStore::load_public_view_cached(&dir)
+        .expect("cached view present");
+    assert_eq!(present.peer_id, "ariels-pc");
+    assert_eq!(present.active_key_id, created.key_id());
+    let payload = json!({"schema_version": SCHEMA_VERSION, "peer_identity": present}).to_string();
+    assert!(payload.contains(&present.public_key_hex));
+    assert!(!payload.contains("seed"));
+    assert!(!payload.contains("private"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
