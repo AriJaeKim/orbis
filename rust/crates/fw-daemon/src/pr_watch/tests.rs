@@ -457,3 +457,69 @@ fn read_tail_keeps_only_the_last_bytes() {
     let small = read_tail(&b"hello"[..], 1024).unwrap();
     assert_eq!(small, GhText { text: "hello".into(), truncated: false });
 }
+
+#[test]
+fn pr_watcher_drafts_ci_repair_and_plans_builds_merge_train() {
+    use crate::merge_train::test_repo::{TempDir, commit_branch_change, init_base_repo};
+    use fw_contract::merge_train::{TrainBuildStatus, TrainSlice};
+    use fw_core::slot_refill::ProviderGateDecision;
+
+    let gh = Arc::new(FakeGh::default());
+    let sha = "a".repeat(40);
+    gh.push_view(URL, Ok(view("OPEN", &sha, failing(), "")));
+    let (watcher, _) = watcher(gh);
+    let id = watcher.watch(URL, None, now()).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let draft = watcher
+        .ci_heal_draft_repair(
+            &id,
+            "error: clippy::needless_return",
+            "rust-clippy",
+            ProviderGateDecision::Allow,
+            now(),
+        )
+        .unwrap();
+    assert!(draft.is_drafted(), "expected repair draft: {draft:?}");
+
+    let repo = TempDir::new().unwrap();
+    let base = init_base_repo(repo.path());
+    let s1 = commit_branch_change(repo.path(), &base, "pr-1", "x.txt", "ok\n");
+    let s2 = commit_branch_change(repo.path(), &base, "pr-2", "y.txt", "bad\n");
+    let candidates = vec![
+        TrainSlice {
+            pr_number: 1,
+            pr_url: "https://github.com/example/orbis/pull/1".into(),
+            head_sha: s1,
+            title: "clean".into(),
+            priority: 1,
+        },
+        TrainSlice {
+            pr_number: 2,
+            pr_url: "https://github.com/example/orbis/pull/2".into(),
+            head_sha: s2,
+            title: "bad".into(),
+            priority: 2,
+        },
+    ];
+    let plan = watcher
+        .plan_merge_train(repo.path(), &base, &candidates)
+        .unwrap();
+    assert_eq!(plan.ordered_slices.len(), 2);
+    let outcome = watcher
+        .build_merge_train(repo.path(), &plan, |_commit, slices| {
+            if slices.iter().any(|s| s.pr_number == 2) {
+                Err("pr 2 failed".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(outcome.status, TrainBuildStatus::Passed);
+    assert_eq!(outcome.included_slices.len(), 1);
+    assert_eq!(outcome.included_slices[0].pr_number, 1);
+    assert_eq!(outcome.dropped_slices.len(), 1);
+    assert_eq!(outcome.dropped_slices[0].slice.pr_number, 2);
+}

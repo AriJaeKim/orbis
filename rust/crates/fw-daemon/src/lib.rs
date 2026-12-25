@@ -75,6 +75,7 @@ mod rag_admin;
 pub mod live_stream_coalescer;
 mod local_llm;
 mod mcp_manager;
+pub mod merge_train;
 mod meters;
 pub mod model_catalog_routes;
 pub mod model_drift;

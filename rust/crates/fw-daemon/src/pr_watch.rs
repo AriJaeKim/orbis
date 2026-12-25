@@ -22,11 +22,15 @@ pub use model::{
     diff, parse_pr_url, run_id_from_url, snapshot_from_view,
 };
 
-use crate::ci_heal::{self, BudgetStore};
+use crate::ci_heal::{
+    self, BudgetStore, RepairDraftOutcome, RepairGateContext, RepairRequest,
+};
+use crate::merge_train::{self, MergeTrainError, SystemGitMergeTree};
 use crate::pr_links::{self, PrLink};
 use crate::wake_inbox::{KIND_PR_UPDATE, WakeInbox};
 use chrono::{DateTime, Utc};
-use fw_core::storage::VerifiedDir;
+use fw_contract::merge_train::{MergeTrainPlan, TrainBuildOutcome, TrainSlice};
+use fw_core::{slot_refill::ProviderGateDecision, storage::VerifiedDir};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -549,6 +553,82 @@ impl PrWatcher {
         &self.ci_heal_budget
     }
 
+    /// Draft a bounded, fixed-vocabulary CI repair task packet for a watched PR after
+    /// checking ESTOP, provider pacing, the 30-PR open cap, and the per-PR repair budget.
+    pub fn ci_heal_draft_repair(
+        &self,
+        id: &str,
+        raw_log: &str,
+        job_name: &str,
+        pacing: ProviderGateDecision,
+        now: DateTime<Utc>,
+    ) -> Result<RepairDraftOutcome, PrWatchError> {
+        let live = self.snapshot()?;
+        let watch = live
+            .watches
+            .iter()
+            .find(|w| w.id == id)
+            .ok_or(PrWatchError::new(404, "not_found"))?;
+        let head_sha = watch
+            .snapshot
+            .as_ref()
+            .map(|s| s.head_sha.as_str())
+            .filter(|sha| !sha.is_empty())
+            .ok_or(PrWatchError::new(409, "missing_head_sha"))?;
+        let open_prs: std::collections::HashSet<_> =
+            live.watches.iter().map(|w| w.pr.url()).collect();
+        let toggle_state = self.toggles.as_ref().and_then(|s| s.load().ok());
+        let state_dir = self.lock_path.as_deref().and_then(Path::parent);
+        let gates = RepairGateContext::from_runtime(
+            state_dir,
+            pacing,
+            Some(open_prs.len()),
+            toggle_state.as_ref(),
+        );
+        let classification = ci_heal::classify_log(raw_log);
+        let pr_url = watch.pr.url();
+        let req = RepairRequest {
+            pr_url: &pr_url,
+            pr_number: watch.pr.number,
+            head_sha,
+            job_name,
+        };
+        Ok(ci_heal::draft_repair_packet(
+            &req,
+            &classification,
+            &gates,
+            &self.ci_heal_budget,
+            now,
+        ))
+    }
+
+    /// Plan a conflict-free ordered rollup merge train against `base_sha` without mutating
+    /// any working checkout.
+    pub fn plan_merge_train(
+        &self,
+        repo_path: &Path,
+        base_sha: &str,
+        candidates: &[TrainSlice],
+    ) -> Result<MergeTrainPlan, PrWatchError> {
+        let git = SystemGitMergeTree::default();
+        merge_train::plan_train(repo_path, base_sha, candidates, &git).map_err(map_train_err)
+    }
+
+    /// Build a candidate rollup commit/tree for `plan`, bisecting and dropping any slice
+    /// that fails `check` until the remaining slices pass or none remain.
+    pub fn build_merge_train<F>(
+        &self,
+        repo_path: &Path,
+        plan: &MergeTrainPlan,
+        check: F,
+    ) -> Result<TrainBuildOutcome, PrWatchError>
+    where
+        F: FnMut(&str, &[TrainSlice]) -> Result<(), String>,
+    {
+        let git = SystemGitMergeTree::default();
+        merge_train::build_rollup(repo_path, plan, &git, check).map_err(map_train_err)
+    }
+
     /// Poll up to [`MAX_POLLS_PER_TICK`] watches (least recently polled first), push one
     /// `pr_update` wake per transition, and drop merged or closed PRs. `gh` runs outside
     /// the watch lock so HTTP requests never wait on it.
@@ -659,6 +739,15 @@ impl PrWatcher {
                 drop(slot);
             })
             .is_ok()
+    }
+}
+
+fn map_train_err(err: MergeTrainError) -> PrWatchError {
+    match err {
+        MergeTrainError::InvalidInput(_) => PrWatchError::new(400, "invalid_merge_train_input"),
+        MergeTrainError::GitUnavailable => PrWatchError::new(503, "git_unavailable"),
+        MergeTrainError::GitTimedOut => PrWatchError::new(504, "git_timeout"),
+        MergeTrainError::GitFailed(_) => PrWatchError::new(502, "git_failed"),
     }
 }
 

@@ -13,6 +13,7 @@
 
 pub mod budget;
 pub mod classify;
+pub mod repair;
 
 pub use budget::{
     ActiveAttempt, AttemptKind, BudgetDecision, BudgetError, BudgetLimits, BudgetStore,
@@ -22,4 +23,8 @@ pub use budget::{
 pub use classify::{
     Classification, FailureClass, RecommendedAction, SanitizedLog, classify_log,
     sanitize_untrusted_log,
+};
+pub use repair::{
+    MAX_OPEN_PRS_CAP, RepairDenialReason, RepairDraftOutcome, RepairGateContext,
+    RepairPolicyViolation, RepairRequest, draft_repair_packet, validate_repair_diff,
 };
