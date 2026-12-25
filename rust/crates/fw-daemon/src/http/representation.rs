@@ -107,6 +107,7 @@ pub(super) fn representation_for(
         | Resource::TelemetryResources
         | Resource::Peers
         | Resource::DelegationBalance
+        | Resource::SlotRefillPools
         | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus
         | Resource::Doctor
@@ -127,6 +128,7 @@ pub(super) fn representation_for(
         | Resource::Experiments(_)
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
         | Resource::ReviewProcess(_)
         | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
 
@@ -162,7 +164,7 @@ pub(super) fn representation_for(
         | Resource::WorktreeDiff(_)
         | Resource::Reviews
         | Resource::Review(_)
-        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
+        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests
         | Resource::FeatureRequest(_)
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
@@ -170,12 +172,14 @@ pub(super) fn representation_for(
         | Resource::DispatchLedger
         | Resource::SafeConsoleCheck
         | Resource::FleetPeers
+        | Resource::Estop
         | Resource::WakeStatus
         | Resource::WakePoll
         | Resource::WakeDelivery
         | Resource::WakeInbox
         | Resource::Messages
         | Resource::MessageAck(_)
+        | Resource::Deliveries(_)
         | Resource::PrWatches
         | Resource::PrWatchSettings
         | Resource::PrWatchCreate
@@ -188,7 +192,14 @@ pub(super) fn representation_for(
         | Resource::Schedules
         | Resource::Schedule(_)
         | Resource::ScheduleRun(_)
+        | Resource::ScheduleNotepad(_)
+        | Resource::ScheduleIncidents
+        | Resource::ScheduleIncident(_)
         | Resource::ScheduleArtifact(..)
+        | Resource::ScheduleBlueprints
+        | Resource::ScheduleBlueprint(_)
+        | Resource::ScheduleBlueprintInstantiate(_)
+        | Resource::PromptBudget
         | Resource::HarnessPrompt
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback
@@ -207,6 +218,7 @@ pub(super) fn representation_for(
         | Resource::HooksToggle
         | Resource::HooksConfig
         | Resource::HooksCustom
+        | Resource::HooksWriteScan
         | Resource::EfficiencyStatus
         | Resource::EfficiencyApply
         | Resource::EfficiencyRollback
@@ -275,6 +287,7 @@ pub(super) fn representation_for(
         | Resource::UpdaterCheck
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_)
         | Resource::HookTimers
         | Resource::HookTimer(_)
         | Resource::HookTimerRun(_)

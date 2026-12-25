@@ -17,6 +17,7 @@ export type Delegate = {
   error?: string | null;
   execution_role?: ExecutionRole;
   exit_code?: number | null;
+  host_name?: string | null;
   id: string;
   model: string;
   parent_run_id?: string | null;
@@ -28,10 +29,13 @@ export type Delegate = {
   result_receipt?: ResultReceipt | null;
   root_task_id?: string | null;
   seat_id?: string | null;
+  started_at?: string | null;
   state: string;
   summary?: string | null;
+  summary_truncated?: boolean | null;
   target_node?: string | null;
   task_packet?: TaskPacket | null;
+  title?: string | null;
   transcript?: string | null;
   truncated?: boolean | null;
   updated_at: string;
@@ -58,6 +62,7 @@ export type DelegateRequest = {
   id?: string | null;
   isolation?: string | null;
   model?: string | null;
+  output_schema?: unknown;
   parent_run_id?: string | null;
   parent_thread_id: string;
   permission_mode?: PermissionMode;
@@ -99,7 +104,10 @@ export type DelegateRouting = {
 };
 export type DelegatesResponse = {
   delegates: Array<Delegate>;
+  has_more?: boolean | null;
+  next_cursor?: string | null;
   schema_version: number;
+  total?: number | null;
 };
 export type DispatchTaskKind = "review" | "blind_review" | "implementation" | "fix" | "mechanical" | "research" | "verification";
 export type ExecutionRole = "orchestrator" | "worker";

@@ -1,7 +1,7 @@
 use crate::storage::{regular_exists_no_follow, verify_parent_no_reparse};
 use std::path::{Path, PathBuf};
 
-pub(super) fn default_runtime_fw_dir() -> Option<PathBuf> {
+pub(crate) fn default_runtime_fw_dir() -> Option<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home).join(".fleet-watch"))
@@ -39,7 +39,7 @@ pub(super) fn default_skills_dirs(skill_dir: &Path) -> Vec<PathBuf> {
     default_skills_dirs_from_home(home.as_deref(), skill_dir)
 }
 
-pub(super) fn detect_local_rag_index(
+pub(crate) fn detect_local_rag_index(
     fw_dir: Option<&Path>,
     daemon_dir: &Path,
     skill_dir: &Path,

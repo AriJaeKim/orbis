@@ -1,12 +1,15 @@
 // node --expose-gc tools/bench_webview.cjs <base-sha>
 // Offline JSDOM measurements. No live requests or browser paint estimates.
+// indexBytes: web/index.html alone. bytes: that page, its bundles as served (including the ones
+// loaded on demand) and the two other files below. The gzip sizes compress each file separately.
 const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const { gzipSync } = require("node:zlib");
 const vm = require("node:vm");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
-const paths = ["web/index.html", "web/assets/orch_thinking_pipeline.js",
-  "web/assets/styles/theme-surface-parity-20261211-b.css"];
+const { bundle, dashboardPage } = require("../tests/support/web_page.cjs");
+const paths = ["assets/orch_thinking_pipeline.js",
+  "assets/styles/theme-surface-parity-20261211-b.css"];
 const base = process.argv[2];
 if (!/^[0-9a-f]{40}$/.test(base) || !global.gc) throw Error("Use --expose-gc and a full base SHA");
 
@@ -47,9 +50,12 @@ async function hiddenLanes(html) {
 }
 
 async function measure(revision) {
-  const files = paths.map(path => revision ? execFileSync("git", ["show", revision + ":" + path],
-    { maxBuffer: 8 * 1024 * 1024 }) : readFileSync(path));
-  const html = files[0].toString();
+  const read = path => revision ? execFileSync("git", ["show", revision + ":web/" + path],
+    { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }) : readFileSync("web/" + path, "utf8");
+  const index = read("index.html");
+  const bundles = [...index.matchAll(/ (?:src|href)="\/assets\/bundles\/([^"]+)"/g)].map(m => m[1]);
+  const files = [index, ...paths.map(read), ...bundles.map(name => bundle(name, read))];
+  const html = dashboardPage(read);
   const dom = new JSDOM('<div id="fwSidebarWorkersPane" hidden><div id="list"></div></div><div id="timeline"></div>');
   const { document } = dom.window;
   const list = document.getElementById("list"), timeline = document.getElementById("timeline");
@@ -112,9 +118,11 @@ async function measure(revision) {
   ctx.processDelegateTransitions({ loaded: false, subs: [] });
   const keptAcrossPartial = tracked.has("ongoing");
   dom.window.close();
-  const bytes = files.reduce((n, f) => n + f.length, 0);
-  const gzipBytes = files.reduce((n, f) => n + gzipSync(f, { level: 6 }).length, 0);
-  return { revision: revision || "working tree", bytes, gzipBytes, hiddenWorkerElements, replaced,
+  const gzipSize = text => gzipSync(text, { level: 6 }).length;
+  const bytes = files.reduce((n, f) => n + Buffer.byteLength(f), 0);
+  const gzipBytes = files.reduce((n, f) => n + gzipSize(f), 0);
+  return { revision: revision || "working tree", indexBytes: Buffer.byteLength(index),
+    indexGzipBytes: gzipSize(index), bytes, gzipBytes, hiddenWorkerElements, replaced,
     medianMs: +samples[12].toFixed(3), retainedIds, heapDelta, missingTerminalIds, keptAcrossPartial,
     hiddenLanes: await hiddenLanes(html) };
 }

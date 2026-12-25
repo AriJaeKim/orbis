@@ -173,6 +173,9 @@ pub fn ingest_provider_models(
     now: DateTime<Utc>,
 ) -> Result<ProviderIngestReport, ProviderIngestError> {
     validate_custom_provider_id(&req.provider_id)?;
+    if crate::estop::active(store.state_dir()) {
+        return Err(ProviderIngestError::EstopActive);
+    }
 
     let (cap, provided_models) = match (req.sample_models, req.model_ids) {
         (Some(SampleModelsSpec::Models(_)), Some(_)) => {
@@ -221,6 +224,7 @@ pub fn ingest_provider_models(
     let secret = record
         .api_key_env
         .as_deref()
+        .filter(|env_name| validate_api_key_env(env_name).is_ok())
         .and_then(|env_name| secrets.lookup(env_name));
 
     let (model_source, hints, discovered_count, skipped_denied_count) =

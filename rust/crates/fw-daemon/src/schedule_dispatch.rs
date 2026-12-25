@@ -1,6 +1,9 @@
 use super::*;
 use crate::schedules::{DueScheduleRun, ExecutionMode};
 
+#[path = "schedule_blueprint_routes.rs"]
+mod blueprint_routes;
+
 pub(super) fn respond_schedules(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -101,6 +104,12 @@ pub(super) fn respond_schedules(
             ),
             Err(err) => map_schedule_error(err),
         },
+        (Resource::ScheduleNotepad(id), _) => {
+            schedule_notepad_routes::respond_schedule_notepad(id, head, service.store(), now_ms)
+        }
+        (Resource::ScheduleIncidents | Resource::ScheduleIncident(_), _) => {
+            schedule_incident_routes::respond_schedule_incidents(res, head, service.store(), now_ms)
+        }
         (Resource::ScheduleRun(id), "POST") => {
             if let Err(r) = require_empty_run_body(head.body) {
                 return r;
@@ -124,6 +133,12 @@ pub(super) fn respond_schedules(
                 Err(err) => map_schedule_error(err),
             }
         }
+        (
+            Resource::ScheduleBlueprints
+            | Resource::ScheduleBlueprint(_)
+            | Resource::ScheduleBlueprintInstantiate(_),
+            _,
+        ) => blueprint_routes::respond(res, head, service, now_ms),
         _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
     }
 }
@@ -205,7 +220,7 @@ fn failure(response: Response) -> String {
     let error = &body["error"];
     let code = error["code"].as_str().unwrap_or("request failed");
     let mut summary = format!("schedule dispatch HTTP {}: {code}", response.status);
-    if matches!((response.status, code), (502, "prompt_backend_error") | (503, "quota_exhausted") | (504, "prompt_timeout"))
+    if matches!((response.status, code), (502, "prompt_backend_error") | (503, "quota_exhausted" | "provider_outage") | (504, "prompt_timeout"))
         && let Some(exit) = crate::web_host_routes::CliExit::from_error(error)
     {
         return format!("{summary} {}", exit.summary());

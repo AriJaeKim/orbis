@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const SCRIPT = "thread_mailbox_panel.js";
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const generatedRoutes = fs.readFileSync("web/assets/generated/v1-routes.js", "utf8");
 
 function makeNode(tag, text) {
@@ -103,7 +103,7 @@ function defaultDirectory(path, opts = {}) {
     {id: "opus-review", title: "Opus Review", provider: "claude", model: "claude-opus-5-5"},
   ]};
   if (path === "/v1/integrations/t3/threads") return {threads: [{id: "mcp:launch:1", title: "Neon T3", model: "gemini-4-neon"}]};
-  if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+  if (path === "/v1/delegates?limit=200") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
   if (path.endsWith("/profile")) return profRes(path, opts.senderMlExcluded ?? false);
   return null;
 }

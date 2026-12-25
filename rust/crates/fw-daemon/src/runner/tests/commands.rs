@@ -148,6 +148,7 @@ fn permission_mode_ceiling_clamps_every_request_to_parent() {
                 worktree: None,
                 permission_mode: Some(PermissionMode::FullAccess),
                 parent_permission_ceiling: Some(PermissionMode::FullAccess),
+                output_schema: None,
             },
             now,
         )
@@ -383,6 +384,7 @@ fn unverified_providers_fail_before_delegate_persistence() {
                     worktree: None,
                     permission_mode: Some(PermissionMode::FullAccess),
                     parent_permission_ceiling: Some(PermissionMode::FullAccess),
+                    output_schema: None,
                 },
                 now,
             )
@@ -409,6 +411,7 @@ fn unverified_providers_fail_before_delegate_persistence() {
                 worktree: None,
                 permission_mode: Some(PermissionMode::Auto),
                 parent_permission_ceiling: None,
+                output_schema: None,
             },
             now,
         )

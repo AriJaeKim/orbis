@@ -100,10 +100,11 @@ pub(crate) fn assignment(row: &Value) -> Result<Vec<String>, &'static str> {
             }
         }
     }
+    if let Some(raw) = row["target"].get("provider") {
+        canonical(raw.as_str().ok_or("invalid_project_provider")?)?;
+    }
     if ids.is_empty()
-        && let Some(raw) = row["target"]
-            .get("provider")
-            .or_else(|| row.get("default_provider"))
+        && let Some(raw) = row.get("default_provider")
     {
         ids.push(canonical(raw.as_str().ok_or("invalid_project_provider")?)?);
     }
@@ -112,6 +113,22 @@ pub(crate) fn assignment(row: &Value) -> Result<Vec<String>, &'static str> {
             return Err("invalid_project_provider");
         }
         ids.clear();
+    }
+    Ok(ids)
+}
+
+/// Interactive lead turns honor an omitted `providers` list by using `target.provider`
+/// (when concrete) as the lead chat's selector; non-lead, delegate, and scheduled worker
+/// turns use [`assignment`] so `target.provider` does not lock them out of Auto failover.
+pub(crate) fn lead_assignment(row: &Value) -> Result<Vec<String>, &'static str> {
+    let mut ids = assignment(row)?;
+    if ids.is_empty()
+        && let Some(raw) = row["target"].get("provider")
+    {
+        let id = canonical(raw.as_str().ok_or("invalid_project_provider")?)?;
+        if id != "auto" {
+            ids.push(id);
+        }
     }
     Ok(ids)
 }
@@ -196,7 +213,7 @@ mod tests {
         let store = ThreadStore::open(&dir).unwrap();
         std::fs::write(
             dir.join("projects.json"),
-            br#"[{"id":"p","target":{"provider":"Claude"}}]"#,
+            br#"[{"id":"p","providers":["Claude"]}]"#,
         )
         .unwrap();
         let ids = store.project_assignment(Some("p")).unwrap().unwrap();
@@ -205,6 +222,30 @@ mod tests {
             select(&ids, None, |p| p == "codex"),
             Err("project_provider_unavailable")
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn target_provider_without_providers_does_not_lock_worker_assignment() {
+        let dir = crate::storage::tests::temp_root("project-target-open");
+        let store = ThreadStore::open(&dir).unwrap();
+        let row = json!({"id":"p","target":{"provider":"Claude","model":"claude-sonnet-5-5"}});
+        std::fs::write(dir.join("projects.json"), json!([row]).to_string()).unwrap();
+        let ids = store.project_assignment(Some("p")).unwrap().unwrap();
+        assert!(ids.is_empty(), "target.provider alone must not lock workers: {ids:?}");
+        assert!(permits(&ids, "codex"));
+        assert!(permits(&ids, "gemini"));
+        assert_eq!(select(&ids, None, |p| p == "codex").as_deref(), Ok("auto"));
+        assert_eq!(lead_assignment(&row).as_deref(), Ok(&["claude".to_owned()][..]));
+        assert_eq!(
+            lead_assignment(&json!({"target":{"provider":"Auto"}})).as_deref(),
+            Ok(&[][..])
+        );
+        for bad in [
+            json!({"target":{"provider":"../bad"}}),
+            json!({"target":{"provider":42}}),
+        ] {
+            assert_eq!(assignment(&bad), Err("invalid_project_provider"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
-const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 const script = html.match(/<script id="fwParallelLanesScript">([\s\S]*?)<\/script>/)[1];
 const [loader, routesPath] = script.match(/import\("([^"]+)"\)/);
 const routes = await import(new URL(routesPath.replace(/^\//, ""), new URL("../web/", import.meta.url)));
@@ -46,7 +46,7 @@ test("renders active lanes, worktree count and headroom, and cancels running lan
   const { ids } = mount(async (url, init) => {
     calls.push([url, init?.method]);
     if (url.endsWith("/cancel") && init?.method === "POST") return json({});
-    if (url === "/v1/delegates") {
+    if (url === "/v1/delegates?limit=200") {
       return json({ delegates: [
         { id: "lane-1", provider: "claude", model: "claude-sonnet-5-5", state: "running", worktree: "C:/wt/feat-a" },
         { id: "lane-2", provider: "codex", model: "gpt-6.2-sol", state: "completed", worktree: "C:/wt/feat-b" },
@@ -101,7 +101,7 @@ test("surfaces registered vs active worktree counts and never turns unknown into
     const window = { liveData: { worktrees: liveWt }, fwNormalizeWorktrees: norm };
     vm.runInNewContext(script.replace(loader, "Promise.resolve(routes)"), {
       document: { getElementById: id => ids[id] ?? null, createElement: element, hidden: false },
-      fetch: async url => url === "/v1/worktrees" ? wtReply : url === "/v1/delegates" ? json({ delegates: [] }) : { ok: false, status: 503 },
+      fetch: async url => url === "/v1/worktrees" ? wtReply : url === "/v1/delegates?limit=200" ? json({ delegates: [] }) : { ok: false, status: 503 },
       window, routes, fwVisibleInterval: () => 0, encodeURIComponent, String, Array, Promise,
     });
     return ids;
@@ -127,7 +127,7 @@ test("obsolete no-checkout refill failures never displace active or useful recen
     { id: "refill-BL-0004", state: "failed", worktree: "/wt/docs" },
     { id: "manual", state: "failed" },
   ];
-  const { ids } = mount(async url => json(url === "/v1/delegates" ? { delegates } : {}));
+  const { ids } = mount(async url => json(url === "/v1/delegates?limit=200" ? { delegates } : {}));
   await idle();
   assert.equal(ids.parallelLanesSummary.textContent, "1 active \u00b7 3 recent");
   const titles = [];
@@ -139,7 +139,7 @@ test("obsolete no-checkout refill failures never displace active or useful recen
 
 test("renders dynamic effective_max_heavy_jobs alongside configured base", async () => {
   const { ids } = mount(async url => {
-    if (url === "/v1/delegates") return json({ delegates: [] });
+    if (url === "/v1/delegates?limit=200") return json({ delegates: [] });
     if (url === "/v1/worktrees") return json({ worktrees: [] });
     if (url === "/v1/delegation/balance") {
       return json({

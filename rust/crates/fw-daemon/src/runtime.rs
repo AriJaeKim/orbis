@@ -1,12 +1,18 @@
 //! Daemon entry points and runtime configuration.
 
+pub mod admission;
 pub(crate) mod coach;
 mod config;
 mod daemon_loop;
 mod delegate_runner;
+pub(crate) mod drain;
+mod idle_census;
 mod options;
 pub(crate) mod paths;
 mod phone_pwa;
+pub(crate) mod interrupt;
+pub(crate) mod restart;
+mod shutdown;
 mod signals;
 mod status;
 mod web_host;
@@ -23,6 +29,7 @@ pub use config::{
 pub use delegate_runner::{DELEGATE_RUNNER_CONFIG_KEY, DelegateRunnerConfig};
 pub use options::{Options, RunOverrides};
 pub use phone_pwa::{PHONE_PWA_CONFIG_KEY, PhonePwaRuntimeConfig};
+pub use restart::RelaunchPlan;
 pub use signals::{install_signals, request_shutdown};
 pub(crate) use status::{clear_cloud_aliases, load_live_status, overlay_persisted_pacing_modes};
 pub use web_host::{
@@ -49,6 +56,11 @@ use std::{
 /// from a crash loop. Success stays 0 and every error stays 1.
 pub const EXIT_ALREADY_RUNNING: u8 = 75;
 
+/// Process exit code of `--run` after a requested restart. It is a failure code so that
+/// a supervisor which restarts on failure also brings the daemon back, and it differs from
+/// [`EXIT_ALREADY_RUNNING`] so that a watchdog can tell the two apart.
+pub const EXIT_RESTART_REQUESTED: u8 = 76;
+
 /// How a daemon run ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -58,6 +70,8 @@ pub enum RunOutcome {
     /// Another live process holds `daemon.lock`. The OS releases the lock when its
     /// holder exits, so a held lock always means a live owner.
     AlreadyRunning,
+    /// The running work drained, and the relaunch helper starts the replacement.
+    RestartRequested,
 }
 impl RunOutcome {
     /// The process exit code for this outcome.
@@ -65,6 +79,7 @@ impl RunOutcome {
         match self {
             Self::Finished => 0,
             Self::AlreadyRunning => EXIT_ALREADY_RUNNING,
+            Self::RestartRequested => EXIT_RESTART_REQUESTED,
         }
     }
 }
@@ -95,9 +110,10 @@ pub fn run_configured(
 ) -> io::Result<RunOutcome> {
     let options = Options::for_run(dir, &args)?;
     let _skill_scope = bind_skill_state(dir, options.demo_mode)?;
-    if !options.demo_mode && let Some(home) = std::env::home_dir() {
-        crate::t3_provider::sweep_stale(&home);
-    }
+    // Held for the whole run; the first sweep starts at once.
+    let _home_sweep = std::env::home_dir()
+        .filter(|_| !options.demo_mode)
+        .map(|home| crate::t3_provider::sweep_periodically(home, crate::t3_provider::SWEEP_EVERY));
     let runner = if options.http.enabled && !options.demo_mode {
         options.delegate_runner.build_runner()?
     } else {

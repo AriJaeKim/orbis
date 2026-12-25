@@ -268,6 +268,52 @@ fn failover_same_due_run_is_dispatched_once_across_transfer() {
     assert_eq!(dispatcher.call_count(), 4);
 }
 
+/// The new owner claims the same due rows from its own copy of the store. The
+/// fence refuses them, and that refusal must not book a retry under a new stamp.
+#[test]
+fn failover_fenced_due_run_is_never_retried() {
+    let now = rfc3339_ms("2027-01-04T12:00:00Z");
+    let retry_delay_ms = crate::schedules::retry_ladder::RETRY_DELAYS_SECS[0] * 1_000;
+    let hourly = interval_req("hourly", 3600);
+    let mut once = interval_req("once", 3600);
+    once.max_iterations = Some(1);
+    for (request, status) in [(hourly, ScheduleStatus::Active), (once, ScheduleStatus::Completed)] {
+        let (a, b) = crate::failover_leases::tests::pair();
+        let dispatcher = GuardDispatcher::ok();
+        let paths = [(); 2].map(|()| {
+            let dir = temp_test_dir("schedule-failover");
+            fs::create_dir_all(&dir).unwrap();
+            dir.join(SCHEDULES_FILE_NAME)
+        });
+        let open = |path: &PathBuf, balancer: &Arc<_>| {
+            let store = ScheduleStore::open(path).unwrap();
+            let service = ScheduleService::new(store, Box::new(Arc::clone(&dispatcher)));
+            assert!(service.failover.set(Arc::clone(balancer)).is_ok());
+            service
+        };
+        let first = open(&paths[0], &a);
+        let id = first.store().create(request, now - 3_600_000).unwrap().id;
+        fs::copy(&paths[0], &paths[1]).unwrap();
+        let second = open(&paths[1], &b);
+
+        assert_eq!(first.tick(now).succeeded, 1);
+        crate::failover_leases::tests::transfer(&a, &b);
+        assert_eq!(second.tick(now).failed, 1);
+        let record = second.store().get(&id).unwrap().unwrap();
+        assert_eq!(record.last_outcome.as_deref(), Some("error: lease_fenced"));
+        assert_eq!(record.retry, None);
+        assert_eq!(record.status, status);
+        if status == ScheduleStatus::Active {
+            assert_eq!(record.next_run_at_ms, Some(now + 3_600_000), "normal cadence");
+        }
+        assert_eq!(
+            second.tick(now + retry_delay_ms),
+            ScheduleTickReport::default()
+        );
+        assert_eq!(dispatcher.call_count(), 1);
+    }
+}
+
 #[test]
 fn uncapped_service_still_dispatches_every_due_schedule_in_one_tick() {
     let dispatcher = GuardDispatcher::ok();

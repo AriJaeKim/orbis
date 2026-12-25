@@ -7,7 +7,7 @@ const { describe, it } = require("node:test");
 
 const ROOT = path.resolve(__dirname, "..");
 const mcpPanel = require(path.join(ROOT, "web", "assets", "mcp_servers_panel.js"));
-const HTML = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+const HTML = require("./support/web_page.cjs").dashboardPage();
 const ROUTES = {
   getMcp: "/v1/mcp",
   postMcpServers: "/v1/mcp/servers",

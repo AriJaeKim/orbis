@@ -531,6 +531,11 @@ async fn daemon_list_delegates() -> Result<serde_json::Value, daemon_client::Dae
 }
 
 #[tauri::command]
+async fn daemon_list_delegate_directory(limit: u16) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::list_delegate_directory(api, limit)).await
+}
+
+#[tauri::command]
 async fn daemon_create_delegate(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::create_delegate(api, &payload)).await
 }
@@ -640,6 +645,18 @@ async fn daemon_get_fleet_peers() -> Result<serde_json::Value, daemon_client::Da
 }
 
 #[tauri::command]
+async fn daemon_get_peers() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(daemon_client::get_peers).await
+}
+
+#[tauri::command]
+async fn daemon_change_peer_config(
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::change_peer_config(api, &payload)).await
+}
+
+#[tauri::command]
 async fn get_provider_config() -> Result<ProviderConfig, ShellError> {
     blocking(provider_config).await
 }
@@ -721,6 +738,7 @@ pub fn run() {
             daemon_get_thread_page,
             daemon_append_thread_message,
             daemon_list_delegates,
+            daemon_list_delegate_directory,
             daemon_create_delegate,
             daemon_get_delegate,
             daemon_cancel_delegate,
@@ -734,6 +752,8 @@ pub fn run() {
             daemon_get_toggles,
             daemon_patch_toggles,
             daemon_get_fleet_peers,
+            daemon_get_peers,
+            daemon_change_peer_config,
             get_provider_config,
             get_providers_pacing,
             set_provider_pacing_mode,
@@ -766,7 +786,7 @@ pub fn run() {
             mailbox_ipc::daemon_list_messages,
             mailbox_ipc::daemon_send_message,
             mailbox_ipc::daemon_ack_message,
-            mailbox_ipc::daemon_list_t3_threads
+            mailbox_ipc::daemon_list_t3_threads, mailbox_ipc::daemon_get_t3_thread
         ])
         .run(tauri::generate_context!())
         .expect("the Fleet Watch window could not start");

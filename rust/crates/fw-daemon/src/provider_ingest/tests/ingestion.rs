@@ -2,12 +2,12 @@ use super::*;
 use crate::http::SCHEMA_VERSION;
 
 #[test]
-fn mock_transport_capability_and_speed_ingestion() {
+fn mock_transport_capability_and_speed_ingestion_respects_estop() {
     let dir = temp_root("fw-provider-ingest-mock");
     let store = CustomProviderStore::new(&dir);
     let secret_val = concat!("sk-or-v1-", "testmockkey", "1234567890abcdef");
     let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("OR_KEY", secret_val));
+        Arc::new(MapSecretLookup::default().with("FW_CUSTOM_KEY_OPENROUTER", secret_val));
 
     store
         .upsert(
@@ -16,7 +16,7 @@ fn mock_transport_capability_and_speed_ingestion() {
                 display_name: "OpenRouter Test".into(),
                 kind: CustomProviderKind::Openrouter,
                 base_url: "https://openrouter.ai/api/v1".into(),
-                api_key_env: Some("OR_KEY".into()),
+                api_key_env: Some("FW_CUSTOM_KEY_OPENROUTER".into()),
                 default_model: None,
                 ingested_models: None,
             },
@@ -118,7 +118,7 @@ fn mock_transport_capability_and_speed_ingestion() {
         "run_speed_probe": true
     }))
     .unwrap();
-    let resp = route_with_custom_providers(
+    let ingest = || route_with_custom_providers(
         &http_req(
             "POST",
             PROVIDER_INGEST_PATH,
@@ -132,6 +132,19 @@ fn mock_transport_capability_and_speed_ingestion() {
         Some(&tok),
         fixed_now(),
     );
+    crate::estop::engage(&dir, None, fixed_now()).unwrap();
+    let direct = ingest_provider_models(
+        &store, serde_json::from_slice(&ingest_body).unwrap(), transport.as_ref(),
+        secrets.as_ref(), fixed_now(),
+    );
+    assert!(matches!(direct, Err(ProviderIngestError::EstopActive)));
+    let blocked = ingest();
+    assert_eq!(blocked.status, 503);
+    let body: Value = serde_json::from_slice(&blocked.body).unwrap();
+    assert_eq!(body["error"]["code"], crate::estop::BLOCKED);
+    assert!(mock.recorded_calls().is_empty());
+    crate::estop::clear(&dir).unwrap();
+    let resp = ingest();
     assert_eq!(resp.status, 200);
     let report: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(report["schema_version"], SCHEMA_VERSION);
@@ -318,7 +331,7 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
     let store = CustomProviderStore::new(&dir);
     let secret_val = concat!("sk-ant-", "mockanthropic", "secret1234567890");
     let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("ANTHROPIC_CUSTOM_KEY", secret_val));
+        Arc::new(MapSecretLookup::default().with("ORBIS_CUSTOM_PROVIDER_KEY_ANTHROPIC", secret_val));
 
     store
         .upsert(
@@ -327,7 +340,7 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
                 display_name: "Anthropic Proxy".into(),
                 kind: CustomProviderKind::AnthropicCompatible,
                 base_url: "https://api.anthropic.com".into(),
-                api_key_env: Some("ANTHROPIC_CUSTOM_KEY".into()),
+                api_key_env: Some("ORBIS_CUSTOM_PROVIDER_KEY_ANTHROPIC".into()),
                 default_model: None,
                 ingested_models: None,
             },

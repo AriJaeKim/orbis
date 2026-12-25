@@ -148,7 +148,7 @@ test("provider form writes only daemon upsert fields and round trips kind", () =
 });
 
 test("dashboard mounts the bundled panel with no legacy Colab, catalog or local-llm calls", () => {
-  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const panelSource = fs.readFileSync(path.join(__dirname, "../web/assets/model_catalog_panel.js"), "utf8");
   assert.match(html, /src="\/assets\/model_catalog_panel.js"/);
   assert.match(html, /FWModelPanel\?\.mount\(document.getElementById\("modelCatalogPanel"\)/);
@@ -175,7 +175,7 @@ test("24/7 requires a confirmed PATCH and leaves failed state visible", async t 
 
 test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers from failures", async () => {
   const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
-  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const source = html
     .slice(html.indexOf("function initLocalLlmControls()"), html.indexOf("function renderLiveTailscaleStatus"))
     .replaceAll('import("./assets/generated/v1-routes.js")', "Promise.resolve({ V1_ROUTES: routes })");
@@ -279,7 +279,7 @@ test("Colab balances and allocations stay independent", () => {
   assert.match(panel.summary({}, {remaining_cu:0, banked_cu:7}, {}).toString(), /Planning balance .*0 CU/);
 });
 test("daily cap uses only confirmed Colab runtime settings", () => {
-  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   assert.match(html, /const serverCu = window\.__fwColabRuntime\?\.daily_cu_cap;/);
   assert.doesNotMatch(html, /savedCapCu : .*info\.cap_cu/);
   assert.match(html, /cuInput\.placeholder = "\?"/);

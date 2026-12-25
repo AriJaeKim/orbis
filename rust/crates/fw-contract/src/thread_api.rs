@@ -90,7 +90,29 @@ pub enum Nullable<T> {
 }
 
 #[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadCreateRequest {
+    pub id: Option<String>,
+    pub title: Option<String>,
+    /// Omit to use the default provider. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub provider: Option<String>,
+    /// Omit to use the default model. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub model: Option<String>,
+    pub project_id: Option<String>,
+    /// Null or "" uses the model default.
+    pub effort: Option<String>,
+    pub initial_message: Option<String>,
+}
+
+#[derive(JsonSchema)]
 pub struct ThreadSummary {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -101,6 +123,9 @@ pub struct ThreadSummary {
     /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling_user_selected: Option<bool>,
+    /// Saved reasoning effort. Absent uses the model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub role: Nullable<String>,
     pub project_id: Nullable<String>,
     pub created_at: String,
@@ -110,6 +135,9 @@ pub struct ThreadSummary {
     pub starred: bool,
     pub archived: bool,
     pub message_count: Nullable<usize>,
+    /// Every delegate this thread started. Absent when the delegate store cannot be read.
+    pub subthread_total: Option<usize>,
+    pub subthread_running: Option<usize>,
 }
 
 #[derive(JsonSchema)]
@@ -122,6 +150,9 @@ pub enum ThreadListItem<T> {
 
 #[derive(JsonSchema)]
 pub struct ThreadListChild {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub id: String,
     #[schemars(extend("enum" = ["t3", "delegate"]))]
     pub source: String,
@@ -147,6 +178,8 @@ pub enum ThreadListResponse {
         #[schemars(extend("pattern" = "^[0-9a-f]{80}$"))]
         next_cursor: Nullable<String>,
         has_more: bool,
+        /// Rows that match the filters, across all pages.
+        total: usize,
     },
 }
 
@@ -166,6 +199,10 @@ pub struct ThreadToolResult {
     pub exit_status: Option<i32>,
     pub verdict: Option<String>,
     pub stderr: Option<String>,
+    /// Provider id of the call this result answers. A second result with the same id
+    /// in one turn stays in the transcript but is left out of model history.
+    #[schemars(extend("pattern" = r"^[A-Za-z0-9_.:-]{1,128}$"))]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -265,6 +302,10 @@ pub struct T3Accepted {
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["accepted", "steered", "queued", "started"]))]
     pub delivery: Option<String>,
+    /// What T3 reported. Absent on a replay, which cannot confirm it.
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["steered", "queued", "started"]))]
+    pub delivered_mode: Option<String>,
     pub thread_id: Option<String>,
     pub message_id: Option<String>,
     pub run_id: Option<String>,
@@ -305,6 +346,9 @@ pub struct T3RecentOutput {
 
 #[derive(JsonSchema)]
 pub struct T3ThreadSummary {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub parent_thread_id: Option<String>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
@@ -326,6 +370,9 @@ pub struct T3ThreadSummary {
 
 #[derive(JsonSchema)]
 pub struct T3DetachedSummary {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     #[schemars(extend("const" = "t3"))]
     pub source: String,
     pub id: String,
@@ -407,6 +454,9 @@ pub struct T3Trace {
 
 #[derive(JsonSchema)]
 pub struct T3ThreadResponse {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     /// The live read succeeded, but the saved copy could not be refreshed.
     #[serde(default)]
     #[schemars(with = "String", extend("const" = "degraded"))]
@@ -419,13 +469,21 @@ pub struct T3ThreadResponse {
     pub id: String,
     pub parent_thread_id: Option<String>,
     pub messages: Vec<T3Message>,
+    /// Running subthreads, then the newest finished ones. Older ones need `subthreads_cursor`.
     pub subagents: Vec<T3Subagent>,
     pub subagents_total: usize,
     pub subagents_truncated: bool,
+    pub subthread_total: Option<usize>,
+    pub subthread_running: Option<usize>,
+    pub subthreads_has_more: Option<bool>,
+    pub subthreads_next_cursor: Option<String>,
     pub traces: Vec<T3Trace>,
     pub next_before_id: Nullable<String>,
     pub next_before_seq: Nullable<i64>,
     pub next_before_trace_id: Nullable<String>,
+    /// Only with `since_position`. Null when no newer message is left.
+    #[serde(default)]
+    pub next_since_position: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -464,6 +522,23 @@ fn history_id() -> Value {
         "pattern":"^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%[a-fA-F0-9]{2})*$"})
 }
 
+fn described(mut schema: Value, text: &str) -> Value {
+    schema["description"] = json!(text);
+    schema
+}
+
+fn view(text: &str) -> Value {
+    query("view", described(json!({"type":"string","enum":["full","summary"],"default":"full"}), text))
+}
+
+fn subthread_parameters() -> [Value; 2] {
+    let mut limit = query("subthreads_limit", json!({"type":"integer","minimum":1,"maximum":100,"default":20}));
+    limit["description"] = json!("Newest finished subthreads to return. The first page adds up to 100 running ones.");
+    let mut cursor = query("subthreads_cursor", json!({"type":"string","pattern":"^([0-9a-fA-F]{2})+$"}));
+    cursor["description"] = json!("Pass subthreads_next_cursor unchanged for older subthreads.");
+    [limit, cursor]
+}
+
 fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
     let limit = || query("limit", json!({"type":"integer","minimum":1,"maximum":100}));
     let bytes = || json!({"type":"integer","minimum":1,"maximum":262144});
@@ -486,15 +561,15 @@ fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
         })),
         "/v1/threads" => {
             operation.insert("description", concat!(
-                "The default full view returns thread records. Use view=summary for metadata ",
-                "only. Set include_children=1 in the summary view to mix in read-only T3 and ",
-                "delegate links. The unpaged full view includes them by default. Child links ",
-                "are omitted for project filters or archived-only queries. Pass next_cursor ",
-                "unchanged with view=summary and the same filters. ",
-                "Restart from page one on 409. A null message_count means unknown."
+                "Returns metadata rows with exact subthread counts. Messages are on ",
+                "/v1/threads/{id}, or here with view=full, which reads every message log. ",
+                "Set include_children=1 to mix in read-only T3 and delegate links. A request ",
+                "without view and limit includes them. Child links are omitted for project ",
+                "filters or archived-only queries. Pass next_cursor unchanged with the same ",
+                "view, filters and limit. Restart from page one on 409. A null message_count means unknown."
             ).into());
             params.extend([
-                query("view", json!({"type":"string","enum":["full","summary"],"default":"full"})),
+                query("view", json!({"type":"string","enum":["full","summary"],"default":"summary"})),
                 query("include_children", json!({"type":"string","enum":["1"]})),
                 query("project", json!({"type":"string"})),
                 query("archived", json!({"type":"boolean"})),
@@ -510,21 +585,51 @@ fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
                 "type":"integer","enum":[0],
                 "description":"Omit repeated delegate details on older pages. Requires cursor and excludes preview."
             })));
+            params.extend(subthread_parameters());
         }
-        T3_THREADS => params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX}))),
+        "/v1/delegates" => {
+            operation.insert("description", concat!(
+                "Returns one short row per run, newest first. Task packets, receipts, checkpoints ",
+                "and whole summaries are on /v1/delegates/{id}, or here with view=full, which ",
+                "has no paging. Pass next_cursor unchanged."
+            ).into());
+            params.extend([
+                query("limit", json!({"type":"integer","minimum":1,"maximum":500,"default":100})),
+                query("cursor", json!({"type":"string","pattern":hex,"maxLength":1024})),
+                query("view", json!({"type":"string","enum":["summary","full"],"default":"summary"})),
+            ]);
+        }
+        T3_THREADS => {
+            params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX})));
+            params.push(query("limit", json!({
+                "type":"integer","minimum":1,"maximum":100,"default":100,
+                "description":"Detached saved threads are added to the first page beyond this limit."
+            })));
+            params.push(view("summary leaves recent_outputs empty."));
+        }
         T3_THREAD => {
             operation.insert("description", concat!(
                 "Use next_before_id for older messages. For traces pass next_before_seq ",
-                "and next_before_trace_id together. IDs are literal keys, URL-encoded once."
+                "and next_before_trace_id together. IDs are literal keys, URL-encoded once. ",
+                "An unknown before_id or since_position returns 409 cursor_expired."
             ).into());
             params.extend([
                 limit(),
+                query("tail", json!({"type":"integer","minimum":1,"maximum":100,
+                    "description":"The newest messages. The same as limit without a cursor."})),
+                query("before", described(history_id(), "The same as before_id.")),
+                query("since_position", described(history_id(), concat!(
+                    "Messages after this message_id, oldest first. Pass next_since_position until it is null. ",
+                    "Edits to earlier messages, including one still streaming, are not repeated."
+                ))),
+                view("summary shortens long messages and omits traces."),
                 query("max_chars", bytes()),
                 query("max_bytes", bytes()),
                 query("before_id", history_id()),
                 query("before_seq", json!({"type":"integer","minimum":0,"maximum":i64::MAX})),
                 query("before_trace_id", history_id()),
             ]);
+            params.extend(subthread_parameters());
         }
         T3_MESSAGE => params.push(json!({
             "name":"message_id","in":"path","required":true,"schema":history_id()
@@ -575,7 +680,11 @@ pub fn describe(
         ),
         ("GET", THREAD_OUTPUT) => (None, content::<ThreadOutputResponse>(schemas)),
         ("GET", "/v1/threads") => (None, content::<ThreadListResponse>(schemas)),
-        ("GET", "/v1/threads/{id}") => {
+        ("POST", "/v1/threads") => (
+            Some(content::<ThreadCreateRequest>(schemas)),
+            content::<ThreadClearResponse>(schemas),
+        ),
+        ("GET", "/v1/threads/{id}" | "/v1/delegates") => {
             thread_parameters(route.path, operation);
             return;
         }

@@ -31,6 +31,16 @@ impl ClaudePermissionMode {
         }
     }
 
+    /// The value [`Self::parse`] reads back.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::DontAsk => "dontAsk",
+            Self::BypassPermissions => "bypassPermissions",
+        }
+    }
+
     /// Exact (case-sensitive, trimmed) parse. Anything outside the allow-list is `Err`.
     pub(super) fn parse(raw: &str) -> Result<Self, ()> {
         match raw.trim() {

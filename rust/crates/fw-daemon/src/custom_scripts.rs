@@ -506,6 +506,10 @@ impl CustomScriptsStore {
         }
     }
 
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     /// Default allowlisted scripts directory (`<state_dir>/scripts`).
     pub fn default_scripts_dir(&self) -> &Path {
         &self.default_scripts_dir

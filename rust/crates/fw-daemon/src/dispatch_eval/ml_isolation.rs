@@ -168,12 +168,13 @@ fn matches_marker(normalized: &str) -> bool {
                 | "inference"
                 | "modelrouting"
                 | "modelrouter"
+                | "modelcalibration"
                 | "machinelearning"
                 | "huggingface" | "pytorch" | "onnx" | "gguf" | "gliclass"
                 | "bonsai" | "ollama" | "vllm" | "lora" | "qlora"
                 | "quantization" | "quantisation" | "quantize" | "quantized"
                 | "tensorflow" | "transformers" | "reranker" | "rerankers" | "reranking"
-                | "tokenization" | "model" | "models"
+                | "tokenization"
         ) || word.starts_with("qwen")
             || word.starts_with("llama")
             || word.contains("gliclass")
@@ -185,7 +186,16 @@ fn matches_marker(normalized: &str) -> bool {
                     | ("hugging", "face")
                     | ("gli", "class")
                     | ("retrieval", "augmented")
-                    | ("model", "routing" | "router")
+                    | (
+                        "model",
+                        "routing"
+                            | "router"
+                            | "drift"
+                            | "weights"
+                            | "training"
+                            | "inference"
+                            | "calibration"
+                    )
                     | ("fine", "tune" | "tuning" | "tuned")
             )
         {
@@ -194,4 +204,56 @@ fn matches_marker(normalized: &str) -> bool {
         prev = word;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_model_identifiers_do_not_exclude_claude_while_ml_bigrams_do() {
+        for ordinary in [
+            "ViewModel",
+            "src/models/user.rs",
+            "model_id",
+            "update UserModel schema",
+            "refactor models directory",
+            "model fine-grained locking",
+        ] {
+            assert!(!marker(ordinary), "false positive ML marker for {ordinary}");
+            let req = DispatchEvalRequest::inferred("implementation", &[ordinary.to_owned()]);
+            assert!(
+                !req.excludes_claude_endpoint("claude"),
+                "ordinary code {ordinary} must not exclude Claude"
+            );
+        }
+
+        for ml_term in [
+            "model_routing",
+            "modelRouting",
+            "model router",
+            "model drift",
+            "model weights",
+            "model training",
+            "fine tuning",
+            "model finetuning",
+            "model inference",
+            "model calibration",
+            "model_calibration",
+            "modelCalibration",
+            "modelcalibration",
+        ] {
+            assert!(marker(ml_term), "expected ML marker for {ml_term}");
+            let mut req = DispatchEvalRequest::inferred("implementation", &[]);
+            req.prompt_context = Some(ml_term.to_owned());
+            assert!(
+                req.excludes_claude_endpoint("claude"),
+                "ML context {ml_term} must exclude Claude"
+            );
+        }
+        assert!(
+            marker(crate::calibration::OUTPUT_CONTRACT),
+            "calibration OUTPUT_CONTRACT must trigger ML isolation"
+        );
+    }
 }

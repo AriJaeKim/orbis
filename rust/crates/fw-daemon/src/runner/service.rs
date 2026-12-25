@@ -1,10 +1,10 @@
 use super::{
     AgentRunner, CompletionEvent, CompletionSink, DelegateLogPage, DelegateWorktrees, LogCursor,
-    OutputChunk, PermissionMode, ServiceError, completion_message, completion_payload,
+    OutputChunk, PermissionMode, ServiceError, completion_message, completion_payload, new_chat::redact_title,
 };
 use crate::context_policy::ContextPolicy;
 use crate::threads::{
-    DelegateRun, DelegateState, MAX_MESSAGE_CONTENT_BYTES, NewMessage, NewThread, ThreadMessage,
+    DelegateRun, DelegateState, NewMessage, NewThread, ThreadMessage,
     ThreadPatch, ThreadRecord, ThreadStore,
 };
 use crate::wake_inbox::WakeInbox;
@@ -21,6 +21,7 @@ mod cancel_intent;
 mod checkpoint;
 mod dispatch;
 mod delivery;
+mod launch;
 mod packet;
 
 /// Per-subscriber bounded queue capacity for live [`OutputChunk`] fan-out.
@@ -107,6 +108,14 @@ impl CompletionSink for CoordinatedSink {
         ).map(Some).map_err(std::io::Error::other)
     }
 
+    fn relaunch_guard(
+        &self, id: &str, request: &super::RunRequest,
+    ) -> std::io::Result<Option<super::LaunchGuard>> {
+        self.guard_relaunch(
+            id, &request.parent_thread_id, request.provider.as_str(), request.permission_mode,
+        ).map(Some).map_err(std::io::Error::other)
+    }
+
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
         if id.starts_with("refill-BL-") {
             let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?
@@ -175,7 +184,10 @@ pub struct SessionService {
     pub(crate) project_rules: Option<crate::project_rules::Source>,
     store: Arc<Mutex<ThreadStore>>,
     pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
+    /// Outage budgets shared with held prompts. `None` unless recovery is on.
+    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
     loopback_cancels: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    prefix_gate: super::prefix_gate::PrefixGate,
     pub(crate) delegate_logs_enabled: bool,
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
@@ -195,6 +207,8 @@ pub struct SessionService {
     pub(crate) pr_watch_config: Option<PathBuf>,
     pub(crate) pr_watch_enabled: std::sync::atomic::AtomicBool,
     policy_host_home: Option<PathBuf>,
+    /// Open unless the daemon loop shares its restart gate.
+    pub(crate) admission: crate::runtime::admission::AdmissionGate,
 }
 
 impl SessionService {
@@ -234,6 +248,8 @@ impl SessionService {
             store: Arc::new(Mutex::new(store)),
             project_rules: None,
             loopback_executor: None,
+            outages: None,
+            prefix_gate: Default::default(),
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
             runner,
@@ -254,6 +270,7 @@ impl SessionService {
             pr_watch_config: None,
             pr_watch_enabled: Default::default(),
             policy_host_home: None,
+            admission: Default::default(),
         };
         let sink = service.coordinated_sink();
         service.retry.start(requests, sink);
@@ -261,17 +278,6 @@ impl SessionService {
             eprintln!("completion recovery failed: {e}");
         }
         service
-    }
-
-    pub(crate) fn check_delegate_transport(&self, provider: &str) -> Result<(), ServiceError> {
-        let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
-        if let Ok(cli) = super::AgentProvider::parse(provider)
-            && cli != super::AgentProvider::Bonsai
-            && !runner.supports_program(cli.as_str())
-        {
-            return Err(ServiceError::Unavailable("delegate_program_disabled"));
-        }
-        Ok(())
     }
 
     /// Shared wake inbox receiving delegate completions and PR watch transitions.
@@ -441,7 +447,7 @@ impl SessionService {
         initial_message: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, ServiceError> {
-        self.create_chat(input, initial_message, false, now)
+        self.create_chat(input, initial_message, false, None, now)
     }
 
     pub(crate) fn create_chat(
@@ -449,19 +455,14 @@ impl SessionService {
         input: NewThread,
         initial_message: Option<&str>,
         pending_title: bool,
+        effort: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, ServiceError> {
-        let input = redact_title(input);
-        let redacted = initial_message.filter(|t| !t.trim().is_empty()).map(crate::harness_api::redact_text);
-        let initial = redacted.as_deref().map(|text| {
-            let bounded = crate::dynamic_rag::truncate_utf8_bytes(text, MAX_MESSAGE_CONTENT_BYTES);
-            (bounded, bounded.len() != text.len())
-        });
         let store = self
             .store
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.create_chat(input, initial, pending_title, now)?)
+        super::create_chat(&store, input, initial_message, pending_title, effort, now)
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, ServiceError> {
@@ -589,6 +590,19 @@ impl SessionService {
         self.runner.as_ref()?.active_delegate_count()
     }
 
+    /// Running delegates for the restart census; `None` when the runner cannot tell.
+    pub(crate) fn drain_delegate_count(&self) -> Option<usize> {
+        // A run that waits for its launch, a provider or an HTTP reply has no child to count.
+        let waiting = self.loopback_cancels.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let Some(runner) = &self.runner else {
+            return Some(waiting);
+        };
+        // A checkpoint handover has no live child between the two runs.
+        let handover = usize::from(self.checkpoints.has_active_handover());
+        Some(runner.active_delegate_count()?.max(handover).max(waiting))
+    }
+
     pub(crate) fn set_relaunch_context(
         &self,
         providers: serde_json::Value,
@@ -628,27 +642,6 @@ impl SessionService {
         }
         runs
     }
-
-    pub fn list_delegates_for_parent(
-        &self,
-        parent_thread_id: &str,
-        limit: usize,
-    ) -> Result<Vec<DelegateRun>, ServiceError> {
-        let mut runs = self
-            .read_store()?
-            .latest_delegates_for_parent(parent_thread_id, limit)?;
-        for run in &mut runs {
-            run.summary = run.summary.as_deref().map(crate::harness_api::redact_text);
-        }
-        Ok(runs)
-    }
-}
-
-/// Redact credentials in a new thread's title, the same way message bodies
-/// are redacted, so a secret in a prompt cannot persist through the title.
-fn redact_title(mut input: NewThread) -> NewThread {
-    input.title = crate::harness_api::redact_text(&input.title);
-    input
 }
 
 #[cfg(test)]
@@ -665,6 +658,7 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::threads::MAX_MESSAGE_CONTENT_BYTES;
 
     fn thread(id: &str) -> NewThread {
         NewThread {
@@ -707,10 +701,10 @@ mod tests {
         let now = Utc::now();
         let empty = |id| NewThread { title: "Orbis thread 1".into(), ..thread(id) };
         let seeded = svc.create_chat(
-            empty("seed"), Some(&"\u{754c}".repeat(100)), true, now,
+            empty("seed"), Some(&"\u{754c}".repeat(100)), true, None, now,
         ).unwrap();
         assert_eq!(seeded.title, "\u{754c}".repeat(85));
-        svc.create_chat(empty("later"), None, true, now).unwrap();
+        svc.create_chat(empty("later"), None, true, None, now).unwrap();
         let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
         for content in ["First line\nmore", "Second"] {
             svc.append_message("later", NewMessage {
@@ -738,7 +732,7 @@ mod tests {
         let root = crate::storage::tests::temp_root("fw-service-patched-title");
         let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
         let input = NewThread { title: "Orbis thread 1".into(), ..thread("patched") };
-        svc.create_chat(input, None, true, Utc::now()).unwrap();
+        svc.create_chat(input, None, true, None, Utc::now()).unwrap();
         svc.patch_thread("patched", ThreadPatch {
             title: Some("Review thread 3".into()), ..Default::default()
         }).unwrap();

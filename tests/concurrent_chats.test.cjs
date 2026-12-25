@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(start, end) {
   const i = html.indexOf(start), j = html.indexOf(end, i);
   assert.ok(i >= 0 && j > i, start);

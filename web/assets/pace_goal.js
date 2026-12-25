@@ -4,8 +4,8 @@
   const fields = form.elements;
   const status = form.querySelector("[role=status]");
   const results = form.querySelector("[data-recommendations]");
-  const demo = window.FWX_DEMO === true || window.FW_DEMO === true;
-  const key = demo ? "pace_goal_demo" : "pace_goal";
+  const isDemo = () => Boolean(window.fwDemoActive?.() || window.FWX_DEMO === true || window.FW_DEMO === true);
+  const storageKey = () => (isDemo() ? "pace_goal_demo" : "pace_goal");
   const MILLION = 1e6, SECONDS_PER_HOUR = 3600, MAX_PROFILES = 32, MAX_NAME_BYTES = 80;
   const tiers = { light: "Light / Routine", standard: "Standard", complex: "Complex / Security" };
   // Initial cost weights are user-editable percentages, not observations.
@@ -28,7 +28,7 @@
   }
   let goal = { selected: 0, profiles: defaults };
   let cached;
-  try { cached = JSON.parse(localStorage.getItem(key)); } catch {}
+  try { cached = JSON.parse(localStorage.getItem(storageKey())); } catch {}
   if (valid(cached?.goal)) goal = cached.goal;
   let providers = [], models = [], prices = [], scores = [], revision = 0;
   let queue = Promise.resolve();
@@ -137,11 +137,11 @@
     const current = ++revision;
     const body = JSON.stringify({ pace_goal: goal });
     const cache = pending => {
-      try { localStorage.setItem(key, JSON.stringify({ goal, pending })); return true; } catch { return false; }
+      try { localStorage.setItem(storageKey(), JSON.stringify({ goal, pending })); return true; } catch { return false; }
     };
     const local = cache(true);
     status.textContent = local ? "Saved in this browser." : "Browser storage unavailable.";
-    if (demo) return;
+    if (isDemo()) return;
     queue = queue.then(async () => {
       try {
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
@@ -185,11 +185,12 @@
       if (Array.isArray(data?.pace_models)) models = data.pace_models;
       if (!revision && !(cached?.pending && valid(cached.goal)) && valid(data?.toggles?.pace_goal)) {
         goal = data.toggles.pace_goal;
-        try { localStorage.setItem(key, JSON.stringify({ goal, pending: false })); } catch {}
+        try { localStorage.setItem(storageKey(), JSON.stringify({ goal, pending: false })); } catch {}
         load();
       } else render();
     });
     async function evidence() {
+      if (isDemo()) return;
       const [economics, catalog] = await Promise.all([readJson(V1_ROUTES.getTokenEconomics), readJson(V1_ROUTES.getLoopsCatalog)]);
       prices = economics?.available && Array.isArray(economics.by_model) ? economics.by_model : [];
       const cal = catalog?.calibration;
@@ -201,5 +202,5 @@
     const EVIDENCE_REFRESH_MS = 5 * 60 * 1000;
     fwVisibleInterval(() => { if (!document.hidden) evidence(); }, EVIDENCE_REFRESH_MS);
   }
-  if (!demo) loadRemote().catch(() => { status.textContent = "Could not load pace settings."; });
+  if (!isDemo()) loadRemote().catch(() => { status.textContent = "Could not load pace settings."; });
 })();

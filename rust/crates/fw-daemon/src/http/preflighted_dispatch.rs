@@ -5,6 +5,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond_preflighted(
     res: Resource<'_>,
+    estop_store: resource::EstopStore<'_>,
     head: &Head,
     rw: Option<&RwOptions>,
     snap: &Snapshot,
@@ -195,6 +196,9 @@ pub(super) fn respond_preflighted(
     if res == Resource::HooksCustom {
         return respond_hooks_custom(head.method, head.query, head.body, effective_daemon_dir);
     }
+    if res == Resource::HooksWriteScan {
+        return respond_hooks_write_scan(head.method, head.query, head.body, effective_daemon_dir);
+    }
     if res == Resource::HooksToggle {
         return respond_hooks_toggle(
             head.query,
@@ -229,8 +233,12 @@ pub(super) fn respond_preflighted(
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
         return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
     }
+    use crate::slot_refill_publisher::live::pools;
+    let pool_services = pools::Services {
+        toggles, sessions, web: web_host, live: live_services, balancer: workload_balancer, telemetry: resource_telemetry,
+    };
     if matches!(res, Resource::DispatchEvaluate | Resource::DispatchT3) {
-        return respond_dispatch_evaluate(head, snap, now, host_memory, auto_policy, toggles, sessions, live_services, workload_balancer, resource_telemetry);
+        return respond_dispatch_evaluate(head, snap, now, host_memory, auto_policy, &pool_services);
     }
     if res == Resource::SchedulePreview {
         return respond_schedule_preview(head, now);
@@ -268,6 +276,13 @@ pub(super) fn respond_preflighted(
             _ => None,
         };
         return crate::packs::respond(custom_providers, head.method, id, head.body);
+    }
+    if let Resource::PackWaivers(id) = res {
+        return crate::packs::respond_waivers(custom_providers, id, head.body);
+    }
+    if let Resource::PackRemovals | Resource::PackRemoval(_) = res {
+        let id = if let Resource::PackRemoval(id) = res { Some(id) } else { None };
+        return crate::packs::respond_removals(custom_providers, head.method, id, head.body);
     }
     if let Resource::Experiments(route) = res {
         let dir = live_services.and_then(|services| services.daemon_dir.as_deref());
@@ -375,6 +390,9 @@ pub(super) fn respond_preflighted(
             res, head, sessions, token, live_services, web_host, now,
         );
     }
+    if let Resource::Deliveries(route) = res {
+        return misc_routes::respond_deliveries(route, head, sessions, token, live_services, now);
+    }
     if matches!(
         res,
         Resource::Threads
@@ -420,7 +438,7 @@ pub(super) fn respond_preflighted(
         let drift = provider_eval.map(ProviderEvalStore::drift);
         return crate::model_drift::routes::respond(route, head, drift, now);
     }
-    if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose) {
+    if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease) {
         return crate::backlog::respond(head, feature_requests);
     }
     if matches!(
@@ -510,8 +528,13 @@ pub(super) fn respond_preflighted(
     if res == Resource::ColabSettings {
         return respond_colab_settings(head, colab);
     }
+    let restart = rw.map(|rw| (rw.restart.as_ref(), rw.daemon_dir.as_path()));
     if res == Resource::UpdaterStatus {
-        return respond_updater(UpdaterRoute::Status, head, repo_updater, schedules, now);
+        let status = respond_updater(UpdaterRoute::Status, head, repo_updater, schedules, now);
+        return crate::updater_restart_routes::with_restart(status, restart);
+    }
+    if let Resource::UpdaterRestart(route) = res {
+        return crate::updater_restart_routes::respond(route, head, restart);
     }
     if res == Resource::UpdaterCheck {
         return respond_updater(UpdaterRoute::Check, head, repo_updater, schedules, now);
@@ -562,6 +585,9 @@ pub(super) fn respond_preflighted(
             head, workload_balancer, live_services, sessions, resource_telemetry,
         );
     }
+    if res == Resource::SlotRefillPools {
+        return pools::respond(head.query, snap, &pool_services);
+    }
     if res == Resource::TelemetryResources {
         let value = resource_telemetry
             .map(crate::resource_telemetry::ResourceTelemetry::snapshot)
@@ -575,6 +601,12 @@ pub(super) fn respond_preflighted(
         } else {
             Arc::new(crate::token_economics::unavailable_value())
         };
+        if let Some(anchor) = web_host.and_then(|web| web.prompt_trace_store.usage_anchor_summary())
+        {
+            let mut value = Arc::unwrap_or_clone(value);
+            value["usage_anchor"] = json!(anchor);
+            return json_response(200, &value);
+        }
         return json_response(200, &value);
     }
     if res == Resource::Doctor {
@@ -624,6 +656,9 @@ pub(super) fn respond_preflighted(
         }
     }
     if !demo && res == Resource::Status {
+        if let Some(active) = estop_store.active() {
+            value["estop"] = json!({"active": active});
+        }
         value["tls_group"] = json!(head.tls_group);
         if let Some(store) = toggles && let Ok(state) = store.load() {
             value["toggles"] = json!({

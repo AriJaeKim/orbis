@@ -25,6 +25,26 @@
       "mount(\"modelDriftPanel\", async (content, run)",
       "/v1/models/drift"
     ],
+    "Restart Daemon": [
+      "restartPanel",
+      "mount(\"restartPanel\", async (content, run)",
+      "/v1/updater/restart-when-idle"
+    ],
+    "Prompt Budget": [
+      "promptBudgetPanel",
+      "mount(\"promptBudgetPanel\", async (content)",
+      "/v1/prompt/budget"
+    ],
+    "Automation Blueprints": [
+      "blueprintsPanel",
+      "mount(\"blueprintsPanel\", async (content, run)",
+      "/v1/schedules/blueprints"
+    ],
+    "Schedule Incidents": [
+      "scheduleIncidentsPanel",
+      "mount(\"scheduleIncidentsPanel\", async (content, run)",
+      "/v1/schedules/incidents"
+    ],
     "PR Watch & CI Logs": [
       "prWatchPanel",
       "mount(\"prWatchPanel\", async (content, run)",
@@ -34,6 +54,11 @@
       "xWatchPanel",
       "mount(\"xWatchPanel\", async (content, run)",
       "/v1/x-watch"
+    ],
+    "Write Scan Waivers": [
+      "writeScanPanel",
+      "mount(\"writeScanPanel\", async (content, run)",
+      "/v1/hooks/write-scan"
     ],
     "Turn Events": [
       "turnEventsPanel",
@@ -49,6 +74,36 @@
       "threadMailboxPanel",
       "mount(\"threadMailboxPanel\", async (content, run)",
       "/v1/messages"
+    ],
+    "Multi-Project Elastic Pools": [
+      "button(\"Add project\",",
+      "request(\"getSlotRefillPools\")",
+      "/v1/toggles"
+    ],
+    "Model catalog & runtime checks": [
+      "panel.ontoggle =",
+      "request(\"/v1/models/registry\")",
+      "/v1/models/registry"
+    ],
+    "Connect a page to Orbis": [
+      "fwPairingApproveBtn",
+      "V1_ROUTES.postPairingApprove",
+      "/v1/pairing/approve"
+    ],
+    "Connected browsers": [
+      "fwPairedBrowsersRefreshBtn",
+      "V1_ROUTES.getPairingSessions",
+      "/v1/pairing/sessions"
+    ],
+    "Check this computer": [
+      "fwCheckComputerBtn",
+      "V1_ROUTES.getDoctor",
+      "/v1/doctor"
+    ],
+    "Pick a project folder & start": [
+      "fwFirstProjectStartBtn",
+      "V1_ROUTES.getProjects",
+      "/v1/projects"
     ]
   },
   "gaps": [
@@ -80,7 +135,7 @@
       "items": [
         "Pro Routing Rules"
       ],
-      "source": "web/index.html",
+      "source": "web/assets/bundles/ux-w2/05-on-applied.js",
       "route": "/v1/toggles",
       "source_token": "dispatch keeps using the Auto Routing tiers until it supports Pro rules.",
       "note": "Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows."
@@ -91,10 +146,10 @@
       "items": [
         "RAG Engine Type"
       ],
-      "source": "web/index.html",
+      "source": "rust/crates/fw-daemon/src/rag_backend_select.rs",
       "route": "/v1/rag/engine",
-      "source_token": "engine === \"external_http\" ? { engine, external_url:",
-      "note": "Verify retrieval uses the selected engine after saving."
+      "source_token": "RagEngineType::HybridBgeSmall",
+      "note": "fts5_keyword_only, tree_index, hybrid and off select live backends; hybrid_bge_small, binary_compact_1bit and external_http save to rag-engine.json but return unsupported on queries."
     },
     {
       "surface": "Settings groups",
@@ -102,9 +157,9 @@
       "items": [
         "Quick Connect"
       ],
-      "source": "web/index.html",
-      "source_token": "openScriptModal(r.provider, plat, installBtn)",
-      "note": "Provider installation requires running the displayed script manually."
+      "source": "web/assets/bundles/ux5/02-init-providers.js",
+      "source_token": "if (t.dataset.fwxOnoff) {",
+      "note": "Provider installation requires running the displayed script manually, and per-provider ON/OFF switches (data-fwx-onoff) persist only to browser localStorage."
     },
     {
       "surface": "Desktop views",
@@ -132,9 +187,113 @@
       "items": [
         "ProPowerPanel"
       ],
+      "source": "rust/crates/fw-daemon/src/oss_reuse.rs",
+      "source_token": "if settings.air_gap_mode {\"local only\"}",
+      "note": "Worktree scans, pruning, updater controls and the air-gap preference are live. air_gap_mode restricts the oss_reuse search directive to local only (oss_reuse.rs) and does not block cloud provider dispatch. Build rollback is a preview."
+    }
+  ],
+  "advisories": [
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "HardwareResourceGatesPanel"
+      ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Idle worktrees come from a daemon dry run.",
-      "note": "Worktree scans, pruning, updater controls and the air-gap preference are live. Dispatcher enforcement is unconfirmed. Build rollback is a preview."
+      "source_token": "The daemon cannot save RAM, CPU or core overrides.",
+      "note": "Disk, parallel runs, PR caps and Tailscale persist; RAM, CPU and core overrides are unsupported on the daemon."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProRoutingPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Fallback chains, offload, queue depth and hourly limits are unsupported.",
+      "note": "Fallback chains, offload, queue depth and hourly limits are unsupported on the daemon, and saved Pro rules do not drive dispatch."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "AgentBrainPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Coach decisions and memory notes stay local.",
+      "note": "MCP servers, agent files and skill settings save to the daemon; Coach decisions and memory notes stay local."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProjectVisualizerPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "The queue stays empty.",
+      "note": "Shows the newest daemon project and its open threads; the queue stays empty."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Built / Unwired",
+      "items": [
+        "Default Text-Gen / Local Model"
+      ],
+      "source": "web/assets/bundles/dashboard/05-default-providers-catalog.js",
+      "source_token": "state.defaultModel = id;",
+      "note": "Saves state.defaultModel to browser localStorage only; no composer, router or prompt sender reads it."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Customizability Prompt"
+      ],
+      "source": "web/assets/bundles/dashboard/49-minimized-storage-key.js",
+      "source_token": "Saved locally (unapplied rule):",
+      "note": "applyCustomCommand mutates local-only state without daemon API calls; customizability_router.js and settings_persistence_bridge.js have zero callers."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Dead / Legacy",
+      "items": [
+        "Provider & Compute Blocks",
+        "Overview Compute & Provider Cards"
+      ],
+      "source": "web/assets/bundles/dashboard/47-handle-overview-block-toggle-click.js",
+      "source_token": "simpleNote: category + \" source added via Customize FW\"",
+      "note": "Add-provider form creates localStorage-only static meter bars without calling /v1/providers/custom (handled by Universal Providers)."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Install / Connect Your Own Core",
+        "Local Engine Core (Bundled or Custom Daemon)"
+      ],
+      "source": "web/assets/bundles/dashboard/08-render-pro-env-settings.js",
+      "source_token": "state.coreConfig.verified = verified;",
+      "note": "Verifies endpoint or path and saves state.coreConfig to localStorage without switching the active API origin or daemon core."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Safety & Hooks"
+      ],
+      "source": "web/index.html",
+      "source_token": "Local preferences only. Use Safety for the",
+      "note": "Settings Engine hook switches save only to browser localStorage; live daemon guard switches live on the Monitor / Safety tab."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Pro Operator Envelope"
+      ],
+      "source": "web/assets/bundles/dashboard/46-target-btn.js",
+      "source_token": "max_heavy_jobs: Number(state.proEnv.gates.maxHeavyJobs) || 2",
+      "note": "RAM/CPU/heavy-jobs, PQ TLS and Disk/Tailscale persist to the daemon, but compute fleet chips and openPrCap save to localStorage only and auto heavy-jobs coerces to 2."
     }
   ]
 }

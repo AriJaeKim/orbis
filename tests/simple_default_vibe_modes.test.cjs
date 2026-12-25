@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const path = require("node:path");
 const { readFileSync } = require("node:fs");
 const web = path.join(__dirname, "../web");
-const html = readFileSync(path.join(web, "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const styles = /<style\b[^>]*>([\s\S]*?)<\/style>|<link\b[^>]*rel="stylesheet"[^>]*href="(assets\/styles\/[^"]+)"[^>]*>/g;
 const css = [...html.matchAll(styles)]
   .map(([, inline, href]) => href ? readFileSync(path.join(web, href), "utf8") : inline)

@@ -21,6 +21,23 @@ impl SchedulePromptExecutor {
             Self::Harness(executor) => executor.execute(request),
         }
     }
+
+    /// `handoff` is called when a provider may have taken the prompt.
+    pub(super) fn execute_with_trace_and_handoff(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace: &PromptTraceStore,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        match self {
+            Self::Custom(executor) => {
+                executor.execute_with_handoff(request, Some(trace), None, handoff)
+            }
+            Self::Harness(executor) => {
+                executor.execute_with_handoff(request, Some(trace), None, handoff)
+            }
+        }
+    }
 }
 
 /// Supplies the live `(status, providers)` JSON used to pick the quota-aware tool-capable
@@ -156,6 +173,7 @@ impl PromptExecutorScheduleDispatcher {
         req: &ResolvedPromptRequest,
         is_orchestrator: bool,
         exclude_provider: Option<&str>,
+        evidence: &schedule_runner::tool_evidence::ToolEvidence,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
         let (status, mut providers) = self
@@ -167,7 +185,18 @@ impl PromptExecutorScheduleDispatcher {
             disable_provider_in_map(&mut providers, excluded);
         }
         let memory = (self.memory_fn)();
-        let state = self.toggles.as_ref().and_then(|store| store.load().ok());
+        let toggles = self.toggles.as_ref().map(ToggleStore::load).transpose();
+        let toggle_unavailable = toggles.is_err();
+        let state = toggles.ok().flatten();
+        if toggle_unavailable && !is_orchestrator {
+            return Err(no_provider());
+        }
+        let status = schedule_runner::admission::overlay_pacing_status(
+            &status,
+            state.as_ref(),
+            toggle_unavailable,
+        )
+        .unwrap_or(status);
         let policy = schedule_runner::admission::schedule_policy(req, state.as_ref());
         let mut last = None;
         // A Settings default is preferred only while eligible. Explicit pins bypass Auto.
@@ -175,8 +204,8 @@ impl PromptExecutorScheduleDispatcher {
         let mut preferred = preferred.filter(|(provider, model)| {
             let admitted = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
-                provider, model.as_deref(), &policy, Default::default(),
-                is_orchestrator, memory, (self.now_fn)(),
+                provider, model.as_deref(), &policy, state.as_ref(), toggle_unavailable,
+                Default::default(), is_orchestrator, memory, (self.now_fn)(),
             ).is_ok();
             if !admitted {
                 disable_provider_in_map(&mut providers, provider);
@@ -187,7 +216,8 @@ impl PromptExecutorScheduleDispatcher {
         for _ in 0..attempts {
             let Some((provider, model)) = preferred.take().or_else(|| {
                 schedule_runner::admission::auto_cli(
-                    &status, &providers, memory, is_orchestrator, (self.now_fn)(), &policy,
+                    &status, &providers, state.as_ref(), toggle_unavailable,
+                    memory, is_orchestrator, (self.now_fn)(), &policy,
                 )
             }) else { break };
             let cloud_req = ResolvedPromptRequest {
@@ -195,7 +225,7 @@ impl PromptExecutorScheduleDispatcher {
                 model,
                 ..req.clone()
             };
-            let result = self.executor.execute(&cloud_req).and_then(|out| {
+            let result = evidence.execute(&self.executor, &cloud_req).and_then(|out| {
                 if out.reply.trim().is_empty() {
                     Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
                 } else {

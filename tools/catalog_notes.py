@@ -24,6 +24,27 @@ def provider_tool_permissions(wiring_status):
     )
 
 
+def backlog_claims(wiring_status):
+    backlog = "rust/crates/fw-daemon/src/backlog/"
+    status = wiring_status((
+        (backlog + "authority.rs", "distributed_claims::execute("),
+        (backlog + "authority.rs", "relay(balancer.ask_backlog_main("),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "crate::backlog::receive("),
+        ("rust/crates/fw-mcp/src/tools/mod.rs", "backlog_tools::"),
+        ("rust/crates/fw-cli/src/lib.rs", "backlog::run("),
+        ("web/assets/backlog_panel.js", '"/release", {force: true}'),
+        ("desktop/src/panelWorkbench/panelRegistry.tsx", "forceReleaseBacklog(id)"),
+    ))
+    return (
+        f"**Task claims across computers** \u00b7 {status}. "
+        "One Main computer grants timed leases on backlog tasks through HTTP, five `backlog_*` MCP tools and "
+        "`fleet-watch backlog`. A lost claim returns HTTP 409 with the holder. If Main is unreachable, the request "
+        "fails and no local lease is created. Overlapping file scopes in one project are not leased together. "
+        "Web and Desktop show the holder, the remaining time and **Force Release**. "
+        "See [Peer computers](PEER_NODES.md)."
+    )
+
+
 def redaction_and_spill(wiring_status):
     status = wiring_status((
         ("rust/crates/fw-core/src/redact.rs", "field_dumps::redact_labelled_fields_cow(out)"),
@@ -85,7 +106,58 @@ def governance(wiring_status):
         preview_url_policy(wiring_status),
         process_tree_teardown(wiring_status),
         handoff_lifecycle(wiring_status),
+        schedule_state(wiring_status),
+        schedule_incidents(wiring_status),
     ]
+
+
+def schedule_state(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-daemon/src/schedule_output.rs", "self.store.prepare_dispatch(run,"),
+        ("rust/crates/fw-daemon/src/schedule_output.rs", "retry_ladder::terminal(record,"),
+        ("rust/crates/fw-daemon/src/schedules/store/runs.rs", "retry_ladder::terminal(record,"),
+        ("rust/crates/fw-daemon/src/schedules/prompt_context.rs", "self.check_monitor(&run.schedule_id,"),
+        ("rust/crates/fw-daemon/src/schedules/prompt_context.rs", ".notepad_entries(&run.schedule_id)"),
+        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "respond_schedule_notepad(id, head,"),
+        ("rust/crates/fw-mcp/src/tools/schedule_tools.rs", 'if name == "schedule_notepad"'),
+        ("web/assets/bundles/ux-w4/04-fws-build-dialog.js", "ScheduleState?.editor(document, fwsCall)"),
+        ("web/assets/bundles/ux-w4/03-fws-output-label.js", "ScheduleState?.retryLabel(s)"),
+    ))
+    return (
+        f"**Schedule monitors, retries and notes** \u00b7 {status}. "
+        "A schedule can name a `monitor` command. Orbis runs it before each cadence run, without a shell, and skips "
+        "the run with a `no_change` receipt when the output bytes match the last dispatched run. A command that fails, "
+        "times out or prints over 256 KiB fails the run. Default timeout 30 s, maximum 120 s. Manual runs skip the monitor. "
+        "A run that failed with a proven zero tool calls retries after 5, 15, then 30 minutes. Unknown tool counts never retry. "
+        "Each schedule keeps notes through the notepad route or the `schedule_notepad` MCP tool, which requires a "
+        "full-access session: 16 KiB per value, "
+        "64 KiB in total, deleted with the schedule. Up to 8 KiB of them join each run's prompt. "
+        "Backlog schedules and fixed-prompt local jobs keep their saved prompt: a monitor still decides whether they run, "
+        "but its change and the notes are not added. "
+        "Edit monitors and notes in the schedule editor. Monitors cannot be set over MCP."
+    )
+
+
+def schedule_incidents(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-daemon/src/schedules/state_db.rs", "incidents::apply(conn, changes)"),
+        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "respond_schedule_incidents(res, head,"),
+        ("web/assets/schedule_incidents.js", 'mount("scheduleIncidentsPanel"'),
+        ("web/index.html", 'id="scheduleIncidentsPanel"'),
+        ("web/index.html", "/assets/schedule_incidents.js"),
+        ("desktop/src/components/scheduled-tasks/SchedulesView.tsx", "<ScheduleIncidents />"),
+        ("desktop/src-tauri/src/panel_ipc.rs", '("PATCH", SCHEDULE_INCIDENT, true)'),
+    ))
+    return (
+        f"**Schedule incidents** \u00b7 {status}. "
+        "A failed or timed-out run opens an incident for its schedule, and so do two monitor failures in a row. Later "
+        "failures join the open incident, so a schedule has at most one unresolved incident. It resolves when a later run "
+        "succeeds. A monitor incident also resolves when the monitor runs and finds no change, but not on a manual run, "
+        "which skips the monitor. A cancelled run opens none. Acknowledge or resolve an incident in Settings on the web, "
+        "in Scheduled Tasks on the desktop, or through the incidents route. An incident stores times, counts, the "
+        "run id and a short reason code, never prompts, output or error text. Each schedule keeps its 20 newest resolved "
+        "incidents, and deleting the schedule deletes them. Built-in improvement loops are not tracked."
+    )
 
 
 def tool_schema_sanitization(wiring_status):
@@ -183,6 +255,27 @@ def child_checkpoint_relaunch(wiring_status):
     )
 
 
+def delegate_hardening(wiring_status):
+    daemon = "rust/crates/fw-daemon/src/"
+    status = wiring_status((
+        (daemon + "http/delegate_schema.rs", "parse_output_schema"),
+        (daemon + "runner/structured.rs", "impl CompletionSink for StructuredSink"),
+        (daemon + "runner/outage_sink.rs", "impl CompletionSink for OutageSink"),
+        (daemon + "runner/service/launch.rs", "self.prefix_stagger("),
+        ("rust/crates/fw-mcp/src/tools/delegate_tools.rs", '"output_schema"'),
+        ("web/assets/ops_panels.js", "outageText("),
+    ))
+    return (
+        f"**Structured results, provider outages & launch gap** \u00b7 {status}. "
+        "`POST /v1/delegates` and `delegate_task` accept an optional `output_schema`. A reply "
+        "that does not match gets one read-only repair attempt. "
+        "With `usage_limit_recovery` on, a prompt or delegate that failed on a provider outage "
+        "before doing any work is retried up to seven times within an hour. A delegate waits "
+        "at most 15 minutes. `prefix_stagger_ms` (default 0) spaces out delegates that start on "
+        "the same model. See [Delegate results and recovery](DELEGATES.md)."
+    )
+
+
 def context_precedence(wiring_status):
     checks = (
         (
@@ -252,3 +345,47 @@ def knowledge_notes(root, wiring_status):
         )
     notes.append(context_precedence(wiring_status))
     return notes
+
+
+def restart_when_idle(wiring_status):
+    daemon = "rust/crates/fw-daemon/src"
+    status = wiring_status((
+        ("web/index.html", "/assets/restart_panel.js"),
+        ("web/assets/restart_panel.js", "postUpdaterRestartWhenIdle"),
+        ("web/assets/restart_panel.js", "postUpdaterRestartCancel"),
+        ("web/assets/restart_panel.js", "postUpdaterRestartForce"),
+        (f"{daemon}/http/preflighted_dispatch.rs", "updater_restart_routes::"),
+        (f"{daemon}/runtime/daemon_loop.rs", "restart.poll("),
+        (f"{daemon}/runtime/daemon_loop.rs", "shutdown::finish("),
+        (f"{daemon}/main.rs", "--restart-when-idle"),
+    ))
+    return (
+        f"**Restart when idle** · {status}. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle "
+        "[--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then "
+        "restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. "
+        "`GET /v1/updater/status` reports what is still running and the result of the last restart."
+    )
+
+
+T3_DELIVERY_AND_RESTORE = (
+    "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in "
+    "read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP "
+    "runtime refusal. Steer keeps its runtime restriction. The receipt's `delivered_mode` "
+    "repeats what T3 reported: steered, queued or started. Restricted transfers return "
+    "HTTP 403. Check T3 runtime permissions before retrying the same takeover. An "
+    "uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery "
+    "independently of admission. The daemon sends queued envelopes in batches of eight, "
+    "rechecks restricted recipients and records each delivery in "
+    "`delivery-obligations.sqlite3`. A failed send is tried up to six times. An "
+    "uncertain send is repeated only by the operator. Urgent messages notify verified "
+    "native threads and delegates without copying the body into a wake.",
+    "**Bookmark restore** — Live & Wired. With automatic restore enabled, the next "
+    "recorded prompt uses the verified bookmark once and saves its digest with the user "
+    "turn. An existing clear snapshot can supply the same summary. Auto routing can "
+    "replace older conversation with a verified summary. It preserves system "
+    "instructions, pinned turns and handoffs, and stops if required context exceeds the "
+    "model or CLI budget. T3 checkpoints carry up to 4 KiB of portable summary with the "
+    "full bookmark digest and generation. After launch, the receiving node retries "
+    "pending profile writes on reopen and during recovery without relaunching. The "
+    "profile retains inherited ML restrictions even without a bookmark.",
+)

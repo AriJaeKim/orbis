@@ -11,6 +11,8 @@ pub(in crate::web_host_routes) struct Session {
     queue: Arc<PromptSteerQueue>,
     thread: Option<String>,
     prompt: String,
+    /// The user's message as the thread recorded it.
+    recorded: String,
     accepted_steer: Arc<AtomicBool>,
 }
 
@@ -24,6 +26,7 @@ impl Scope {
         config: Option<&WebHostConfig>,
         thread: Option<String>,
         prompt: Option<String>,
+        recorded: &str,
     ) -> Self {
         Self(
             ACTIVE.replace(config.zip(prompt).map(|(cfg, prompt)| Session {
@@ -31,6 +34,7 @@ impl Scope {
                 accepted_steer: Arc::default(),
                 thread,
                 prompt,
+                recorded: recorded.to_owned(),
             })),
         )
     }
@@ -54,6 +58,15 @@ pub(super) fn current(
                 request.provider == "codex" && request.prompt_id.as_ref() == Some(&s.prompt)
             })
             .cloned()
+    })
+}
+
+/// The interactive thread that owns `request` and the message it recorded, or `None` for a
+/// scheduled or detached prompt.
+pub(super) fn thread_of(request: &ResolvedPromptRequest) -> Option<(String, String)> {
+    ACTIVE.with_borrow(|scope| {
+        let scope = scope.as_ref().filter(|s| request.prompt_id.as_ref() == Some(&s.prompt))?;
+        Some((scope.thread.clone()?, scope.recorded.clone()))
     })
 }
 
@@ -280,7 +293,7 @@ impl Session {
                         self.accepted_steer.store(true, Ordering::Relaxed);
                         store.push_event(
                             &self.prompt,
-                            PromptTraceEvent::new("status", "Steer accepted", &id, "ok", elapsed),
+                            PromptTraceEvent::new("status", crate::web_host_routes::prompt_delivery::ACCEPTED_EVENT, &id, "ok", elapsed),
                         );
                     }
                     if final_ack_deadline.is_some() && live.pending.is_none() {

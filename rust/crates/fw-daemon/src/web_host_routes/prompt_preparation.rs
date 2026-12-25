@@ -1,18 +1,43 @@
 //! Assemble attachments, queued steers, workspace grounding and retrieval context.
 
 use super::prompt_provider_selection::PromptTarget;
+use super::prompt_retrieval::{AdmittedLimits, RagTrace, Retrieval};
 use super::*;
+
+fn record_rag(config: Option<&WebHostConfig>, prompt_id: Option<&str>, (record, payload): &RagTrace) {
+    if let Some((cfg, id)) = config.zip(prompt_id) {
+        cfg.prompt_trace_store.record_rag_stage_with_trace(id, record.clone(), payload.clone());
+    }
+}
 
 pub(super) struct PromptAugmentation {
     uploads: prompt_inputs::StagedUploads,
     reservation: Option<SteerReservation>,
     pub applied_steers: Vec<PromptSteerItem>,
     pub applied_wakes: std::collections::HashSet<u64>,
-    pub rag_trace: RagTraceRecord,
-    pub rag_trace_payload: RagTracePayload,
+    pub rag: Option<RagTrace>,
+    /// Retrieval an asynchronous turn still owes after its acknowledgement.
+    pending_retrieval: Option<Retrieval>,
 }
 
 impl PromptAugmentation {
+    /// Run the retrieval that preparation left for after the acknowledgement. An
+    /// interrupted turn skips it: dispatch ends that turn without a provider.
+    pub(super) fn retrieve_accepted(
+        &mut self,
+        resolved: &mut ResolvedPromptRequest,
+        policy: &mut Option<AutoRoutePolicy>,
+        limits: &AdmittedLimits,
+        config: Option<&WebHostConfig>,
+    ) {
+        let Some(retrieval) = self.pending_retrieval.take().filter(|_| !thread_prompt_interrupted()) else {
+            return;
+        };
+        let trace = retrieval.run_accepted(resolved, policy, limits);
+        record_rag(config, resolved.prompt_id.as_deref(), &trace);
+        self.rag = Some(trace);
+    }
+
     /// Retain the staged batch independently of provider submission. A recorded
     /// image can already be visible to a reader before steers are consumed.
     pub(super) fn commit_uploads(&mut self) {
@@ -144,7 +169,7 @@ pub(super) fn prepare_prompt(
     let resolved_project = req.project;
 
     // Pre-execution Dynamic RAG stage: runs right after AutoPolicy classification and before
-    // provider dispatch. KV-cache safe: never mutates static system prompts in `history`,
+    // provider dispatch. An asynchronous turn runs it after its 202. KV-cache safe: never mutates static system prompts in `history`,
     // attaching bounded retrieved context (<= 6144 bytes, <= 1500ms) ONLY at the user-turn tail.
     let rag_category = match auto_route_policy {
         Some(policy) => policy.category.clone(),
@@ -156,37 +181,34 @@ pub(super) fn prepare_prompt(
                 .suggested_category
         }
     };
-    let has_inline_file_context = !saved_paths.is_empty() || !processed_attachments.is_empty();
-    let rag_input = RagRouteInput {
-        prompt: raw_prompt,
-        category: Some(rag_category.as_str()),
-        touched_paths: &req.touched_paths,
-        project: resolved_project.as_deref(),
-        mode: req.mode.as_deref(),
+    let build = req.read_only != Some(true) && crate::oss_reuse::is_build(&rag_category, raw_prompt);
+    let retrieval = Retrieval {
+        stage: config.and_then(|cfg| cfg.dynamic_rag.clone()).unwrap_or_default(),
+        raw_prompt: raw_prompt.to_owned(),
+        category: rag_category,
+        project: resolved_project.clone(),
+        mode: req.mode,
         device_tier_override,
-        rag_auto_inject_override: req.rag_auto_inject,
-        has_inline_file_context,
+        auto_inject_override: req.rag_auto_inject.or_else(|| {
+            prompt_fast_path::skips_auto_rag(
+                raw_prompt, thread_id, resolved_project.as_deref(), &req.touched_paths,
+                config.is_some_and(|cfg| cfg.scheduled_turn),
+            ).then_some(false)
+        }),
+        touched_paths: req.touched_paths,
+        has_inline_file_context: !saved_paths.is_empty() || !processed_attachments.is_empty(),
     };
-    let rag_stage = config
-        .and_then(|cfg| cfg.dynamic_rag.clone())
-        .unwrap_or_default();
     append_workspace_grounding(&mut prompt_text, resolved_project.as_deref());
-    let pre_rag_prompt_len = prompt_text.len();
-    let rag_result = rag_stage.execute(&rag_input, &prompt_text);
-    let rag_trace_payload =
-        build_rag_trace_payload(&rag_result.trace, pre_rag_prompt_len, &rag_result.prompt);
-    prompt_text = rag_result.prompt;
-    if req.read_only != Some(true) && crate::oss_reuse::is_build(&rag_category, raw_prompt)
-        && let Some(settings) = settings
-    {
+    let (rag, pending_retrieval) = if req.asynchronous {
+        (None, Some(retrieval))
+    } else {
+        let (prompt, trace) = retrieval.run(&prompt_text);
+        prompt_text = prompt;
+        record_rag(config, prompt_id, &trace);
+        (Some(trace), None)
+    };
+    if build && let Some(settings) = settings {
         crate::oss_reuse::append(&mut prompt_text, settings);
-    }
-    if let (Some(pid), Some(cfg)) = (prompt_id, config) {
-        cfg.prompt_trace_store.record_rag_stage_with_trace(
-            pid,
-            rag_result.trace.clone(),
-            rag_trace_payload.clone(),
-        );
     }
 
     let resolved = ResolvedPromptRequest {
@@ -208,8 +230,8 @@ pub(super) fn prepare_prompt(
             uploads,
             applied_steers: Vec::new(),
             applied_wakes,
-            rag_trace: rag_result.trace,
-            rag_trace_payload,
+            rag,
+            pending_retrieval,
         },
     ))
 }

@@ -3,6 +3,7 @@ import { sendDaemonWebPrompt } from "./daemonThreads";
 import { sha256Hex } from "./sha256Hex";
 import { applySkills } from "./components/agent-brain/skillSettings";
 import { SAMPLE_MCP_IDS } from "./components/agent-brain/agentBrainState";
+import { resolveMcpServerKey } from "./components/agent-brain/mcpServerKey";
 import type { AgentBrainApplyRequest, AgentBrainApplyResult } from "./components/agent-brain/AgentBrainPanel";
 import type { HealthProbeState, SupportBundleArtifact, SupportBundleDisposition, SupportBundleExportFailure, SupportBundleExportResult } from "./components/commercial-ops/types";
 import { DAEMON_IPC_FAILURE_COPY } from "./components/commercial-ops/types";
@@ -30,11 +31,12 @@ export async function applyAgentBrainDraft(request: AgentBrainApplyRequest, read
     const before = mapMcpInventory(await read("GET", S4_ROUTES.mcp));
     if (!before.complete) return { ok: true, mcpStatuses: {} };
     for (const server of request.servers) {
-      if (SAMPLE_MCP_IDS.has(server.id) || before.servers.has(server.id)) continue;
+      const key = resolveMcpServerKey(server);
+      if (SAMPLE_MCP_IDS.has(server.id) || !key || before.servers.has(key)) continue;
       const body = mcpAddBody(server);
       if (!body) continue;
       const reply = asObject(await read("POST", S4_ROUTES.mcpServers, body), "MCP add reply");
-      if (reply.ok !== true || reply.name !== server.id) return { ok: false };
+      if (reply.ok !== true || reply.name !== key) return { ok: false };
     }
     const after = mapMcpInventory(await read("GET", S4_ROUTES.mcp));
     return { ok: true, mcpStatuses: mcpStatusesFor(request.servers, after) };

@@ -57,6 +57,12 @@ pub(crate) fn respond(
     }
     let mut job = live.rebuild.0.lock().unwrap_or_else(|e| e.into_inner());
     if head.method == "POST" && !job.running {
+        let Some(dir) = live.daemon_dir.as_deref().or_else(|| policy.map(RagPolicyStore::state_dir)) else {
+            return error(503, "estop_unavailable");
+        };
+        if crate::estop::active(dir) {
+            return error(503, crate::estop::BLOCKED);
+        }
         let Some(path) = live
             .rag
             .as_ref()

@@ -15,6 +15,7 @@ mod cancel_intent;
 mod clear;
 mod continuation_gate;
 mod dedup;
+mod delegate_index;
 mod delegate_lineage;
 mod delegates;
 pub(crate) mod project_assignment;
@@ -31,8 +32,10 @@ mod restart_lineage;
 mod scheduled;
 mod permission_ceiling;
 mod store;
+pub(crate) mod structured_output;
 mod patch;
 mod tail;
+mod tool_calls;
 mod validation;
 pub(crate) use validation::validate_title;
 mod wake;
@@ -45,6 +48,7 @@ pub use dedup::{
 };
 pub(crate) use auto_clear::PendingClear;
 pub(crate) use handoff::redact_portable;
+pub(crate) use delegate_index::{DelegateIndex, DelegateKey};
 pub(crate) use model::CancelIntent;
 pub(crate) use listing::ThreadMetadata;
 pub use model::{
@@ -65,6 +69,10 @@ pub use scheduled::{
     scheduled_work_thread_id,
 };
 pub use store::ThreadStore;
+pub use tool_calls::ToolCallRecord;
+pub(crate) use tool_calls::{
+    MAX_TOOL_CALLS, attach_tool_calls, bounded_tool_calls, valid_tool_call_id,
+};
 pub(crate) use validation::generate_id;
 pub use validation::{
     canonical_project_thread_id, validate_finish_reason, validate_id, validate_model,

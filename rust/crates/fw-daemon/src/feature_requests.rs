@@ -21,10 +21,9 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     fmt, io,
-    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -51,10 +50,6 @@ pub const DEFAULT_FR_DISPATCH_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_FR_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(15);
 /// Maximum retry backoff cap for a repeatedly failing feature request.
 pub const DEFAULT_FR_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(300);
-/// Maximum exponent for bounded exponential retry backoff (`2^MAX_FR_RETRY_EXPONENT`).
-pub const MAX_FR_RETRY_EXPONENT: u32 = 5;
-const FR_DISPATCHER_THREAD_NAME: &str = "fw-fr-dispatch";
-const FR_DISPATCH_OUTCOME_PANIC: &str = "feature request dispatcher tick panicked";
 /// Filename inside `<state_dir>`.
 pub const FEATURE_REQUESTS_FILE: &str = "feature-requests.json";
 /// On-disk schema version.
@@ -807,6 +802,10 @@ impl FeatureRequestStore {
         let Some(pos) = best_idx else {
             return Ok(None);
         };
+        // Admission may have changed while waiting for the store lock.
+        if crate::estop::active(&self.state_dir) {
+            return Ok(None);
+        }
         items[pos].status = FeatureRequestStatus::Dispatched;
         items[pos].updated_at_ms = now_ms;
         let claimed = items[pos].clone();
@@ -870,13 +869,12 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-fn compute_retry_backoff_ms(attempts: u32) -> i64 {
-    let shift = attempts.saturating_sub(1).min(MAX_FR_RETRY_EXPONENT);
-    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
-    let base_ms = u64::try_from(DEFAULT_FR_RETRY_BASE_BACKOFF.as_millis()).unwrap_or(15_000);
-    let max_ms = u64::try_from(DEFAULT_FR_RETRY_MAX_BACKOFF.as_millis()).unwrap_or(300_000);
-    let delay_ms = base_ms.saturating_mul(factor).min(max_ms);
-    i64::try_from(delay_ms).unwrap_or(i64::MAX)
+fn retry_delay_ms(attempts: u32) -> i64 {
+    fw_core::backoff::exponential_backoff_ms(
+        attempts,
+        u64::try_from(DEFAULT_FR_RETRY_BASE_BACKOFF.as_millis()).unwrap_or(15_000),
+        u64::try_from(DEFAULT_FR_RETRY_MAX_BACKOFF.as_millis()).unwrap_or(300_000),
+    )
 }
 
 /// Bounded auto-dispatcher that drains ready `queued` items from [`FeatureRequestStore`].
@@ -956,6 +954,11 @@ impl FeatureRequestDispatcher {
             }
         }
 
+        if crate::estop::active(&self.store.state_dir) {
+            self.record_error(crate::estop::BLOCKED, now_ms);
+            return None;
+        }
+
         let skip_ids: HashSet<String> = {
             let mut st = self
                 .state
@@ -977,12 +980,7 @@ impl FeatureRequestDispatcher {
                 return None;
             }
             Err(err) => {
-                let mut st = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.last_tick_at = Some(now_ms);
-                st.last_error = Some(err.to_string());
+                self.record_error(err.to_string(), now_ms);
                 return None;
             }
         };
@@ -996,7 +994,13 @@ impl FeatureRequestDispatcher {
         }
         let _in_flight_guard = InFlightGuard(&self.state);
 
-        match self.sink.dispatch(&claimed) {
+        // A pause during persistence must roll back the claim without launching work.
+        let dispatch = if crate::estop::active(&self.store.state_dir) {
+            Err(crate::estop::BLOCKED.to_owned())
+        } else {
+            self.sink.dispatch(&claimed)
+        };
+        match dispatch {
             Ok(receipt) => {
                 let mut final_record = claimed.clone();
                 if let Some(tid) = receipt
@@ -1062,7 +1066,7 @@ impl FeatureRequestDispatcher {
                         next_retry_at_ms: now_ms,
                     });
                 entry.attempts = entry.attempts.saturating_add(1);
-                let delay_ms = compute_retry_backoff_ms(entry.attempts);
+                let delay_ms = retry_delay_ms(entry.attempts);
                 entry.next_retry_at_ms = now_ms.saturating_add(delay_ms);
                 st.last_tick_at = Some(now_ms);
                 st.last_error = Some(match rollback {
@@ -1075,82 +1079,8 @@ impl FeatureRequestDispatcher {
     }
 }
 
-/// Background worker thread that ticks [`FeatureRequestDispatcher`] on a fixed interval.
-/// Stops and joins cleanly on [`FeatureRequestDispatcherWorker::shutdown`] or drop.
-pub struct FeatureRequestDispatcherWorker {
-    stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl FeatureRequestDispatcherWorker {
-    /// Spawn the background dispatcher thread polling every `interval`.
-    pub fn spawn(
-        dispatcher: Arc<FeatureRequestDispatcher>,
-        interval: Duration,
-    ) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_stop = Arc::clone(&stop);
-        let worker_wake = Arc::clone(&wake);
-        let handle = thread::Builder::new()
-            .name(FR_DISPATCHER_THREAD_NAME.into())
-            .spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
-                    let now_ms = Utc::now().timestamp_millis();
-                    if catch_unwind(AssertUnwindSafe(|| {
-                        let _ = dispatcher.tick(now_ms);
-                    }))
-                    .is_err()
-                    {
-                        eprintln!("fw-daemon: {FR_DISPATCH_OUTCOME_PANIC}");
-                        dispatcher.record_error(FR_DISPATCH_OUTCOME_PANIC, now_ms);
-                    }
-                    if worker_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let (lock, cvar) = &*worker_wake;
-                    let mut notified = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !*notified && !worker_stop.load(Ordering::Relaxed) {
-                        let (guard, _) = cvar
-                            .wait_timeout(notified, interval)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        notified = guard;
-                    }
-                    *notified = false;
-                }
-            })?;
-        Ok(Self {
-            stop,
-            wake,
-            handle: Some(handle),
-        })
-    }
-
-    /// Signal the worker to stop and join its thread.
-    pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let (lock, cvar) = &*self.wake;
-        {
-            let mut notified = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *notified = true;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for FeatureRequestDispatcherWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
+mod worker;
+pub use worker::FeatureRequestDispatcherWorker;
 
 #[cfg(test)]
 mod tests {
@@ -1549,6 +1479,36 @@ mod tests {
                 target_thread_id: Some(format!("{}_{}", self.thread_prefix, record.id)),
             })
         }
+    }
+
+    #[test]
+    fn estop_between_tick_admission_and_claim_leaves_queue_untouched() {
+        let dir = crate::storage::tests::TempDir::new("estop-claim");
+        let store = FeatureRequestStore::new(dir.path());
+        let request = store.create(make_req("proj-1", "Queued"), 100).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        assert!(!crate::estop::active(dir.path()));
+        crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
+        assert!(store.claim_next_queued(101, &HashSet::new()).unwrap().is_none());
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        crate::estop::clear(dir.path()).unwrap();
+        assert_eq!(store.claim_next_queued(102, &HashSet::new()).unwrap().unwrap().id, request.id);
+    }
+
+    #[test]
+    fn estop_keeps_feature_requests_queued_without_toggles() {
+        let dir = crate::storage::tests::TempDir::new("estop-feature");
+        let store = Arc::new(FeatureRequestStore::new(dir.path()));
+        let sink = Arc::new(MockDispatchSink::new("thr"));
+        let dispatcher = FeatureRequestDispatcher::new(store.clone(), None, sink.clone());
+        let request = store.create(make_req("proj-1", "Queued"), 100).unwrap();
+        crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
+        assert!(dispatcher.tick(101).is_none());
+        assert!(sink.calls().is_empty());
+        assert_eq!(store.list(None, None).unwrap().items[0].status, FeatureRequestStatus::Queued);
+        crate::estop::clear(dir.path()).unwrap();
+        assert_eq!(dispatcher.tick(102).unwrap().id, request.id);
+        assert_eq!(sink.calls(), [request.id]);
     }
 
     #[test]

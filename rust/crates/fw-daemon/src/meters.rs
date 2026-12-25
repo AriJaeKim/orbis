@@ -192,29 +192,32 @@ fn claude_shadow_diagnostic(
         None if written.is_some() => "LegacyWriteFallback",
         None => "Unknown",
     };
-    let observation_age_min = if provenance == "TranscriptMtimeProxy" {
+    // Judge freshness on the raw age. Rounding is for display only, so an age just past
+    // the bound is stale even when it prints as the bound itself.
+    let raw_age_min = if provenance == "TranscriptMtimeProxy" {
         observed
             .filter(|(t, _)| *t != 0.0 && *t - now <= FUTURE_SKEW_S)
-            .map(|(t, _)| round_to(((now - t).max(0.0)) / 60.0, 1))
+            .map(|(t, _)| (now - t).max(0.0) / 60.0)
     } else {
         None
     };
+    let would_reject = raw_age_min.map(|age| age > max_age_min);
     let cache_write_age_min = written
         .filter(|(t, _)| *t - now <= FUTURE_SKEW_S)
         .map(|(t, _)| round_to(((now - t).max(0.0)) / 60.0, 1));
-    let shadow_freshness = match observation_age_min {
-        Some(age) if age > max_age_min => "stale",
-        Some(_) => "within_bound",
+    let shadow_freshness = match would_reject {
+        Some(true) => "stale",
+        Some(false) => "within_bound",
         None => "unknown",
     };
     json!({
         "shadow_only": true,
         "observation_age_provenance": provenance,
-        "observation_age_min": observation_age_min,
+        "observation_age_min": raw_age_min.map(|age| round_to(age, 1)),
         "cache_write_age_min": cache_write_age_min,
         "freshness_bound_min": max_age_min,
         "freshness": shadow_freshness,
-        "would_reject": (observation_age_min.map(|age| age > max_age_min)),
+        "would_reject": would_reject,
     })
 }
 
@@ -420,6 +423,32 @@ pub(crate) fn codex_meter(read: &Result<Value, MeterError>, zone: &Zone, now: f6
 pub(crate) struct View {
     got: BTreeMap<String, (f64, Value)>,
     ok: BTreeMap<String, (f64, Value)>,
+    /// Failed reads in a row.
+    misses: BTreeMap<String, u32>,
+}
+
+/// Failed polls a good reading outlives.
+const GRACE_POLLS: u32 = 1;
+
+/// A CLI that was slow or fell over once, not one that answered with a refusal
+/// such as an unverified account or a missing window.
+fn transient(meter: &Value) -> bool {
+    meter["error"].as_str().is_some_and(|error| {
+        matches!(error, "cli_timeout" | "cli_failed")
+            || [MeterError::Timeout, MeterError::Unavailable]
+                .iter()
+                .any(|known| known.to_string() == error)
+    })
+}
+
+/// Older than three read periods, or read "after" now because the clock moved back.
+fn aged(agent: &str, at: f64, meter: &Value, now: f64, interval: f64) -> bool {
+    let every = if agent == "gemini" {
+        gemini::cadence(meter["source"] == "language_server", interval)
+    } else {
+        interval.max(MIN_POLL_S)
+    };
+    now - at > 3.0 * every || at - now > FUTURE_SKEW_S
 }
 
 impl View {
@@ -427,12 +456,47 @@ impl View {
     pub(crate) fn record(&mut self, agent: &str, at: f64, meter: Value) {
         if meter["ok"] == Value::Bool(true) {
             self.ok.insert(agent.to_owned(), (at, meter.clone()));
+            self.misses.remove(agent);
+        } else {
+            let misses = self.misses.entry(agent.to_owned()).or_default();
+            *misses = misses.saturating_add(1);
         }
         self.got.insert(agent.to_owned(), (at, meter));
     }
 
+    /// The good reading still shown after one transient failed poll of a CLI meter.
+    /// It keeps its own clock, so the normal age limit still ends it.
+    fn graced(&self, agent: &str, now: f64, interval: f64) -> Option<&(f64, Value)> {
+        let (_, failed) = self.got.get(agent)?;
+        let misses = self.misses.get(agent).copied().unwrap_or_default();
+        self.ok.get(agent).filter(|(at, last)| {
+            matches!(agent, "codex" | "gemini")
+                && (1..=GRACE_POLLS).contains(&misses)
+                && transient(failed)
+                && !aged(agent, *at, last, now, interval)
+        })
+    }
+
+    /// The failure behind a good reading that [`Self::render`] still shows.
+    pub(crate) fn graced_error(
+        &self,
+        agent: &str,
+        zone: &Zone,
+        now: f64,
+        interval: f64,
+    ) -> Option<Value> {
+        self.graced(agent, now, interval)?;
+        let (at, failed) = self.got.get(agent)?;
+        let mut out = json!({"error": failed["error"], "checked_at": zone.iso(*at)});
+        if failed["diagnostics"].is_object() {
+            out["diagnostics"] = failed["diagnostics"].clone();
+        }
+        Some(out)
+    }
+
     /// `status.json` "meters": each read as is, plus `checked_at`, `stale`, and
-    /// `last_ok` after a failure (`usage_daemon.Meters.view`).
+    /// `last_ok` after a failure (`usage_daemon.Meters.view`). One transient failed
+    /// poll keeps the good reading and names the failure in `last_error`.
     pub(crate) fn render(
         &self,
         agents: &[&str],
@@ -447,7 +511,8 @@ impl View {
         };
         let mut out = Map::new();
         for &agent in agents {
-            let Some((at, meter)) = self.got.get(agent) else {
+            let graced = self.graced(agent, now, interval);
+            let Some((at, meter)) = graced.or_else(|| self.got.get(agent)) else {
                 out.insert(
                     agent.to_owned(),
                     json!({"ok": false, "error": "not read yet", "stale": true, "checked_at": null}),
@@ -456,16 +521,11 @@ impl View {
             };
             let ok = meter["ok"] == Value::Bool(true);
             let mut entry = stamped(*at, meter);
-            let every = if agent == "gemini" {
-                gemini::cadence(meter["source"] == "language_server", interval)
-            } else {
-                interval.max(MIN_POLL_S)
-            };
-            let stale = !ok
-                || now - at > 3.0 * every
-                // Read "after" now: the clock moved back.
-                || at - now > FUTURE_SKEW_S;
+            let stale = !ok || aged(agent, *at, meter, now, interval);
             entry.insert("stale".into(), json!(stale));
+            if let Some(error) = self.graced_error(agent, zone, now, interval) {
+                entry.insert("last_error".into(), error);
+            }
             if !ok && let Some((ok_at, last)) = self.ok.get(agent) {
                 entry.insert("last_ok".into(), Value::Object(stamped(*ok_at, last)));
             }
@@ -475,6 +535,8 @@ impl View {
     }
 }
 
+#[cfg(test)]
+mod grace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +627,35 @@ mod tests {
         assert_eq!(meter["shadow_diagnostic"]["freshness"], "stale");
         assert_eq!(meter["shadow_diagnostic"]["would_reject"], true);
         assert_eq!(meter["error"], "stale");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_staleness_uses_raw_age_not_the_rounded_display() {
+        let dir = temp_root("fw-meters-claude-shadow-boundary");
+        // (bound, age, displayed age, stale?), all in minutes.
+        for (max, age, shown, stale) in [
+            (30.0, 30.04, 30.0, true),
+            (30.0, 30.0, 30.0, false),
+            (30.0, 29.96, 30.0, false),
+            // Rounding up must not make a fresh sample stale either.
+            (29.97, 29.96, 30.0, false),
+        ] {
+            saved(
+                &dir,
+                &json!({"observed_at": NOW - age * 60.0, "written_at": NOW,
+                        "observation_provenance": "TranscriptMtimeProxy",
+                        "rate_limits": {"five_hour": {"used_percentage": 42}}}),
+            );
+            let meter = claude_meter(&dir, &la(), max, NOW);
+            let shadow = &meter["shadow_diagnostic"];
+            assert_eq!(shadow["observation_age_min"], shown, "{age}");
+            assert_eq!(shadow["would_reject"], stale, "{age}");
+            let freshness = if stale { "stale" } else { "within_bound" };
+            assert_eq!(shadow["freshness"], freshness, "{age}");
+            // The diagnostic agrees with the live meter decision at the boundary.
+            assert_eq!(meter["ok"], !stale, "{age}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -907,12 +998,14 @@ mod tests {
             true
         );
 
-        // A failure is stale at once and carries the last good read.
-        view.record(
-            "codex",
-            NOW + 60.0,
-            json!({"ok": false, "error": "meter poll timed out"}),
-        );
+        // A second failure in a row is stale at once and carries the last good read.
+        for at in [NOW, NOW + 60.0] {
+            view.record(
+                "codex",
+                at,
+                json!({"ok": false, "error": "meter poll timed out"}),
+            );
+        }
         let m = view.render(&agents, &la(), NOW + 60.0, 30.0);
         assert_eq!(m["codex"]["ok"], false);
         assert_eq!(m["codex"]["stale"], true);

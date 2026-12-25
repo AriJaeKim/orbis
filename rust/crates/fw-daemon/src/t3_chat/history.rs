@@ -13,7 +13,6 @@ pub(crate) const MESSAGE_CHARS: usize = 32 * 1024;
 const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
 // Completed children stay listed for the Subthreads tray. The cap keeps one parent's list
 // bounded (about 100 x 0.5 KiB); `subagents_total` reports how many exist past it.
-const SUBAGENT_ROWS: usize = 100;
 const SUBAGENT_FIELD_CHARS: i64 = 64;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
@@ -132,6 +131,17 @@ pub(crate) enum Target<'a> {
     Outputs,
 }
 
+impl Target<'_> {
+    pub(super) fn cache_key(&self, query: Option<&str>) -> String {
+        let query = query.unwrap_or_default();
+        match self {
+            Self::Threads => format!("threads?{query}"),
+            Self::Thread(rest) => format!("threads/{rest}?{query}"),
+            Self::Outputs => format!("outputs?{query}"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Page {
     limit: Option<usize>,
@@ -141,10 +151,14 @@ pub(super) struct Page {
     before_id: Option<String>,
     before_seq: Option<i64>,
     before_trace_id: Option<String>,
+    tail: bool,
+    since: Option<String>,
+    view: Option<View>,
+    subthreads: subthreads::Query,
 }
 
 pub(super) enum Request {
-    Threads(u32),
+    Threads(ListPage),
     Outputs(Page),
     Thread(String, Page),
     Message(String, String),
@@ -224,7 +238,7 @@ impl Page {
         for pair in query.split_terminator('&') {
             let (name, raw) = pair.split_once('=').ok_or("invalid_query")?;
             let value = decode_query_component(raw)?;
-            let number = || !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit());
+            let number = || digits(&value);
             match name {
                 "limit" if page.limit.is_none() && number() => {
                     let n = value.parse().map_err(|_| "invalid_limit")?;
@@ -254,7 +268,20 @@ impl Page {
                 "cursor" if outputs && page.cursor.is_none() => {
                     page.cursor = Some(decode_cursor(&value).ok_or("invalid_cursor")?);
                 }
-                "before_id" if !outputs && page.before_id.is_none() && history_id(&value) => {
+                "tail" if !outputs && page.limit.is_none() && number() => {
+                    let n = value.parse().map_err(|_| "invalid_limit")?;
+                    if !(1..=MAX_PAGE_ROWS).contains(&n) {
+                        return Err("invalid_limit");
+                    }
+                    (page.limit, page.tail) = (Some(n), true);
+                }
+                "since_position" if !outputs && page.since.is_none() && history_id(&value) => {
+                    page.since = Some(value);
+                }
+                "view" if !outputs && page.view.is_none() => page.view = Some(View::parse(&value)?),
+                "before_id" | "before"
+                    if !outputs && page.before_id.is_none() && history_id(&value) =>
+                {
                     page.before_id = Some(value);
                 }
                 "before_seq" if !outputs && page.before_seq.is_none() && number() => {
@@ -265,13 +292,35 @@ impl Page {
                 {
                     page.before_trace_id = Some(value);
                 }
+                "subthreads_limit" if !outputs => page.subthreads.set_limit(&value)?,
+                "subthreads_cursor" if !outputs => page.subthreads.set_cursor(&value)?,
                 _ => return Err("invalid_query"),
             }
         }
-        if query.ends_with('&') || (page.before_trace_id.is_some() && page.before_seq.is_none()) {
+        let anchored = page.before_id.is_some() || page.before_seq.is_some();
+        if query.ends_with('&')
+            || (page.before_trace_id.is_some() && page.before_seq.is_none())
+            || (page.tail && (anchored || page.since.is_some()))
+            || (page.since.is_some() && anchored)
+            // A sequence only pages traces, which a summary omits.
+            || (page.before_seq.is_some() && page.view == Some(View::Summary))
+        {
             return Err("invalid_query");
         }
         Ok(page)
+    }
+
+    fn chars(&self) -> usize {
+        self.max_chars.unwrap_or(match self.view {
+            Some(View::Summary) => OUTPUT_PREVIEW_CHARS as usize,
+            _ => MESSAGE_CHARS,
+        })
+    }
+
+    fn wants_traces(&self) -> bool {
+        self.view != Some(View::Summary)
+            && self.since.is_none()
+            && (self.before_seq.is_some() || self.before_id.is_none())
     }
 }
 
@@ -282,12 +331,7 @@ impl Request {
             return Err("invalid_query");
         }
         match target {
-            Target::Threads if query.is_empty() => Ok(Self::Threads(0)),
-            Target::Threads => query
-                .strip_prefix("offset=")
-                .and_then(|v| v.parse().ok())
-                .map(Self::Threads)
-                .ok_or("invalid_query"),
+            Target::Threads => ListPage::parse(query).map(Self::Threads),
             Target::Outputs => Ok(Self::Outputs(Page::parse(query, true)?)),
             Target::Thread(rest) => {
                 let (raw, message) = match rest.split_once("/messages/") {
@@ -319,7 +363,7 @@ impl Request {
 
     pub(super) fn read(&self, db: &Connection) -> rusqlite::Result<Response> {
         let data = match self {
-            Self::Threads(offset) => list(db, *offset)?,
+            Self::Threads(page) => list_page(db, page)?,
             Self::Outputs(page) => {
                 let after = match &page.cursor {
                     None => None,
@@ -339,7 +383,7 @@ impl Request {
                 outputs(db, page, after)?
             }
             Self::Thread(id, page) => {
-                if let Some(mid) = &page.before_id
+                if let Some(mid) = page.before_id.as_ref().or(page.since.as_ref())
                     && !db
                         .prepare(
                             "SELECT 1 FROM orchestration_v2_projection_messages
@@ -521,8 +565,14 @@ pub(super) fn outputs(
     }
 }
 
+#[path = "pages.rs"]
+mod pages;
+pub(crate) use pages::ListPage;
+use pages::{View, digits, since};
 #[path = "saved_history.rs"]
 mod saved;
+#[path = "subthreads.rs"]
+mod subthreads;
 pub(crate) use saved::{
     RecentPage, check_saved_prefix, saved_detail, saved_response, saved_tail_matches,
 };
@@ -540,6 +590,9 @@ impl Page {
 // before_id anchors the message tuple. before_seq anchors the trace ordinal,
 // with before_trace_id disambiguating equal ordinals. Advance either or both.
 pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<Value> {
+    if let Some(anchor) = &page.since {
+        return since(db, id, anchor, page);
+    }
     let limit = page.limit.unwrap_or(DEFAULT_MESSAGE_ROWS);
     let mut messages = Vec::new();
     let mut more = false;
@@ -568,7 +621,7 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
             };
             let (item, bytes) = message(
                 row,
-                Some(page.max_chars.unwrap_or(MESSAGE_CHARS)),
+                Some(page.chars()),
                 max_bytes,
             )?;
             if bytes > remaining {
@@ -594,38 +647,8 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
          FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [id], |row| row.get(0),
     ).optional()?.flatten();
-    let mut agents = rows(
-        db,
-        "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
-         'status',status,'child_thread_id',child_thread_id,\
-         'model',substr(json_extract(payload_json,'$.model'),1,?4),\
-         'started_at',substr(json_extract(payload_json,'$.startedAt'),1,?4),\
-         'updated_at',updated_at,'completed_at',completed_at) \
-         FROM orchestration_v2_projection_subagents \
-         WHERE thread_id=?1 ORDER BY completed_at IS NULL DESC,updated_at DESC LIMIT ?2",
-        params![
-            id,
-            SUBAGENT_ROWS as i64,
-            MAX_TITLE_CHARS + REDACTION_LOOKAHEAD,
-            SUBAGENT_FIELD_CHARS
-        ],
-    )?;
-    for agent in &mut agents {
-        redact_field(&mut agent["title"], MAX_TITLE_CHARS);
-    }
-    // Count only when the page is full: a short page is already the whole list.
-    let subagents_total: i64 = if agents.len() < SUBAGENT_ROWS {
-        agents.len() as i64
-    } else {
-        db.query_row(
-            "SELECT count(*) FROM orchestration_v2_projection_subagents WHERE thread_id=?1",
-            [id],
-            |r| r.get(0),
-        )?
-    };
-    let subagents_truncated = subagents_total > agents.len() as i64;
     let limit = page.limit.unwrap_or(DEFAULT_TRACE_ROWS);
-    let mut traces = if (page.before_seq.is_some() || page.before_id.is_none())
+    let mut traces = if page.wants_traces()
         && db.table_exists(None, "orchestration_v2_projection_turn_items")?
     {
         trace::read(db, id, page, limit)?
@@ -635,12 +658,12 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
     let more = traces.len() > limit;
     traces.truncate(limit);
     traces.reverse();
-    Ok(
-        json!({"source":"t3","id":id,"parent_thread_id":parent.filter(|p| valid(p)),"messages":[],"subagents":agents,
-        "subagents_total":subagents_total,"subagents_truncated":subagents_truncated,"traces":traces,
+    let mut data = json!({"source":"t3","id":id,"parent_thread_id":parent.filter(|p| valid(p)),
+        "messages":[],"traces":traces,
         "next_before_id":null,"next_before_seq":more.then(||&traces[0]["seq"]),
-        "next_before_trace_id":more.then(||&traces[0]["id"])}),
-    )
+        "next_before_trace_id":more.then(||&traces[0]["id"])});
+    subthreads::attach(db, id, &page.subthreads, &mut data)?;
+    Ok(data)
 }
 
 #[cfg(test)]

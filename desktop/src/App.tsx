@@ -25,6 +25,9 @@ import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
+import { KeepAlive } from "./KeepAlive";
+import { persistEnvelopeToDaemon, useOnboardingDaemonSync } from "./onboardingSync";
+import { useIdlePreload } from "./useIdlePreload";
 import { scheduleClient } from "./components/scheduled-tasks/scheduleClient";
 import {
   FRESHNESS_LABEL, TRANSPORT_LABEL, connectionStatus, connectionStatusText, createConnectionRuntime,
@@ -50,7 +53,7 @@ import { TokenEconomicsCard } from "./components/token-economics";
 import type { SendPromptHandler, StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 import {
   DEFAULT_THREAD_MODEL, DEFAULT_THREAD_PROVIDER, INITIAL_DAEMON_WORKSPACE, PROMPTER_CLOSED, PROMPTER_LABEL,
-  applyPromptThreadUpdate, updateLocalPromptCount, DEFAULT_DAEMON_DEPS,
+  applyPromptThreadUpdate, applyThreadChange, updateLocalPromptCount, DEFAULT_DAEMON_DEPS,
   promptUpdateMaySelectThread,
   applyAuthoritativeDelegate, applyDaemonLiveEvent, closePrompter, formatDaemonError, triageDaemonError,
   hydrateDaemonDelegatesSnapshot, openPrompter, prompterLive, prompterSendHandler, reconcileThreadsSnapshot,
@@ -62,6 +65,7 @@ import {
   coalesceSnapshots, expiredCursor, extendHistory, readWorkspaceSummaries,
   type WorkspaceHistory,
 } from "./workspaceSnapshots";
+import { createDeltaBatcher, SkipWhileHidden } from "./chatViewport";
 import { DaemonEventStreamClosed } from "./daemonEvents";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
 import { buildDelegateSwimlanes } from "./timeline/swimlanes";
@@ -70,13 +74,13 @@ import {
   threadPinRank,
   fromDaemonThreads,
   type ThreadFilter,
-  resolveSelectedThreadId,
 } from "./threadsWorkspaceModel";
 import { buildSubagentInspectorTree, countWorkingSubagents } from "./components/subagentTreeAdapter";
 import { isChildLinkId } from "./threadChildLinks";
 import { mapThreadRunStateToSideChatStatus, type SideChatItem } from "./components/orchestrator-page/SideChatsStrip";
 import { ProvidersPacing } from "./ProvidersPacingPanel";
 import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
+import { useFullDelegate } from "./useFullDelegate";
 import { changePacing } from "./providersPacing";
 import {
   countActiveHooks, getBrowserStorage, loadGuideDismissed, loadMinimizedMap, loadMode, loadOnboardingState,
@@ -88,19 +92,16 @@ import type {
 } from "./types";
 
 import {
-  TimelinePanel, preloadTimeline,
-  FleetGraphPanel, preloadGraph,
-  ScheduledTasksPanel, preloadSchedules,
-  ImprovementLoops, preloadLoops,
-  OrbisFlowchartView, preloadFlowchart,
-  preloadDiagnostics,
-  preloadUpdates,
-  preloadThemeStudio,
+  TimelinePanel, 
+  FleetGraphPanel, 
+  ScheduledTasksPanel, 
+  ImprovementLoops, 
+  OrbisFlowchartView, 
   ThreadsWorkspaceDrawer, preloadThreads,
   OrchestratorPage, preloadPrompter,
   OnboardingModal, preloadOnboarding,
-  SubagentInspectorDrawer, preloadSubagents,
-  PanelWorkbench, preloadWorkbench,
+  SubagentInspectorDrawer, preloadSubagents, T3ThreadTranscript,
+  PanelWorkbench, IDLE_PRELOADS, preloadView,
 } from "./lazyPanels";
 import { WorkbenchChatContext } from "./components/live-chat/WorkbenchChatContext";
 import { FleetSettingsView } from "./settings/FleetSettingsView";
@@ -109,20 +110,6 @@ import { SafetySettingsView } from "./settings/SafetySettingsView";
 import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
 
 export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
-
-const viewPreloaders: Partial<Record<View, () => void>> = {
-  providers: preloadTimeline,
-  graph: preloadGraph,
-  flowchart: preloadFlowchart,
-  diagnostics: preloadDiagnostics,
-  updates: () => { preloadUpdates(); preloadThemeStudio(); },
-  schedules: () => { preloadSchedules(); preloadLoops(); },
-  panels: preloadWorkbench,
-};
-
-function preloadView(view: View) {
-  viewPreloaders[view]?.();
-}
 
 export { refreshLoadedThreadPage, type ThreadPageWindowState, type CompletionPageRefresh } from "./workspaceSnapshots";
 export const VIEWS: { id: View; label: string }[] = [
@@ -231,6 +218,8 @@ export function App(
   const setWorkspace = useCallback((update: (state: DaemonWorkspaceState) => DaemonWorkspaceState) => {
     setHistory(prev => ({ ...prev, workspace: update(prev.workspace) }));
   }, []);
+  const [deltas] = useState(() => createDeltaBatcher(batch =>
+    setHistory(prev => ({ ...prev, workspace: batch.reduce(applyWorkspaceEvent, prev.workspace) }))));
   const setThreadPageById = useCallback((update: (pages: WorkspaceHistory["pages"]) => WorkspaceHistory["pages"]) => {
     setHistory(prev => {
       const pages = update(prev.pages);
@@ -255,6 +244,7 @@ export function App(
   }, []);
   const lastEventIdRef = useRef<string | null>(null);
   const delegateSeqRef = useRef(0);
+  useFullDelegate(selectedSubagentId, workspace, setWorkspace, delegateSeqRef);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
   const [onboarding, setOnboarding] = useState<OnboardingState>(() => loadOnboardingState());
   // Keep the modal mounted after its first open so it can restore focus on close.
@@ -290,18 +280,14 @@ export function App(
   const modeSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const shellBgRef = useRef<HTMLDivElement | null>(null);
 
-  const handleSelectMode = useCallback((nextMode: ExperienceMode) => {
-    setMode(nextMode);
-    saveMode(nextMode);
-  }, []);
+  const handleSelectMode = useCallback((nextMode: ExperienceMode) => { setMode(nextMode); saveMode(nextMode); }, []);
 
   const handleCompleteOnboarding = useCallback((chosenMode: ExperienceMode, proEnvelope: ProOperatorEnvelope) => {
     const nextState: OnboardingState = { completed: true, skipped: false, mode: chosenMode, proEnvelope };
-    setMode(chosenMode);
-    saveMode(chosenMode);
-    setOnboarding(nextState);
-    saveOnboardingState(nextState);
+    setMode(chosenMode); saveMode(chosenMode);
+    setOnboarding(nextState); saveOnboardingState(nextState);
     setOnboardingOpen(false);
+    if (chosenMode === "pro") void persistEnvelopeToDaemon(proEnvelope, { setOnboarding });
   }, []);
 
   const handleSkipOnboarding = useCallback(() => {
@@ -493,8 +479,10 @@ export function App(
   }, [runCycle]);
   const connStatus = conn === null ? null : connectionStatus(conn, now, connection.current.config);
   useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), TICK_MS);
-    return () => window.clearInterval(id);
+    const tick = () => { if (document.visibilityState !== "hidden") setNow(Date.now()); };
+    const id = window.setInterval(tick, TICK_MS);
+    document.addEventListener("visibilitychange", tick);
+    return () => { window.clearInterval(id); document.removeEventListener("visibilitychange", tick); };
   }, []);
   useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
     if (!isLiveTauri()) return undefined;
@@ -503,7 +491,9 @@ export function App(
     return () => { current = false; };
   }, [now, releasePanels.tokenEconomics, releasePanels.license, releasePanels.orbisSnapshot]);
 
+  useIdlePreload(IDLE_PRELOADS);
   const live = prompterLive(source, connStatus);
+  useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
   const visited = useRef({ prompter: false, workbench: false });
@@ -538,6 +528,7 @@ export function App(
       setPageError(null);
       // Invalidate any older request still using the previous cursor.
       nextThreadPageGeneration(id);
+      deltas.flush();
       setHistory(prev => prev.workspace.selectedThreadId === id ? applyHistoryPage(prev, page, replace) : prev);
     } catch (err) {
       if (!current()) return;
@@ -615,6 +606,8 @@ export function App(
         if (parsed.id || parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
           lastEventIdRef.current = parsed.id;
         }
+        if (parsed.event.type === "thread_message_delta" && !parsed.event.done) { deltas.push(parsed); return; }
+        deltas.flush();
         if (parsed.event.type === "delegate_state_changed") {
           const eventSeq = ++delegateSeqRef.current;
           setWorkspace((prev) => applyDaemonLiveEvent(prev, parsed.event, parsed.id, eventSeq));
@@ -628,10 +621,11 @@ export function App(
           else if (!workspaceRef.current.threads[threadId]) void refreshThreads();
         }
       },
-      onResnapshot: refreshDaemonWorkspace,
+      onResnapshot: () => { deltas.flush(); refreshDaemonWorkspace(); },
       onError: (err) => {
         const recovery = err instanceof DaemonEventStreamClosed ? err.recovery : null;
         if (recovery) lastEventIdRef.current = recovery.id;
+        deltas.flush();
         void refreshDaemonWorkspace();
         setWorkspace((prev) => ({
           ...(recovery ? applyDaemonLiveEvent(prev, recovery.event, recovery.id) : prev),
@@ -644,6 +638,7 @@ export function App(
       retrySummaries.current = null;
       lastEventIdRef.current = handle.lastEventId();
       handle.stop();
+      deltas.flush();
       delegateDetails.dispose();
     };
   }, [live]);
@@ -722,15 +717,9 @@ export function App(
       else delete next[id];
       return next;
     });
-    setWorkspace((previous) => {
-      const threads = { ...previous.threads };
-      if (updated && threads[id]) threads[id] = { ...threads[id], ...updated };
-      if (!updated) delete threads[id];
-      const selectedThreadId = previous.selectedThreadId === id && (!updated || updated.archived)
-        ? resolveSelectedThreadId(null, Object.values(threads).filter((thread) => !thread.archived).map((thread) => thread.id))
-        : previous.selectedThreadId;
-      return { ...previous, threads, selectedThreadId };
-    });
+    // A prompt waiting for this save reads the ref before React renders again.
+    workspaceRef.current = applyThreadChange(workspaceRef.current, id, updated);
+    setWorkspace((previous) => applyThreadChange(previous, id, updated));
   };
 
   const handleCreateThread = useCallback(async () => {
@@ -797,6 +786,7 @@ export function App(
             return;
           }
           nextThreadPageGeneration(updated.id);
+          deltas.flush();
           setHistory(prev => page ? applyHistoryPage(prev, page) : applyHistoryAppend(prev, updated));
         },
       }, {
@@ -912,7 +902,7 @@ export function App(
           subtitle: !isThread ? (delegate?.summary ?? null) : null,
           kind: delegateIdSet.has(summary.id) || summary.parentThreadId !== null ? "subagent" : "thread",
           status: mapThreadRunStateToSideChatStatus(summary.runState),
-          model: summary.model,
+          model: summary.model, hostName: summary.hostName,
           unreadCount: summary.unreadCount,
         };
       })
@@ -1243,12 +1233,13 @@ export function App(
                 </Suspense>
               )}
               <div style={{ flex: 1, minWidth: 0 }}>
-                <Suspense fallback={null}>
+                <SkipWhileHidden active={prompter.open}><Suspense fallback={null}>
                   <OrchestratorPage
                     syncDelegation={live}
                     routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
                     state={prompterStateFromThread(snap?.data ?? null, live, activeThread, workspace.promptInFlight)}
                     entries={activeEntries}
+                    onSaveEffort={live ? (id, effort) => handleChangeThread(id, { type: "update", patch: { effort } }) : undefined}
                     onSendPrompt={effectiveSendHandler}
                     threadPills={threadsOpen ? undefined : prompterThreadPills}
                     onSelectThread={handleSelectThread}
@@ -1261,22 +1252,23 @@ export function App(
                     onInspectSubagents={() => setSubagentsOpen(true)}
                     experienceMode={mode}
                   />
-                </Suspense>
-                {selectedThreadId && threadPageById[selectedThreadId]?.gapCursor && (
-                  <button type="button" onClick={() => void handleLoadOlderMessages(true)} disabled={!live || threadPageById[selectedThreadId].loading}>
-                    Load missing messages
-                  </button>
-                )}
-                {selectedThreadId && threadPageById[selectedThreadId]?.hasMore && (
-                  <button type="button" onClick={() => void handleLoadOlderMessages()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
-                    {threadPageById[selectedThreadId]?.loading ? "Loading older messages…" : "Load older messages"}
-                  </button>
-                )}
-                {selectedThreadId && threadPageById[selectedThreadId]?.refreshNeeded && (
-                  <button type="button" onClick={() => void handleRefreshThreadHistory()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
-                    {threadPageById[selectedThreadId]?.loading ? "Refreshing thread history…" : "Refresh thread history"}
-                  </button>
-                )}
+                  {/* Inside the boundary: a page requested before the lazy list mounts would land above its window. */}
+                  {selectedThreadId && threadPageById[selectedThreadId]?.gapCursor && (
+                    <button type="button" onClick={() => void handleLoadOlderMessages(true)} disabled={!live || threadPageById[selectedThreadId].loading}>
+                      Load missing messages
+                    </button>
+                  )}
+                  {selectedThreadId && threadPageById[selectedThreadId]?.hasMore && (
+                    <button type="button" onClick={() => void handleLoadOlderMessages()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
+                      {threadPageById[selectedThreadId]?.loading ? "Loading older messages…" : "Load older messages"}
+                    </button>
+                  )}
+                  {selectedThreadId && threadPageById[selectedThreadId]?.refreshNeeded && (
+                    <button type="button" onClick={() => void handleRefreshThreadHistory()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
+                      {threadPageById[selectedThreadId]?.loading ? "Refreshing thread history…" : "Refresh thread history"}
+                    </button>
+                  )}
+                </Suspense></SkipWhileHidden>
               </div>
             </div>
           </div>
@@ -1306,7 +1298,7 @@ export function App(
               onOpenProject={handleSelectThread}
             />
           )}
-          {view === "providers" && (
+          <KeepAlive active={view === "providers" && !prompter.open}>
             <div className="stack">
               <div className="np-cta-row">
                 <button
@@ -1342,18 +1334,18 @@ export function App(
                 }
               />
             </div>
-          )}
+          </KeepAlive>
           {view === "graph" && (
             <Suspense fallback={null}>
               <FleetGraphPanel snap={snap} source={source} />
             </Suspense>
           )}
-          {view === "schedules" && (
+          <KeepAlive active={view === "schedules" && !prompter.open} deps={[]}>
             <Suspense fallback={null}>
               <ScheduledTasksPanel client={scheduleClient} />
               <ImprovementLoops />
             </Suspense>
-          )}
+          </KeepAlive>
           {(view === "panels" || visited.current.workbench) && (
             <Suspense fallback={null}>
               <WorkbenchChatContext.Provider value={{ thread: activeThread, live }}>
@@ -1371,7 +1363,8 @@ export function App(
               />
             </Suspense>
           )}
-          {view === "diagnostics" && (
+          <KeepAlive active={view === "diagnostics" && !prompter.open}
+            deps={[licenseSnapshot, Math.floor(now / 60_000), onboarding.proEnvelope, minimized]}>
             <SafetySettingsView
               licenseSnapshot={licenseSnapshot}
               nowUnixSecs={Math.floor(now / 1000)}
@@ -1391,8 +1384,8 @@ export function App(
               }
               onOpenOnboarding={() => setOnboardingOpen(true)}
             />
-          )}
-          {view === "updates" && (
+          </KeepAlive>
+          <KeepAlive active={view === "updates" && !prompter.open} deps={[onboarding.proEnvelope, minimized, themeState, mode]}>
             <FleetSettingsView
               envelope={onboarding.proEnvelope}
               minimized={minimized}
@@ -1409,7 +1402,7 @@ export function App(
                 />
               }
             />
-          )}
+          </KeepAlive>
         </main>
         <nav className="bottom-nav" aria-label="Mobile navigation">
           {VIEWS.map((t) => {
@@ -1439,6 +1432,7 @@ export function App(
                 onSelectNode={(nodeId) => setSelectedSubagentId(nodeId)}
                 onBack={() => setSelectedSubagentId(null)}
                 onStop={live ? (nodeId) => handleCancelDelegate(nodeId, true) : undefined}
+                renderDetail={(id) => live && id.startsWith("t3:") ? <T3ThreadTranscript threadId={id} /> : null}
                 disableEscape={Boolean(onboardingOpen) || cmdkOpen || addProviderOpen}
                 onClose={closeAgents}
               />

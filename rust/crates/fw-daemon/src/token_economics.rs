@@ -299,12 +299,12 @@ impl Aggregate {
         Some(Economics {
             processed_tokens: processed,
             cache_hit_pct: (input > 0)
-                .then(|| self.tokens.cached_input_tokens as f64 / input as f64 * 100.0),
+                .then_some(self.tokens.cached_input_tokens as f64 / input as f64 * 100.0),
             tokens: self.tokens,
             cost_complete,
             unpriced_tokens: self.unpriced_tokens,
             unpriced_pct: (processed > 0)
-                .then(|| self.unpriced_tokens as f64 / processed as f64 * 100.0),
+                .then_some(self.unpriced_tokens as f64 / processed as f64 * 100.0),
             total_cost_usd: cost_complete.then_some(self.cost_usd),
             cache_savings_usd: (cost_complete && !self.has_unknown_savings)
                 .then_some(self.cache_savings_usd),

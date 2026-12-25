@@ -1,0 +1,78 @@
+  /* 1. Obsidian: Crisp anodized slate discipline */
+  :root[data-theme-id="obsidian"] .panel:focus-within,
+  :root[data-theme-id="obsidian"] .composer:focus-within {
+    border-color: var(--line-focus);
+  }
+
+  /* 2. Alabaster: Editorial Swiss paper warmth & clean light separation */
+  :root[data-theme-id="alabaster"] .tag {
+    border-color: rgba(15, 17, 21, 0.14);
+  }
+  :root[data-theme-id="alabaster"][data-design-theme="glass"] #promptComposer .send-btn {
+    color: #ffffff;
+  }
+
+  /* 3. Midnight Neon: Subtle cyber glow accents */
+  :root[data-theme-id="midnight-neon"] .theme-card.is-active,
+  :root[data-theme-id="midnight-neon"] .composer:focus-within,
+  :root[data-theme-id="midnight-neon"] .tag.accent {
+    box-shadow: 0 0 16px -4px rgba(56, 189, 248, 0.28);
+  }
+  :root[data-theme-id="midnight-neon"] .bottom-tab.is-active::before {
+    box-shadow: 0 0 10px rgba(255, 79, 216, 0.55);
+  }
+
+  /* 4. Forest Calm: Organic soft radii & botanical serenity */
+  :root[data-theme-id="forest-calm"]:not([data-design-theme="instrument"]) .panel,
+  :root[data-theme-id="forest-calm"]:not([data-design-theme="instrument"]) .card,
+  :root[data-theme-id="forest-calm"]:not([data-design-theme="instrument"]) .kpi-card,
+  :root[data-theme-id="forest-calm"]:not([data-design-theme="instrument"]) .kpi-box,
+  :root[data-theme-id="forest-calm"]:not([data-design-theme="instrument"]) .quota-card,
+  :root[data-theme-id="forest-calm"]:not([data-design-theme="instrument"]) .composer {
+    border-radius: 20px;
+  }
+  :root[data-theme-id="forest-calm"] .composer-toolbar {
+    border-radius: 0 0 20px 20px;
+  }
+
+  /* 5. Amber Terminal: Crisp mono/CRT warmth */
+  :root[data-theme-id="amber-terminal"] .panel-title,
+  :root[data-theme-id="amber-terminal"] .kpi-box-title,
+  :root[data-theme-id="amber-terminal"] .tag {
+    font-family: var(--font-mono);
+  }
+  :root[data-theme-id="amber-terminal"] .panel,
+  :root[data-theme-id="amber-terminal"] .quota-card,
+  :root[data-theme-id="amber-terminal"] .composer {
+    box-shadow: inset 0 1px 0 rgba(245, 158, 11, 0.14);
+  }
+
+  /* 6. Sakura Studio: Soft sakura bloom */
+  :root[data-theme-id="sakura-anime"] .composer:focus-within,
+  :root[data-theme-id="sakura-anime"] .theme-card.is-active {
+    box-shadow: 0 0 18px -4px rgba(255, 133, 179, 0.28);
+  }
+  :root[data-theme-id="sakura-anime"] .app-header {
+    border-bottom-color: rgba(255, 133, 179, 0.22);
+  }
+
+  /* 7. High Contrast: Sharp AAA 2px borders & high-visibility focus */
+  :root[data-theme-id="high-contrast"] .panel,
+  :root[data-theme-id="high-contrast"] .card,
+  :root[data-theme-id="high-contrast"] .kpi-card,
+  :root[data-theme-id="high-contrast"] .kpi-box,
+  :root[data-theme-id="high-contrast"] .quota-card,
+  :root[data-theme-id="high-contrast"] .modal,
+  :root[data-theme-id="high-contrast"] .composer,
+  :root[data-theme-id="high-contrast"] .settings-sheet,
+  :root[data-theme-id="high-contrast"] .setting-group,
+  :root[data-theme-id="high-contrast"] .theme-card,
+  :root[data-theme-id="high-contrast"] .tool-btn,
+  :root[data-theme-id="high-contrast"] .mini-btn,
+  :root[data-theme-id="high-contrast"] .tag {
+    border-width: 2px;
+  }
+  :root[data-theme-id="high-contrast"] :focus-visible {
+    outline: 2px solid #FFFFFF;
+    outline-offset: 2px;
+  }

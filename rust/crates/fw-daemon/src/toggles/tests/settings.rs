@@ -74,6 +74,14 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         assert_eq!(loaded["max_ram_pct"], ram);
         assert_eq!(json!(saved_engine.limits.max_open_prs), open_prs);
     }
+    for (sent, status) in [(json!(30_001), 400), (json!(-1), 400), (json!("5"), 400), (json!(5_000), 200)] {
+        body["engine_settings"]["prefix_stagger_ms"] = sent;
+        assert_eq!(send(&body).status, status);
+    }
+    assert_eq!(store.load().unwrap().engine_settings.unwrap().prefix_stagger_ms, Some(5_000));
+    body["engine_settings"]["prefix_stagger_ms"] = Value::Null;
+    assert_eq!(send(&body).status, 200);
+    assert_eq!(store.load().unwrap().engine_settings.unwrap().prefix_stagger_ms, None);
     body["engine_settings"]["disk_free_gb"] = Value::Null;
     assert_eq!(send(&body).status, 200);
     assert_eq!(
@@ -344,4 +352,65 @@ fn maximize_usage_pacing_routes_compute_glide_and_preserve_unknown() {
         read("/v1/pacing", &status)["maximize_usage"]["codex"]["status"],
         "unknown"
     );
+}
+
+#[test]
+fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_values() {
+    let store = ToggleStore::new(temp_root("project-pool-settings"));
+    let (status, providers) = snap_values();
+    let snap = Snapshot { status: &status, providers: &providers };
+    let send = |refill: Value| {
+        let bytes = json!({"engine_settings":{
+            "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",
+            "phone_https_bridge":false, "parallel_streams":null, "slot_refill":refill,
+            "limits":{"max_concurrent_agents":null,"max_open_prs":null,"max_backlog_items":null}
+        }}).to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
+        route_with_toggles(
+            &req_bytes("POST", "/v1/toggles", &headers, bytes.as_bytes()),
+            &snap, Some(&store), Some(&bearer()), at_now(),
+        ).status
+    };
+    let refill = |pools: Value| json!({"enabled":true,"min_active_streams":2,"project_pools":pools});
+    let saved = || json!(store.load().unwrap().engine_settings.unwrap().slot_refill)["project_pools"].clone();
+    let full = json!([{"project_id":"pmh-sidekick","label":"PMH Sidekick","enabled":true,"min_workers":1,
+        "max_workers":null,"priority_weight":250,"stretch_enabled":false,"preferred_hosts":["desktop-1"]}]);
+    assert_eq!(send(refill(full.clone())), 200);
+    assert_eq!(saved(), full);
+    for bad in [
+        json!([{"project_id":"orbis","max_worker":2}]),
+        json!([{"project_id":"Orbis"}]),
+        json!([{"project_id":"orbis"},{"project_id":"orbis"}]),
+        json!([{"project_id":"orbis","min_workers":3,"max_workers":2}]),
+        json!([{"project_id":"orbis","priority_weight":0}]),
+        json!([{"label":"No ID"}]),
+        json!({"project_id":"orbis"}),
+    ] {
+        assert_eq!(send(refill(bad.clone())), 400, "{bad}");
+        assert_eq!(saved(), full);
+    }
+    assert_eq!(send(json!({"enabled":false,"min_active_streams":3})), 200);
+    assert_eq!(saved(), full, "a client without pool support must not remove them");
+    assert_eq!(send(refill(json!([{"project_id":"orbis"}]))), 200);
+    assert_eq!(saved()[0]["priority_weight"], 100);
+    assert_eq!(send(refill(json!([]))), 200);
+    assert_eq!(store.load().unwrap().engine_settings.unwrap().slot_refill.pools(), []);
+
+    let guards = |list: Value| json!({"enabled":true,"min_active_streams":2,"host_guards":list});
+    let kept = || json!(store.load().unwrap().engine_settings.unwrap().slot_refill)["host_guards"].clone();
+    let list = json!([{"host":"*","max_cpu_pct":85,"max_ram_pct":80},{"host":"tower","max_cpu_pct":90,"max_ram_pct":null},
+        {"host":"laptop","max_cpu_pct":95,"max_ram_pct":null}]);
+    assert_eq!(send(guards(list.clone())), 200);
+    for bad in [
+        json!([{"host":"tower","max_cpu":90}]),
+        json!([{"host":"tower"}]),
+        json!([{"host":"tower","max_cpu_pct":101}]),
+        json!([{"host":"tower","max_cpu_pct":90},{"host":"Tower","max_cpu_pct":95}]),
+    ] {
+        assert_eq!(send(guards(bad.clone())), 400, "{bad}");
+    }
+    assert_eq!(send(json!({"enabled":false,"min_active_streams":3})), 200);
+    assert_eq!(kept(), list, "a client without guard support must not remove them");
+    assert_eq!(send(guards(json!([]))), 200);
+    assert_eq!(kept(), json!([]));
 }

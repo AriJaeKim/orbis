@@ -31,7 +31,7 @@ function client(url = primary, respond = async () => ({ status: 200 })) {
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
   };
   const context = vm.createContext(Object.assign(win, { URL, AbortController, setTimeout, clearTimeout }));
-  const page = fs.readFileSync(require.resolve("../web/index.html"), "utf8");
+  const page = require("./support/web_page.cjs").dashboardPage();
   vm.runInContext(page.match(/<script id="fwServerOrigins">([\s\S]*?)<\/script>/)[1], context);
   for (const file of ["delegate_events", "peer_failover"]) {
     vm.runInContext(fs.readFileSync(require.resolve("../web/assets/" + file + ".js"), "utf8"), context);

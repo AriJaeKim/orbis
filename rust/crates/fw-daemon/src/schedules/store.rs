@@ -1,5 +1,6 @@
 //! Schedule persistence, atomic mutations and record management.
 
+use super::monitor::StoredMonitor;
 use super::validation::{
     apply_routing, explicit_target, validate_core_id, validate_display_timezone,
     validate_optional_id, validate_prompt, validate_requested_status,
@@ -60,6 +61,7 @@ pub struct ScheduleStore {
     #[cfg(test)]
     parses: AtomicUsize,
     due_hint: crate::due_hint::DueHint,
+    pub(super) memory_state: state_db::MemoryState,
     #[cfg(test)]
     pub(super) fail_persist: AtomicBool,
     #[cfg(test)]
@@ -71,10 +73,21 @@ pub struct ScheduleStore {
 }
 
 impl ScheduleStore {
+    /// The directory of a durable store, for files that live beside it.
+    pub(crate) fn state_dir(&self) -> Option<&Path> {
+        let parent = self.path.as_deref()?.parent().unwrap_or(Path::new("."));
+        Some(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+    }
+
     pub fn in_memory() -> Self {
         Self {
             path: None,
             revision: Mutex::default(),
+            memory_state: Default::default(),
             #[cfg(test)]
             parses: AtomicUsize::new(0),
             items: Mutex::default(),
@@ -97,6 +110,11 @@ impl ScheduleStore {
             ..Self::in_memory()
         };
         drop(store.snapshot(true)?);
+        // Leftover rows are only clutter. A database that cannot be read, or a
+        // writer that holds the lock, must not stop schedules that need neither.
+        if let Err(err) = store.prune_orphan_state() {
+            eprintln!("warning: stale schedule notes and monitor rows were not removed: {err}");
+        }
         Ok(store)
     }
 
@@ -152,6 +170,7 @@ impl ScheduleStore {
                 {
                     item.status = ScheduleStatus::Paused;
                     item.next_run_at_ms = None;
+                    item.retry = None;
                     item.last_outcome = Some(format_error_outcome(&ScheduleError::InvalidInput(
                         format!("invalid_routing: {why}"),
                     )));
@@ -299,7 +318,7 @@ impl ScheduleStore {
         let mut staged = map.clone();
         let (changed, result) = f(&mut staged)?;
         if changed {
-            self.persist_locked(&staged)?;
+            self.cascade_state(&map.records, &staged.records, || self.persist_locked(&staged))?;
             // The next read must apply the same load-time normalization as a restart.
             *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.prune_outputs(&map.records, &staged.records);
@@ -334,9 +353,7 @@ impl ScheduleStore {
             return self.create_reserved(body.schedule, now_ms, None, body.auto_retire);
         };
         let dir = self
-            .path
-            .as_deref()
-            .and_then(Path::parent)
+            .state_dir()
             .ok_or_else(|| ScheduleError::Io("durable schedule store required".into()))?;
         // Serialize keyed creates through publication, so simultaneous retries
         // see the committed record, never a transient missing schedule.
@@ -401,6 +418,7 @@ impl ScheduleStore {
         let model = validate_optional_id(req.model, "model")?;
         let reasoning_effort = validate_reasoning_effort(req.reasoning_effort)?;
         let next_run_at_ms = compute_next_run_ms(&req.cadence, now_ms)?;
+        let monitor = req.monitor.map(StoredMonitor::accept).transpose()?;
 
         self.mutate_and_persist(|staged| {
             staged.retain(|_, record| !record.retired(now_ms));
@@ -417,6 +435,9 @@ impl ScheduleStore {
                 target_node: req.target_node,
                 auto_retire,
                 stall: None,
+                monitor,
+                retry: None,
+                free_runs: 0,
                 compute: req.compute,
                 route: req.route,
                 actions_mode: req.actions_mode,
@@ -483,6 +504,10 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let changed = if record.status == ScheduleStatus::Active {
                 record.status = ScheduleStatus::Paused;
+                record.retry = None;
+                true
+            } else if record.status == ScheduleStatus::Paused && record.retry.is_some() {
+                record.retry = None;
                 true
             } else {
                 false
@@ -498,6 +523,7 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let changed = if record.status == ScheduleStatus::Paused {
                 record.auto_retire = false;
+                record.retry = None;
                 record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
                 record.status = ScheduleStatus::Active;
                 true
@@ -540,6 +566,7 @@ impl ScheduleStore {
     ) -> Result<ScheduleRecord, ScheduleError> {
         let UpdateScheduleRequest {
             compute,
+            monitor,
             read_only, target_node,
             execution_mode,
             route,
@@ -565,6 +592,7 @@ impl ScheduleStore {
         let target_given = explicit_target(target_thread_id.as_deref());
         let target = target_thread_id.map(schedule_output::target).transpose()?;
         if compute.is_none()
+            && monitor.is_none()
             && route.is_none()
             && actions_mode.is_none()
             && backlog_repo.is_none()
@@ -585,6 +613,9 @@ impl ScheduleStore {
         {
             return Err(ScheduleError::InvalidInput("no fields to update".into()));
         }
+        let monitor = monitor
+            .map(|change| change.map(StoredMonitor::accept).transpose())
+            .transpose()?;
         let name = name
             .map(|raw| validate_short_label(&raw, "name", MAX_NAME_LEN))
             .transpose()?;
@@ -660,6 +691,9 @@ impl ScheduleStore {
                 record.compute = compute;
                 stall::replace(record);
             }
+            if let Some(monitor) = monitor {
+                record.monitor = monitor;
+            }
             if let Some(provider) = provider {
                 record.provider = provider;
             }
@@ -679,13 +713,19 @@ impl ScheduleStore {
             record.validate_provider()?;
             let resumed =
                 status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;
+            let paused = status == Some(ScheduleStatus::Paused);
             if let Some(status) = status {
                 record.status = status;
             }
+            if paused {
+                record.retry = None;
+            }
             if let Some(cadence) = cadence {
                 record.cadence = cadence;
+                record.retry = None;
                 record.next_run_at_ms = cadence_next_ms;
             } else if resumed {
+                record.retry = None;
                 record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
             }
             Ok((*record != before, record.clone()))

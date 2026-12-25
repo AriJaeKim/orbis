@@ -65,9 +65,9 @@ class FeatureCatalogTests(unittest.TestCase):
         atlas = catalog.atlas
         tabs, settings, _, _ = atlas.web_inventory()
         views, components = catalog.desktop()
-        panels = [n for group in components.values() for n in group if n.endswith("Panel")]
-        matrix, _, _ = reality.classify(atlas.route_groups(), atlas.tool_groups(),
-                                        atlas.cli_commands(), tabs, settings, views, panels)
+        panels = catalog.desktop_panels(components)
+        matrix, _, _, _ = reality.classify(atlas.route_groups(), atlas.tool_groups(),
+                                           atlas.cli_commands(), tabs, settings, views, panels)
         baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
         reality.check_wiring(matrix, baseline)
         reality.check_base_debt(baseline)
@@ -192,12 +192,14 @@ class FeatureCatalogTests(unittest.TestCase):
             section = doc.split(start, 1)[1].split(end, 1)[0]
             names = re.findall(r"`([^`]+)`", section)
             self.assertEqual(len(set(names)), int(counts[label]), label)
-        # Lowercase render helpers also end in Panel.tsx but are not React components.
-        panels = [p.stem for p in (ROOT / "desktop/src").rglob("*Panel.tsx")
-                  if p.stem[0].isupper() and "__tests__" not in p.parts]
+        panels = catalog.desktop_panels(catalog.desktop()[1])
         desktop = doc.split("### Desktop Tauri", 1)[1].split("### Android", 1)[0]
-        self.assertCountEqual(panels, re.findall(r"`([A-Z]\w*Panel)`", desktop))
+        for panel in panels:
+            self.assertIn(f"`{panel}`", desktop)
         self.assertEqual(int(counts["Desktop panels"]), len(panels))
+        self.assertNotIn("## Other API surfaces", doc)
+        self.assertIn("/v1/prompt/trace", doc.split("## Core Platform & Control Plane\n", 1)[1].split("\n## ", 1)[0])
+        self.assertIn("`tests/**/test_*.py`", doc)
         self.assertIn("(FEATURE_CATALOG.md)", atlas)
 
     def test_scorecard_reconciles_each_entry(self):
@@ -242,8 +244,12 @@ class FeatureCatalogTests(unittest.TestCase):
         families = reality.atlas.route_groups()
         self.assertEqual(entries["API route families"], {name[1:] for name in families})
         self.assertEqual(entries["Hook modes"], set(reality.hooks()))
-        self.assertTrue({"prompt_cache_guard", "surgical_read_guard"} <= entries["Hook modes"])
+        self.assertTrue({"prompt_cache_guard", "surgical_read_guard", "write_security_scan"} <= entries["Hook modes"])
         self.assertEqual(entries["Curated loops"], set(reality.loops()))
+        self.assertIn("### Known scope limits & local-only controls", section)
+        for advisory in manifest.get("advisories", ()):
+            for item in advisory["items"]:
+                self.assertIn(f"`{item}`", section)
         self.assertEqual(entries["Mobile shells and screens"], set(reality.mobile()))
 
     def test_reality_section_only_drift(self):
@@ -471,7 +477,7 @@ class FeatureCatalogTests(unittest.TestCase):
         manifest = json.loads(reality.atlas.read(reality.MANIFEST))
         scripts = reality.web_scripts(page)
         routes = reality.handlers()
-        called = reality.web_calls(page, scripts)
+        called = reality.web_calls(page, scripts) | reality.feature_reality_callers.web_callers(page, scripts)
         statuses = reality.settings_status(settings, page, scripts, routes & called, manifest["bindings"])
         for label in ("Reply defaults", "Quick Jump & Live Commands", "Interface Style", "Font Size",
                       "Menu Size", "Live Subsystem JSON Inspector", "Model + Effort Routing",
@@ -532,3 +538,31 @@ class FeatureCatalogTests(unittest.TestCase):
             matrix["Web tabs"]["chats"] = status
             reality.apply_gaps(matrix, [gap], registered)
             self.assertEqual(matrix["Web tabs"]["chats"], expected)
+
+    def test_manifest_advisories_validate_evidence_without_mutating_matrix(self):
+        matrix = {"Web tabs": {"chats": reality.LIVE}}
+        advisory = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
+                        note="Local preference only.", source="web/index.html",
+                        source_token='id="fwCheckUpdatesBtn"')
+        rows = reality.apply_advisories(matrix, [advisory], set())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(matrix["Web tabs"]["chats"], reality.LIVE)
+        for bad in ({"source_token": "missing-token-999"}, {"items": ["gone"]},
+                    {"items": ["chats", "chats"]}, {"note": "bad `char`"}, {"status": reality.LIVE}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                reality.apply_advisories(matrix, [dict(advisory, **bad)], set())
+        for non_live in (reality.BUILT, reality.PARTIAL, reality.DEAD):
+            with self.subTest(non_live=non_live), self.assertRaisesRegex(ValueError, "non-live"):
+                reality.apply_advisories({"Web tabs": {"chats": non_live}}, [advisory], set())
+
+    def test_resource_aliases_disclosed_without_inflating_called(self):
+        self.assertFalse(hasattr(reality, "V1_COMPAT_ALIASES"))
+        aliases = reality.resource_aliases(reality.DAEMON, reality.routing_source())
+        self.assertEqual(aliases["DashboardSnapshot"], ("/v1/dashboard", "/v1/dashboard/snapshot"))
+        self.assertEqual(aliases["ModelCatalog"], ("/v1/models", "/v1/models/catalog"))
+        called = {"/v1/dashboard/snapshot", "/v1/models/catalog"}
+        registered = {"/v1/dashboard", "/v1/dashboard/snapshot", "/v1/models", "/v1/models/catalog"}
+        pairs = reality.uncalled_resource_aliases(aliases, registered, called)
+        self.assertEqual(pairs, [("/v1/dashboard", "/v1/dashboard/snapshot"),
+                                 ("/v1/models", "/v1/models/catalog")])
+        self.assertEqual(called, {"/v1/dashboard/snapshot", "/v1/models/catalog"})

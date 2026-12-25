@@ -1,7 +1,9 @@
 import { useChatLayoutEffect } from "./useChatLayoutEffect";
+import { TailList, useStickToBottom } from "../../chatViewport";
 import { PendingAttachment, useAttachmentStore, useLiveChatAttachments, type AttachmentStore } from "./LiveChatAttachments";
 import { COMPOSER_FILE_ACCEPT } from "../../composerUploads";
 import { modelEffort } from "../../carbon";
+import type { SendMode } from "../../midTurn";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import "./live-chat.css";
@@ -45,7 +47,7 @@ export interface LiveChatComposerViewProps {
   dispatch: (action: LiveChatAction) => void;
   recordedThread?: boolean;
   attachmentStore?: AttachmentStore;
-  onSend?: (files?: readonly File[]) => void;
+  onSend?: (files?: readonly File[], mode?: SendMode) => void;
   onCancelRun?: () => void;
   cancellingRun?: boolean;
   onApproveTool?: (messageId: string, cardId: string) => void;
@@ -112,6 +114,8 @@ export function LiveChatComposerView({
   const apiEnabled = api?.enabled && validateProviderConfig(api).length === 0;
   const familyModels = MODELS_BY_FAMILY[state.config.family] ?? MODELS_BY_FAMILY.auto;
   const isStreaming = state.streamingRunId !== null;
+  const canSteer = isStreaming && !!recordedThread && !!onSend;
+  const sendDisabled = !onSend || cancellingRun || state.context.clearing || (!state.draft.trim() && state.attachments.length === 0);
   const ctxPct = contextUsagePct(state.context.usedTokens, state.context.windowTokens);
   const ctxText = formatContextMeter(state.context.usedTokens, state.context.windowTokens);
 
@@ -120,18 +124,23 @@ export function LiveChatComposerView({
     el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
   }
 
-  function handleSend() {
+  function handleSend(mode?: SendMode) {
     if (!onSend || cancellingRun || state.context.clearing) return;
     if (!state.draft.trim() && state.attachments.length === 0) return;
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
-    if (recordedThread) onSend(selectedFiles());
+    if (recordedThread) onSend(selectedFiles(), mode);
     else onSend();
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     const native = e.nativeEvent as { isComposing?: boolean };
+    if (canSteer && e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !native.isComposing) {
+      e.preventDefault();
+      if (!e.repeat && !state.attachments.length) handleSend("steer");
+      return;
+    }
     if (shouldSendOnKeyDown(e.key, e.shiftKey, native.isComposing === true)) {
       e.preventDefault();
       if (!e.repeat) handleSend();
@@ -144,6 +153,8 @@ export function LiveChatComposerView({
   }
 
   const output = useReplyDisclosure(state.threadId, state.messages.filter(m => m.role === "assistant"));
+  const sent = state.messages.filter(m => m.role === "user");
+  const feed = useStickToBottom<HTMLElement>(state.threadId, state.messages, sent[sent.length - 1]?.id);
 
   return (
     <section className="lc-panel" aria-label="Live thread chat and prompt composer">
@@ -187,26 +198,23 @@ export function LiveChatComposerView({
         </div>
       </div>
 
-      <div className="lc-feed" role="log" aria-live="polite" aria-label="Thread messages">
-        {state.messages.length === 0 ? (
-          <div className="lc-empty">
-            {!recordedThread && "Describe your goal to start a live thread. "}Press Enter to send, Shift+Enter for a newline.
-          </div>
-        ) : (
-          state.messages.map((msg) => (
-            <MessageItem
-              key={msg.id}
-              message={msg}
-              disclosure={output.props(msg.id)}
-              onToggleCard={(cardId) => dispatch({ type: "TOGGLE_TOOL_CARD", messageId: msg.id, cardId })}
-              onApprove={msg.streaming && onApproveTool ? (cardId) => onApproveTool(msg.id, cardId) : undefined}
-              onReject={msg.streaming && onRejectTool ? (cardId) => onRejectTool(msg.id, cardId) : undefined}
-              pendingToolIds={msg.streaming ? pendingToolIds : undefined}
-              onRestore={onRestoreSubmission ? () => onRestoreSubmission(msg.id) : undefined}
-            />
-          ))
-        )}
-      </div>
+      <TailList as="div" className="lc-feed" role="log" aria-live="polite" aria-label="Thread messages"
+        listRef={feed.ref} onScroll={feed.onScroll} items={state.messages} scope={state.threadId} identity={msg => msg.id}
+        empty={<div className="lc-empty">
+          {!recordedThread && "Describe your goal to start a live thread. "}Press Enter to send, Shift+Enter for a newline.
+        </div>}
+        renderItem={msg => (
+          <MessageItem
+            key={msg.id}
+            message={msg}
+            disclosure={output.props(msg.id)}
+            onToggleCard={(cardId) => dispatch({ type: "TOGGLE_TOOL_CARD", messageId: msg.id, cardId })}
+            onApprove={msg.streaming && onApproveTool ? (cardId) => onApproveTool(msg.id, cardId) : undefined}
+            onReject={msg.streaming && onRejectTool ? (cardId) => onRejectTool(msg.id, cardId) : undefined}
+            pendingToolIds={msg.streaming ? pendingToolIds : undefined}
+            onRestore={onRestoreSubmission ? () => onRestoreSubmission(msg.id) : undefined}
+          />
+        )} />
 
       {onResumeFollowUps && (
         <div className="lc-status" role="status">
@@ -467,12 +475,21 @@ export function LiveChatComposerView({
                   {cancellingRun ? "Stopping…" : recordedThread ? "Stop waiting" : "Stop / Cancel Run"}
                 </button>
               )}
+              {canSteer && (
+                <>
+                  <button type="button" className="lc-btn" title="Send after the current turn"
+                    disabled={sendDisabled} onClick={() => handleSend("queue")}>Queue</button>
+                  <button type="button" className="lc-btn"
+                    title={state.attachments.length ? "Files cannot join a running turn. Queue them instead." : "Send to the running turn (Ctrl+Enter)"}
+                    disabled={sendDisabled || state.attachments.length > 0} onClick={() => handleSend("steer")}>Steer</button>
+                </>
+              )}
               {(!isStreaming || onSend) && (
                 <button
                   type="button"
                   className="lc-btn lc-btn-primary"
-                  disabled={!onSend || cancellingRun || state.context.clearing || (!state.draft.trim() && state.attachments.length === 0)}
-                  onClick={handleSend}
+                  disabled={sendDisabled}
+                  onClick={() => handleSend()}
                 >
                   Send
                 </button>
@@ -556,6 +573,7 @@ function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, p
 
       {message.delivery === "waiting" && <div className="lc-delivery" role="status">Queued for next turn</div>}
       {message.delivery === "steering" && <div className="lc-delivery" role="status">Sending follow-up?</div>}
+      {message.delivery === "steered" && <div className="lc-delivery" role="status">Steered</div>}
       {message.delivery === "queued" && <div className="lc-delivery" role="status">Queued for current turn</div>}
       {message.delivery === "pending" && <div className="lc-delivery" role="status">Pending</div>}
       {message.delivery === "rejected" && (

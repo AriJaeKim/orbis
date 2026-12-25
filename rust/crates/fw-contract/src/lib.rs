@@ -2,7 +2,9 @@
 //! Core operations of the authenticated daemon API. Audience describes the
 //! intended consumer, not an access control decision.
 
+pub mod backlog_claims;
 pub mod delegation_contract;
+pub mod delivery;
 pub mod dispatch;
 pub mod hook_health;
 pub mod mailbox;
@@ -11,7 +13,10 @@ pub mod operations;
 pub mod pairing;
 pub mod payload;
 pub mod project_memory;
+pub mod schedule_incidents;
+pub mod schedule_state;
 pub mod settings;
+pub mod slot_refill;
 pub mod thread_api;
 pub mod thread_bookmark;
 pub mod thread_lifecycle;
@@ -95,15 +100,19 @@ const fn route(
 /// Canonical static paths only. Legacy web aliases and implicit HEAD are omitted.
 #[rustfmt::skip]
 pub const CANONICAL_V1_ROUTES: &[Route] = &[
+    route("GET", "/v1/estop", Operator, "Read the global emergency stop", true),
+    route("POST", "/v1/estop", Operator, "Pause new work without interrupting existing runs", true),
+    route("DELETE", "/v1/estop", Operator, "Resume admission of new work", true),
     route("GET", "/v1/health", Operator, "Check daemon liveness, version and environment", false),
     route("GET", "/v1/ready", Operator, "Check snapshot readiness", true),
     route("GET", "/v1/status", Ui, "Read daemon status", true),
     route("GET", "/v1/live", Ui, "Read live fleet state", true),
     route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
-    route("GET", "/v1/peers", Ui, "Read linked computers and workers", true),
+    route("GET", "/v1/peers", Ui, "Read linked computers, workers, roles and config sync status", true),
     route("POST", "/v1/peers/pairing-code", Ui, "Generate a one-time peer pairing code", true),
-    route("POST", "/v1/peers", Ui, "Manage peer links and submit scoped work", true),
+    route("POST", "/v1/peers", Ui, "Manage peer links, roles and config sync, and submit scoped work", true),
     route("GET", "/v1/delegation/balance", Ui, "Read node capacity and balance policy", true),
+    route("GET", "/v1/slot-refill/pools", Ui, "Read live worker budgets for each project", true),
     route("PUT", "/v1/delegation/balance/policy", Ui, "Update the balance policy", true),
     route("POST", "/v1/attachments", Ui, "Upload a prompt attachment", true),
     route("POST", "/v1/transcribe", Ui, "Transcribe prompt audio", true),
@@ -200,6 +209,13 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", mailbox::MESSAGES, Internal, "Poll mailbox message envelopes for a recipient", true),
     route("POST", mailbox::MESSAGES, Internal, "Send a mailbox message envelope", true),
     route("POST", mailbox::MESSAGE_ACK, Internal, "Acknowledge a mailbox message envelope", true),
+    route("GET", delivery::DELIVERIES, Operator, "List mailbox delivery obligations", true),
+    route("POST", delivery::DELIVERY_REPLAY, Operator, "Send an unconfirmed or failed delivery again", true),
+    route("POST", delivery::DELIVERY_DISCARD, Operator, "Stop retrying a delivery", true),
+    route("GET", delivery::DEAD_TARGETS, Operator, "List archived or deleted delivery targets", true),
+    route("POST", delivery::DEAD_TARGETS_CLEAR, Operator, "Clear dead targets and retry waiting deliveries", true),
+    route("GET", delivery::LOOP_GUARD, Operator, "Read mailbox loop limits and active holds", true),
+    route("PUT", delivery::LOOP_GUARD, Operator, "Replace mailbox loop limits", true),
     route("GET", "/v1/telemetry/resources", Operator, "Read resource telemetry", true),
     route("GET", "/v1/token-economics", Operator, "Read token economics", true),
     route("GET", "/v1/prs", Operator, "List watched pull requests", true),
@@ -216,6 +232,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/updater/check", Operator, "Check for an updater release", true),
     route("POST", "/v1/updater/remove", Operator, "Disable and remove auto-updater", true),
     route("POST", "/v1/updater/restore", Operator, "Restore auto-updater", true),
+    route("POST", "/v1/updater/restart-when-idle", Operator, "Restart the daemon after running work finishes", true),
+    route("POST", "/v1/updater/restart-cancel", Operator, "Cancel a pending daemon restart", true),
+    route("POST", "/v1/updater/restart-force", Operator, "Restart the daemon without waiting for running work", true),
     route("GET", "/v1/tailscale/status", Ui, "Read Tailscale mesh status", true),
     route("GET", "/v1/rag/policy", Ui, "Read RAG policy configuration", true),
     route("PUT", "/v1/rag/policy", Operator, "Replace RAG policy configuration", true),
@@ -245,6 +264,12 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/token-efficiency/status", Operator, "Inspect provider token settings", true),
     route("POST", "/v1/token-efficiency/apply", Operator, "Preview or apply token settings", true),
     route("POST", "/v1/token-efficiency/rollback", Operator, "Restore provider settings", true),
+    route("GET", "/v1/hooks/write-scan", Ui, "Read write scan rules and waivers", true),
+    route("PUT", "/v1/hooks/write-scan", Ui, "Replace write scan waivers", true),
+    route("PUT", "/v1/packs/{id}/waivers", Ui, "Replace a pack's scan waivers", true),
+    route("GET", "/v1/pack-removals", Ui, "List removed packs", true),
+    route("POST", "/v1/pack-removals", Ui, "Mark a pack as removed", true),
+    route("DELETE", "/v1/pack-removals/{id}", Ui, "Allow a locally removed pack again", true),
     route("GET", "/v1/hooks/health", Operator, "Report per-client hook target health", true),
     route("POST", "/v1/hooks/repair", Operator, "Preview or apply hook target repair from a local session", true),
     route("GET", "/v1/local-llm/status", Ui, "Read local LLM runtime status", true),
@@ -270,12 +295,43 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
     route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
     route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
+    route("POST", "/v1/backlog/split-slice", Operator, "Split a slice into child tasks", true),
+    route("POST", "/v1/backlog/claim-next", Operator, "Lease the next open backlog task", true),
+    route("POST", "/v1/backlog/{id}/claim", Operator, "Lease a backlog task for one worker", true),
+    route("POST", "/v1/backlog/{id}/heartbeat", Operator, "Extend a backlog task lease", true),
+    route("POST", "/v1/backlog/{id}/release", Operator, "Release a backlog task lease", true),
+    route("POST", "/v1/backlog/{id}/complete", Operator, "Complete a leased backlog task", true),
     route("POST", "/v1/schedules/{id}/run", Operator, "Queue a manual schedule run", true),
+    route("GET", schedule_state::NOTEPAD, Ui, "Read the notes a schedule keeps between runs", true),
+    route("PUT", schedule_state::NOTEPAD, Ui, "Insert or replace one schedule note", true),
+    route("DELETE", schedule_state::NOTEPAD, Ui, "Remove one schedule note, or all with all=true", true),
     route("GET", "/v1/thread-output", Ui, "Read bounded redacted thread output", true),
     route(GET, turn_events::TURN_EVENTS, Ui, "Read durable turn lifecycle events after a sequence cursor", true),
     route(GET, turn_settlement::TURN_SETTLEMENT, Ui, "Read whether a thread or turn may settle and what it waits on", true),
     route("GET", "/v1/ui/theme", Ui, "Read UI theme and sidebar row preferences", true),
     route("PATCH", "/v1/ui/theme", Ui, "Update UI theme and sidebar row preferences", true),
+    route("GET", "/v1/cores", Ui, "List Core instructions", true),
+    route("GET", "/v1/cores/template", Ui, "Read the Core template", true),
+    route("POST", "/v1/cores", Ui, "Create a Core", true),
+    route("PATCH", "/v1/cores/{id}", Ui, "Edit a Core", true),
+    route("DELETE", "/v1/cores/{id}", Ui, "Delete a Core", true),
+    route("POST", "/v1/cores/{id}/duplicate", Ui, "Duplicate a Core", true),
+    route("GET", "/v1/schedules/{id}", Ui, "Read a schedule", true),
+    route("PATCH", "/v1/schedules/{id}", Ui, "Edit a schedule", true),
+    route("DELETE", "/v1/schedules/{id}", Ui, "Delete a schedule", true),
+    route("GET", "/v1/schedules/{id}/runs/{run}/artifact", Ui, "Download a schedule run artifact", true),
+    route("GET", schedule_incidents::INCIDENTS, Ui, "List schedule incidents, unresolved first", true),
+    route("PATCH", schedule_incidents::INCIDENT, Ui, "Acknowledge or resolve one schedule incident", true),
+    route("GET", "/v1/schedules/blueprints", Ui, "List automation blueprints", true),
+    route("POST", "/v1/schedules/blueprints", Ui, "Create a custom blueprint", true),
+    route("PUT", "/v1/schedules/blueprints/{id}", Ui, "Replace a custom blueprint", true),
+    route("DELETE", "/v1/schedules/blueprints/{id}", Ui, "Delete a custom blueprint", true),
+    route("POST", "/v1/schedules/blueprints/{id}/instantiate", Ui, "Create a schedule from a blueprint", true),
+    route("GET", "/v1/prompt/budget", Ui, "Read the size of daemon-added prompt parts", true),
+    route("GET", "/v1/prompt/history", Ui, "Read recent prompt history", true),
+    route("GET", "/v1/prompt/steer", Ui, "Read pending prompt steering", true),
+    route("POST", "/v1/prompt/steer", Ui, "Steer a running prompt", true),
+    route("GET", "/v1/prompt/trace", Ui, "Read prompt trace events", true),
 ];
 
 #[test]

@@ -5,6 +5,7 @@
 use super::steer_journal::{SteerJournal, SteerTargetSnapshot};
 use super::*;
 
+mod replay;
 mod transaction;
 use transaction::{QueueResult, UNAVAILABLE};
 
@@ -202,17 +203,7 @@ impl PromptSteerQueue {
 
         self.transact(true, |inner| {
             let admitted_at = Instant::now();
-            // The short-lived deduplication cache is empty after a restart. A retry of
-            // an outstanding item must still resolve to the original delivery.
-            if request_id.is_some_and(|id| {
-                inner.submissions.contains(target_id, id, admitted_at)
-                    || inner.buckets.get(target_id).is_some_and(|bucket| {
-                        bucket.items.iter()
-                            .chain(&bucket.in_flight)
-                            .chain(&bucket.awaiting_ack)
-                            .any(|item| item.request_id.as_deref() == Some(id))
-                    })
-            }) {
+            if request_id.is_some_and(|id| inner.accepted(target_id, id, admitted_at)) {
                 return Err((409, "duplicate_request_id"));
             }
             if when_idle.rejects(target_active) {
@@ -429,6 +420,9 @@ impl PromptSteerQueue {
         });
         let mut applied_wakes = std::collections::HashSet::new();
         let mut applied_account_watch = false;
+        let steer_bytes: usize = reservation.items.iter().map(|s| s.message.len()).sum();
+        let mut account_notices =
+            super::batch_wake_notice::AccountNotices::new(prompt.len() + steer_bytes, &wakes);
         for run in queued_runs_in_delivery_order(&runs) {
             if run.lane == Lane::UserFollowUp {
                 let steer = &reservation.items[run.ordinal as usize];
@@ -447,13 +441,7 @@ impl PromptSteerQueue {
                         (secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES)
                     }
                     crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM => {
-                        let summary =
-                            super::batch_wake_notice::format_account_watch_wake_notice(&wake.payload)
-                                .unwrap_or_else(|| wake.payload.to_string());
-                        (
-                            secrets::redact_string(&summary),
-                            super::batch_wake_notice::MAX_ACCOUNT_WATCH_WAKE_NOTICE_BYTES,
-                        )
+                        (account_notices.notice(&wake.payload), usize::MAX)
                     }
                     _ => (
                         secrets::redact_string(&wake.payload.to_string()),
@@ -521,7 +509,7 @@ impl PromptSteerQueue {
             for item in &mut moved {
                 to.clone_into(&mut item.target_id);
             }
-            moved.extend(bucket.items.drain(..));
+            moved.append(&mut bucket.items);
             moved.make_contiguous().sort_by_key(PromptSteerItem::arrival);
             bucket.items = moved;
             bucket.last_activity = Some(Instant::now());

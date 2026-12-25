@@ -4,6 +4,8 @@ Orbis stands on the shoulders of a huge amount of open-source software, open-wei
 
 For formal copyright and third-party notices bundled in release archives, see [NOTICE](NOTICE) and [LICENSE](LICENSE).
 
+The global ESTOP follows [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) and [gastownhall/gastown](https://github.com/gastownhall/gastown) (MIT).
+
 ## Testers
 
 Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
@@ -29,6 +31,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 - **[flate2](https://github.com/rust-lang/flate2-rs) & [miniz_oxide](https://github.com/Frommi/miniz_oxide)** — Pure-Rust deflate/gzip compression for release archive verification and backups.
 - **[ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) & [sha2](https://github.com/RustCrypto/hashes)** — Ed25519 signature verification and SHA-256 hashing for signed updates and evidence receipts.
 - **[regex](https://github.com/rust-lang/regex)** — Fast regular-expression matching for secret redaction and hook guards.
+- **[html5gum](https://github.com/untitaker/html5gum)** — HTML tokenizer that turns feed post bodies into plain text.
 - **[windows-sys](https://github.com/microsoft/windows-rs)** — Direct Windows API bindings for file locking, headless process management, and system diagnostics.
 
 ## Desktop & Web
@@ -51,6 +54,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 ## Guardrails & Token Efficiency
 
 - **[zackruce/antigravity-token-guard](https://github.com/zackruce/antigravity-token-guard)** (MIT) — Prompt-cache warming, rule editing, command-output limits, and surgical read guards. See [NOTICE](NOTICE) for the MIT permission notice.
+- **[anthropics/claude-plugins-official](https://github.com/anthropics/claude-plugins-official)** (Apache-2.0) — The `security-guidance` plugin's dangerous-code patterns, adapted for the write security scan. See [NOTICE](NOTICE).
 
 ## Infrastructure & Design Inspiration
 
@@ -63,7 +67,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 - **[pingdotgg/t3code](https://github.com/pingdotgg/t3code)** (MIT License, Copyright (c) 2026 T3 Tools Inc.) — Thread-centric multi-agent orchestration, runtime reliability, and telemetry patterns adapted into Orbis (see [NOTICE](NOTICE) for full MIT license text; upstream trademarks and visual assets are not used).
 
 - **[earendil-works/pi](https://github.com/earendil-works/pi)** by Mario Zechner and Earendil Works (MIT, Copyright (c) 2026 Earendil Inc.) informed Orbis's prompt cache warming policy. See [NOTICE](NOTICE) for the MIT permission notice.
-- **[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)** (MIT, Copyright (c) 2025 Nous Research) informed Orbis's repetition detection, tool schema sanitization (`tools/schema_sanitizer.py`), safe tool-argument coercion (`tools/arg_coercion.py`), fail-closed diagnostics redaction, exact-value streaming secret scrubbing, URL `sk-` slug filtering, preview URL safety checks (`tools/browser_url_policy.py`, `utils/url_safety.py`), bounded hook output spilling, process-tree stop order with a survivor check (`terminal_backends/process_registry_termination.py`), bounded event replay (`tui_gateway/event_replay.py`), and open server-request re-delivery (`tui_gateway/server_requests.py`). See [NOTICE](NOTICE) for the MIT permission notice. The adaptation excludes upstream credentials, the Google Cloud OAuth Client ID, Nous Portal endpoints, and upstream branding.
+- **[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)** (MIT, Copyright (c) 2025 Nous Research) informed Orbis's repetition detection, tool schema sanitization (`tools/schema_sanitizer.py`), safe tool-argument coercion (`tools/arg_coercion.py`), monitor-mode schedules (`cron/monitor.py`), zero-tool schedule retries (`cron/unreachable_retry.py`), per-schedule notes (`cron/notepad.py`), fail-closed diagnostics redaction, exact-value streaming secret scrubbing, URL `sk-` slug filtering, preview URL safety checks (`tools/browser_url_policy.py`, `utils/url_safety.py`), bounded hook output spilling, process-tree stop order with a survivor check (`terminal_backends/process_registry_termination.py`), bounded event replay (`tui_gateway/event_replay.py`), open server-request re-delivery (`tui_gateway/server_requests.py`), prompt-cache divergence attribution (`agent/prompt_cache_lifecycle/divergence.py`), usage-anchored token accounting (`agent/usage_anchor.py`), and the designs of tiered slash-command ranking, typed-slot automation blueprints, the memory pressure banner, stale chunk reload recovery and the prompt budget breakdown. See [NOTICE](NOTICE) for the MIT permission notice. The adaptation excludes upstream credentials, the Google Cloud OAuth Client ID, Nous Portal endpoints, and upstream branding.
 - **[azakhary/humanoit](https://github.com/azakhary/humanoit)** (MIT) — its companion pairing flow (`companion/pairing.mjs`) inspired Orbis's origin-bound browser pairing: short-lived grants, a local approval step, and remembered connections stored only as token digests. Reimplemented in Rust; no code was copied.
 
 ## X Posts, Write-Ups & Community Concepts

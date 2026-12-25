@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -255,7 +255,7 @@ impl GhCli {
     /// success flag with the captured text. Stderr is discarded (it can carry tokens).
     fn run(&self, args: &[&str], max_bytes: usize) -> Result<(bool, GhText), GhError> {
         let program = if cfg!(windows) { "gh.exe" } else { "gh" };
-        let mut command = Command::new(program);
+        let mut command = fw_core::child_env::command(program, fw_core::child_env::Child::Github);
         command
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
@@ -1245,8 +1245,8 @@ impl PrWatcher {
         report
     }
 
-    /// Return true when a due worker starts. Only the worker reads watch state.
-    pub fn spawn_tick_if_due(self: &Arc<Self>, interval: Duration) -> bool {
+    /// Return true when a due worker starts; it holds `permit`. Only the worker reads watch state.
+    pub fn spawn_tick_if_due(self: &Arc<Self>, interval: Duration, permit: impl Send + 'static) -> bool {
         {
             let mut last = lock(&self.last_tick);
             if last.is_some_and(|at| at.elapsed() < interval) {
@@ -1257,13 +1257,13 @@ impl PrWatcher {
                 return false;
             }
         }
-        let slot = TickSlot(Arc::clone(self));
+        let slot = (TickSlot(Arc::clone(self)), permit);
         thread::Builder::new()
             .name("fw-pr-watch-tick".into())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !slot.0.is_empty() {
-                        slot.0.tick(Utc::now());
+                    if !slot.0.0.is_empty() {
+                        slot.0.0.tick(Utc::now());
                     }
                 }));
                 drop(slot);
@@ -1608,9 +1608,9 @@ pub(crate) mod tests {
         let guard = lock(&watcher.watches);
         let other = Arc::clone(&watcher);
         let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || tx.send(other.spawn_tick_if_due(Duration::ZERO)).unwrap());
+        thread::spawn(move || tx.send(other.spawn_tick_if_due(Duration::ZERO, ())).unwrap());
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        assert!(!watcher.spawn_tick_if_due(Duration::ZERO));
+        assert!(!watcher.spawn_tick_if_due(Duration::ZERO, ()));
         drop(guard);
         let start = Instant::now();
         while watcher.running.load(Ordering::Acquire) {
@@ -1619,10 +1619,10 @@ pub(crate) mod tests {
         }
         watcher.watch(URL, None, now()).unwrap();
         // The empty probe started the interval, so the next loop pass does not re-probe.
-        assert!(!watcher.spawn_tick_if_due(Duration::from_secs(3600)), "empty probe throttled");
-        assert!(watcher.spawn_tick_if_due(Duration::ZERO));
+        assert!(!watcher.spawn_tick_if_due(Duration::from_secs(3600), ()), "empty probe throttled");
+        assert!(watcher.spawn_tick_if_due(Duration::ZERO, ()));
         assert!(
-            !watcher.spawn_tick_if_due(Duration::from_secs(3600)),
+            !watcher.spawn_tick_if_due(Duration::from_secs(3600), ()),
             "interval not elapsed"
         );
     }

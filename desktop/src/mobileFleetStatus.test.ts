@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let html: string;
 let page: Document;
@@ -8,7 +9,7 @@ beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
   readWebFile = (relPath: string) => fs.readFileSync(`../web/${relPath.replace(/^\/+/, "")}`, "utf8");
-  html = readWebFile("index.html");
+  html = dashboardHtml;
   page = new DOMParser().parseFromString(html, "text/html");
 });
 

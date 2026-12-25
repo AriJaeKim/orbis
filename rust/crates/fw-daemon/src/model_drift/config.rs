@@ -81,6 +81,12 @@ pub const DEFAULT_RECOVERY_CONFIRM_SAMPLES: u32 = 5;
 pub const DEFAULT_MIN_STATE_DWELL_SECS: u64 = 300;
 /// Smallest gap required between an enter and its exit threshold.
 pub const MIN_HYSTERESIS_GAP: f64 = 0.05;
+/// Rounding slack for the gap check: 0.70 - 0.65 is slightly below 0.05 in binary floats.
+const HYSTERESIS_GAP_TOLERANCE: f64 = 1e-9;
+
+fn gap_is_wide_enough(low: f64, high: f64) -> bool {
+    high - low >= MIN_HYSTERESIS_GAP - HYSTERESIS_GAP_TOLERANCE
+}
 /// Largest dwell a user may configure (1 day).
 pub const MAX_STATE_DWELL_SECS: u64 = 24 * 3600;
 /// Largest recovery confirmation run a user may configure.
@@ -201,13 +207,16 @@ impl DriftConfig {
         if !unit(self.degraded_enter_health) || !unit(self.degraded_exit_health) {
             return Err(DriftError::InvalidInput("invalid_health_threshold"));
         }
-        if self.degraded_exit_health - self.degraded_enter_health < MIN_HYSTERESIS_GAP {
+        if !gap_is_wide_enough(self.degraded_enter_health, self.degraded_exit_health) {
             return Err(DriftError::InvalidInput("hysteresis_gap_too_small"));
         }
         if !unit(self.throttled_enter_error_rate) || !unit(self.throttled_exit_error_rate) {
             return Err(DriftError::InvalidInput("invalid_error_rate_threshold"));
         }
-        if self.throttled_enter_error_rate - self.throttled_exit_error_rate < MIN_HYSTERESIS_GAP {
+        if !gap_is_wide_enough(
+            self.throttled_exit_error_rate,
+            self.throttled_enter_error_rate,
+        ) {
             return Err(DriftError::InvalidInput("hysteresis_gap_too_small"));
         }
         if !(1..=MAX_RECOVERY_CONFIRM_SAMPLES).contains(&self.recovery_confirm_samples) {

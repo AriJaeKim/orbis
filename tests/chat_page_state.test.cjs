@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 const read = file => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
-const html = read("index.html").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 function section(a, b) {
   const start = html.indexOf(a), end = html.indexOf(b, start);
   assert.ok(start >= 0 && end > start, a);

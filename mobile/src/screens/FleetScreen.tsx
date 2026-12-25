@@ -1,5 +1,5 @@
 import type { DaemonClient } from '../api/daemonClient';
-import { formatPercent, UNKNOWN } from '../api/formatters';
+import { formatCapabilities, formatPercent, UNKNOWN } from '../api/formatters';
 import { Button, Card, Copy, Metric, Page, useReading } from '../ui';
 
 export function FleetScreen({ client }: { client: DaemonClient }) {
@@ -14,7 +14,7 @@ export function FleetScreen({ client }: { client: DaemonClient }) {
       <Metric label="RAM" value={formatPercent(node.ram)} />
       <Metric label="Active heavy jobs" value={node.jobs?.toString() ?? UNKNOWN} />
       <Copy tone="muted">Capabilities</Copy>
-      <Copy>{node.capabilities?.join(', ') || UNKNOWN}</Copy>
+      <Copy>{formatCapabilities(node.capabilities)}</Copy>
     </Card>)}
   </Page>;
 }

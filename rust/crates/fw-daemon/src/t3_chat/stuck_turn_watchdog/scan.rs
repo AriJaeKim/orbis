@@ -1,0 +1,588 @@
+//! Read-only SQLite scanner for T3 threads with queued `freshContext=true` restores.
+use super::{CandidateTurn, WatchdogConfig, elapsed_secs};
+use crate::t3_chat::{active_question, sendable, valid};
+use chrono::DateTime;
+use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
+use serde_json::Value;
+use std::{collections::HashSet, path::Path};
+
+const MAX_CANDIDATE_THREADS_PER_TICK: usize = 32;
+const MAX_QUEUED_ROWS_PER_SCAN: i64 = 256;
+const MAX_CHECKPOINT_ID_BYTES: usize = 256;
+/// Minimum accepted integer epoch-millisecond timestamp (`1e11` ms, ~1973-03-03).
+/// Rejects smaller integers (such as Unix seconds) fail-closed so seconds are
+/// never misread as milliseconds.
+const MIN_EPOCH_MS: i64 = 100_000_000_000;
+
+pub(super) fn collect_candidates(db: &Connection, daemon_dir: &Path) -> Vec<CandidateTurn> {
+    let sql = "SELECT r.thread_id, r.run_id, r.requested_at, r.payload_json \
+         FROM orchestration_v2_projection_runs r \
+         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
+         JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE r.completed_at IS NULL AND r.status = 'queued' \
+           AND json_valid(r.payload_json) \
+           AND json_extract(r.payload_json, '$.freshContext') = 1 \
+           AND t.archived_at IS NULL AND t.deleted_at IS NULL \
+           AND p.archived_at IS NULL AND p.deleted_at IS NULL \
+         ORDER BY r.requested_at ASC, r.ordinal ASC \
+         LIMIT ?1";
+    let Ok(mut stmt) = db.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([MAX_QUEUED_ROWS_PER_SCAN], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(3)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut seen_threads = HashSet::new();
+    let mut candidates = Vec::new();
+    for row in rows.flatten() {
+        let (thread_id, queued_run_id, payload_raw) = row;
+        if candidates.len() >= MAX_CANDIDATE_THREADS_PER_TICK {
+            break;
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
+            continue;
+        };
+        if payload.get("freshContext").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if !valid(&thread_id) || !seen_threads.insert(thread_id.clone()) {
+            continue;
+        }
+        if !sendable(daemon_dir, &thread_id) {
+            continue;
+        }
+        if !matches!(active_question(db, &thread_id), Ok(false)) {
+            continue;
+        }
+        let Some((active_run_id, active_started_at_ms)) = find_active_run(db, &thread_id) else {
+            continue;
+        };
+        if !matches!(has_in_flight_work(db, &thread_id, &active_run_id), Ok(false)) {
+            continue;
+        }
+        let Ok(last_activity_ms) =
+            latest_activity_ms(db, &thread_id, &active_run_id, active_started_at_ms)
+        else {
+            continue;
+        };
+        let queued_checkpoint_id = extract_checkpoint_id(&payload);
+        candidates.push(CandidateTurn {
+            thread_id,
+            active_run_id,
+            active_started_at_ms,
+            last_activity_ms,
+            queued_run_id,
+            queued_checkpoint_id,
+        });
+    }
+    candidates
+}
+
+pub(super) fn verify_candidate_still_stuck(
+    db: &Connection,
+    thread_id: &str,
+    active_run_id: &str,
+    queued_run_id: &str,
+    config: WatchdogConfig,
+    now_ms: i64,
+) -> bool {
+    let thread_active = db
+        .query_row(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM orchestration_v2_projection_threads t \
+                 JOIN projection_projects p ON p.project_id = t.project_id \
+                 WHERE t.thread_id = ?1 \
+                   AND t.archived_at IS NULL AND t.deleted_at IS NULL \
+                   AND p.archived_at IS NULL AND p.deleted_at IS NULL \
+             )",
+            [thread_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if !thread_active || !matches!(active_question(db, thread_id), Ok(false)) {
+        return false;
+    }
+    let queued_still_waiting = db
+        .query_row(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM orchestration_v2_projection_runs \
+                 WHERE run_id = ?1 AND thread_id = ?2 \
+                   AND completed_at IS NULL AND status = 'queued' \
+                   AND json_valid(payload_json) \
+                   AND json_extract(payload_json, '$.freshContext') = 1 \
+             )",
+            [queued_run_id, thread_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if !queued_still_waiting {
+        return false;
+    }
+    let Some(active_payload_raw) = db
+        .query_row(
+            "SELECT payload_json \
+             FROM orchestration_v2_projection_runs \
+             WHERE run_id = ?1 AND thread_id = ?2 \
+               AND completed_at IS NULL \
+               AND status IN ('running', 'starting', 'preparing')",
+            [active_run_id, thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Ok(active_payload) = serde_json::from_str::<Value>(&active_payload_raw) else {
+        return false;
+    };
+    let Some(active_started_at_ms) = parse_active_started_at_ms(&active_payload) else {
+        return false;
+    };
+    if elapsed_secs(now_ms, active_started_at_ms) < config.stuck_turn_age_secs {
+        return false;
+    }
+    if !matches!(has_in_flight_work(db, thread_id, active_run_id), Ok(false)) {
+        return false;
+    }
+    let Ok(last_activity_ms) =
+        latest_activity_ms(db, thread_id, active_run_id, active_started_at_ms)
+    else {
+        return false;
+    };
+    elapsed_secs(now_ms, active_started_at_ms.max(last_activity_ms)) >= config.stuck_turn_idle_secs
+}
+
+fn find_active_run(db: &Connection, thread_id: &str) -> Option<(String, i64)> {
+    let row = db
+        .query_row(
+            "SELECT run_id, payload_json \
+             FROM orchestration_v2_projection_runs \
+             WHERE thread_id = ?1 AND completed_at IS NULL \
+               AND status IN ('running', 'starting', 'preparing') \
+             ORDER BY ordinal ASC LIMIT 1",
+            [thread_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()??;
+    let (run_id, payload_raw) = row;
+    let payload: Value = serde_json::from_str(&payload_raw).ok()?;
+    let started_at_ms = parse_active_started_at_ms(&payload)?;
+    Some((run_id, started_at_ms))
+}
+
+fn parse_active_started_at_ms(payload: &Value) -> Option<i64> {
+    payload
+        .get("startedAt")
+        .and_then(parse_json_timestamp_ms)
+        .or_else(|| payload.get("workStartedAt").and_then(parse_json_timestamp_ms))
+}
+
+fn has_in_flight_work(
+    db: &Connection,
+    thread_id: &str,
+    active_run_id: &str,
+) -> rusqlite::Result<bool> {
+    let item_in_flight: bool = db.query_row(
+        "SELECT EXISTS( \
+             SELECT 1 \
+             FROM orchestration_v2_projection_turn_items \
+             WHERE run_id = ?1 \
+               AND ( \
+                   status = 'waiting' \
+                   OR ( \
+                       status IN ('running', 'pending') \
+                       AND type NOT IN ('todo_list', 'notification') \
+                   ) \
+               ) \
+         )",
+        [active_run_id],
+        |row| row.get(0),
+    )?;
+    if item_in_flight {
+        return Ok(true);
+    }
+    // Scope to the active run so leftover open subagent rows from finished runs
+    // do not disable the watchdog on this thread. Fall back to thread-wide check
+    // (fail closed) only if the `run_id` column is absent.
+    if table_exists(db, "orchestration_v2_projection_subagents")? {
+        let subagent_in_flight: bool =
+            if column_exists(db, "orchestration_v2_projection_subagents", "run_id")? {
+                db.query_row(
+                    "SELECT EXISTS( \
+                         SELECT 1 \
+                         FROM orchestration_v2_projection_subagents \
+                         WHERE thread_id = ?1 AND run_id = ?2 AND completed_at IS NULL \
+                     )",
+                    [thread_id, active_run_id],
+                    |row| row.get(0),
+                )?
+            } else {
+                db.query_row(
+                    "SELECT EXISTS( \
+                         SELECT 1 \
+                         FROM orchestration_v2_projection_subagents \
+                         WHERE thread_id = ?1 AND completed_at IS NULL \
+                     )",
+                    [thread_id],
+                    |row| row.get(0),
+                )?
+            };
+        if subagent_in_flight {
+            return Ok(true);
+        }
+    }
+    if table_exists(db, "orchestration_v2_projection_runtime_requests")? {
+        // Scope via `node_id -> orchestration_v2_projection_nodes.run_id` when
+        // that schema is present; otherwise fall back to thread-wide (fail closed).
+        let run_scoped = table_exists(db, "orchestration_v2_projection_nodes")?
+            && column_exists(db, "orchestration_v2_projection_runtime_requests", "node_id")?
+            && column_exists(db, "orchestration_v2_projection_nodes", "node_id")?
+            && column_exists(db, "orchestration_v2_projection_nodes", "run_id")?;
+        let request_in_flight: bool = if run_scoped {
+            db.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 \
+                     FROM orchestration_v2_projection_runtime_requests q \
+                     JOIN orchestration_v2_projection_nodes n ON n.node_id = q.node_id \
+                     WHERE q.thread_id = ?1 AND n.run_id = ?2 AND q.resolved_at IS NULL \
+                 )",
+                [thread_id, active_run_id],
+                |row| row.get(0),
+            )?
+        } else {
+            db.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 \
+                     FROM orchestration_v2_projection_runtime_requests \
+                     WHERE thread_id = ?1 AND resolved_at IS NULL \
+                 )",
+                [thread_id],
+                |row| row.get(0),
+            )?
+        };
+        if request_in_flight {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn latest_activity_ms(
+    db: &Connection,
+    thread_id: &str,
+    active_run_id: &str,
+    started_at_ms: i64,
+) -> rusqlite::Result<i64> {
+    let mut latest = started_at_ms;
+    // Fail closed if `orchestration_v2_projection_turn_items` cannot be read.
+    let mut item_stmt = db.prepare(
+        "SELECT updated_at, payload_json \
+         FROM orchestration_v2_projection_turn_items \
+         WHERE run_id = ?1 \
+         ORDER BY ordinal DESC LIMIT 16",
+    )?;
+    let item_rows = item_stmt.query_map([active_run_id], |row| {
+        Ok((row.get::<_, SqlValue>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    for row in item_rows {
+        let (updated_at, payload_raw) = row?;
+        if let Some(ms) = parse_sql_timestamp_ms(&updated_at) {
+            latest = latest.max(ms);
+        }
+        if let Some(raw) = payload_raw
+            && let Ok(payload) = serde_json::from_str::<Value>(&raw)
+        {
+            for key in ["completedAt", "updatedAt", "startedAt"] {
+                if let Some(ms) = payload.get(key).and_then(parse_json_timestamp_ms) {
+                    latest = latest.max(ms);
+                }
+            }
+        }
+    }
+    if table_exists(db, "orchestration_v2_projection_messages")?
+        && let Some(val) = db
+            .query_row(
+                "SELECT updated_at FROM orchestration_v2_projection_messages \
+                 WHERE thread_id = ?1 AND run_id = ?2 AND role = 'assistant' \
+                 ORDER BY updated_at DESC LIMIT 1",
+                [thread_id, active_run_id],
+                |row| row.get::<_, SqlValue>(0),
+            )
+            .optional()?
+        && let Some(ms) = parse_sql_timestamp_ms(&val)
+    {
+        latest = latest.max(ms);
+    }
+    Ok(latest)
+}
+
+fn table_exists(db: &Connection, table_name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table_name],
+        |row| row.get(0),
+    )
+}
+
+fn column_exists(db: &Connection, table_name: &str, column_name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table_name, column_name],
+        |row| row.get(0),
+    )
+}
+
+fn extract_checkpoint_id(payload: &Value) -> Option<String> {
+    [
+        "checkpointId",
+        "restoreAttemptId",
+        "checkpoint_id",
+        "restore_attempt_id",
+    ]
+    .into_iter()
+    .find_map(|key| payload.get(key).and_then(Value::as_str))
+    .map(str::trim)
+    .filter(|s| !s.is_empty() && s.len() <= MAX_CHECKPOINT_ID_BYTES && !s.chars().any(char::is_control))
+    .map(str::to_owned)
+}
+
+fn parse_json_timestamp_ms(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return epoch_ms(n);
+    }
+    parse_str_timestamp_ms(val.as_str()?.trim())
+}
+
+fn parse_sql_timestamp_ms(val: &SqlValue) -> Option<i64> {
+    match val {
+        SqlValue::Integer(n) => epoch_ms(*n),
+        SqlValue::Text(s) => parse_str_timestamp_ms(s.trim()),
+        _ => None,
+    }
+}
+
+fn parse_str_timestamp_ms(raw: &str) -> Option<i64> {
+    if raw.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| raw.parse::<i64>().ok().and_then(epoch_ms))
+}
+
+fn epoch_ms(n: i64) -> Option<i64> {
+    (n >= MIN_EPOCH_MS).then_some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::t3_chat::stuck_turn_watchdog::{
+        MS_PER_SEC, run_pass_with,
+        tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt},
+    };
+    use serde_json::json;
+
+    fn setup_completed_and_active_runs(fix: &Fixture, now_secs: i64) {
+        let codex_sel = json!({"instanceId": "codex", "model": "gpt-6.3-astra"});
+        fix.db()
+            .execute(
+                "INSERT INTO orchestration_v2_projection_runs
+                 (run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at, payload_json)
+                 VALUES ('run-old', ?1, 0, 'codex', 'codex', 'completed', ?2, ?3, ?4)",
+                rusqlite::params![
+                    THREAD_ID,
+                    iso(now_secs - 90 * 60),
+                    iso(now_secs - 60 * 60),
+                    json!({"startedAt": iso(now_secs - 90 * 60), "modelSelection": codex_sel}).to_string(),
+                ],
+            )
+            .unwrap();
+        fix.insert_run(
+            "run-active",
+            1,
+            "running",
+            now_secs - 40 * 60,
+            json!({"startedAt": iso(now_secs - 40 * 60), "modelSelection": codex_sel}),
+        );
+        fix.insert_run(
+            "run-queued",
+            2,
+            "queued",
+            now_secs - 35 * 60,
+            json!({"freshContext": true, "checkpointId": "ckpt-scope-1", "modelSelection": codex_sel}),
+        );
+        fix.save_bookmark("Fresh checkpoint", now_secs - 120);
+    }
+
+    #[test]
+    fn leftover_open_subagent_on_completed_run_does_not_block_active_run() {
+        let fix = Fixture::new("subagent-run-scope");
+        let now_secs = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now_secs);
+        fix.db()
+            .execute_batch(
+                "CREATE TABLE orchestration_v2_projection_subagents(
+                    subagent_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT,
+                    status TEXT NOT NULL,
+                    completed_at TEXT,
+                    updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO orchestration_v2_projection_subagents VALUES
+                    ('sub-old', 'mcp:launch:watchdog-1', 'run-old', 'running', NULL, '2026-12-23T00:00:00Z'),
+                    ('sub-active', 'mcp:launch:watchdog-1', 'run-active', 'running', NULL, '2026-12-23T00:00:00Z');",
+            )
+            .unwrap();
+
+        // An open subagent on the active run MUST block the watchdog.
+        let blocked = run_pass_with(
+            &fix.live,
+            &fix.threads,
+            WatchdogConfig::default(),
+            now_secs * MS_PER_SEC,
+            |_, _, _, _| panic!("active run open subagent must block watchdog"),
+        );
+        assert_eq!(blocked.scanned, 0);
+        assert_eq!(blocked.restarted, 0);
+
+        // Completing the active run's subagent leaves `sub-old` (on completed `run-old`)
+        // with `completed_at IS NULL`; it MUST NOT block the active run candidate.
+        fix.db()
+            .execute(
+                "UPDATE orchestration_v2_projection_subagents
+                 SET completed_at = ?1, status = 'completed'
+                 WHERE subagent_id = 'sub-active'",
+                [iso(now_secs - 15 * 60)],
+            )
+            .unwrap();
+        let allowed = run_pass_with(
+            &fix.live,
+            &fix.threads,
+            WatchdogConfig::default(),
+            now_secs * MS_PER_SEC,
+            |_, _, plan, recheck| {
+                assert!(recheck(false), "leftover subagent on completed run must not fail recheck");
+                ok_receipt(plan)
+            },
+        );
+        assert_eq!(allowed.scanned, 1);
+        assert_eq!(allowed.restarted, 1);
+    }
+
+    #[test]
+    fn leftover_unresolved_runtime_request_on_completed_run_node_does_not_block_active_run() {
+        let fix = Fixture::new("runtime-req-run-scope");
+        let now_secs = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now_secs);
+        fix.db()
+            .execute_batch(
+                "CREATE TABLE orchestration_v2_projection_nodes(
+                    node_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT
+                 );
+                 CREATE TABLE orchestration_v2_projection_runtime_requests(
+                    runtime_request_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    resolved_at TEXT
+                 );
+                 INSERT INTO orchestration_v2_projection_nodes VALUES
+                    ('node-old', 'mcp:launch:watchdog-1', 'run-old'),
+                    ('node-active', 'mcp:launch:watchdog-1', 'run-active');
+                 INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+                    ('req-old', 'mcp:launch:watchdog-1', 'node-old', 'pending', NULL),
+                    ('req-active', 'mcp:launch:watchdog-1', 'node-active', 'pending', NULL);",
+            )
+            .unwrap();
+
+        // An unresolved runtime request on the active run's node MUST block the watchdog.
+        let blocked = run_pass_with(
+            &fix.live,
+            &fix.threads,
+            WatchdogConfig::default(),
+            now_secs * MS_PER_SEC,
+            |_, _, _, _| panic!("active run unresolved runtime request must block watchdog"),
+        );
+        assert_eq!(blocked.scanned, 0);
+        assert_eq!(blocked.restarted, 0);
+
+        // Resolving the active run's request leaves `req-old` unresolved on `run-old`'s node;
+        // it MUST NOT block the active run candidate.
+        fix.db()
+            .execute(
+                "UPDATE orchestration_v2_projection_runtime_requests
+                 SET resolved_at = ?1, status = 'resolved'
+                 WHERE runtime_request_id = 'req-active'",
+                [iso(now_secs - 10 * 60)],
+            )
+            .unwrap();
+        let allowed = run_pass_with(
+            &fix.live,
+            &fix.threads,
+            WatchdogConfig::default(),
+            now_secs * MS_PER_SEC,
+            |_, _, plan, recheck| {
+                assert!(
+                    recheck(false),
+                    "leftover runtime request on completed run node must not fail recheck"
+                );
+                ok_receipt(plan)
+            },
+        );
+        assert_eq!(allowed.scanned, 1);
+        assert_eq!(allowed.restarted, 1);
+    }
+
+    #[test]
+    fn integer_timestamps_below_epoch_ms_floor_fail_closed() {
+        let secs = BASE_NOW_SECS;
+        let ms = secs * MS_PER_SEC;
+        assert_eq!(parse_json_timestamp_ms(&Value::from(secs)), None);
+        assert_eq!(parse_json_timestamp_ms(&Value::from(MIN_EPOCH_MS - 1)), None);
+        assert_eq!(parse_json_timestamp_ms(&Value::from(0)), None);
+        assert_eq!(parse_json_timestamp_ms(&Value::from(-1)), None);
+        assert_eq!(parse_json_timestamp_ms(&Value::from(secs.to_string())), None);
+        assert_eq!(parse_json_timestamp_ms(&Value::from(MIN_EPOCH_MS)), Some(MIN_EPOCH_MS));
+        assert_eq!(parse_json_timestamp_ms(&Value::from(ms)), Some(ms));
+        assert_eq!(parse_json_timestamp_ms(&Value::from(ms.to_string())), Some(ms));
+        assert_eq!(parse_sql_timestamp_ms(&SqlValue::Integer(secs)), None);
+        assert_eq!(parse_sql_timestamp_ms(&SqlValue::Integer(MIN_EPOCH_MS - 1)), None);
+        assert_eq!(parse_sql_timestamp_ms(&SqlValue::Integer(MIN_EPOCH_MS)), Some(MIN_EPOCH_MS));
+        assert_eq!(parse_sql_timestamp_ms(&SqlValue::Integer(ms)), Some(ms));
+        assert_eq!(
+            parse_sql_timestamp_ms(&SqlValue::Text("2026-12-23T00:00:00Z".into())),
+            Some(1_797_984_000_000)
+        );
+
+        // End-to-end: an active run with seconds-precision `startedAt` fails closed.
+        let fix = Fixture::new("seconds-started-at");
+        fix.insert_run("run-sec", 1, "running", secs - 60, json!({"startedAt": secs - 60}));
+        fix.insert_run("run-q", 2, "queued", secs - 30, json!({"freshContext": true}));
+        fix.save_bookmark("Fresh checkpoint", secs - 10);
+        let report = run_pass_with(
+            &fix.live,
+            &fix.threads,
+            WatchdogConfig::default(),
+            ms,
+            |_, _, _, _| panic!("seconds-precision startedAt must fail closed"),
+        );
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.restarted, 0);
+    }
+}

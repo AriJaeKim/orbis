@@ -30,23 +30,52 @@ fn new_threads_default_to_auto_and_preserve_explicit_bonsai() {
     assert_eq!(explicit.model, "bonsai-2.5-27b");
 }
 
-#[derive(Deserialize)]
+/// A new thread, from `POST /v1/threads` or `create_thread` on `POST /v1/prompt`.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CreateThreadBody {
+pub(crate) struct CreateThreadBody {
     #[serde(default)]
-    pub(super) id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default, deserialize_with = "supplied_title")]
-    pub(super) title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default = "default_thread_provider")]
-    pub(super) provider: String,
+    pub(crate) provider: String,
     #[serde(default = "default_thread_model")]
-    pub(super) model: String,
+    pub(crate) model: String,
     #[serde(default)]
-    pub(super) project_id: Option<String>,
+    pub(crate) project_id: Option<String>,
+    /// Saved reasoning effort for the thread. Null or "" keeps the default.
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
     /// First user prompt, recorded atomically with the new thread so a send
     /// that fails afterwards cannot leave an empty thread behind.
     #[serde(default)]
-    pub(super) initial_message: Option<String>,
+    pub(crate) initial_message: Option<String>,
+}
+
+/// What `CreateThreadBody` asks the thread store to create.
+pub(crate) struct NewChat {
+    pub(crate) thread: NewThread,
+    pub(crate) initial_message: Option<String>,
+    /// The title is a placeholder that the first message replaces.
+    pub(crate) pending_title: bool,
+    pub(crate) effort: Option<String>,
+}
+
+impl CreateThreadBody {
+    pub(crate) fn into_parts(self) -> NewChat {
+        let pending_title = self.title.is_none();
+        let thread = NewThread {
+            id: self.id,
+            title: self.title.unwrap_or_else(|| {
+                crate::text_generation_prompts::placeholder_thread_title("Orbis", 0)
+            }),
+            provider: self.provider,
+            model: self.model,
+            project_id: self.project_id,
+        };
+        NewChat { thread, initial_message: self.initial_message, pending_title, effort: self.effort }
+    }
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -104,6 +133,7 @@ pub(super) struct ToolOutputBody {
     pub(super) exit_status: Option<i32>,
     pub(super) verdict: Option<String>,
     pub(super) stderr: Option<String>,
+    pub(super) tool_call_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +204,9 @@ pub(super) struct CreateDelegateBody {
     pub(super) task_kind: Option<crate::dispatch_eval::TaskKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) text_only: Option<bool>,
+    /// JSON Schema the final reply must match. Checked before placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) output_schema: Option<serde_json::Value>,
     #[serde(
         default,
         alias = "author",
@@ -349,36 +382,6 @@ pub(super) fn query_byte_options(
         }
     }
     Ok((cap, cursor))
-}
-
-pub(super) const DEFAULT_DELEGATES_LIMIT: usize = 200;
-pub(super) const MAX_DELEGATES_LIMIT: usize = 500;
-
-pub(super) fn delegate_list_limit(query: Option<&str>) -> Result<usize, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(DEFAULT_DELEGATES_LIMIT);
-    }
-    let mut limit = None;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if name != "limit" {
-            return Err("unknown_query_parameter");
-        }
-        let parsed = value
-            .parse::<usize>()
-            .ok()
-            .filter(|&v| {
-                v > 0 && v <= MAX_DELEGATES_LIMIT && value.bytes().all(|b| b.is_ascii_digit())
-            })
-            .ok_or("invalid_limit")?;
-        if limit.replace(parsed).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    Ok(limit.unwrap_or(DEFAULT_DELEGATES_LIMIT))
 }
 
 pub(super) fn worktree_remove_force(query: Option<&str>) -> Result<bool, &'static str> {

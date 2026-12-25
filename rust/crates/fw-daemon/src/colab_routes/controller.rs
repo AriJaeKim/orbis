@@ -437,6 +437,10 @@ impl LocalColabController {
 }
 
 impl ColabController for LocalColabController {
+    fn state_dir(&self) -> Option<&Path> {
+        self.toggles_path.parent()
+    }
+
     fn status(&self) -> Result<ColabStatus, ColabError> {
         let mut st = {
             let _guard = self
@@ -495,6 +499,9 @@ impl ColabController for LocalColabController {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.state_dir().is_none_or(crate::estop::active) {
+            return Err(ColabError::Unavailable(crate::estop::BLOCKED.into()));
+        }
         let (current, tier, spec, daily_cap, limit) = {
             let (current, first_start_cap) = self.scan_status_unlocked();
             self.check_local_budget(&current, || first_start_cap)?;

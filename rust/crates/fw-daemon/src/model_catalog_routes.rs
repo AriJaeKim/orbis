@@ -240,6 +240,7 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
 // The CLI can fall back to bundled models. Accept only its on-disk
 // authenticated discovery receipt and only mark an advanced timestamp as live.
 fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDiscovery> {
+    use fw_core::child_env::{self, Child};
     const ARGS: [&str; 2] = ["debug", "models"];
     #[cfg(windows)]
     let mut cmd = {
@@ -247,17 +248,17 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
 
         match resolve_cli_target("codex", std::env::var_os("PATH").as_deref()) {
             Some(ResolvedCliTarget::Direct(exe)) => {
-                let mut command = Command::new(exe);
+                let mut command = child_env::command(exe, Child::Codex);
                 command.args(ARGS);
                 command
             }
             Some(ResolvedCliTarget::NodeScript { node_exe, script }) => {
-                let mut command = Command::new(node_exe);
+                let mut command = child_env::command(node_exe, Child::Codex);
                 command.arg(script).args(ARGS);
                 command
             }
             Some(ResolvedCliTarget::CmdShim(shim)) => {
-                let Ok(command) = crate::windows_spawn::batch_command(&shim, &ARGS) else {
+                let Ok(command) = crate::windows_spawn::batch_command(&shim, &ARGS, Child::Codex) else {
                     return None;
                 };
                 command
@@ -267,7 +268,7 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
     };
     #[cfg(not(windows))]
     let mut cmd = {
-        let mut command = Command::new("codex");
+        let mut command = child_env::command("codex", Child::Codex);
         command.args(ARGS);
         command
     };

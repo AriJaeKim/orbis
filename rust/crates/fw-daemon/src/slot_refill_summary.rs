@@ -6,7 +6,7 @@ use super::*;
 pub(super) fn capacity_settings(
     t: &ToggleState,
     policy: &SlotRefillPolicy,
-) -> [(&'static str, Value); 7] {
+) -> [(&'static str, Value); 8] {
     let max_agents = t.engine_settings.as_ref().and_then(|e| e.limits.max_concurrent_agents);
     [
         ("min_active_streams", json!(policy.target_slots_per_pool)),
@@ -16,6 +16,7 @@ pub(super) fn capacity_settings(
         ("max_cpu_pct", json!(policy.effective_max_cpu_pct())),
         ("dynamic_scaling_enabled", json!(policy.dynamic_scaling_enabled)),
         ("max_concurrent_agents", json!(max_agents)),
+        ("project_pools", json!(t.engine_settings.as_ref().map(|e| e.slot_refill.pools()).unwrap_or_default())),
     ]
 }
 

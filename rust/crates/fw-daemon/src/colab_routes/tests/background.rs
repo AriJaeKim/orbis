@@ -29,6 +29,7 @@ fn setup_headroom_fw_dir(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = crate::storage::tests::temp_root(label);
     let fw_dir = root.join("fw");
     let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+    fs::create_dir_all(toggles_path.parent().unwrap()).unwrap();
     let l4_dir = fw_dir.join("qwen4-abliterated-colab-l4-warm");
     fs::create_dir_all(&l4_dir).unwrap();
     let today_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
@@ -45,6 +46,18 @@ fn setup_headroom_fw_dir(label: &str) -> (PathBuf, PathBuf, PathBuf) {
         )
         .unwrap();
     (root, fw_dir, toggles_path)
+}
+
+#[test]
+fn estop_blocks_direct_local_controller_start() {
+    let dir = crate::storage::tests::TempDir::new("estop-local-start");
+    let runner = SlowMockProcessRunner::new(Duration::ZERO, Ok(ColabCommandOutput::default()));
+    let ctrl = LocalColabController::new(dir.path(), dir.path().join("toggles.json"), runner);
+    crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
+    assert!(matches!(
+        ctrl.start(&ColabStartRequest::default()),
+        Err(ColabError::Unavailable(reason)) if reason == crate::estop::BLOCKED
+    ));
 }
 
 #[test]
@@ -465,10 +478,11 @@ fn colab_error_bodies_carry_actionable_messages_and_keep_codes() {
     };
     let tok = test_token();
     let auth = format!("Bearer {TEST_TOKEN}");
-    let resp = route_with_colab(
+    let dir = crate::storage::tests::TempDir::new("no-colab-controller");
+    let resp = crate::http::route_with_toggles(
         &req_bytes("POST", COLAB_START_PATH, Some(&auth), r#"{"tier":"t4"}"#),
         &snap,
-        None,
+        Some(&crate::toggles::ToggleStore::new(dir.path())),
         Some(&tok),
         Utc::now(),
     );

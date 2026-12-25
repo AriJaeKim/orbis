@@ -88,6 +88,7 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
             rag: None,
             rag_trace: None,
             attempts: Vec::new(),
+            accounting: None,
         },
     };
     let mut payload = json!({
@@ -99,7 +100,13 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
         "events": snap.events,
         "next_index": snap.next_index,
     });
-    if let Some(turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
+    if let Some(mut turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
+        // The journal gets the marks when the turn ends. Until then they are live here.
+        if durable_turn::open_status(&turn["status"])
+            && let Some(marks) = config.and_then(|cfg| cfg.prompt_trace_store.marks(parsed.id))
+        {
+            marks.write(&mut turn);
+        }
         payload["found"] = json!(true);
         payload["done"] = json!(!durable_turn::open_status(&turn["status"]));
         payload["status"] = turn["status"].clone();
@@ -135,6 +142,10 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
                 Value::String(preview.clone()),
             );
         }
+    }
+    if let Some(accounting) = snap.accounting {
+        payload["cache_divergence"] = json!(accounting.cache_divergence);
+        payload["usage_anchor"] = json!(accounting.usage_anchor);
     }
     json_response(200, &payload)
 }
@@ -407,11 +418,6 @@ pub fn respond_prompt_steer(
             let target_active = reject_when_idle
                 || cfg.is_thread_prompt_active(target_id)
                 || (trace.found && !trace.done);
-            let delivery = if target_active {
-                STEER_DELIVERY_ACTIVE_TURN
-            } else {
-                STEER_DELIVERY_NEXT_TURN
-            };
             if trace.found {
                 cfg.prompt_trace_store.push_event(
                     target_id,
@@ -424,17 +430,7 @@ pub fn respond_prompt_steer(
                     ),
                 );
             }
-            json_response(
-                200,
-                &json!({
-                    "ok": true,
-                    "schema_version": SCHEMA_VERSION,
-                    "steer": item,
-                    "queued_count": queued_count,
-                    "target_active": target_active,
-                    "delivery": delivery,
-                }),
-            )
+            prompt_delivery::steer_receipt(cfg, target_id, &item, queued_count, target_active)
         }
         _ => error(405, "method_not_allowed"),
     }

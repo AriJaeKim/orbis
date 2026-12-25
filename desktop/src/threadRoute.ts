@@ -23,6 +23,9 @@ export async function resolveThreadRoute(thread: DaemonThreadRecord, request: Ro
   const explicit = (value?: string) => value && value.toLowerCase() !== "auto" ? value : undefined;
   const selected = thread.role === "project_feed" ? undefined : explicit(thread.model)
     ?? explicit(request.model) ?? explicit(model) ?? explicit(defaults?.model);
-  const effort = explicit(request.effort) ?? explicit(thread.effort) ?? explicit(overrideEffort) ?? explicit(defaults?.effort);
-  return { automatic, selected, effort };
+  // The daemon applies a saved level and drops one the model lacks. Defaults must not override it.
+  const saved = !explicit(request.effort) && !!explicit(thread.effort);
+  const effort = saved ? undefined
+    : explicit(request.effort) ?? explicit(overrideEffort) ?? explicit(defaults?.effort);
+  return { automatic, selected, effort, saved };
 }

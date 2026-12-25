@@ -1,7 +1,7 @@
 //! Metadata-only bootstrap pages. The cursor describes a single filtered snapshot.
 //! Restart from page one on drift, even when the boundary row itself still exists.
 use super::*;
-use crate::threads::ThreadMetadata;
+use crate::{host_label::{OnHost, here}, threads::ThreadMetadata};
 
 #[cfg(test)]
 mod tests;
@@ -15,7 +15,7 @@ pub(super) fn respond(
     head: &Head<'_>,
     svc: &SessionService,
     query: &ThreadsListQuery,
-    load_children: impl FnOnce() -> Vec<Value>,
+    load_children: impl FnOnce(Option<&crate::threads::DelegateIndex>) -> Vec<Value>,
 ) -> Response {
     let start = match query.cursor.as_deref() {
         None => 0,
@@ -32,17 +32,30 @@ pub(super) fn respond(
         Ok(rows) => rows,
         Err(err) => return map_service_error(err),
     };
+    // Counts stay out of the cursor digest: a finishing worker must not expire a page.
+    let index = delegate_pages::index(svc);
     let children =
         if query.include_children && query.project.is_none() && query.archived != Some(true) {
-            load_children()
+            load_children(index.as_deref())
         } else {
             Vec::new()
         };
-    let result = if children.is_empty() {
-        page(&rows, query, start)
-    } else {
-        page(&interleave(&rows, &children), query, start)
-    };
+    let result = page_as(
+        &arrange(&rows, &children, query.children_last),
+        query,
+        start,
+        |row| match row {
+            SummaryRow::Child(link) => ShownRow::Child(link),
+            SummaryRow::Native(row) => {
+                let counts = index.as_ref().map(|index| index.counts(&row.id));
+                ShownRow::Native {
+                    row: here(row),
+                    subthread_total: counts.map(|(total, _)| total),
+                    subthread_running: counts.map(|(_, running)| running),
+                }
+            }
+        },
+    );
     match result {
         Ok(body) => tagged_json(head, body, "private, no-cache"),
         Err(response) => response,
@@ -56,9 +69,29 @@ enum SummaryRow<'a> {
     Child(&'a Value),
 }
 
-// Preserve each source's stable order. Alternate before slicing so a page may
-// end on either kind of row, even with limit=1 or a byte-boundary split.
-fn interleave<'a>(rows: &'a [ThreadMetadata], children: &'a [Value]) -> Vec<SummaryRow<'a>> {
+/// A row as sent. The counts are absent when the delegate store cannot be read.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ShownRow<'a> {
+    Native {
+        #[serde(flatten)]
+        row: OnHost<&'a ThreadMetadata>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subthread_total: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subthread_running: Option<usize>,
+    },
+    Child(&'a Value),
+}
+
+// Preserve each source's stable order. Unless links go last, alternate before
+// slicing so a page may end on either kind of row, even with limit=1 or a
+// byte-boundary split.
+fn arrange<'a>(
+    rows: &'a [ThreadMetadata],
+    children: &'a [Value],
+    children_last: bool,
+) -> Vec<SummaryRow<'a>> {
     // Only index the bounded projection. Native IDs always win, even on later pages.
     let mut ids: std::collections::HashSet<_> = children
         .iter()
@@ -78,7 +111,7 @@ fn interleave<'a>(rows: &'a [ThreadMetadata], children: &'a [Value]) -> Vec<Summ
     let mut mixed = Vec::with_capacity(rows.len() + children.len());
     for row in rows {
         mixed.push(SummaryRow::Native(row));
-        if let Some(link) = links.next() {
+        if !children_last && let Some(link) = links.next() {
             mixed.push(link);
         }
     }
@@ -103,27 +136,31 @@ fn cursor(snapshot: &blake3::Hasher, offset: usize) -> String {
     format!("{offset:016x}{digest}")
 }
 
-fn encode<T: serde::Serialize>(rows: &[T], next_cursor: Option<&str>) -> Vec<u8> {
+fn encode<T: serde::Serialize>(rows: &[T], next_cursor: Option<&str>, total: usize) -> Vec<u8> {
     #[derive(serde::Serialize)]
     struct Page<'a, T> {
         schema_version: u8,
         threads: &'a [T],
         next_cursor: Option<&'a str>,
         has_more: bool,
+        /// Every row that matches the filters, across all pages.
+        total: usize,
     }
     serde_json::to_vec(&Page {
         schema_version: SCHEMA_VERSION,
         threads: rows,
         next_cursor,
         has_more: next_cursor.is_some(),
+        total,
     })
     .expect("serializable thread summary page")
 }
 
-fn page<T: serde::Serialize>(
-    rows: &[T],
+fn page_as<'a, T: serde::Serialize, R: serde::Serialize>(
+    rows: &'a [T],
     query: &ThreadsListQuery,
     start: usize,
+    show: impl Fn(&'a T) -> R,
 ) -> Result<Vec<u8>, Response> {
     // Include every visible field, filter and the requested limit. Hash straight
     // into the digest so a full serialized list is never allocated.
@@ -156,14 +193,16 @@ fn page<T: serde::Serialize>(
     let limit = query.limit.unwrap_or(MAX_ROWS).min(MAX_ROWS);
     // Use the real envelope sizes, including the fixed-width cursor, and count
     // escaped UTF-8 bytes and array separators. Never advance past a row that did not fit.
-    let ongoing = encode::<T>(&[], Some(&"0".repeat(CURSOR_LEN))).len();
-    let terminal = encode::<T>(&[], None).len();
+    let ongoing = encode::<R>(&[], Some(&"0".repeat(CURSOR_LEN)), rows.len()).len();
+    let terminal = encode::<R>(&[], None, rows.len()).len();
     let mut bytes = 0;
     let mut end = start;
+    let mut shown = Vec::new();
     let mut scratch = Vec::new();
     for row in rows[start..].iter().take(limit) {
         scratch.clear();
-        serde_json::to_writer(&mut scratch, row).expect("serializable thread summary");
+        let row = show(row);
+        serde_json::to_writer(&mut scratch, &row).expect("serializable thread summary");
         let envelope = if end + 1 == rows.len() {
             terminal
         } else {
@@ -177,7 +216,8 @@ fn page<T: serde::Serialize>(
             break;
         }
         end += 1;
+        shown.push(row);
     }
     let next = (end < rows.len()).then(|| cursor(&snapshot, end));
-    Ok(encode(&rows[start..end], next.as_deref()))
+    Ok(encode(&shown, next.as_deref(), rows.len()))
 }

@@ -276,9 +276,23 @@ fn resolve(
 }
 
 mod staging;
-pub(crate) use staging::{PrivateHome, sweep_stale};
+#[cfg(test)]
+pub(crate) use staging::sweep_stale;
+pub(crate) use staging::{PrivateHome, SWEEP_EVERY, sweep_periodically};
 
 impl Auth {
+    /// Changes when another account signs in or the credential file is replaced.
+    pub(crate) fn fingerprint(&self) -> String {
+        let (label, file) = match self {
+            Self::ExplicitAgy => return "explicit".into(),
+            Self::StandaloneAgy(home) => ("standalone", agy_token(&home.join(AGY_DIR))),
+            Self::T3 { source, .. } => ("t3", Some(source.clone())),
+        };
+        let stamp = file.as_deref().and_then(|path| fs::metadata(path).ok())
+            .map(|meta| (meta.len(), meta.modified().ok()));
+        format!("{label}:{file:?}:{stamp:?}")
+    }
+
     pub(crate) fn configure(&self, cmd: &mut Command) -> io::Result<Option<PrivateHome>> {
         match self {
             Self::ExplicitAgy => Ok(None),

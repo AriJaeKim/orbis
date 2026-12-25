@@ -1,28 +1,18 @@
 //! HTTP handlers for `/v1/live` and `/v1/fleet/peers`.
-use super::backlog_schedules::{live_backlog, read_scheduled_tasks};
-use super::coach_stores::{build_coach_loop_projection, read_local_stores};
-use super::colab::{build_live_colab_pacing, live_profiles};
 use super::fleet_peers::effective_peer_local_llms;
-use super::gate_queue::{GateQueueSummary, read_gate_queue_summary, read_team_gate};
-use super::hardware::{HardwareProbeBackend, LocalHardwareProber};
 use super::helpers::default_fw_dir;
-use super::probes::{LocalServiceProber, ServiceProbeBackend};
-use super::prs::{PrSnapshots, read_pr_snapshots_from_cache_files};
-use super::rag::{LocalRagBackend, RagBackend};
-use super::rag_vectors::populate_vector_stats;
-use super::services::{BuildState, LiveServices, SnapshotRequest, build_live_snapshot_fingerprint};
-use super::workspace::{
-    build_live_worktrees, default_worktree_roots, read_live_collab, scan_installed_skills,
-};
+use super::live_cache::{LiveBody, LiveQuery};
+use super::live_payload::LiveInputs;
+use super::services::{BuildState, Hit, LiveServices, SnapshotRequest};
 use crate::{
-    http::{Head, Response, SCHEMA_VERSION, Snapshot, error, json_response, tagged_json},
-    schedules::{ScheduleAccess, ScheduleStatus},
+    http::{Head, Response, SCHEMA_VERSION, Snapshot, error, json_response},
+    schedules::ScheduleAccess,
     toggles::ToggleStore,
-    web_host_routes::read_hooks_status,
 };
 use chrono::{DateTime, Utc};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LIVE_BUILD_WAIT: Duration = Duration::from_secs(5);
@@ -71,12 +61,13 @@ pub(crate) fn respond_live(
     skill_dir: Option<&Path>,
     coach_lessons_path: Option<&Path>,
     schedules: Option<&ScheduleAccess>,
+    policy_dir: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Response {
     if crate::demo::is_demo_snapshot(snap.status) || crate::demo::is_demo_query(head.query) {
         for pair in head.query.unwrap_or_default().split('&') {
             if !crate::demo::is_demo_query(Some(pair))
-                && let Err(response) = parse_refresh_query(Some(pair))
+                && let Err(response) = LiveQuery::parse(Some(pair))
             {
                 return response;
             }
@@ -90,369 +81,94 @@ pub(crate) fn respond_live(
         crate::demo::label(&mut value);
         return json_response(200, &value);
     }
-    // The snapshot cache is shared across connections. Attach the group only
-    // to the outgoing JSON object, including on cache hits.
-    let respond = |mut body: Vec<u8>| {
-        let end = body.pop();
-        debug_assert_eq!(end, Some(b'}'));
-        body.extend_from_slice(format!(r#","tls_group":"{}"}}"#, head.tls_group).as_bytes());
-        tagged_json(head, body, "no-store")
-    };
-    let refresh = match parse_refresh_query(head.query) {
+    let LiveQuery { refresh, view } = match LiveQuery::parse(head.query) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
     let effective_daemon_dir = daemon_dir.or_else(|| live.and_then(|s| s.daemon_dir.as_deref()));
-    let effective_skill_dir = skill_dir
-        .or_else(|| live.and_then(|s| s.skill_dir.as_deref()))
-        .or_else(|| effective_daemon_dir.and_then(Path::parent));
     let default_fw = default_fw_dir();
-    let effective_fw_dir = live
-        .and_then(|s| s.fw_dir.as_deref())
-        .or(default_fw.as_deref());
-    let effective_lessons_path =
-        coach_lessons_path.or_else(|| live.and_then(|s| s.coach_lessons_path.as_deref()));
-
-    let producer = if let Some(services) = live {
-        let cache = || {
-            services
-                .snapshot_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        };
-        if refresh {
-            let mut guard = cache();
+    let inputs = LiveInputs {
+        status: snap.status,
+        providers: snap.providers,
+        toggles,
+        live,
+        daemon_dir: effective_daemon_dir,
+        skill_dir: skill_dir
+            .or_else(|| live.and_then(|s| s.skill_dir.as_deref()))
+            .or_else(|| effective_daemon_dir.and_then(Path::parent)),
+        fw_dir: live
+            .and_then(|s| s.fw_dir.as_deref())
+            .or(default_fw.as_deref()),
+        lessons_path: coach_lessons_path
+            .or_else(|| live.and_then(|s| s.coach_lessons_path.as_deref())),
+        schedules,
+        policy_dir,
+    };
+    let Some(services) = live else {
+        return LiveBody::new(inputs.build(refresh, now)).respond(head, view);
+    };
+    if refresh {
+        {
+            let mut guard = services.cache();
             guard.invalidate();
             guard.misses = guard.misses.saturating_add(1);
-            None
-        } else {
-            let fingerprint = || {
-                build_live_snapshot_fingerprint(
-                    effective_daemon_dir,
-                    effective_skill_dir,
-                    effective_fw_dir,
-                    effective_lessons_path,
-                    toggles,
-                    live,
-                    schedules,
-                )
-            };
-            let deadline = Instant::now() + LIVE_BUILD_WAIT;
-            let mut fp = fingerprint();
-            loop {
-                let mut guard = cache();
-                if let Some(body) = guard.hit(
-                    &fp,
-                    snap.status,
-                    snap.providers,
-                    services.snapshot_cache_ttl,
-                ) {
-                    drop(guard);
-                    return respond(body.to_vec());
-                }
-                let generation = guard.generation;
-                let result = match guard.build(&fp, snap.status, snap.providers) {
-                    SnapshotRequest::Produce(build) => break Some(build),
-                    SnapshotRequest::Wait(result) => result,
+        }
+        return LiveBody::new(inputs.build(true, now)).respond(head, view);
+    }
+    let deadline = Instant::now() + LIVE_BUILD_WAIT;
+    let mut fp = inputs.fingerprint();
+    let build = loop {
+        let mut guard = services.cache();
+        match guard.hit(&fp, snap.status, snap.providers, services.snapshot_cache_ttl, services.snapshot_stale_window) {
+            Some(Hit::Fresh(body)) => {
+                drop(guard);
+                return body.respond(head, view);
+            }
+            Some(Hit::Stale { body, status_changed }) => {
+                // Answer now. At most one thread reruns the probes for the next poll.
+                let build = match guard.build(&fp, snap.status, snap.providers) {
+                    SnapshotRequest::Produce(build) => Some(build),
+                    SnapshotRequest::Wait(_) => None,
                 };
                 drop(guard);
-                let outcome = result.wait(deadline.saturating_duration_since(Instant::now()));
-                if matches!(outcome, BuildState::Pending) || Instant::now() >= deadline {
-                    return error(503, "live_snapshot_timeout");
+                if let Some(build) = build {
+                    inputs.rebuild_in_background(services, build, Arc::clone(&body));
                 }
-                let current = fingerprint();
-                if let BuildState::Complete(body) = outcome
-                    && fp == current
-                {
-                    let mut guard = cache();
-                    if generation == guard.generation {
-                        guard.hits = guard.hits.saturating_add(1);
-                        drop(guard);
-                        return respond(body.to_vec());
-                    }
-                }
-                // A mutation or a changed file stamp requires a fresh lookup.
-                fp = current;
+                let current = status_changed
+                    .then(|| body.with_status(snap.status, inputs.pre_reset_burn(now)))
+                    .flatten();
+                return current.as_ref().unwrap_or(&body).respond(head, view);
+            }
+            None => {}
+        }
+        let generation = guard.generation;
+        let result = match guard.build(&fp, snap.status, snap.providers) {
+            SnapshotRequest::Produce(build) => break build,
+            SnapshotRequest::Wait(result) => result,
+        };
+        drop(guard);
+        let outcome = result.wait(deadline.saturating_duration_since(Instant::now()));
+        if matches!(outcome, BuildState::Pending) || Instant::now() >= deadline {
+            return error(503, "live_snapshot_timeout");
+        }
+        let current = inputs.fingerprint();
+        if let BuildState::Complete(body) = outcome
+            && fp == current
+        {
+            let mut guard = services.cache();
+            if generation == guard.generation {
+                guard.hits = guard.hits.saturating_add(1);
+                drop(guard);
+                return body.respond(head, view);
             }
         }
-    } else {
-        None
+        // A mutation or a changed file stamp requires a fresh lookup.
+        fp = current;
     };
-
-    let toggle_state = toggles.map(ToggleStore::load).transpose();
-    let pre_reset_burn = toggle_state.as_ref().ok().map(|state| {
-        let mut status = snap.status.clone();
-        if let Some(state) = state {
-            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut status, state);
-            crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(state));
-        }
-        crate::dispatch_eval::pre_reset_burn_status(&status, snap.providers, now)
-    });
-    let toggles_val = toggle_state
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
-        .unwrap_or(Value::Null);
-
-    let rag_report = if let Some(rag) = live.and_then(|s| s.rag.as_ref()) {
-        Some(rag.contents(refresh))
-    } else if let Some(fdir) = effective_fw_dir {
-        let candidate = fdir.join("index").join("symbols.sqlite3");
-        let report = LocalRagBackend::new(candidate).contents(refresh);
-        report.available.then_some(report)
-    } else {
-        None
-    };
-
-    let vector_fw_dir = if live.and_then(|s| s.rag.as_ref()).is_some() {
-        live.and_then(|s| s.fw_dir.as_deref())
-    } else {
-        effective_fw_dir
-    };
-    let (rag, rag_contents, rag_server) = match rag_report {
-        Some(mut report) if report.available => {
-            populate_vector_stats(&mut report, vector_fw_dir);
-            let sources_val = if report.sources.is_empty() && report.total_files.is_none() {
-                Value::Null
-            } else {
-                Value::Array(report.sources.clone())
-            };
-            let rag_val = json!({
-                "healthy": true,
-                "on_disk_bytes": report.size_bytes,
-                "files_indexed": report.total_files,
-                "chunks": report.total_chunks,
-                "vectors": report.vectors,
-                "vector_collections": report.collections,
-                "sources": sources_val,
-                "languages": report.languages,
-                "updated_at": report.updated_at,
-                "backend": report.backend,
-            });
-            let server_val = json!({
-                "status": "idle",
-                "endpoint": Value::Null,
-                "port": Value::Null,
-                "indexed_docs": report.total_files,
-                "indexed_chunks": report.total_chunks,
-                "corpus_updated_at": report.updated_at,
-                "last_query_ms": Value::Null,
-                "backend": report.backend,
-                "mode": "in_process",
-            });
-            let contents_val = serde_json::to_value(report).unwrap_or(Value::Null);
-            (rag_val, contents_val, server_val)
-        }
-        _ => (Value::Null, Value::Null, Value::Null),
-    };
-
-    let services_map = match live.and_then(|s| s.service_prober.as_ref()) {
-        Some(prober) => prober.probe_services(),
-        None => LocalServiceProber.probe_services(),
-    };
-    let mut services_obj = match serde_json::to_value(services_map) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
-    services_obj.insert(
-        "usage_daemon".into(),
-        json!({
-            "up": true,
-            "pid": std::process::id(),
-            "age_s": 0,
-        }),
-    );
-
-    let fleet_nodes = live
-        .and_then(|s| s.fleet_peers.as_ref())
-        .map(|backend| backend.list_peers())
-        .unwrap_or_default();
-    let fleet = json!({
-        "ok": !fleet_nodes.is_empty(),
-        "nodes": fleet_nodes,
-    });
-
-    let colab_profiles = effective_fw_dir
-        .map(live_profiles)
-        .unwrap_or_default();
-    let mut colab_pacing = build_live_colab_pacing(
-        effective_fw_dir,
-        effective_daemon_dir,
-        toggle_state.as_ref().ok().and_then(Option::as_ref),
-        now,
-    );
-    crate::colab_routes::project_fleet(&mut colab_pacing,live.and_then(|s|s.colab.as_ref()));
-    let mut providers_val = snap.providers.clone();
-    if let Some(map) = providers_val.as_object_mut()
-        && (!map.contains_key("colab") || map.get("colab").is_some_and(Value::is_null))
-    {
-        map.insert("colab".into(), colab_pacing.clone());
-    }
-    let pr_snapshots = match live.and_then(|s| s.pr_snapshot.as_ref()) {
-        Some(backend) => backend.pr_snapshot(effective_daemon_dir, now, refresh),
-        None => effective_daemon_dir
-            .and_then(|dir| read_pr_snapshots_from_cache_files(dir, now))
-            .unwrap_or_else(PrSnapshots::unavailable),
-    };
-    let backlog = live_backlog(effective_daemon_dir);
-    let coach_loop = build_coach_loop_projection(
-        now,
-        effective_daemon_dir,
-        effective_skill_dir,
-        live.and_then(|s| s.fw_dir.as_deref()),
-        effective_lessons_path,
-        colab_profiles,
-    );
-    let gate_queue = effective_daemon_dir
-        .map(|dir| read_gate_queue_summary(dir, now))
-        .unwrap_or_else(GateQueueSummary::unavailable);
-    let team_gate = effective_daemon_dir
-        .and_then(read_team_gate)
-        .unwrap_or(Value::Null);
-    let scheduled_tasks_items = read_scheduled_tasks(
-        live.and_then(|s| s.t3_schedules_path.as_deref()),
-        effective_daemon_dir,
-    );
-    let scheduled_tasks_enabled = scheduled_tasks_items.iter().filter(|t| t.enabled).count();
-    let scheduled_tasks = json!({
-        "source": if scheduled_tasks_items.is_empty() { Value::Null } else { json!("t3_schedules_file") },
-        "count": scheduled_tasks_items.len(),
-        "enabled_count": scheduled_tasks_enabled,
-        "items": scheduled_tasks_items,
-    });
-    let hardware = match live.and_then(|s| s.hardware_prober.as_ref()) {
-        Some(prober) => prober.probe_hardware(),
-        None => LocalHardwareProber.probe_hardware(),
-    };
-    let hooks = read_hooks_status(effective_daemon_dir, effective_fw_dir);
-    let local_stores = read_local_stores(effective_daemon_dir, effective_fw_dir, now);
-    let skills = if let Some(dirs) =
-        live.and_then(|s| (!s.skills_dirs.is_empty()).then_some(s.skills_dirs.as_slice()))
-    {
-        scan_installed_skills(dirs)
-    } else if let Some(sdir) = effective_skill_dir {
-        scan_installed_skills(&[sdir.join(".agents").join("skills")])
-    } else {
-        Vec::new()
-    };
-    let scheduler = schedules.map_or_else(
-        crate::schedules::SchedulerStatus::unavailable,
-        ScheduleAccess::scheduler_status,
-    );
-    let fw_schedules = match schedules {
-        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => {
-            match service.store().list() {
-                Ok(items) => {
-                    let with_status = |status| items.iter().filter(|s| s.status == status).count();
-                    let annotate = service.run_annotator();
-                    let rows = items.iter().map(|item| {
-                        let mut row = json!(item);
-                        annotate(&mut row);
-                        row
-                    }).collect::<Vec<_>>();
-                    json!({
-                        "available": true,
-                        "executes": scheduler.executes,
-                        "scheduler": scheduler,
-                        "items": rows,
-                        "counts": {
-                            "total": items.len(),
-                            "active": with_status(ScheduleStatus::Active),
-                            "paused": with_status(ScheduleStatus::Paused),
-                            "completed": with_status(ScheduleStatus::Completed),
-                        },
-                    })
-                }
-                Err(_) => json!({ "available": false, "executes": false, "items": [] }),
-            }
-        }
-        _ => json!({
-            "available": false,
-            "executes": false,
-            "scheduler": scheduler,
-            "items": [],
-        }),
-    };
-
-    let mut payload = Map::new();
-    payload.insert("schema_version".into(), json!(SCHEMA_VERSION));
-    let registry = effective_daemon_dir
-        .and_then(|dir| crate::model_registry::ModelRegistry::new(dir).summary(now));
-    payload.insert("model_registry".into(), json!(registry));
-    payload.insert("mode".into(), json!("NATIVE_RUST"));
-    payload.insert("generated_at".into(), json!(now.to_rfc3339()));
-    payload.insert("refresh".into(), json!(refresh));
-    payload.insert("status".into(), snap.status.clone());
-    payload.insert("providers".into(), providers_val);
-    payload.insert("colab".into(), colab_pacing);
-    if let Some(dir) = effective_daemon_dir {
-        payload.insert(
-            "slot_refill".into(),
-            crate::slot_refill_publisher::live::summary(dir),
-        );
-    }
-    payload.insert("toggles".into(), toggles_val);
-    payload.insert(
-        "pre_reset_burn".into(),
-        pre_reset_burn.unwrap_or(Value::Null),
-    );
-    payload.insert("rag".into(), rag);
-    payload.insert("rag_contents".into(), rag_contents);
-    payload.insert("rag_server".into(), rag_server);
-    payload.insert("services".into(), Value::Object(services_obj));
-    payload.insert("fleet".into(), fleet);
-    payload.insert("coach_loop".into(), coach_loop);
-    payload.insert(
-        "gate_queue".into(),
-        serde_json::to_value(gate_queue).unwrap_or(Value::Null),
-    );
-    payload.insert("team_gate".into(), team_gate);
-    payload.insert("scheduled_tasks".into(), scheduled_tasks);
-    payload.insert("fw_schedules".into(), fw_schedules);
-    payload.insert(
-        "open_prs".into(),
-        serde_json::to_value(&pr_snapshots.open_prs).unwrap_or(Value::Null),
-    );
-    payload.insert(
-        "merged_prs".into(),
-        serde_json::to_value(&pr_snapshots.merged_prs).unwrap_or(Value::Null),
-    );
-    payload.insert("backlog".into(), backlog);
-    payload.insert(
-        "hardware".into(),
-        serde_json::to_value(hardware).unwrap_or(Value::Null),
-    );
-    payload.insert(
-        "hooks".into(),
-        serde_json::to_value(hooks).unwrap_or(Value::Null),
-    );
-    let worktree_roots = live
-        .and_then(|s| (!s.worktree_roots.is_empty()).then_some(s.worktree_roots.clone()))
-        .unwrap_or_else(|| default_worktree_roots(effective_fw_dir));
-    let worktrees = build_live_worktrees(&worktree_roots);
-    let explicit_collab_path = live
-        .and_then(|s| s.collab_md_path.as_deref())
-        .or_else(|| {
-            live.and_then(|s| s.export_import.as_ref())
-                .and_then(|cfg| cfg.collab_md_path.as_deref())
-        });
-    let collab = read_live_collab(explicit_collab_path, effective_skill_dir);
-
-    payload.insert("local_stores".into(), Value::Array(local_stores));
-    payload.insert("skills".into(), Value::Array(skills));
-    payload.insert("worktrees".into(), worktrees);
-    payload.insert("collab".into(), collab);
-    let body = serde_json::to_vec(&Value::Object(payload)).expect("serializable JSON response");
-    if let (Some(services), Some(build)) = (live, producer) {
-        services
-            .snapshot_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .publish(build, &body);
-    }
-    respond(body)
+    let body = Arc::new(LiveBody::new(inputs.build(false, now)));
+    services.cache().publish(build, &body);
+    body.respond(head, view)
 }
 
 pub(super) fn parse_refresh_query(query: Option<&str>) -> Result<bool, Response> {

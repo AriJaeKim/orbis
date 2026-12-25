@@ -1,10 +1,27 @@
 //! Wire schemas for thread, prompt, search and manual work operations.
 use crate::{
     delegation_contract::TaskPacket,
+    thread_api::Nullable,
     work::{BacklogItem, Schedule},
 };
 use schemars::JsonSchema;
 use serde_json::Value;
+
+#[derive(Default, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EstopRequest {
+    pub reason: Option<String>,
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+pub struct EstopStatus {
+    pub active: bool,
+    pub corrupt: bool,
+    pub reason: Option<String>,
+    pub activated_at: Option<String>,
+    pub activated_by: Option<String>,
+    pub scope: String,
+}
 
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -147,6 +164,9 @@ pub struct ThreadClearEvent {
 
 #[derive(JsonSchema)]
 pub struct ThreadRecord {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -166,6 +186,9 @@ pub struct ThreadRecord {
     /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling_user_selected: Option<bool>,
+    /// Saved reasoning effort. Absent uses the model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -182,11 +205,30 @@ pub struct ThreadPatch {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub permission_ceiling: Option<String>,
+    /// Omit to keep the saved level. Null or "" restores the model default.
+    #[serde(default, deserialize_with = "super::present")]
+    pub effort: Option<Option<String>>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub settled: Option<bool>,
     pub starred: Option<bool>,
     pub archived: Option<bool>,
+}
+
+/// A thread to create, with the defaults of `POST /v1/threads`.
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromptThreadCreate {
+    /// Omitted: derived from `client_request_id`, else `prompt_id`, so a retry finds the same thread.
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub project_id: Option<String>,
+    /// Null or "" uses the model default.
+    pub effort: Option<String>,
+    /// Text stored as the first user message. Omitted: the prompt.
+    pub initial_message: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -230,6 +272,9 @@ pub struct PromptRequest {
     pub prompt_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Create this thread and run the prompt in it. Replaces `thread_id`; safe to retry.
+    #[serde(default)]
+    pub create_thread: Option<PromptThreadCreate>,
     #[serde(default)]
     pub record_in_thread: bool,
     #[serde(default)]
@@ -254,12 +299,23 @@ pub struct PromptRequest {
     pub delegate_mode: Option<String>,
     #[serde(default)]
     pub max_agents: Option<String>,
+    /// Delivery when the thread is already running a turn: add to it, or stop it first.
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["steer", "interrupt"]))]
+    pub delivery_mode: Option<String>,
 }
 
 #[derive(JsonSchema)]
 pub struct ThreadResponse {
-    /// Present on full and paged reads unless preview or a delegate opt-out is requested.
+    /// Running subthreads, then the newest finished ones, as shortened list rows.
+    /// Older ones need `subthreads_cursor`. Absent when preview or a delegate
+    /// opt-out is requested without a subthread parameter.
     pub delegates: Option<Vec<crate::work::Delegate>>,
+    /// Exact number of subthreads, including those not listed.
+    pub subthread_total: Option<usize>,
+    pub subthread_running: Option<usize>,
+    pub subthreads_has_more: Option<bool>,
+    pub subthreads_next_cursor: Option<String>,
     /// True when the transcript was read but the delegate lookup failed.
     #[serde(default)]
     #[schemars(with = "bool", extend("const" = true))]
@@ -283,6 +339,8 @@ pub struct ThreadMetadata {
     /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling_user_selected: Option<bool>,
+    /// Null means the model default.
+    pub effort: Nullable<String>,
     pub id: String,
     pub title: String,
     pub pinned: bool,
@@ -356,6 +414,21 @@ pub enum PromptResponse {
         pending_steers: Option<usize>,
         auto_classification: Option<Value>,
         rag_context_preview: Option<String>,
+        /// `started` when the request set `delivery_mode`.
+        delivered_mode: Option<String>,
+    },
+    /// The message joined a running turn (`steered`) or waits for the agent (`queued`).
+    Delivered {
+        ok: bool,
+        schema_version: u8,
+        #[schemars(extend("enum" = ["steered", "queued"]))]
+        delivered_mode: String,
+        steer_id: String,
+        prompt_id: Option<String>,
+        steer: Value,
+        queued_count: usize,
+        target_active: bool,
+        delivery: String,
     },
     Backlogged {
         ok: bool,
@@ -399,6 +472,8 @@ pub enum ReceiptKind {
     AlreadyMergedHistory,
     DroppedByOwner,
     SupersededBy,
+    /// Written by the lease holder's complete request. Close does not accept it.
+    CompletedByClaim,
 }
 
 #[derive(JsonSchema)]

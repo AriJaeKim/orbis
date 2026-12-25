@@ -47,6 +47,11 @@ impl ThreadStore {
         Ok(self.delegate_path(id)?.with_extension("handover.lock"))
     }
 
+    /// Structured-output state beside the record. Folder scans skip it: it is not `.json`.
+    pub(super) fn delegate_structured_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.delegate_path(id)?.with_extension("structured"))
+    }
+
     pub(super) fn messages_path(&self, id: &str) -> PathBuf {
         self.threads_dir.join(format!("{id}.messages.jsonl"))
     }
@@ -449,6 +454,7 @@ impl ThreadStore {
             project_id: body.project_id,
             role: body.role,
             permission_ceiling: Some(permission_ceiling),
+            effort: preferences.effort,
             pinned: preferences.pinned,
             settled: preferences.settled_override,
             starred: preferences.starred,
@@ -634,11 +640,12 @@ impl ThreadStore {
         input: NewThread,
         initial: Option<(&str, bool)>,
         pending_title: bool,
+        effort: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
         let Some((content, partial)) = initial else {
             let _guard = self.thread_lock()?;
-            return self.create_chat_locked(input, None, Vec::new(), pending_title, now);
+            return self.create_chat_locked(input, None, Vec::new(), pending_title, effort, now);
         };
         if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
             return Err(StoreError::InvalidInput(
@@ -656,7 +663,7 @@ impl ThreadStore {
             metadata: None,
         };
         let _guard = self.thread_lock()?;
-        self.create_chat_locked(input, None, vec![message], pending_title, now)
+        self.create_chat_locked(input, None, vec![message], pending_title, effort, now)
     }
 
     pub(super) fn resolve_placeholder(title: &mut String, message: &ThreadMessage) {

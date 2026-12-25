@@ -16,9 +16,19 @@ const PROVIDER_CLIS: [(&str, &str, &[&str]); 3] = [
 /// Free space under which the state disk is reported as low.
 const LOW_DISK_FREE_BYTES: u64 = 1 << 30;
 const UNKNOWN: &str = "unknown";
+/// Memory use, in percent, from which the level is `warning` and `critical`.
+const MEMORY_WARNING_PERCENT: f64 = 80.0;
+const MEMORY_CRITICAL_PERCENT: f64 = 90.0;
+/// Free state-disk space under which the level is `warning` and `critical`.
+const DISK_WARNING_FREE_BYTES: u64 = 5 << 30;
+const DISK_CRITICAL_FREE_BYTES: u64 = 1 << 30;
+
+fn level(critical: bool, warning: bool) -> String {
+    if critical { "critical" } else if warning { "warning" } else { "ok" }.into()
+}
 
 fn unknown_resource() -> DoctorResource {
-    DoctorResource { status: UNKNOWN.into(), total_bytes: None, available_bytes: None, used_percent: None }
+    DoctorResource { status: UNKNOWN.into(), total_bytes: None, available_bytes: None, used_percent: None, level: UNKNOWN.into() }
 }
 
 fn memory_resource(memory: Option<MemorySnapshot>) -> DoctorResource {
@@ -27,6 +37,11 @@ fn memory_resource(memory: Option<MemorySnapshot>) -> DoctorResource {
         total_bytes: Some(m.total_bytes),
         available_bytes: Some(m.available_bytes),
         used_percent: Some(m.used_percent),
+        level: if m.used_percent.is_finite() {
+            level(m.used_percent >= MEMORY_CRITICAL_PERCENT, m.used_percent >= MEMORY_WARNING_PERCENT)
+        } else {
+            UNKNOWN.into()
+        },
     })
 }
 
@@ -36,6 +51,7 @@ fn disk_resource(disk: Option<DiskSnapshot>) -> DoctorResource {
         total_bytes: Some(d.total_bytes),
         available_bytes: Some(d.free_bytes),
         used_percent: Some(d.used_pct),
+        level: level(d.free_bytes < DISK_CRITICAL_FREE_BYTES, d.free_bytes < DISK_WARNING_FREE_BYTES),
     })
 }
 
@@ -68,6 +84,8 @@ pub(super) fn build(
             version: env!("CARGO_PKG_VERSION").into(),
             environment: environment.as_str().into(),
             snapshot: snapshot.into(),
+            started_at_ms: fw_core::storage::own_start_time_s()
+                .map(|seconds| seconds.saturating_mul(1000)),
         },
         provider_clis,
         memory: memory_resource(memory),
@@ -109,6 +127,7 @@ mod tests {
         assert_eq!(value["daemon"]["snapshot"], "unknown");
         for part in ["memory", "disk"] {
             assert_eq!(value[part]["status"], "unknown");
+            assert_eq!(value[part]["level"], "unknown");
             for field in ["total_bytes", "available_bytes", "used_percent"] {
                 assert!(value[part][field].is_null(), "{part}.{field} must be null, not 0");
             }
@@ -154,5 +173,7 @@ mod tests {
         );
         assert_eq!((low.memory.status.as_str(), low.disk.status.as_str()), ("low", "low"));
         assert_eq!(low.daemon.snapshot, "not_ready");
+        assert_eq!((ok.memory.level.as_str(), ok.disk.level.as_str()), ("ok", "warning"));
+        assert_eq!((low.memory.level.as_str(), low.disk.level.as_str()), ("ok", "critical"));
     }
 }

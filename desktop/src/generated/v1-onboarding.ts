@@ -31,11 +31,13 @@ export type DoctorCli = {
 export type DoctorDaemon = {
   environment: string;
   snapshot: string;
+  started_at_ms?: number | null;
   status: string;
   version: string;
 };
 export type DoctorResource = {
   available_bytes?: number | null;
+  level: string;
   status: string;
   total_bytes?: number | null;
   used_percent?: number | null;
@@ -268,10 +270,20 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
   return {
     async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
       return request("GET", V1_ROUTES.getDoctor); },
+    async deleteEstop<T>(request: Request<"DELETE", typeof V1_ROUTES.deleteEstop, T>) {
+      return request("DELETE", V1_ROUTES.deleteEstop); },
+    async getEstop<T>(request: Request<"GET", typeof V1_ROUTES.getEstop, T>) {
+      return request("GET", V1_ROUTES.getEstop); },
+    async postEstop<T>(request: Request<"POST", typeof V1_ROUTES.postEstop, T>) {
+      return request("POST", V1_ROUTES.postEstop); },
     async getHooksHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHooksHealth, T>) {
       return request("GET", V1_ROUTES.getHooksHealth); },
     async postHooksRepair<T>(request: Request<"POST", typeof V1_ROUTES.postHooksRepair, T>) {
       return request("POST", V1_ROUTES.postHooksRepair); },
+    async getHooksWriteScan<T>(request: Request<"GET", typeof V1_ROUTES.getHooksWriteScan, T>) {
+      return request("GET", V1_ROUTES.getHooksWriteScan); },
+    async putHooksWriteScan<T>(request: Request<"PUT", typeof V1_ROUTES.putHooksWriteScan, T>) {
+      return request("PUT", V1_ROUTES.putHooksWriteScan); },
     async postPairingApprove<T>(request: Request<"POST", typeof V1_ROUTES.postPairingApprove, T>) {
       return request("POST", V1_ROUTES.postPairingApprove); },
     async postPairingBegin<T>(request: Request<"POST", typeof V1_ROUTES.postPairingBegin, T>) {
@@ -286,5 +298,19 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postTokenEfficiencyRollback); },
     async getTokenEfficiencyStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTokenEfficiencyStatus, T>) {
       return request("GET", V1_ROUTES.getTokenEfficiencyStatus); },
+    async postUpdaterCheck<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterCheck, T>) {
+      return request("POST", V1_ROUTES.postUpdaterCheck); },
+    async postUpdaterRemove<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRemove, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRemove); },
+    async postUpdaterRestartCancel<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestartCancel, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestartCancel); },
+    async postUpdaterRestartForce<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestartForce, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestartForce); },
+    async postUpdaterRestartWhenIdle<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestartWhenIdle, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestartWhenIdle); },
+    async postUpdaterRestore<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestore, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestore); },
+    async getUpdaterStatus<T>(request: Request<"GET", typeof V1_ROUTES.getUpdaterStatus, T>) {
+      return request("GET", V1_ROUTES.getUpdaterStatus); },
   };
 }

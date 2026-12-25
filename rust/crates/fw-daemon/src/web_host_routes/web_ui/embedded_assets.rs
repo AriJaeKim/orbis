@@ -9,6 +9,16 @@ pub(super) const EMBEDDED_WEB_UI_INDEX: &[u8] = include_bytes!("../../../../../.
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "boot_requests.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/boot_requests.js"),
+    ),
+    (
+        "state_classes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/state_classes.js"),
+    ),
+    (
         "notify_bubble_prefs.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/notify_bubble_prefs.js"),
@@ -32,6 +42,36 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "webview_quick_wins.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/webview_quick_wins.js"),
+    ),
+    (
+        "slash_score.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/slash_score.js"),
+    ),
+    (
+        "command_palette.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/command_palette.js"),
+    ),
+    (
+        "prompt_budget_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/prompt_budget_panel.js"),
+    ),
+    (
+        "automation_blueprints.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/automation_blueprints.js"),
+    ),
+    (
+        "schedule_incidents.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule_incidents.js"),
+    ),
+    (
+        "memory_pressure_banner.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/memory_pressure_banner.js"),
     ),
     (
         "orch_thinking_pipeline.js",
@@ -154,14 +194,29 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/chat_execution.js"),
     ),
     (
+        "chat_viewport.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/chat_viewport.js"),
+    ),
+    (
         "thread_transcript.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/thread_transcript.js"),
     ),
     (
+        "t3_sent_badges.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_sent_badges.js"),
+    ),
+    (
         "subthreads_tray.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/subthreads_tray.js"),
+    ),
+    (
+        "thread_pages.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_pages.js"),
     ),
     (
         "event_stream_cursor.js",
@@ -229,6 +284,26 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/x_watch_panel.js"),
     ),
     (
+        "restart_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/restart_panel.js"),
+    ),
+    (
+        "gpu_memory.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/gpu_memory.js"),
+    ),
+    (
+        "write_scan_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/write_scan_panel.js"),
+    ),
+    (
+        "pack_provenance.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pack_provenance.js"),
+    ),
+    (
         "turn_events_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/turn_events_panel.js"),
@@ -279,6 +354,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/schedule-run.js"),
     ),
     (
+        "schedule-state.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule-state.js"),
+    ),
+    (
         "dispatch_preview.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/dispatch_preview.js"),
@@ -307,6 +387,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "styles/thread_media.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/thread_media.css"),
+    ),
+    (
+        "delivery_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/delivery_panel.js"),
     ),
     (
         "ops_panels.js",
@@ -599,9 +684,19 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/peer_nodes.js"),
     ),
     (
+        "project_pools.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_pools.js"),
+    ),
+    (
         "ui_theme_sync.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
+    ),
+    (
+        "host_labels.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/host_labels.js"),
     ),
     (
         "thread_main_model.js",
@@ -617,6 +712,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "thread_mailbox_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/thread_mailbox_panel.js"),
+    ),
+    (
+        "estop_banner.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/estop_banner.js"),
     ),
 ];
 
@@ -642,8 +742,8 @@ mod tests {
     }
 
     #[test]
-    fn embedded_assets_include_peer_nodes_and_ui_theme_sync_js() {
-        for asset in ["peer_nodes.js", "ui_theme_sync.js"] {
+    fn embedded_assets_include_standalone_panel_scripts() {
+        for asset in ["peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
             let entry = EMBEDDED_WEB_UI_ASSETS
                 .iter()
                 .find(|(path, _, _)| *path == asset)
@@ -657,7 +757,7 @@ mod tests {
 
     #[test]
     fn embedded_assets_include_lifecycle_and_mailbox_panels() {
-        for asset in ["context_lifecycle_panel.js", "thread_mailbox_panel.js"] {
+        for asset in ["context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js"] {
             let entry = EMBEDDED_WEB_UI_ASSETS
                 .iter()
                 .find(|(path, _, _)| *path == asset)

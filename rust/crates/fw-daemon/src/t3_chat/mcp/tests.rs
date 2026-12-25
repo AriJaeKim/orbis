@@ -14,9 +14,9 @@ fn fixture(delivery: &str) -> Value {
 fn distinguish_delivery_outcomes_without_trusting_unrelated_results() {
     use DeliveryMode::*;
     for (delivery, auto, queue, steer) in [
-        ("started", true, true, false),
+        ("started", true, true, true),
         ("steered", true, false, true),
-        ("queued", true, true, false),
+        ("queued", true, true, true),
         ("restarted", false, false, false),
         ("unknown", false, false, false),
     ] {
@@ -29,6 +29,7 @@ fn distinguish_delivery_outcomes_without_trusting_unrelated_results() {
             assert_eq!(receipt(&text, THREAD, mode), value);
             if let Some(value) = value {
                 assert_eq!(value["delivery"], delivery);
+                assert_eq!(value["delivered_mode"], delivery);
                 assert_eq!(value["run_id"], "run:one%3A1");
             }
         }
@@ -175,8 +176,11 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
         assert_eq!(read(&s, "DELETE", true), None);
         write!(s, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
-    let token = SecretValue::new("fixture-only").unwrap();
-    let sent = send_on_port(
+    let dir = runtime(port);
+    let pool: &'static pool::Pool = Box::leak(Box::new(pool::Pool::new()));
+    let sent = send_with(
+        pool,
+        dir.path(),
         THREAD,
         "new input \u{754c}",
         Delivery {
@@ -186,11 +190,22 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
             retry_only: false,
             recheck: Some(&|_| allowed.load(Ordering::Acquire)), waiting: false,
         },
-        &token,
+        || Some(client::LocalClient::fixture("fixture-only")),
     );
+    pool.close();
     handler.join().unwrap();
     sent
 }
+
+fn runtime(port: u16) -> crate::storage::tests::TempDir {
+    let dir = crate::storage::tests::TempDir::new("t3-pool");
+    let data = json!({"port":port,"origin":format!("http://127.0.0.1:{port}")});
+    std::fs::write(dir.path().join("server-runtime.json"), data.to_string()).unwrap();
+    dir
+}
+
+#[path = "pool_tests.rs"]
+mod pool_tests;
 
 #[test]
 fn rebind_during_initialization_closes_without_tool_call() {
@@ -201,11 +216,15 @@ fn rebind_during_initialization_closes_without_tool_call() {
 fn local_send_negotiates_once_and_reports_the_actual_delivery() {
     for (mode, kind) in [
         (DeliveryMode::Steer, "steered"),
+        // T3 accepted the message but did not steer it. Never claim that it did.
+        (DeliveryMode::Steer, "queued"),
+        (DeliveryMode::Steer, "started"),
         (DeliveryMode::Auto, "queued"),
         (DeliveryMode::Queue, "started"),
     ] {
         let response = exchange(false, mode, kind).unwrap();
         assert_eq!(response["delivery"], kind);
+        assert_eq!(response["delivered_mode"], kind);
         assert_eq!(response["thread_id"], THREAD);
         assert_eq!(response["accepted"], true);
     }
@@ -243,7 +262,110 @@ fn lost_reply_or_wrong_mode_never_retries_the_send() {
         Err(Failure::Unconfirmed)
     );
     assert_eq!(
-        exchange(false, DeliveryMode::Steer, "queued"),
+        exchange(false, DeliveryMode::Queue, "steered"),
         Err(Failure::Unconfirmed)
     );
+}
+
+#[test]
+fn watchdog_send_encodes_restart_fresh_context_and_steer_payloads() {
+    for (mode, expected_args, delivery) in [
+        (
+            WatchdogMode::RestartFresh,
+            json!({
+                "threadId": THREAD,
+                "message": "watchdog restart",
+                "mode": "restart",
+                "freshContext": true,
+                "clientRequestId": "fw-watchdog-restart-abc123",
+            }),
+            "restarted",
+        ),
+        (
+            WatchdogMode::Steer,
+            json!({
+                "threadId": THREAD,
+                "message": "watchdog steer",
+                "mode": "steer",
+                "clientRequestId": "fw-watchdog-steer-abc123",
+            }),
+            "steered",
+        ),
+    ] {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let expected = expected_args.clone();
+        let handler = thread::spawn(move || {
+            {
+                let mut s = accept(&server);
+                let _ = read(&s, "POST", false).unwrap();
+                let body = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":PROTOCOL}})
+                    .to_string();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nMCP-SESSION-ID: example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            {
+                let mut s = accept(&server);
+                let _ = read(&s, "POST", true).unwrap();
+                write!(s, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+            {
+                let mut s = accept(&server);
+                let call = read(&s, "POST", true).unwrap();
+                assert_eq!(
+                    call,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "t3_thread_send",
+                            "arguments": expected,
+                        }
+                    })
+                );
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": {"structuredContent": fixture(delivery)}
+                });
+                let body = format!("event: message\ndata: {reply}\n\n");
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+            }
+            let mut s = accept(&server);
+            assert_eq!(read(&s, "DELETE", true), None);
+            write!(s, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let dir = runtime(port);
+        let pool: &'static pool::Pool = Box::leak(Box::new(pool::Pool::new()));
+        let msg = expected_args["message"].as_str().unwrap();
+        let req_id = expected_args["clientRequestId"].as_str().unwrap();
+        let sent = send_watchdog_with(
+            pool,
+            dir.path(),
+            port,
+            THREAD,
+            msg,
+            mode,
+            req_id,
+            None,
+            || Some(client::LocalClient::fixture("fixture-only")),
+        )
+        .unwrap();
+        pool.close();
+        handler.join().unwrap();
+        assert_eq!(sent["delivery"], delivery);
+        assert_eq!(sent["thread_id"], THREAD);
+    }
 }

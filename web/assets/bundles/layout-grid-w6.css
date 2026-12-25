@@ -1,0 +1,94 @@
+  /* ===== Layout W6: collision-free provider cards + 12-column overview grid (last in cascade) ===== */
+  :root { --fw-w6-gap: 14px; --fw-w6-prov-min: 240px; --fw-w6-chip-min: 150px; }
+
+  /* (1) Provider cards: as many 240px+ columns as the panel fits, never a fixed 4 */
+  #overviewProvidersGrid.overview-providers-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--fw-w6-prov-min)), 1fr));
+    min-width: 0;
+  }
+  #overviewProvidersGrid > .overview-prov-card,
+  #overviewProvidersGrid .overview-prov-top,
+  #overviewProvidersGrid .overview-prov-bars,
+  #overviewProvidersGrid .overview-prov-meter,
+  #overviewProvidersGrid .meter-meta { min-width: 0; overflow: hidden; }
+  #overviewProvidersGrid .meter-meta { flex-wrap: wrap; gap: 2px 6px; }
+  #overviewProvidersGrid .meter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #overviewProvidersGrid .meter-nums { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+  #overviewProvidersGrid .overview-prov-foot { flex-wrap: wrap; gap: 6px; min-width: 0; }
+  #overviewProvidersGrid .overview-prov-foot > * { min-width: 0; max-width: 100%; }
+  #overviewProvidersGrid .overview-prov-foot select,
+  #overviewProvidersGrid .overview-pace-select { min-width: 0; max-width: 100%; }
+  .maxtoken-prov-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--fw-w6-chip-min)), 1fr)); }
+  .maxtoken-prov-grid > * { min-width: 0; }
+
+  /* (2) Desktop overview: 12-column grid, cards size by content (no fixed heights) */
+  @media (min-width: 1024px) {
+    html[data-mode] #tab-overview .simple-shell,
+    html[data-mode] #tab-overview > .pro-only.stack {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      grid-auto-rows: auto;
+      align-items: start;
+      gap: var(--fw-w6-gap);
+    }
+    /* Zero-specificity default (half width) so the existing 1 / -1 full-span rules still win */
+    :where(html[data-mode] #tab-overview .simple-shell, html[data-mode] #tab-overview > .pro-only.stack) > * {
+      grid-column: span 6;
+      min-width: 0;
+      max-width: 100%;
+      height: auto;
+      box-sizing: border-box;
+    }
+    #tab-overview [data-overview-block="providerBlocks"],
+    #tab-overview [data-overview-block="maximizeToken"] { grid-column: 1 / -1; }
+    /* Minimized cards collapse to a third of the row */
+    html[data-mode] #tab-overview .simple-shell > [data-min-id].is-minimized:not([data-overview-block="composer"]):not([data-overview-span="full"]),
+    html[data-mode] #tab-overview > .pro-only.stack > [data-min-id].is-minimized:not([data-overview-block="composer"]):not([data-overview-span="full"]) { grid-column: span 4; }
+    #tab-overview #overviewLiveWorkStack > * { min-width: 0; max-width: 100%; }
+  }
+  @media (min-width: 1360px) {
+    #tab-overview [data-overview-block="statusBanner"],
+    #tab-overview [data-overview-block="tempoCard"] { grid-column: span 4; }
+    #tab-overview [data-overview-block="kpiStrip"],
+    #tab-overview #defaultFleetHubPanel { grid-column: span 8; }
+  }
+
+  /* (3) Advanced: in normal flow, sized by content, never overlapping neighbours */
+  #newAdvancedOverview {
+    position: static;
+    height: auto;
+    max-height: none;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  #tab-overview > #newAdvancedOverview { width: 100%; margin: var(--fw-w6-gap) 0 0; }
+  #newAdvancedOverview .new-advanced-body,
+  #newAdvancedOverview .switch-row,
+  #newAdvancedOverview .guided-indicator-card { min-width: 0; max-width: 100%; }
+  #newAdvancedOverview .switch-row,
+  #newAdvancedOverview .new-advanced-summary { flex-wrap: wrap; gap: 6px 10px; }
+  #newAdvancedOverview .switch-label,
+  #newAdvancedOverview .guided-indicator-left { min-width: 0; }
+  /* ===== Visualizer W6 (fwVisualizerW6): label pills + collision-free workspace ===== */
+  #tab-constellation #orb-label-layer .orb-node-label {
+    background: rgba(9, 13, 22, 0.78);
+    border-radius: 999px;
+    padding: 1px 7px;
+  }
+  [data-theme="light"] #tab-constellation #orb-label-layer .orb-node-label { background: rgba(246, 247, 250, 0.88); }
+  #tab-constellation .orb-workspace {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #tab-constellation .orb-workspace > *,
+  #tab-constellation .orb-console > *,
+  #tab-constellation .orb-stage-canvas-wrap { min-width: 0; max-width: 100%; box-sizing: border-box; }
+  #tab-constellation .orb-panel { overflow-wrap: anywhere; }
+  #orb-stage-wrap > canvas,
+  #orb-stage-wrap > svg { min-width: 0; max-width: 100%; width: 100%; }
+  @media (min-width: 1100px) {
+    #tab-constellation .orb-workspace { grid-template-columns: minmax(0, 1fr) minmax(260px, 320px); }
+  }

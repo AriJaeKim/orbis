@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function section(start, end) {
   const from = html.indexOf(start);
@@ -64,7 +64,7 @@ test("desktop keeps its frame budget while scrolling", t => {
 test("identical thread polls keep buttons but refresh metadata and recover after replacement", () => {
   let writes = 0, mounted = false;
   const listEl = { set innerHTML(value) { writes++; mounted = true; },
-    querySelector: sel => sel === "[data-chat-tid]" && mounted, querySelectorAll: () => [] };
+    querySelector: sel => sel === "[data-chat-tid]" && mounted || null, querySelectorAll: () => [] };
   const row = { id: "a", title: "A", archived: true };
   const renderedThreads = new Map();
   const render = vm.runInNewContext(section("let lastThreadMarkup =", "function openScheduleAsThread") +

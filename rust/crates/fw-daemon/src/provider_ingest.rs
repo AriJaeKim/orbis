@@ -46,8 +46,10 @@ pub use types::{
     SampleModelsSpec, SecretLookup, UpsertCustomProviderRequest,
 };
 use validation::reject_forbidden_secret_keys;
+pub(crate) use validation::validate_env_var_syntax;
 pub use validation::{
-    validate_api_key_env, validate_custom_provider_id, validate_display_name, validate_model_id,
+    CUSTOM_API_KEY_ENV_PREFIXES, has_custom_api_key_env_prefix, validate_api_key_env,
+    validate_custom_provider_id, validate_display_name, validate_model_id,
     validate_provider_base_url,
 };
 

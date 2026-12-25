@@ -211,3 +211,29 @@ fn dynamic_effective_heavy_jobs_scales_up_steady_steps_down_and_fails_closed() {
         MAX_HEAVY_JOBS_PER_NODE
     );
 }
+
+#[test]
+fn implicit_local_needs_a_cpu_reading_when_a_cpu_guard_is_set() {
+    let allowed = |guards: serde_json::Value, cpu: Option<f64>| {
+        let root = crate::storage::tests::temp_root("implicit-local-guard");
+        let patch = serde_json::from_value(json!({"engine_settings":{
+            "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+            "parallel_streams":null,"limits":{},
+            "slot_refill":{"enabled":false,"min_active_streams":1,"host_guards":guards}
+        }})).unwrap();
+        crate::toggles::ToggleStore::new(&root).apply_patch(&patch, 1).unwrap();
+        let runner = std::sync::Arc::new(crate::runner::StubAgentRunner::new());
+        let sessions = SessionService::new(crate::threads::ThreadStore::open(&root).unwrap(), runner);
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(20.0, cpu);
+        WorkloadBalancer::new(root)
+            .allows_implicit_local("codex", &sessions, Some(&telemetry), None)
+            .unwrap_or_else(|_| panic!("the balance policy is readable"))
+    };
+    let guard = json!([{"host":"local","max_cpu_pct":90}]);
+    assert!(allowed(json!([]), None));
+    assert!(!allowed(guard.clone(), None));
+    assert!(allowed(guard.clone(), Some(89.0)));
+    assert!(!allowed(guard, Some(90.0)));
+    // Only a CPU limit needs a CPU reading.
+    assert!(allowed(json!([{"host":"local","max_ram_pct":80}]), None));
+}

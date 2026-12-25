@@ -89,6 +89,16 @@ function queueStatus(status: unknown): QueueItemStatus | null {
   return null;
 }
 
+function queueClaim(item: Json): Pick<QueueItemView, "claim"> {
+  const host = text(item.claim_owner_host);
+  if (!host) return {};
+  const expires = Date.parse(String(item.claim_expires_at));
+  return { claim: {
+    host, worker: text(item.claim_worker_id),
+    expiresAtEpochS: Number.isFinite(expires) ? Math.floor(expires / 1000) : null,
+  } };
+}
+
 export function mapBacklog(reply: unknown): QueueItemView[] {
   const { items } = object(reply);
   if (!Array.isArray(items)) throw new Error("Invalid backlog reply");
@@ -106,6 +116,7 @@ export function mapBacklog(reply: unknown): QueueItemView[] {
       status,
       prNumber: count(item.pr_number),
       updatedAtEpochS: Number.isFinite(updated) ? Math.floor(updated / 1000) : null,
+      ...queueClaim(item),
     }];
   });
 }

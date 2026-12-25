@@ -2,7 +2,12 @@
 
 use super::*;
 
-pub(super) struct ActiveSlotGuard(Arc<AtomicUsize>);
+/// Frees its slot on drop. A connection slot also carries the admission permit, so the
+/// permit follows the request into its worker thread.
+pub(super) struct ActiveSlotGuard(
+    Arc<AtomicUsize>,
+    pub(super) Option<crate::runtime::admission::Permit>,
+);
 
 impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
@@ -17,7 +22,7 @@ pub(super) fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Opti
             return None;
         }
         match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(ActiveSlotGuard(Arc::clone(counter))),
+            Ok(_) => return Some(ActiveSlotGuard(Arc::clone(counter), None)),
             Err(observed) => cur = observed,
         }
     }
@@ -246,7 +251,11 @@ impl LoopbackServer {
             self.dispatch_ledger =
                 Some(DispatchLedgerStore::new(&daemon_dir).with_skill_dir(skill_dir.clone()));
         }
-        self.rw_options = Some(RwOptions { daemon_dir, skill_dir });
+        self.rw_options = Some(RwOptions {
+            daemon_dir,
+            skill_dir,
+            restart: Arc::default(),
+        });
         self
     }
     /// Attach a [`ToggleStore`] backing `GET`/`HEAD`/`POST`/`PATCH /v1/toggles`.
@@ -413,6 +422,31 @@ impl LoopbackServer {
         self.colab = Some(colab);
         self
     }
+    pub(super) fn estop_store<'a>(
+        &'a self,
+        sessions: Option<&'a SessionService>,
+    ) -> resource::EstopStore<'a> {
+        RouteServices {
+            wake_router: self.wake_router.as_ref(),
+            web_host: Some(&self.web_host),
+            live_services: self.live_services.as_ref(),
+            rag_policy: self.rag_policy.as_ref(),
+            modular_choices: self.modular_choices.as_ref(),
+            toggles: self.toggles.as_ref(),
+            auto_policy: self.auto_policy.as_ref(),
+            schedules: Some(&self.schedules),
+            custom_providers: self.custom_providers.as_ref(),
+            provider_eval: self.provider_eval.as_ref(),
+            hook_timers: Some(&self.hook_timers),
+            custom_scripts: self.custom_scripts.as_ref(),
+            ad_hoc: self.ad_hoc.as_ref(),
+            colab: self.colab.as_ref(),
+            sessions,
+            ..Default::default()
+        }
+        .estop_store(self.rw_options.as_ref())
+    }
+
     /// The attached Colab controller, if configured.
     pub fn colab_controller(&self) -> Option<&Arc<dyn ColabController>> {
         self.colab.as_ref()
@@ -454,6 +488,9 @@ impl LoopbackServer {
     pub(crate) fn tick_usage_limit_recovery(
         &self, snap: &Snapshot<'_>, sessions: &SessionService, now: DateTime<Utc>,
     ) {
+        if sessions.check_estop().is_err() {
+            return;
+        }
         let Ok(limit) = web_prompt_limit(self.toggles.as_ref()) else {
             return;
         };
@@ -478,11 +515,15 @@ impl LoopbackServer {
         let status = snap.status.clone();
         let providers = snap.providers.clone();
         let recovery = held.clone();
+        let restart = self.restart_control();
         if std::thread::Builder::new()
             .name("fw-usage-limit-recovery".into())
             .spawn(move || {
                 let _slot = slot;
                 let _shared_slot = shared_slot;
+                if let Some(restart) = &restart {
+                    crate::runtime::interrupt::install(restart.gate());
+                }
                 recovery.resume_with_lock(
                     &Snapshot { status: &status, providers: &providers },
                     &config,
@@ -492,7 +533,7 @@ impl LoopbackServer {
             })
             .is_err()
         {
-            self.web_host.restore_held_prompt(held);
+            let _ = self.web_host.restore_held_prompt(held);
         }
     }
 
@@ -503,9 +544,10 @@ impl LoopbackServer {
         drainer: &Arc<crate::x_watch::AccountWatchDrainer>,
         snap: &Snapshot<'_>,
         sessions: &SessionService,
+        fw_dir: Option<&std::path::Path>,
         now: DateTime<Utc>,
     ) -> bool {
-        if self.web_host.prompt_executor.is_none() {
+        if self.web_host.prompt_executor.is_none() || sessions.check_estop().is_err() {
             return false;
         }
         let inbox = sessions.wake_inbox();
@@ -537,6 +579,7 @@ impl LoopbackServer {
             .with_prompt_wake_inbox(Arc::clone(&inbox));
         let ctx = crate::x_watch::DrainContext {
             web: config,
+            fw_dir: fw_dir.map(std::path::Path::to_path_buf),
             auto_policy: self.auto_policy.clone(),
             provider_eval: self.provider_eval.clone(),
             status: snap.status.clone(),
@@ -550,6 +593,7 @@ impl LoopbackServer {
             store,
             inbox,
             ctx,
+            self.restart_control().map(|restart| restart.gate().clone()),
         )
     }
 

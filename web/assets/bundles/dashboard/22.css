@@ -1,0 +1,558 @@
+  .ob-sample-prompt-box {
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid rgba(90, 141, 238, 0.35);
+    background: var(--bg-card);
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--ink);
+  }
+  .ob-sample-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* 6. Multi-Device, Active Agents & Pending Reviews Hub */
+  .dfh-panel {
+    display: block;
+  }
+  #dfhT3 {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  #dfhT3 .dfh-col-head { flex-wrap: wrap; }
+  #dfhT3 ul { margin: 6px 0 0; padding: 0; list-style: none; max-height: 12rem; overflow: auto; }
+  #dfhT3 li + li { margin-top: 5px; }
+  #dfhT3 #t3Refresh { min-height: 44px !important; min-width: 44px !important; }
+  @media (max-width: 780px) {
+    #dfhT3 { grid-template-columns: minmax(0, 1fr); }
+  }
+  .dfh-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  @media (max-width: 780px) {
+    .dfh-grid { grid-template-columns: 1fr; }
+  }
+  .dfh-col {
+    padding: 10px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg-raised);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+  }
+  .dfh-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  #dfhDevicesToggle[hidden] { display: none !important; }
+  .dfh-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .dfh-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    min-width: 0;
+  }
+  .dfh-item-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .dfh-item-title {
+    font-size: 11.8px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dfh-item-sub {
+    font-size: 10.5px;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dfh-item-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+
+  /* ═══ ORBIS PM FLOWCHART MODULE (flowchart.css) ═══ */
+/* Orbis PM Flowchart: left-to-right node-and-wire canvas with travelling light on each wire.
+ * Host theme overrides can set --orbis-flow-surface, --orbis-flow-panel, --orbis-flow-text,
+ * --orbis-flow-muted, --orbis-flow-border, --orbis-flow-accent and --orbis-flow-canvas. */
+.orbis-flow {
+  --flow-surface: var(--orbis-flow-surface, #0f1624);
+  --flow-panel: var(--orbis-flow-panel, #111827);
+  --flow-panel-2: #0d1420;
+  --flow-canvas: var(--orbis-flow-canvas, #080c14);
+  --flow-text: var(--orbis-flow-text, #f0f5ff);
+  --flow-muted: var(--orbis-flow-muted, #a3b3cc);
+  --flow-border: var(--orbis-flow-border, rgb(148 163 184 / 16%));
+  --flow-accent: var(--orbis-flow-accent, #60a5fa);
+  --flow-active: #38d39f;
+  --flow-route: #60a5fa;
+  --flow-pace: #f59e0b;
+  --flow-hold: #f43f5e;
+  --flow-off: #64748b;
+  --flow-unknown: #94a3b8;
+  --flow-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --flow-gap: 2rem;
+  min-width: 0;
+  color: var(--flow-text);
+  font: inherit;
+  line-height: 1.4;
+}
+.orbis-flow [data-tone="active"], .orbis-flow [data-tone="forward"] { --tone: var(--flow-active); }
+.orbis-flow [data-tone="route"] { --tone: var(--flow-route); }
+.orbis-flow [data-tone="pace"] { --tone: var(--flow-pace); }
+.orbis-flow [data-tone="hold"], .orbis-flow [data-tone="reverse"] { --tone: var(--flow-hold); }
+.orbis-flow [data-tone="off"] { --tone: var(--flow-off); }
+.orbis-flow [data-tone="unknown"], .orbis-flow [data-tone="return"] { --tone: var(--flow-unknown); }
+
+.orbis-flow *,
+.orbis-flow *::before,
+.orbis-flow *::after {
+  box-sizing: border-box;
+}
+
+.orbis-flow [hidden] {
+  display: none;
+}
+
+.orbis-flow__meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.orbis-flow__demo,
+.orbis-flow__stale {
+  margin: 0 0 0.75rem;
+  color: var(--flow-pace);
+  font-size: 0.8rem;
+}
+
+.orbis-flow__demo {
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0.15rem 0.55rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Canvas */
+.orbis-flow__grid {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--flow-gap);
+  padding: 1.1rem 2.2rem 1.4rem 1rem;
+  border: 1px solid var(--flow-border);
+  border-radius: 16px;
+  background-color: var(--flow-canvas);
+  background-image:
+    radial-gradient(circle at 1px 1px, rgb(148 163 184 / 15%) 1px, transparent 0),
+    radial-gradient(ellipse 60% 50% at 12% 0%, rgb(96 165 250 / 9%), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 92% 100%, rgb(56 211 159 / 7%), transparent 70%);
+  background-size: 22px 22px, 100% 100%, 100% 100%;
+}
+
+.orbis-flow__stage {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 0.75rem;
+}
+
+.orbis-flow__heading {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  min-width: 0;
+  margin: 0 0 0.35rem;
+  padding: 0.1rem 0.1rem 0.6rem;
+  border-bottom: 1px solid var(--flow-border);
+  color: var(--flow-muted);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1.25;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.orbis-flow__step {
+  color: var(--flow-route);
+  font-family: ui-monospace, monospace;
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+}
+
+.orbis-flow__heading-title {
+  color: var(--flow-text);
+}
+
+.orbis-flow__count {
+  margin-inline-start: auto;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--flow-border);
+  border-radius: 999px;
+  color: var(--flow-muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.orbis-flow__empty,
+.orbis-flow__summary {
+  color: var(--flow-muted);
+  font-size: 0.77rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+.orbis-flow__empty {
+  margin: 0;
+  padding: 0.2rem 0.15rem;
+  font-style: italic;
+}
+
+/* Node cards */
+.orbis-flow__card,
+.orbis-flow__terminal,
+.orbis-flow__more,
+.orbis-flow__close {
+  position: relative;
+  z-index: 2;
+}
+
+.orbis-flow__card,
+.orbis-flow__more,
+.orbis-flow__close {
+  min-height: 2.75rem;
+  border: 1px solid var(--flow-border);
+  background: var(--flow-panel);
+  color: var(--flow-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.orbis-flow__more,
+.orbis-flow__close {
+  padding: 0.4rem 0.75rem;
+  border-radius: 10px;
+  font-size: 0.82rem;
+}
+
+.orbis-flow__card {
+  --tone: var(--flow-unknown);
+  display: grid;
+  min-width: 0;
+  gap: 0.5rem;
+  padding: 0.7rem 0.75rem 0.75rem;
+  border-color: color-mix(in srgb, var(--tone) 26%, var(--flow-border));
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--flow-panel), var(--flow-panel-2));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 4%),
+    0 0 0 1px rgb(0 0 0 / 25%),
+    0 10px 28px -14px color-mix(in srgb, var(--tone) 60%, transparent);
+  text-align: start;
+  overflow-wrap: anywhere;
+  transition: transform 180ms var(--flow-ease), border-color 180ms ease;
+}
+
+.orbis-flow__card:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--tone) 60%, var(--flow-border));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 6%),
+    0 0 0 1px rgb(0 0 0 / 25%),
+    0 14px 34px -12px color-mix(in srgb, var(--tone) 75%, transparent);
+}
+
+.orbis-flow__card[data-tone="off"] {
+  border-style: dashed;
+  background: var(--flow-panel-2);
+  box-shadow: none;
+  opacity: 0.72;
+}
+
+.orbis-flow__more:hover,
+.orbis-flow__close:hover {
+  border-color: var(--flow-accent);
+}
+
+.orbis-flow :is(button, a):focus-visible {
+  outline: 2px solid var(--flow-accent);
+  outline-offset: 2px;
+}
+
+.orbis-flow__card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+}
+
+.orbis-flow__card-title {
+  min-width: 0;
+  font-size: 0.86rem;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.orbis-flow__icon {
+  display: inline-grid;
+  flex: 0 0 1.75rem;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--tone, var(--flow-unknown)) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone, var(--flow-unknown)) 30%, transparent);
+  color: var(--tone, var(--flow-unknown));
+}
+
+.orbis-flow__icon svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.orbis-flow__metric {
+  justify-self: start;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  background: rgb(148 163 184 / 8%);
+  color: color-mix(in srgb, var(--flow-text) 82%, var(--flow-muted));
+  font-family: ui-monospace, monospace;
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.orbis-flow__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.orbis-flow__badge {
+  max-width: 100%;
+  padding: 0.08rem 0.45rem;
+  border: 1px solid var(--flow-border);
+  border-radius: 999px;
+  background: rgb(148 163 184 / 6%);
+  color: var(--flow-muted);
+  font-size: 0.68rem;
+}
+
+.orbis-flow__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border-color: color-mix(in srgb, var(--tone) 40%, transparent);
+  background: color-mix(in srgb, var(--tone) 13%, transparent);
+  color: var(--tone);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.orbis-flow__status::before {
+  flex: 0 0 0.4rem;
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 6px currentColor;
+  content: "";
+}
+
+.orbis-flow__card[data-tone="off"] .orbis-flow__status::before {
+  box-shadow: none;
+}
+
+.orbis-flow__blocker {
+  border-color: color-mix(in srgb, var(--flow-hold) 40%, transparent);
+  color: var(--flow-hold);
+}
+
+/* Shipped terminal */
+.orbis-flow__terminal {
+  --tone: var(--flow-unknown);
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--flow-border));
+  border-radius: 14px;
+  background: radial-gradient(circle at 0% 50%, color-mix(in srgb, var(--tone) 16%, transparent), transparent 70%), var(--flow-panel);
+  box-shadow: 0 10px 30px -14px color-mix(in srgb, var(--tone) 70%, transparent);
+}
+
+.orbis-flow__terminal-count {
+  color: var(--flow-muted);
+  font-size: 0.8rem;
+}
+
+.orbis-flow__terminal-count strong {
+  margin-inline-end: 0.2rem;
+  color: var(--flow-text);
+  font-size: 1.35rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Wires */
+.orbis-flow__arrows {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.orbis-flow__wire {
+  --tone: var(--flow-unknown);
+}
+
+.orbis-flow__edge {
+  fill: none;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.orbis-flow__edge--base {
+  stroke: color-mix(in srgb, var(--tone) 88%, transparent);
+  stroke-width: 2.2;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tone) 55%, transparent));
+}
+
+/* Stage spine: heading-to-heading pipeline wires, always present. */
+.orbis-flow__wire--spine .orbis-flow__edge--base {
+  stroke: var(--tone);
+  stroke-width: 2.6;
+}
+
+/* Logical card-to-card wires (no reported foreign key): same crisp head and pulse, a touch quieter. */
+.orbis-flow__wire[data-link="logical"] .orbis-flow__edge--base {
+  stroke: color-mix(in srgb, var(--tone) 74%, transparent);
+  stroke-width: 2;
+}
+
+.orbis-flow__wire[data-tone="off"] .orbis-flow__edge--base {
+  stroke: color-mix(in srgb, var(--flow-off) 70%, transparent);
+  stroke-dasharray: 4 5;
+}
+
+.orbis-flow__stream {
+  fill: none;
+  stroke: color-mix(in srgb, var(--tone) 60%, #ffffff);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 2 16;
+  vector-effect: non-scaling-stroke;
+  animation: orbis-flow-stream var(--flow-stream-period, 1150ms) linear infinite;
+}
+
+.orbis-flow__return {
+  fill: none;
+  stroke: color-mix(in srgb, var(--tone) 50%, transparent);
+  stroke-width: 1.4;
+  stroke-dasharray: 1 5;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.orbis-flow__dot {
+  fill: color-mix(in srgb, var(--tone) 55%, #ffffff);
+  stroke: var(--tone);
+  stroke-width: 1.2;
+  filter: drop-shadow(0 0 5px var(--tone)) drop-shadow(0 0 12px color-mix(in srgb, var(--tone) 70%, transparent));
+}
+
+/* Filled, crisp 10x10 heads; a thin same-tone stroke keeps the tip sharp on dark canvases. */
+.orbis-flow__arrowhead {
+  fill: var(--tone);
+  stroke: var(--tone);
+  stroke-width: 0.6;
+  stroke-linejoin: miter;
+  shape-rendering: geometricPrecision;
+  filter: drop-shadow(0 0 2px color-mix(in srgb, var(--tone) 70%, transparent));
+}
+
+.orbis-flow__edge--forward,
+.orbis-flow__edge--reverse {
+  stroke-width: 2.8;
+  stroke-dasharray: 7 5;
+  animation: orbis-flow-pulse var(--flow-pulse-duration, 750ms) linear both;
+}
+
+.orbis-flow__edge--forward {
+  stroke: var(--flow-active);
+  filter: drop-shadow(0 0 5px var(--flow-active));
+}
+
+.orbis-flow__edge--reverse {
+  stroke: var(--flow-hold);
+  filter: drop-shadow(0 0 5px var(--flow-hold));
+}
+
+/* Entrance: plays only while the view adds .orbis-flow--enter, so polls do not replay it. */
+.orbis-flow--enter .orbis-flow__card,
+.orbis-flow--enter .orbis-flow__terminal {
+  animation: orbis-flow-pop 460ms var(--flow-ease) backwards;
+  animation-delay: calc(var(--lane, 0) * 90ms + var(--i, 0) * 45ms);
+}
+
+.orbis-flow--enter .orbis-flow__wire {
+  animation: orbis-flow-fade 600ms ease 380ms backwards;
+}
+

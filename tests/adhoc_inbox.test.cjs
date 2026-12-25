@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function section(start, end) {
   const i = html.indexOf(start);
@@ -307,7 +307,7 @@ test("the subagent-strip /v1/adhoc reader honours the same epoch", async () => {
   const adhocWindow = { __fwSyncAdhocThreads(list) { adhocWindow.__fwAllAdhocThreads = list; } };
   const reply = (body) => ({ ok: true, json: async () => body });
   const ctx = vm.createContext({
-    window: adhocWindow, Array, Number, Promise, AbortController, setTimeout, clearTimeout,
+    window: adhocWindow, DELEGATE_LIST_URL: "/v1/delegates?limit=100", Array, Number, Promise, AbortController, setTimeout, clearTimeout,
     fetch: (url) => url === "/v1/adhoc" ? gates.adhoc.p : Promise.resolve(reply({}))
   });
   vm.runInContext(section("async function fwTimedRequest", "function fwOnReconnect") + "let stripRequest = 0;\nasync function strip() {\nconst request = ++stripRequest;\n" + strip + "\n}", ctx);

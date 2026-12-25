@@ -15,7 +15,7 @@ export { mapBacklog, mapProviderAuth, mapRagContents, type ProviderAuthFeed, typ
 import { createDefaultEngineMap, type DynamicRagConfig, type RagEngineId } from "../components/dynamic-rag/dynamicRagModel";
 import {
   DEFAULT_REFILL_HOOK_CONFIG, fromSlotRefillConfig, toSlotRefillConfig,
-  validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
+  validateBurnMinStreams, validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
 } from "../components/refill-hook/refillHookModel";
 import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../components/operator-controls/hardwareGatesState";
 import { isProRule, taskTiers, type RoutingRule, type StoredRule } from "../components/auto-task-routing/autoTaskRoutingClient";
@@ -31,10 +31,12 @@ type Method = "GET" | "POST" | "PUT" | "PATCH";
 
 /// Replies from these routes do not stamp `schema_version`.
 const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklog]);
+const stamped = (route: string) =>
+  !UNSTAMPED.has(route) && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"));
 
 export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
-    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: !UNSTAMPED.has(route) });
+    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: stamped(route) });
   }
   return invoke<Json>("daemon_panel_request", { request: body === undefined ? { method, route } : { method, route, body } });
 }
@@ -132,7 +134,7 @@ function airGapSetting(state: Json, requested?: boolean): Setting<boolean> {
 
 export const loadAirGap = async () => airGapSetting(await toggles());
 
-function engineSettings(state: Json): Engine {
+export function engineSettings(state: Json): Engine {
   if (state.engine_settings === undefined) return EMPTY_ENGINE;
   const engine = object(state.engine_settings);
   const slot = object(engine.slot_refill);
@@ -164,14 +166,22 @@ type Engine = {
   limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
 };
 
+/// The daemon keeps omitted pool and guard lists, so other panels neither compare nor resend them.
+function withoutPools(engine: Engine): Engine {
+  const { project_pools: _pools, host_guards: _guards, ...slot_refill } = engine.slot_refill;
+  return { ...engine, slot_refill };
+}
+const engineText = (state: Json) => state.engine_settings === undefined
+  ? undefined : JSON.stringify(withoutPools(engineSettings(state)));
+
 async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
   const current = await toggles();
-  if (JSON.stringify(current.engine_settings) !== JSON.stringify(state.engine_settings) ||
+  if (engineText(current) !== engineText(state) ||
       (rules && JSON.stringify(current.auto_routing_rules) !== JSON.stringify(state.auto_routing_rules))) {
     throw new Error("Settings changed");
   }
   return toggles({
-    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: next }),
+    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: withoutPools(next) }),
     ...(rules && { auto_routing_rules: rules }),
   });
 }
@@ -179,21 +189,11 @@ async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
 type Refill = ReturnType<typeof fromSlotRefillConfig>;
 function refillSetting(state: Json): Setting<Refill> {
   const engine = engineSettings(state);
-  const value = fromSlotRefillConfig(engine.slot_refill);
-  const burnMin = typeof engine.slot_refill.burn_min_streams === "number"
-    ? engine.slot_refill.burn_min_streams
-    : null;
   return {
-    value,
-    ...(burnMin !== null ? {
-      note: `Saved burn_min_streams (${burnMin}) is preserved; Max Active Streams cannot be lower than ${burnMin}.`,
-    } : {}),
+    value: fromSlotRefillConfig(engine.slot_refill),
     async save(next) {
-      if (next.maxActiveStreams !== null && burnMin !== null && next.maxActiveStreams < burnMin) {
-        throw new Error(
-          `Max Active Streams (${next.maxActiveStreams}) cannot be less than burn_min_streams (${burnMin}).`,
-        );
-      }
+      const burn = validateBurnMinStreams(next.burnMinStreams, next.maxActiveStreams);
+      if (!burn.valid) throw new Error(burn.error);
       return refillSetting(
         await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next, engine.slot_refill) }),
       );
@@ -480,7 +480,7 @@ export async function loadHud(): Promise<XrealHudTelemetry> {
       return { provider, verified: p.verified === true, usedPct: percent(p.usedPct), statusLabel: text(p.statusLabel) ?? "Unknown" };
     }),
     ramHeadroomPct: percent(hud.ramHeadroomPct), ramVerified: hud.ramVerified === true,
-    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && hud.diskHeadroomGb >= 0 ? hud.diskHeadroomGb : null,
+    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && Number.isFinite(hud.diskHeadroomGb) ? hud.diskHeadroomGb : null,
     diskVerified: hud.diskVerified === true, approvalsVerified: hud.approvalsVerified === true,
     nextApprovalAlert: text(hud.nextApprovalAlert),
   };

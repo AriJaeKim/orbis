@@ -1,10 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 for (const [id, key] of [["fleetDelegatePreference", "prefer_local_colab_mesh_delegates"], ["ossReuseCheck", "oss_reuse_check"]]) {
 const response = enabled => ({ ok: true, json: async () => ({ toggles: { [key]: enabled } }) });
 

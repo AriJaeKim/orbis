@@ -71,11 +71,19 @@ pub(super) fn route_full(
         web_host_spa_fallback,
     ) {
         Ok(res) => {
+            let estop_store = services.estop_store(None);
             if method_carries_body(head.method)
                 && let Some(n) = head.content_length
                 && head.body.len() as u64 != n
             {
                 error(400, "malformed_request")
+            } else if let Some(response) = res.estop_response(
+                &head,
+                estop_store,
+                None,
+                now,
+            ) {
+                response
             } else if matches!(
                 res,
                 Resource::WakeStatus | Resource::WakePoll | Resource::WakeDelivery
@@ -90,6 +98,7 @@ pub(super) fn route_full(
             } else {
                 respond_preflighted(
                     res,
+                    estop_store,
                     &head,
                     None,
                     snap,

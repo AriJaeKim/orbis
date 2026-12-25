@@ -49,6 +49,7 @@ Copy the [example config](../examples/hooks/config.example.json) to a private lo
 | `guard_commands` | Searches configured regular expressions in shell commands. Deny rules take precedence over ask rules. Bash and PowerShell rules also apply to Monitor. |
 | `prompt_cache_guard` | Advises on active-session rule edits and possible cache expiry. Set `strict` to `true` to deny those edits. |
 | `surgical_read_guard` | Suggests an outline or range for large whole-file reads. |
+| `write_security_scan` | Looks for common dangerous code in text an agent is about to write. Warns by default. Set `action` to `ask` or `deny` to stop the write. |
 | `guard_paths` | Checks configured tool paths against absolute prefixes. |
 | `guard_protected_branches` | Inspects literal Git pushes and checkout/commit sequences for configured branches. |
 
@@ -79,6 +80,12 @@ Both new guards default to disabled. Register each with `--module NAME --config 
 - `prompt_cache_guard` treats a nonempty `session_id` or a positive context token count as active. It checks direct edits and writes to `GEMINI.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `user_global`, `copilot-instructions.md` and `.mcp.json`. It checks `SKILL.md`, `hooks.json` and `mcp_config.json` only under `.agents`, `.gemini`, `.claude`, `.cursor`, `skills` or `hooks` directories. It also recognizes files under `.agents/rules`, `.gemini/rules`, `.claude/rules` and `.cursor/rules`. With an absolute event `cwd`, only paths within that workspace qualify. Otherwise the guard uses the supplied path alone. Shell commands are outside this check. Strict mode requires `on_error` set to `ask` (the default).
 - Hosts can also call that module on `UserPromptSubmit`. Supply integer `idle_secs` and `active_context_tokens` (or `context_tokens`) at the top level of either event. Above **both** 300 seconds and 100,000 tokens, the hook suggests compaction. Missing measurements produce no expiry prediction. The hook keeps no session history.
 - `surgical_read_guard` checks `Read`, `read_file` and `view_file` over 400 lines or 24,576 bytes. It skips explicit positive range parameters (`StartLine`, `EndLine`, `start_line`, `end_line`, `offset`, `limit`) and files it cannot verify. Resolve relative paths with the event's absolute `cwd`.
+- `write_security_scan` checks file writes, edits, multi-edits, notebook edits and `apply_patch`. Its 24 pattern rules cover shell and code injection, unsafe deserialization, unsafe HTML, disabled TLS checks and weak encryption modes. It is a quick reminder and can miss problems.
+  - It sees only the new text, so a partial edit is checked without the rest of the file, and line numbers count from the start of that text. For a patch, they count added lines per file.
+  - Reports name the rule, file and line and never repeat the code. They list at most 5 lines per rule and 20 findings.
+  - A write over 256 KiB, an unknown input shape or invalid settings produces a `not scanned` warning. The write goes ahead even when `action` is `deny`, unless `on_error` is `ask`.
+  - To accept a line, add a waiver in Settings → Write Scan Waivers or with `PUT /v1/hooks/write-scan`. Each waiver covers one rule on one exact line of one file. The daemon stores up to 256 in `write_scan.json`.
+- A warning from a daemon Safety rule is now shown together with the guard's own decision.
 
 When a host supplies a `session_id` and an absolute JSONL `transcript_path`, the guards can use up to 128 rows from the last 512 KiB of that file. They ignore an unfinished final line, sidechains and other sessions, stop at compaction in the active session and retain no transcript data.
 
@@ -127,7 +134,7 @@ When the child's context reaches the threshold (100,000 tokens by default), the 
 
 The daemon verifies the checkpoint of a child it started, ends that run as `continued`, and starts a fresh child in the same worktree with the original task and the checkpoint. The parent thread is told once the fresh child exists, and gets that child's result separately. In a delegate batch, the `continued` run counts as finished, so the fresh child's result arrives outside the batch.
 
-A task may use three fresh children. The `checkpoint` field on `GET /v1/delegates` shows `relaunch_count`, `continued_from`, `relaunched_as` and, when a chain stops early, `terminal_reason`:
+A task may use three fresh children. The `checkpoint` field on `GET /v1/delegates/{id}` shows `relaunch_count`, `continued_from`, `relaunched_as` and, when a chain stops early, `terminal_reason`:
 
 | `terminal_reason` | Meaning |
 | --- | --- |

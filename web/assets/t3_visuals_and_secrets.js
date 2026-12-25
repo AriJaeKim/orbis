@@ -32,6 +32,7 @@
 
   // 2. Secure request_secret modal + piggybacked pending secrets poller
   const MIN_POLL_GAP_MS = 1800;
+  const IDLE_POLL_GAP_MS = 60000;
   let pollInFlight = false;
   let forcedPollWaiting = false;
   let lastPollAtMs = 0;
@@ -253,12 +254,14 @@
   // `force` means the event stream reported a change. It skips the poll gap, and waits
   // for a read in flight or a hidden page instead of being dropped.
   async function pollPendingSecrets({ force = false } = {}) {
-    if (window.FW_DEMO) return;
+    if (window.fwDemoActive?.() || window.FW_DEMO) return;
     if (document.hidden || pollInFlight) {
       forcedPollWaiting ||= force;
       return;
     }
-    if (!force && Date.now() - lastPollAtMs < MIN_POLL_GAP_MS) return;
+    // The event stream forces a read when open requests change; this is the fallback.
+    const gap = window.fwBusy?.() === false ? IDLE_POLL_GAP_MS : MIN_POLL_GAP_MS;
+    if (!force && Date.now() - lastPollAtMs < gap) return;
     pollInFlight = true;
     do {
       forcedPollWaiting = false;

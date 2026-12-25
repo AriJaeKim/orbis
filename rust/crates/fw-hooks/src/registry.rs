@@ -6,7 +6,7 @@
 
 use crate::{
     child_checkpoint, guards, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject,
-    surgical_read_guard,
+    surgical_read_guard, write_security_scan,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -293,7 +293,7 @@ const fn independent(
 }
 
 /// Number of shim modes that `fleet-watch hooks install` can register.
-pub const HOOK_MODE_COUNT: usize = 13;
+pub const HOOK_MODE_COUNT: usize = 14;
 
 /// Every shim mode, guards first (Safety tab order), then independent hooks.
 pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
@@ -320,6 +320,11 @@ pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
         surgical_read_guard::MODULE_NAME,
         "Surgical Read Guard",
         "Suggests ranges for large file reads",
+    ),
+    guard(
+        write_security_scan::MODULE_NAME,
+        "Write Security Scan",
+        "Warns about dangerous code in file writes",
     ),
     independent(
         "usage_hook",
@@ -451,7 +456,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), HOOK_MODE_COUNT);
-        assert_eq!(guard_overlay_names().count(), 5);
+        assert_eq!(guard_overlay_names().count(), 6);
         assert!(HOOK_MODES
             .iter()
             .all(|m| (m.kind == HookKind::GuardOverlay) == (m.shim_arg == ShimArg::Config)));

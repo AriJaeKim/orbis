@@ -614,6 +614,9 @@ impl AdHocStore {
         now: DateTime<Utc>,
         mutated: &mut bool,
     ) -> Result<AdHocThreadRecord, AdHocError> {
+        if crate::estop::active(self.state_dir()) {
+            return Err(AdHocError::ManagedPolicy(503, crate::estop::BLOCKED));
+        }
         let mut prompt = req.prompt;
         if prompt.trim().is_empty() {
             return Err(AdHocError::InvalidInput("empty_prompt"));
@@ -920,7 +923,7 @@ impl AdHocStore {
                 requested_model,
                 task_rule: configured_rule,
                 toggles: toggle_state,
-                now,
+                now, thread_effort: None,
             }))
         } else {
             let mut explicit = AutoRoutePolicy::default();
@@ -996,7 +999,7 @@ impl AdHocStore {
         let store_clone = self.clone();
         let spawn_result = thread::Builder::new()
             .name(ADHOC_WORKER_THREAD_NAME.to_owned())
-            .spawn(move || {
+            .spawn(crate::runtime::interrupt::inherit(move || {
                 let _guard = worker_guard;
                 let started = Instant::now();
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1093,7 +1096,7 @@ impl AdHocStore {
                         );
                     }
                 }
-            });
+            }));
 
         if let Err(err) = spawn_result {
             self.finalize_record(

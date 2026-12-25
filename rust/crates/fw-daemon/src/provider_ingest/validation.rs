@@ -266,8 +266,16 @@ pub fn validate_provider_base_url(
     Ok(parsed.canonical_base())
 }
 
-/// Validate an environment variable name (`[A-Z][A-Z0-9_]{1,127}`), rejecting raw secrets.
-pub fn validate_api_key_env(env_name: &str) -> Result<(), ProviderIngestError> {
+/// Dedicated environment variable prefixes allowed for custom-provider API keys.
+///
+/// Enforcing an explicit namespace prevents custom providers from probing or
+/// forwarding ambient daemon/system/provider credentials (e.g. `GITHUB_TOKEN`,
+/// `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`).
+pub const CUSTOM_API_KEY_ENV_PREFIXES: [&str; 2] =
+    ["ORBIS_CUSTOM_PROVIDER_KEY_", "FW_CUSTOM_KEY_"];
+
+/// Validate generic environment variable syntax (`[A-Z][A-Z0-9_]{1,127}`), rejecting raw secrets.
+pub(crate) fn validate_env_var_syntax(env_name: &str) -> Result<(), ProviderIngestError> {
     if looks_like_raw_secret(env_name, true) {
         return Err(ProviderIngestError::InvalidInput("raw_secret_forbidden"));
     }
@@ -278,6 +286,28 @@ pub fn validate_api_key_env(env_name: &str) -> Result<(), ProviderIngestError> {
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
     {
+        return Err(ProviderIngestError::InvalidInput("invalid_api_key_env"));
+    }
+    Ok(())
+}
+
+/// Return `true` when `env_name` carries a dedicated custom-provider key prefix
+/// followed by a non-empty alphanumeric suffix.
+#[must_use]
+pub fn has_custom_api_key_env_prefix(env_name: &str) -> bool {
+    CUSTOM_API_KEY_ENV_PREFIXES.iter().any(|prefix| {
+        env_name
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().any(|b| b.is_ascii_alphanumeric()))
+    })
+}
+
+/// Validate a custom-provider API key environment variable name (`[A-Z][A-Z0-9_]{1,127}`),
+/// rejecting raw secrets and requiring an explicit dedicated prefix
+/// (`ORBIS_CUSTOM_PROVIDER_KEY_` or `FW_CUSTOM_KEY_`).
+pub fn validate_api_key_env(env_name: &str) -> Result<(), ProviderIngestError> {
+    validate_env_var_syntax(env_name)?;
+    if !has_custom_api_key_env_prefix(env_name) {
         return Err(ProviderIngestError::InvalidInput("invalid_api_key_env"));
     }
     Ok(())

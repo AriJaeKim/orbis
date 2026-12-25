@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const transcriptJs = fs.readFileSync(path.join(__dirname, "../web/assets/thread_transcript.js"), "utf8");
 
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
@@ -67,7 +67,8 @@ test("native running cards and failed tray rows open their specific delegate run
   const cards = streamEl.querySelectorAll(".fw-chat-subagent-card");
   assert.equal(cards.length, 1);
   assert.equal(cards[0].dataset.subagentId, running.id);
-  cards[0].click();
+  cards[0].querySelector(".fw-chat-subagent-head").click();
+  cards[0].querySelector(".fw-chat-subagent-open").click();
   assert.deepEqual(openedIds, [running.id]);
   streamEl.querySelector(".fw-subthreads-toggle").click();
   const rows = streamEl.querySelectorAll(".fw-subthreads-row");

@@ -260,12 +260,6 @@
     "6159af0ecce7956d7ad3",
     "15fc8b2c77798480171a"
   ],
-  "crates/fw-daemon/src/colab_keepwarm.rs": [
-    "172c296cf1063ee74089",
-    "809cf384f51761c7330d",
-    "0d0bc9fc6a884247863b",
-    "0d0bc9fc6a884247863b"
-  ],
   "crates/fw-daemon/src/colab_pacing.rs": [
     "3f50f9cd2fbb22948daa",
     "7a6ba3ab9010e291b474",
@@ -537,7 +531,6 @@
     "443d30fe6d80d5115eb0"
   ],
   "crates/fw-daemon/src/live_routes/tests/coach_and_rag.rs": [
-    "c060fe6d971f14376730",
     "849d29b39cdd13f3a34f",
     "227fe2d9c860f1de39a5",
     "134d7bf1acafbc7d4b50",
@@ -550,7 +543,6 @@
     "775f2bc0fe1ff44e97f4",
     "fe2bb8cdd7c1d6960f06",
     "3f3b295615d6e5c924b2",
-    "9396c40a4c44da8f85f0",
     "fd2bc7effa82c1ffcdf2"
   ],
   "crates/fw-daemon/src/live_routes/tests/colab_gate_hardware.rs": [
@@ -579,7 +571,6 @@
     "be0ac4e1c2f190b700fa",
     "be0ac4e1c2f190b700fa",
     "be0ac4e1c2f190b700fa",
-    "818ed1b60026a961b5ac",
     "4c9b97c4db9947390563",
     "99a2e920b35fcf53e62d",
     "be0ac4e1c2f190b700fa",
@@ -650,8 +641,7 @@
     "ca6bfd9892f2b1c37d90"
   ],
   "crates/fw-daemon/src/packs.rs": [
-    "c692b2dac35f05897bcc",
-    "65868ba1162be5de875e"
+    "c692b2dac35f05897bcc"
   ],
   "crates/fw-daemon/src/personal_rag.rs": [
     "b23c955b156f52c01c53",
@@ -684,11 +674,7 @@
     "7f5ac7875a9d7125efe7"
   ],
   "crates/fw-daemon/src/provider_eval.rs": [
-    "fa1fbf22e497fbfdcb1c",
-    "9503972700bd4ffad7a7",
-    "6ed64e47748bb964227c",
-    "ae187f1519604255ee8a",
-    "ae187f1519604255ee8a"
+    "fa1fbf22e497fbfdcb1c"
   ],
   "crates/fw-daemon/src/provider_ingest/store.rs": [
     "5bce53c3f7ce033f1409"
@@ -712,20 +698,7 @@
     "b59c40ca5be9e7d86c58"
   ],
   "crates/fw-daemon/src/rag_indexer.rs": [
-    "e1187631ad23a71f2d63",
-    "d4a16de53f50006cb78a",
-    "a06ed5ce578d4ee12f63",
-    "6c5161a934df0d8dfb62",
-    "a2829a6c03f0d851a378",
-    "26de8b6d31b3ed36d604",
-    "6c5161a934df0d8dfb62",
-    "ea637fef4891395b036d",
-    "f3f6b1facefce3963e62",
-    "f4f29e7db956c65b9ef1",
-    "9db01a3bfef7d5b4f8ec",
-    "3b31533b1bd00e358a0f",
-    "9db01a3bfef7d5b4f8ec",
-    "66f88d972875ffe34d8d"
+    "e1187631ad23a71f2d63"
   ],
   "crates/fw-daemon/src/rag_indexer/retrieval.rs": [
     "978bc31af847c68615ea",
@@ -919,13 +892,6 @@
     "7584960d36a1a427902a"
   ],
   "crates/fw-daemon/src/runtime/tests/web_host.rs": [
-    "ead5ba421d13816f0984",
-    "533514074cd5a6e5187f",
-    "a8093ce8b97e998951e4",
-    "50709bc02ef8966d9a1b",
-    "50709bc02ef8966d9a1b",
-    "4dd5671a1d9d7b111625",
-    "50709bc02ef8966d9a1b",
     "583cc9775de0e5ed99a6",
     "ab6b907da42c7eba6ac0",
     "50b7fad24ec2f897d10d",
@@ -1008,7 +974,6 @@
     "5d707d59501d081ac601"
   ],
   "crates/fw-daemon/src/slot_refill_live.rs": [
-    "87aa6b9a6b13da92de52",
     "fab8c1784f0dcf0bca82"
   ],
   "crates/fw-daemon/src/slot_refill_publisher.rs": [
@@ -1292,14 +1257,6 @@
     "132707740c2fcc455ff9",
     "ad4b9d8a3d29dfafc5a7",
     "48422358ab604f8eea5a"
-  ],
-  "crates/fw-daemon/src/wake_router.rs": [
-    "b444c17ce41eb2b31dd4",
-    "506fc7d84e9723f134f6",
-    "4861f060693be9fdeffd",
-    "dc0b57e485e1cbf6e99a",
-    "3b589a5228851824ba2b",
-    "3fa9245ff3d94aecf915"
   ],
   "crates/fw-daemon/src/web_host_routes.rs": [
     "75e70208f195a57e9ca2",

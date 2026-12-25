@@ -12,7 +12,10 @@ import { SettingsScreen } from './screens/SettingsScreen';
 import { createConnectionStore } from './storage/connectionStore';
 import { Button, Copy, NOT_CONNECTED, Page, Theme, errorText, paletteFor, styles, type ThemeName } from './ui';
 
-const store = createConnectionStore(SecureStore);
+const KEYCHAIN_OPTIONS: SecureStore.SecureStoreOptions = {
+  keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+};
+const store = createConnectionStore(SecureStore, KEYCHAIN_OPTIONS);
 const THEME_KEY = 'orbis.theme';
 const tabs = ['Monitor', 'Console', 'Fleet', 'Settings'] as const;
 const makeClient = (connection: Connection) => createDaemonClient(connection, fetch);
@@ -29,7 +32,10 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
-    void Promise.allSettled([store.load(), SecureStore.getItemAsync(THEME_KEY)]).then(([saved, appearance]) => {
+    void Promise.allSettled([
+      store.load(),
+      SecureStore.getItemAsync(THEME_KEY, KEYCHAIN_OPTIONS),
+    ]).then(([saved, appearance]) => {
       if (!mounted) return;
       if (appearance.status === 'fulfilled' && appearance.value === 'light') setTheme('light');
       if (saved.status === 'rejected') setError('Could not open the saved connection. Enter your connection in Settings.');
@@ -58,7 +64,7 @@ export default function App() {
 
   function changeTheme(value: ThemeName) {
     setTheme(value);
-    void SecureStore.setItemAsync(THEME_KEY, value).catch(() => {
+    void SecureStore.setItemAsync(THEME_KEY, value, KEYCHAIN_OPTIONS).catch(() => {
       setError('Could not remember the appearance setting on this device.');
     });
   }

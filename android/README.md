@@ -14,10 +14,13 @@ python3 -I -B -X utf8 android/fw-app/build_fw_apk.py --unsigned
 
 The output is `android/fw-app/build/fleet-watch-<version>-unsigned.apk`. The version comes from the repository root `VERSION` file.
 
+The build packs `web/index.html` and `web/assets/` into the APK as `assets/web-shell/`, with a manifest of content hashes. When the dashboard page loads, the app compares it with `/assets/manifest.json` from the saved server and loads a file from the APK only when both hashes are equal. Other files and all `/v1/` requests use the network. Page bubbles always use the network. Rebuild the APK from the source your daemon runs to get the most matches.
+
 The [test suite](../tests/test_fw_android_app.py) runs Java and Node checks from [fw-app/test/](fw-app/test/) and [tests/fw_android/](../tests/fw_android/). With a complete SDK and JDK it also builds test APKs.
 
 ```bash
 python3 -I -B -X utf8 -m unittest discover -s tests -p "test_fw_android_app.py" -v
+python3 -I -B -X utf8 -m unittest discover -s tests -p "test_android_web_shell.py" -v
 ```
 
 ## Legacy companion

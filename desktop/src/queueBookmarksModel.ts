@@ -12,6 +12,13 @@ export type QueueItemPriority = TechnicalPriorityCode;
 export type QueueGateState = "queued" | "running" | "passed" | "failed";
 export type QueueStatusFilter = QueueItemStatus | "all";
 
+/** The computer that holds the task. Main grants the lease, and it ends at `expiresAtEpochS`. */
+export interface QueueItemClaim {
+  host: string;
+  worker: string | null;
+  expiresAtEpochS: number | null;
+}
+
 export interface QueueItemView {
   id: string;
   title: string;
@@ -21,6 +28,7 @@ export interface QueueItemView {
   prNumber?: number | null;
   gateState?: QueueGateState | null;
   updatedAtEpochS?: number | null;
+  claim?: QueueItemClaim;
 }
 
 export type BookmarkVerdict = "build" | "bookmark";

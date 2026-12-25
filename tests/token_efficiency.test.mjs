@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { mount } from "../web/assets/token_efficiency.js";
 
 import { createRequire } from "node:module";
+import { dashboardPage } from "./support/web_page.cjs";
 const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
 
 async function fixture() {
@@ -41,7 +42,7 @@ async function fixture() {
 
 test("settings card is mounted and embedded for desktop", () => {
   const read = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
-  const html = read("web/index.html");
+  const html = dashboardPage();
   assert.match(html, /mount\(document.getElementById\("fwTokenEfficiency"\), apiJson\)/);
   assert.match(read("rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_assets.rs"),
     /web\/assets\/token_efficiency\.js/);

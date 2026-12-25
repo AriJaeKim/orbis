@@ -145,9 +145,15 @@ export function deriveTelemetryUnknownFromProviders(
   });
 }
 
+/** True when providers are present but none is metered, so there is no pacing window to fill. */
+export function hasOnlyUnmeteredProviders(providers?: ProviderQuotaPill[]): boolean {
+  return Boolean(providers?.length) && providers!.every((p) => p.metered === false);
+}
+
 export function computeMaximizeUsageProjection(
   state: MaximizeUsageState,
   externalTelemetryUnknown = false,
+  unmeteredOnly = false,
 ): MaximizeUsageProjection {
   const telemetryUnknown = Boolean(externalTelemetryUnknown || state.telemetryUnknown);
   let activeCount = 0;
@@ -159,10 +165,11 @@ export function computeMaximizeUsageProjection(
     }
   }
 
-  if (telemetryUnknown) {
+  if (telemetryUnknown || unmeteredOnly) {
     return {
       mode: "HOLD",
-      telemetryUnknown: true,
+      holdReason: telemetryUnknown ? "telemetry_unknown" : "unmetered_only",
+      telemetryUnknown,
       enabled: state.enabled,
       activeCount,
       total: MAX_USAGE_LEVERS.length,
@@ -175,6 +182,7 @@ export function computeMaximizeUsageProjection(
   if (!state.enabled || activeCount === 0) {
     return {
       mode: "OFF",
+      holdReason: null,
       telemetryUnknown: false,
       enabled: state.enabled,
       activeCount,
@@ -188,6 +196,7 @@ export function computeMaximizeUsageProjection(
   const projected = Math.min(MAX_USAGE_MAX_PCT, MAX_USAGE_BASELINE_PCT + gain);
   return {
     mode: "ON",
+    holdReason: null,
     telemetryUnknown: false,
     enabled: true,
     activeCount,
@@ -218,7 +227,9 @@ export function getMaximizeUsageLiveCopy(
       pillClass: "maxu-live-pill is-unknown",
       ledTone: "amber",
       liveText:
-        "Maximize Usage: HOLD · Local readings unknown (≠ 0%)",
+        projection.holdReason === "unmetered_only"
+          ? "Maximize Usage: HOLD · Only unmetered providers, no pacing window to fill"
+          : "Maximize Usage: HOLD · Local readings unknown (≠ 0%)",
     };
   }
 
@@ -255,16 +266,19 @@ export function formatProviderQuotaSummary(
   const parts: string[] = [];
   if (providers && providers.length > 0) {
     for (const p of providers.slice(0, 2)) {
-      if (p.live === false || p.usedPct === null || !Number.isFinite(p.usedPct)) {
+      if (p.metered === false) {
+        parts.push(`${p.name} Unmetered`);
+      } else if (p.live === false || p.usedPct === null || !Number.isFinite(p.usedPct)) {
         parts.push(`${p.name} Unknown`);
       } else {
-        parts.push(`${p.name} ${Math.round(p.usedPct)}%`);
+        const window = p.windowLabel ? ` ${p.windowLabel}` : "";
+        parts.push(`${p.name}${window} ${Math.round(p.usedPct)}%`);
       }
     }
   }
   const tail =
     projection.mode === "HOLD"
-      ? "Unknown ≠ 0%"
+      ? projection.holdReason === "unmetered_only" ? "No pacing window" : "Unknown ≠ 0%"
       : projection.mode === "ON" && projection.projected !== null
         ? `Preview ~${projection.projected}%`
         : `Baseline preview ~${projection.baseline}%`;
@@ -311,6 +325,7 @@ export function MaximizeUsageControlView({
   const liveCopy = getMaximizeUsageLiveCopy(state, projection, spilloverRouteLabel);
   const quotaPillText = formatProviderQuotaSummary(providers, projection);
 
+  const unmeteredHold = projection.holdReason === "unmetered_only";
   const isPeak = projection.mode === "ON" && (projection.projected ?? 0) >= 90;
   const masterTagTone: "ok" | "accent" | "amber" | "neutral" =
     projection.mode === "HOLD"
@@ -323,14 +338,14 @@ export function MaximizeUsageControlView({
 
   const masterTagText =
     projection.mode === "HOLD"
-      ? "UNKNOWN ≠ 0%"
+      ? unmeteredHold ? "HOLD · Unmetered" : "UNKNOWN ≠ 0%"
       : projection.mode === "OFF"
         ? `OFF · ~${projection.baseline}% avg`
         : `Preview ~${projection.baseline}% → ~${projection.projected}%`;
 
   const bigValText =
     projection.mode === "HOLD"
-      ? "UNKNOWN (≠ 0%)"
+      ? unmeteredHold ? "UNMETERED" : "UNKNOWN (≠ 0%)"
       : `~${projection.projected ?? projection.baseline}%`;
 
   const bigValClass =
@@ -344,12 +359,12 @@ export function MaximizeUsageControlView({
 
   const deltaText =
     projection.mode === "HOLD"
-      ? "Stale probe · not 0%"
+      ? unmeteredHold ? "No quota to pace" : "Stale probe · not 0%"
       : `+${projection.gain}% vs ~${projection.baseline}% avg`;
 
   const statusBadgeText =
     projection.mode === "HOLD"
-      ? "HOLD · Quota Readings Unavailable"
+      ? unmeteredHold ? "HOLD · No Metered Provider" : "HOLD · Quota Readings Unavailable"
       : projection.mode === "OFF"
         ? "Baseline · Unoptimized"
         : isPeak
@@ -369,7 +384,9 @@ export function MaximizeUsageControlView({
       : `${projection.projected ?? projection.baseline}%`;
 
   const readoutSummaryText =
-    projection.mode === "HOLD"
+    unmeteredHold
+      ? `Only unmetered providers are present, so there is no usage window to maximize. ${projection.activeCount} / ${projection.total} levers armed once a metered provider reports.`
+      : projection.mode === "HOLD"
       ? `Local readings unknown — never coerced to 0%. ${projection.activeCount} / ${projection.total} levers armed once verified.`
       : projection.mode === "OFF"
         ? `${projection.enabled ? "0" : `Paused · ${projection.activeCount}`} / ${projection.total} levers active · Unoptimized subscription pace`
@@ -450,7 +467,7 @@ export function MaximizeUsageControlView({
           </div>
 
           <div
-            className={`maxu-readout${projection.telemetryUnknown ? " is-unknown" : ""}`}
+            className={`maxu-readout${projection.mode === "HOLD" ? " is-unknown" : ""}`}
             data-testid="maxu-readout"
           >
             <div className="maxu-readout-top">
@@ -553,10 +570,11 @@ export function MaximizeUsageControl({
     [providers],
   );
   const externalUnknown = Boolean(externalUnknownProp || providerUnknown);
+  const unmeteredOnly = hasOnlyUnmeteredProviders(providers);
 
   const projection = useMemo(
-    () => computeMaximizeUsageProjection(state, externalUnknown),
-    [state, externalUnknown],
+    () => computeMaximizeUsageProjection(state, externalUnknown, unmeteredOnly),
+    [state, externalUnknown, unmeteredOnly],
   );
 
   useEffect(() => {
@@ -566,7 +584,7 @@ export function MaximizeUsageControl({
   const updateState = (next: MaximizeUsageState) => {
     setState(next);
     saveMaximizeUsageState(next, storageKey, storage);
-    onStateChange?.(next, computeMaximizeUsageProjection(next, externalUnknown));
+    onStateChange?.(next, computeMaximizeUsageProjection(next, externalUnknown, unmeteredOnly));
   };
 
   const handleToggleEnabled = () => {

@@ -47,7 +47,7 @@ impl PeerCache {
     }
 }
 
-fn load(root: &Path) -> io::Result<Links> {
+pub(super) fn load(root: &Path) -> io::Result<Links> {
     let mut links = Links::new();
     let Some(bytes) = peer_links::load(root)? else {
         return Ok(links);

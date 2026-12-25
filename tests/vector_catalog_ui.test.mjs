@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
-const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 const waveCss = readFileSync(new URL("../web/assets/styles/wave-abc-logo-a.css", import.meta.url), "utf8");
 const helpers = html.slice(html.indexOf("  const BYTES_PER_UNIT"), html.indexOf("  function bindVectorCatalog("));
 const { formatBytes, formatUpdated, vectorCatalogCells } = runInNewContext(

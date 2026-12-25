@@ -112,6 +112,7 @@ fn healthy_context(
             .with_prompt_executor(executor)
             .with_prompt_threads(Arc::clone(store))
             .with_prompt_wake_inbox(Arc::clone(inbox)),
+        fw_dir: None,
         auto_policy: None,
         provider_eval: None,
         status: json!({
@@ -295,6 +296,12 @@ fn drain_delivers_batches_preserving_pin_full_url_and_restart_idempotency() {
     let ctx = healthy_context(&store, &inbox, exec.clone());
     let drainer = AccountWatchDrainer::new();
     let t0 = Instant::now();
+
+    crate::estop::engage(tmp.path(), None, chrono::Utc::now()).unwrap();
+    let paused = drainer.drain_thread_sync(DEFAULT_TARGET_THREAD, &store, &inbox, &ctx, t0);
+    assert_eq!(paused, DrainOutcome::Blocked("estop_active".into()));
+    assert!(exec.calls().is_empty());
+    crate::estop::clear(tmp.path()).unwrap();
 
     // First turn consumes the oldest 16 events and leaves 4 pending.
     let first = drainer.drain_thread_sync(DEFAULT_TARGET_THREAD, &store, &inbox, &ctx, t0);
@@ -601,7 +608,7 @@ fn loopback_server_tick_spawns_background_drain_and_marks_applied() {
         providers: &providers,
     };
 
-    assert!(server.tick_account_watch_drain(&drainer, &snap, &svc, now()));
+    assert!(server.tick_account_watch_drain(&drainer, &snap, &svc, None, now()));
     for _ in 0..100 {
         if svc.wake_inbox().pending_account_watch_threads().is_empty() {
             break;
@@ -619,6 +626,9 @@ mod regressions;
 
 #[path = "drain_regressions_r2.rs"]
 mod regressions_r2;
+
+#[path = "drain_triage.rs"]
+mod triage;
 
 #[test]
 fn restart_retry_after_chat_or_clear_records_a_fresh_wake() {

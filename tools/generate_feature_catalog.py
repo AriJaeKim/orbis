@@ -4,7 +4,7 @@ from pathlib import Path
 import json, re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
+from tools import catalog_admission, catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
@@ -24,7 +24,7 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Browser pairing (origin-bound)": "pairing",
         "Licensing": "license",
         "Secrets request flow": "secrets",
-        "SSE events": "events/stream", "Worktrees": "worktrees",
+        "SSE events": "events/stream prompt/trace", "Worktrees": "worktrees",
         "PR watch & CI logs": "prs",
         "Workspace files & Git": "workspace",
         "Fleet & dashboard": "fleet dashboard live",
@@ -34,19 +34,27 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Local thread images": "media",
         "Feature requests & backlog": "feature-requests backlog",
         "Runtime switches & capabilities": "toggles capabilities",
+        "Connectors": "connectors",
+        "Smart glasses HUD": "glasses",
+        "Team & cloud collaboration": "team",
+        "UI theme & display": "ui",
+        "Account Watch": "x-watch",
     },
     ROUTING: {
         "Auto-delegation & resource guards": "auto delegates",
         "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
         "Dispatch evaluation & ledger": "dispatch",
+        "Global emergency stop": "estop",
         "Model drift": "models/drift", "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
-        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs",
-        "Schedules": "schedules fw-schedules",
+        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs pack-removals",
+        "Schedules": "schedules",
         "24/7 improvement loops": "loops",
         "Coach lessons (L2.5)": "coach",
         "T3 SQLite reads & CLI delivery": "t3 integrations/t3",
-        "Threads & output": "thread threads thread-output", "Wake delivery": "wake",
+        "Threads & output": "threads thread-output", "Wake delivery": "wake",
+        "Thread mailbox": "messages", "Shared skills": "skills",
+        "Slot refill & elastic pools": "slot-refill", "Turn events": "turns",
         "MCP servers": "mcp", "Experiments": "experiments",
     },
     ECONOMICS: {
@@ -68,7 +76,10 @@ DOMAINS = {  # Specific prefixes win regardless of order.
     },
     GOVERNANCE: {
         "File visibility policy": "file-policy",
-        "Hooks, timers & scripts": "hooks hook-timers custom-scripts scripts",
+        "Hooks, timers & scripts": "hooks hook-modules hook-timers custom-scripts",
+        "Agent rules": "agent-rules",
+        "Approval inbox": "approvals",
+        "Runtime requests": "runtime-requests",
         "Grants": "grants",
         "Review process": "review-process reviews",
         "Verification gates & regression": "verify regression",
@@ -125,46 +136,7 @@ def evidence(settings, tools):
         wired = all(token in atlas.read(ROOT / path) for path, token in checks)
         return "Live & Wired" if wired else "Partially Wired / Drifted"
     details[ECONOMICS].append(catalog_wiring.token_efficiency(wiring_status))
-    peer_status = wiring_status((
-        ("web/index.html", "/assets/peer_nodes.js"),
-        ("web/assets/peer_failover.js", "await healthy(target)"),
-        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
-        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "b.drain_lease()"),
-        ("rust/crates/fw-daemon/src/schedule_output.rs", 'reserve_launch("schedules"'),
-        ("rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs", 'reserve_launch("backlog"'),
-        ("android/fw-app/src/com/fleetwatch/app/MainActivity.java", "history.firstHealthy("),
-        *(("web/assets/peer_nodes.js", f"V1_ROUTES.{route}")
-          for route in ("postPeers", "postDelegates", "getDelegates", "postPeersPairingCode")),
-        ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
-        ("rust/crates/fw-daemon/src/http/peers.rs", "t3_handoff::receive("),
-        ("rust/crates/fw-daemon/src/t3_handoff/runtime.rs", "transfer::launch("),
-        ("web/assets/peer_nodes.js", "Resume in T3 here"),
-        ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
-        ("rust/crates/fw-daemon/src/workload_balancer.rs", "PeerCache::restore("),
-        ("rust/crates/fw-daemon/src/workload_balancer/linked/persistence.rs", "peer_links::save("),
-        ("rust/crates/fw-daemon/src/http/stream_io.rs", "job.dispatch("),
-        ("rust/crates/fw-daemon/src/http/peer_dispatch.rs", "Attempt::RejectedUnavailable("),
-        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "portable::place("),
-        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "portable::place("),
-        ("rust/crates/fw-daemon/src/http/auth.rs", "auth_store::redeem_pairing("),
-        ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
-        ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peers::respond("),
-        ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
-        ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
-    ))
-    details[ROUTING].append(
-        f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
-        "Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login "
-        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. "
-        "Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. "
-        "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
-        "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
-        "Full Fleet with mesh preference also supports implicit auto placement. "
-        "Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. "
-        "Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. "
-        "Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. "
-        "On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md)."
-    )
+    details[ROUTING].extend(catalog_admission.notes(wiring_status))
     receipt_wiring = (
         ("http/session_routes.rs", "store.append_tool_output"),
         ("harness_api/context.rs", "receipts::lookup("),
@@ -182,7 +154,7 @@ def evidence(settings, tools):
         "at clear or deletion. [Input and limits](tool-receipts.md)."
     )
     delegation_status = wiring_status((
-        ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
+        ("web/assets/bundles/dashboard/46-target-btn.js", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
         ("desktop/src/prompterShell.ts", "await sendRecordedTurn("),
         ("desktop/src/prompterShell.ts", "webPrompt: sendDaemonWebPrompt"),
@@ -197,6 +169,9 @@ def evidence(settings, tools):
         ("web/index.html", "/assets/x_watch_panel.js"),
         ("web/assets/x_watch_panel.js", "V1_ROUTES.patchXWatch"),
         ("web/assets/x_watch_panel.js", "V1_ROUTES.getXWatch"),
+        ("web/assets/x_watch_panel.js", "triage.update(data.triage"),
+        (f"{daemon}/x_watch.rs", "triage::patch("),
+        (f"{daemon}/x_watch/drain.rs", "wake_rules("),
         (f"{daemon}/http/preflighted_dispatch.rs", "x_watch::respond("),
         (f"{daemon}/runtime/daemon_loop.rs", "x_watcher.spawn_tick_if_due("),
         (f"{daemon}/x_watch/outbox.rs", "inbox.push_account_batch("),
@@ -204,10 +179,12 @@ def evidence(settings, tools):
         (f"{daemon}/web_host_routes.rs", "self.inbox.mark_applied_to_prompt("),
     ))
     details[PLATFORM].append(
-        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds and change polling intervals. "
+        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. "
         "The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox "
         "accepts the batch. Restarting retries the same batch without fetching those posts again."
     )
+    details[PLATFORM].append(catalog_notes.restart_when_idle(wiring_status))
+    details[PLATFORM].append(catalog_notes.backlog_claims(wiring_status))
     classification_status = wiring_status((
         (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
         (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),
@@ -217,14 +194,19 @@ def evidence(settings, tools):
     ))
     details[ROUTING].extend([
         f"**Auto classification** \u00b7 {classification_status}. "
-        "`POST /v1/auto/classify` uses local GLiClass when built with "
-        "`onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. "
-        "The model directory contains `model.onnx` and `tokenizer.json`. "
-        "High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions "
-        "keep the policy category and report `fallback_reason` with null confidence.",
+        "`POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category "
+        "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
+        "Standard daemon builds include GLiClass (`onnx-decision`). To opt in, set "
+        "`FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` "
+        "and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. "
+        "Restart after changes; the daemon caches the first load result. High-risk prompts bypass "
+        "inference. Missing or incompatible artifacts, uncertain predictions and builds without "
+        "`onnx-decision` keep deterministic policy rules and report `backend`, `confidence` and "
+        "`fallback_reason`. Category suggestions cannot relax confirmation, provider restrictions "
+        "or Claude ML isolation.",
     ])
     reuse_status = wiring_status((
-        ("web/index.html", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
+        ("web/assets/bundles/dashboard/09-save-maximize-usage.js", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
         ("rust/crates/fw-daemon/src/toggles/store.rs", "next.oss_reuse_check = enabled"),
         ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.oss_reuse_check = reuse"),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "crate::oss_reuse::append"),
@@ -233,6 +215,7 @@ def evidence(settings, tools):
     details[ROUTING].extend([
         catalog_notes.tool_schema_sanitization(wiring_status),
         catalog_notes.child_checkpoint_relaunch(wiring_status),
+        catalog_notes.delegate_hardening(wiring_status),
         f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
         "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
         "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "
@@ -252,6 +235,10 @@ def evidence(settings, tools):
         "acknowledgment removes the message. Unaccepted input stays available for the next turn. "
         "Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 "
         "when confirming receipt, retry the same message IDs.",
+        "**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and "
+        "Ctrl+Enter steers. Both send through `POST /v1/prompt/steer`. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without "
+        "mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers. "
+        "`delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt` is API only. No Orbis app sends it.",
         "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. "
         "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
@@ -271,19 +258,6 @@ def evidence(settings, tools):
         "Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`). "
         "Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected "
         "provider, model, effort, node, mode, reason and failed candidates.",
-        "**Auto classification (Live & Wired).** `POST /v1/auto/classify`, "
-        "Auto prompts, dispatch and slot refill share [category "
-        "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
-        "Standard daemon builds include GLiClass. To opt in, set "
-        "`FW_DECISION_MODEL_DIR` to a trusted absolute local directory "
-        "containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to "
-        "the absolute local ONNX Runtime 1.24+ library. Restart after "
-        "changes. The daemon caches the first load result. High-risk work "
-        "skips inference. Missing artifacts, uncertain predictions and builds "
-        "without `onnx-decision` use deterministic rules. Check `backend`, "
-        "`confidence` and `fallback_reason` in the response. Category "
-        "suggestions cannot relax confirmation, provider restrictions or "
-        "Claude ML isolation.",
         "Auto classification stays in process. The loopback logprob "
         "classifier and decision receipt writer remain unused here to avoid "
         "forwarding prompts or creating a second log. Policy-only callers use "
@@ -292,7 +266,7 @@ def evidence(settings, tools):
         "`fw_core::routing_receipt::prepare_eligible_menu`. "
         "`revalidate_and_decide` handles provider selections, which GLiClass "
         "never makes.",
-        *catalog_wiring.T3_DELIVERY_AND_RESTORE,
+        *catalog_notes.T3_DELIVERY_AND_RESTORE,
         "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. "
         "The web client displays the last transcript for up to 16 recently viewed T3 threads "
         "while refreshing from the daemon. This cache lives only in page memory.",
@@ -340,7 +314,7 @@ def evidence(settings, tools):
             "Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets "
             "and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.")
     if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
-        "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
+        "fwProjectOrchestrator" in atlas.web_asset("assets/bundles/projects-overhaul.js")
         and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")
     ):
         details[KNOWLEDGE].append(
@@ -381,9 +355,18 @@ def desktop():
     labels = re.findall(r'label:\s*"([\w -]+)"', views)
     groups = defaultdict(list)
     for path in sorted(DESKTOP.rglob("*.tsx"), key=lambda p: p.as_posix()):
-        if re.fullmatch(r"[A-Z]\w*", path.stem) and "__tests__" not in path.parts:
+        if (re.fullmatch(r"[A-Za-z]\w*", path.stem) and path.stem != "main"
+                and "__tests__" not in path.parts and not path.name.endswith(".test.tsx")):
             groups[path.parent.relative_to(DESKTOP).as_posix()].append(path.stem)
     return labels, groups
+
+
+def desktop_panels(components):
+    registry = atlas.read(DESKTOP / "panelWorkbench/panelRegistry.tsx")
+    block = registry.split("export const WORKBENCH_PANELS:", 1)[1].split("];", 1)[0]
+    registered = set(re.findall(r'import\("\./([A-Z]\w*)"\)', block))
+    return sorted({name for group in components.values() for name in group
+                   if (name[0].isupper() and name.endswith("Panel")) or name in registered})
 
 
 def mobile():
@@ -403,7 +386,7 @@ def mobile():
 def suites():
     # Count stand-alone suite files, excluding Rust support modules and inline tests.
     patterns = {
-        "Python": "tests/test_*.py",
+        "Python": "tests/**/test_*.py",
         "Web": "tests/*.test.*",
         "Android web settings": "tests/fw_android/*.test.js",
         "Rust integration": "rust/crates/*/tests/*.rs",
@@ -426,8 +409,10 @@ def render():
     commands = atlas.cli_commands()
     tabs, settings, _, _ = atlas.web_inventory()
     views, components = desktop()
-    panels = [name for group in components.values() for name in group if name.endswith("Panel")]
+    panels = desktop_panels(components)
     tests = suites()
+    matrix, gaps, signals, advisories = feature_reality.classify(
+        families, modules, commands, tabs, settings, views, panels)
     counts = {
         "Workspace crates": len(crates),
         "API route families": len(families),
@@ -437,8 +422,13 @@ def render():
         "CLI commands": len(commands),
         "Web tabs": len(tabs),
         "Settings groups": len(settings),
+        "Tauri commands": len(matrix["Tauri commands"]),
         "Desktop views": len(views),
         "Desktop panels": len(panels),
+        "Hook modes": len(matrix[feature_reality.HOOK_SURFACE]),
+        "Curated loops": len(matrix[feature_reality.LOOP_SURFACE]),
+        "Mobile shells and screens": len(matrix["Mobile shells and screens"]),
+        "Daemon stores (registered)": len(atlas.daemon_stores()),
         "Test suites (files)": sum(int(row[1]) for row in tests),
     }
     sections = [
@@ -450,8 +440,7 @@ def render():
         "Workspace · " + codes(crates),
         "Route families follow the architecture map. Each namespace groups single-segment paths under "
         "`(root)`. Braces mark dynamic path segments. Each method and path pair counts once. The tables below group paths by task.",
-        feature_reality.scorecard(*feature_reality.classify(
-            families, modules, commands, tabs, settings, views, panels)),
+        feature_reality.scorecard(matrix, gaps, signals, advisories),
     ]
     notes = evidence(settings, tools)
     for heading, routes in capabilities(paths):
@@ -467,11 +456,15 @@ def render():
         table(["Catalog category", "Settings labels"], settings_rows(settings)),
         "### Desktop Tauri views, panels & components",
         "Navigation · " + codes(views),
-        "Panels are components whose names end in `Panel`. Paths are relative to `desktop/src`.",
+        f"Tauri IPC · {len(matrix['Tauri commands'])} registered `#[tauri::command]` handlers (see [Architecture Map](ARCHITECTURE_MAP.md)).",
+        "Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEvents`, `AccountWatch`). Paths are relative to `desktop/src`.",
         table(["Folder", "TSX components"], [[k, codes(v)] for k, v in components.items()]),
         "### Android APK, iOS WebView shell & Expo Mobile", mobile(),
         "### `fleet-watch` commands", codes(commands),
         "### `fw-mcp` tools by capability",
+        "Configuration-gated capabilities: collab tools and roster_status require --collab-file; "
+        "lesson tools require coach config (plus --agent for lesson_propose and lesson_verify); "
+        "PR and CI tools require pr_watch; mcp_server_update and team_gate honor daemon switches.",
         table(["Capability", "Tool names"], [
             [module.split(".")[0].removesuffix("_tools").replace("_", " ").title(), codes(names)]
             for module, names in modules.items()]),

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -448,7 +448,7 @@ fn run_bounded_probe(
     args: &[&str],
     timeout_ms: u64,
 ) -> Result<String, ProbeError> {
-    let mut cmd = Command::new(program);
+    let mut cmd = fw_core::child_env::command(program, fw_core::child_env::Child::Tool);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

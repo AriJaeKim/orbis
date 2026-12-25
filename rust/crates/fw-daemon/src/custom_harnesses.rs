@@ -19,7 +19,7 @@ use std::{
     env,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -301,7 +301,7 @@ impl Harness {
         }
         let program = resolve(&self.command)
             .ok_or_else(|| PromptError::Unavailable("harness not installed".into()))?;
-        let mut cmd = Command::new(program);
+        let mut cmd = fw_core::child_env::command(program, fw_core::child_env::Child::Operator);
         cmd.args(self.args.iter().map(|a| {
             a.replace("{model}", model.unwrap_or_default())
                 .replace("{prompt}", prompt)
@@ -376,6 +376,11 @@ impl Harness {
 }
 
 impl PromptExecutor for Harness {
+    // Stdin has no argv ceiling. Arg mode checks the complete packet in run().
+    fn history_limit(&self, _: &ResolvedPromptRequest, _: bool) -> Option<usize> {
+        Some(usize::MAX)
+    }
+
     fn execute(&self, r: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
         self.execute_with_handoff(r, None, None, &mut || {})
     }
@@ -393,7 +398,6 @@ impl PromptExecutor for Harness {
             ));
         }
         let model = r.model.as_deref().or(self.default_model.as_deref());
-        // Stdin has no argv ceiling. Arg mode checks the complete packet in run().
         let prompt = crate::web_host_routes::format_history_with_budget(&r.prompt, &r.history, usize::MAX);
         let reply = self.run(&prompt, model, CLI_PROMPT_TIMEOUT, handoff)?;
         Ok(PromptExecutionOutput {

@@ -17,8 +17,10 @@ use crate::storage::{is_reparse_or_symlink, read as read_bounded_no_follow, veri
 /// Primary API route for recent regression/gate receipt summaries.
 pub const REGRESSION_SUMMARY_PATH: &str = "/v1/regression/summary";
 
-/// Maximum number of newest `.json` receipt files inspected per request.
+/// Maximum number of newest receipts, valid or corrupt, summarized per request.
 pub const MAX_REGRESSION_RECEIPTS: usize = 25;
+/// Maximum number of files opened per request, so stray records cannot unbound the scan.
+pub const MAX_REGRESSION_FILES_READ: usize = 4 * MAX_REGRESSION_RECEIPTS;
 const BYTES_PER_KIB: usize = 1024;
 /// Maximum size in bytes allowed for a single receipt file.
 pub const MAX_RECEIPT_FILE_BYTES: usize = 512 * BYTES_PER_KIB;
@@ -26,11 +28,18 @@ pub const MAX_RECEIPT_FILE_BYTES: usize = 512 * BYTES_PER_KIB;
 const GATES_DIR: &str = "gates";
 const RECEIPTS_DIR: &str = "receipts";
 const RECEIPT_EXTENSION: &str = ".json";
-const SIDECAR_SUFFIX: &str = ".gate.json";
+const SIDECAR_SUFFIXES: [&str; 3] = [".gate.json", ".sidecar.json", ".meta.json"];
 const HIDDEN_PREFIX: char = '.';
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 const STATUS_PASSED: &str = "passed";
 const STATUS_FAILED: &str = "failed";
+const CANCELLED_STATUSES: [&str; 2] = ["cancelled", "canceled"];
+/// Default gate queue `cancel_receipt_prefix`.
+const CANCEL_RECORD_PREFIX: &str = "cancel-";
+/// Fields only a gate queue cancellation record has.
+const CANCEL_RECORD_FIELDS: [&str; 2] = ["slot_released", "terminated_at"];
+/// Lane reported for receipts that do not name one.
+const LANE_UNKNOWN: &str = "unknown";
 const EPOCH_FALLBACK_MS: u64 = 0;
 const ZERO_COUNT: usize = 0;
 const HTTP_OK: u16 = 200;
@@ -53,6 +62,13 @@ impl RegressionCounts {
             skipped_corrupt: ZERO_COUNT,
         }
     }
+}
+
+/// Pass and fail counts for the receipts of one test lane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct LaneCounts {
+    pub passed: usize,
+    pub failed: usize,
 }
 
 /// Per-suite ran/failed/skipped totals extracted from a gate receipt.
@@ -81,6 +97,8 @@ pub struct RegressionSummaryResponse {
     pub ok: bool,
     pub available: bool,
     pub counts: RegressionCounts,
+    /// `counts` split by `core_lane`; receipts without a lane count under `unknown`.
+    pub lanes: BTreeMap<String, LaneCounts>,
     pub receipts: Vec<RegressionReceiptSummary>,
 }
 
@@ -96,6 +114,7 @@ fn unavailable_summary() -> RegressionSummaryResponse {
         ok: true,
         available: false,
         counts: RegressionCounts::empty(),
+        lanes: BTreeMap::new(),
         receipts: Vec::new(),
     }
 }
@@ -108,10 +127,29 @@ fn modified_ms_from_meta(meta: &fs::Metadata) -> u64 {
         .unwrap_or(EPOCH_FALLBACK_MS)
 }
 
+/// Same naming rule as the hook handoff snapshot: `<receipt>.json.<kind>.json` files (gate
+/// bindings, shard reports, shard timings) describe a receipt and are not receipts.
 fn is_receipt_filename(name: &str) -> bool {
     !name.starts_with(HIDDEN_PREFIX)
-        && name.ends_with(RECEIPT_EXTENSION)
-        && !name.ends_with(SIDECAR_SUFFIX)
+        && !SIDECAR_SUFFIXES.iter().any(|s| name.ends_with(s))
+        && name
+            .strip_suffix(RECEIPT_EXTENSION)
+            .is_some_and(|stem| !stem.contains(RECEIPT_EXTENSION))
+}
+
+/// A gate queue cancellation record, which reports no test run. Without a status it must be
+/// named or marked as one; any other object without a status is a damaged receipt.
+fn is_non_receipt_record(file: &str, value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| match obj.get("status") {
+        None => {
+            !obj.contains_key("suites")
+                && (file.starts_with(CANCEL_RECORD_PREFIX)
+                    || CANCEL_RECORD_FIELDS.iter().any(|f| obj.contains_key(*f)))
+        }
+        Some(status) => status
+            .as_str()
+            .is_some_and(|s| CANCELLED_STATUSES.contains(&s)),
+    })
 }
 
 fn parse_suite_totals(value: &Value) -> Option<BTreeMap<String, SuiteTotals>> {
@@ -152,6 +190,7 @@ fn parse_receipt_summary(
     let core_lane = obj
         .get("core_lane")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let suites = match obj.get("suites") {
@@ -169,9 +208,10 @@ fn parse_receipt_summary(
     })
 }
 
-/// Read and summarize up to [`MAX_REGRESSION_RECEIPTS`] newest `.json` files under
-/// `<state_dir>/gates/receipts/`, failing closed on symlinks/reparse points and
-/// counting unreadable or corrupt files without crashing.
+/// Read and summarize up to [`MAX_REGRESSION_RECEIPTS`] newest receipts under
+/// `<state_dir>/gates/receipts/`. Sidecars and cancellation records are not receipts and take
+/// no slot in that sample. Fails closed on symlinks/reparse points and counts unreadable or
+/// corrupt files without crashing.
 pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse {
     let Some(base_dir) = state_dir else {
         return unavailable_summary();
@@ -228,10 +268,17 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
             .cmp(&a.modified_ms)
             .then_with(|| b.file.cmp(&a.file))
     });
-    candidates.truncate(MAX_REGRESSION_RECEIPTS);
+    candidates.truncate(MAX_REGRESSION_FILES_READ);
 
-    let mut receipts = Vec::with_capacity(candidates.len());
+    let mut lanes: BTreeMap<String, LaneCounts> = BTreeMap::new();
+    let mut receipts = Vec::with_capacity(candidates.len().min(MAX_REGRESSION_RECEIPTS));
+    let mut sampled = ZERO_COUNT;
     for candidate in candidates {
+        if sampled == MAX_REGRESSION_RECEIPTS {
+            break;
+        }
+        // Undone below for a file that turns out not to be a receipt.
+        sampled += 1;
         let Ok(raw_bytes) = read_bounded_no_follow(&candidate.path, MAX_RECEIPT_FILE_BYTES) else {
             counts.skipped_corrupt += 1;
             continue;
@@ -241,15 +288,23 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
             counts.skipped_corrupt += 1;
             continue;
         };
+        if is_non_receipt_record(&candidate.file, &parsed) {
+            sampled -= 1;
+            continue;
+        }
         let Some(summary) = parse_receipt_summary(&candidate.file, candidate.modified_ms, &parsed)
         else {
             counts.skipped_corrupt += 1;
             continue;
         };
+        let lane = summary.core_lane.as_deref().unwrap_or(LANE_UNKNOWN);
+        let lane_counts = lanes.entry(lane.to_string()).or_default();
         if summary.status == STATUS_PASSED {
             counts.passed += 1;
+            lane_counts.passed += 1;
         } else {
             counts.failed += 1;
+            lane_counts.failed += 1;
         }
         receipts.push(summary);
     }
@@ -260,6 +315,7 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
         ok: true,
         available: true,
         counts,
+        lanes,
         receipts,
     }
 }
@@ -394,6 +450,123 @@ mod tests {
         assert_eq!(resp.counts.skipped_corrupt, EXPECTED_THREE);
         assert_eq!(resp.receipts.len(), EXPECTED_ONE);
         assert_eq!(resp.receipts[0].file, "valid.json");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shard_reports_and_cancellations_take_no_slot_in_the_sample() {
+        let root = temp_root("fw-reg-non-receipts");
+        let dir = receipts_path(&root);
+        fs::create_dir_all(&dir).unwrap();
+        const BASE_MTIME_SECS: u64 = 1_700_000_000;
+        const CANCELLED_FILES: usize = 40;
+
+        for idx in 0..MAX_REGRESSION_RECEIPTS {
+            write_receipt_with_mtime(
+                &dir,
+                &format!("receipt-{idx:02}.json"),
+                r#"{"status":"passed","suites":{}}"#,
+                BASE_MTIME_SECS,
+            );
+        }
+        // Newer than every receipt, so each would push one out if it were sampled.
+        for (offset, name) in [
+            "a.json.core-shards.json",
+            "a.json.core-timings.json",
+            "a.json.gate.json",
+            "foo.gate.json",
+            "a.sidecar.json",
+            "a.meta.json",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mtime = BASE_MTIME_SECS + 1_000 + offset as u64;
+            write_receipt_with_mtime(&dir, name, r#"{"status":"failed","suites":{}}"#, mtime);
+        }
+        let cancelled = [
+            r#"{"pr":7,"reason":"superseded"}"#,
+            r#"{"status":"cancelled","suites":{}}"#,
+            r#"{"status":"canceled"}"#,
+        ];
+        for idx in 0..CANCELLED_FILES {
+            write_receipt_with_mtime(
+                &dir,
+                &format!("cancel-{idx:02}.json"),
+                cancelled[idx % cancelled.len()],
+                BASE_MTIME_SECS + 100 + idx as u64,
+            );
+        }
+
+        let resp = summarize_receipts(Some(&root));
+        assert_eq!(resp.counts.total, MAX_REGRESSION_RECEIPTS);
+        assert_eq!(resp.counts.passed, MAX_REGRESSION_RECEIPTS);
+        assert_eq!(resp.counts.failed, ZERO_COUNT);
+        assert_eq!(resp.counts.skipped_corrupt, ZERO_COUNT);
+
+        // A receipt that lost its status is damaged, not a cancellation.
+        write_receipt_with_mtime(
+            &dir,
+            "damaged.json",
+            r#"{"suites":{"core":{"ran":1,"failed":0,"skipped":0}}}"#,
+            BASE_MTIME_SECS + 5_000,
+        );
+        let resp = summarize_receipts(Some(&root));
+        assert_eq!(resp.counts.skipped_corrupt, 1);
+        assert_eq!(resp.counts.total, MAX_REGRESSION_RECEIPTS - 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn objects_without_status_are_corrupt_unless_marked_cancelled() {
+        let root = temp_root("fw-reg-no-status");
+        let dir = receipts_path(&root);
+        fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [
+            ("empty.json", "{}"),
+            ("truncated.json", r#"{"head":"abc"}"#),
+            // Neither of these is a damaged receipt.
+            ("stopped.json", r#"{"pr":7,"slot_released":false,"terminated_at":null}"#),
+            ("cancel-7.json", r#"{"pr":7,"reason":"superseded"}"#),
+            ("foo.gate.json", "{}"),
+        ] {
+            fs::write(dir.join(name), body).unwrap();
+        }
+        let resp = summarize_receipts(Some(&root));
+        assert_eq!(resp.counts.skipped_corrupt, 2);
+        assert_eq!(resp.counts.total, ZERO_COUNT);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lanes_split_pass_and_fail_counts() {
+        let root = temp_root("fw-reg-lanes");
+        let dir = receipts_path(&root);
+        fs::create_dir_all(&dir).unwrap();
+        for (idx, body) in [
+            r#"{"status":"passed","core_lane":"full_core"}"#,
+            r#"{"status":"failed","core_lane":"full_core"}"#,
+            r#"{"status":"passed","core_lane":"full_core"}"#,
+            r#"{"status":"passed","core_lane":"fast_docs"}"#,
+            r#"{"status":"failed"}"#,
+            r#"{"status":"passed","core_lane":"  "}"#,
+            r#"{"status":"passed","core_lane":" fast_docs "}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            fs::write(dir.join(format!("r{idx}.json")), body).unwrap();
+        }
+        let resp = summarize_receipts(Some(&root));
+        let expected = [
+            ("fast_docs", 2, 0),
+            ("full_core", 2, 1),
+            (LANE_UNKNOWN, 1, 1),
+        ]
+        .map(|(lane, passed, failed)| (lane.to_string(), LaneCounts { passed, failed }));
+        assert_eq!(resp.lanes, BTreeMap::from(expected));
+        let body = serde_json::to_value(&resp).unwrap();
+        assert_eq!(body["lanes"]["full_core"]["failed"], 1);
         let _ = fs::remove_dir_all(&root);
     }
 

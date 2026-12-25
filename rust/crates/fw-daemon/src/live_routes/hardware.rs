@@ -4,6 +4,7 @@ use crate::host::{
     CommitSnapshot, MemorySnapshot, sample_commit_memory, sample_cpu_pct, sample_disk,
     sample_memory, sample_uptime_s,
 };
+use fw_core::gpu_memory::{GpuReport, gpu_memory};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -45,6 +46,9 @@ pub struct HardwareReport {
     pub os_name: Option<String>,
     pub uptime_s: Option<u64>,
     pub disk_c: HardwareDiskReport,
+    /// Display only. No gate or scheduler reads it.
+    #[serde(default)]
+    pub gpu: GpuReport,
 }
 
 /// Injectable host hardware prober for deterministic `/v1/live` projections.
@@ -121,6 +125,7 @@ impl HardwareProbeBackend for LocalHardwareProber {
             os_name: Some(std::env::consts::OS.to_owned()),
             uptime_s: sample_uptime_s(),
             disk_c,
+            gpu: gpu_memory(),
         }
     }
 }

@@ -98,25 +98,32 @@ def _snapshot(home, path, cutoff=None, *, backup=False):
     return files
 
 
-def _remove(home, files):
+def _remove(home, files, *, on_removed=None, failed=None):
     for path, (device, inode, mode, modified, size) in files.items():
-        with _directory_fd(path.parent) as fd:
-            if fd is None:
-                info = _inspect(home, path)
-            else:
-                info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-            if (device, inode, mode) != (info.st_dev, info.st_ino, info.st_mode):
-                raise ValueError("entry replaced")
-            if stat.S_ISDIR(mode):
-                remove = os.rmdir  # Never recursively delete newly arrived children.
-            elif info.st_nlink == 1 and (modified, size) == (info.st_mtime_ns, info.st_size):
-                remove = os.unlink
-            else:
-                raise ValueError("file changed")
-            if fd is None:
-                remove(path)
-            else:
-                remove(path.name, dir_fd=fd)
+        try:
+            with _directory_fd(path.parent) as fd:
+                if fd is None:
+                    info = _inspect(home, path)
+                else:
+                    info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                if (device, inode, mode) != (info.st_dev, info.st_ino, info.st_mode):
+                    raise ValueError("entry replaced")
+                if stat.S_ISDIR(mode):
+                    remove = os.rmdir  # Never recursively delete newly arrived children.
+                elif info.st_nlink == 1 and (modified, size) == (info.st_mtime_ns, info.st_size):
+                    remove = os.unlink
+                else:
+                    raise ValueError("file changed")
+                if fd is None:
+                    remove(path)
+                else:
+                    remove(path.name, dir_fd=fd)
+        except (ValueError, OSError):
+            if failed is not None:
+                failed.append(path)
+            raise
+        if on_removed is not None:
+            on_removed(path)
 
 
 def _absolute(path):
@@ -124,6 +131,74 @@ def _absolute(path):
     if ".." in path.parts:
         raise ValueError("parent traversal is not allowed")
     return path.absolute()
+
+
+def _receipt_base_key(name):
+    norm = os.path.normcase(name)
+    while norm.endswith(".json.gate.json"):
+        norm = norm[:-len(".gate.json")]
+    return norm
+
+
+def _receipt_groups(entries):
+    """Group `<stem>.json` and any `.gate.json` sidecars into one retention unit."""
+    groups = {}
+    for path in entries:
+        groups.setdefault(_receipt_base_key(path.name), []).append(path)
+    return list(groups.values())
+
+
+def _snapshot_receipt_unit(base, group, cutoff, *, failed=None):
+    """Validate a receipt and any `.gate.json` sidecar together against `max(st_mtime_ns)`."""
+    files = {}
+    newest_mtime_ns = None
+    # Unlink deepest `.gate.json` sidecars before their companion `.json` so an interrupted apply cannot orphan one.
+    ordered = sorted(group, key=lambda p: (-len(p.name), os.path.normcase(p.name), p.name))
+    for path in ordered:
+        try:
+            if os.path.normcase(path.suffix) != ".json" or not stat.S_ISREG(_inspect(base, path).st_mode):
+                raise ValueError("not a receipt")
+            part = _snapshot(base, path, cutoff=None, backup=False)
+        except OSError:
+            if failed is not None:
+                failed.append(path)
+            raise
+        for item, meta in part.items():
+            newest_mtime_ns = meta[3] if newest_mtime_ns is None else max(newest_mtime_ns, meta[3])
+            files[item] = meta
+    if cutoff is not None and newest_mtime_ns is not None and newest_mtime_ns >= cutoff:
+        raise ValueError("protected")
+    return files
+
+
+def _companion_missing(group):
+    present = {os.path.normcase(path.name) for path in group}
+    candidates = []
+    for path in group:
+        name = path.name
+        if os.path.normcase(name).endswith(".json.gate.json"):
+            while os.path.normcase(name).endswith(".json.gate.json"):
+                name = name[:-len(".gate.json")]
+                if os.path.normcase(name) not in present:
+                    candidates.append(name)
+        else:
+            sidecar = name + ".gate.json"
+            if os.path.normcase(sidecar) not in present:
+                candidates.append(sidecar)
+    if not candidates:
+        return True
+    parent = group[0].parent
+    with _directory_fd(parent) as fd:
+        for companion_name in dict.fromkeys(candidates):
+            try:
+                if fd is None:
+                    os.lstat(parent / companion_name)
+                else:
+                    os.stat(companion_name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            return False
+    return True
 
 
 def prune(home, *, state_dir=None, apply=False, now_ns=None):
@@ -148,6 +223,30 @@ def prune(home, *, state_dir=None, apply=False, now_ns=None):
             except (ValueError, OSError) as error:
                 report["errors"].append([relative, type(error).__name__])
 
+    def process_receipt_unit(base, group, files, cutoff):
+        labels = [label(path) for path in sorted(group)]
+        report["planned"].extend(labels)
+        report["planned_bytes"] += sum(v[4] for v in files.values() if stat.S_ISREG(v[2]))
+        if apply:
+            removed_in_unit = []
+            failed = []
+            try:
+                current = _snapshot_receipt_unit(base, group, cutoff, failed=failed)
+                if files != current:
+                    changed = next((p for p in files if current.get(p) != files[p]), None)
+                    if changed is not None:
+                        failed.append(changed)
+                    raise ValueError("entry changed")
+                if not _companion_missing(group):
+                    raise ValueError("entry changed")
+                _remove(base, files, on_removed=lambda p: removed_in_unit.append(label(p)), failed=failed)
+            except (ValueError, OSError) as error:
+                failing = label(failed[0]) if failed else labels[0]
+                report["errors"].append([failing, type(error).__name__])
+            finally:
+                if removed_in_unit:
+                    report["removed"].extend(sorted(removed_in_unit))
+
     for folder, days in ((SCRATCH, SCRATCH_RETENTION_DAYS), (RECEIPTS, GATE_RECEIPT_RETENTION_DAYS),
                          (BACKUPS, None)):
         root = receipts if folder == RECEIPTS else home / folder
@@ -163,12 +262,23 @@ def prune(home, *, state_dir=None, apply=False, now_ns=None):
         except (ValueError, OSError) as error:
             report["errors"].append([label(root), type(error).__name__])
             continue
+        if folder == RECEIPTS:
+            for group in _receipt_groups(entries):
+                failed = []
+                try:
+                    files = _snapshot_receipt_unit(base, group, cutoff, failed=failed)
+                except ValueError:
+                    report["skipped"] += 1
+                    continue
+                except OSError as error:
+                    failing = label(failed[0]) if failed else label(group[0])
+                    report["errors"].append([failing, type(error).__name__])
+                    continue
+                process_receipt_unit(base, group, files, cutoff)
+            continue
         tags = []
         for path in entries:
             try:
-                if folder == RECEIPTS and (path.suffix != ".json" or
-                                           not stat.S_ISREG(_inspect(base, path).st_mode)):
-                    raise ValueError("not a receipt")
                 files = _snapshot(base, path, cutoff, backup=folder == BACKUPS)
             except ValueError:
                 report["skipped"] += 1

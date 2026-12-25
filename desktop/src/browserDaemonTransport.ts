@@ -191,6 +191,9 @@ async function fetchWithTimeout(
   keepTimeoutForBody = false,
 ): Promise<TimedFetch> {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
+  if (init.signal?.aborted) controller?.abort();
+  const forwardAbort = () => controller?.abort();
+  init.signal?.addEventListener("abort", forwardAbort, { once: true });
   const deadlineMs = Date.now() + timeoutMs;
   let timedOut = false;
   let timeoutListener: (() => void) | null = null;
@@ -202,6 +205,7 @@ async function fetchWithTimeout(
   const cleanup = () => {
     timeoutListener = null;
     clearTimeout(timer);
+    init.signal?.removeEventListener("abort", forwardAbort);
   };
   try {
     const response = await fetch(url, {
@@ -234,6 +238,7 @@ interface BrowserJsonRequestOptions {
   requireSchemaVersion?: boolean;
   allowAuthRefresh?: boolean;
   onResponse?: (response: Response, parsed: unknown) => JsonObject | undefined;
+  signal?: AbortSignal;
 }
 
 /**
@@ -275,8 +280,7 @@ async function authenticatedRequest(options: BrowserJsonRequestOptions, media = 
       active = await fetchWithTimeout(
         path,
         {
-          method,
-          headers,
+          method, headers, signal: options.signal,
           ...privacy,
           ...(serializedBody !== undefined ? { body: serializedBody } : {}),
         },
@@ -624,7 +628,7 @@ function validThread(row: unknown, id: string): row is DaemonThreadRecord {
   if (!isObj(row) || row.id !== id || !Array.isArray(row.messages)
     || !["title", "provider", "model", "created_at", "updated_at"].every(key =>
       typeof row[key] === "string" && row[key].length > 0)
-    || !["role", "effort", "source"].every(key => row[key] === undefined || typeof row[key] === "string")
+    || !["role", "effort", "source", "host_name"].every(key => row[key] === undefined || typeof row[key] === "string")
     || !["pinned", "starred", "archived", "settled"].every(key =>
       row[key] === undefined || typeof row[key] === "boolean")
     || (row.project_id != null && typeof row.project_id !== "string")

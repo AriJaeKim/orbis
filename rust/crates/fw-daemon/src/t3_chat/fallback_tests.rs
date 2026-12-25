@@ -91,7 +91,8 @@ fn only_explicit_runtime_refusal_can_switch_to_queue() {
             assert_eq!(
                 body,
                 json!({"accepted":true,"source":"t3","thread_id":"target",
-                "message_id":"message","run_id":"run","delivery":"queued","status":"queued"})
+                "message_id":"message","run_id":"run","delivery":"queued","delivered_mode":"queued",
+                "status":"queued"})
             );
         }
         for err in [
@@ -235,7 +236,6 @@ fn wire_boundary_persistence_only_commits_immediately_before_mcp_or_cli_send() {
         format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{s}", s.len())
             .into_bytes()
     };
-    let token = crate::native_harness::SecretValue::new("fixture-only").unwrap();
     let rebind_sql = concat!(
         "UPDATE orchestration_v2_projection_threads SET payload_json=",
         r#"'{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}'"#,
@@ -258,7 +258,7 @@ fn wire_boundary_persistence_only_commits_immediately_before_mcp_or_cli_send() {
         let res = respond(|_, verb, id, input, options| {
             deliver_with(verb, id, input, options, |msg| {
                 if options.recheck.is_some_and(|c| !c(false)) { return Err(DeliveryError::NotSendable); }
-                mcp::send_on_port(id, msg, options, &token)
+                mcp::send_fixture(dir.path(), id, msg, options)
             }, || panic!("no CLI fallback"), |(), _| panic!())
         }, &crate::http::parse_head(&raw).unwrap(), Target::Thread("one"), Some(&live), Some(dir.path()), Some(&profiles), |_| panic!());
         handle.join().unwrap();
@@ -278,7 +278,7 @@ fn wire_boundary_persistence_only_commits_immediately_before_mcp_or_cli_send() {
         let msg = inbox.send_message(NewMessage {
             from: "orbis:sender".into(), to: "t3:one".into(), kind: MessageKind::Note,
             urgency: MessageUrgency::Queue, subject: "review".into(), body: "continue".into(),
-            ml_tainted: true, refs: vec![], dedupe_key: None, reply_to: None,
+            ml_tainted: true, operator_originated: false, refs: vec![], dedupe_key: None, reply_to: None,
         }, chrono::Utc::now()).unwrap().message;
         let key = ThreadKey::parse(&msg.to).unwrap();
         let profile = || profiles.lock().unwrap().thread_profile(&key).unwrap();
@@ -289,7 +289,7 @@ fn wire_boundary_persistence_only_commits_immediately_before_mcp_or_cli_send() {
         delivery_adapter::attempt(&inbox, &profiles, &live, &msg, |live, id, key, input, mode, auth| {
             mailbox_send_with(live, id, key, input, mode, auth, |_, _, id, input, opts| {
                 assert!(opts.recheck.unwrap()(false));
-                mcp::send_on_port(id, std::str::from_utf8(&input).unwrap(), opts, &token)
+                mcp::send_fixture(dir.path(), id, std::str::from_utf8(&input).unwrap(), opts)
             })
         });
         handle.join().unwrap();

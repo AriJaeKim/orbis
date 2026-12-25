@@ -6,7 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const ROOT = path.join(__dirname, "..");
-const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const eventsJs = fs.readFileSync(path.join(ROOT, "web", "assets", "delegate_events.js"), "utf8");
 
 function section(start, end) {
@@ -164,7 +164,7 @@ test("W15 a stream resync re-reads the delegate list and rejects when it cannot"
     vm.runInContext(section("  async function onStreamResync(", "  if (!window.FW_DEMO && window.fwDelegateEvents)"), ctx);
     return { ctx, calls };
   };
-  const url = "/v1/delegates?limit=500";
+  const url = "/v1/delegates?limit=100";
   const delegates = [
     { id: "live", parent_thread_id: "thr-1", state: "running" },
     { id: "shown", parent_thread_id: "thr-1", state: "completed" },

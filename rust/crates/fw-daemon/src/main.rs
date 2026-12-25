@@ -1,11 +1,11 @@
-use fw_daemon::{launcher_watch, live_status, runtime, service, shell_env, updater};
+use fw_daemon::{headless_doctor, launcher_watch, live_status, runtime, service, shell_env, updater};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ExitCode, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -18,7 +18,7 @@ fn default_dir() -> io::Result<PathBuf> {
 }
 
 fn health(binary: &Path, version: &str) -> io::Result<()> {
-    let mut cmd = Command::new(binary);
+    let mut cmd = fw_core::child_env::command(binary, fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -80,18 +80,23 @@ fn release_background_console() {
     }
 }
 /// Maps the JSON result to the process exit code: 0 on success,
-/// [`runtime::EXIT_ALREADY_RUNNING`] when `--run` found a live daemon, 1 otherwise.
+/// [`runtime::EXIT_ALREADY_RUNNING`] when `--run` found a live daemon,
+/// [`runtime::EXIT_RESTART_REQUESTED`] when `--run` ended for a restart, 1 otherwise.
 fn exit_code(value: &Value) -> u8 {
     if value["ok"] != true {
         1
     } else if value["already_running"] == true {
         runtime::EXIT_ALREADY_RUNNING
+    } else if value["restart_requested"] == true {
+        runtime::EXIT_RESTART_REQUESTED
     } else {
         0
     }
 }
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 30;
 const DEFAULT_SERVICE_WAIT_SECS: u64 = 5;
+/// Result key for text that replaces the JSON on stdout (`--doctor` without `--json`).
+const TABLE_KEY: &str = "table";
 
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
@@ -107,6 +112,9 @@ struct CliArgs {
     shared_state: bool,
     config: Option<PathBuf>,
     web_index: Option<PathBuf>,
+    deadline_s: Option<u64>,
+    request_id: Option<String>,
+    json: bool,
 }
 
 fn parse_args<I>(args: I) -> io::Result<CliArgs>
@@ -125,6 +133,9 @@ where
     let mut shared_state = false;
     let mut config = None;
     let mut web_index = None;
+    let mut deadline_s = None;
+    let mut request_id = None;
+    let mut json = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(|| error("invalid option"))?;
@@ -161,12 +172,25 @@ where
             "--shared-state" if !shared_state => shared_state = true,
             "--config" if config.is_none() => config = Some(next(&mut args)?.into()),
             "--web-index" if web_index.is_none() => web_index = Some(next(&mut args)?.into()),
-            "--json" => {}
+            "--deadline-s" if deadline_s.is_none() => {
+                let raw = next(&mut args)?;
+                let parsed = raw.to_str().and_then(|s| s.parse::<u64>().ok());
+                deadline_s = Some(parsed.ok_or_else(|| error("invalid --deadline-s value"))?);
+            }
+            // Internal: a daemon that is restarting starts this helper.
+            "--relaunch-after" if action.is_none() => {
+                let id = next(&mut args)?.into_string();
+                request_id = Some(id.map_err(|_| error("invalid request id"))?);
+                action = Some(flag.to_owned());
+            }
+            "--json" => json = true,
             "--run"
             | "--start"
             | "--stop"
             | "--status"
+            | "--doctor"
             | "--install-service"
+            | "--restart-when-idle"
             | "--apply-update"
             | "--recover-update"
             | "--reset-update-rollbacks"
@@ -192,6 +216,7 @@ where
         || bundle.is_some() && action != "--apply-update"
         || install.is_some() && !update_action
         || staging && update_action
+        || deadline_s.is_some() && action != "--restart-when-idle"
         || (port.is_some() || shared_state || demo || web || config.is_some() || web_index.is_some())
             && action != "--run"
     {
@@ -210,6 +235,9 @@ where
         shared_state,
         config,
         web_index,
+        deadline_s,
+        request_id,
+        json,
     })
 }
 
@@ -275,7 +303,7 @@ fn execute() -> io::Result<Value> {
             }
             runtime::install_signals()?;
             let _launcher_watch = (!cli.demo).then(launcher_watch::start_from_env);
-            if runtime::run_configured(
+            let outcome = runtime::run_configured(
                 &dir,
                 Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
                 runtime::RunOverrides {
@@ -287,9 +315,15 @@ fn execute() -> io::Result<Value> {
                     config: cli.config,
                     web_index: cli.web_index,
                 },
-            )? == runtime::RunOutcome::AlreadyRunning
-            {
-                return Ok(json!({"ok":true,"action":"run","already_running":true}));
+            )?;
+            match outcome {
+                runtime::RunOutcome::Finished => {}
+                runtime::RunOutcome::AlreadyRunning => {
+                    return Ok(json!({"ok":true,"action":"run","already_running":true}));
+                }
+                runtime::RunOutcome::RestartRequested => {
+                    return Ok(json!({"ok":true,"action":"run","restart_requested":true}));
+                }
             }
         }
         "--start" => {
@@ -309,9 +343,24 @@ fn execute() -> io::Result<Value> {
                 }
             });
         }
+        "--doctor" => {
+            let mut run = headless_doctor::run(&dir);
+            if !cli.json {
+                run.json[TABLE_KEY] = Value::String(run.table);
+            }
+            return Ok(run.json);
+        }
         "--stop" => {
             service::stop(&dir, wait)?;
             return Ok(json!({"ok":true,"action":"stop","daemon":{"running":false}}));
+        }
+        "--restart-when-idle" => {
+            return service::restart_request::restart_when_idle(&dir, cli.deadline_s);
+        }
+        "--relaunch-after" => {
+            let id = cli.request_id.ok_or_else(|| error("missing request id"))?;
+            let result = service::relaunch::run(&dir, &env::current_exe()?, &id, cli.staging)?;
+            return Ok(json!({"ok":true,"action":"relaunch-after","result":result}));
         }
         "--install-service" => service::install(&dir, &env::current_exe()?, cli.staging)?,
         _ => unreachable!(),
@@ -323,7 +372,10 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     release_background_console();
     let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
-    println!("{value}");
+    match value[TABLE_KEY].as_str() {
+        Some(table) => print!("{table}"),
+        None => println!("{value}"),
+    }
     ExitCode::from(exit_code(&value))
 }
 
@@ -337,6 +389,10 @@ mod tests {
         assert_eq!(
             exit_code(&json!({"ok":true,"action":"run","already_running":true})),
             runtime::EXIT_ALREADY_RUNNING
+        );
+        assert_eq!(
+            exit_code(&json!({"ok":true,"action":"run","restart_requested":true})),
+            runtime::EXIT_RESTART_REQUESTED
         );
         assert_eq!(exit_code(&json!({"ok":false,"error":"x"})), 1);
         assert_eq!(exit_code(&json!({"ok":false,"already_running":true})), 1);
@@ -412,6 +468,34 @@ mod tests {
         assert_eq!(cli.config, Some("dev.json".into()));
         assert_eq!(cli.web_index, Some("dev.html".into()));
         assert_eq!(cli.port, Some(39281));
+    }
+
+    #[test]
+    fn restart_flags_belong_to_their_own_actions() {
+        let cli = parse_args(os_args(&["--restart-when-idle", "--deadline-s", "60"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.deadline_s), ("--restart-when-idle", Some(60)));
+        let cli = parse_args(os_args(&["--relaunch-after", "r1", "--staging"])).unwrap();
+        assert_eq!(cli.request_id.as_deref(), Some("r1"));
+        assert!(cli.staging);
+        for args in [
+            &["--run", "--deadline-s", "60"][..],
+            &["--restart-when-idle", "--deadline-s", "soon"],
+            &["--restart-when-idle", "--relaunch-after", "r1"],
+            &["--relaunch-after"],
+            &["--restart-when-idle", "--port", "1"],
+        ] {
+            assert!(parse_args(os_args(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn doctor_is_a_read_only_action_with_an_optional_json_form() {
+        let cli = parse_args(os_args(&["--doctor", "--state-dir", "/state"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.json), ("--doctor", false));
+        assert!(parse_args(os_args(&["--doctor", "--json"])).unwrap().json);
+        for extra in [&["--status"][..], &["--no-task"], &["--port", "1"], &["--web"]] {
+            assert!(parse_args(os_args(&[&["--doctor"][..], extra].concat())).is_err());
+        }
     }
 
     #[test]

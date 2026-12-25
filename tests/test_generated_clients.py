@@ -24,11 +24,14 @@ THREAD_CLIENTS = tuple(path.replace("v1-client", "v1-threads") for path in CLIEN
 CONTRACTS = tuple(path.replace("v1-client", "v1-contract") for path in CLIENTS)
 DELEGATION_TYPES = tuple(path.replace("v1-client", "v1-delegation") for path in CLIENTS)
 LIFECYCLE_TYPES = tuple(path.replace("v1-client", "v1-lifecycle") for path in CLIENTS)
+POOL_TYPES = tuple(path.replace("v1-client", "v1-pools") for path in CLIENTS)
 WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)
 MAILBOX_TYPES = tuple(path.replace("v1-client", "v1-mailbox") for path in CLIENTS)
+SCHEDULE_TYPES = tuple(path.replace("v1-client", "v1-schedules") for path in CLIENTS)
 APPROVAL_TYPES = tuple(path.replace("v1-client", "v1-approvals") for path in CLIENTS)
+AUTHORING_CLIENTS = tuple(path.replace("v1-client", "v1-authoring") for path in CLIENTS)
 PACING = ("web/assets/generated/pacing-modes.js",
           *(path.replace("v1-client", "pacing-modes") for path in CLIENTS))
 WEB = "web/assets/generated/v1-routes.js"
@@ -104,6 +107,7 @@ AUDITED_ROUTES = {
     "/v1/dispatch/evaluate": {"POST"},
     "/v1/cutover/readiness": {"GET"},
     "/v1/standalone/cutover": {"GET"},
+    "/v1/schedules/{id}/notepad": {"DELETE", "GET", "PUT"},
 }
 
 
@@ -134,9 +138,26 @@ def relative_module_offsets(sources):
     """, json.dumps(sources).encode())
 
 
+def rejoin_wrapped(source):
+    """Undo the line wrapping of long page strings, where each continuation is indented further than the last.
+
+    Strings the page already split keep one indent and stay separate literals.
+    """
+    out, indent = [], 0
+    for line in source.splitlines():
+        deeper = len(line) - len(line.lstrip())
+        if out and out[-1].endswith('" +') and line.lstrip().startswith('"') and deeper > indent:
+            out[-1] = out[-1][:-3] + line.lstrip()[1:]
+        else:
+            out.append(line)
+        indent = deeper
+    return "\n".join(out)
+
+
 def inventory(root=ROOT):
     literals = {}
     candidates = {}
+    page = Counter()
     for folder in ("desktop/src", "mobile/src", "web"):
         for file in (root / folder).rglob("*"):
             path = file.relative_to(root).as_posix()
@@ -148,6 +169,10 @@ def inventory(root=ROOT):
                 continue
             source = file.read_text(encoding="utf-8")
             matches = list(LITERAL.finditer(source))
+            if path.startswith("web/assets/bundles/"):
+                # Code moved out of the page keeps the page's own baseline.
+                page.update(m["route"] for m in LITERAL.finditer(rejoin_wrapped(source)))
+                continue
             if matches:
                 literals[path] = {m.start(): m["route"] for m in matches}
                 if file.suffix != ".html" and any(m[0][1:].startswith(("./", "../")) for m in matches):
@@ -155,7 +180,10 @@ def inventory(root=ROOT):
     for path, offsets in relative_module_offsets(candidates).items():
         for offset in offsets:
             literals[path].pop(offset, None)
-    return {path: dict(Counter(entries.values())) for path, entries in literals.items() if entries}
+    counts = {path: Counter(entries.values()) for path, entries in literals.items() if entries}
+    if page:
+        counts["web/index.html"] = counts.get("web/index.html", Counter()) + page
+    return {path: dict(entries) for path, entries in counts.items()}
 
 
 def additions(current, previous):
@@ -179,7 +207,7 @@ def bind_ids(path):
         return path.replace("{id}", "apr-test").replace("{message_id}", "mem-test")
     if "{project_id}" in path:
         return path.replace("{project_id}", "apr-test").replace("{id}", "mem-test")
-    return path.replace("{id}", "apr-test")
+    return path.replace("{id}", "apr-test").replace("{run}", "mem-test")
 
 
 def node(script, source):
@@ -233,7 +261,8 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, *PACING, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *AUTHORING_CLIENTS, *LIFECYCLE_TYPES,
+                         *SCHEDULE_TYPES, *POOL_TYPES, *PACING, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -291,7 +320,11 @@ class GeneratedClients(unittest.TestCase):
                              {name: route for name, (_, route) in expected.items()})
             thread_source = (ROOT / path).with_name("v1-threads.ts").read_text(encoding="utf-8")
             onboarding = (ROOT / path).with_name("v1-onboarding.ts").read_text(encoding="utf-8")
-            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding, re.M)
+            schedules = (ROOT / path).with_name("v1-schedules.ts").read_text(encoding="utf-8")
+            authoring = (ROOT / path).with_name("v1-authoring.ts").read_text(encoding="utf-8")
+            backlog = (ROOT / path).with_name("v1-backlog.ts").read_text(encoding="utf-8")
+            methods = re.findall(
+                r"^ +async (\w+)<", source + thread_source + onboarding + schedules + authoring + backlog, re.M)
             self.assertCountEqual(methods, expected.keys())
 
     def test_typescript_dispatch(self):
@@ -378,6 +411,10 @@ class GeneratedClients(unittest.TestCase):
                     const engine: API.V1Requests["postRagEngine"] = {engine: "tree_index"};
                     const edit: API.V1Requests["patchThreadsId"] = {pinned: true};
                     const queue: API.V1Requests["postSchedulesIdRun"] = {};
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {key: "last seen"});
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {all: true});
+                    // @ts-expect-error all must be a boolean
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {all: "true"});
                     const close: API.V1Requests["postBacklogIdClose"] = {status: "done", receipt: {
                         kind: "merged_pr", reference: "pr", at: "2026-01-01T00:00:00Z", note: "merged"}};
                     // @ts-expect-error only GET accepts the q alias
@@ -440,7 +477,7 @@ class GeneratedClients(unittest.TestCase):
                 compiled = (Path(tmp) / path).with_suffix(".js")
                 # Resolve generated runtime imports without a package install.
                 source = compiled.read_bytes()
-                for name in ("v1-threads", "v1-onboarding"):
+                for name in ("v1-threads", "v1-onboarding", "v1-schedules", "v1-authoring", "v1-backlog"):
                     script = compiled.with_name(name + ".js").read_bytes()
                     module = b"data:text/javascript;base64," + base64.b64encode(script)
                     source = source.replace(f'"./{name}"'.encode(), b'"' + module + b'"')
@@ -451,7 +488,8 @@ class GeneratedClients(unittest.TestCase):
                     for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
                         const route = mod.V1_ROUTES[key];
                         const args = route.includes("{") || ["getMediaLocal", "getThreadOutput"].includes(key) ? ["apr-test"] : [];
-                        if (route.includes("{message_id}") || (route.includes("{project_id}") && route.includes("{id}")))
+                        if (route.includes("{message_id}") || route.includes("{run}")
+                                || (route.includes("{project_id}") && route.includes("{id}")))
                             args.push("mem-test");
                         calls[key] = await method(async (verb, path) => [verb, path], ...args);
                         if (mod.V1_ROUTES[key].includes("{project_id}") && mod.V1_ROUTES[key].includes("{id}")) {
@@ -494,6 +532,12 @@ class GeneratedClients(unittest.TestCase):
                         throw new Error("pagination encoding");
                     const page = await client.getThreads(pathOnly, {view:"summary", cursor:"af", archived:false});
                     if (page !== "/v1/threads?view=summary&cursor=af&archived=false") throw new Error("summary encoding");
+                    const delKey = await client.deleteSchedulesIdNotepad(pathOnly, "sched-1", {key: "last seen"});
+                    if (delKey !== "/v1/schedules/sched-1/notepad?key=last%20seen")
+                        throw new Error("delete notepad key encoding");
+                    const delAll = await client.deleteSchedulesIdNotepad(pathOnly, "sched-1", {all: true});
+                    if (delAll !== "/v1/schedules/sched-1/notepad?all=true")
+                        throw new Error("delete notepad all encoding");
                     let rejected = false;
                     try { await client.getMediaLocal(pathOnly); } catch { rejected = true; }
                     if (!rejected) throw new Error("missing local path accepted");

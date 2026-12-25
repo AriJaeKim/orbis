@@ -56,7 +56,9 @@ pub(super) fn record_prompt<'a>(
         if window.is_some() && !history.iter().any(|m| m.verified_handoff) {
             return Err(error(409, "restore_unavailable"));
         }
-        let retained = history_window.filter(|_| single_target && history.iter().any(|m| m.protected()));
+        let sized = history_window.filter(|_| single_target);
+        turn.history_window = window.or(sized);
+        let retained = sized.filter(|_| history.iter().any(|m| m.protected()));
         if let Some(limit) = window.or(retained) {
             resolved.trim_for_restore(limit).map_err(|code| error(413, code))?;
         }
@@ -225,10 +227,9 @@ pub(super) fn record_prompt<'a>(
     };
     if recovery.is_none() && !config.is_some_and(|cfg| cfg.scheduled_turn)
         && user_message.is_some()
-        && let Some((id, held)) = thread_id.zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
-        && let Ok(mut held) = held.lock()
+        && let Some((id, cfg)) = thread_id.zip(config)
     {
-        held.remove(id);
+        cfg.drop_held_prompt(id);
     }
     Ok(user_message)
 }

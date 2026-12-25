@@ -12,6 +12,17 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io;
 
+/// Normalize a saved effort against the canonical levels. Blank means the default.
+pub(super) fn normalize_effort(raw: Option<&str>) -> Result<Option<String>, StoreError> {
+    let level = raw.map(|raw| raw.trim().to_ascii_lowercase()).filter(|level| !level.is_empty());
+    match level {
+        Some(level) if !crate::provider_ingest::CANONICAL_EFFORT_LEVELS.contains(&level.as_str()) => {
+            Err(StoreError::InvalidInput("invalid_effort".into()))
+        }
+        level => Ok(level),
+    }
+}
+
 /// Validate a path-safe record identifier.
 ///
 /// IDs must be 1..=[`MAX_ID_LEN`] ASCII characters, start with an alphanumeric

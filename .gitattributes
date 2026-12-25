@@ -4,3 +4,6 @@
 
 # Archived gate receipts are verbatim (CRLF, hashed by their sidecars): never rewrite them.
 tests/fixtures/review_packet_eval/receipts/* -text whitespace=cr-at-eol
+
+# The legacy store inventory is checked in with CRLF.
+rust/store-policy/legacy.json -text whitespace=cr-at-eol

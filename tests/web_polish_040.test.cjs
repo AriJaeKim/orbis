@@ -6,7 +6,7 @@ const { ORBIS_PACING_MODES } = require("./pacing_modes_fixture.cjs");
 const path = require("node:path");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = file => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
-const html = read("index.html").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 function section(a, b) {
   const start = html.indexOf(a), end = html.indexOf(b, start);
   assert.ok(start >= 0 && end > start, a);
@@ -562,6 +562,8 @@ function modalFixture(t) {
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.__fwCloseLeftDrawer = () => w.fwChatsSidebar.classList.remove("is-open");
   w.eval(read("assets/webview_quick_wins.js"));
+  w.eval(read("assets/slash_score.js"));
+  w.eval(read("assets/command_palette.js"));
   w.press = (target, key, opts) => target.dispatchEvent(new w.KeyboardEvent("keydown",
     { key, bubbles: true, cancelable: true, ...opts }));
   return w;

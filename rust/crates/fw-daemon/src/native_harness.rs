@@ -94,7 +94,7 @@ pub use payload::{
     ChatMessage, ChatRole, NativeChatRequest, build_chat_completions_payload,
     build_chat_completions_payload_with_context_clamp, estimate_chat_messages_tokens,
 };
-pub(crate) use payload::validate_chat_request;
+pub(crate) use payload::{estimate_text_tokens, validate_chat_request};
 pub use response::{
     ByokUsageAttribution, NativeChatResponse, NormalizedTokenUsage, attribute_byok_usage,
 };

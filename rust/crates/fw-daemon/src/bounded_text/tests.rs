@@ -73,6 +73,23 @@ fn t4_manager_receipt_uses_verified_balance_and_current_period() {
 }
 
 #[test]
+fn t4_active_reservation_counts_toward_monthly_cap() {
+    // Late in the month 96.9% settled is still under pace, so only the reservation can hold it.
+    let now = "2026-12-31T23:59:00Z".parse().unwrap();
+    let mut live = ready(Endpoint::T4);
+    live["period_id"] = json!("2026-12");
+    live["balance_before_cu"] = json!(2974.0 * 0.031);
+    live["cap_cu"] = json!(200.0);
+    live["committed_cu"] = json!(30.0);
+    let report = manager_pacing(&live, 200.0, now).unwrap();
+    assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Ok(()));
+    live["committed_cu"] = json!(40.0);
+    let report = manager_pacing(&live, 200.0, now).unwrap();
+    assert!(report["available_headroom_cu"].as_f64().unwrap() > 40.0);
+    assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Err(HELD));
+}
+
+#[test]
 fn t4_reserves_unsettled_cu_and_holds_at_equality() {
     let mut live = ready(Endpoint::T4);
     let pacing = budget();
@@ -422,6 +439,64 @@ fn real_harness_checks_holds_staleness_and_slot_before_managed_io() {
 }
 
 #[test]
+fn check_host_overlays_persisted_pacing_modes_before_hold_checks() {
+    let temp = TempDir::new("bounded-pacing-overlay");
+    let dir = temp.path();
+    std::fs::write(dir.join("status.json"), "{}").unwrap();
+    let toggles = crate::toggles::ToggleStore::new(dir);
+
+    let make_dispatcher = |status: Value| {
+        PromptExecutorScheduleDispatcher::new(Arc::new(Never))
+            .with_schedule_test_memory()
+            .with_toggle_store(toggles.clone())
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({})))))
+    };
+
+    let stale_hold = json!({
+        "provider_pacing_modes": { "qwen4_local": "hold", "qwen4_colab": "hold" }
+    });
+
+    // Without a toggle override, stale hold blocks both endpoints.
+    let d_stale = make_dispatcher(stale_hold.clone());
+    assert_eq!(check_host(&d_stale, Endpoint::Local).err(), Some(HELD));
+    assert_eq!(check_host(&d_stale, Endpoint::T4).err(), Some(HELD));
+
+    // Persisted toggle `burn` overlays the stale snapshot hold and admits both endpoints.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "provider_pacing": {
+                    "qwen4_local": { "mode": "burn" },
+                    "qwen4_colab": { "mode": "burn" }
+                }
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let d_burn = make_dispatcher(stale_hold);
+    assert!(check_host(&d_burn, Endpoint::Local).is_ok());
+    assert!(check_host(&d_burn, Endpoint::T4).is_ok());
+
+    // Persisted toggle `hold` blocks both endpoints even when the snapshot status is clean.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "provider_pacing": {
+                    "qwen4_local": { "mode": "hold" },
+                    "qwen4_colab": { "mode": "hold" }
+                }
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    let d_hold = make_dispatcher(json!({}));
+    assert_eq!(check_host(&d_hold, Endpoint::Local).err(), Some(HELD));
+    assert_eq!(check_host(&d_hold, Endpoint::T4).err(), Some(HELD));
+}
+
+#[test]
 fn canary_detects_escaped_leak_and_never_copies_it_into_history() {
     let dir = TempDir::new("bounded-canary");
     write_case(dir.path(), Task::Canary, "synthetic", None, 1);
@@ -456,6 +531,8 @@ fn saved_direct_schedule_binds_and_pauses_after_same_failure_twice() {
         assert_eq!(resolve(&due), Some(Ok(Task::Coach)));
         store
             .record_tick_outcomes(&[DispatchedOccurrenceOutcome {
+                tool_calls_attempted: None,
+                no_change: false,
                 schedule_id: id.clone(),
                 occurrence_id: due.occurrence_id,
                 status: OccurrenceStatus::Failed,

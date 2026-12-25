@@ -6,6 +6,7 @@ use recorded::snapshot_covers;
 mod receipts;
 #[cfg(test)]
 mod restore_tests;
+mod tool_history;
 use crate::context_policy::*;
 use crate::threads::{PendingClear, ThreadStore};
 pub(crate) use lifecycle::{NativePlan, Pending};
@@ -30,12 +31,7 @@ pub(super) fn thread_system(
     budget: usize,
 ) -> Result<Option<String>, Response> {
     let mut system = input.system.clone().unwrap_or_default();
-    if thread.id == crate::threads::MAIN_CONSOLE_THREAD_ID {
-        crate::web_host_routes::append_workspace_grounding(
-            &mut system,
-            thread.project_id.as_deref(),
-        );
-    }
+    crate::prompt_budget_report::ground(&mut system, &thread.id, thread.project_id.as_deref());
     let core = crate::frozen_context::Core::load(
         service.frozen_context.as_ref(),
         thread.project_id.as_deref(),
@@ -53,12 +49,10 @@ pub(super) fn thread_system(
         system.insert_str(0, &prefix);
     }
     if let Some(store) = service.frozen_context.as_ref() {
-        use crate::context_packet::{Audience, Packet};
         let project = thread.project_id.as_deref();
         let prefs = crate::project_memory::Store::new(&store.source.0)
             .preferences(project, Some(&thread.id));
-        let block = Packet::new(Audience::Orchestrator, project, Some(&store.source), None)
-            .build(&system, 0, &[("routine", &prefs)])
+        let block = crate::prompt_budget_report::packet(store, project, &system, &prefs)
             .map_err(|code| error(413, code))?;
         if system.len() + block.len() + input.prompt.len() > budget {
             return Err(error(400, "protected_context_too_large"));
@@ -106,11 +100,18 @@ fn assemble_for_provider(
     // Never use a pre-clear assistant message as the source for another snapshot.
     let (bookmark, newer) = post_clear.split_at(usize::from(handoff_active));
     let earlier = retained_before_clear(thread, post_clear.len(), input.recorded_web);
+    let leading: Vec<_> = bookmark.iter().chain(earlier).collect();
+    let count = leading.len();
+    let (history, repair) = tool_history::repaired(leading.into_iter().chain(newer), count);
+    if !repair.is_clean() {
+        eprintln!(
+            "tool history repaired: orphans_removed={} dangling_stubbed={} reordered={}",
+            repair.orphans_removed, repair.dangling_stubbed, repair.reordered
+        );
+    }
     let mut authorized = false;
-    let mut eligible: Vec<_> = bookmark
-        .iter()
-        .chain(earlier)
-        .chain(newer)
+    let mut eligible: Vec<_> = history
+        .into_iter()
         .enumerate()
         .filter(|(_, m)| {
             // Match ordinary web history without promoting stored messages

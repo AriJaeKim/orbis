@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = name => readFileSync(require.resolve("../web/" + name), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(start, end, offset = 0) {
   const a = html.indexOf(start, offset);
   const b = html.indexOf(end, a);

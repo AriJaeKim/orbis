@@ -2,11 +2,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 
-const INDEX_HTML = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
+const INDEX_HTML = require("./support/web_page.cjs").dashboardPage();
 const CTRL_BEGIN = "/* fw-colab-controls:begin */";
 const CTRL_END = "/* fw-colab-controls:end */";
 

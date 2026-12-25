@@ -1,9 +1,8 @@
 ﻿// @vitest-environment jsdom
 import { expect, it } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
-const fsMod = "node:fs";
-const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8");
+const html = dashboardHtml;
 function between(start: string, end: string) {
   const from = html.indexOf(start);
   const to = html.indexOf(end, from);

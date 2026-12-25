@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 import { beforeEach, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
-const fsMod = "node:fs";
-const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8");
+const html = dashboardHtml;
 const css = html.slice(html.indexOf("#chatContext {"), html.indexOf(".fw-chats-header {"));
 const script = html.split('<script id="chatContextScript">')[1].split("</script>")[0];
 const button = html.match(/<button [^>]*id="chatContext"[^>]*>.*?<\/button>/)![0];

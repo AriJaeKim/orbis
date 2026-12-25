@@ -47,7 +47,15 @@ impl PromptExecutorScheduleDispatcher {
         if run.execution_mode != ExecutionMode::Direct {
             crate::http::schedule_dispatch::append_occurrence(&mut request.prompt, &run.occurrence_id);
         }
-        let toggle_state = self.toggles.as_ref().and_then(|store| store.load().ok());
+        let toggles = self.toggles.as_ref().map(ToggleStore::load).transpose();
+        let toggle_unavailable = toggles.is_err();
+        let toggle_state = toggles.ok().flatten();
+        let status = admission::overlay_pacing_status(
+            &status,
+            toggle_state.as_ref(),
+            toggle_unavailable,
+        )
+        .unwrap_or(status);
         if self.toggles.is_some() || toggle_state.is_some() {
             policy.sync_ml_isolation(toggle_state.as_ref());
         }
@@ -73,7 +81,14 @@ impl PromptExecutorScheduleDispatcher {
         loop {
             let enabled = |name: &str| {
                 crate::threads::project_assignment::permits(&assigned, name)
-                    && admission::scheduled_available(&status, &providers, name, is_orchestrator)
+                    && admission::scheduled_available(
+                        &status,
+                        &providers,
+                        toggle_state.as_ref(),
+                        toggle_unavailable,
+                        name,
+                        is_orchestrator,
+                    )
             };
             let local = match &self.executor {
                 SchedulePromptExecutor::Harness(exec)

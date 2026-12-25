@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use fw_core::windows_host::system_tool;
 use crate::{
     live_status,
     storage::{
@@ -60,7 +62,7 @@ fn control(dir: &Path) -> io::Result<crate::storage::FileLock> {
 
 fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
-    let mut c = Command::new(exe);
+    let mut c = fw_core::child_env::command(exe, fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -175,6 +177,308 @@ fn create_task_args(id: &str, definition: &Path) -> Vec<std::ffi::OsString> {
         definition.as_os_str().into(),
     ]
 }
+
+#[cfg(windows)]
+fn scheduler() -> io::Result<Command> {
+    Ok(command(system_tool("schtasks.exe")?))
+}
+
+#[cfg(any(target_os = "macos", test))]
+mod launchd;
+
+/// Explicit per-user registration. Registration does not start the service.
+pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = staging;
+    let _control = control(dir)?;
+    verify_dir_no_reparse(dir)?;
+    verify_file_no_reparse(runner)?;
+    let dir = dir.canonicalize()?;
+    let runner = runner.canonicalize()?;
+    let id = name(&dir)?;
+    #[cfg(windows)]
+    {
+        let output = command(system_tool("whoami.exe")?)
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()?;
+        let row = String::from_utf8_lossy(&output.stdout);
+        let sid = row
+            .trim()
+            .rsplit(',')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        if !output.status.success() {
+            return Err(io::Error::other("cannot identify task owner"));
+        }
+        let xml = task_xml(&runner, &dir, sid)?;
+        let bytes: Vec<_> = std::iter::once(0xfeff)
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let definition = dir.join("task.xml");
+        atomic(&definition, &bytes, None)?;
+        checked(scheduler()?.args(create_task_args(&id, &definition)))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let unit = unit_text(&runner, &dir)?;
+        let definition = dir.join(format!("{id}.service"));
+        atomic(&definition, unit.as_bytes(), None)?;
+        checked(
+            command("systemctl")
+                .args(["--user", "enable"])
+                .arg(definition),
+        )?;
+        checked(command("systemctl").args(["--user", "daemon-reload"]))?;
+    }
+    #[cfg(target_os = "macos")]
+    launchd::install(&id, &runner, &dir, staging)?;
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (&runner, &id);
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "service registration is unavailable on this platform",
+        ));
+    }
+    #[allow(unreachable_code)]
+    atomic(
+        &dir.join("service.json"),
+        &serde_json::to_vec(&json!({"name":id}))?,
+        None,
+    )
+}
+
+#[cfg(windows)]
+mod windows_child;
+type ExitReceiver = std::sync::mpsc::Receiver<io::Result<ExitStatus>>;
+
+pub(crate) fn run_child_args(dir: &Path, staging: bool) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from(if cfg!(windows) {
+            "--background-run"
+        } else {
+            "--run"
+        }),
+        std::ffi::OsString::from("--state-dir"),
+        dir.as_os_str().to_os_string(),
+    ];
+    if staging {
+        args.push(std::ffi::OsString::from("--staging"));
+    }
+    args
+}
+
+fn launch(
+    dir: &Path,
+    runner: &Path,
+    detached: bool,
+    staging: bool,
+) -> io::Result<Option<ExitReceiver>> {
+    verify_dir_no_reparse(dir)?;
+    #[allow(unused_variables)]
+    if !detached && let Some(id) = registration(dir)? {
+        #[cfg(windows)]
+        {
+            checked(scheduler()?.args(["/Change", "/TN", &id, "/Enable"]))?;
+            checked(scheduler()?.args(["/Run", "/TN", &id]))?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            verify_dir_no_reparse(dir)?;
+            checked(
+                command("systemctl")
+                    .args(["--user", "enable"])
+                    .arg(dir.canonicalize()?.join(format!("{id}.service"))),
+            )?;
+            checked(command("systemctl").args(["--user", "start", &format!("{id}.service")]))?;
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        return Err(io::ErrorKind::Unsupported.into());
+        #[cfg(target_os = "macos")]
+        launchd::start(&id)?;
+        #[allow(unreachable_code)]
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    let mut child = windows_child::spawn(runner, dir, staging)?;
+    #[cfg(unix)]
+    let mut child = {
+        use std::{os::unix::process::CommandExt, process::Stdio};
+        verify_file_no_reparse(runner)?;
+        // The daemon itself: it keeps the full environment, as on Windows.
+        Command::new(runner)
+            .process_group(0)
+            .args(run_child_args(dir, staging))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?
+    };
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    // A long-lived GUI must reap its detached children.
+    thread::spawn(move || {
+        let _ = send.send(child.wait());
+    });
+    Ok(Some(recv))
+}
+
+pub mod boot_readiness;
+pub mod relaunch;
+pub mod restart_request;
+
+/// Opt-in, read-only probe of boot/logout survival for the registered unit (Linux only; unknown
+/// elsewhere). `Ok(None)` means no registration. Independent of current runtime health.
+pub fn linux_boot_readiness(dir: &Path) -> io::Result<Option<boot_readiness::LinuxBootReadiness>> {
+    Ok(registration(dir)?.map(|id| boot_readiness::probe_live(&format!("{id}.service"))))
+}
+
+fn registration(dir: &Path) -> io::Result<Option<String>> {
+    verify_dir_no_reparse(dir)?;
+    let path = dir.join("service.json");
+    if !regular_exists_no_follow(&path)? {
+        return Ok(None);
+    }
+    let id = name(dir)?;
+    let receipt: Value = serde_json::from_slice(&crate::storage::read(&path, 1024)?)?;
+    if receipt["name"].as_str() != Some(&id) {
+        return Err(invalid(
+            "registration belongs to a different state directory",
+        ));
+    }
+    Ok(Some(id))
+}
+
+/// Shared by the JSON CLI and desktop service controls. A lock alone is pending.
+pub fn start(dir: &Path, runner: &Path, detached: bool, staging: bool, wait: Duration) -> Start {
+    match start_inner(dir, runner, detached, staging, wait) {
+        Ok(result) => result,
+        Err(e) => Start::failed(e),
+    }
+}
+fn start_inner(
+    dir: &Path,
+    runner: &Path,
+    detached: bool,
+    staging: bool,
+    wait: Duration,
+) -> io::Result<Start> {
+    let _control = control(dir)?;
+    remove_if_present(&dir.join(STOP_MARKER_FILE))?;
+    let held = lock(&dir.join("daemon.lock"))?.is_none();
+    let child = if held {
+        None
+    } else {
+        launch(dir, runner, detached, staging)?
+    };
+    let until = Instant::now() + wait;
+    loop {
+        if let Ok(status) = live_status(dir) {
+            return Ok(Start::new(
+                if held {
+                    Outcome::AlreadyRunning
+                } else {
+                    Outcome::Ready
+                },
+                Some(status),
+                None,
+            ));
+        }
+        if let Some(rx) = &child
+            && let Ok(result) = rx.try_recv()
+        {
+            let exit = result?;
+            if !exit.success() || lock(&dir.join("daemon.lock"))?.is_some() {
+                return Err(io::Error::other(format!(
+                    "runner exited {exit} before heartbeat"
+                )));
+            }
+        }
+        if Instant::now() >= until {
+            if lock(&dir.join("daemon.lock"))?.is_some() {
+                return Err(io::Error::other("daemon did not take its lock"));
+            }
+            return Ok(Start::new(Outcome::PendingHeartbeat, None, None));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// Marker file `stop` writes into the state directory.
+pub(crate) const STOP_MARKER_FILE: &str = "stopped.json";
+
+/// What a foreground `--run` found about the `--stop` marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunGate {
+    /// No marker: run normally.
+    Clear,
+    /// A person at a terminal asked to run, so the old `--stop` marker was removed.
+    Resumed,
+    /// A supervisor or background run must keep honoring `--stop`; do not start.
+    BlockedByStopMarker,
+}
+
+/// Decides whether `--run` may start after `--stop`.
+///
+/// `interactive` means a person launched the run from a terminal, which is as explicit as
+/// `--start`, so the marker is cleared. Task Scheduler, systemd, launchd and the desktop
+/// app are not terminals and keep honoring the marker. A marker whose daemon still holds
+/// its lock is left alone: that daemon is still shutting down.
+pub fn gate_run_after_stop(dir: &Path, interactive: bool) -> io::Result<RunGate> {
+    let marker = dir.join(STOP_MARKER_FILE);
+    if !regular_exists_no_follow(&marker)? {
+        return Ok(RunGate::Clear);
+    }
+    if !interactive {
+        return Ok(RunGate::BlockedByStopMarker);
+    }
+    let _control = control(dir)?;
+    if lock(&dir.join("daemon.lock"))?.is_none() {
+        return Ok(RunGate::BlockedByStopMarker);
+    }
+    remove_if_present(&marker)?;
+    Ok(RunGate::Resumed)
+}
+
+/// The marker survives logon, reboot and duplicate starts. Only an explicit start, or a
+/// `--run` from a terminal, clears it.
+pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
+    let _control = control(dir)?;
+    atomic(
+        &dir.join(STOP_MARKER_FILE),
+        &serde_json::to_vec(&json!({"by":"fw-daemon --stop","written":chrono::Utc::now()}))?,
+        None,
+    )?;
+    let until = Instant::now() + wait;
+    while lock(&dir.join("daemon.lock"))?.is_none() {
+        if Instant::now() >= until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "stop requested; daemon still holds its lock",
+            ));
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    #[allow(unused_variables)]
+    if let Some(id) = registration(dir)? {
+        #[cfg(windows)]
+        checked(scheduler()?.args(["/Change", "/TN", &id, "/Disable"]))?;
+        #[cfg(target_os = "macos")]
+        launchd::stop(&id)?;
+        #[cfg(target_os = "linux")]
+        checked(command("systemctl").args([
+            "--user",
+            "disable",
+            "--now",
+            &format!("{id}.service"),
+        ]))?;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,311 +688,4 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
-}
-
-#[cfg(windows)]
-fn scheduler() -> Command {
-    command(
-        std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
-        )
-        .join("System32/schtasks.exe"),
-    )
-}
-
-#[cfg(any(target_os = "macos", test))]
-mod launchd;
-
-/// Explicit per-user registration. Registration does not start the service.
-pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = staging;
-    let _control = control(dir)?;
-    verify_dir_no_reparse(dir)?;
-    verify_file_no_reparse(runner)?;
-    let dir = dir.canonicalize()?;
-    let runner = runner.canonicalize()?;
-    let id = name(&dir)?;
-    #[cfg(windows)]
-    {
-        let whoami = std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").ok_or_else(|| invalid("missing SystemRoot"))?,
-        )
-        .join("System32/whoami.exe");
-        let output = command(whoami)
-            .args(["/user", "/fo", "csv", "/nh"])
-            .output()?;
-        let row = String::from_utf8_lossy(&output.stdout);
-        let sid = row
-            .trim()
-            .rsplit(',')
-            .next()
-            .unwrap_or("")
-            .trim_matches('"');
-        if !output.status.success() {
-            return Err(io::Error::other("cannot identify task owner"));
-        }
-        let xml = task_xml(&runner, &dir, sid)?;
-        let bytes: Vec<_> = std::iter::once(0xfeff)
-            .chain(xml.encode_utf16())
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let definition = dir.join("task.xml");
-        atomic(&definition, &bytes, None)?;
-        checked(scheduler().args(create_task_args(&id, &definition)))?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let unit = unit_text(&runner, &dir)?;
-        let definition = dir.join(format!("{id}.service"));
-        atomic(&definition, unit.as_bytes(), None)?;
-        checked(
-            command("systemctl")
-                .args(["--user", "enable"])
-                .arg(definition),
-        )?;
-        checked(command("systemctl").args(["--user", "daemon-reload"]))?;
-    }
-    #[cfg(target_os = "macos")]
-    launchd::install(&id, &runner, &dir, staging)?;
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (&runner, &id);
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "service registration is unavailable on this platform",
-        ));
-    }
-    #[allow(unreachable_code)]
-    atomic(
-        &dir.join("service.json"),
-        &serde_json::to_vec(&json!({"name":id}))?,
-        None,
-    )
-}
-
-#[cfg(windows)]
-mod windows_child;
-type ExitReceiver = std::sync::mpsc::Receiver<io::Result<ExitStatus>>;
-
-pub(crate) fn run_child_args(dir: &Path, staging: bool) -> Vec<std::ffi::OsString> {
-    let mut args = vec![
-        std::ffi::OsString::from(if cfg!(windows) {
-            "--background-run"
-        } else {
-            "--run"
-        }),
-        std::ffi::OsString::from("--state-dir"),
-        dir.as_os_str().to_os_string(),
-    ];
-    if staging {
-        args.push(std::ffi::OsString::from("--staging"));
-    }
-    args
-}
-
-fn launch(
-    dir: &Path,
-    runner: &Path,
-    detached: bool,
-    staging: bool,
-) -> io::Result<Option<ExitReceiver>> {
-    verify_dir_no_reparse(dir)?;
-    #[allow(unused_variables)]
-    if !detached && let Some(id) = registration(dir)? {
-        #[cfg(windows)]
-        {
-            checked(scheduler().args(["/Change", "/TN", &id, "/Enable"]))?;
-            checked(scheduler().args(["/Run", "/TN", &id]))?;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            verify_dir_no_reparse(dir)?;
-            checked(
-                command("systemctl")
-                    .args(["--user", "enable"])
-                    .arg(dir.canonicalize()?.join(format!("{id}.service"))),
-            )?;
-            checked(command("systemctl").args(["--user", "start", &format!("{id}.service")]))?;
-        }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        return Err(io::ErrorKind::Unsupported.into());
-        #[cfg(target_os = "macos")]
-        launchd::start(&id)?;
-        #[allow(unreachable_code)]
-        return Ok(None);
-    }
-    #[cfg(windows)]
-    let mut child = windows_child::spawn(runner, dir, staging)?;
-    #[cfg(unix)]
-    let mut child = {
-        use std::{os::unix::process::CommandExt, process::Stdio};
-        verify_file_no_reparse(runner)?;
-        command(runner)
-            .process_group(0)
-            .args(run_child_args(dir, staging))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?
-    };
-    let (send, recv) = std::sync::mpsc::sync_channel(1);
-    // A long-lived GUI must reap its detached children.
-    thread::spawn(move || {
-        let _ = send.send(child.wait());
-    });
-    Ok(Some(recv))
-}
-
-pub mod boot_readiness;
-
-/// Opt-in, read-only probe of boot/logout survival for the registered unit (Linux only; unknown
-/// elsewhere). `Ok(None)` means no registration. Independent of current runtime health.
-pub fn linux_boot_readiness(dir: &Path) -> io::Result<Option<boot_readiness::LinuxBootReadiness>> {
-    Ok(registration(dir)?.map(|id| boot_readiness::probe_live(&format!("{id}.service"))))
-}
-
-fn registration(dir: &Path) -> io::Result<Option<String>> {
-    verify_dir_no_reparse(dir)?;
-    let path = dir.join("service.json");
-    if !regular_exists_no_follow(&path)? {
-        return Ok(None);
-    }
-    let id = name(dir)?;
-    let receipt: Value = serde_json::from_slice(&crate::storage::read(&path, 1024)?)?;
-    if receipt["name"].as_str() != Some(&id) {
-        return Err(invalid(
-            "registration belongs to a different state directory",
-        ));
-    }
-    Ok(Some(id))
-}
-
-/// Shared by the JSON CLI and desktop service controls. A lock alone is pending.
-pub fn start(dir: &Path, runner: &Path, detached: bool, staging: bool, wait: Duration) -> Start {
-    match start_inner(dir, runner, detached, staging, wait) {
-        Ok(result) => result,
-        Err(e) => Start::failed(e),
-    }
-}
-fn start_inner(
-    dir: &Path,
-    runner: &Path,
-    detached: bool,
-    staging: bool,
-    wait: Duration,
-) -> io::Result<Start> {
-    let _control = control(dir)?;
-    remove_if_present(&dir.join(STOP_MARKER_FILE))?;
-    let held = lock(&dir.join("daemon.lock"))?.is_none();
-    let child = if held {
-        None
-    } else {
-        launch(dir, runner, detached, staging)?
-    };
-    let until = Instant::now() + wait;
-    loop {
-        if let Ok(status) = live_status(dir) {
-            return Ok(Start::new(
-                if held {
-                    Outcome::AlreadyRunning
-                } else {
-                    Outcome::Ready
-                },
-                Some(status),
-                None,
-            ));
-        }
-        if let Some(rx) = &child
-            && let Ok(result) = rx.try_recv()
-        {
-            let exit = result?;
-            if !exit.success() || lock(&dir.join("daemon.lock"))?.is_some() {
-                return Err(io::Error::other(format!(
-                    "runner exited {exit} before heartbeat"
-                )));
-            }
-        }
-        if Instant::now() >= until {
-            if lock(&dir.join("daemon.lock"))?.is_some() {
-                return Err(io::Error::other("daemon did not take its lock"));
-            }
-            return Ok(Start::new(Outcome::PendingHeartbeat, None, None));
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
-}
-
-/// Marker file `stop` writes into the state directory.
-const STOP_MARKER_FILE: &str = "stopped.json";
-
-/// What a foreground `--run` found about the `--stop` marker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunGate {
-    /// No marker: run normally.
-    Clear,
-    /// A person at a terminal asked to run, so the old `--stop` marker was removed.
-    Resumed,
-    /// A supervisor or background run must keep honoring `--stop`; do not start.
-    BlockedByStopMarker,
-}
-
-/// Decides whether `--run` may start after `--stop`.
-///
-/// `interactive` means a person launched the run from a terminal, which is as explicit as
-/// `--start`, so the marker is cleared. Task Scheduler, systemd, launchd and the desktop
-/// app are not terminals and keep honoring the marker. A marker whose daemon still holds
-/// its lock is left alone: that daemon is still shutting down.
-pub fn gate_run_after_stop(dir: &Path, interactive: bool) -> io::Result<RunGate> {
-    let marker = dir.join(STOP_MARKER_FILE);
-    if !regular_exists_no_follow(&marker)? {
-        return Ok(RunGate::Clear);
-    }
-    if !interactive {
-        return Ok(RunGate::BlockedByStopMarker);
-    }
-    let _control = control(dir)?;
-    if lock(&dir.join("daemon.lock"))?.is_none() {
-        return Ok(RunGate::BlockedByStopMarker);
-    }
-    remove_if_present(&marker)?;
-    Ok(RunGate::Resumed)
-}
-
-/// The marker survives logon, reboot and duplicate starts. Only an explicit start, or a
-/// `--run` from a terminal, clears it.
-pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
-    let _control = control(dir)?;
-    atomic(
-        &dir.join(STOP_MARKER_FILE),
-        &serde_json::to_vec(&json!({"by":"fw-daemon --stop","written":chrono::Utc::now()}))?,
-        None,
-    )?;
-    let until = Instant::now() + wait;
-    while lock(&dir.join("daemon.lock"))?.is_none() {
-        if Instant::now() >= until {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "stop requested; daemon still holds its lock",
-            ));
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    #[allow(unused_variables)]
-    if let Some(id) = registration(dir)? {
-        #[cfg(windows)]
-        checked(scheduler().args(["/Change", "/TN", &id, "/Disable"]))?;
-        #[cfg(target_os = "macos")]
-        launchd::stop(&id)?;
-        #[cfg(target_os = "linux")]
-        checked(command("systemctl").args([
-            "--user",
-            "disable",
-            "--now",
-            &format!("{id}.service"),
-        ]))?;
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    Ok(())
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::{AgentProvider, StubAgentRunner};
 use crate::web_host_routes::tests::StubPromptExecutor;
+#[path = "delegated_accounting_tests.rs"] mod delegated_accounting_tests;
 
 const THREAD: &str = "recorded-project";
 const EARLIER: &str = "Check the blue widget";

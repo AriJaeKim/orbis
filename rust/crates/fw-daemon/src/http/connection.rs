@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod admission;
+
 impl LoopbackServer {
     pub(super) fn serve_request(
         &self,
@@ -13,7 +15,7 @@ impl LoopbackServer {
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) {
         let dispatch_pool::Request {
-            mut stream, peer, secure, mut raw, conn_slot,
+            mut stream, peer, secure, mut raw, mut conn_slot,
         } = request;
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
@@ -41,7 +43,7 @@ impl LoopbackServer {
                 }
             };
             let start = head.body_start;
-            let until = Instant::now() + IO_DEADLINE;
+            let until = Instant::now() + body_read_deadline(length);
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let caller = pairing_routes::Caller {
                     root,
@@ -64,7 +66,7 @@ impl LoopbackServer {
                 }
             };
             let start = head.body_start;
-            let until = Instant::now() + IO_DEADLINE;
+            let until = Instant::now() + body_read_deadline(length);
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let source = match peer_source::resolve(&raw, &source, self.live_services.as_ref()) {
                     Ok(source) => source,
@@ -247,11 +249,7 @@ impl LoopbackServer {
         };
 
         if let Some(content_len) = need_body {
-            let body_until = Instant::now() + if content_len > MAX_BODY_BYTES {
-                LARGE_BODY_IO_DEADLINE
-            } else {
-                IO_DEADLINE
-            };
+            let body_until = Instant::now() + body_read_deadline(content_len);
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
                 .is_err()
             {
@@ -269,6 +267,22 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
+            let estop_store = self.estop_store(sessions);
+            if let Some(mut response) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
+                encode_api_json(&head, &mut response);
+                if is_head {
+                    response.body.clear();
+                }
+                write_response(&mut stream, response);
+                return;
+            }
+            match self.admit(&res, &head) {
+                Ok(permit) => conn_slot.1 = permit,
+                Err(response) => {
+                    write_response(&mut stream, response);
+                    return;
+                }
+            }
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -374,9 +388,11 @@ impl LoopbackServer {
                 let ad_hoc_owned = self.ad_hoc.clone();
                 let feature_requests_owned = self.feature_requests.clone();
                 let raw_owned = raw;
+                let gate = self.rw_options.as_ref().map(|rw| rw.restart.gate().clone());
                 if std::thread::Builder::new()
                     .name("fw-web-prompt".into())
                     .spawn(move || {
+                        if let Some(gate) = &gate { crate::runtime::interrupt::install(gate); }
                         let _conn_slot = conn_slot;
                         let _slot = slot;
                         let _shared_slot = shared_slot;
@@ -645,6 +661,7 @@ impl LoopbackServer {
                 return;
             }
             if (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))
+                || (res == Resource::BacklogLease && self.toggles.as_ref().is_some_and(crate::backlog::forwards))
                 || matches!(res, Resource::Delegate(id) if id.contains(':') && self.token.is_some() && sessions.is_some()) {
                 self.serve_peer_change(&mut stream, conn_slot, raw);
                 return;
@@ -719,6 +736,7 @@ impl LoopbackServer {
                     .flatten();
                 respond_preflighted(
                     res,
+                    estop_store,
                     &head,
                     self.rw_options.as_ref(),
                     snap,

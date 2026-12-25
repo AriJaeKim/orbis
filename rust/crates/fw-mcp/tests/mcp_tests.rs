@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_TOOL_COUNT: usize = 45;
+const DEFAULT_TOOL_COUNT: usize = 51;
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -429,6 +429,11 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
         ("message_send", false),
         ("message_poll", true),
         ("message_ack", false),
+        ("backlog_claim", false),
+        ("backlog_claim_next", false),
+        ("backlog_heartbeat", false),
+        ("backlog_release", false),
+        ("backlog_complete", false),
     ] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
@@ -880,6 +885,43 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
         malformed[0]["result"]["structuredContent"]["detail"],
         "out_of_range"
     );
+}
+
+#[test]
+fn test_team_gate_estop_holds_all_pools_until_clear() {
+    let tmp = TempDir::new("team_gate_estop");
+    write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 35.0);
+    fs::create_dir_all(tmp.path.join("daemon")).unwrap();
+    let check = |args: Value| {
+        fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap()
+            .payload
+    };
+    for marker in ["daemon/ESTOP", ".daemon.estop-latch"] {
+        let path = tmp.path.join(marker);
+        fs::write(&path, b"Orbis ESTOP\n").unwrap();
+        let result = check(json!({}));
+        assert_eq!(result["state"], "hold");
+        assert_eq!(result["reason"], "estop_active");
+        assert_eq!(result["admitted"], false);
+        let pools = result["pools"].as_array().unwrap();
+        assert!(!pools.is_empty());
+        for pool in pools {
+            assert_eq!(pool["state"], "hold");
+            assert_eq!(pool["reason"], "estop_active");
+            assert!(pool.get("step_down").is_none(), "{pool}");
+        }
+        let compact = check(json!({"compact": true}));
+        assert_eq!(compact["counts"]["step_down"], 0);
+        assert_eq!(compact["counts"]["hold"], compact["counts"]["total"]);
+        for pool in compact["pools"].as_array().unwrap() {
+            assert!(pool.get("step_down").is_none(), "{pool}");
+        }
+        fs::remove_file(path).unwrap();
+        // The fixture is over pace, so ESTOP above suppressed a real step-down.
+        assert_eq!(check(json!({"pool":"anthropic-workers"}))["state"], "step_down");
+        assert_eq!(check(json!({"pool":"local-workers"}))["state"], "open");
+    }
 }
 
 #[test]

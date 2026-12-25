@@ -210,7 +210,20 @@
     };
   }
 
+  // Counts the server could not read stay "unknown". They are never shown as 0.
+  function outageText(view) {
+    if (!view || typeof view !== "object") return "";
+    const count = value => Number.isInteger(value) && value >= 0 ? String(value) : "unknown";
+    const used = " · retries used: " + count(view.attempts_used) + " of " + count(view.max_attempts);
+    const next = Number.isFinite(view.next_attempt_at_ms) ? new Date(view.next_attempt_at_ms).toLocaleTimeString() : "unknown";
+    if (view.state === "waiting") return "Provider outage: waiting to retry at " + next + used;
+    if (view.state === "retrying") return "Provider outage: retrying now" + used;
+    if (view.state === "parked") return "Provider outage: automatic retries stopped" + used;
+    return "Provider outage: status unknown" + used;
+  }
+
   return {
+    outageText,
     DELEGATE_LIST_KEY,
     DELEGATE_RETRY_BASE_MS,
     DELEGATE_RETRY_MAX_MS,

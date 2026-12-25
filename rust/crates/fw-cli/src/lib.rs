@@ -20,6 +20,7 @@ mod hooks;
 mod hooks_doctor;
 mod token_efficiency;
 mod ops;
+mod backlog;
 pub mod json_strict;
 pub mod license;
 pub mod pace;
@@ -165,6 +166,7 @@ fn global_help() -> String {
            hooks        Install or preview client hook registrations\n\
            update       Inspect update state or verify an update\n\
            harness      Check native harness status or submit a prompt\n\
+           backlog      Claim, renew, release or complete a shared task lease\n\
            ops          Query or trigger daemon operational routes (cutover, dispatch, t3, local-llm, thread-output)\n\
            compact-output  Wrap a command or filter output with deterministic compaction\n\
            version     Print Fleet Watch version and runtime metadata\n\
@@ -198,7 +200,7 @@ fn run_version(args: &[String]) -> CliOutput {
             "version": PKG_VERSION,
             "runtime": "rust",
             "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
+            "arch": std::env::consts::ARCH, "architecture": fw_core::windows_host::architecture(),
         });
         let text = json_strict::to_pretty_sorted_json(&payload).unwrap_or_default();
         ok_out(text)
@@ -763,7 +765,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 pub fn run_args(args: &[String]) -> CliOutput {
     if args.is_empty() {
         return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, compact-output, version)",
+            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, backlog, compact-output, version)",
             false,
         );
     }
@@ -795,9 +797,10 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "hooks" => hooks::run(&args[1..]),
         "harness" => harness::run(&args[1..]),
         "ops" => ops::run(&args[1..]),
+        "backlog" => backlog::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, ops, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, ops, backlog, compact-output, version)"),
             has_json_flag(args),
         ),
     }
@@ -829,13 +832,15 @@ where
 }
 
 /// Like [`run_os_args`], but `watch` streams its frames to `out` as they are produced
-/// (the returned `CliOutput` then carries only help / argument errors).
+/// (the returned `CliOutput` then carries only help / argument errors), and `compact-output`
+/// in text wrap mode writes its `Raw log:` line to `out` before the command starts.
 pub fn run_os_args_streaming<I>(iter: I, out: &mut dyn std::io::Write) -> CliOutput
 where
     I: IntoIterator<Item = OsString>,
 {
     match utf8_args(iter) {
         Ok(args) if args.first().map(String::as_str) == Some("watch") => watch::run_streaming(&args[1..], out),
+        Ok(args) if args.first().map(String::as_str) == Some("compact-output") => compact_output::run_streaming(&args[1..], out),
         Ok(args) => run_args(&args),
         Err(o) => o,
     }

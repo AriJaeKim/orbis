@@ -2,6 +2,7 @@
 use crate::guards::{BRANCHES, COMMANDS, GuardCli, PATHS};
 use crate::{
     child_checkpoint, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject, surgical_read_guard,
+    write_security_scan,
 };
 use std::path::PathBuf;
 
@@ -77,7 +78,8 @@ pub fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<(
         | BRANCHES
         | COMMANDS
         | prompt_cache_guard::MODULE_NAME
-        | surgical_read_guard::MODULE_NAME => {
+        | surgical_read_guard::MODULE_NAME
+        | write_security_scan::MODULE_NAME => {
             if skill_dir.is_some() || quiet || wrap || compact {
                 return None;
             }

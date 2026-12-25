@@ -1,6 +1,8 @@
 //! HTTP session routes (extracted from `http.rs`).
 
 use super::*;
+use crate::host_label::{here, stamp};
+use crate::provider_outage::Owner;
 
 #[path = "child_links.rs"]
 mod child_links;
@@ -10,7 +12,10 @@ use child_links::{ThreadEntry, ThreadPage, child_links};
 mod context_policy_tests;
 #[cfg(test)]
 mod delegate_tests;
+#[cfg(test)]
+mod effort_tests;
 
+mod delegate_pages;
 mod thread_summary;
 mod bookmark;
 mod profile;
@@ -18,17 +23,10 @@ mod profile;
 #[cfg(test)]
 mod receipt_tests;
 
-// A failed lookup must neither hide the transcript nor claim the parent has no workers.
-fn attach_parent_delegates(
-    body: &mut Value,
-    svc: &SessionService,
-    id: &str,
-    field: &str,
-    limit: usize,
-) {
-    match svc.list_delegates_for_parent(id, limit) {
-        Ok(runs) => body[field] = json!(runs),
-        Err(_) => body[format!("{field}_unavailable")] = json!(true),
+/// Absent when nothing is waiting, or when outage recovery is off.
+fn attach_outage(body: &mut Value, svc: &SessionService, owner: Owner<'_>) {
+    if let Some(view) = svc.outages.as_ref().and_then(|outages| outages.view(owner, outages.now())) {
+        body["provider_outage"] = json!(view);
     }
 }
 
@@ -109,7 +107,7 @@ pub(super) fn respond_session(
                 return crate::http_guards::internal_error_response();
             };
             match store.import_handoff(title, messages, now) {
-                Ok(thread) => json_response(201, &json!({"schema_version": SCHEMA_VERSION, "thread": thread})),
+                Ok(thread) => json_response(201, &json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)})),
                 Err(err) => map_service_error(err.into()),
             }
         }
@@ -142,7 +140,7 @@ pub(super) fn respond_session(
                     }
                     json_response(
                         200,
-                        &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
+                        &json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)}),
                     )
                 }
                 Err(err) => map_service_error(err),
@@ -154,14 +152,15 @@ pub(super) fn respond_session(
                 Err(code) => return error(400, code),
             };
             if query.summary {
-                return thread_summary::respond(head, svc, &query, || child_links(live, svc));
+                return thread_summary::respond(head, svc, &query, |index| child_links(live, index));
             }
             let listed = svc.list_thread_page(query.project.as_deref(), query.archived, query.limit);
             match listed {
                 Ok(threads) => {
-                    let mut page: Vec<_> = threads.iter().map(ThreadEntry::Native).collect();
+                    let mut page: Vec<_> = threads.iter().map(|t| ThreadEntry::Native(here(t))).collect();
                     if query.project.is_none() && query.archived != Some(true) && query.limit.is_none() {
-                        page.extend(child_links(live, svc).into_iter().map(ThreadEntry::Child));
+                        let index = delegate_pages::index(svc);
+                        page.extend(child_links(live, index.as_deref()).into_iter().map(ThreadEntry::Child));
                     }
                     tagged_json(
                         head,
@@ -189,24 +188,13 @@ pub(super) fn respond_session(
             {
                 return error(400, "reserved_thread_id");
             }
-            let pending_title = input.title.is_none();
+            let new = input.into_parts();
             match svc.create_chat(
-                NewThread {
-                    id: input.id,
-                    title: input.title.unwrap_or_else(|| {
-                        crate::text_generation_prompts::placeholder_thread_title("Orbis", 0)
-                    }),
-                    provider: input.provider,
-                    model: input.model,
-                    project_id: input.project_id,
-                },
-                input.initial_message.as_deref(),
-                pending_title,
-                now,
+                new.thread, new.initial_message.as_deref(), new.pending_title, new.effort.as_deref(), now,
             ) {
                 Ok(thread) => json_response(
                     201,
-                    &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
+                    &json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)}),
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -223,7 +211,7 @@ pub(super) fn respond_session(
                 Ok(page) => json_etag_response(
                     &json!({
                         "schema_version": SCHEMA_VERSION,
-                        "thread": page.thread,
+                        "thread": here(page.thread),
                         "has_more": page.has_more,
                         "oldest_message_id": page.oldest_message_id,
                         "page_bytes": page.page_bytes,
@@ -244,7 +232,7 @@ pub(super) fn respond_session(
             };
             match paging {
                 Some(ThreadPageQuery {
-                    max_bytes, max_rows, cursor: encoded_cursor, preview, include_delegates,
+                    max_bytes, max_rows, cursor: encoded_cursor, preview, include_delegates, subthreads,
                 }) => {
                     let decoded_cursor = match encoded_cursor {
                         Some(encoded) => match decode_thread_page_cursor(id, &encoded) {
@@ -271,9 +259,10 @@ pub(super) fn respond_session(
                                     body["content_truncated"] = json!(truncated);
                                 }
                                 // Older clients still replace the tray on each cursor page.
-                                if !preview && include_delegates {
-                                    attach_parent_delegates(&mut body, svc, id, "delegates", 100);
+                                if include_delegates {
+                                    delegate_pages::attach_children(&mut body, svc, id, &subthreads);
                                 }
+                                attach_outage(&mut body, svc, Owner::Thread(id));
                                 json_etag_response(&body, head)
                             }
                             Err(response) => response,
@@ -293,8 +282,9 @@ pub(super) fn respond_session(
                 }
                 None => match svc.get_thread(id) {
                     Ok(thread) => {
-                        let mut body = json!({"schema_version": SCHEMA_VERSION, "thread": thread});
-                        attach_parent_delegates(&mut body, svc, id, "delegates", 100);
+                        let mut body = json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)});
+                        delegate_pages::attach_children(&mut body, svc, id, &SubthreadQuery::default());
+                        attach_outage(&mut body, svc, Owner::Thread(id));
                         json_etag_response(&body, head)
                     }
                     Err(e) => map_service_error(e),
@@ -346,6 +336,7 @@ pub(super) fn respond_session(
                                     .permission_ceiling
                                     .as_ref()
                                     .map(|ceiling| ceiling.permission_ceiling_user_selected),
+                                "effort": thread.effort,
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,
@@ -394,11 +385,21 @@ pub(super) fn respond_session(
                     || message.finish_reason.is_some()
                     || message.id.is_some()
                     || output.tool.trim().is_empty()
+                    || output
+                        .tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| !crate::threads::valid_tool_call_id(id))
                     || message.content.contains('\0')
                 {
                     return error(400, "invalid_tool_output");
                 }
                 let redact = crate::harness_api::redact_text;
+                let mut fields = json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
+                    "verdict":output.verdict.as_deref().map(redact),
+                    "stderr":output.stderr.as_deref().map(redact)});
+                if let Some(id) = &output.tool_call_id {
+                    fields["tool_call_id"] = json!(redact(id));
+                }
                 let store = svc.thread_store();
                 let Ok(store) = store.lock() else {
                     return error(500, "internal_error");
@@ -408,9 +409,7 @@ pub(super) fn respond_session(
                         id,
                         &output.project_id,
                         &redact(&message.content),
-                        json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
-                        "verdict":output.verdict.as_deref().map(redact),
-                        "stderr":output.stderr.as_deref().map(redact)}),
+                        fields,
                         now,
                     )
                     .map_err(ServiceError::from)
@@ -445,32 +444,13 @@ pub(super) fn respond_session(
                     &json!({
                         "schema_version": SCHEMA_VERSION,
                         "message": message,
-                        "thread": thread,
+                        "thread": here(thread),
                     }),
                 ),
                 Err(e) => map_service_error(e),
             }
         }
-        (Resource::Delegates, "GET" | "HEAD") => {
-            let limit = match delegate_list_limit(head.query) {
-                Ok(limit) => limit,
-                Err(code) => return error(400, code),
-            };
-            match svc.list_delegates(limit) {
-                Ok(delegates) => {
-                    let mut delegates: Vec<_> = delegates.into_iter().map(|d| json!(d)).collect();
-                    if let Some(b) = balancer.filter(|b| b.linked()) {
-                        b.extend_delegates(&mut delegates, limit);
-                    }
-                    tagged_json(
-                    head,
-                    serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
-                        .expect("serializable delegate list"),
-                    "private, no-cache",
-                )},
-                Err(e) => map_service_error(e),
-            }
-        }
+        (Resource::Delegates, "GET" | "HEAD") => delegate_pages::list(head, svc, balancer),
         (Resource::Delegates, "POST") => {
             let balance = BalanceContext { live, caller_run_id: head.fw_run_id, ..Default::default() };
             match place_delegate(head.body, svc, snap, toggles, auto_policy, balance, now) {
@@ -510,10 +490,15 @@ pub(super) fn respond_session(
                 return error(400, "invalid_id");
             }
             match svc.get_delegate(id) {
-                Ok(delegate) => json_response(
-                    200,
-                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegate": delegate})),
-                ),
+                Ok(delegate) => {
+                    let structured = svc.structured_output(&delegate);
+                    let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": here(delegate)});
+                    if let Some(view) = structured {
+                        body["structured_output"] = json!(view);
+                    }
+                    attach_outage(&mut body, svc, Owner::Delegate(id));
+                    json_response(200, &sanitize(&body))
+                }
                 Err(e) => map_service_error(e),
             }
         }
@@ -532,6 +517,7 @@ pub(super) fn respond_session(
             match svc.cancel_delegate(id, reason, now) {
                 Ok(delegate) => {
                     let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
+                    stamp(&mut body["delegate"]);
                     // Present while a lease owner has yet to honor the recorded request.
                     if let Some(intent) = svc.delegate_cancel_intent(&delegate.id) {
                         body["cancel_requested_at"] = json!(intent.cancel_requested_at);

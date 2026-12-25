@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { expect, it } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 const fsMod = "node:fs";
 const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8") as string;
+const html = dashboardHtml;
 const themeParityCss = (fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-a.css", "utf8") as string)
   + "\n" + (fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-b.css", "utf8") as string);
 const layer = themeParityCss.split("@layer ultra-clear {")[1];

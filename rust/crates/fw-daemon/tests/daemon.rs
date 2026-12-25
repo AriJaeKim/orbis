@@ -68,6 +68,10 @@ fn cli_code(dir: &Path, action: &str) -> (Option<i32>, Value) {
         .env_remove("ORBIS_WATCH_LAUNCHER")
         .args([action, "--json", "--state-dir"])
         .arg(dir);
+    if action == "--doctor" {
+        // Do not query the host's Tailscale.
+        cmd.env("PATH", "");
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let _ = tx.send(cmd.output());
@@ -138,8 +142,16 @@ fn cli_start_duplicate_status_stop_and_explicit_restart() {
     let (ok, status) = cli(&d.0, "--status");
     assert!(ok);
     assert_eq!(&status["status"]["pid"], pid);
+    let (_, doctor) = cli(&d.0, "--doctor");
+    assert_eq!(doctor["daemon"]["running"], true, "{doctor}");
+    let metrics = &doctor["report"]["metrics"];
+    assert!(metrics["daemon_rss_bytes"].as_u64().unwrap() > 0, "{doctor}");
+    assert_eq!(metrics["idle_cpu_pct"], "unknown", "{doctor}");
     assert!(cli(&d.0, "--stop").0);
     assert!(!cli(&d.0, "--status").0);
+    let (ok, doctor) = cli(&d.0, "--doctor");
+    assert!(!ok);
+    assert_eq!(doctor["report"]["metrics"]["daemon_rss_bytes"], "unknown", "{doctor}");
     let before = fs::read(d.0.join("status.json")).unwrap();
     assert!(cli(&d.0, "--run").0);
     assert_eq!(before, fs::read(d.0.join("status.json")).unwrap());

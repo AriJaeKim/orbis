@@ -147,6 +147,7 @@ fn make_test_schedule(
     store
         .create(
             CreateScheduleRequest {
+                monitor: None,
                 read_only: false, target_node: None,
                 route: Default::default(),
                 actions_mode: Default::default(),

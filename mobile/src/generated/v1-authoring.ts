@@ -1,0 +1,64 @@
+// GENERATED — DO NOT EDIT
+// Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
+  bind: (path: string, id: string, project?: boolean) => string) {
+  return {
+    async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
+      return request("GET", V1_ROUTES.getAgentRules); },
+    async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
+      return request("PUT", V1_ROUTES.putAgentRules); },
+    async getCores<T>(request: Request<"GET", typeof V1_ROUTES.getCores, T>) {
+      return request("GET", V1_ROUTES.getCores); },
+    async postCores<T>(request: Request<"POST", typeof V1_ROUTES.postCores, T>) {
+      return request("POST", V1_ROUTES.postCores); },
+    async getCoresTemplate<T>(request: Request<"GET", typeof V1_ROUTES.getCoresTemplate, T>) {
+      return request("GET", V1_ROUTES.getCoresTemplate); },
+    async postCoresVerify<T>(request: Request<"POST", typeof V1_ROUTES.postCoresVerify, T>) {
+      return request("POST", V1_ROUTES.postCoresVerify); },
+    async deleteCoresId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deleteCoresId, id)); },
+    async patchCoresId<T>(request: Request<"PATCH", string, T>, id: string) {
+      return request("PATCH", bind(V1_ROUTES.patchCoresId, id)); },
+    async postCoresIdDuplicate<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postCoresIdDuplicate, id)); },
+    async getCustomScripts<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScripts, T>) {
+      return request("GET", V1_ROUTES.getCustomScripts); },
+    async postCustomScripts<T>(request: Request<"POST", typeof V1_ROUTES.postCustomScripts, T>) {
+      return request("POST", V1_ROUTES.postCustomScripts); },
+    async getCustomScriptsConfig<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScriptsConfig, T>) {
+      return request("GET", V1_ROUTES.getCustomScriptsConfig); },
+    async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
+      return request("GET", V1_ROUTES.getFeatureRequests); },
+    async postFeatureRequests<T>(request: Request<"POST", typeof V1_ROUTES.postFeatureRequests, T>) {
+      return request("POST", V1_ROUTES.postFeatureRequests); },
+    async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
+      return request("GET", V1_ROUTES.getMemoryFiles); },
+    async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
+      return request("GET", V1_ROUTES.getProjects); },
+    async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
+      return request("GET", bind(V1_ROUTES.getProjectsProjectIdMemory, projectId, true)); },
+    async postProjectsProjectIdMemory<T>(request: Request<"POST", string, T>, projectId: string) {
+      return request("POST", bind(V1_ROUTES.postProjectsProjectIdMemory, projectId, true)); },
+    async deleteProjectsProjectIdMemoryId<T>(request: Request<"DELETE", string, T>, projectId: string, id: string) {
+      return request("DELETE", bind(bind(V1_ROUTES.deleteProjectsProjectIdMemoryId, projectId, true), id)); },
+    async patchProjectsProjectIdMemoryId<T>(request: Request<"PATCH", string, T>, projectId: string, id: string) {
+      return request("PATCH", bind(bind(V1_ROUTES.patchProjectsProjectIdMemoryId, projectId, true), id)); },
+    async postPrompt<T>(request: Request<"POST", typeof V1_ROUTES.postPrompt, T>) {
+      return request("POST", V1_ROUTES.postPrompt); },
+    async getPromptBudget<T>(request: Request<"GET", typeof V1_ROUTES.getPromptBudget, T>) {
+      return request("GET", V1_ROUTES.getPromptBudget); },
+    async getPromptHistory<T>(request: Request<"GET", typeof V1_ROUTES.getPromptHistory, T>) {
+      return request("GET", V1_ROUTES.getPromptHistory); },
+    async getPromptSteer<T>(request: Request<"GET", typeof V1_ROUTES.getPromptSteer, T>) {
+      return request("GET", V1_ROUTES.getPromptSteer); },
+    async postPromptSteer<T>(request: Request<"POST", typeof V1_ROUTES.postPromptSteer, T>) {
+      return request("POST", V1_ROUTES.postPromptSteer); },
+    async getPromptTrace<T>(request: Request<"GET", typeof V1_ROUTES.getPromptTrace, T>) {
+      return request("GET", V1_ROUTES.getPromptTrace); },
+    async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
+      return request("GET", V1_ROUTES.getSkills); },
+    async putSkills<T>(request: Request<"PUT", typeof V1_ROUTES.putSkills, T>) {
+      return request("PUT", V1_ROUTES.putSkills); },
+  };
+}

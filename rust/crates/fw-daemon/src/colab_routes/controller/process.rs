@@ -109,7 +109,7 @@ impl StdColabProcessRunner {
             ColabError::Unavailable("colab warm-server script unavailable or redirected".into())
         })?;
 
-        let mut cmd = Command::new(&spec.program);
+        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         cmd.args(&spec.args);
         match (spec.action, expected_daily_cap) {
             (ColabAction::Start, Some(cap)) if validate_local_daily_cu_cap(cap) => {
@@ -171,7 +171,7 @@ impl ColabProcessRunner for StdColabProcessRunner {
             (spec.action == ColabAction::Start).then_some(cap),
             home.as_deref(),
         )?;
-        let mut cmd = Command::new(&spec.program);
+        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         // Only the validated warm-server tools directory is added to isolated Python's imports.
         cmd.current_dir(
             Path::new(&spec.args[3])

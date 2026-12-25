@@ -56,12 +56,22 @@ describe("steerThread", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each([["steered", "steered"], ["queued", "queued"], [undefined, "queued"]])(
+    "reports delivered_mode %s as %s on both transports", async (delivered_mode, status) => {
+      fetchMock.mockResolvedValueOnce(Response.json({ ...reply, delivered_mode }));
+      await expect(send()).resolves.toEqual({ ...receipt, status });
+      tauri.isTauri.mockReturnValue(true);
+      tauri.invoke.mockResolvedValueOnce({ ...reply, delivered_mode });
+      await expect(send()).resolves.toEqual({ ...receipt, status });
+    });
+
   it.each([
     ["thread_idle", 409, "idle"], ["prompt_busy", 429, "busy"],
     ["steer_turn_mismatch", 409, "mismatch"], ["thread_prompt_already_running", 409, "busy"],
     ["duplicate_request_id", 409, "conflict"], ["client_request_id_conflict", 409, "conflict"],
     ["steer_queue_full", 429, "queue"], ["steer_queue_unavailable", 503, "queue"],
-    ["steer_store_unavailable", 503, "queue"], ["invalid_request_id", 400, "invalid_input"],
+    ["steer_store_unavailable", 503, "queue"], ["estop_active", 503, "stopped"],
+    ["estop_unavailable", 503, "stop_unknown"], ["invalid_request_id", 400, "invalid_input"],
     ["unknown_failure", 500, "delivery_unknown"], ["unknown_conflict", 409, "delivery_unknown"],
   ] as const)("classifies %s on both transports", async (daemonCode, status, code) => {
     const failure = { code, deliveryUnknown: code === "conflict" || code === "delivery_unknown" };
@@ -74,6 +84,12 @@ describe("steerThread", () => {
     expect(tauri.invoke).toHaveBeenCalledWith("daemon_steer_thread", { threadId, message, requestId, expectedRequestId });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(tauri.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not claim the emergency stop is on when its state is unknown", () => {
+    expect(new SteerError("stopped").message).toBe("Emergency stop is on. Message not sent.");
+    expect(new SteerError("stop_unknown").message)
+      .toBe("Orbis could not check the emergency stop. Message not sent.");
   });
 
   it("treats a lost reply as ambiguous without replaying the send or exposing raw errors", async () => {
@@ -89,7 +105,7 @@ describe("steerThread", () => {
   it("rejects unbound, invalid and next-turn receipts on either transport", async () => {
     for (const patch of [
       { ok: false }, { schema_version: 2 }, { delivery: "next_turn" }, { target_active: false },
-      { queued_count: 0 }, { queued_count: 1.5 }, { queued_count: 17 }, { steer: null },
+      { queued_count: 0 }, { delivered_mode: "started" }, { delivered_mode: 1 }, { queued_count: 1.5 }, { queued_count: 17 }, { steer: null },
       ...[{ target_id: "other" }, { requestId: "other" }, { requestId: undefined },
         { id: "other" }, { id: "steer_" }, { status: "injected" }].map(fields => ({ steer: { ...steer, ...fields } })),
     ]) {

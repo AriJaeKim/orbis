@@ -1,7 +1,10 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import { onboardingClient } from "./v1-onboarding";
-import { threadClient } from "./v1-threads";
+import { authoringClient } from "./v1-authoring";
+import { backlogClient } from "./v1-backlog";
+import { scheduleClient } from "./v1-schedules";
+import { threadClient, withQuery } from "./v1-threads";
 export type { V1Queries } from "./v1-threads";
 export const V1_ROUTES = Object.freeze({
   getAgentRules: "/v1/agent-rules",
@@ -17,15 +20,27 @@ export const V1_ROUTES = Object.freeze({
   postBacklog: "/v1/backlog",
   getBacklogBookmarks: "/v1/backlog/bookmarks",
   putBacklogBookmarks: "/v1/backlog/bookmarks",
+  postBacklogClaimNext: "/v1/backlog/claim-next",
+  postBacklogSplitSlice: "/v1/backlog/split-slice",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
+  postBacklogIdClaim: "/v1/backlog/{id}/claim",
   postBacklogIdClose: "/v1/backlog/{id}/close",
+  postBacklogIdComplete: "/v1/backlog/{id}/complete",
+  postBacklogIdHeartbeat: "/v1/backlog/{id}/heartbeat",
+  postBacklogIdRelease: "/v1/backlog/{id}/release",
   getCapabilities: "/v1/capabilities",
   postClarify: "/v1/clarify",
   getCoachLessons: "/v1/coach/lessons",
   postCoachTick: "/v1/coach/tick",
   getColabPacing: "/v1/colab/pacing",
   getColabStatus: "/v1/colab/status",
+  getCores: "/v1/cores",
+  postCores: "/v1/cores",
+  getCoresTemplate: "/v1/cores/template",
   postCoresVerify: "/v1/cores/verify",
+  deleteCoresId: "/v1/cores/{id}",
+  patchCoresId: "/v1/cores/{id}",
+  postCoresIdDuplicate: "/v1/cores/{id}/duplicate",
   getCustomScripts: "/v1/custom-scripts",
   postCustomScripts: "/v1/custom-scripts",
   getCustomScriptsConfig: "/v1/custom-scripts/config",
@@ -40,6 +55,9 @@ export const V1_ROUTES = Object.freeze({
   postDispatchEvaluate: "/v1/dispatch/evaluate",
   postDispatchT3: "/v1/dispatch/t3",
   getDoctor: "/v1/doctor",
+  deleteEstop: "/v1/estop",
+  getEstop: "/v1/estop",
+  postEstop: "/v1/estop",
   getEventsStream: "/v1/events/stream",
   getFeatureRequests: "/v1/feature-requests",
   postFeatureRequests: "/v1/feature-requests",
@@ -56,6 +74,8 @@ export const V1_ROUTES = Object.freeze({
   postHookTimers: "/v1/hook-timers",
   getHooksHealth: "/v1/hooks/health",
   postHooksRepair: "/v1/hooks/repair",
+  getHooksWriteScan: "/v1/hooks/write-scan",
+  putHooksWriteScan: "/v1/hooks/write-scan",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
@@ -81,6 +101,13 @@ export const V1_ROUTES = Object.freeze({
   getMemoryFiles: "/v1/memory-files",
   getMessages: "/v1/messages",
   postMessages: "/v1/messages",
+  getMessagesDeadTargets: "/v1/messages/dead-targets",
+  postMessagesDeadTargetsClear: "/v1/messages/dead-targets/clear",
+  getMessagesDeliveries: "/v1/messages/deliveries",
+  postMessagesDeliveriesIdDiscard: "/v1/messages/deliveries/{id}/discard",
+  postMessagesDeliveriesIdReplay: "/v1/messages/deliveries/{id}/replay",
+  getMessagesLoopGuard: "/v1/messages/loop-guard",
+  putMessagesLoopGuard: "/v1/messages/loop-guard",
   postMessagesIdAck: "/v1/messages/{id}/ack",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
@@ -89,6 +116,10 @@ export const V1_ROUTES = Object.freeze({
   postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
   getPacing: "/v1/pacing",
+  getPackRemovals: "/v1/pack-removals",
+  postPackRemovals: "/v1/pack-removals",
+  deletePackRemovalsId: "/v1/pack-removals/{id}",
+  putPacksIdWaivers: "/v1/packs/{id}/waivers",
   postPairingApprove: "/v1/pairing/approve",
   postPairingBegin: "/v1/pairing/begin",
   postPairingDisconnect: "/v1/pairing/disconnect",
@@ -102,6 +133,11 @@ export const V1_ROUTES = Object.freeze({
   deleteProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
   patchProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
   postPrompt: "/v1/prompt",
+  getPromptBudget: "/v1/prompt/budget",
+  getPromptHistory: "/v1/prompt/history",
+  getPromptSteer: "/v1/prompt/steer",
+  postPromptSteer: "/v1/prompt/steer",
+  getPromptTrace: "/v1/prompt/trace",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
   postProvidersPacingMode: "/v1/providers/pacing-mode",
@@ -136,12 +172,27 @@ export const V1_ROUTES = Object.freeze({
   postRuntimeRequestsIdConsume: "/v1/runtime-requests/{id}/consume",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
+  getSchedulesBlueprints: "/v1/schedules/blueprints",
+  postSchedulesBlueprints: "/v1/schedules/blueprints",
+  deleteSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
+  putSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
+  postSchedulesBlueprintsIdInstantiate: "/v1/schedules/blueprints/{id}/instantiate",
+  getSchedulesIncidents: "/v1/schedules/incidents",
+  patchSchedulesIncidentsId: "/v1/schedules/incidents/{id}",
+  deleteSchedulesId: "/v1/schedules/{id}",
+  getSchedulesId: "/v1/schedules/{id}",
+  patchSchedulesId: "/v1/schedules/{id}",
+  deleteSchedulesIdNotepad: "/v1/schedules/{id}/notepad",
+  getSchedulesIdNotepad: "/v1/schedules/{id}/notepad",
+  putSchedulesIdNotepad: "/v1/schedules/{id}/notepad",
   postSchedulesIdRun: "/v1/schedules/{id}/run",
+  getSchedulesIdRunsRunArtifact: "/v1/schedules/{id}/runs/{run}/artifact",
   getSecretsPending: "/v1/secrets/pending",
   postSecretsIdCancel: "/v1/secrets/{id}/cancel",
   postSecretsIdSubmit: "/v1/secrets/{id}/submit",
   getSkills: "/v1/skills",
   putSkills: "/v1/skills",
+  getSlotRefillPools: "/v1/slot-refill/pools",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
   getTailscaleStatus: "/v1/tailscale/status",
@@ -179,6 +230,9 @@ export const V1_ROUTES = Object.freeze({
   patchUiTheme: "/v1/ui/theme",
   postUpdaterCheck: "/v1/updater/check",
   postUpdaterRemove: "/v1/updater/remove",
+  postUpdaterRestartCancel: "/v1/updater/restart-cancel",
+  postUpdaterRestartForce: "/v1/updater/restart-force",
+  postUpdaterRestartWhenIdle: "/v1/updater/restart-when-idle",
   postUpdaterRestore: "/v1/updater/restore",
   getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
@@ -199,10 +253,9 @@ const bind = (path: string, id: string, project = false): string => {
 export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
-  async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
-    return request("GET", V1_ROUTES.getAgentRules); },
-  async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
-    return request("PUT", V1_ROUTES.putAgentRules); },
+  ...scheduleClient(V1_ROUTES, bind, withQuery),
+  ...authoringClient(V1_ROUTES, bind),
+  ...backlogClient(V1_ROUTES, bind),
   async getApprovals<T>(request: Request<"GET", typeof V1_ROUTES.getApprovals, T>) {
     return request("GET", V1_ROUTES.getApprovals); },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {
@@ -219,16 +272,12 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getAuthStatus); },
   async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
     return request("GET", V1_ROUTES.getBacklog); },
-  async postBacklog<T>(request: Request<"POST", typeof V1_ROUTES.postBacklog, T>) {
-    return request("POST", V1_ROUTES.postBacklog); },
   async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {
     return request("GET", V1_ROUTES.getBacklogBookmarks); },
   async putBacklogBookmarks<T>(request: Request<"PUT", typeof V1_ROUTES.putBacklogBookmarks, T>) {
     return request("PUT", V1_ROUTES.putBacklogBookmarks); },
-  async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
-    return request("GET", V1_ROUTES.getBacklogStatusSummary); },
-  async postBacklogIdClose<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
+  async postBacklogIdRelease<T>(request: Request<"POST", string, T>, id: string) {
+    return request("POST", bind(V1_ROUTES.postBacklogIdRelease, id)); },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
     return request("GET", V1_ROUTES.getCapabilities); },
   async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {
@@ -241,14 +290,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getColabPacing); },
   async getColabStatus<T>(request: Request<"GET", typeof V1_ROUTES.getColabStatus, T>) {
     return request("GET", V1_ROUTES.getColabStatus); },
-  async postCoresVerify<T>(request: Request<"POST", typeof V1_ROUTES.postCoresVerify, T>) {
-    return request("POST", V1_ROUTES.postCoresVerify); },
-  async getCustomScripts<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScripts, T>) {
-    return request("GET", V1_ROUTES.getCustomScripts); },
-  async postCustomScripts<T>(request: Request<"POST", typeof V1_ROUTES.postCustomScripts, T>) {
-    return request("POST", V1_ROUTES.postCustomScripts); },
-  async getCustomScriptsConfig<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScriptsConfig, T>) {
-    return request("GET", V1_ROUTES.getCustomScriptsConfig); },
   async getCutoverReadiness<T>(request: Request<"GET", typeof V1_ROUTES.getCutoverReadiness, T>) {
     return request("GET", V1_ROUTES.getCutoverReadiness); },
   async getDashboardSnapshot<T>(request: Request<"GET", typeof V1_ROUTES.getDashboardSnapshot, T>) {
@@ -271,10 +312,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postDispatchT3); },
   async getEventsStream<T>(request: Request<"GET", typeof V1_ROUTES.getEventsStream, T>) {
     return request("GET", V1_ROUTES.getEventsStream); },
-  async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
-    return request("GET", V1_ROUTES.getFeatureRequests); },
-  async postFeatureRequests<T>(request: Request<"POST", typeof V1_ROUTES.postFeatureRequests, T>) {
-    return request("POST", V1_ROUTES.postFeatureRequests); },
   async getFilePolicy<T>(request: Request<"GET", typeof V1_ROUTES.getFilePolicy, T>) {
     return request("GET", V1_ROUTES.getFilePolicy); },
   async postFilePolicy<T>(request: Request<"POST", typeof V1_ROUTES.postFilePolicy, T>) {
@@ -327,8 +364,6 @@ export const V1_CLIENT = Object.freeze({
     return request("DELETE", bind(V1_ROUTES.deleteMcpServersId, id)); },
   async patchMcpServersId<T>(request: Request<"PATCH", string, T>, id: string) {
     return request("PATCH", bind(V1_ROUTES.patchMcpServersId, id)); },
-  async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
-    return request("GET", V1_ROUTES.getMemoryFiles); },
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {
     return request("GET", V1_ROUTES.getModelsCatalog); },
   async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {
@@ -349,18 +384,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postPeers); },
   async postPeersPairingCode<T>(request: Request<"POST", typeof V1_ROUTES.postPeersPairingCode, T>) {
     return request("POST", V1_ROUTES.postPeersPairingCode); },
-  async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
-    return request("GET", V1_ROUTES.getProjects); },
-  async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
-    return request("GET", bind(V1_ROUTES.getProjectsProjectIdMemory, projectId, true)); },
-  async postProjectsProjectIdMemory<T>(request: Request<"POST", string, T>, projectId: string) {
-    return request("POST", bind(V1_ROUTES.postProjectsProjectIdMemory, projectId, true)); },
-  async deleteProjectsProjectIdMemoryId<T>(request: Request<"DELETE", string, T>, projectId: string, id: string) {
-    return request("DELETE", bind(bind(V1_ROUTES.deleteProjectsProjectIdMemoryId, projectId, true), id)); },
-  async patchProjectsProjectIdMemoryId<T>(request: Request<"PATCH", string, T>, projectId: string, id: string) {
-    return request("PATCH", bind(bind(V1_ROUTES.patchProjectsProjectIdMemoryId, projectId, true), id)); },
-  async postPrompt<T>(request: Request<"POST", typeof V1_ROUTES.postPrompt, T>) {
-    return request("POST", V1_ROUTES.postPrompt); },
   async getProviders<T>(request: Request<"GET", typeof V1_ROUTES.getProviders, T>) {
     return request("GET", V1_ROUTES.getProviders); },
   async getProvidersAuth<T>(request: Request<"GET", typeof V1_ROUTES.getProvidersAuth, T>) {
@@ -425,22 +448,14 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postRuntimeRequestsIdCancel, id)); },
   async postRuntimeRequestsIdConsume<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postRuntimeRequestsIdConsume, id)); },
-  async getSchedules<T>(request: Request<"GET", typeof V1_ROUTES.getSchedules, T>) {
-    return request("GET", V1_ROUTES.getSchedules); },
-  async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
-    return request("POST", V1_ROUTES.postSchedules); },
-  async postSchedulesIdRun<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postSchedulesIdRun, id)); },
   async getSecretsPending<T>(request: Request<"GET", typeof V1_ROUTES.getSecretsPending, T>) {
     return request("GET", V1_ROUTES.getSecretsPending); },
   async postSecretsIdCancel<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id)); },
   async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
-  async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
-    return request("GET", V1_ROUTES.getSkills); },
-  async putSkills<T>(request: Request<"PUT", typeof V1_ROUTES.putSkills, T>) {
-    return request("PUT", V1_ROUTES.putSkills); },
+  async getSlotRefillPools<T>(request: Request<"GET", typeof V1_ROUTES.getSlotRefillPools, T>) {
+    return request("GET", V1_ROUTES.getSlotRefillPools); },
   async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
     return request("GET", V1_ROUTES.getStandaloneCutover); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {
@@ -473,14 +488,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getUiTheme); },
   async patchUiTheme<T>(request: Request<"PATCH", typeof V1_ROUTES.patchUiTheme, T>) {
     return request("PATCH", V1_ROUTES.patchUiTheme); },
-  async postUpdaterCheck<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterCheck, T>) {
-    return request("POST", V1_ROUTES.postUpdaterCheck); },
-  async postUpdaterRemove<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRemove, T>) {
-    return request("POST", V1_ROUTES.postUpdaterRemove); },
-  async postUpdaterRestore<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestore, T>) {
-    return request("POST", V1_ROUTES.postUpdaterRestore); },
-  async getUpdaterStatus<T>(request: Request<"GET", typeof V1_ROUTES.getUpdaterStatus, T>) {
-    return request("GET", V1_ROUTES.getUpdaterStatus); },
   async getWakeInbox<T>(request: Request<"GET", typeof V1_ROUTES.getWakeInbox, T>) {
     return request("GET", V1_ROUTES.getWakeInbox); },
   async postWorktreesPrune<T>(request: Request<"POST", typeof V1_ROUTES.postWorktreesPrune, T>) {

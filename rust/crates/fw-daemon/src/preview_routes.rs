@@ -431,7 +431,7 @@ impl PreviewCaptureBackend for HeadlessBrowserBackend {
         }
 
         let args = build_headless_screenshot_args(url, width, height, &profile_dir, &output_png);
-        let mut command = Command::new(&browser.path);
+        let mut command = fw_core::child_env::command(&browser.path, fw_core::child_env::Child::Tool);
         command
             .args(&args)
             .stdin(Stdio::null())

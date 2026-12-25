@@ -33,7 +33,41 @@ impl std::fmt::Debug for OnnxGliClassClassifier {
 
 struct Model {
     tokenizer: Tokenizer,
-    session: Mutex<Session>,
+    scorer: Scorer,
+}
+
+/// Turns token IDs and their attention mask into one logit per label.
+enum Scorer {
+    Ort(Mutex<Session>),
+    /// Stands in for ONNX Runtime only, so tests run every other step.
+    #[cfg(test)]
+    Fixture(fn(&[u32]) -> Vec<f32>),
+}
+
+impl Scorer {
+    fn logits(&self, ids: &[u32], mask: &[u32]) -> Option<Vec<f32>> {
+        let session = match self {
+            Self::Ort(session) => session,
+            #[cfg(test)]
+            Self::Fixture(score) => return Some(score(ids)),
+        };
+        let tensor = |data: &[u32]| {
+            Tensor::from_array((
+                [1, data.len()],
+                data.iter().copied().map(i64::from).collect::<Vec<_>>(),
+            ))
+            .ok()
+        };
+        let mut session = session.lock().ok()?;
+        let outputs = session
+            .run(ort::inputs![
+                "input_ids" => tensor(ids)?,
+                "attention_mask" => tensor(mask)?
+            ])
+            .ok()?;
+        let (shape, logits) = outputs.get("logits")?.try_extract_tensor::<f32>().ok()?;
+        (**shape == [1, logits.len() as i64]).then(|| logits.to_vec())
+    }
 }
 
 // Check the original spelling before joining or probing anything. On Windows
@@ -186,7 +220,7 @@ impl Model {
             .ok()?;
         Some(Self {
             tokenizer,
-            session: Mutex::new(session),
+            scorer: Scorer::Ort(Mutex::new(session)),
         })
     }
 }
@@ -217,25 +251,11 @@ impl Backend for OnnxGliClassClassifier {
         {
             return None;
         }
-        let tensor = |data: &[u32]| {
-            Tensor::from_array((
-                [1, data.len()],
-                data.iter().copied().map(i64::from).collect::<Vec<_>>(),
-            ))
-            .ok()
-        };
-        let mut session = model.session.lock().ok()?;
-        let outputs = session
-            .run(ort::inputs![
-                "input_ids" => tensor(ids)?,
-                "attention_mask" => tensor(encoded.get_attention_mask())?
-            ])
-            .ok()?;
-        let (shape, logits) = outputs.get("logits")?.try_extract_tensor::<f32>().ok()?;
-        if **shape != [1, count as i64] {
+        let logits = model.scorer.logits(ids, encoded.get_attention_mask())?;
+        if logits.len() != count {
             return None;
         }
-        let (index, confidence) = best(logits)?;
+        let (index, confidence) = best(&logits)?;
         Some(Prediction {
             label: q.allowed_labels.get(index)?.clone(),
             confidence: Some(confidence),

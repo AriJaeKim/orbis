@@ -63,6 +63,17 @@ fn body(response: &Response) -> Value {
     serde_json::from_slice(&response.body).unwrap()
 }
 
+fn remove_subthread_fields(page: &mut Value) {
+    for field in [
+        "subthread_total",
+        "subthread_running",
+        "subthreads_has_more",
+        "subthreads_next_cursor",
+    ] {
+        assert!(page.as_object_mut().unwrap().remove(field).is_some(), "{field}");
+    }
+}
+
 #[test]
 fn unavailable_delegates_preserve_text_and_revalidate_on_recovery() {
     let root = TempDir::new("thread-delegates-unavailable");
@@ -72,7 +83,7 @@ fn unavailable_delegates_preserve_text_and_revalidate_on_recovery() {
     // A regular file in place of the directory reliably fails lookup even as admin.
     std::fs::remove_dir(dir).unwrap();
     std::fs::write(dir, b"unavailable").unwrap();
-    assert!(svc.list_delegates_for_parent("thr_parent", 100).is_err());
+    assert!(store.delegate_index().is_err());
 
     let preview = body(&get(&svc, "/v1/threads/thr_parent?preview=1", None));
     assert_eq!(preview["preview"], true);
@@ -115,6 +126,7 @@ fn unavailable_delegates_preserve_text_and_revalidate_on_recovery() {
         assert_eq!(get(&svc, path, recovered.header("ETag")).status, 304);
         // No error detail or other changes to the conversation envelope.
         expected.as_object_mut().unwrap().remove(field);
+        remove_subthread_fields(&mut expected);
         expected[flag] = json!(true);
         assert_eq!(unavailable, expected, "{path}");
     }
@@ -148,6 +160,7 @@ fn older_page_keeps_live_parent_delegates() {
     let path = format!("/v1/threads/thr_parent?include_delegates=0&max_bytes=4096&cursor={cursor}");
     let mut expected = page;
     expected.as_object_mut().unwrap().remove("delegates");
+    remove_subthread_fields(&mut expected);
     assert_eq!(body(&get(&svc, &path, None)), expected);
 }
 

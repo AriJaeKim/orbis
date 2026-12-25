@@ -3,6 +3,7 @@ import { useId, useMemo, useReducer, useRef, useState } from "react";
 import { useFollowUps } from "./useFollowUps";
 import { reconcileWorkbenchMessages } from "./reconcileWorkbenchMessages";
 import { isOrchestratorLockedAutomatic, type UiComplexityMode } from "../../releaseUx";
+import type { SendMode } from "../../midTurn";
 import type { LiveChatComposerViewProps } from "./LiveChatComposerPanel";
 import {
   clearThreadWithHandoff,
@@ -109,7 +110,7 @@ export function useLiveChatComposer({
     setPendingToolIds(new Set());
   }
 
-  function handleSend(files?: readonly File[]) {
+  function handleSend(files?: readonly File[], mode?: SendMode) {
     const prompt = state.draft.trim();
     if (!onSend || submitted.current === state || clearing.current || cancelling.current) return;
     if (!prompt && state.attachments.length === 0) return;
@@ -134,7 +135,7 @@ export function useLiveChatComposer({
           createdAt: retry ? createdAt : new Date().toISOString(), afterRecordedId: retry ? afterRecordedId : lastId ?? afterRecordedId });
         void start();
       },
-    }, !previous && !activeRun.current?.uploading ? activeRun.current?.clientRequestId : undefined)) return;
+    }, !previous && !activeRun.current?.uploading ? activeRun.current?.clientRequestId : undefined, mode)) return;
     submitted.current = state;
     dispatch({
       type: "SEND_PROMPT", waiting, restoringParent: followUps.restoringParent, clientRequestId, runId, userMessageId,

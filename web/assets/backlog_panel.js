@@ -157,6 +157,30 @@
     return details;
   }
 
+  // Main grants each lease. The deadline comes from Main, so this computer's clock can shift the estimate.
+  function leaseLeft(expires) {
+    const minutes = Math.floor((Date.parse(expires) - Date.now()) / 60000);
+    if (!Number.isFinite(minutes)) return "";
+    if (minutes < 1) return minutes < 0 ? " · lease expired" : " · less than 1 min left";
+    return " · " + (minutes < 60 ? "" : Math.floor(minutes / 60) + " h ") + minutes % 60 + " min left";
+  }
+
+  function lease(item) {
+    const box = element("div");
+    const release = button("Force Release", () => {
+      // Two clicks: another computer can claim the task while the first worker still runs.
+      if (release.textContent === "Force Release") {
+        release.textContent = "Confirm Force Release";
+        return;
+      }
+      return save(root + "/" + encodeURIComponent(item.id) + "/release", {force: true});
+    });
+    box.append(element("span", "Claimed by " + item.claim_owner_host
+      + (item.claim_worker_id ? " (" + item.claim_worker_id + ")" : "") + leaseLeft(item.claim_expires_at),
+    "backlog-pill is-tag"), release);
+    return box;
+  }
+
   function row(item) {
     const card = element("article");
     card.append(element("span", item.priority, "backlog-pill is-ahead"),
@@ -164,7 +188,8 @@
       element("div", item.repo + " · " + item.status),
       element("span", item.source || "Source unknown", "backlog-pill is-tag"));
     if (item.notes) card.append(element("p", item.notes.slice(0, 240)));
-    if (item.status === "blocked" || item.status === "todo") {
+    if (item.claim_owner_host) card.append(lease(item));
+    else if (item.status === "blocked" || item.status === "todo") {
       const blocked = item.status === "blocked";
       card.append(button(blocked ? "Unblock → todo" : "Approve → in progress", () =>
         save(root, {id: item.id, action: blocked ? "unblock" : "approve"})));

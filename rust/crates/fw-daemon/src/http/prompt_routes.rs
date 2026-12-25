@@ -96,8 +96,10 @@ impl PromptDelegation<'_> {
             ..Default::default()
         };
         let (response, event) = portable::place(&input, self.sessions, snap, toggles, policy, balance, now)?;
-        let payload: Value = serde_json::from_slice(&response.body).map_err(|_| error(503, "delegate_receipt_unavailable"))?;
-        serde_json::from_value(payload["delegate"].clone()).map(|worker| (worker, event)).map_err(|_| error(503, "delegate_receipt_unavailable"))
+        let mut payload: Value = serde_json::from_slice(&response.body).map_err(|_| error(503, "delegate_receipt_unavailable"))?;
+        // The computer label belongs to the reply, not to the saved run.
+        if let Some(run) = payload["delegate"].as_object_mut() { run.remove("host_name"); }
+        serde_json::from_value(payload["delegate"].take()).map(|worker| (worker, event)).map_err(|_| error(503, "delegate_receipt_unavailable"))
     }
 }
 
@@ -195,6 +197,7 @@ pub(super) fn respond(
         }
         Resource::PromptHistory => respond_prompt_history(head.query, web_host),
         Resource::PromptTrace => respond_prompt_trace(head.query, web_host),
+        Resource::PromptBudget => respond_prompt_budget(head.query, web_host, sessions),
         Resource::TurnEvents => respond_turn_events(head.query, web_host),
         Resource::TurnSettlement => respond_turn_settlement(head.query, web_host),
         Resource::PromptSteer => {
@@ -261,4 +264,34 @@ pub(crate) fn confirm_restore(
     if !committed {
         eprintln!("restore receipt unavailable");
     }
+}
+
+fn respond_prompt_budget(
+    query: Option<&str>,
+    web_host: Option<&WebHostConfig>,
+    sessions: Option<&SessionService>,
+) -> Response {
+    let thread_id = match query.filter(|q| !q.is_empty()) {
+        None => None,
+        Some(query) => match query.split_once('=') {
+            Some(("thread_id", id)) if !id.contains('&') && validate_id(id).is_ok() => Some(id),
+            Some(("thread_id", _)) => return error(400, "invalid_query_parameter"),
+            _ => return error(400, "unknown_query_parameter"),
+        },
+    };
+    let thread = match thread_id {
+        None => None,
+        Some(id) => {
+            let Some(sessions) = sessions else { return error(503, "threads_unavailable") };
+            let store = sessions.thread_store();
+            let found = store.lock().unwrap_or_else(|e| e.into_inner()).get_thread(id);
+            match found {
+                Ok(thread) => Some(thread),
+                Err(crate::threads::StoreError::NotFound(_)) => return error(404, "not_found"),
+                Err(_) => return error(503, "threads_unavailable"),
+            }
+        }
+    };
+    let store = web_host.and_then(|config| config.frozen_context.as_ref());
+    json_response(200, &crate::prompt_budget_report::budget(store, thread.as_ref()))
 }

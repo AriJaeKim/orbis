@@ -1,9 +1,7 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const fs = require("node:fs");
-const path = require("node:path");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const MODE_KEY = "fw_send_mode_v1";
 const QUEUE_KEY = "fw_followup_queue_v1";
 

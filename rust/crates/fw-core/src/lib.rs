@@ -1,8 +1,12 @@
 //! Shared Fleet Watch data contracts and verified local storage.
 pub mod arg_coercion;
+pub mod backoff;
 pub mod cache_warming;
 pub mod child_checkpoint;
+pub mod child_env;
+pub mod commit_pin;
 pub mod compact_log;
+pub mod config_sync;
 pub mod connectors;
 pub mod context_precedence;
 pub mod file_policy;
@@ -10,10 +14,13 @@ pub mod curated_memory;
 pub mod diagnostics;
 pub mod diff_helpers;
 pub mod direct_cli_runner;
+pub mod elastic_pools;
 pub mod family_adapter;
+pub mod gpu_memory;
 pub mod feedback_scrub;
 pub mod harness_adapter;
 pub mod headless_doctor;
+pub mod host_guards;
 pub mod jira_adf;
 pub mod json;
 #[cfg(feature = "signing")]
@@ -41,6 +48,7 @@ pub mod resource_scaling;
 pub mod routing_receipt;
 pub mod schedule_actions;
 pub mod scheduler;
+pub mod output_schema;
 pub mod schema_sanitizer;
 pub mod secret_references;
 pub mod secrets;
@@ -57,8 +65,10 @@ pub mod storage;
 #[cfg(feature = "signing")]
 pub mod tailnet_dispatch;
 pub mod thread_connectors;
+pub mod tool_sequence_repair;
 pub mod turn_meter;
 pub mod usage_merge;
 pub mod usage_pricing;
+pub mod windows_host;
 
 pub mod coach_sqlite;

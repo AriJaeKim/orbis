@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// How to deliver a prompt when its thread is already running a turn. When the thread
+/// is idle, both modes start a normal turn.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDeliveryMode {
+    /// Add the text to the running turn, or queue it when the agent cannot read it yet.
+    Steer,
+    /// Stop the running turn, then start a new one with this prompt.
+    Interrupt,
+}
+
 /// Raw JSON payload accepted by `POST /v1/prompt`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +56,10 @@ pub struct PromptRequest {
     pub prompt_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Create this thread and send the prompt to it. Excludes `thread_id`. A retry
+    /// with the same thread id, or the same request id, reuses the thread.
+    #[serde(default)]
+    pub(crate) create_thread: Option<crate::http::CreateThreadBody>,
     /// Dispatch using the stored thread's settings/history and save the turn there.
     #[serde(default)]
     pub record_in_thread: bool,
@@ -71,6 +86,8 @@ pub struct PromptRequest {
     pub delegate_mode: Option<String>,
     #[serde(default)]
     pub max_agents: Option<String>,
+    #[serde(default)]
+    pub delivery_mode: Option<PromptDeliveryMode>,
 }
 
 /// Permission a provider CLI gets when nobody can answer an approval prompt.
@@ -173,6 +190,8 @@ pub enum PromptError {
     Busy(String),
     Unavailable(String),
     Timeout(String),
+    /// The provider answered with an HTTP 5xx/529 or reported that it is overloaded.
+    ProviderOutage(String),
     Backend(String),
 }
 
@@ -185,6 +204,7 @@ impl fmt::Display for PromptError {
             | Self::Busy(msg)
             | Self::Unavailable(msg)
             | Self::Timeout(msg)
+            | Self::ProviderOutage(msg)
             | Self::Backend(msg) => f.write_str(msg),
         }
     }
@@ -224,6 +244,9 @@ pub(super) fn retry_trace_detail(err: &PromptError) -> String {
         }
         PromptError::Busy(_) => "busy: The provider is busy.".to_owned(),
         PromptError::Timeout(_) => "timeout: The provider timed out.".to_owned(),
+        PromptError::ProviderOutage(_) => {
+            "provider_outage: The provider is temporarily unavailable.".to_owned()
+        }
         _ => "error: The provider returned an error.".to_owned(),
     }
 }
@@ -233,7 +256,7 @@ impl PromptError {
         match self {
             Self::Unavailable(_) => true,
             Self::Busy(_) => is_auto,
-            Self::Timeout(_) => primary_is_cloud,
+            Self::Timeout(_) | Self::ProviderOutage(_) => primary_is_cloud,
             Self::Backend(reason) => {
                 primary_is_cloud
                     && BackendFailure::classify(reason).permits_cloud_to_loopback_retry()
@@ -436,6 +459,12 @@ pub trait PromptExecutor: Send + Sync {
     /// Only argv-based prompt transports need the CLI handoff preflight.
     fn uses_cli_arguments(&self, _request: &ResolvedPromptRequest, _task_routed: bool) -> bool {
         false
+    }
+
+    /// Byte budget for history formatted by `format_history_with_budget`. `None`
+    /// means the transport sends the request's own history messages.
+    fn history_limit(&self, request: &ResolvedPromptRequest, task_routed: bool) -> Option<usize> {
+        self.uses_cli_arguments(request, task_routed).then(|| cli_history_limit(&request.prompt))
     }
 
     /// Apply once before policy evaluation so retries use the same rule snapshot.

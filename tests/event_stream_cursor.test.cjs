@@ -134,7 +134,7 @@ test("W7 every sequenced event moves the cursor and an idle heartbeat does not",
   assert.equal(c.timers.length, 0);
   assert.equal(c.batches.length, 0);
   // The daemon owns the event list, so a new sequenced event must be added here too.
-  const sse = fs.readFileSync(path.join(__dirname, "../rust/crates/fw-daemon/src/sse.rs"), "utf8");
+  const sse = fs.readFileSync(path.join(__dirname, "../rust/crates/fw-daemon/src/sse/events.rs"), "utf8");
   const wire = [...sse.matchAll(/^\s+Self::\w+ \{ \.\. \} => "([a-z]+_[a-z_]+|heartbeat)",$/gm)].map(m => m[1]);
   assert.deepEqual([...new Set(wire)].sort(), [...names, "delegate_state_changed"].sort());
 });

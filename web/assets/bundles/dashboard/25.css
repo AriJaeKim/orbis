@@ -1,0 +1,556 @@
+  .fw-working-bubble {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 11px 14px;
+    margin: 6px 0;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+    color: var(--ink-2, #d4d4d8);
+    font-size: 13px;
+  }
+  .fw-work-spinner {
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    border: 2px solid rgba(236, 72, 153, 0.22);
+    border-top-color: var(--accent, #ec4899);
+    animation: fwSpinOrb 0.85s linear infinite;
+    flex-shrink: 0;
+  }
+  .fw-work-dots { display: inline-flex; gap: 4px; align-items: center; }
+  .fw-work-dots span {
+    width: 6px; height: 6px; border-radius: 999px; background: var(--accent, #ec4899);
+    animation: fwDotPulse 1.2s ease-in-out infinite;
+  }
+  .fw-work-dots span:nth-child(2) { animation-delay: 0.2s; }
+  .fw-work-dots span:nth-child(3) { animation-delay: 0.4s; }
+  .fw-work-trace {
+    background: linear-gradient(90deg, var(--ink-3) 0%, var(--ink) 50%, var(--ink-3) 100%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: fwShimmer 2.1s linear infinite;
+    font-weight: 500;
+  }
+  .fw-work-timer { margin-left: auto; font-size: 11px; color: var(--ink-3); }
+  /* Global Transparent / Ultra-Clear Surface Styles (Settings -> General) */
+  :root[data-fw-surface="transparent"] .list-row,
+  :root[data-fw-surface="transparent"] .switch-row,
+  :root[data-fw-surface="transparent"] .setting-group,
+  :root[data-fw-surface="transparent"] .fw-ti-node,
+  :root[data-fw-surface="transparent"] .fws-dialog,
+  :root[data-fw-surface="transparent"] .settings-sheet,
+  :root[data-fw-surface="transparent"] .bottom-nav,
+  :root[data-fw-surface="transparent"] .fw-ov-pill-bar,
+  :root[data-fw-surface="transparent"] .orch-compose-card,
+  :root[data-fw-surface="transparent"] #orchPageDialog .orch-compose-card,
+  :root[data-fw-surface="transparent"] #orchPageDialog .orch-page-head,
+  :root[data-fw-surface="transparent"] #orchPageDialog .orch-msg,
+  :root[data-fw-surface="transparent"] #orchPageDialog .orch-floating-pill,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .list-row,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .switch-row,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .setting-group,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ti-node,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fws-dialog,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .settings-sheet,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .bottom-nav,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ov-pill-bar,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-compose-card,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-compose-card,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-page-head,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-msg,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-floating-pill,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .fw-working-bubble,
+  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-t3-quick-bar {
+    background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 34%, transparent) !important;
+    border-color: var(--line-strong, rgba(255, 255, 255, 0.14)) !important;
+    backdrop-filter: blur(18px) saturate(130%) !important;
+    -webkit-backdrop-filter: blur(18px) saturate(130%) !important;
+  }
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .panel,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .card,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .list-row,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .switch-row,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .setting-group,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ti-node,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fws-dialog,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .settings-sheet,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .bottom-nav,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ov-pill-bar,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-compose-card,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-compose-card,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-page-head,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-msg,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-floating-pill,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .fw-working-bubble,
+  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-t3-quick-bar {
+    background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent) !important;
+    border-color: var(--line, rgba(255, 255, 255, 0.10)) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  }
+  .orch-t3-quick-bar {
+    padding: 0 2px;
+  }
+
+  .orch-t3-quick-bar > button { flex: none; }
+
+  .orch-starters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 2px 2px 4px;
+  }
+  .orch-starters[hidden] { display: none !important; }
+  .orch-starter-chip {
+    flex: none;
+    white-space: nowrap;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-raised);
+    color: var(--ink-2);
+    font: 500 11.5px/1.2 var(--font-sans);
+    cursor: pointer;
+    transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+  }
+  .orch-starter-chip:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent-line);
+    color: var(--ink);
+  }
+
+  .orch-compose-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 10px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 16px;
+    background: var(--bg-card);
+    box-shadow: var(--inset-top);
+  }
+  .orch-compose-card:focus-within {
+    border-color: var(--accent-line);
+    box-shadow: 0 0 0 1px var(--accent-soft), var(--inset-top);
+  }
+
+  .orch-compose-card textarea {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    max-height: 26dvh;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    font: 15px/1.38 var(--font-sans);
+    resize: none;
+    outline: none;
+  }
+
+  .orch-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: nowrap;
+    padding-top: 6px;
+    border-top: 1px solid var(--line);
+  }
+
+  .orch-toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    min-width: 0;
+    flex: 1 1 auto;
+    padding: 1px 0;
+  }
+  .orch-toolbar-left::-webkit-scrollbar { display: none; }
+  .orch-toolbar-left > button { flex: none; }
+
+  .orch-icon-btn {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-raised);
+    color: var(--ink-2);
+    font: 600 11.5px/1 var(--font-sans);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .orch-icon-btn:hover { background: var(--bg-hover); color: var(--ink); border-color: var(--accent-line); }
+  .orch-icon-btn[aria-pressed="true"],
+  .orch-icon-btn[aria-checked="true"],
+  .orch-icon-btn[aria-expanded="true"] {
+    border-color: var(--accent);
+    color: var(--ink);
+    background: var(--accent-soft);
+  }
+
+  .orch-target-pill {
+    max-width: 100%;
+    white-space: nowrap;
+  }
+  .orch-target-pill .orch-target-effort {
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-line);
+    color: var(--ink);
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .orch-button {
+    min-height: 32px;
+    padding: 5px 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: var(--bg-raised);
+    color: var(--ink);
+    font: 600 11.5px/1.2 var(--font-sans);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .orch-button:hover { background: var(--bg-hover); }
+  .orch-button:focus-visible, .orch-icon-btn:focus-visible, .orch-starter-chip:focus-visible,
+  .orch-delegate-sheet input:focus-visible, .orch-delegate-sheet select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .orch-button[hidden] { display: none; }
+
+  .orch-send {
+    flex: none;
+    min-height: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font: 700 12.5px/1 var(--font-sans);
+  }
+  .orch-send:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+  .orch-send:disabled { opacity: .45; cursor: default; }
+  .orch-send.is-stop,
+  .send-btn.is-stop {
+    background: rgba(239, 68, 68, 0.92);
+    border-color: rgba(248, 113, 113, 0.95);
+    color: #fff;
+    box-shadow: 0 0 10px rgba(239, 68, 68, 0.42);
+  }
+  .orch-send.is-stop:hover,
+  .send-btn.is-stop:hover {
+    background: rgba(220, 38, 38, 0.96);
+  }
+
+  .orch-delegate-sheet {
+    position: absolute;
+    inset: auto 0 0;
+    z-index: 5;
+    max-height: 100%;
+    overflow: auto;
+    padding: 14px 16px max(16px, env(safe-area-inset-bottom));
+    background: var(--bg-shell);
+    border: 1px solid var(--line-strong);
+    border-radius: 14px 14px 0 0;
+    box-shadow: 0 -6px 28px var(--backdrop);
+  }
+
+  .orch-delegate-sheet header, .orch-delegate-sheet label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .orch-delegate-sheet label { padding-top: 10px; }
+  .orch-delegate-sheet input, .orch-delegate-sheet select {
+    max-width: 9rem;
+    min-height: 36px;
+    background: var(--bg-raised);
+    color: var(--ink);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-md);
+    padding: 4px 6px;
+    font-size: 16px;
+  }
+
+  @media (width > 720px) {
+    #orchPageOverlay {
+      inset-inline-start: auto;
+      width: clamp(420px, 46vw, 760px);
+      border-inline-start: 1px solid var(--line-strong);
+    }
+    #orchPageOverlay::backdrop { background: rgb(0 0 0 / 24%); }
+    .orch-delegate-sheet { inset-inline-start: auto; width: min(100%, 340px); }
+  }
+
+  @media (width <= 720px) {
+    .composer-head.fw-has-orch-open.fw-has-orch-open #composerModeHint { display: none; }
+  }
+
+
+  /* Hide duplicate top Orbis mode bar on all viewports; inline #orb-style-select owns mode switching */
+  .orb-bezel .orb-mode-bar { display: none !important; }
+
+  /* ═══ FLEET INFRASTRUCTURE ON/OFF TOGGLES ═══ */
+  .fw-infra-ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+    margin-left: auto;
+  }
+  .fw-infra-ctl .fw-infra-switch { flex-shrink: 0; cursor: pointer; }
+  .fw-infra-off-pill {
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    line-height: 1.5;
+    color: var(--ink-2);
+    background: var(--bg-well);
+    border: 1px solid var(--line-strong);
+  }
+  .fw-infra-off-pill[hidden] { display: none; }
+  .list-row.fw-infra-off > :not(.fw-infra-ctl),
+  .machine-swipe-card.fw-infra-off .machine-min-head-left,
+  .machine-swipe-card.fw-infra-off .machine-swipe-track,
+  .machine-swipe-card.fw-infra-off .machine-swipe-bar {
+    opacity: 0.42;
+    filter: grayscale(0.7);
+    transition: opacity var(--t-fast), filter var(--t-fast);
+  }
+  .list-row.fw-infra-off,
+  .machine-swipe-card.fw-infra-off { border-style: dashed; }
+
+  /* ═══ OVERVIEW 2-COLUMN POLISH (desktop) ═══
+     Minimized cards collapse to their header bar; header controls never clip off the right edge. */
+  @media (min-width: 1024px) {
+    #tab-overview .overview-quota-pair { align-items: start; }
+    #tab-overview .overview-quota-pair > [data-overview-block] {
+      min-width: 0;
+      overflow: hidden;
+      overflow: clip;
+      overflow-clip-margin: 12px;
+    }
+    #tab-overview .overview-quota-pair > [data-overview-block].fw-has-min-panel.fw-has-min-panel {
+      align-self: start;
+      height: auto;
+    }
+    #tab-overview .overview-quota-pair > [data-overview-block] > .panel:is(.is-minimized, .fw-minimized),
+    #tab-overview .overview-quota-pair .fw-minimized {
+      flex: 0 0 auto;
+      height: auto;
+      min-height: 0;
+    }
+    #tab-overview .overview-quota-pair .panel-head {
+      flex-wrap: wrap;
+      column-gap: 8px;
+      row-gap: 6px;
+      min-width: 0;
+    }
+    #tab-overview .overview-quota-pair .panel-head > .panel-title {
+      min-width: 0;
+      flex: 1 1 0;
+      flex-wrap: wrap;
+      row-gap: 4px;
+    }
+    #tab-overview .overview-quota-pair .overview-providers-head-right {
+      flex: 0 0 auto;
+      margin-left: auto;
+      gap: 6px;
+      flex-wrap: nowrap;
+      max-width: 100%;
+    }
+  }
+
+/* === GEMINI-INSPIRED MAIN FULL CHAT + NO RESET LAYOUT IN CHAT === */
+#tab-overview > .fwx-reset-foot,
+#tab-overview > .fwx-grid-bar,
+#tab-overview #fwxGridReset {
+  display: none !important;
+}
+#tab-overview .fw-chats-shell {
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  min-height: calc(100dvh - 108px);
+  max-height: calc(100dvh - 108px);
+}
+#tab-overview .fw-chats-sidebar {
+  background: color-mix(in srgb, var(--bg-shell, #18191b) 90%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--line, rgba(255,255,255,0.08)) 75%, transparent);
+  border-radius: 18px 0 0 18px;
+  max-height: calc(100dvh - 108px);
+}
+#tab-overview .fw-chats-sb-head {
+  border-bottom: none;
+  padding: 14px 14px 8px;
+}
+#tab-overview .fw-chats-search-input {
+  border-radius: 999px;
+  padding: 8px 14px;
+  background: color-mix(in srgb, var(--bg-raised, #222326) 88%, transparent);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+#tab-overview .fw-chats-thread-item {
+  border-radius: 12px;
+  padding: 9px 12px;
+}
+#tab-overview .fw-chats-thread-item.is-active {
+  background: color-mix(in srgb, var(--accent, #8ab4f8) 16%, var(--bg-raised, #26282b));
+  border-color: transparent;
+}
+#tab-overview .fw-chats-main {
+  background: transparent;
+  min-height: calc(100dvh - 108px);
+  max-height: calc(100dvh - 108px);
+  position: relative;
+}
+#tab-overview .fw-chats-main.has-docked-orch > .fw-chats-header,
+#tab-overview .fw-chats-main.has-docked-orch > .fw-chats-stream,
+#tab-overview .fw-chats-main.has-docked-orch > .fw-chats-floating-wrap,
+#tab-overview .fw-chats-main.has-docked-orch > .fw-chats-composer-dock {
+  display: none !important;
+}
+#orchPage.is-docked-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  background: transparent;
+  position: relative;
+}
+#orchPage.is-docked-main .orch-top {
+  background: transparent !important;
+  border-bottom: none !important;
+  padding: 10px 18px 6px !important;
+  min-height: 46px;
+}
+#orchPage.is-docked-main #orchBack,
+#orchPage.is-docked-main #orchExpand {
+  display: none !important;
+}
+#orchPage.is-docked-main .orch-title-stack h2 {
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+}
+#orchPage.is-docked-main .orch-subtitle {
+  font-size: 11.5px;
+  opacity: 0.72;
+}
+#orchPage.is-docked-main .orch-stream-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+#orchPage.is-docked-main .orch-stream {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 20px 20px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  overflow-y: auto;
+}
+#orchPage.is-docked-main .orch-entry[data-kind="user"] {
+  align-self: flex-end;
+  max-width: min(82%, 620px);
+  background: color-mix(in srgb, var(--bg-raised, #282a2c) 92%, #ffffff 8%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 22px 22px 6px 22px;
+  padding: 12px 18px;
+}
+#orchPage.is-docked-main .orch-entry[data-kind="user"] > strong {
+  display: none;
+}
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) {
+  align-self: flex-start;
+  max-width: min(86%, 680px);
+  background: color-mix(in srgb, var(--bg-card, #1d1f24) 90%, #ffffff 4%);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  border-radius: 22px 22px 22px 6px;
+  padding: 12px 16px;
+}
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong,
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > .orch-entry-head > strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-bottom: 6px;
+}
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong::before,
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > .orch-entry-head > strong::before {
+  content: "";
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--gem-gradient, linear-gradient(135deg, var(--gem-accent, #4285f4), var(--violet, #9b72cb)));
+  box-shadow: inset 0 0 0 4px rgba(255, 255, 255, 0.24);
+  flex: none;
+}
+#orchPage.is-docked-main .orch-entry .fw-md {
+  font-size: 15px;
+  line-height: 1.68;
+}
+.fw-gemini-empty {
+  margin: auto 0;
+  padding: 36px 12px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+}
+.fw-gemini-hello {
+  font-size: clamp(28px, 4.5vw, 40px);
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  background: linear-gradient(95deg, var(--accent, var(--gem-accent)) 0%, var(--violet, var(--accent-2, var(--ink))) 52%, var(--orbit-accent, var(--ink)) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.fw-gemini-empty.is-suggest-hidden .fw-gemini-sub,
+.fw-gemini-empty.is-suggest-hidden .fw-gemini-chips {
+  display: none !important;
+}

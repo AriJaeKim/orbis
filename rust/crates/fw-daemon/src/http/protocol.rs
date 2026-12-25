@@ -66,10 +66,23 @@ pub const MAX_HEADERS: usize = 64;
 pub const MAX_SNAPSHOT_DEPTH: usize = 32;
 /// Hex characters of SHA-256 kept in an entity tag (128 bits).
 pub(super) const ETAG_HEX_LEN: usize = 32;
-/// Per-connection read and write deadline.
+/// Request head, TLS handshake and early rejection deadline.
 pub(super) const IO_DEADLINE: Duration = Duration::from_millis(500);
-/// Extended read deadline for multi-megabyte media attachment uploads (> MAX_BODY_BYTES).
-pub(super) const LARGE_BODY_IO_DEADLINE: Duration = Duration::from_secs(5);
+/// Shortest total time for a request body: many round trips on a relayed (DERP) phone link.
+/// Kept low because pairing and sign-in bodies arrive before authentication.
+pub(super) const BODY_READ_DEADLINE_MIN: Duration = Duration::from_secs(5);
+/// Longest total time for a request body, whatever its size.
+pub(super) const BODY_READ_DEADLINE_MAX: Duration = Duration::from_secs(15);
+/// Slowest link a larger body is given extra time for.
+pub(super) const BODY_MIN_BYTES_PER_S: u64 = 32 * 1024;
+/// Longest silence between two parts of a request body.
+pub(super) const BODY_IDLE_DEADLINE: Duration = Duration::from_secs(4);
+
+/// Total time allowed for reading a request body of `content_len` bytes.
+pub(super) fn body_read_deadline(content_len: usize) -> Duration {
+    let transfer = Duration::from_secs(content_len as u64 / BODY_MIN_BYTES_PER_S);
+    (BODY_READ_DEADLINE_MIN + transfer).min(BODY_READ_DEADLINE_MAX)
+}
 /// Extended write deadline for outbound HTTP responses (covers large SPA HTML/media payloads over
 /// high-latency cellular/DERP links such as Tailscale Serve on 5G).
 pub(super) const RESPONSE_WRITE_DEADLINE: Duration = Duration::from_secs(15);

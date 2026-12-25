@@ -7,10 +7,12 @@
 //! - Filter mode (`--stdin` or `--input PATH`): reads text from stdin or a file and emits
 //!   compacted output (or `--json` accounting) with exit code `0` (`1` on I/O error).
 
+#![forbid(unsafe_code)]
+
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fw_core::output_compactor::{
@@ -174,10 +176,25 @@ fn exit_code_from_status(status: ExitStatus) -> i32 {
 
 /// Execute `fleet-watch compact-output`.
 pub fn run(args: &[String]) -> CliOutput {
-    run_with_stdin(args, None)
+    run_with_io(args, None, None)
 }
 
+/// Like [`run`], but writes the text-mode `Raw log:` line to `out` before the child starts,
+/// so the log can be found while a long command is still running or if it is interrupted.
+pub fn run_streaming(args: &[String], out: &mut dyn Write) -> CliOutput {
+    run_with_io(args, None, Some(out))
+}
+
+#[cfg(test)]
 fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
+    run_with_io(args, stdin_override, None)
+}
+
+fn run_with_io(
+    args: &[String],
+    stdin_override: Option<&[u8]>,
+    out: Option<&mut dyn Write>,
+) -> CliOutput {
     let json_hint = has_json_flag(args);
     let mut as_json = false;
     let mut log_path: Option<PathBuf> = None;
@@ -308,7 +325,7 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
         if cmd_args.is_empty() {
             return invalid_args("missing command after --", json_hint);
         }
-        return run_wrap_mode(cmd_args, log_path.as_deref(), config, tail_lines, as_json);
+        return run_wrap_mode(cmd_args, log_path.as_deref(), config, tail_lines, as_json, out);
     }
     run_filter_mode(input_path.as_deref(), stdin_override, config, tail_lines, as_json)
 }
@@ -327,6 +344,7 @@ fn run_wrap_mode(
     config: CompactorConfig,
     tail_lines: Option<usize>,
     as_json: bool,
+    out: Option<&mut dyn Write>,
 ) -> CliOutput {
     let (stdout_file, abs_log) = match create_raw_log(log_path) {
         Ok(pair) => pair,
@@ -355,7 +373,34 @@ fn run_wrap_mode(
         }
     };
 
-    let mut cmd = Command::new(&cmd_args[0]);
+    let banner = format!("Raw log: {}\n", abs_log.display());
+    let announced = !as_json
+        && out.is_some_and(|w| {
+            w.write_all(banner.as_bytes())
+                .and_then(|()| w.flush())
+                .is_ok()
+        });
+    let mut result = run_child(
+        &cmd_args, stdout_file, stderr_file, &abs_log, config, tail_lines, as_json,
+    );
+    if announced {
+        if let Some(rest) = result.stdout.strip_prefix(&banner) {
+            result.stdout = rest.to_owned();
+        }
+    }
+    result
+}
+
+fn run_child(
+    cmd_args: &[String],
+    stdout_file: File,
+    stderr_file: File,
+    abs_log: &Path,
+    config: CompactorConfig,
+    tail_lines: Option<usize>,
+    as_json: bool,
+) -> CliOutput {
+    let mut cmd = fw_core::child_env::command(&cmd_args[0], fw_core::child_env::Child::UserCommand);
     cmd.args(&cmd_args[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
@@ -369,14 +414,14 @@ fn run_wrap_mode(
                 "spawn_failed",
                 &format!("cannot launch command (exit code: {EXIT_SPAWN_FAILED}): {err}"),
                 as_json,
-                Some(&abs_log),
+                Some(abs_log),
                 Some(EXIT_SPAWN_FAILED),
             );
         }
     };
     let child_code = exit_code_from_status(status);
 
-    let raw_bytes = match fs::read(&abs_log) {
+    let raw_bytes = match fs::read(abs_log) {
         Ok(b) => b,
         Err(err) => {
             let exit_code = if child_code == 0 {
@@ -389,7 +434,7 @@ fn run_wrap_mode(
                 "log_read_failed",
                 &format!("cannot summarize raw log (child exit code: {child_code}): {err}"),
                 as_json,
-                Some(&abs_log),
+                Some(abs_log),
                 Some(child_code),
             );
         }

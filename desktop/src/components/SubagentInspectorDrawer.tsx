@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { HostBadge } from "../HostBadge";
 import { formatCompactThreadLabel } from "../threadLabel";
 import { FLEET_ORCHESTRATOR_ID } from "./subagentTreeAdapter";
 import "./subagentInspectorDrawer.css";
@@ -18,6 +19,7 @@ export interface SubagentNode {
   status: SubagentStatus;
   model: string;
   provider?: string;
+  hostName?: string;
   effort?: string;
   canStop?: boolean;
   elapsedMs?: number;
@@ -37,6 +39,8 @@ export interface SubagentInspectorDrawerProps {
   onClose: () => void;
   onBack?: () => void;
   onStop?: (nodeId: string) => Promise<void> | void;
+  /** Extra detail for the selected agent, such as its messages. */
+  renderDetail?: (nodeId: string) => ReactNode;
   disableEscape?: boolean;
   maxDepth?: number;
   title?: string;
@@ -222,6 +226,7 @@ function TreeBranch({
         </span>
         <span className="fw-subagent-tree-meta">
           <span className="fw-mono-meta">{node.model}</span>
+          <HostBadge name={node.hostName} />
           <span className="fw-mono-meta fw-tabular">{formatElapsedMs(elapsedMs)}</span>
         </span>
       </button>
@@ -259,6 +264,7 @@ export function SubagentInspectorDrawer({
   onClose,
   onBack,
   onStop,
+  renderDetail,
   disableEscape = false,
   maxDepth = DEFAULT_MAX_DEPTH,
   title = "Agents",
@@ -400,6 +406,7 @@ export function SubagentInspectorDrawer({
                 <div className="fw-subagent-detail-meta-row">
                   <span className="fw-mono-meta">{selectedNode.status}</span>
                   <span className="fw-mono-meta">{agentMetadata(selectedNode).label}</span>
+                  <HostBadge name={selectedNode.hostName} />
                   <span className="fw-mono-meta fw-tabular">
                     {formatElapsedMs(selectedElapsedMs)}
                   </span>
@@ -420,6 +427,8 @@ export function SubagentInspectorDrawer({
                   <p className="fw-subagent-prose">{redactedSummary}</p>
                 </div>
               ) : null}
+
+              {renderDetail?.(selectedNode.id)}
 
               <div className="fw-subagent-block">
                 <h4 className="fw-subagent-section-label">Redacted Log Stream</h4>
@@ -454,6 +463,7 @@ export function SubagentInspectorDrawer({
                     <span className="fw-agent-meta">
                       <span className="fw-agent-provider" aria-hidden="true">{metadata.badge}</span>
                       <span className="fw-agent-metadata" id={`${descriptionId}-meta`} title={metadata.label}>{metadata.label}</span>
+                      <HostBadge name={node.hostName} />
                     </span>
                     {preview ? <span className="fw-agent-summary" id={`${descriptionId}-summary`}>{preview}</span> : null}
                   </button>

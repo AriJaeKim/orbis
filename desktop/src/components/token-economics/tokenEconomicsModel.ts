@@ -1328,8 +1328,26 @@ function unavailable(error: string, freshness: Freshness = "unknown"): TokenEcon
   };
 }
 
-function liveRows(list: unknown, nameKey: "label" | "model"): BreakdownRow[] {
+/** Daemon breakdown rows nest their counts under `totals` and name the provider by key. */
+function daemonRow(r: Record<string, unknown>, t: Record<string, unknown>, nameKey: "label" | "model", whole: number | null): BreakdownRow {
+  const provider = safeProvider(r.provider);
+  const tokens = num(t.processed_tokens);
+  const share = sharePct(tokens, whole);
+  const providerName = provider !== null && provider !== "other" ? PROVIDER_LABELS[provider] : safeLabel(r.provider);
+  return {
+    name: nameKey === "label" ? providerName : safeLabel(r.model),
+    provider,
+    processedTokens: tokens,
+    sharePct: share,
+    cacheHitPct: num(t.cache_hit_pct),
+    costUsd: num(t.total_cost_usd),
+    barPct: barOf(share),
+  };
+}
+
+function liveRows(list: unknown, nameKey: "label" | "model", whole: number | null): BreakdownRow[] {
   return listOf<unknown>(list).filter(isRecord).map((r) => {
+    if (isRecord(r.totals)) return daemonRow(r, r.totals, nameKey, whole);
     const share = num(r.share_pct);
     return {
       name: safeLabel(r[nameKey]),
@@ -1343,10 +1361,14 @@ function liveRows(list: unknown, nameKey: "label" | "model"): BreakdownRow[] {
   });
 }
 
-/** Metrics from a live totals block; null when `totals` is missing (the whole scope is Unknown). */
+/**
+ * Metrics from a live totals block, nested under `totals` or flat on the scope as
+ * the daemon sends it; null when neither exists (the whole scope is Unknown).
+ */
 function liveMetrics(src: unknown): EconomicsMetrics | null {
-  if (!isRecord(src) || !isRecord(src.totals)) return null;
-  const t = src.totals;
+  if (!isRecord(src)) return null;
+  const t = isRecord(src.totals) ? src.totals : "processed_tokens" in src ? src : null;
+  if (t === null) return null;
   const c = isRecord(src.cost_by_type) ? src.cost_by_type : {};
   const costs: Record<CostType, number | null> = {
     input: num(c.input),
@@ -1387,9 +1409,27 @@ function liveMetrics(src: unknown): EconomicsMetrics | null {
     reasoningTokens: num(t.reasoning_tokens),
     totalCostUsd: num(t.total_cost_usd),
     segments: segmentsOf(costs, sumAll(COST_TYPES.map((k) => costs[k]))),
-    providers: liveRows(src.by_provider, "label"),
-    models: liveRows(src.by_model, "model"),
+    providers: liveRows(src.by_provider, "label", processed),
+    models: liveRows(src.by_model, "model", processed),
   };
+}
+
+/** The daemon's top-level `by_range`; per-provider ranges come from each range's rows. */
+function daemonRollups(raw: unknown): TokenEconomicsRollups | null {
+  if (!isRecord(raw)) return null;
+  const rollups: TokenEconomicsRollups = { byRange: rangeRollups(raw, liveMetrics), byProvider: {} };
+  for (const range of RANGE_KEYS) {
+    const scope = raw[range];
+    if (!isRecord(scope)) continue;
+    for (const row of listOf<unknown>(scope.by_provider).filter(isRecord)) {
+      const provider = typeof row.provider === "string" ? strictProvider(row.provider) : null;
+      if (provider === null) continue;
+      const models = listOf<unknown>(scope.by_model).filter((m) => isRecord(m) && m.provider === row.provider);
+      const metrics = liveMetrics({ totals: row.totals, by_model: models });
+      if (metrics !== null) (rollups.byProvider[provider] ??= {})[range] = metrics;
+    }
+  }
+  return rollups;
 }
 
 /**
@@ -1421,7 +1461,9 @@ export function fromLivePayload(raw: unknown, nowMs?: number, staleAfterMs?: num
     windowLabel: since && until ? `${since} → ${until}` : LIVE_WINDOW_LABEL,
     known: m.processedTokens !== null && m.cacheSavingsUsd !== null && m.cacheHitPct !== null,
     histogramByRange: histogramsByRange(p.buckets_by_range),
-    rollups: "rollups" in p ? parseRollups(p.rollups, "by_range", "by_provider", liveMetrics) : null,
+    rollups: "rollups" in p
+      ? parseRollups(p.rollups, "by_range", "by_provider", liveMetrics)
+      : daemonRollups((root as { by_range?: unknown }).by_range),
   };
 }
 

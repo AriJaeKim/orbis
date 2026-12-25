@@ -56,7 +56,7 @@ impl Poller {
         self.refresh(epoch_now(), Instant::now(), || {
             let exe = executable(claude.as_deref())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Claude CLI unavailable"))?;
-            let mut command = Command::new(exe);
+            let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Claude);
             let quota = skill.as_deref().and_then(|dir| crate::t3_quota::T3QuotaConfig::load(dir).ok());
             let _home = crate::t3_provider::configure(&mut command, "claude", quota.as_ref())?;
             let dir = env::temp_dir().join(format!("fw-meter-probe-{}", storage::nonce()?));

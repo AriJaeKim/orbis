@@ -184,6 +184,10 @@ pub struct EngineSettings {
     pub parallel_streams: Option<std::num::NonZeroU32>,
     pub slot_refill: SlotRefill,
     pub limits: EngineLimits,
+    /// Gap between delegate launches on one provider route, in milliseconds. `0` is off.
+    /// Absent leaves the choice to `delegate_runner.prefix_stagger_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_stagger_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -195,6 +199,16 @@ pub struct EngineLimits {
 }
 
 impl EngineSettings {
+    /// Older clients resend the whole object without these lists. Only an explicit list changes one.
+    pub(super) fn keeping_lists(mut self, old: &Option<Self>) -> Self {
+        if let Some(old) = old.as_ref().map(|old| &old.slot_refill) {
+            let refill = &mut self.slot_refill;
+            refill.project_pools = refill.project_pools.take().or_else(|| old.project_pools.clone());
+            refill.host_guards = refill.host_guards.take().or_else(|| old.host_guards.clone());
+        }
+        self
+    }
+
     fn validate(&self) -> Result<(), ToggleError> {
         let counts = [
             self.parallel_streams,
@@ -203,6 +217,7 @@ impl EngineSettings {
             self.limits.max_backlog_items,
         ];
         if !self.slot_refill.valid()
+            || self.prefix_stagger_ms.is_some_and(|ms| u64::from(ms) > crate::runner::MAX_PREFIX_STAGGER_MS)
             || counts
                 .into_iter()
                 .flatten()
@@ -235,6 +250,9 @@ pub struct ToggleState {
     pub gate_queue_enabled: bool,
     #[serde(default)]
     pub token_cache_economics_enabled: bool,
+    /// Keep an `agy` process and resume its conversation between turns of a thread.
+    #[serde(default)]
+    pub agy_warm_sessions_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_dispatch_feature_requests: bool,
     #[serde(default = "default_true")]
@@ -300,6 +318,7 @@ impl Default for ToggleState {
             air_gap_mode: false,
             gate_queue_enabled: false,
             token_cache_economics_enabled: false,
+            agy_warm_sessions_enabled: false,
             auto_dispatch_feature_requests: true,
             oss_reuse_check: true,
             oss_reuse_licenses: crate::oss_reuse::defaults(),
@@ -475,6 +494,8 @@ pub struct TogglePatch {
     pub gate_queue_enabled: Option<bool>,
     #[serde(default)]
     pub token_cache_economics_enabled: Option<bool>,
+    #[serde(default)]
+    pub agy_warm_sessions_enabled: Option<bool>,
     #[serde(default)]
     pub auto_dispatch_feature_requests: Option<bool>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

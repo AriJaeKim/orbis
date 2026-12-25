@@ -128,6 +128,7 @@ fn computes_thread_and_backlog_counts_deterministically() {
             pr_number: None,
             head_sha: None,
             notes: None,
+            ..Default::default()
         })
         .unwrap();
     ledger
@@ -143,6 +144,7 @@ fn computes_thread_and_backlog_counts_deterministically() {
             pr_number: None,
             head_sha: None,
             notes: None,
+            ..Default::default()
         })
         .unwrap();
     drop(ledger);
@@ -264,6 +266,7 @@ fn locked_backlog_db_propagates_unavailable_then_recovers() {
             pr_number: None,
             head_sha: None,
             notes: None,
+            ..Default::default()
         })
         .unwrap();
     drop(ledger);

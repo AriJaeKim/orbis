@@ -155,6 +155,8 @@ pub(crate) struct Poll {
     held_resets: HeldResets,
     codex_at: Option<f64>,
     gemini_at: Option<f64>,
+    /// The last good Gemini result, shown through one transient failure.
+    gemini_ok: Option<Arc<Value>>,
 }
 
 impl Poll {
@@ -218,6 +220,7 @@ impl Poll {
             held_resets: HeldResets::default(),
             codex_at: None,
             gemini_at: None,
+            gemini_ok: None,
         }
     }
 
@@ -253,15 +256,24 @@ impl Poll {
             if let Some((at, result)) = &latest
                 && self.gemini_at != Some(*at)
             {
-                self.meter_view
-                    .record("gemini", *at, gemini::meter_entry(result, zone));
+                let entry = gemini::meter_entry(result, zone);
+                if entry["ok"] == true {
+                    self.gemini_ok = Some(result.clone());
+                }
+                self.meter_view.record("gemini", *at, entry);
                 self.gemini_at = Some(*at);
             }
-            let legacy = gemini::status_value(
-                latest.as_ref().map(|(_, result)| result.as_ref()),
-                now,
-                self.interval,
-            );
+            let last_error = self
+                .meter_view
+                .graced_error("gemini", zone, now, self.interval);
+            let shown = match &self.gemini_ok {
+                Some(good) if last_error.is_some() => Some(good.as_ref()),
+                _ => latest.as_ref().map(|(_, result)| result.as_ref()),
+            };
+            let mut legacy = gemini::status_value(shown, now, self.interval);
+            if let Some(error) = last_error {
+                legacy["last_error"] = error;
+            }
             fields.insert("gemini_meter".into(), legacy);
         }
 
@@ -527,6 +539,7 @@ mod tests {
             held_resets: HeldResets::default(),
             codex_at: None,
             gemini_at: None,
+            gemini_ok: None,
         };
         let s = poll.snapshot();
         assert!(s["weekly_pct"].is_null());
@@ -559,6 +572,25 @@ mod tests {
         assert_eq!(next["meters"]["claude"]["last_ok"]["five_hour"]["pct"], 0.0);
         assert_eq!(next["meters"]["codex"], rows["codex"]);
         assert_eq!(next["meters"]["gemini"], rows["gemini"]);
+
+        // One failed poll keeps both Gemini views; the next one shows the error in both.
+        let mut fail_once = || {
+            let failing = Worker::spawn("fw-fixture-gemini", Duration::from_secs(600), || {
+                json!({"reason": "cli_timeout"})
+            });
+            failing.wait_first(Duration::from_secs(2)).unwrap();
+            poll.gemini = Some(failing);
+            poll.snapshot()
+        };
+        let kept = fail_once();
+        for view in [&kept["meters"]["gemini"], &kept["gemini_meter"]] {
+            assert_eq!(view["ok"], true);
+            assert_eq!(view["primary"]["pct"], 12.0);
+            assert_eq!(view["last_error"]["error"], "cli_timeout");
+        }
+        let gone = fail_once();
+        assert_eq!(gone["meters"]["gemini"]["error"], "cli_timeout");
+        assert_eq!(gone["gemini_meter"], json!({"reason": "cli_timeout"}));
         fs::remove_dir_all(dir).unwrap();
     }
 }

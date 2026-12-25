@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const read = file => readFileSync(join(__dirname, "..", file), "utf8").replace(/\r\n/g, "\n");
-const html = read("web/index.html");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 const quickWins = read("web/assets/webview_quick_wins.js");
 const layout = read("web/assets/styles/wave9e-layout.css");
 const rules = require("../web/assets/agent_rules_editor.js");

@@ -15,6 +15,14 @@ pub struct HostCapacity {
     pub ram_used_pct: Option<f64>,
     #[serde(default = "default_ram_limit_pct")]
     pub ram_limit_pct: f64,
+    #[serde(default)]
+    pub cpu_used_pct: Option<f64>,
+    /// None skips the CPU check.
+    #[serde(default)]
+    pub cpu_limit_pct: Option<f64>,
+    /// With a limit, whether an unknown CPU reading blocks the host.
+    #[serde(default = "default_require_known_cpu")]
+    pub require_known_cpu: bool,
     /// Total physical RAM in the same units as work estimates.
     pub total_ram_mb: Option<u64>,
     pub active_jobs: Option<usize>,
@@ -27,6 +35,10 @@ pub struct HostCapacity {
 
 fn default_ram_limit_pct() -> f64 {
     DEFAULT_RAM_LIMIT_PCT
+}
+
+fn default_require_known_cpu() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +78,8 @@ pub enum HostRejection {
     Offline,
     UnknownRam,
     RamLimit,
+    UnknownCpu,
+    CpuLimit,
     UnknownJobCapacity,
     JobLimit,
     MissingCapability,
@@ -104,7 +118,19 @@ pub struct RefillPlan {
 }
 
 impl HostCapacity {
-    fn headroom(&self) -> HostHeadroom {
+    /// Whether the CPU limit stops new work. An unknown reading does
+    /// when `require_known_cpu` is set.
+    pub fn cpu_gated(&self) -> bool {
+        self.cpu_limit_pct.is_some_and(|limit| {
+            !(0.0..=100.0).contains(&limit)
+                || self
+                    .cpu_used_pct
+                    .map_or(self.require_known_cpu, |used| !(0.0..limit).contains(&used))
+        })
+    }
+
+    /// Free job slots, or the reason this host cannot take work.
+    pub fn headroom(&self) -> HostHeadroom {
         let ram = self.ram_used_pct.filter(|pct| (0.0..=100.0).contains(pct));
         let slots = self
             .active_jobs
@@ -116,6 +142,12 @@ impl HostCapacity {
             Some(HostRejection::UnknownRam)
         } else if ram.is_some_and(|used| used >= self.ram_limit_pct) {
             Some(HostRejection::RamLimit)
+        } else if self.cpu_gated() {
+            Some(if self.cpu_used_pct.is_some() {
+                HostRejection::CpuLimit
+            } else {
+                HostRejection::UnknownCpu
+            })
         } else {
             match slots {
                 None => Some(HostRejection::UnknownJobCapacity),
@@ -250,6 +282,9 @@ mod tests {
             label: id.into(),
             ram_used_pct: Some(ram),
             ram_limit_pct: DEFAULT_RAM_LIMIT_PCT,
+            cpu_used_pct: None,
+            cpu_limit_pct: None,
+            require_known_cpu: true,
             total_ram_mb: Some(10_000),
             active_jobs: Some(0),
             max_heavy_jobs: Some(2),
@@ -257,6 +292,21 @@ mod tests {
             supports_rust: true,
             supports_desktop: true,
             supports_python: true,
+        }
+    }
+
+    #[test]
+    fn unknown_cpu_blocks_a_host_only_when_required() {
+        let at = |cpu_used_pct, require_known_cpu| HostCapacity {
+            cpu_used_pct,
+            cpu_limit_pct: Some(85.0),
+            require_known_cpu,
+            ..host(LOCAL, 10.0)
+        };
+        assert_eq!(at(None, true).headroom().blocked_by, Some(HostRejection::UnknownCpu));
+        assert_eq!(at(None, false).headroom().blocked_by, None);
+        for bad in [85.0, f64::NAN] {
+            assert_eq!(at(Some(bad), false).headroom().blocked_by, Some(HostRejection::CpuLimit));
         }
     }
 
@@ -305,6 +355,27 @@ mod tests {
                 result.skipped_reasons[0].reason,
                 SkipReason::NoEligibleHost(BTreeMap::from([(LOCAL.into(), reason)]))
             );
+        }
+    }
+
+    #[test]
+    fn host_guard_cpu_limit_blocks_at_90_and_95_percent_and_when_unknown() {
+        for limit in [90.0, 95.0] {
+            for (cpu_used_pct, reason) in [
+                (Some(limit - 0.1), None),
+                (Some(limit), Some(HostRejection::CpuLimit)),
+                (Some(100.0), Some(HostRejection::CpuLimit)),
+                (Some(f64::NAN), Some(HostRejection::CpuLimit)),
+                (None, Some(HostRejection::UnknownCpu)),
+            ] {
+                let host = HostCapacity {
+                    cpu_used_pct,
+                    cpu_limit_pct: Some(limit),
+                    ..host(LOCAL, 40.0)
+                };
+                assert_eq!(host.headroom().blocked_by, reason, "{cpu_used_pct:?} of {limit}");
+                assert_eq!(host.cpu_gated(), reason.is_some());
+            }
         }
     }
 

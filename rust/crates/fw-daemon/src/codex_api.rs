@@ -3,7 +3,7 @@
 use crate::{
     http::{Response, error, json_response, parse_json_body_with_limit},
     provider_ingest::{
-        CustomProviderKind, EnvSecretLookup, SecretLookup, validate_api_key_env, validate_model_id,
+        CustomProviderKind, SecretLookup, validate_env_var_syntax, validate_model_id,
         validate_provider_base_url,
     },
     storage,
@@ -59,20 +59,35 @@ fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_BYTES && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn is_allowed_codex_api_key_env(name: &str) -> bool {
+    matches!(name, DEFAULT_ENV | OPENAI_ENV)
+        || ["CODEX_", "OPENAI_", "ORBIS_CODEX_"].iter().any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix("_API_KEY"))
+                .is_some_and(|label| !label.is_empty())
+        })
+}
+
+struct CodexEnvSecretLookup;
+
+impl SecretLookup for CodexEnvSecretLookup {
+    fn lookup(&self, env_name: &str) -> Option<String> {
+        if validate_env_var_syntax(env_name).is_err() || !is_allowed_codex_api_key_env(env_name) {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty() && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
+    }
+}
+
 impl Profile {
     fn validate(&mut self) -> Result<(), &'static str> {
         self.base_url =
             validate_provider_base_url(CustomProviderKind::OpenaiCompatible, &self.base_url)
                 .map_err(|_| "invalid_base_url")?;
-        validate_api_key_env(&self.api_key_env).map_err(|_| "invalid_api_key_env")?;
-        let name = self.api_key_env.as_str();
-        if !matches!(name, DEFAULT_ENV | OPENAI_ENV)
-            && !["CODEX_", "OPENAI_", "ORBIS_CODEX_"].iter().any(|prefix| {
-                name.strip_prefix(prefix)
-                    .and_then(|s| s.strip_suffix("_API_KEY"))
-                    .is_some_and(|label| !label.is_empty())
-            })
-        {
+        validate_env_var_syntax(&self.api_key_env).map_err(|_| "invalid_api_key_env")?;
+        if !is_allowed_codex_api_key_env(&self.api_key_env) {
             return Err("expected_api_key_variable");
         }
         if let Some(model) = &self.model {
@@ -157,7 +172,7 @@ impl Profile {
         if !self.enabled {
             return Err("codex_api_disabled");
         }
-        let key = self.key(&EnvSecretLookup).ok_or("codex_api_key_missing")?;
+        let key = self.key(&CodexEnvSecretLookup).ok_or("codex_api_key_missing")?;
         // Only canonical, single-component profile IDs may become directory names.
         if codex_api_id(id) != Some(id) {
             return Err("invalid_profile");
@@ -235,7 +250,7 @@ pub(crate) fn views(dir: &Path) -> io::Result<BTreeMap<String, Value>> {
     Ok(load(dir)?
         .into_iter()
         .map(|(id, p)| {
-            let view = p.view(&id, installed, &EnvSecretLookup);
+            let view = p.view(&id, installed, &CodexEnvSecretLookup);
             (id, view)
         })
         .collect())

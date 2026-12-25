@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const KIB_BYTES: usize = 1024;
@@ -189,7 +189,7 @@ impl TailscaleStatus {
 }
 
 fn run_tailscale_command(args: &[&str], thread_name: &str) -> Result<Vec<u8>, TailscaleProbeError> {
-    let mut cmd = Command::new("tailscale");
+    let mut cmd = fw_core::child_env::command("tailscale", fw_core::child_env::Child::Tool);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

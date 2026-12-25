@@ -9,7 +9,7 @@ const { JSDOM } = require("node:module").createRequire(require.resolve("../deskt
 
 const ROOT = path.join(__dirname, "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
-const html = read("web/index.html").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 const embeddedRs = read("rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_assets.rs");
 const sections = require("../web/assets/settings_sections.js");
 const remote = require("../web/assets/remote_access_status.js");

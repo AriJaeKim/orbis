@@ -20,6 +20,7 @@ fn session() -> Session {
         prompt: "prompt_1".into(),
         thread: Some("thread_1".into()),
         queue: Arc::new(PromptSteerQueue::new()),
+        recorded: String::new(),
         accepted_steer: Arc::default(),
     }
 }
@@ -132,7 +133,7 @@ fn failed_steered_turn_does_not_replay_the_original_prompt() {
     let req = request();
     let now = Utc::now();
     let cfg = WebHostConfig::new();
-    let scope = Scope::enter(Some(&cfg), None, req.prompt_id.clone());
+    let scope = Scope::enter(Some(&cfg), None, req.prompt_id.clone(), &req.prompt);
     let context = AutoFallbackContext {
         restore: None,
         status: json!({}),
@@ -145,6 +146,7 @@ fn failed_steered_turn_does_not_replay_the_original_prompt() {
         requested_model: None,
         task_rule: None,
         toggles: None,
+        thread_effort: None,
         now,
     };
     let failure = dispatch_auto(

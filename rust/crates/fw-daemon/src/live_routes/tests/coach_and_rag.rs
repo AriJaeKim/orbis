@@ -25,7 +25,12 @@ impl RagSqliteProbeRunner for StubRagProbe {
 fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     let dir = crate::storage::tests::temp_root("fw-live-rag-stats");
     let db = dir.join("symbols.sqlite3");
-    std::fs::write(&db, b"sqlite-placeholder-bytes").unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE files(repo TEXT, file TEXT, language TEXT);")
+            .unwrap();
+    }
+    let db_len = std::fs::metadata(&db).unwrap().len();
 
     let stub = StubRagProbe(Some(RagSqliteStats {
         files_indexed: Some(42),
@@ -76,7 +81,7 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     assert_eq!(resp.status, 200);
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(body["rag"]["healthy"], true);
-    assert_eq!(body["rag"]["on_disk_bytes"], 24);
+    assert_eq!(body["rag"]["on_disk_bytes"], db_len);
     assert_eq!(body["rag"]["files_indexed"], 42);
     assert_eq!(body["rag"]["chunks"], 310);
     assert_eq!(body["rag"]["vectors"], 128);
@@ -84,8 +89,10 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     assert_eq!(body["rag"]["sources"][0]["name"], "fleet-watch");
 
     // When NativeSqliteRagProber runs on a non-SQLite file, it fails closed without panicking.
-    assert!(NativeSqliteRagProber.probe_sqlite(&db).is_none());
-    assert!(PythonSqliteRagProber.probe_sqlite(&db).is_none());
+    let bad_db = dir.join("not_sqlite.sqlite3");
+    std::fs::write(&bad_db, b"sqlite-placeholder-bytes").unwrap();
+    assert!(NativeSqliteRagProber.probe_sqlite(&bad_db).is_none());
+    assert!(PythonSqliteRagProber.probe_sqlite(&bad_db).is_none());
 
     // Real SQLite database via native in-process rusqlite read-only probe returns accurate counts.
     let real_db = dir.join("real_symbols.sqlite3");
@@ -112,6 +119,7 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
         vec![json!({"name": "fw", "files": 2, "chunks": 3})]
     );
 
+    crate::rag_sqlite::reader::release_fixture(&db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -488,72 +496,7 @@ fn live_route_includes_33_plus_live_lessons_without_truncation() {
     let _ = std::fs::remove_dir_all(&fw_dir);
 }
 
-#[test]
-fn rag_rebuild_authenticates_and_replaces_only_search_rows() {
-    const URL: &str = "/v1/rag/rebuild";
-    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
-    let root = crate::storage::tests::temp_root("rag-rebuild");
-    let path = root.join("symbols.sqlite3");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TABLE symbols(id INTEGER PRIMARY KEY,name_words,alias_words,signature,decorators,doc_summary,file);
-        INSERT INTO symbols VALUES(42,'needle','alias','fn','attr','summary','example.rs');
-        CREATE VIRTUAL TABLE symbols_fts USING fts5(name,signature,doc_summary,path);
-        INSERT INTO symbols_fts(name) VALUES('obsolete');").unwrap();
-    let services = LiveServices::new().with_rag(Arc::new(LocalRagBackend::new(&path)));
-    let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot {
-        status: &status,
-        providers: &providers,
-    };
-    let token = BearerToken::new(TOKEN).unwrap();
-    let route = |raw: Vec<u8>| {
-        route_with_live_services(&raw, &snap, Some(&services), Some(&token), Utc::now())
-    };
-    assert_eq!(route(http_post(URL, b"{}", "")).status, 401);
-    assert_eq!(
-        route(http_post(URL, br#"{"path":"other"}"#, &auth_hdr())).status,
-        400
-    );
-    let status = || {
-        let resp = route(http_get("/v1/rag/rebuild", &auth_hdr()));
-        assert_eq!(resp.status, 200);
-        serde_json::from_slice::<Value>(&resp.body).unwrap()
-    };
-    assert_eq!(status()["state"], "idle");
-    let run = || {
-        let resp = route(http_post(URL, b"{}", &auth_hdr()));
-        assert_eq!(resp.status, 200);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&resp.body).unwrap()["state"],
-            "running"
-        );
-        let start = Instant::now();
-        loop {
-            let current = status();
-            if current["state"] != "running" {
-                break current;
-            }
-            assert!(start.elapsed() < TEST_TIMEOUT);
-            std::thread::sleep(POLL_INTERVAL);
-        }
-    };
-    let result = run();
-    assert_eq!(result["state"], "complete", "{result}");
-    assert_eq!(result["symbols"], 1);
-    let hits = || {
-        db.query_row(
-            "SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH 'alias'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap()
-    };
-    assert_eq!(hits(), 42);
-    db.execute("DELETE FROM symbols", []).unwrap();
-    assert_eq!(run()["error"], "empty_symbol_inventory");
-    assert_eq!(hits(), 42, "failed rebuild rolls back");
-}
+mod rebuild;
 
 #[test]
 fn rag_collections_authenticates_and_persists_project_settings() {

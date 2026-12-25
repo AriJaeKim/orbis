@@ -117,7 +117,7 @@ impl ScheduleStore {
         &self,
         owned: &BTreeSet<&String>,
     ) -> Result<(bool, Vec<RecoveredOrphan>), ScheduleError> {
-        let Some(dir) = self.path.as_deref().and_then(Path::parent) else {
+        let Some(dir) = self.state_dir() else {
             return Ok((false, Vec::new()));
         };
         let mut candidates = Vec::new();

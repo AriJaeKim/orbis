@@ -35,12 +35,15 @@ export type BacklogCounts = {
 };
 export type BacklogEntry = {
   branch?: string | null;
+  file_scope?: Array<string>;
   head_sha?: string | null;
   notes?: string | null;
   owner?: string | null;
+  parent_id?: string | null;
   pr_number?: number | null;
   priority?: string | null;
   repo: string;
+  slice_id?: string | null;
   source?: string | null;
   status?: string | null;
   title: string;
@@ -48,14 +51,21 @@ export type BacklogEntry = {
 };
 export type BacklogItem = {
   branch?: string | null;
+  claim_expires_at?: string | null;
+  claim_owner_host?: string | null;
+  claim_pr_url?: string | null;
+  claim_worker_id?: string | null;
   created_at: string;
+  file_scope?: Array<string>;
   head_sha?: string | null;
   id: string;
   notes?: string | null;
   owner?: string | null;
+  parent_id?: string | null;
   pr_number?: number | null;
   priority?: string | null;
   repo: string;
+  slice_id?: string | null;
   source?: string | null;
   status?: string | null;
   terminal_receipt_json?: unknown;
@@ -94,32 +104,6 @@ export type CloseBacklogRequest = {
   status: CloseStatus;
 };
 export type CloseStatus = "done" | "dropped";
-export type CreateScheduleRequest = {
-  actions_mode?: ActionsMode;
-  auto_retire?: boolean;
-  backlog_repo?: string | null;
-  cadence: ScheduleCadence;
-  category?: ScheduleCategory | null;
-  client_request_id?: string;
-  compute?: Record<string, unknown> | null;
-  core_id?: string | null;
-  execution_mode?: ExecutionMode;
-  max_iterations?: number | null;
-  model?: string | null;
-  name: string;
-  prompt: string;
-  provider?: string | null;
-  read_only?: boolean;
-  reasoning_effort?: string | null;
-  route?: RunRoute;
-  status?: InitialScheduleStatus | null;
-  target_node?: string | null;
-  target_thread_id?: string | null;
-  timezone?: string | null;
-  use_schedule_provider?: boolean;
-};
-export type ExecutionMode = "console" | "delegate" | "direct";
-export type InitialScheduleStatus = "active" | "paused";
 export type OverridePatch = {
   auto_bookmark_enabled?: boolean | null;
   auto_clear_enabled?: boolean | null;
@@ -140,7 +124,9 @@ export type PromptRequest = {
   clarify?: boolean | null;
   client_request_id?: string;
   core_id?: string | null;
+  create_thread?: PromptThreadCreate | null;
   delegate_mode?: string | null;
+  delivery_mode?: "steer" | "interrupt";
   device_tier?: string | null;
   effort?: string | null;
   env?: string | null;
@@ -172,6 +158,7 @@ export type PromptResponse = {
   attempts?: Array<unknown> | null;
   auto_classification?: unknown;
   carried_steers?: number | null;
+  delivered_mode?: string | null;
   drained_steers?: Array<unknown> | null;
   latency_ms: number;
   model: string;
@@ -187,6 +174,16 @@ export type PromptResponse = {
   thread_reply_truncated?: boolean | null;
   thread_run_settlement_pending?: boolean | null;
   usage?: unknown;
+} | {
+  delivered_mode: "steered" | "queued";
+  delivery: string;
+  ok: boolean;
+  prompt_id?: string | null;
+  queued_count: number;
+  schema_version: number;
+  steer: unknown;
+  steer_id: string;
+  target_active: boolean;
 } | {
   backlogged: boolean;
   id: string;
@@ -210,6 +207,15 @@ export type PromptResponse = {
   reply?: string | null;
   run_id?: string | null;
   schema_version: number;
+};
+export type PromptThreadCreate = {
+  effort?: string | null;
+  id?: string | null;
+  initial_message?: string | null;
+  model?: string | null;
+  project_id?: string | null;
+  provider?: string | null;
+  title?: string | null;
 };
 export type RagEngineConfig = {
   engine: RagEngineType;
@@ -246,66 +252,7 @@ export type RagEngineUpdated = {
   schema_version: number;
   updated_at_ms: number;
 };
-export type ReceiptKind = "merged_pr" | "already_merged_history" | "dropped_by_owner" | "superseded_by";
-export type RunRoute = "thread" | "work_thread" | "backlog";
-export type RunScheduleRequest = Record<string, never>;
-export type Schedule = {
-  cadence: ScheduleCadence;
-  category: ScheduleCategory;
-  created_at_ms: number;
-  execution_mode: ExecutionMode;
-  id: string;
-  model?: string | null;
-  name: string;
-  next_run_at_ms?: number | null;
-  prompt?: string | null;
-  prompt_len?: number | null;
-  prompt_preview?: string | null;
-  provider?: string | null;
-  run_count: number;
-  status: ScheduleStatus;
-  [key: string]: unknown;
-};
-export type ScheduleCadence = {
-  interval_secs: number;
-  kind: "interval";
-} | {
-  expression: string;
-  kind: "cron";
-};
-export type ScheduleCategory = "autopilot" | "custom_loop_improvement" | "custom_loop_autopilot" | "model_calibration" | "custom";
-export type ScheduleCounts = {
-  active: number;
-  completed: number;
-  paused: number;
-  total: number;
-};
-export type ScheduleQueued = {
-  occurrence_id?: string | null;
-  queued: boolean;
-  run_status: string;
-  schedule: Schedule;
-  schema_version: number;
-};
-export type ScheduleResponse = {
-  schedule: Schedule;
-  schema_version: number;
-};
-export type ScheduleStatus = "active" | "paused" | "completed";
-export type Scheduler = {
-  degraded: boolean;
-  executes: boolean;
-  last_tick?: unknown;
-  mode: string;
-  reason?: string | null;
-};
-export type SchedulesResponse = {
-  compact?: boolean | null;
-  counts: ScheduleCounts;
-  scheduler: Scheduler;
-  schedules: Array<Schedule>;
-  schema_version: number;
-};
+export type ReceiptKind = "merged_pr" | "already_merged_history" | "dropped_by_owner" | "superseded_by" | "completed_by_claim";
 export type TerminalReceipt = {
   at: string;
   kind: ReceiptKind;
@@ -328,6 +275,15 @@ export type ThreadClearEvent = {
   cleared_at: string;
   cleared_count: number;
   handoff_message_id: string;
+};
+export type ThreadCreateRequest = {
+  effort?: string | null;
+  id?: string | null;
+  initial_message?: string | null;
+  model?: string;
+  project_id?: string | null;
+  provider?: string;
+  title?: string | null;
 };
 export type ThreadDeleted = {
   ok: boolean;
@@ -353,6 +309,7 @@ export type ThreadMessage = {
 };
 export type ThreadMetadata = {
   archived: boolean;
+  effort: string | null;
   id: string;
   model: string;
   permission_ceiling?: string | null;
@@ -378,6 +335,7 @@ export type ThreadOverrides = {
 };
 export type ThreadPatch = {
   archived?: boolean | null;
+  effort?: string | null;
   model?: string | null;
   permission_ceiling?: string | null;
   pinned?: boolean | null;
@@ -448,6 +406,8 @@ export type ThreadRecord = {
   archived?: boolean;
   clear_events?: Array<ThreadClearEvent>;
   created_at: string;
+  effort?: string | null;
+  host_name?: string | null;
   id: string;
   messages: Array<ThreadMessage>;
   model: string;
@@ -470,6 +430,10 @@ export type ThreadResponse = {
   older_cursor?: string | null;
   preview?: boolean | null;
   schema_version: number;
+  subthread_running?: number | null;
+  subthread_total?: number | null;
+  subthreads_has_more?: boolean | null;
+  subthreads_next_cursor?: string | null;
   thread: ThreadRecord;
 };
 export type ThreadRuntime = {

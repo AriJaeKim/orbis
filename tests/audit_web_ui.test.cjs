@@ -1,7 +1,7 @@
 ﻿const test = require("node:test");
 const assert = require("node:assert/strict");
 const read = file => require("node:fs").readFileSync(require("node:path").join(__dirname, "../web", file), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 test("both pickers snapshot all files before WebView resets the live list", () => {
   const menu = read("assets/safe_attach_menu.js");

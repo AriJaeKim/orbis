@@ -26,6 +26,7 @@ PURE = (
     "test_android_phone_meter_transport.py",
     "test_android_rules_parity.py",
     "test_android_static.py",
+    "test_android_web_shell.py",
     "test_api_sunset.py",
     "test_architecture_map.py",
     "test_bounded_schedule_managers.py",
@@ -35,6 +36,7 @@ PURE = (
     "test_coauthors.py",
     "test_colab_pool.py",
     "test_commercial_name_neutrality.py",
+    "test_contract_gap.py",
     "test_docs_links.py",
     "test_feature_catalog.py",
     "test_feature_reality_callers.py",
@@ -87,6 +89,7 @@ PURE = (
     "test_wave10b_failure_evidence.py",
     "test_wave10b_guardrails.py",
     "test_wiring_waivers.py",
+    "test_xmemory_bench.py",
 )
 
 

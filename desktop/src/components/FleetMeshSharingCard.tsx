@@ -1,3 +1,4 @@
+import { useOnReshow } from "../KeepAlive";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CollapsibleCard } from "../CollapsibleCard";
 import {
@@ -157,6 +158,16 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
     void refresh();
     return () => { active = false; };
   }, [initialData, loadPeers]);
+
+  useOnReshow(() => {
+    if (initialData) return;
+    const revision = saveRevision.current;
+    void loadPeers().then((res) => {
+      if (revision === saveRevision.current) setConfig(res.fleet_sharing);
+      setPeers(res.peers);
+      setLegacyResponse(res.legacy);
+    }).catch(() => undefined);
+  });
 
   const applyOptimisticPatch = useCallback(
     async (nextConfig: FleetSharingConfig, patch: FleetSharingPatch) => {

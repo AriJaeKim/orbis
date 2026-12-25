@@ -7,7 +7,7 @@ const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsd
 
 const ROOT = join(__dirname, "..");
 const t3 = require("../web/assets/t3_text_threads.js");
-const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 test("density parses to text by default and flips between text and cards", () => {
   assert.equal(t3.DEFAULT_DENSITY, "text");

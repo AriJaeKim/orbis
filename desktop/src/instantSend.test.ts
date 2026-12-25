@@ -1,12 +1,11 @@
 ﻿// @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 const promptPath = "/v1/prompt";
 let html: string;
 beforeAll(async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  html = fs.readFileSync("../web/index.html", "utf8").replace(/\r\n/g, "\n");
+  html = dashboardHtml.replace(/\r\n/g, "\n");
 });
 afterEach(() => document.body.replaceChildren());
 
@@ -102,13 +101,12 @@ for (const width of [390, 1280]) {
         expect(row.textContent).toContain("Working");
         expect(stream.scrollTop).toBe(800);
         input.value = "next draft";
-        if (overview) {
-          expect(requests[0].url).toBe("/v1/threads");
-          requests[0].resolve({ thread: { id: "new" } });
-        }
         await vi.waitFor(() => expect(requests[requests.length - 1]?.url).toBe(promptPath));
         const first = requests[requests.length - 1];
-        expect(first.body.thread_id).toBe(overview ? "new" : "existing");
+        // A new chat's first prompt also creates its thread.
+        expect(requests).toHaveLength(1);
+        expect(first.body.thread_id).toBe(overview ? undefined : "existing");
+        expect(first.body.create_thread).toEqual(overview ? expect.objectContaining({ id: expect.stringMatching(/^thr_/) }) : undefined);
         expect(first.body.prompt).toBe("hello");
         if (retry) {
           first.reject(new Error("unavailable"));
@@ -117,6 +115,7 @@ for (const width of [390, 1280]) {
           expect(row.textContent).toContain("Working");
           await vi.waitFor(() => expect(requests[requests.length - 1]).not.toBe(first));
           expect(requests[requests.length - 1]?.body.prompt_id).toBe(first.body.prompt_id);
+          expect(requests[requests.length - 1]?.body.create_thread).toEqual(first.body.create_thread);
         }
         requests[requests.length - 1].resolve({ ok: true, reply: "done", message_id: "reply" });
         await vi.waitFor(() => expect(row.textContent).toContain("Sent"));
@@ -150,16 +149,19 @@ it("sends a photo without a caption and retries the original upload", async () =
   expect(win.composerState.attachments).toEqual([nextPhoto]);
 });
 
-it("retries thread creation without losing the prompt or sending to the console", async () => {
+it("retries a new chat without losing the prompt or sending to the console", async () => {
   const { stream, requests } = setup(390, true);
   const row = stream.querySelector('[data-kind="user"]')!;
+  await vi.waitFor(() => expect(requests[0]?.url).toBe(promptPath));
   requests[0].reject(new Error("unavailable"));
-  await vi.waitFor(() => expect(row.textContent).toContain("unavailable"));
+  await vi.waitFor(() => expect(row.textContent).toContain("Send failed"));
   row.querySelector<HTMLButtonElement>(".orch-send-state button")!.click();
-  expect(requests[1].url).toBe("/v1/threads");
-  requests[1].resolve({ thread_id: "recovered" });
-  await vi.waitFor(() => expect(requests[2]?.body.thread_id).toBe("recovered"));
-  requests[2].resolve({ ok: true, reply: "done" });
+  await vi.waitFor(() => expect(requests[1]?.url).toBe(promptPath));
+  expect(requests[1].body.prompt).toBe("hello");
+  expect(requests[1].body.prompt_id).toBe(requests[0].body.prompt_id);
+  expect(requests[1].body.create_thread).toEqual(requests[0].body.create_thread);
+  expect(requests[1].body.thread_id).toBeUndefined();
+  requests[1].resolve({ ok: true, reply: "done" });
   await vi.waitFor(() => expect(row.textContent).toContain("Sent"));
   expect(stream.querySelectorAll('[data-kind="user"]')).toHaveLength(1);
 });
@@ -173,7 +175,7 @@ for (const overview of [true, false]) {
     for (const { append, measure, requests } of samples) {
       expect(append).toHaveBeenCalledTimes(1);
       expect(measure).toHaveBeenCalledTimes(1);
-      expect(requests.map(r => r.url)).toEqual(overview ? ["/v1/threads"] : []);
+      expect(requests).toEqual([]);
     }
   });
 }

@@ -286,8 +286,10 @@ describe("live workbench writes", () => {
     const updated = await gates.save({ ...gates.value, storageGateFreeGb: 75 });
     expect(updated.value.storageGateFreeGb).toBe(75);
     const refill = await loadRefill();
-    expect(refill.value).toEqual({ enabled: true, minActiveStreams: 2, maxActiveStreams: null, ramCeilingPct: 90 });
-    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, ramCeilingPct: 72 };
+    expect(refill.value).toEqual({
+      enabled: true, minActiveStreams: 2, maxActiveStreams: null, burnMinStreams: null, ramCeilingPct: 90,
+    });
+    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, burnMinStreams: null, ramCeilingPct: 72 };
     expect((await refill.save(next)).value).toEqual(next);
     expect(patches[1]).toEqual({ engine_settings: {
       ...engine, disk_free_gb: 75, slot_refill: { enabled: false, min_active_streams: 3, max_active_streams: 6, max_ram_pct: 72 },
@@ -315,7 +317,9 @@ describe("live workbench writes", () => {
       const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
       const refill = await loadRefill();
       const saved = await refill.save({ ...refill.value, minActiveStreams: 3, ramCeilingPct: 82 });
-      expect(saved.value).toEqual({ enabled: true, minActiveStreams: 3, maxActiveStreams: 6, ramCeilingPct: 82 });
+      expect(saved.value).toEqual({
+        enabled: true, minActiveStreams: 3, maxActiveStreams: 6, burnMinStreams: burnMin, ramCeilingPct: 82,
+      });
       expect(patches[0]).toEqual({
         engine_settings: {
           ...engine,
@@ -331,13 +335,23 @@ describe("live workbench writes", () => {
     }
   });
 
-  it("rejects lowering maxActiveStreams below preserved burn_min_streams with a clear error", async () => {
+  it("sets and clears the burn-mode minimum through the daemon toggles", async () => {
+    const patches = daemon({ engine_settings: engine });
+    const refill = await loadRefill();
+    const set = await refill.save({ ...refill.value, burnMinStreams: 5 });
+    expect(set.value.burnMinStreams).toBe(5);
+    expect(patches[0]).toMatchObject({ engine_settings: { slot_refill: { burn_min_streams: 5 } } });
+    const cleared = await set.save({ ...set.value, burnMinStreams: null });
+    expect(cleared.value.burnMinStreams).toBeNull();
+    expect((patches[1].engine_settings as typeof engine).slot_refill).not.toHaveProperty("burn_min_streams");
+  });
+
+  it("rejects lowering maxActiveStreams below the burn-mode minimum with a clear error", async () => {
     const slot = { ...engine.slot_refill, max_active_streams: 6, max_ram_pct: 88, burn_min_streams: 4 };
     const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
     const refill = await loadRefill();
-    expect(refill.note).toContain("burn_min_streams");
     await expect(refill.save({ ...refill.value, maxActiveStreams: 3 }))
-      .rejects.toThrow("Max Active Streams (3) cannot be less than burn_min_streams (4).");
+      .rejects.toThrow("Burn-mode minimum streams cannot exceed Max Active Streams (3).");
     expect(patches).toHaveLength(0);
     const atFloor = await refill.save({ ...refill.value, maxActiveStreams: 4 });
     expect(atFloor.value.maxActiveStreams).toBe(4);

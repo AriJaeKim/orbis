@@ -14,6 +14,8 @@ pub(super) struct PromptTurn<'a> {
     pub(super) durable: Option<durable_turn::Running>,
     pub(super) payload_sha256: Option<String>,
     pub(super) asynchronous: bool,
+    /// Context window the recorded history was sized for, when one target is known.
+    pub(super) history_window: Option<u64>,
     pub(super) delegation: Option<crate::http::PromptDelegation<'a>>,
     pub(super) unthreaded: Option<UnthreadedPrompt<'a>>,
     pub(super) restore_reservation: Option<crate::storage::FileLock>,
@@ -21,6 +23,11 @@ pub(super) struct PromptTurn<'a> {
     pub(super) log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     pub(super) receipt: Option<crate::execution_journal::Ticket>,
     pub(super) delegate_id: Option<String>,
+    /// Thread this request creates, when it carries `create_thread`.
+    pub(super) new_thread: Option<String>,
+    /// That thread, once this request stored it. A refusal before the prompt is
+    /// recorded deletes it again.
+    pub(super) created_thread: Option<prompt_new_thread::CreatedThread>,
     pub(super) prompt_fingerprint: Option<String>,
     pub(super) deferred_restore: Option<String>,
     pub(super) defer_cloud_window: bool,
@@ -30,6 +37,8 @@ pub(super) struct PromptTurn<'a> {
     pub(super) worker: Option<String>,
     pub(super) steer_carry_over: Option<(Arc<PromptSteerQueue>, String, String)>,
     pub(super) pending_wakes: Option<PendingWakeConsumption>,
+    /// The caller asked how its message was delivered.
+    pub(super) report_delivery: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +94,14 @@ pub(super) fn respond_api_prompt_inner<'a>(
     {
         return response;
     }
+    let mut prompt_lock = prompt_lock;
+    if recovery.is_none() && let Some(mode) = req.delivery_mode {
+        turn.report_delivery = true;
+        match prompt_delivery::deliver(mode, &req, &options, config, now) {
+            std::ops::ControlFlow::Continue(lock) => prompt_lock = prompt_lock.or(lock),
+            std::ops::ControlFlow::Break(response) => return response,
+        }
+    }
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
             Some(active) => Some(active),
@@ -107,6 +124,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
     {
         return error(409, "thread_prompt_already_running");
     }
+    turn.created_thread = match prompt_new_thread::create_missing(
+        &mut req, options.prompt_id.as_deref(), config, now,
+    ) {
+        Ok(created) => created,
+        Err(response) => return response,
+    };
     let managed = match crate::managed::load(config) {
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
@@ -352,6 +375,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
         req.provider = Some(provider);
     }
+    // The thread's level, unless this request names its own.
+    let effort_open = prompt_thread_admission::auto_field(req.effort.as_deref());
+    let thread_effort = admission.saved_effort.as_deref().filter(|_| effort_open);
+    let mut task_effort = None;
     if let Some((model, effort)) = saved_task
         .zip(req.provider.as_deref())
         .and_then(|(task, provider)| task_target(task, provider))
@@ -359,9 +386,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
         if prompt_thread_admission::auto_field(req.model.as_deref()) {
             req.model = Some(model.to_owned());
         }
-        if prompt_thread_admission::auto_field(req.effort.as_deref()) {
-            req.effort = Some(effort.as_str().to_owned());
-        }
+        // select_provider ranks this below the thread's level once the final model is known.
+        task_effort = effort_open.then_some(effort);
     }
     let preferences = match model_preferences(&req) {
         Ok(preferences) => preferences,
@@ -421,6 +447,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
         has_image,
         local_auto_fallback: local_auto_fallback && !config.is_some_and(|cfg| cfg.schedule_auto),
         orchestrator,
+        thread_effort,
+        task_effort,
     };
     let SelectedProvider {
         mut target,
@@ -559,16 +587,36 @@ pub(super) fn respond_api_prompt_inner<'a>(
             return error(503, "thread_message_unavailable");
         }
         if let Some(accept) = config.and_then(|cfg| cfg.accept_prompt.as_ref()) {
-            accept(json_response(202, &json!({
+            let mut receipt = json!({
                 "ok":true, "accepted":true, "prompt_id":options.prompt_id, "thread_id":thread_id
-            })));
+            });
+            if turn.report_delivery {
+                receipt["delivered_mode"] = json!(prompt_delivery::STARTED);
+            }
+            accept(json_response(202, &receipt));
         }
     }
+    augmentation.retrieve_accepted(
+        &mut resolved,
+        &mut explicit,
+        &AdmittedLimits {
+            cli_arguments,
+            history_window: turn.history_window,
+            interactive_pin: turn.interactive_pin,
+            supplement_bytes: config
+                .and_then(|cfg| cfg.frozen_context.as_ref())
+                .map(|_| crate::context_packet::Audience::Orchestrator.bytes()),
+        },
+        config,
+    );
+    turn.note_retrieval(&augmentation);
     let dispatch = prompt_dispatch::Dispatch {
-        recording: recording.is_some(), touched_paths: &touched_paths, explicit,
+        recording: recording.is_some(),
+        recorded_prompt: user_message.as_ref().map_or(&raw_prompt, |message| &message.content),
+        touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
-        requested_model, cloud_risk, configured_rule, touches_ml,
+        requested_model, cloud_risk, configured_rule, touches_ml, thread_effort,
     };
     let outcome = match prompt_dispatch::dispatch(
         dispatch, &mut resolved, auto_route_policy.as_ref(), services, turn, &mut augmentation,
@@ -586,6 +634,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         evidence,
         has_image,
         user_message,
+        sent: Some(outcome.sent),
     };
     execution_response(execution, &options, services, snap, recording, recovery, turn)
 }

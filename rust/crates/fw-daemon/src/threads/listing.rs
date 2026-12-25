@@ -3,15 +3,82 @@ use super::{
     MAIN_CONSOLE_THREAD_ID, StoreError, ThreadRecord, ThreadStore, is_main_console,
     is_main_console_id, validate_id,
 };
+use crate::storage::FileStamp;
 use chrono::Utc;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
     fs,
     path::Path,
+    time::SystemTime,
 };
 
+/// Stamps of every file that feeds one metadata row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowStamp {
+    record: FileStamp,
+    preferences: Option<FileStamp>,
+    permission_ceiling: Option<FileStamp>,
+}
+
+/// One bulk directory read for a summary list, taken before any file is opened.
+/// It replaces three opens and hashes per thread when nothing changed.
+struct Stamps {
+    taken: SystemTime,
+    threads: HashMap<String, FileStamp>,
+    ceilings: HashMap<String, FileStamp>,
+}
+
+impl Stamps {
+    /// `None` when any entry cannot be stamped. The caller then hashes every file.
+    fn take(store: &ThreadStore) -> Option<Self> {
+        let scan = |dir: &Path| {
+            let mut stamps = HashMap::new();
+            for entry in fs::read_dir(dir).ok()? {
+                let entry = entry.ok()?;
+                // Directories hold no row data. A redirected file must reach the
+                // guarded open, which reports it.
+                let meta = entry.metadata().ok()?;
+                if meta.is_dir() && !crate::storage::is_reparse_or_symlink(&meta) {
+                    continue;
+                }
+                stamps.insert(
+                    entry.file_name().into_string().ok()?,
+                    FileStamp::from_metadata(&meta)?,
+                );
+            }
+            Some(stamps)
+        };
+        Some(Self {
+            taken: SystemTime::now(),
+            threads: scan(&store.threads_dir)?,
+            ceilings: scan(&store.permission_ceilings_dir)?,
+        })
+    }
+
+    /// The row's stamp, once every file behind it has been quiet long enough.
+    fn row(&self, id: &str) -> Option<RowStamp> {
+        let row = RowStamp {
+            record: *self.threads.get(&format!("{id}.json"))?,
+            preferences: self.threads.get(&format!("{id}.preferences")).copied(),
+            permission_ceiling: self.ceilings.get(&format!("{id}.json")).copied(),
+        };
+        [Some(row.record), row.preferences, row.permission_ceiling]
+            .iter()
+            .flatten()
+            .all(|stamp| stamp.settled(self.taken))
+            .then_some(row)
+    }
+
+    fn log_is_empty(&self, id: &str) -> bool {
+        self.threads
+            .get(&format!("{id}.messages.jsonl"))
+            .is_some_and(FileStamp::is_empty)
+    }
+}
+
 struct Entry {
+    stamp: Option<RowStamp>,
     seen: bool,
     record: blake3::Hash,
     preferences: Option<blake3::Hash>,
@@ -47,11 +114,27 @@ impl ListingCache {
         *store.listing.lock().unwrap_or_else(|e| e.into_inner()) = self;
     }
 
+    /// Reuse a row whose files are unchanged by stamp. Only summary lists may
+    /// call this: anything that acts on a row reads and hashes it instead.
+    fn unchanged(&mut self, id: &str, stamp: RowStamp) -> Option<(ThreadRecord, Option<usize>)> {
+        let entry = self.entries.get_mut(id)?;
+        if entry.stamp != Some(stamp) {
+            return None;
+        }
+        entry.seen = true;
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        Some((entry.row.clone(), entry.count))
+    }
+
     fn read(
         &mut self,
         store: &ThreadStore,
         id: &str,
         path: &Path,
+        stamp: Option<RowStamp>,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
         // Hash the exact bytes we validate, including preference and ceiling changes from peer stores.
         let raw = ThreadStore::thread_bytes(id, path)?;
@@ -66,6 +149,8 @@ impl ListingCache {
             && entry.permission_ceiling == permission_ceiling
         {
             entry.seen = true;
+            // The bytes still match, so an earlier stamp still describes them.
+            entry.stamp = stamp.or(entry.stamp);
             #[cfg(test)]
             {
                 self.hits += 1;
@@ -84,6 +169,7 @@ impl ListingCache {
             self.entries.insert(
                 id.to_owned(),
                 Entry {
+                    stamp,
                     seen: true,
                     record,
                     preferences,
@@ -107,6 +193,8 @@ pub(crate) struct ThreadMetadata {
     pub model: String,
     #[serde(flatten)]
     pub permission_ceiling: Option<super::model::ThreadCeiling>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub role: Option<String>,
     pub project_id: Option<String>,
     pub created_at: String,
@@ -146,12 +234,18 @@ fn matches_list(
 }
 
 impl ThreadStore {
-    fn metadata_row(&self, (row, committed): (ThreadRecord, Option<usize>)) -> ThreadMetadata {
+    fn metadata_row(
+        &self,
+        (row, committed): (ThreadRecord, Option<usize>),
+        stamps: Option<&Stamps>,
+    ) -> ThreadMetadata {
         // JSONL sync commits before metadata replacement. Even a saved zero can
         // be stale. Only an inline record or a confirmed empty log proves a count
         // without parsing history. Leave recovery and audit reconciliation to detail.
         let message_count = match committed {
             None => Some(row.messages.len()),
+            Some(0) if stamps.is_some_and(|s| s.log_is_empty(&row.id)) => Some(0),
+            Some(0) if stamps.is_some() => None,
             Some(0) => fs::symlink_metadata(self.messages_path(&row.id))
                 .ok()
                 .filter(|m| {
@@ -167,6 +261,7 @@ impl ThreadStore {
             provider: row.provider,
             model: row.model,
             permission_ceiling: row.permission_ceiling,
+            effort: row.effort,
             role: row.role,
             project_id: row.project_id,
             created_at: row.created_at,
@@ -180,8 +275,15 @@ impl ThreadStore {
     }
 
     /// Snapshot only thread metadata under the file lock without reading `.jsonl` message logs.
+    /// Every record is read and hashed, so callers may act on the result.
     pub(crate) fn list_metadata(&self) -> Result<Vec<ThreadMetadata>, StoreError> {
+        self.metadata_snapshot(false)
+    }
+
+    fn metadata_snapshot(&self, trust_stamps: bool) -> Result<Vec<ThreadMetadata>, StoreError> {
         let lock = self.thread_lock()?;
+        let stamps = trust_stamps.then(|| Stamps::take(self)).flatten();
+        let stamps = stamps.as_ref();
         let mut cache = ListingCache::take(self);
         let mut out = Vec::new();
         let main_path = self.thread_path(MAIN_CONSOLE_THREAD_ID)?;
@@ -190,7 +292,7 @@ impl ThreadStore {
         } else {
             (self.ensure_main_console_locked(Utc::now())?, Some(0))
         };
-        out.push(self.metadata_row(console));
+        out.push(self.metadata_row(console, stamps));
         let mut leads = super::project_assignment::NativeLeads::default();
         for entry in fs::read_dir(&self.threads_dir)? {
             let path = entry?.path();
@@ -204,21 +306,27 @@ impl ThreadStore {
                 continue;
             }
             validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            let (mut row, committed) = cache.read(self, id, &path)?;
+            let stamp = stamps.and_then(|s| s.row(id));
+            let (mut row, committed) = match stamp.and_then(|s| cache.unchanged(id, s)) {
+                Some(hit) => hit,
+                None => cache.read(self, id, &path, stamp)?,
+            };
             leads.apply(self, &mut row)?;
-            out.push(self.metadata_row((row, committed)));
+            out.push(self.metadata_row((row, committed), stamps));
         }
         cache.publish(self);
         drop(lock);
         Ok(out)
     }
 
+    /// Display rows for a poll. An unchanged file is recognized by its stamp, so a
+    /// steady list opens no thread, preference, ceiling or message file.
     pub(crate) fn list_summaries(
         &self,
         project: Option<&str>,
         archived: Option<bool>,
     ) -> Result<Vec<ThreadMetadata>, StoreError> {
-        let mut rows = self.list_metadata()?;
+        let mut rows = self.metadata_snapshot(true)?;
         rows.retain(|row| matches_list(project, archived, row.project_id.as_deref(), row.archived));
         rows.sort_unstable_by(|a, b| {
             list_key(archived, a.pinned, a.main, &a.updated_at, &a.id).cmp(&list_key(
@@ -273,7 +381,7 @@ impl ThreadStore {
                 continue;
             }
             validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            let (mut row, count) = cache.read(self, id, &path)?;
+            let (mut row, count) = cache.read(self, id, &path, None)?;
             let lead = leads.project(self, &row)?;
             let eligible = max > 0 && matches(&row, lead);
             let outside = !eligible

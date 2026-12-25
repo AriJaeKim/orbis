@@ -199,7 +199,7 @@ All UI elements bind strictly to Rust `fw-daemon` routes (cookie `fw_session` on
 | **Colab Control & Live Pacing** | `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/settings`, `/v1/colab/pacing` | `GET`, `POST`, `PATCH` |
 | Toggles, Pace Modes & Safety Hooks | `/v1/toggles`, `/api/toggles`, `/v1/providers/pacing-mode` | `GET`, `POST`, `PATCH` |
 | Feature Request Bucket (Ad-Hoc) | `/v1/feature-requests`, `/v1/feature-requests/{id}` | `GET`, `POST`, `PATCH`, `DELETE` |
-| 24/7 Autopilot Loops & Schedules | `/v1/schedules`, `/v1/schedules/{id}`, `/v1/schedules/{id}/run` | `GET`, `POST`, `PATCH`, `DELETE` |
+| 24/7 Autopilot Loops & Schedules | `/v1/schedules`, `/v1/schedules/{id}`, `/v1/schedules/{id}/run`, `/v1/schedules/incidents`, `/v1/schedules/incidents/{id}` | `GET`, `POST`, `PATCH`, `DELETE` |
 | Workspace, Git & Design Docs | `/v1/workspace/tree`, `/v1/workspace/file`, `/v1/workspace/git`, `/v1/projects/{id}/design-doc` | `GET`, `PUT` |
 | Regression & Tailscale Status | `/v1/regression/summary`, `/v1/tailscale/status` | `GET` |
 | Code/Doc RAG Probe | `/v1/rag/contents`, `/v1/rag/probe` | `GET` |

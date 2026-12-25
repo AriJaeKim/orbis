@@ -11,7 +11,7 @@ Orbis is open-source software licensed under the [MIT License](LICENSE).
 
 ## Directory Map
 
-The [Rust workspace](rust/) contains the CLI, daemon, hooks, meters, shared core and MCP server. The [desktop](desktop/), [Android](android/) and [iOS](ios/) directories hold the platform clients.
+The [Rust workspace](rust/) contains the CLI, daemon, hooks, meters, shared core and MCP server. [Unwired internal modules](docs/INTERNAL_MODULES.md) lists Rust modules that no shipped binary calls yet. The [desktop](desktop/), [Android](android/) and [iOS](ios/) directories hold the platform clients.
 
 ## Quick checks
 

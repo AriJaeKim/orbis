@@ -207,7 +207,7 @@ fn local_colab_controller_missing_and_corrupt_files_fail_closed_never_zero() {
     let root = crate::storage::tests::temp_root("fw-local-colab-fail-closed");
     let fw_dir = root.join("fw");
     let toggles_path = fw_dir.join("personal-live").join("toggles.json");
-    fs::create_dir_all(&fw_dir).unwrap();
+    fs::create_dir_all(toggles_path.parent().unwrap()).unwrap();
     let runner = MockProcessRunner::new(Ok(ColabCommandOutput::default()));
     let ctrl = LocalColabController::new(&fw_dir, &toggles_path, runner.clone());
 
@@ -385,7 +385,9 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
 fn local_colab_controller_start_stop_enforces_cu_cap_and_allowlisted_commands() {
     let root = crate::storage::tests::temp_root("fw-local-colab-exec");
     let fw_dir = root.join("fw");
-    let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+    let state_dir = fw_dir.join("personal-live");
+    fs::create_dir_all(&state_dir).unwrap();
+    let toggles_path = state_dir.join("toggles.json");
     let h100_dir = fw_dir.join("qwen4-abliterated-colab-h100-warm");
     fs::create_dir_all(&h100_dir).unwrap();
     fs::write(fw_dir.join("colab_balance.json"), br#"{"balance_cu":2974}"#).unwrap();
@@ -554,6 +556,7 @@ fn local_colab_controller_daily_ledger_fails_closed_on_malformed_and_resets_stal
     let root = crate::storage::tests::temp_root("fw-local-colab-daily-ledger");
     let fw_dir = root.join("fw");
     let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+    fs::create_dir_all(toggles_path.parent().unwrap()).unwrap();
     let l4_dir = fw_dir.join("qwen4-abliterated-colab-l4-warm");
     fs::create_dir_all(&l4_dir).unwrap();
     let runner = MockProcessRunner::new(Ok(ColabCommandOutput::default()));

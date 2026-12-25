@@ -1,10 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function section(start, end) {
   const i = html.indexOf(start);
@@ -245,7 +243,7 @@ test("unrelated finished thread does not fabricate a side chat bubble", () => {
 });
 
 test("bottom-left side chat toggle is an ad-hoc pill matching orch-floating-pill without 44px override", () => {
-  const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const btnMatch = html.match(/<button\b[^>]*\bid="sideToggle"[^>]*>([^<]*)<\/button>/);
   assert.ok(btnMatch, "sideToggle button must exist in web/index.html");
   assert.equal(btnMatch[1].trim(), "ad-hoc", "sideToggle label must read 'ad-hoc'");

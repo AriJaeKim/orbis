@@ -1,7 +1,7 @@
 use super::{
     PROJECT_FEED_ROLE, StoreError, ThreadKey, ThreadPatch, ThreadRecord, ThreadStore,
     is_main_console_id, project_assignment,
-    validation::{validate_model, validate_thread_provider_name, validate_title},
+    validation::{normalize_effort, validate_model, validate_thread_provider_name, validate_title},
 };
 use crate::dispatch_eval::ml_isolation::marker;
 use std::{io, path::Path};
@@ -66,6 +66,7 @@ impl ThreadStore {
             && patch.provider.is_none()
             && patch.model.is_none()
             && patch.permission_ceiling.is_none()
+            && patch.effort.is_none()
         {
             return Err(StoreError::InvalidInput(
                 "at least one thread field is required".into(),
@@ -77,8 +78,15 @@ impl ThreadStore {
             })?),
             None => None,
         };
+        let effort = patch
+            .effort
+            .as_ref()
+            .map(|level| normalize_effort(level.as_deref()))
+            .transpose()?;
         use crate::dispatch_eval::ml_isolation::is_claude_identifier;
-        let routing = patch.provider.is_some() || patch.model.is_some();
+        let retarget = patch.provider.is_some() || patch.model.is_some();
+        // Effort is part of the route, as in `changes_route`, so a project controls it too.
+        let routing = retarget || effort.is_some();
         if routing
             || (patch.title.is_some() && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model)))
         {
@@ -102,6 +110,8 @@ impl ThreadStore {
                     "project controls thread route".into(),
                 ));
             }
+        }
+        if retarget {
             let raw = patch.provider.as_deref().unwrap_or(&thread.provider);
             let provider = if raw.trim().eq_ignore_ascii_case("anthropic") {
                 "claude".to_owned()
@@ -124,7 +134,7 @@ impl ThreadStore {
             preferences.provider = Some(thread.provider.clone());
             preferences.model = Some(thread.model.clone());
         }
-        if (routing || patch.title.is_some())
+        if (retarget || patch.title.is_some())
             && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model))
             && crate::toggles::ml_isolation_enabled(self.state_dir())
             && (patch.title.as_deref().is_some_and(marker)
@@ -144,6 +154,9 @@ impl ThreadStore {
             thread.title = validate_title(&title)?;
             thread.pending_title = false;
             preferences.title = Some(thread.title.clone());
+        }
+        if let Some(effort) = effort {
+            preferences.effort = effort;
         }
         preferences.pinned = patch.pinned.unwrap_or(preferences.pinned);
         preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
@@ -192,6 +205,7 @@ impl ThreadStore {
         {
             return Err(rollback(permission_ceiling.is_some(), err));
         }
+        thread.effort = preferences.effort;
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;
         thread.starred = preferences.starred;

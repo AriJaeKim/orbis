@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { DEMO_SNAPSHOT } from "../../../demo";
 import type { DashboardSnapshot } from "../../../types";
-import { TimelinePanel, buildQuotaPillsFromSnapshot } from "../TimelinePanel";
+import { TimelinePanel, buildQuotaPillsFromSnapshot, buildQuotaResetMarkers } from "../TimelinePanel";
 import type { AgentWorkSwimlanesProps } from "../types";
 
 const LIVE_SNAPSHOT: DashboardSnapshot = { ...DEMO_SNAPSHOT, demo: false };
@@ -47,6 +47,42 @@ describe("buildQuotaPillsFromSnapshot", () => {
       expect(derived.telemetryUnknown).toBe(true);
     },
   );
+});
+
+describe("five-hour reset markers", () => {
+  const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const HOUR = 3_600_000;
+  const meter = { ...LIVE_SNAPSHOT.meters[0], name: "Claude", source: "claude", live: true, five_hour: 40 };
+  const snap = (patch: Partial<DashboardSnapshot["meters"][number]>, over: Partial<DashboardSnapshot> = {}): DashboardSnapshot => ({
+    ...LIVE_SNAPSHOT,
+    health: "running",
+    watcher: "running",
+    meters: [{ ...meter, resets_at: new Date(now + HOUR).toISOString(), ...patch }],
+    ...over,
+  });
+
+  it("places a live reset on the -2h..+4h track and renders it on the Timeline", () => {
+    const [marker] = buildQuotaResetMarkers(snap({}), now);
+    expect(marker.id).toBe("reset-5h-claude");
+    expect(marker.positionPct).toBeCloseTo(50);
+    expect(marker.shortTag).toContain("Claude 5h");
+    const html = renderToStaticMarkup(<TimelinePanel snapshot={snap({})} nowMs={now} swimlanes={{ lanes: [{ id: "a", name: "Agent", subtitle: "", ledTone: "ok", tasks: [] }] }} />);
+    expect(html).toContain("Claude 5h reset in");
+  });
+
+  it("places nothing for unverified, past or out-of-window resets", () => {
+    for (const bad of [
+      snap({ live: false }),
+      snap({ five_hour: null }),
+      snap({ resets_at: null }),
+      snap({ resets_at: new Date(now - HOUR).toISOString() }),
+      snap({ resets_at: new Date(now + 5 * HOUR).toISOString() }),
+      snap({}, { demo: true }),
+      snap({}, { health: "stale" }),
+    ]) {
+      expect(buildQuotaResetMarkers(bad, now)).toEqual([]);
+    }
+  });
 });
 
 describe("TimelinePanel composition", () => {

@@ -14,12 +14,10 @@
       "curated_memory",
       "diagnostics",
       "diff_helpers",
-      "headless_doctor",
       "jira_adf",
       "pulse_spectrum",
       "rag_directory",
       "rag_mrl_funnel",
-      "remote_refill",
       "repo_integrity",
       "scheduler",
       "thread_connectors"

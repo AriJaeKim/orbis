@@ -492,9 +492,13 @@ fn schedule_console_busy_deadline_survives_retries_and_ram_deferral() {
     let record = service.store().create(req, 1).unwrap();
     service.request_run(&record.id, 2).unwrap();
     assert_eq!(service.tick(3).deferred_busy, 1);
-    assert_eq!(service.tick(600_002).deferred_busy, 1);
+    // The first refusal is stamped with real elapsed time, so read it back.
+    let since = *service.lock_retries().busy_since.values().next().unwrap();
+    let timeout_ms = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+    assert_eq!(service.tick(since + timeout_ms / 2).deferred_busy, 1);
     let service = service.with_ram_probe(Arc::new(|| Some(99.0)));
-    assert_eq!(service.tick(600_003).failed, 1);
+    assert_eq!(service.tick(since + timeout_ms - 1).failed, 0);
+    assert_eq!(service.tick(since + timeout_ms).failed, 1);
     assert_eq!(service.pending_runs(), 0);
     let record = service.store().get(&record.id).unwrap().unwrap();
     assert_eq!(record.run_history[0].status, OccurrenceStatus::Failed);

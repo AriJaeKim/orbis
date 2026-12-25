@@ -5,6 +5,8 @@
  * lifecycle for `slot_refill` desktop settings. No I/O, no React.
  */
 
+import type { HostGuard, ProjectPool } from "../../generated/v1-contract";
+
 export const MIN_ACTIVE_STREAMS_MIN = 1;
 export const MIN_ACTIVE_STREAMS_MAX = 64;
 export const DEFAULT_MIN_ACTIVE_STREAMS = 4;
@@ -25,6 +27,8 @@ export interface RefillHookConfig {
   minActiveStreams: number;
   /** Maximum active streams cap (`null` = ∞ Unlimited, default `null`). */
   maxActiveStreams: number | null;
+  /** Stream floor for a burn-mode provider (`null` = configured default). */
+  burnMinStreams: number | null;
   /** RAM ceiling percentage (10..95, default 90). Refill pauses at/above this %. */
   ramCeilingPct: number;
 }
@@ -36,12 +40,15 @@ export interface SlotRefillWireConfig {
   max_active_streams: number | null;
   max_ram_pct: number;
   burn_min_streams?: number | null;
+  project_pools?: ProjectPool[];
+  host_guards?: HostGuard[];
 }
 
 export const DEFAULT_REFILL_HOOK_CONFIG: Readonly<RefillHookConfig> = Object.freeze({
   enabled: false,
   minActiveStreams: DEFAULT_MIN_ACTIVE_STREAMS,
   maxActiveStreams: DEFAULT_MAX_ACTIVE_STREAMS,
+  burnMinStreams: null,
   ramCeilingPct: DEFAULT_RAM_CEILING_PCT,
 });
 
@@ -57,6 +64,7 @@ export type FieldValidation<T> =
 export interface RefillHookFieldErrors {
   minActiveStreams: string | null;
   maxActiveStreams: string | null;
+  burnMinStreams: string | null;
   ramCeilingPct: string | null;
 }
 
@@ -68,6 +76,7 @@ export interface RefillHookValidation {
 export interface RefillHookRawInputs {
   minActiveStreams: string;
   maxActiveStreams: string;
+  burnMinStreams: string;
   ramCeilingPct: string;
 }
 
@@ -80,6 +89,7 @@ export interface RefillDecision {
 export const EMPTY_FIELD_ERRORS: Readonly<RefillHookFieldErrors> = Object.freeze({
   minActiveStreams: null,
   maxActiveStreams: null,
+  burnMinStreams: null,
   ramCeilingPct: null,
 });
 
@@ -90,6 +100,7 @@ export function cloneRefillHookConfig(config: RefillHookConfig): RefillHookConfi
     enabled: Boolean(config.enabled),
     minActiveStreams: config.minActiveStreams,
     maxActiveStreams: config.maxActiveStreams,
+    burnMinStreams: config.burnMinStreams,
     ramCeilingPct: config.ramCeilingPct,
   };
 }
@@ -106,6 +117,7 @@ export function createRefillHookState(initial?: Partial<RefillHookConfig>): Refi
       initial?.maxActiveStreams !== undefined
         ? initial.maxActiveStreams
         : DEFAULT_REFILL_HOOK_CONFIG.maxActiveStreams,
+    burnMinStreams: initial?.burnMinStreams ?? null,
     ramCeilingPct: initial?.ramCeilingPct ?? DEFAULT_REFILL_HOOK_CONFIG.ramCeilingPct,
   };
   return {
@@ -120,13 +132,20 @@ export function toSlotRefillConfig(
   config: RefillHookConfig,
   existing?: Partial<SlotRefillWireConfig> | null,
 ): SlotRefillWireConfig {
-  return {
+  const wire: SlotRefillWireConfig = {
     ...(existing ?? {}),
     enabled: Boolean(config.enabled),
     min_active_streams: config.minActiveStreams,
     max_active_streams: config.maxActiveStreams,
     max_ram_pct: config.ramCeilingPct,
   };
+  // The daemon reads an absent floor as "use the configured default".
+  if (config.burnMinStreams === null) {
+    delete wire.burn_min_streams;
+  } else {
+    wire.burn_min_streams = config.burnMinStreams;
+  }
+  return wire;
 }
 
 export function fromSlotRefillConfig(
@@ -142,6 +161,7 @@ export function fromSlotRefillConfig(
       wire?.max_active_streams === null || typeof wire?.max_active_streams === "number"
         ? wire.max_active_streams
         : DEFAULT_REFILL_HOOK_CONFIG.maxActiveStreams,
+    burnMinStreams: typeof wire?.burn_min_streams === "number" ? wire.burn_min_streams : null,
     ramCeilingPct:
       typeof wire?.max_ram_pct === "number"
         ? wire.max_ram_pct
@@ -159,6 +179,7 @@ export function configToRawInputs(config: RefillHookConfig): RefillHookRawInputs
   return {
     minActiveStreams: String(config.minActiveStreams),
     maxActiveStreams: config.maxActiveStreams === null ? "" : String(config.maxActiveStreams),
+    burnMinStreams: config.burnMinStreams === null ? "" : String(config.burnMinStreams),
     ramCeilingPct: String(config.ramCeilingPct),
   };
 }
@@ -246,6 +267,30 @@ export function validateMaxActiveStreams(
   return parsed;
 }
 
+/** Blank means the configured default; a set floor may not exceed the stream maximum. */
+export function validateBurnMinStreams(
+  raw: string | number | null,
+  maxActiveStreams?: number | null,
+): FieldValidation<number | null> {
+  if (raw === null || (typeof raw === "string" && raw.trim() === "")) {
+    return { valid: true, value: null, error: null };
+  }
+  const parsed = parseStrictInteger(
+    raw,
+    "Burn-mode minimum streams",
+    MAX_ACTIVE_STREAMS_MIN,
+    MAX_ACTIVE_STREAMS_MAX,
+  );
+  if (parsed.valid && typeof maxActiveStreams === "number" && parsed.value > maxActiveStreams) {
+    return {
+      valid: false,
+      value: null,
+      error: `Burn-mode minimum streams cannot exceed Max Active Streams (${maxActiveStreams}).`,
+    };
+  }
+  return parsed;
+}
+
 export function validateRamCeilingPct(raw: string | number): FieldValidation<number> {
   return parseStrictInteger(raw, "RAM Ceiling", RAM_CEILING_MIN, RAM_CEILING_MAX, "%");
 }
@@ -256,14 +301,19 @@ export function validateRefillHookConfig(config: RefillHookConfig): RefillHookVa
     config.maxActiveStreams,
     minRes.valid ? minRes.value : undefined,
   );
+  const burnRes = validateBurnMinStreams(
+    config.burnMinStreams,
+    maxRes.valid ? maxRes.value : undefined,
+  );
   const ramRes = validateRamCeilingPct(config.ramCeilingPct);
   const errors: RefillHookFieldErrors = {
     minActiveStreams: minRes.error,
     maxActiveStreams: maxRes.error,
+    burnMinStreams: burnRes.error,
     ramCeilingPct: ramRes.error,
   };
   return {
-    valid: minRes.valid && maxRes.valid && ramRes.valid,
+    valid: minRes.valid && maxRes.valid && burnRes.valid && ramRes.valid,
     errors,
   };
 }
@@ -275,6 +325,7 @@ export function configsEqual(a: RefillHookConfig, b: RefillHookConfig): boolean 
     a.enabled === b.enabled &&
     a.minActiveStreams === b.minActiveStreams &&
     a.maxActiveStreams === b.maxActiveStreams &&
+    a.burnMinStreams === b.burnMinStreams &&
     a.ramCeilingPct === b.ramCeilingPct
   );
 }

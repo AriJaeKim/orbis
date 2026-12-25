@@ -1,4 +1,6 @@
+import { useOnReshow } from "../../KeepAlive";
 import { useCallback, useEffect, useState } from "react";
+import { isLiveTauri } from "../../api";
 import { isBrowserDaemonActive } from "../../browserDaemonTransport";
 import { CollapsibleCard } from "../../CollapsibleCard";
 import {
@@ -71,10 +73,13 @@ export function ColabControlsCard({
 
   useEffect(() => {
     if (initialStatus) return;
-    if (!fetchImpl && !isBrowserDaemonActive()) return;
-    if (typeof fetch !== "function" && !fetchImpl) return;
+    if (!fetchImpl && !isLiveTauri() && !isBrowserDaemonActive()) return;
+    if (!fetchImpl && !isLiveTauri() && typeof fetch !== "function") return;
     void refresh();
   }, [fetchImpl, initialStatus, refresh]);
+  useOnReshow(() => {
+    if (!initialStatus && (fetchImpl || isLiveTauri() || isBrowserDaemonActive())) void refresh();
+  });
 
   const handleStart = useCallback(async () => {
     setBusy("start");
@@ -125,7 +130,9 @@ export function ColabControlsCard({
         ? "badge health-degraded"
         : "badge health-unknown";
 
-  const summary = `${status.status.toUpperCase()} · ${status.gpu_tier ? COLAB_GPU_TIER_LABELS[status.gpu_tier] : COLAB_GPU_TIER_LABELS[selectedTier]} · 24/7 ${status.always_active ? "On" : "Off"}`;
+  const activeTierLabel = status.gpu_tier ? COLAB_GPU_TIER_LABELS[status.gpu_tier] : "Unknown";
+  const alwaysActiveLabel = status.always_active === null ? "Unknown" : status.always_active ? "On" : "Off";
+  const summary = `${status.status.toUpperCase()} · GPU ${activeTierLabel} · 24/7 ${alwaysActiveLabel}`;
 
   return (
     <CollapsibleCard
@@ -185,15 +192,20 @@ export function ColabControlsCard({
         <label className="fw-colab-toggle">
           <input
             type="checkbox"
-            checked={status.always_active}
+            checked={status.always_active === true}
+            ref={(node) => {
+              if (node) node.indeterminate = status.always_active === null;
+            }}
             disabled={busy !== null}
             onChange={(e) => void handleToggleAlwaysActive(e.target.checked)}
           />
-          <span>24/7 Always Active</span>
+          <span>24/7 Always Active{status.always_active === null ? " (Unknown)" : ""}</span>
           <span className="muted small">(keeps runtime warm while under daily CU cap)</span>
         </label>
 
         <dl className="facts fw-colab-facts">
+          <dt>Active GPU tier</dt>
+          <dd className="mono">{activeTierLabel}</dd>
           <dt>Model</dt>
           <dd className="mono">{status.model ?? "Unknown"}</dd>
           <dt>Daily CU</dt>

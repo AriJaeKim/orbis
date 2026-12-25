@@ -60,21 +60,53 @@ impl DaemonClient {
             Instant::now() + deadline,
             8 * 1024 * 1024,
         )
-        .map_err(|error| {
-            let mut output = tool_error(match error {
-                DaemonError::Unavailable => "daemon_endpoint_unavailable",
-                other => other.reason(),
-            });
-            if let Some(status) = match error {
-                DaemonError::HttpError(status) => Some(status),
-                DaemonError::Unavailable => Some(503),
-                _ => None,
-            } {
-                output.payload["http_status"] = json!(status);
-            }
-            output
-        })
+        .map_err(daemon_error)
     }
+
+    /// Like `request`, but a refusal keeps the daemon's own error fields, such as the holder of a lease.
+    pub(super) fn request_with_reason(
+        &self,
+        method: &str,
+        route: &str,
+        body: &Value,
+    ) -> Result<Value, ToolOutput> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (status, reply) = self
+            .0
+            .exchange(method, route, &body.to_string(), deadline, 1024 * 1024)
+            .map_err(daemon_error)?;
+        if (200..300).contains(&status) {
+            return reply.map_err(daemon_error);
+        }
+        let Ok(Value::Object(mut fields)) = reply else {
+            return Err(daemon_error(DaemonError::HttpError(status)));
+        };
+        let error = fields.remove("error").unwrap_or_default();
+        let Some(reason) = error.as_str().or_else(|| error["code"].as_str()) else {
+            return Err(daemon_error(DaemonError::HttpError(status)));
+        };
+        fields.insert("ok".into(), json!(false));
+        fields.insert("reason".into(), json!(reason));
+        fields.insert("http_status".into(), json!(status));
+        let mut payload = Value::Object(fields);
+        redact_text(&mut payload);
+        Err(ToolOutput { payload, is_error: true })
+    }
+}
+
+fn daemon_error(error: DaemonError) -> ToolOutput {
+    let mut output = tool_error(match error {
+        DaemonError::Unavailable => "daemon_endpoint_unavailable",
+        other => other.reason(),
+    });
+    if let Some(status) = match error {
+        DaemonError::HttpError(status) => Some(status),
+        DaemonError::Unavailable => Some(503),
+        _ => None,
+    } {
+        output.payload["http_status"] = json!(status);
+    }
+    output
 }
 
 pub(super) fn tool_error(reason: &str) -> ToolOutput {
@@ -133,6 +165,11 @@ pub(super) fn string(max: usize) -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": max})
 }
 
+/// Text that may also be empty or blank.
+pub(super) fn text(max: usize) -> Value {
+    json!({"type": "string", "minLength": 0, "maxLength": max})
+}
+
 pub(super) fn id() -> Value {
     json!({"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"})
 }
@@ -181,7 +218,7 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
                     }
                     Some(_) => valid_id(text),
                 };
-                !text.trim().is_empty()
+                (prop["minLength"].as_u64() == Some(0) || !text.trim().is_empty())
                     && !text.contains('\0')
                     && (text.len() as u64) <= prop["maxLength"].as_u64().unwrap_or(64)
                     && pattern_ok
@@ -194,6 +231,7 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
                     }))
             }),
             Some("boolean") => value.is_boolean(),
+            Some("object") => value.is_object(),
             Some("integer") => value.as_u64().is_some_and(|n| {
                 n >= prop["minimum"].as_u64().unwrap_or(0)
                     && n <= prop["maximum"].as_u64().unwrap_or(u64::MAX)

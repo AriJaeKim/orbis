@@ -46,12 +46,13 @@ pub(crate) use routes::{map_toggle_error, pace_models, respond_toggles};
 pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
 pub use sharing::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
-    PeerSharingOverridesPatch,
+    PeerSharingOverridesPatch, LOCAL_MAIN,
 };
 pub use state::{
     AutoDelegationSettings, MaximizeUsageModules, MaximizeUsageSettings, PaceGoal, TogglePatch,
     ToggleState,
 };
+pub(crate) use store::config_sync::SyncableConfigSnapshot;
 pub use store::{ToggleError, ToggleStore};
 
 /// Fail-closed check of `safety_guardrails.claude_ml_context_isolation`.
@@ -62,6 +63,12 @@ pub(crate) fn ml_isolation_enabled(state_dir: &Path) -> bool {
         .load()
         .ok()
         .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
+}
+
+/// Off unless `toggles.json` loads cleanly and turns warm `agy` sessions on.
+#[must_use]
+pub(crate) fn agy_warm_sessions_enabled(state_dir: &Path) -> bool {
+    ToggleStore::new(state_dir).load().is_ok_and(|state| state.agy_warm_sessions_enabled)
 }
 
 /// Route path for reading and updating live daemon/provider toggles.
@@ -180,7 +187,7 @@ fn normalize_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
-fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

@@ -89,7 +89,13 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8], max: usize) -> Result
 }
 
 fn tracked_view(t: &Tracked) -> Value {
-    json!({"live": t.live.value, "baseline": t.baseline.value, "samples": t.live.samples})
+    json!({
+        "live": t.live.value,
+        "baseline": t.baseline.value,
+        "samples": t.live.samples,
+        // The baseline stops learning while a model is degraded, so its count can lag.
+        "baseline_samples": t.baseline.samples,
+    })
 }
 
 fn rate_view(e: &Ewma) -> Value {

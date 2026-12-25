@@ -32,6 +32,7 @@ mod thread_tools;
 pub mod usage_history;
 pub mod usage_status;
 mod worktree_tools;
+mod backlog_tools;
 
 use fw_core::schema_sanitizer::sanitize_mcp_tool_descriptors;
 use regex::Regex;
@@ -208,6 +209,7 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
     tools.extend(thread_tools::NAMES.iter().map(|name| thread_tools::tool(name)));
     tools.extend(message_tools::NAMES.iter().map(|name| message_tools::tool(name)));
     tools.extend(schedule_tools::NAMES.iter().map(|name| schedule_tools::tool(name)));
+    tools.extend(backlog_tools::NAMES.iter().map(|name| backlog_tools::tool(name)));
     tools.extend(worktree_tools::NAMES.iter().map(|name| worktree_tools::tool(name)));
     tools.extend(device_tools::descriptors());
     tools.extend(preview_tools::descriptors());
@@ -251,6 +253,7 @@ pub fn call_tool(
         name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(name, args, skill_dir),
         name if message_tools::NAMES.contains(&name) => message_tools::handle_call(name, args, skill_dir),
         name if schedule_tools::NAMES.contains(&name) => schedule_tools::handle_call(name, args, skill_dir),
+        name if backlog_tools::NAMES.contains(&name) => backlog_tools::handle_call(name, args, skill_dir),
         name if worktree_tools::NAMES.contains(&name) => worktree_tools::handle_call(name, args, skill_dir),
         name if device_tools::is_device_tool(name) => {
             device_tools::handle_call(name, args, skill_dir)
@@ -351,6 +354,7 @@ pub fn raw_tool_descriptor_with_context(
         name if thread_tools::NAMES.contains(&name) => Some(thread_tools::tool(name)),
         name if message_tools::NAMES.contains(&name) => Some(message_tools::tool(name)),
         name if schedule_tools::NAMES.contains(&name) => Some(schedule_tools::tool(name)),
+        name if backlog_tools::NAMES.contains(&name) => Some(backlog_tools::tool(name)),
         name if worktree_tools::NAMES.contains(&name) => Some(worktree_tools::tool(name)),
         name if device_tools::is_device_tool(name) => device_tools::descriptors()
             .into_iter()

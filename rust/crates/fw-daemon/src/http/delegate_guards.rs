@@ -38,6 +38,8 @@ pub(crate) enum LaunchGateDenial {
     EngineSettingsUnavailable,
     ProviderPacingDenied,
     HardCap,
+    /// This computer is at its saved CPU or RAM guard.
+    HostGuard(&'static str),
 }
 
 impl LaunchGateDenial {
@@ -48,6 +50,7 @@ impl LaunchGateDenial {
             Self::EngineSettingsUnavailable => error(503, "engine_settings_unavailable"),
             Self::ProviderPacingDenied => error(503, "provider_pacing_denied"),
             Self::HardCap => error(503, "hard_cap"),
+            Self::HostGuard(reason) => error(503, reason),
         }
     }
 }
@@ -64,13 +67,15 @@ pub(super) fn reserve(
     read_only: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, Response> {
-    reserve_checked(store, svc, live, telemetry, status, provider, read_only, now)
+    // Dispatch evaluation applies the host guard itself, because it may choose a peer.
+    reserve_checked(store, svc, live, telemetry, status, provider, read_only, false, now)
         .map_err(LaunchGateDenial::into_response)
 }
 
 /// Shared delegate launch admission gate (provider pacing holds/slow, engine concurrency
-/// and open-PR limits, and the 85% worker hard cap). Used by both HTTP placement and
-/// checkpoint relaunch.
+/// and open-PR limits, host guards, and the 85% worker hard cap). Used by both HTTP
+/// placement and checkpoint relaunch. Set `local` when the worker must start on this
+/// computer. Otherwise the balancer applies each host's guard.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_delegate_launch(
     store: Option<&crate::toggles::ToggleStore>,
@@ -82,13 +87,45 @@ pub(crate) fn admit_delegate_launch(
     provider: &str,
     runner_provider: &str,
     read_only: bool,
+    local: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, LaunchGateDenial> {
-    let guard = reserve_checked(store, svc, live, telemetry, status, provider, read_only, now)?;
+    let guard = reserve_checked(store, svc, live, telemetry, status, provider, read_only, local, now)?;
     if crate::dispatch_eval::worker_capped(status, providers, runner_provider, now) {
         return Err(LaunchGateDenial::HardCap);
     }
     Ok(guard)
+}
+
+/// RAM and CPU percent in use on this computer.
+fn host_load(
+    live: Option<&LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+) -> (Option<f64>, Option<f64>) {
+    let hw = live
+        .and_then(|l| l.hardware_prober.as_ref())
+        .map(|p| p.probe_hardware());
+    let (tele_ram, tele_cpu) = telemetry.map_or((None, None), |t| t.host_load());
+    (
+        hw.as_ref().and_then(|h| h.ram.used_pct).or(tele_ram),
+        tele_cpu.or_else(|| hw.as_ref().and_then(|h| h.cpu.used_pct.or(h.cpu_pct))),
+    )
+}
+
+/// The saved host guard that stops new work on this computer, if one does.
+pub(super) fn host_guard(
+    toggles: &crate::toggles::ToggleState,
+    live: Option<&LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+) -> Option<&'static str> {
+    use fw_core::{elastic_pools::LOCAL_HOST, host_guards::{HostLimits, limits_for}};
+    let guards = toggles.engine_settings.as_ref()?.slot_refill.guards();
+    let limits = limits_for(guards, &[LOCAL_HOST, crate::host::name()]);
+    if limits == HostLimits::default() {
+        return None;
+    }
+    let (ram_pct, cpu_pct) = host_load(live, telemetry);
+    limits.held_by(ram_pct, cpu_pct)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -100,6 +137,7 @@ fn reserve_checked(
     status: &serde_json::Value,
     provider: &str,
     read_only: bool,
+    local: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, LaunchGateDenial> {
     use crate::engine_limits_gate::{Denial, admit_agent};
@@ -109,6 +147,9 @@ fn reserve_checked(
     let mut state = store
         .load()
         .map_err(|_| LaunchGateDenial::EngineSettingsUnavailable)?;
+    if local && let Some(reason) = host_guard(&state, live, telemetry) {
+        return Err(LaunchGateDenial::HostGuard(reason));
+    }
     let mut modes = serde_json::json!({"provider_pacing_modes":status["provider_pacing_modes"]});
     crate::runtime::overlay_persisted_pacing_modes(
         &mut modes,
@@ -140,12 +181,7 @@ fn reserve_checked(
         .and_then(|l| l.max_open_prs)
         .and_then(|_| open_count(live?, now))
         .map(|n| n as usize);
-    let hw = live
-        .and_then(|l| l.hardware_prober.as_ref())
-        .map(|p| p.probe_hardware());
-    let (tele_ram, tele_cpu) = telemetry.map_or((None, None), |t| t.host_load());
-    let ram_pct = hw.as_ref().and_then(|h| h.ram.used_pct).or(tele_ram);
-    let cpu_pct = tele_cpu.or_else(|| hw.as_ref().and_then(|h| h.cpu.used_pct.or(h.cpu_pct)));
+    let (ram_pct, cpu_pct) = host_load(live, telemetry);
     let policy =
         crate::slot_refill_publisher::live::effective_policy_for_state(store.state_dir(), &state);
     let constrained = crate::slot_refill_concurrency::host_constrained(&policy, ram_pct, cpu_pct);
@@ -181,17 +217,6 @@ fn reserve_checked(
     Ok(guard)
 }
 
-pub(super) fn admit(
-    policy: &AutoPolicy,
-    classification: &crate::auto_policy::ClassifyPromptResponse,
-    svc: &SessionService,
-    live: Option<&LiveServices>,
-    now: DateTime<Utc>,
-    read_only: bool,
-) -> Result<(LiveServices, f64), Response> {
-    admit_placement(policy, classification, svc, live, now, read_only, false)
-}
-
 pub(super) fn admit_placement(
     policy: &AutoPolicy,
     classification: &crate::auto_policy::ClassifyPromptResponse,
@@ -199,7 +224,7 @@ pub(super) fn admit_placement(
     live: Option<&LiveServices>,
     now: DateTime<Utc>,
     read_only: bool,
-    portable: bool,
+    peers_can_run: bool,
 ) -> Result<(LiveServices, f64), Response> {
     let mut services = live.cloned().unwrap_or_default();
     let hw = services
@@ -218,7 +243,7 @@ pub(super) fn admit_placement(
         _ => Vec::new(),
     };
     let observed: Vec<_> = peers.iter().map(AutoDelegatePeer::from).collect();
-    let peers_only = portable && read_only && policy.auto_delegate_mode == AutoDelegateMode::FullFleet
+    let peers_only = peers_can_run && policy.auto_delegate_mode == AutoDelegateMode::FullFleet
         && resources.ram_pct.is_some_and(|ram| ram >= policy.resource_guards.max_ram_pct);
     let decision = evaluate_placement_resources(
         policy,
@@ -342,12 +367,13 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     let store = crate::threads::ThreadStore::open(&root).unwrap();
     let svc = SessionService::new(store, Arc::new(crate::runner::StubAgentRunner::new()));
     let check = || {
-        admit(
+        admit_placement(
             &AutoPolicy::default(),
             &AutoPolicy::default().classify_prompt("Adjust the palette", &[]),
             &svc,
             Some(&live),
             Utc::now(),
+            false,
             false,
         )
     };

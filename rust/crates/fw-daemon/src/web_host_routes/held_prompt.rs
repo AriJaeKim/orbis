@@ -2,7 +2,12 @@
 
 use super::{prompt_provider_selection::PromptTarget, *};
 
+mod durable;
+pub(super) use durable::FailedTurn;
+
 pub(super) const MAX_HELD_PROMPTS: usize = 256;
+/// Nothing was held because [`MAX_HELD_PROMPTS`] prompts already wait.
+pub(super) const HELD_PROMPT_CAPACITY: &str = "held_prompt_capacity";
 
 static NEXT_HELD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -22,6 +27,8 @@ pub(crate) struct HeldPrompt {
     /// Permission the interrupted turn ran with. The resumed turn never gets more.
     pub(super) agy_mode: HeadlessMode,
     pub(super) permission_mode: Option<ClaudePermissionMode>,
+    /// Outage budget this prompt draws on. `None` for a usage limit.
+    pub(super) outage_scope: Option<String>,
     pub(super) in_flight_gen: Option<u64>,
 }
 
@@ -73,6 +80,17 @@ impl HeldPrompt {
         now: DateTime<Utc>,
         prompt_lock: Option<crate::storage::FileLock>,
     ) {
+        // ESTOP can engage after the tick reserves a prompt but before this worker runs.
+        if prompt_dispatch::estopped(config) {
+            if self.outage_scope.is_some() && let Some(outages) = &config.outages {
+                outages.release_probe(&self.route());
+            }
+            let id = self.candidate.id.clone();
+            if let Err(code) = config.restore_held_prompt(self) {
+                eprintln!("warning: thread {id} is no longer held for recovery: {code}");
+            }
+            return;
+        }
         let mut in_flight = InFlightHeldGuard {
             config,
             id: self.candidate.id.clone(),
@@ -91,16 +109,28 @@ impl HeldPrompt {
             None, body.to_string().as_bytes(), snap, Some(config), None, None, None, None,
             now, Some(&self), prompt_lock, &mut turn,
         );
+        let error = serde_json::from_slice::<Value>(&response.body)
+            .ok()
+            .and_then(|body| body["error"]["code"].as_str().map(str::to_owned));
+        let outages = config.outages.as_ref().filter(|_| self.outage_scope.is_some());
+        if let Some(outages) = outages {
+            outages.release_probe(&self.route());
+        }
         if response.status == 409
-            && serde_json::from_slice::<Value>(&response.body).is_ok_and(|v| {
-                matches!(
-                    v["error"]["code"].as_str(),
-                    Some("thread_prompt_already_running" | "restore_already_in_flight")
-                )
-            })
+            && matches!(
+                error.as_deref(),
+                Some("thread_prompt_already_running" | "restore_already_in_flight")
+            )
         {
             in_flight.disarm();
-            config.restore_held_prompt(self);
+            let id = self.candidate.id.clone();
+            if let Err(code) = config.restore_held_prompt(self) {
+                eprintln!("warning: thread {id} is no longer held for recovery: {code}");
+            }
+        } else if let Some(outages) = outages
+            && error.as_deref() != Some("provider_outage")
+        {
+            outages.clear_owner(crate::provider_outage::Owner::Thread(&self.candidate.id));
         }
         drop(in_flight);
         turn.finish(&response);
@@ -129,7 +159,7 @@ mod tests {
         }
     }
 
-    fn make_held(thread: &ThreadRecord, latest_msg_id: &str, reset_ms: i64) -> HeldPrompt {
+    pub(super) fn make_held(thread: &ThreadRecord, latest_msg_id: &str, reset_ms: i64) -> HeldPrompt {
         HeldPrompt {
             candidate: LimitRecoveryCandidate {
                 id: thread.id.clone(),
@@ -159,12 +189,13 @@ mod tests {
             max_agents: None,
             agy_mode: HeadlessMode::resolve(None, false, None),
             permission_mode: None,
+            outage_scope: None,
             in_flight_gen: None,
         }
     }
 
     #[test]
-    fn take_due_prompt_transfers_prompt_lock_and_409_requeues_held_prompt() {
+    fn estop_and_409_preserve_held_prompt_until_locked_resume() {
         let dir = crate::storage::tests::temp_root("fw-held-prompt-lock");
         let now = Utc::now();
         let reset_ms = now.timestamp_millis() - 1_000;
@@ -206,7 +237,7 @@ mod tests {
             .with_prompt_executor(Arc::new(OkExec))
             .with_prompt_threads(Arc::clone(&prod_store));
         let held = make_held(&thread, &msg.id, reset_ms);
-        cfg.restore_held_prompt(held.clone());
+        cfg.restore_held_prompt(held.clone()).unwrap();
 
         let status = json!({});
         let providers = json!({});
@@ -214,6 +245,23 @@ mod tests {
             status: &status,
             providers: &providers,
         };
+
+        let sessions = crate::runner::SessionService::without_runner(ThreadStore::open(&dir).unwrap());
+        let server = crate::http::LoopbackServer::bind(0, None).unwrap().with_web_host(cfg.clone());
+        crate::estop::engage(&dir, None, now).unwrap();
+        server.tick_usage_limit_recovery(&snap, &sessions, now);
+        let queued = || cfg.held_prompts.as_ref().unwrap().lock().unwrap()[&thread.id].in_flight_gen.is_none();
+        assert!(queued());
+        assert_eq!(sessions.get_thread(&thread.id).unwrap().messages.len(), 1);
+        crate::estop::clear(&dir).unwrap();
+
+        // Also cover ESTOP engaging between reservation and execution.
+        let (reserved, lock) = cfg.take_due_prompt(&prod_store, &status, now).unwrap();
+        crate::estop::engage(&dir, None, now).unwrap();
+        reserved.resume_with_lock(&snap, &cfg, now, Some(lock));
+        assert!(queued());
+        assert_eq!(sessions.get_thread(&thread.id).unwrap().messages.len(), 1);
+        crate::estop::clear(&dir).unwrap();
 
         // 1. If a peer DEV daemon holds the prompt lock, `take_due_prompt` skips it
         //    and leaves it queued; direct `resume_with_lock(..., None)` getting 409
@@ -332,7 +380,7 @@ mod tests {
             .with_prompt_executor(Arc::new(OkExec))
             .with_prompt_threads(Arc::clone(&prod_store));
         let held = make_held(&thread, &msg.id, reset_ms);
-        cfg.restore_held_prompt(held.clone());
+        cfg.restore_held_prompt(held.clone()).unwrap();
 
         let status = json!({});
         let providers = json!({"codex":{"enabled":true,"models":["gpt-5.4"]}});
@@ -472,11 +520,11 @@ mod tests {
             .with_prompt_threads(Arc::clone(&prod_store));
         let due_ms = (now - chrono::Duration::seconds(60)).timestamp_millis();
         let future_ms = (now + chrono::Duration::hours(1)).timestamp_millis();
-        cfg.restore_held_prompt(make_held(&thread, &msg.id, due_ms));
+        cfg.restore_held_prompt(make_held(&thread, &msg.id, due_ms)).unwrap();
         for i in 1..MAX_HELD_PROMPTS {
             let mut filler = make_held(&thread, &msg.id, future_ms);
             filler.candidate.id = format!("filler-{i}");
-            cfg.restore_held_prompt(filler);
+            cfg.restore_held_prompt(filler).unwrap();
         }
         assert_eq!(cfg.held_prompts.as_ref().unwrap().lock().unwrap().len(), MAX_HELD_PROMPTS);
 
@@ -489,7 +537,7 @@ mod tests {
         let stale_gen = dequeued.in_flight_gen.expect("in_flight_gen assigned");
         let mut overflow = make_held(&thread, &msg.id, future_ms);
         overflow.candidate.id = "overflow-257".into();
-        cfg.restore_held_prompt(overflow.clone());
+        assert_eq!(cfg.restore_held_prompt(overflow.clone()), Err(HELD_PROMPT_CAPACITY));
         assert!(!cfg.held_prompts.as_ref().unwrap().lock().unwrap().contains_key("overflow-257"));
 
         // Peer acquires restore lock; resume hits 409 and requeues into its reserved slot.
@@ -513,7 +561,7 @@ mod tests {
             generation: Some(stale_gen),
         };
         drop(stale_guard);
-        cfg.restore_held_prompt(overflow);
+        assert_eq!(cfg.restore_held_prompt(overflow), Err(HELD_PROMPT_CAPACITY));
         {
             let map = cfg.held_prompts.as_ref().unwrap().lock().unwrap();
             assert_eq!(map.len(), MAX_HELD_PROMPTS);
@@ -545,6 +593,7 @@ mod tests {
             archived: false,
             settled: false,
             permission_ceiling: None,
+            effort: None,
         };
         let cases = [
             // Tightened before resume: current (AcceptEdits) is stricter than held (BypassPermissions).

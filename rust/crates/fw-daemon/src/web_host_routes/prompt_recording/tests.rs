@@ -44,6 +44,7 @@ fn identical_wake_crashes_halt_on_fourth_restart() {
     let before = threads.lock().unwrap().get_thread(ID).unwrap().messages.len();
     let ctx = DrainContext {
         web: cfg.clone().for_schedule(),
+        fw_dir: None,
         auto_policy: None,
         provider_eval: None,
         status: json!({"meters":{"claude":{"enabled":true,"available":true,"auth_ok":true}}}),

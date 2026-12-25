@@ -79,6 +79,11 @@ impl LoopbackServer {
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) -> io::Result<Dispatch> {
         let server = self.clone();
+        // Best effort: without it the first page load compresses the index itself.
+        let web_host = self.web_host.clone();
+        let _ = thread::Builder::new()
+            .name("fw-web-prewarm".into())
+            .spawn(move || web_host.prewarm_index());
         let status = Arc::new(Mutex::new(Arc::new(initial.status.clone())));
         let current = status.clone();
         let providers = initial.providers.clone();
@@ -94,6 +99,7 @@ impl LoopbackServer {
                         thread::Builder::new()
                             .name("fw-http-handler".into())
                             .spawn_scoped(scope, || {
+                                server.install_interrupt();
                                 loop {
                                     let job = rx.lock().unwrap().recv();
                                     let Ok((request, _interrupt)) = job else {
@@ -308,7 +314,11 @@ impl LoopbackServer {
                 probe.headers.push(("Access-Control-Allow-Origin", "*".into()));
                 probe
             } else {
-                json_response(200, &health_value(self.environment, self.web_host.demo_mode))
+                let mut health = health_value(self.environment, self.web_host.demo_mode);
+                if let Some(outages) = &self.web_host.outages {
+                    health["outage_store_degraded"] = json!(outages.degraded());
+                }
+                json_response(200, &health)
             };
             encode_api_json(&head, &mut response);
             if head.method == "HEAD" {

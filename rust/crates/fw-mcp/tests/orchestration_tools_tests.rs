@@ -150,6 +150,12 @@ fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
         ("schedule_task", false, false),
         ("schedule_list", true, false),
         ("schedule_delete", false, true),
+        ("schedule_notepad", false, true),
+        ("backlog_claim", false, false),
+        ("backlog_claim_next", false, false),
+        ("backlog_heartbeat", false, false),
+        ("backlog_release", false, false),
+        ("backlog_complete", false, false),
         ("worktree_list", true, false),
         ("worktree_create", false, false),
         ("worktree_remove", false, true),
@@ -533,6 +539,41 @@ fn schedules_support_once_recurring_listing_and_deletion() {
 }
 
 #[test]
+fn schedule_notes_are_read_written_and_removed_by_key() {
+    let notepad = json!({"notepad":{"schedule_id":"sch-1","entries":[]}});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("GET /v1/schedules/sch-1/notepad", Value::Null, 200, notepad.clone()),
+        exchange(
+            "PUT /v1/schedules/sch-1/notepad",
+            json!({"key":"last seen","value":"v1"}),
+            200,
+            notepad.clone(),
+        ),
+        exchange(
+            "PUT /v1/schedules/sch-1/notepad",
+            json!({"key":"k","value":""}),
+            200,
+            notepad.clone(),
+        ),
+        exchange(
+            "DELETE /v1/schedules/sch-1/notepad?key=last%20seen%26x",
+            Value::Null,
+            200,
+            notepad.clone(),
+        ),
+    ]);
+    for args in [
+        json!({"id":"sch-1","action":"get"}),
+        json!({"id":"sch-1","action":"set","key":"last seen","value":"v1"}),
+        json!({"id":"sch-1","action":"set","key":"k","value":""}),
+        json!({"id":"sch-1","action":"delete","key":"last seen&x"}),
+    ] {
+        assert_eq!(assert_ok(skill.call("schedule_notepad", args)), notepad);
+    }
+    worker.join().unwrap();
+}
+
+#[test]
 fn worktrees_list_create_and_clean_remove_without_exposing_host_paths() {
     let row =
         json!({"id":"wt-1","branch":"feat/example","head_sha":"abc","path":"/tmp/fixture/wt-1"});
@@ -575,6 +616,34 @@ fn worktrees_list_create_and_clean_remove_without_exposing_host_paths() {
 }
 
 #[test]
+fn backlog_leases_reach_the_daemon_and_a_refusal_names_the_holder() {
+    let lease = "0123456789abcdef0123456789abcdef";
+    let won = json!({"ok":true,"item":{"id":"BL-0001"},"lease_id":lease,
+        "claimed_by_host":"pc-a","worker_id":"w1","expires_at":"2026-01-01T00:15:00+00:00"});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/backlog/BL-0001/claim", json!({"worker_id":"w1","lease_ttl_s":60}), 200, won.clone()),
+        exchange("POST /v1/backlog/claim-next", json!({"worker_id":"w2","slice_id":"s"}), 409,
+            json!({"error":"already_claimed","claimed_by_host":"pc-a","worker_id":"w1","expires_at":"soon"})),
+        exchange("POST /v1/backlog/BL-0001/heartbeat", json!({"lease_id":lease}), 200, json!({"ok":true})),
+        exchange("POST /v1/backlog/BL-0001/release", json!({"lease_id":lease}), 503,
+            json!({"error":{"code":"main_unreachable"}})),
+        exchange("POST /v1/backlog/BL-0001/complete", json!({"lease_id":lease,"head_sha":"abcdef1"}), 200, json!({"ok":true})),
+    ]);
+    let claim = skill.call("backlog_claim", json!({"id":"BL-0001","worker_id":"w1","lease_ttl_s":60}));
+    assert_eq!(assert_ok(claim), won);
+    let lost = skill.call("backlog_claim_next", json!({"worker_id":"w2","slice_id":"s"}));
+    assert!(lost.is_error);
+    assert_eq!(lost.payload, json!({"ok":false,"reason":"already_claimed","http_status":409,
+        "claimed_by_host":"pc-a","worker_id":"w1","expires_at":"soon"}));
+    assert_ok(skill.call("backlog_heartbeat", json!({"id":"BL-0001","lease_id":lease})));
+    let release = skill.call("backlog_release", json!({"id":"BL-0001","lease_id":lease}));
+    assert!(release.is_error);
+    assert_eq!(release.payload["reason"], "main_unreachable");
+    assert_ok(skill.call("backlog_complete", json!({"id":"BL-0001","lease_id":lease,"head_sha":"abcdef1"})));
+    worker.join().unwrap();
+}
+
+#[test]
 fn schema_validation_rejects_invalid_requests_before_daemon_discovery() {
     let skill = SkillDir::new();
     for (name, args) in [
@@ -597,6 +666,24 @@ fn schema_validation_rejects_invalid_requests_before_daemon_discovery() {
             json!({"name":"Test","prompt":"Check","cron":"0 1 * * *","once":true,"max_iterations":2}),
         ),
         ("schedule_delete", json!({"id":"../sch-1"})),
+        ("schedule_notepad", json!({"id":"../sch-1","action":"get"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"clear"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"get","key":"a"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"set","key":"a"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"delete"})),
+        (
+            "schedule_notepad",
+            json!({"id":"sch-1","action":"set","key":"a","value":"v".repeat(16 * 1024 + 1)}),
+        ),
+        // A monitor is a command the daemon runs. Agents cannot set one here.
+        (
+            "schedule_task",
+            json!({"name":"Test","prompt":"Check","cron":"0 1 * * *","monitor":{"command":"git"}}),
+        ),
+        ("backlog_claim", json!({"id":"../x","worker_id":"w"})),
+        ("backlog_claim", json!({"id":"BL-0001","worker_id":"w","lease_ttl_s":1})),
+        ("backlog_claim_next", json!({"slice_id":"s"})),
+        ("backlog_release", json!({"id":"BL-0001","force":true})),
         ("worktree_list", json!({"force":true})),
         ("worktree_create", json!({"id":"wt-1","branch":false})),
         ("worktree_remove", json!({"id":"wt-1","force":true})),

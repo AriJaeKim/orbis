@@ -16,6 +16,64 @@ pub struct SlotRefillSettings {
     /// Streams for a burn-mode provider. Omitted when config.json or the default decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burn_min_streams: Option<NonZeroU32>,
+    /// Per-project worker budgets. Omit to keep the saved pools. Send an empty list to remove them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_pools: Option<Vec<ProjectPoolSettings>>,
+    /// CPU and RAM limits by computer. Omit to keep the saved guards. Send an empty list to remove them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_guards: Option<Vec<HostGuardSettings>>,
+}
+
+/// Limits at which one computer stops taking new work. Set at least one of them.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "HostGuard")]
+pub struct HostGuardSettings {
+    /// Computer or linked host name. `local` is this computer, and `*` covers every host
+    /// without its own guard.
+    pub host: String,
+    /// From 10 to 100. Unknown CPU also stops new work once this is set. Null uses the `*` guard.
+    #[serde(default)]
+    pub max_cpu_pct: Option<u8>,
+    /// From 10 to 95. Null uses the `*` guard.
+    #[serde(default)]
+    pub max_ram_pct: Option<u8>,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn default_priority_weight() -> u32 {
+    100
+}
+
+/// One project's share of the refill ceiling.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ProjectPool")]
+pub struct ProjectPoolSettings {
+    /// Repository name such as `orbis`, or `owner/orbis`, in lower case.
+    pub project_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// Workers reserved while the project has work.
+    #[serde(default)]
+    pub min_workers: u32,
+    /// Null lets the project stretch to the global maximum.
+    #[serde(default)]
+    pub max_workers: Option<u32>,
+    /// Share of spare slots relative to other projects, from 1 to 10000.
+    #[serde(default = "default_priority_weight")]
+    pub priority_weight: u32,
+    /// Allows the project to use slots above `min_workers`.
+    #[serde(default = "enabled")]
+    pub stretch_enabled: bool,
+    /// Hosts that may run this project. Empty allows any healthy host. `local` is this computer.
+    #[serde(default)]
+    pub preferred_hosts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -38,6 +96,8 @@ pub struct EngineSettings {
     pub parallel_streams: Option<NonZeroU32>,
     pub slot_refill: SlotRefillSettings,
     pub limits: EngineLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_stagger_ms: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -123,6 +183,8 @@ pub struct TogglePatch {
     pub gate_queue_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_cache_economics_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_warm_sessions_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_dispatch_feature_requests: Option<bool>,
     #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
@@ -252,6 +314,7 @@ pub struct ToggleSettings {
     pub air_gap_mode: bool,
     pub gate_queue_enabled: bool,
     pub token_cache_economics_enabled: bool,
+    pub agy_warm_sessions_enabled: bool,
     #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub oss_reuse_check: Option<bool>,

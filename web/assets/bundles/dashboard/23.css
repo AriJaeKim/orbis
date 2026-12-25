@@ -1,0 +1,560 @@
+@keyframes orbis-flow-pop {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes orbis-flow-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes orbis-flow-stream {
+  to { stroke-dashoffset: -18; }
+}
+
+@keyframes orbis-flow-pulse {
+  from { stroke-dashoffset: 36; }
+  to { stroke-dashoffset: 0; opacity: 0.45; }
+}
+
+/* Inspector drawer */
+.orbis-flow__drawer {
+  position: fixed;
+  inset: auto 0 0;
+  width: 100%;
+  max-width: none;
+  max-height: 78vh;
+  max-height: 78dvh;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--flow-border);
+  border-radius: 16px 16px 0 0;
+  background: var(--flow-surface);
+  color: var(--flow-text);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.orbis-flow__drawer::backdrop {
+  background: rgb(4 8 16 / 70%);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.orbis-flow__drawer-header {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--flow-border);
+  background: var(--flow-surface);
+}
+
+.orbis-flow__drawer-header h2 {
+  min-width: 0;
+  margin: 0;
+  font-size: 1.1rem;
+  overflow-wrap: anywhere;
+}
+
+.orbis-flow__details {
+  padding: 0.85rem 1rem max(1rem, env(safe-area-inset-bottom));
+  overflow-wrap: anywhere;
+}
+
+.orbis-flow__details > :first-child {
+  margin-top: 0;
+}
+
+.orbis-flow__details a {
+  color: var(--flow-accent);
+}
+
+.orbis-flow__details pre {
+  padding: 0.8rem;
+  border: 1px solid var(--flow-border);
+  border-radius: 10px;
+  background: var(--flow-canvas);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+}
+
+.orbis-flow__sha {
+  font-family: ui-monospace, monospace;
+}
+
+@media (width > 720px) {
+  .orbis-flow {
+    --flow-gap: clamp(2.25rem, 4.5vw, 4.25rem);
+  }
+
+  .orbis-flow__grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 1.25rem 1.4rem 1.6rem;
+  }
+
+  .orbis-flow__drawer {
+    inset: 0 0 0 auto;
+    width: min(32rem, 100%);
+    height: 100%;
+    max-height: none;
+    border-radius: 16px 0 0 16px;
+  }
+}
+
+@media (max-width: 600px) {
+  .orb-mode-bar:where(.fw-has-flowchart):not(#_) {
+    overflow-x: auto;
+  }
+
+  .orb-mode-bar:where(.fw-has-flowchart):not(#_) .orb-mode-btn {
+    flex-shrink: 0;
+  }
+
+  .orb-mode-bar:where(.fw-has-flowchart):not(#_) .orb-mode-pip {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orbis-flow--enter .orbis-flow__card,
+  .orbis-flow--enter .orbis-flow__terminal,
+  .orbis-flow--enter .orbis-flow__wire,
+  .orbis-flow__stream,
+  .orbis-flow__edge--forward,
+  .orbis-flow__edge--reverse {
+    animation: none;
+  }
+
+  .orbis-flow__card {
+    transition: none;
+  }
+
+  .orbis-flow__card:hover {
+    transform: none;
+  }
+
+  .orbis-flow__dot {
+    display: none;
+  }
+}
+
+
+
+  /* ═══ LIVE CONSOLE · DEFAULT MODE = THINKING ONLY ═══ */
+  .pc-view-badge { display: none; }
+  [data-mode="default"] .pc-view-badge { display: inline-flex; }
+  [data-mode="default"] #promptConsoleLog .pc-log-line[data-pc-clean="0"] { display: none !important; }
+  [data-mode="default"] #promptConsoleLog .pc-log-line[data-pc-clean="1"].is-filtered-out { display: flex !important; }
+  [data-mode="default"] #pcFilterChips { display: none !important; }
+
+  /* ═══ WIDE DESKTOP · 1440 SHELL + 2-COLUMN OVERVIEW BENTO ═══ */
+  @media (min-width: 1024px) {
+    :root { --fw-wide-shell: 1440px; --fw-bento-gap: 14px; }
+    .app-main,
+    .header-inner,
+    .honor-inner,
+    .honor-keybar { max-width: var(--fw-wide-shell); }
+
+    html[data-mode] #tab-overview .simple-shell,
+    html[data-mode] #tab-overview > .pro-only.stack,
+    html[data-mode] #tab-overview .overview-live-work-stack {
+      max-width: none;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-auto-flow: row dense;
+      align-items: start;
+      gap: var(--fw-bento-gap);
+    }
+    html[data-mode] #tab-overview .simple-shell { margin: 8px 0 0; }
+    html[data-mode] #tab-overview .overview-live-work-stack { margin: var(--fw-bento-gap) 0 0; }
+    html[data-mode] #tab-overview .simple-shell > :empty,
+    html[data-mode] #tab-overview > .pro-only.stack > :empty { display: none; }
+
+    /* Full-span blocks: composer + console, provider/max-token rows, disclosures, Orbis, backlog */
+    #tab-overview [data-overview-block="composer"],
+    #tab-overview [data-overview-block="quotaPair"],
+    #tab-overview [data-overview-block="backlog"],
+    #tab-overview [data-overview-span="full"],
+    #tab-overview .new-advanced-menu,
+    #tab-overview [class*="orb-"],
+    #tab-overview [id^="orbit"] { grid-column: 1 / -1; }
+
+    /* Your AI Windows + Maximize Usage Mode: equal 1fr / 1fr columns, matching card chrome */
+    #tab-overview .overview-quota-pair {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: stretch;
+      gap: var(--fw-bento-gap);
+    }
+    html[data-mode="default"] #tab-overview .overview-quota-pair,
+    #tab-overview .overview-quota-pair.fw-pair-empty { grid-template-columns: minmax(0, 1fr); }
+    #tab-overview .overview-quota-pair > [data-overview-block] {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    #tab-overview .overview-quota-pair > [data-overview-block] > .panel {
+      flex: 1 1 auto;
+      margin: 0;
+      padding: 14px;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-lg);
+    }
+    #tab-overview .overview-quota-pair .panel-head { min-height: 30px; }
+    #tab-overview .overview-quota-pair .panel-title {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-2);
+    }
+    #tab-overview .overview-quota-pair .panel-title :is(.preview-pill, .tag) {
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      letter-spacing: 0.04em;
+      line-height: 1.5;
+    }
+    html:not([data-mode="default"]) #tab-overview .overview-quota-pair:not(.fw-pair-empty) :is(.overview-providers-grid, .maxtoken-prov-grid) {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  /* The pair wrapper only groups on desktop; elsewhere its slots flow exactly as before. */
+  @media (max-width: 1023.98px) {
+    #tab-overview .overview-quota-pair { display: contents; }
+  }
+
+  /* ═══ ORBIS PM FLOWCHART MODE (host wiring) ═══ */
+  #orb-stage-wrap.is-flowchart > :not(#orbFlowchartMount):not(.fwx-flow-zoom) { display: none !important; }
+  .orb-flowchart-mount {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 12px;
+    background: #0d1424;
+    color-scheme: dark;
+  }
+  .orb-flowchart-mount[hidden] { display: none !important; }
+  .orb-flowchart-mount:empty::before {
+    content: "Waiting for telemetry\2026";
+    display: block;
+    padding: 8px;
+    color: #b6c5dd;
+    font-size: 0.85rem;
+  }
+  .orch-open {
+    white-space: nowrap;
+  }
+
+  #orchPageOverlay {
+    position: fixed;
+    inset: var(--orch-viewport-top, 0px) 0 auto;
+    width: 100%;
+    height: var(--orch-viewport-height, 100dvh);
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    border: 0;
+    background: var(--bg-shell);
+    color: var(--ink);
+  }
+
+  #orchPageOverlay.is-expanded { inset-inline: 0; width: 100%; }
+  #orchPageOverlay::backdrop { background: var(--backdrop); }
+
+  .orch-page {
+    position: relative;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    height: 100%;
+  }
+
+  .orch-top, .orch-compose, .orch-delegate-sheet {
+    background: var(--bg-card);
+  }
+
+  .orch-top {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 4px 12px;
+    min-height: 56px;
+    padding: max(8px, env(safe-area-inset-top)) 16px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .orch-top h2 { margin: 0; font-size: 16px; }
+  .orch-back { grid-row: span 2; }
+
+  .orch-status {
+    justify-self: start;
+    max-width: 100%;
+    padding: 3px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    color: var(--ink-2);
+    font: 11px/1.3 var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+
+  .orch-status::before { content: "● "; color: var(--ink-2); }
+  .orch-status[data-tone="ok"]::before { color: var(--ok); }
+  .orch-status[data-tone="running"]::before { color: var(--accent); }
+  .orch-status[data-tone="blocked"]::before { color: var(--amber); }
+
+  .orch-stream-wrap {
+    position: relative;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .orch-stream {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 16px;
+  }
+
+  .orch-entry {
+    flex-shrink: 0;
+    align-self: flex-start;
+    max-width: min(100%, 60ch);
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--bg-card);
+    overflow-wrap: anywhere;
+  }
+
+  .orch-entry[data-kind="user"] {
+    align-self: flex-end;
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+  }
+
+  .orch-entry[data-kind="system"],
+  .orch-entry[data-kind="delegate"] {
+    font-family: var(--font-mono);
+    color: var(--ink-2);
+  }
+
+  .orch-entry > strong {
+    display: block;
+    margin-bottom: 3px;
+    font-size: 11px;
+    color: var(--ink-2);
+  }
+
+  .orch-entry p { margin: 0; font-size: 13px; white-space: pre-wrap; }
+
+  .orch-new {
+    position: absolute;
+    right: 16px;
+    bottom: 12px;
+    box-shadow: 0 2px 12px var(--backdrop);
+  }
+
+  #defaultFleetHubPanel.is-minimized .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  #defaultFleetHubPanel.is-minimized .panel-title {
+    min-width: 0;
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+  }
+  #defaultFleetHubPanel.is-minimized .fw-head-right {
+    flex: none;
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+  }
+  #defaultFleetHubPanel.is-minimized #dfhMinSummary {
+    display: none !important;
+  }
+
+  /* Collapsible Pro Routing Rules */
+  .fwx-routing-details {
+    width: 100%;
+  }
+  .fwx-routing-summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    padding: 2px 0;
+  }
+  .fwx-routing-summary::-webkit-details-marker { display: none; }
+  .fwx-routing-summary-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .fwx-routing-chev {
+    font-size: 12px;
+    color: var(--ink-3);
+    transition: transform 0.16s ease;
+    display: inline-block;
+  }
+  .fwx-routing-details[open] .fwx-routing-chev {
+    transform: rotate(180deg);
+  }
+  .fwx-routing-body {
+    padding-top: 8px;
+  }
+
+  /* Overview single inline composer toolbar (T3-style parity) */
+  #promptComposer .composer-toolbar.fw-inline-toolbar {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: nowrap;
+    padding-top: 8px;
+    margin-top: 6px;
+    border-top: 1px solid var(--line);
+  }
+  #promptComposer .composer-inline-scroll {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    min-width: 0;
+    flex: 1 1 auto;
+    padding: 2px 0;
+  }
+  #promptComposer .composer-inline-scroll::-webkit-scrollbar { display: none; }
+  #promptComposer .composer-inline-scroll > * { flex: none; }
+  #promptComposer .composer-inline-scroll .clarify-pill,
+  #promptComposer .composer-inline-scroll .delegate-pill,
+  #promptComposer .composer-inline-scroll .composer-target-pill,
+  #promptComposer .composer-inline-scroll .tool-btn {
+    min-height: 32px;
+    height: 32px;
+    white-space: nowrap;
+  }
+  #promptComposer .composer-actions-right {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  #promptComposer #composerTargetMenu.is-open,
+  #promptComposer #composerDelegateMenu.is-open {
+    position: fixed !important;
+    left: 50% !important;
+    right: auto !important;
+    top: auto !important;
+    bottom: max(76px, calc(env(safe-area-inset-bottom, 0px) + 68px)) !important;
+    transform: translateX(-50%);
+    width: min(320px, calc(100vw - 24px)) !important;
+    max-height: 70dvh;
+    overflow-y: auto;
+    z-index: 95 !important;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+  }
+
+  /* T3-style sleek full-page chat redesign (theme-aware using live FW CSS vars) */
+  #orchPageOverlay {
+    background: var(--bg);
+    color: var(--ink);
+  }
+  .orch-page {
+    background: var(--bg);
+  }
+  .orch-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-shell);
+  }
+  .orch-top-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .orch-back-icon {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--ink);
+    font-size: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: none;
+  }
+  .orch-back-icon:hover { background: var(--bg-hover); }
+  .orch-title-stack { display: flex; flex-direction: column; min-width: 0; }
+  .orch-title-stack h2 { margin: 0; font: 600 15.5px/1.2 var(--font-sans); color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .orch-subtitle { font: 500 11.5px/1.25 var(--font-sans); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .orch-top-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+  .orch-top-icon-btn {
+    width: 34px; height: 34px; padding: 0; border: 0; border-radius: 10px;
+    background: transparent; color: var(--ink-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .orch-top-icon-btn:hover { background: var(--bg-hover); color: var(--ink); }
+
+  .orch-stream {
+    padding: 16px 16px 14px;
+    gap: 16px;
+    font-family: var(--font-sans) !important;
+  }
+  .orch-entry {
+    border: 0 !important;
+    background: transparent !important;
+    padding: 2px 0 !important;
+    box-shadow: none !important;
+    max-width: 100% !important;
+    font: 400 14px/1.55 var(--font-sans) !important;
+    color: var(--ink);
+  }
+  .orch-entry pre,
+  .orch-entry .orch-body,
+  .orch-entry p {
+    font: 400 14px/1.55 var(--font-sans) !important;
+    white-space: pre-wrap;
+    margin: 0;
+  }
+  .orch-entry code {
+    font-family: var(--font-mono) !important;
+    font-size: 12.5px;
+    background: var(--bg-raised);
+    padding: 1px 5px;
+    border-radius: 6px;
+  }

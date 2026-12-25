@@ -62,6 +62,60 @@ The current thread supplies the parent ID. Its history stays local. The sender p
 `/v1/delegates` with a named target node and `remote_project_id`. An unavailable target
 fails the request. The daemon never retries the work on a different computer.
 
+## Main and backup configuration
+
+One computer can be Main and one can be Backup. The others are Workers, which is the default.
+Main shares four groups of settings with its linked peers:
+
+- Auto routing rules
+- Safety guardrails
+- Slot refill settings
+- Provider pacing, including per-model rules
+
+Other settings stay local. Passwords, tokens, cookies, TLS keys, account data and local file paths
+are never included. Main leaves out rules that contain a path or something that looks like a secret.
+
+To set it up:
+
+1. Link the computers in both directions and keep fleet service sharing enabled.
+2. On each computer, open Peer computers on the web or Fleet settings on desktop. Choose the same
+   Main and Backup on all of them. A role is a local choice. A peer cannot change it or make itself Main.
+3. Select **Sync Now** or wait for the next refresh. In Sync means that this computer has the
+   latest revision it could verify.
+
+Change shared settings on Main. Main replaces changes that you make to those four groups on a Backup or
+Worker. Each snapshot has a schema version, revision, update time, SHA-256 hash, source node and source role.
+A follower rejects a snapshot with a wrong hash, an older revision, an unknown or missing field or a
+source that is not the selected computer. It then keeps its current settings.
+
+When Main is offline, Backup serves its last verified snapshot and Workers show **Fallback Active**.
+Main counts as offline if it cannot be reached or its Tailscale address answers while Orbis is stopped.
+A refusal or invalid reply from Main does not start fallback.
+
+Backup never creates a new revision, and Main never applies settings from a peer. When Main returns,
+its own settings win. If its peers hold a newer revision, Main continues after that revision. After you
+restore Main from an old copy, check its settings, because it then shares the restored ones.
+If two computers are both set to Main, sharing stops and the status asks you to choose one.
+If one peer has an unusable revision, it shows **Refused** and the other peers still update.
+
+### What each computer trusts
+
+The hash finds damage. It is not a signature and does not prove who made a snapshot. Trust comes from
+the peer session and the roles you choose on each computer:
+
+- **Main** trusts no peer for these settings.
+- **Backup** accepts snapshots only from the peer you selected as Main.
+- **Worker** accepts snapshots from Main. While Main is offline, it also accepts them from Backup, but
+  only after it has synced with that Main at least once and only for the same Main node ID.
+  Choosing a different Main clears this record.
+
+A Worker cannot detect a Backup that changes the settings it passes on while Main is offline. Choose a
+Backup that you trust as much as Main. When Main returns, it replaces those settings.
+
+The state is in `config-sync.json` in the daemon state directory. Do not copy it to another
+computer. `GET /v1/peers` returns the status under `config_sync`. `POST /v1/peers` accepts the
+actions `set_role` and `sync_config`. Peer sessions use `/v1/peers?scope=config_sync`.
+
 ## Schedule and backlog failover
 
 Link each computer to every other member in both directions. Allow service sharing
@@ -91,6 +145,53 @@ Linked peer sessions inspect `GET /v1/peers?scope=lease` and send newer lease
 records to `POST /v1/peers?scope=lease_handoff`. Both require an identified
 source and schedule sharing. Replayed or conflicting epochs return HTTP 409.
 Keep `failover-leases.json` local to each daemon and preserve it through restarts.
+
+## Task claims across computers
+
+One computer, called Main, grants every backlog lease from its own ledger. Choose it once
+on each linked computer. Linked computers must allow service sharing. This choice is separate from the
+Main role for shared configuration, and Backup never grants leases.
+
+```sh
+fleet-watch backlog main local               # on Main
+fleet-watch backlog main main.example.ts.net # on the others: the linked name of Main
+```
+
+On Main, select the projects to share under **Allow incoming read-only work**. Linked
+computers can claim tasks only in those projects.
+
+Claim a task before you start it, and renew the lease while you work.
+
+```sh
+fleet-watch backlog claim-next --worker builder-1 --project fw
+fleet-watch backlog heartbeat BL-0001 --lease LEASE
+fleet-watch backlog complete BL-0001 --lease LEASE --pr https://github.com/example/app/pull/1
+```
+
+The MCP tools are `backlog_claim`, `backlog_claim_next`, `backlog_heartbeat`,
+`backlog_release` and `backlog_complete`. The same actions are available under
+`POST /v1/backlog`. A lease lasts 900 seconds unless you set `lease_ttl_s` (30 to 86400).
+
+- The first claim wins. Later claims return HTTP 409 with `already_claimed` and the holder.
+- An expired lease returns the task to the queue. The old holder can no longer renew or complete it.
+- Tasks with overlapping `file_scope` paths in one project are not leased together. A task without a
+  scope is not checked for overlap.
+- Main records the linked name of the computer that asks. It ignores a different `host_id`.
+- Only Main can force a release. Before you do, make sure that the worker has stopped.
+- If Main is offline, claims return HTTP 503 and no local lease is created. The same applies when
+  computers are linked and no Main is set (`main_not_configured`).
+- An emergency stop on a computer also blocks new claims that it would forward to Main.
+- Automatic refill starts tasks only on Main, or on a computer that does not follow another Main.
+  While computers are linked and no Main is set, claims are refused but refill still runs on each
+  computer, from that computer's own ledger. Set Main on every computer to stop refill on the others.
+
+Task IDs in claims are IDs in Main's ledger. Lists, new items and edits still use the local ledger
+of each computer, so create shared tasks on Main. `fleet-watch backlog split-slice` on Main divides a
+slice into child tasks. A child cannot be split again, and one parent can have at most 50 children in
+total. If a split gets no reply, you can repeat it when it names a parent: Main returns `already_split`
+while any child is unfinished. A split without a parent has no such check, so look for the tasks on
+Main before you repeat it. Schedule failover does not move Main. To change Main, stop the workers and
+run `backlog main` again on every computer.
 
 ## Check results
 
@@ -130,3 +231,11 @@ source_thread_id and the displayed epoch (zero for a new mirror). Supply standby
 auto_failover for a toggle or project_id to select an explicit local project when the origin
 has no unique match. Only reciprocal peer sessions can push t3_checkpoints. A peer cannot
 enable auto-resume or initiate a launch.
+
+## Polling the peer list
+
+`GET /v1/peers` answers from memory. It never contacts a peer, opens a database or runs a
+command while the client waits. A background refresh updates the T3 section once it is five
+seconds old, or later when the last scan was slow. `t3` is null until the first refresh after a
+daemon start completes. Changes made through `POST /v1/peers` are visible to the next read.
+Roles and sync status also come from memory. `config-sync.json` is read again only after it changes.

@@ -168,9 +168,8 @@ impl ToggleStore {
         if let Some(v) = patch.ad_hoc_mode {
             next.ad_hoc_mode = v;
         }
-        if let Some(v) = patch.token_cache_economics_enabled {
-            next.token_cache_economics_enabled = v;
-        }
+        next.token_cache_economics_enabled = patch.token_cache_economics_enabled.unwrap_or(next.token_cache_economics_enabled);
+        next.agy_warm_sessions_enabled = patch.agy_warm_sessions_enabled.unwrap_or(next.agy_warm_sessions_enabled);
         if let Some(v) = patch.gate_queue_enabled {
             next.gate_queue_enabled = v;
         }
@@ -192,24 +191,7 @@ impl ToggleStore {
                 next.fleet_sharing.local_llms = v;
                 next.share_tailscale_local_llms = v;
             }
-            if let Some(v) = fs_patch.rag {
-                next.fleet_sharing.rag = v;
-            }
-            if let Some(ids) = &fs_patch.shared_project_ids {
-                next.fleet_sharing.shared_project_ids.clone_from(ids);
-            }
-            if let Some(v) = fs_patch.skills {
-                next.fleet_sharing.skills = v;
-            }
-            if let Some(v) = fs_patch.services {
-                next.fleet_sharing.services = v;
-            }
-            if let Some(v) = fs_patch.schedules {
-                next.fleet_sharing.schedules = v;
-            }
-            if let Some(v) = fs_patch.updates {
-                next.fleet_sharing.updates = v;
-            }
+            next.fleet_sharing.merge_fields(fs_patch);
             if let Some(ref peers_patch) = fs_patch.peers {
                 for (key, maybe_peer_patch) in peers_patch {
                     match maybe_peer_patch {
@@ -282,7 +264,7 @@ impl ToggleStore {
             }
         }
         if let Some(settings) = &patch.engine_settings {
-            next.engine_settings = Some(settings.clone());
+            next.engine_settings = Some(settings.clone().keeping_lists(&next.engine_settings));
         }
         if let Some(mode) = patch.pq_tls {
             next.pq_tls = mode;
@@ -449,6 +431,17 @@ impl ToggleStore {
         {
             return Err(ToggleError::TooManyProviders);
         }
+        self.commit(next, policy.as_ref(), now_ms, mirror)
+    }
+
+    /// Finish a change begun under [`WRITE_LOCK`].
+    fn commit(
+        &self,
+        mut next: ToggleState,
+        policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+        now_ms: i64,
+        mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
+    ) -> Result<ToggleState, ToggleError> {
         next.schema_version = TOGGLES_SCHEMA_VERSION;
         next.persisted_revision = next
             .persisted_revision
@@ -457,7 +450,7 @@ impl ToggleStore {
         next.updated_at_ms = now_ms;
         project_colab(&mut next);
         next.validate()?;
-        let next = managed_settings(next, policy.as_ref(), false, true)?;
+        let next = managed_settings(next, policy, false, true)?;
 
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
         let path = self.path();
@@ -475,6 +468,7 @@ impl ToggleStore {
 #[path = "managed.rs"]
 mod managed;
 use managed::managed_settings;
+pub(super) mod config_sync;
 
 #[cfg(test)]
 mod tests {

@@ -76,10 +76,9 @@ export function threadMessagesToStreamEntries(
     entries.push({
       seq,
       kind: mapRoleToStreamKind(msg.role),
-      // Keep user previews mounted when older history shifts the sequence number.
-      ...(msg.role === "assistant" || msg.role === "user" ? {
-        replyId: JSON.stringify([thread.id, msg.id]),
-      } : {}),
+      // Stable row identity: keeps previews mounted when older history shifts `seq`,
+      // and keeps same-timestamp system rows apart.
+      replyId: JSON.stringify([thread.id, msg.id]),
       ...(msg.role === "assistant" ? {
         streaming: Boolean((msg.streaming || msg.status === "streaming" || msg.status === "running" ||
           (delta && delta.length > msg.content.length)) && !msg.finish_reason && !isPartial),
@@ -116,8 +115,8 @@ export function threadMessagesToStreamEntries(
     const seq = entries.length + 1;
     const text = d.summary && d.summary.trim().length > 0 ? d.summary : `${d.provider}/${d.model}`;
     const prior = last?.entries[seq - 1];
-    const unchanged = prior?.agent === d.id && prior.status === d.state && prior.text === text;
-    entries.push(unchanged ? prior : { seq, kind: "delegate", agent: d.id, status: d.state, text });
+    const unchanged = prior?.agent === d.id && prior.status === d.state && prior.model === d.model && prior.text === text;
+    entries.push(unchanged ? prior : { seq, kind: "delegate", agent: d.id, model: d.model, status: d.state, text });
   }
 
   return entries;

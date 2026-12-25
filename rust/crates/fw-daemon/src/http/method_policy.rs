@@ -29,6 +29,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::TokenEconomics
         | Resource::TelemetryResources
         | Resource::DelegationBalance
+        | Resource::SlotRefillPools
         | Resource::TailscaleStatus
         | Resource::Doctor
         | Resource::StandaloneCutover
@@ -51,6 +52,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::PromptBudget
         | Resource::TurnEvents
         | Resource::TurnSettlement
         | Resource::ThreadOutput
@@ -95,9 +97,11 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::WorktreePrune | Resource::CustomScriptRun(_) => method == "POST",
         Resource::CoreVerify => method == "POST",
         Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
-        Resource::Packs => matches!(method, "GET" | "POST"),
+        Resource::Packs | Resource::PackRemovals => matches!(method, "GET" | "POST"),
         Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
         Resource::PackExport(_) => method == "POST",
+        Resource::PackWaivers(_) => method == "PUT",
+        Resource::PackRemoval(_) => method == "DELETE",
         Resource::ReviewProcess(target) => target.allows(method),
         Resource::Experiments(route) => route.allows(method),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
@@ -119,7 +123,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::BacklogClose | Resource::RagDocument | Resource::RagSyncConfig => {
+        | Resource::BacklogClose | Resource::BacklogLease | Resource::RagDocument | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
@@ -168,6 +172,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::UpdaterCheck
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_)
         | Resource::CoachLessonsPropose
         | Resource::CoachTick
         | Resource::CoachLessonsVerify
@@ -193,15 +198,21 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
         Resource::MemoryFiles => matches!(method, "GET" | "HEAD"),
         Resource::MemoryFile(_) => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::Estop => matches!(method, "GET" | "HEAD" | "POST" | "DELETE"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
         Resource::T3Read(_) => matches!(method, "GET" | "HEAD"),
         Resource::T3Send(_) => method == "POST",
-        Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::T3Threads | Resource::Schedules | Resource::ScheduleBlueprints => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
-        Resource::ScheduleRun(_) => method == "POST",
+        Resource::ScheduleRun(_) | Resource::ScheduleBlueprintInstantiate(_) => method == "POST",
+        Resource::ScheduleBlueprint(_) => matches!(method, "PUT" | "DELETE"),
+        Resource::ScheduleNotepad(_) => matches!(method, "GET" | "HEAD" | "PUT" | "DELETE"),
+        Resource::ScheduleIncidents => matches!(method, "GET" | "HEAD"),
+        Resource::ScheduleIncident(_) => method == "PATCH",
         Resource::Desktop(route) => route.methods().split(", ").any(|m| m == method),
         Resource::HookTimers | Resource::HooksCustom => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::HooksWriteScan => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::HookTimerRun(_) => method == "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => {
@@ -212,6 +223,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         }
         Resource::Messages => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::MessageAck(_) => method == "POST",
+        Resource::Deliveries(route) => route.accepts(method),
         Resource::PrWatchSettings => method == "PUT",
         Resource::XWatch => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => {

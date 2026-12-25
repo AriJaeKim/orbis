@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
-const fsMod = "node:fs";
-const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8") as string;
+const html = dashboardHtml;
 const card = html.match(/<section [^>]*id="tokenEconomicsDetails"[\s\S]*?<\/section>/)![0];
 const code = html.slice(html.indexOf("  function initTokenEconomics()"), html.indexOf("  function toast(", html.indexOf("  function initTokenEconomics()")));
 const init = new Function("serverToggles", code + "\ninitTokenEconomics();");

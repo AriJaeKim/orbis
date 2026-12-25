@@ -2,7 +2,7 @@
 
 Use the client's MCP settings to register `fw-mcp` and the client's hook settings to enable supported `fw-hook-shim` modules. Review the active configuration for each client.
 
-See [MCP setup](mcp-read-only.md) and [native hooks](hooks.md).
+See [MCP setup](mcp-read-only.md), [native hooks](hooks.md) and [pinned packs](CONTENT_PINS.md).
 
 ## Native client installation
 
@@ -15,12 +15,12 @@ the command. Use `--host-home DIR` for a disposable absolute home and
 | Registration | Values for `--module` |
 | --- | --- |
 | UserPromptSubmit | usage_hook, lesson_prompt_inject, rag_inject |
-| PreToolUse | auto_refill, dispatch_gate_hook, guard_commands, guard_paths, guard_protected_branches, prompt_cache_guard, surgical_read_guard |
+| PreToolUse | auto_refill, dispatch_gate_hook, guard_commands, guard_paths, guard_protected_branches, prompt_cache_guard, surgical_read_guard, write_security_scan |
 | SessionStart, UserPromptSubmit, PostToolUse | child_checkpoint |
 | Stop, PreCompact, PostToolUse, SessionStart | handoff_snapshot |
 | Claude statusLine | usage_statusline |
 
-The five guards use `hooks.json` in the skill directory. Configure their
+The six guards use `hooks.json` in the skill directory. Configure their
 policies before enabling them. Installation preserves unrelated settings,
 backs up an existing file beside it and verifies the written bytes. Restore
 the printed backup to undo the change. For a newly created file remove the

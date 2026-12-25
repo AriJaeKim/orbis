@@ -352,7 +352,7 @@ test("viewport admission ignores offscreen, discarded and scrolled-away queued t
 
 test("Markdown, local media URLs, upload aliases and metadata share reads only within one scope", async t => {
   const { window, root, calls, media, created, revoked, fire } = fixture(t, [ok(), ok(), ok()]);
-  const html = read("../index.html");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const section = (a, b) => html.slice(html.indexOf(a), html.indexOf(b, html.indexOf(a)));
   window.eval(section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
     section("function appendInlineRich(", "// 1. Compact Auto pill"));
@@ -385,7 +385,7 @@ test("rich text accepts canonical T3 images and raw Windows percent names, keepi
   window.routes = await import("data:text/javascript;base64," +
     Buffer.from(read("generated/v1-routes.js")).toString("base64"));
   const url = window.routes.v1Route("getIntegrationsT3AttachmentsId", "pic_1");
-  const html = read("../index.html");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const section = (a, b) => html.slice(html.indexOf(a), html.indexOf(b, html.indexOf(a)));
   window.eval(section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
     section("function appendInlineRich(", "// 1. Compact Auto pill"));
@@ -733,7 +733,7 @@ test("blob eviction skips zoomed image in open dialog and parked evicted thumbna
 
 test("fw-local-image connectedCallback deduplicates T3 attachment inside nested Markdown", async t => {
   const { window, root, media, calls } = fixture(t, [ok()]);
-  const html = read("../index.html").replace(/\r\n/g, "\n");
+  const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
   const start = html.indexOf('if (window.customElements && !window.customElements.get("fw-local-image"))');
   const end = html.indexOf("function renderInline(", start);
   window.eval(html.slice(start, end));
@@ -762,7 +762,7 @@ test("fw-local-image connectedCallback deduplicates T3 attachment inside nested 
 
 test("fwPrivateFetch allows /v1/attachments and T3 draft surfaces retryable errors on 401 and 5xx", async () => {
   const vm = require("node:vm");
-  const html = read("../index.html").replace(/\r\n/g, "\n");
+  const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
   const section = (a, b) => html.slice(html.indexOf(a), html.indexOf(b, html.indexOf(a)));
   const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
   const calls = [];

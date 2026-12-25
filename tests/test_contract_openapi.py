@@ -30,7 +30,10 @@ T3 = "/v1/integrations/t3"
 MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
 THREAD_READ = {
     "/v1/thread-output": {"get": ("Ui", None, "ThreadOutputResponse")},
-    "/v1/threads": {"get": ("Ui", None, "ThreadListResponse")},
+    "/v1/threads": {
+        "get": ("Ui", None, "ThreadListResponse"),
+        "post": ("Ui", "ThreadCreateRequest", "ThreadClearResponse"),
+    },
     "/v1/threads/{id}/profile": {
         "get": ("Ui", None, "ThreadProfileResponse"),
         "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
@@ -59,6 +62,12 @@ THREAD_READ = {
     T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
 }
 SESSION_OR_BEARER = {
+    "/v1/backlog/split-slice": {"post": ("Operator", "SplitSliceRequest", "SplitSliceResponse")},
+    "/v1/backlog/claim-next": {"post": ("Operator", "ClaimNextBacklogRequest", "BacklogLeaseResponse")},
+    "/v1/backlog/{id}/claim": {"post": ("Operator", "ClaimBacklogRequest", "BacklogLeaseResponse")},
+    "/v1/backlog/{id}/heartbeat": {"post": ("Operator", "HeartbeatBacklogRequest", "BacklogHeartbeatResponse")},
+    "/v1/backlog/{id}/release": {"post": ("Operator", "ReleaseBacklogRequest", "BacklogLeaseEnded")},
+    "/v1/backlog/{id}/complete": {"post": ("Operator", "CompleteBacklogRequest", "BacklogLeaseEnded")},
     "/v1/threads/{id}/profile": {
         "get": ("Ui", None, "ThreadProfileResponse"),
         "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
@@ -80,6 +89,15 @@ SESSION_OR_BEARER = {
     },
     "/v1/backlog/{id}/close": {"post": ("Operator", "CloseBacklogRequest", "BacklogClosed")},
     "/v1/schedules/{id}/run": {"post": ("Operator", "RunScheduleRequest", "ScheduleQueued")},
+    "/v1/schedules/{id}/notepad": {
+        "get": ("Ui", None, "ScheduleNotepadResponse"),
+        "put": ("Ui", "SetScheduleNote", "ScheduleNotepadResponse"),
+        "delete": ("Ui", None, "ScheduleNotepadResponse"),
+    },
+    "/v1/schedules/incidents": {"get": ("Ui", None, "ScheduleIncidentsResponse")},
+    "/v1/schedules/incidents/{id}": {
+        "patch": ("Ui", "UpdateScheduleIncident", "ScheduleIncidentResponse"),
+    },
 }
 
 
@@ -157,8 +175,7 @@ class ContractTests(unittest.TestCase):
         routes.extend((app / "v1-client.ts").read_text(encoding="utf-8") for app in apps)
         contracts = [(app / "v1-contract.ts").read_text(encoding="utf-8") for app in apps]
         for path, methods in (SESSION_OR_BEARER | THREAD_READ).items():
-            extra = {"post"} if path == "/v1/threads" else set()
-            self.assertEqual(set(self.paths[path]), set(methods) | extra, path)
+            self.assertEqual(set(self.paths[path]), set(methods), path)
             for verb, (audience, request, response) in methods.items():
                 with self.subTest(path=path, verb=verb):
                     op = self.paths[path][verb]
@@ -183,10 +200,11 @@ class ContractTests(unittest.TestCase):
         for path, names in (
             ("rag/threads/search", {"q", "query", "project_id", "thread_id", "role", "limit", "include_delegates"}),
             ("threads", {"view", "include_children", "project", "archived", "limit", "cursor"}),
-            ("threads/{id}", {"max_bytes", "cursor", "full", "preview", "include_delegates"}),
-            ("integrations/t3/threads", {"offset"}),
+            ("threads/{id}", {"max_bytes", "cursor", "full", "preview", "include_delegates", "subthreads_limit", "subthreads_cursor"}),
+            ("integrations/t3/threads", {"offset", "limit", "view"}),
             ("integrations/t3/threads/{id}",
-             {"limit", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id"}),
+             {"limit", "tail", "before", "since_position", "view", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id",
+              "subthreads_limit", "subthreads_cursor"}),
             ("integrations/t3/outputs", {"limit", "cursor"}),
         ):
             params = self.paths["/v1/" + path]["get"]["parameters"]
@@ -302,6 +320,7 @@ class ContractTests(unittest.TestCase):
             self.assertNotIn(field, tool["properties"])
         result = self.schemas["ThreadToolResult"]
         self.assertCountEqual(result["required"], ["project_id", "tool"])
+        self.assertIn("tool_call_id", result["properties"])
         self.assertFalse(result["additionalProperties"])
         self.assertEqual(plain["properties"]["response_view"]["enum"], ["full", "receipt"])
         self.assertNotIn("response_view", plain["required"])
@@ -397,12 +416,14 @@ class ContractTests(unittest.TestCase):
 
     def test_conditional_reads_have_bodyless_not_modified_responses(self):
         for resource in ("status", "providers", "delegates", "pacing", "capabilities",
-                         "live", "threads", "threads/{id}", "integrations/t3/threads/{id}", "rag/query"):
+                         "live", "threads", "threads/{id}", "integrations/t3/threads",
+                         "integrations/t3/threads/{id}", "rag/query"):
             responses = self.paths["/v1/" + resource]["get"]["responses"]
             self.assertNotIn("content", responses["304"])
             if resource in ("status", "providers", "delegates"):
                 self.assertIn("content", responses["default"])
-        self.assertNotIn("304", self.paths["/v1/threads"]["post"]["responses"])
+        for resource in ("threads", "integrations/t3/threads"):
+            self.assertNotIn("304", self.paths["/v1/" + resource]["post"]["responses"])
 
     def test_operations_are_dispatched(self):
         # Include mounted helper policies (notably DriftRoute::allow) alongside direct dispatch.

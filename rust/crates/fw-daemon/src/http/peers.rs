@@ -49,11 +49,17 @@ pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&Live
 }
 
 fn transfer_error(code: &'static str) -> Response {
-    error(if code == "t3_runtime_restricted" { 403 } else { 409 }, code)
+    let status = match code {
+        "t3_runtime_restricted" => 403,
+        crate::estop::BLOCKED => 503,
+        _ => 409,
+    };
+    error(status, code)
 }
 
 #[test]
 fn transfer_runtime_ceiling_is_forbidden() {
+    assert_eq!(transfer_error(crate::estop::BLOCKED).status, 503);
     let response = transfer_error("t3_runtime_restricted");
     assert_eq!(response.status, 403);
     assert!(String::from_utf8_lossy(&response.body).contains("t3_runtime_restricted"));
@@ -62,8 +68,9 @@ fn transfer_runtime_ceiling_is_forbidden() {
 
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
-        ("GET", Some("scope=local" | "scope=projects" | "scope=lease"))
-        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints")) => true,
+        ("GET", Some("scope=local" | "scope=projects" | "scope=lease" | "scope=config_sync"))
+        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync"
+            | "scope=backlog_claim")) => true,
         ("GET", Some(query)) => result_id(query).is_some(),
         _ => false,
     }
@@ -110,9 +117,16 @@ enum Change {
     Unlink {
         node_id: String,
     },
+    /// Without `node_id`, change this computer's role.
+    SetRole {
+        node_id: Option<String>,
+        role: fw_core::config_sync::PeerRole,
+    },
+    SyncConfig,
 }
 
 pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
+    let mut role_error = None;
     let revoked = match parse_json_body_with_limit(body, 8192)? {
         Change::YieldLease => {
             let notified = b.yield_lease().ok_or_else(|| error(409, "lease_fenced"))?;
@@ -136,12 +150,41 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
             b.connect(&url, &credentials)?;
             None
         }
-        Change::Unlink { node_id } => Some(b.unlink(&node_id)?),
+        Change::Unlink { node_id } => {
+            // Clear the role first. A damaged role file must not stop the owner from
+            // revoking access, so that failure is reported with the result.
+            role_error = b.forget_sync_peer(&node_id).err();
+            Some(b.unlink(&node_id)?)
+        }
+        Change::SetRole { node_id, role } => {
+            b.set_sync_role(node_id.as_deref(), role).map_err(sync_error)?;
+            None
+        }
+        Change::SyncConfig => {
+            b.sync_config();
+            None
+        }
     };
+    let mut peers = b.views();
+    let mut config_sync = b.config_sync_view(&mut peers);
+    if let Some(code) = role_error {
+        config_sync["status"] = json!("stale");
+        config_sync["error"] = json!(code);
+    }
     Ok(json_response(
         200,
-        &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),"revoked":revoked}),
+        &json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,"revoked":revoked}),
     ))
+}
+
+fn sync_error(code: &'static str) -> Response {
+    let status = match code {
+        "unknown_peer" => 404,
+        "peer_not_main" => 403,
+        code if code.ends_with("unavailable") => 503,
+        _ => 409,
+    };
+    error(status, code)
 }
 
 pub(super) fn provider_key(provider: &str) -> &str {
@@ -296,11 +339,13 @@ fn receive(
         .ok_or_else(|| error(400, "missing_delegate_id"))?;
     validate_id(&id).map_err(|_| error(400, "invalid_delegate_id"))?;
     validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
+    delegate_schema::refuse_peer(&input)?;
     peer_export::filter(&mut input)?;
     let project_id = input.remote_project_id.take();
     let original = input.parent_thread_id;
     input.parent_thread_id = remote_parent(owner, &id, &original);
     input.capability_grant = Some(fw_contract::delegation_contract::CapabilityGrant::NONE);
+    svc.check_estop().map_err(map_service_error)?;
     let title = "Peer workers";
     match svc.get_thread(&input.parent_thread_id) {
         Err(ServiceError::NotFound(_)) => {
@@ -429,6 +474,13 @@ pub(super) fn respond(
     let Some(b) = balancer else {
         return error(503, "balance_unavailable");
     };
+    // The dashboard polls this. Answer from memory, before any settings read.
+    if head.method == "GET" && head.query.is_none() {
+        let mut peers = b.views();
+        let config_sync = b.config_sync_view(&mut peers);
+        return json_response(200, &json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,
+            "t3":live.and_then(|l| crate::t3_handoff::view(l, b.linked()))}));
+    }
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
     if local_transfer(head) {
         if token.is_none_or(|t| matches!(t.browser, auth::Browser::Peer(..))) {
@@ -443,11 +495,20 @@ pub(super) fn respond(
         let owner = || auth::peer_id(head).ok_or_else(|| error(403, "peer_session_required"));
         let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
         match (head.method, head.query) {
-            ("GET", None) => Ok(json_response(
-                200,
-                &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),
-                    "t3":live.and_then(|l|crate::t3_handoff::view(l,b.linked()).ok())}),
-            )),
+            ("GET", Some("scope=config_sync")) => {
+                owner()?;
+                Ok(json_response(200, &json!(b.serve_config().map_err(sync_error)?)))
+            }
+            ("POST", Some("scope=config_sync")) => {
+                owner()?;
+                let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
+                    return Err(error(403, "peer_session_required"));
+                };
+                let names = b.linked_names_at(&source.to_canonical().to_string());
+                let [name] = names.as_slice() else { return Err(error(403, "unlinked_peer")); };
+                let snapshot = parse_json_body_with_limit(head.body, crate::config_sync::MAX_BYTES)?;
+                Ok(json_response(200, &json!(b.receive_config(name, snapshot).map_err(sync_error)?)))
+            }
             // Direct in-process callers. Socket requests use the bounded worker.
             ("POST", None) => change(head.body, b),
             ("GET", Some("scope=lease")) | ("POST", Some("scope=lease_handoff")) => {
@@ -473,6 +534,17 @@ pub(super) fn respond(
                 crate::t3_handoff::receive(live.ok_or_else(||error(503,"t3_unavailable"))?,b,sender,record)
                     .map_err(|code|error(409,code))?;
                 Ok(json_response(200,&json!({"schema_version":SCHEMA_VERSION,"accepted":true})))
+            }
+            ("POST", Some("scope=backlog_claim")) => {
+                owner()?;
+                let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
+                    return Err(error(403, "peer_session_required"));
+                };
+                let names = b.linked_names_at(&source.to_canonical().to_string());
+                let [name] = names.as_slice() else { return Err(error(403, "unlinked_peer")); };
+                let store = toggles.ok_or_else(|| error(503, "backlog_unavailable"))?;
+                let projects = shared_projects(toggles, &sharing.shared_project_ids)?;
+                Ok(crate::backlog::receive(store, name, &projects, head.body))
             }
             ("GET", Some("scope=projects")) => {
                 owner()?;

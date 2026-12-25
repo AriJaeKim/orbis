@@ -6,6 +6,7 @@
 
 use crate::doctor::{Capabilities, Check, CheckState};
 use crate::redact;
+use fw_core::windows_host::{Arch, native_arch, process_arch};
 
 fn badge(state: CheckState) -> &'static str {
     match state {
@@ -86,7 +87,14 @@ pub(crate) fn format_doctor_text(
     checks: &[Check],
     capabilities: &Capabilities,
 ) -> String {
-    let mut lines = vec![format!("doctor: {outcome}")];
+    let mut lines = vec![
+        format!("doctor: {outcome}"),
+        format!(
+            "  architecture: {} process, {} machine",
+            process_arch().as_str(),
+            native_arch().map_or("unknown", Arch::as_str)
+        ),
+    ];
     for c in checks {
         let summary = plain_summary(c.component, &c.reason);
         lines.push(format!(

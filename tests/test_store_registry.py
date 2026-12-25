@@ -36,7 +36,7 @@ RAW = re.compile(
     r"|Connection\s*::\s*open(?:_with_flags)?|OpenOptions\s*::\s*open"
     r"|(?<=\.)open(?=\s*\()|(?<!fn )(?:storage\s*::\s*)?atomic(?=\s*\())\b"
 )
-SPEC = re.compile(r'^\s*store!\("([^"]+)", "([^"]+)", (\w+), "([^"]+)", None\),$', re.M)
+SPEC = re.compile(r'^\s*store!\("([^"]+)", "([^"]+)",\s+(\w+), "([^"]+)", None\),$', re.M)
 
 
 def stores():
@@ -150,8 +150,16 @@ class StoreRegistry(unittest.TestCase):
         # The account watch never creates its config; a PATCH from the operator does.
         self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
+            ("estop", "ESTOP", "CanonicalJson", "estop"),
+            ("estop_audit", "estop-audit.jsonl", "LockOrLog", "estop"),
+            # Outside the state directory, where the seam run does not look.
+            ("estop_latch", "<parent>/.<state_dir>.estop-latch", "CanonicalJson", "estop"),
+            ("estop_gen", "<parent>/.<state_dir>.estop-gen", "CanonicalJson", "estop"),
+            ("estop_lock", "<parent>/.<state_dir>.estop-lock", "LockOrLog", "estop"),
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
+            ("delegate_structured", "sessions/delegates/*.structured",
+             "CanonicalJson", "threads::structured_output"),
             ("child_checkpoints", "child-checkpoints/*", "CanonicalJson", "runner::service::checkpoint"),
             ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
             ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
@@ -162,6 +170,8 @@ class StoreRegistry(unittest.TestCase):
             ("t3_appointment_intent", "t3-appointment.pending.json", "LockOrLog", "http::thread_ownership"),
             ("t3_handoff", "t3-handoff-checkpoints.json", "CanonicalJson", "t3_handoff"),
             ("t3_handoff_lock", "t3-handoff-checkpoints.lock", "LockOrLog", "t3_handoff"),
+            ("stuck_turn_watchdog", "stuck-turn-watchdog.json", "CanonicalJson", "t3_chat::stuck_turn_watchdog::ledger"),
+            ("stuck_turn_watchdog_lock", "stuck-turn-watchdog.lock", "LockOrLog", "t3_chat::stuck_turn_watchdog::ledger"),
             ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_history", "t3-history-*.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_images", "t3-images-*.bin", "StagedMedia", "http::thread_ownership"),
@@ -175,6 +185,14 @@ class StoreRegistry(unittest.TestCase):
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
             ("x_watch_lock", "<fw>/x-watch-config.json.lock", "LockOrLog", "x_watch"),
             ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),
+            # Created on the first schedule note, dispatched monitor change or incident only.
+            ("schedule_state", "schedule-state.sqlite3",
+             "CanonicalSqlite", "schedules::state_db"),
+            # Written on the first custom schedule blueprint only.
+            ("schedule_blueprints", "schedule-blueprints.json",
+             "CanonicalJson", "schedules::blueprints"),
+            ("schedule_blueprints_lock", "schedule-blueprints.lock",
+             "LockOrLog", "schedules::blueprints"),
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),
             ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
@@ -183,11 +201,33 @@ class StoreRegistry(unittest.TestCase):
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
             # Only created when a provider reserves pending user input.
             ("steer_reservation", "steer/steer-reservation-<hash>.lock", "LockOrLog", "web_host_routes::steer_journal"),
+            # Created by the first queued T3 message, provider hold or saved loop guard limit.
+            ("delivery_obligations", "delivery-obligations.sqlite3",
+             "CanonicalSqlite", "delivery_ledger::schema"),
+            ("delivery_obligations_lock", "delivery-obligations.lock",
+             "LockOrLog", "delivery_ledger::schema"),
             # Created only when a failover group is configured.
             ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
+            # Written on the first replayed provider outage or held prompt only.
+            ("provider_outages", "provider-outages.sqlite3",
+             "CanonicalSqlite", "provider_outage::store"),
+            # Written on the first operator change to either list only.
+            ("pack_removals", "pack-removals.json",
+             "CanonicalJson", "packs::removals"),
+            ("write_scan_waivers", "write_scan.json",
+             "CanonicalJson", "web_host_routes::hooks_write_scan"),
+            ("config_sync", "config-sync.json", "CanonicalJson", "config_sync"),
+            ("config_sync_lock", "config-sync.json.lock", "LockOrLog", "config_sync"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Written by a requested restart only.
+            ("restart_intent", "restart-intent.json",
+             "LockOrLog", "service::relaunch"),
+            ("restart_result", "restart-result.json",
+             "LockOrLog", "service::relaunch"),
+            # Written only when a version 1 capability store is upgraded.
+            ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

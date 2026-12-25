@@ -35,11 +35,9 @@ export type ClearThreadBody = {
   expected_last_message_id: string;
   handoff_summary: string;
 };
-export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
-export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
-export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
 export type T3Accepted = {
   accepted: true;
+  delivered_mode?: "steered" | "queued" | "started";
   delivery?: "accepted" | "steered" | "queued" | "started";
   message_id?: string | null;
   run_id?: string | null;
@@ -65,6 +63,7 @@ export type T3CreateRequest = {
 export type T3DetachedSummary = {
   archived?: boolean | null;
   detached: true;
+  host_name?: string | null;
   id: string;
   pinned?: boolean | null;
   project_id?: string | null;
@@ -128,21 +127,28 @@ export type T3Subagent = {
 };
 export type T3ThreadResponse = {
   detached?: true;
+  host_name?: string | null;
   id: string;
   messages: Array<T3Message>;
   next_before_id: string | null;
   next_before_seq: number | null;
   next_before_trace_id: string | null;
+  next_since_position?: string | null;
   parent_thread_id?: string | null;
   snapshot_status?: "degraded";
   source: "t3";
   subagents: Array<T3Subagent>;
   subagents_total: number;
   subagents_truncated: boolean;
+  subthread_running?: number | null;
+  subthread_total?: number | null;
+  subthreads_has_more?: boolean | null;
+  subthreads_next_cursor?: string | null;
   traces: Array<T3Trace>;
 };
 export type T3ThreadSummary = {
   archived?: boolean | null;
+  host_name?: string | null;
   id: string;
   model: string | null;
   parent_thread_id?: string | null;
@@ -278,6 +284,7 @@ export type ThreadInterruptResponse = {
 };
 export type ThreadListChild = {
   delegate_id?: string | null;
+  host_name?: string | null;
   id: string;
   model: string | null;
   parent_thread_id: string;
@@ -295,6 +302,7 @@ export type ThreadListResponse = {
   next_cursor: string | null;
   schema_version: number;
   threads: Array<ThreadSummary | ThreadListChild>;
+  total: number;
 };
 export type ThreadOutputMessage = {
   content: string;
@@ -314,6 +322,8 @@ export type ThreadReceipt = {
 export type ThreadSummary = {
   archived: boolean;
   created_at: string;
+  effort?: string | null;
+  host_name?: string | null;
   id: string;
   message_count: number | null;
   model: string;
@@ -325,6 +335,8 @@ export type ThreadSummary = {
   role: string | null;
   settled: boolean;
   starred: boolean;
+  subthread_running?: number | null;
+  subthread_total?: number | null;
   title: string;
   updated_at: string;
 };
@@ -333,62 +345,35 @@ export type ThreadToolResult = {
   project_id: string;
   stderr?: string | null;
   tool: string;
+  tool_call_id?: string | null;
   verdict?: string | null;
-};
-export type TurnDependency = {
-  created_at: string;
-  dep_id: string;
-  dep_kind: DependencyKind;
-  parent_prompt_id: string;
-  parent_thread_id: string;
-  status: DependencyStatus;
-  updated_at: string;
-};
-export type TurnEvent = {
-  created_at: string;
-  kind: TurnEventKind;
-  payload?: TurnEventPayload | null;
-  prompt_id?: string | null;
-  seq: number;
-  thread_id?: string | null;
-};
-export type TurnEventKind = "accepted" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "continuation_scheduled" | "continuation_halted";
-export type TurnEventPayload = {
-  consecutive_restarts?: number | null;
-  error?: string | null;
-  provider?: string | null;
-  quota_pct?: number | null;
-  reason?: string | null;
-};
-export type TurnEventsResponse = {
-  events: Array<TurnEvent>;
-  has_more: boolean;
-  next_after_seq: number;
-  ok: boolean;
-  schema_version: number;
-};
-export type TurnSettlementResponse = {
-  can_settle: boolean;
-  dependencies: Array<TurnDependency>;
-  ok: boolean;
-  prompt_id?: string | null;
-  schema_version: number;
-  state: SettlementState;
-  thread_id: string;
-  truncated: boolean;
-  waiting_runtime_requests: Array<string>;
 };
 
 export type V1Queries = {
   getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
-  getIntegrationsT3Threads: { offset?: number; };
-  getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
+  getIntegrationsT3Threads: { offset?: number; limit?: number; view?: "full" | "summary"; };
+  getIntegrationsT3ThreadsId: {
+    limit?: number;
+    tail?: number;
+    before?: string;
+    since_position?: string;
+    view?: "full" | "summary";
+    max_chars?: number;
+    max_bytes?: number;
+    before_id?: string;
+    before_seq?: number;
+    before_trace_id?: string;
+    subthreads_limit?: number;
+    subthreads_cursor?: string;
+  };
   getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
+  getMessagesDeliveries: { state?: string; target?: string; limit?: number; before?: number; };
+  deleteSchedulesIdNotepad: { key?: string; all?: boolean; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
-  getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; };
+  getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; subthreads_limit?: number; subthreads_cursor?: string; };
 };
 
-function withQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {
+export function withQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {
   const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
@@ -440,8 +425,32 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return args[0]("GET", withQuery(V1_ROUTES.getMessages, args[1])); },
     async postMessages<T>(request: Request<"POST", typeof V1_ROUTES.postMessages, T>) {
       return request("POST", V1_ROUTES.postMessages); },
+    async getMessagesDeadTargets<T>(request: Request<"GET", typeof V1_ROUTES.getMessagesDeadTargets, T>) {
+      return request("GET", V1_ROUTES.getMessagesDeadTargets); },
+    async postMessagesDeadTargetsClear<T>(request: Request<"POST", typeof V1_ROUTES.postMessagesDeadTargetsClear, T>) {
+      return request("POST", V1_ROUTES.postMessagesDeadTargetsClear); },
+    async getMessagesDeliveries<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getMessagesDeliveries, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getMessagesDeliveries"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getMessagesDeliveries);
+      return args[0]("GET", withQuery(V1_ROUTES.getMessagesDeliveries, args[1])); },
+    async postMessagesDeliveriesIdDiscard<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postMessagesDeliveriesIdDiscard, id)); },
+    async postMessagesDeliveriesIdReplay<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postMessagesDeliveriesIdReplay, id)); },
+    async getMessagesLoopGuard<T>(request: Request<"GET", typeof V1_ROUTES.getMessagesLoopGuard, T>) {
+      return request("GET", V1_ROUTES.getMessagesLoopGuard); },
+    async putMessagesLoopGuard<T>(request: Request<"PUT", typeof V1_ROUTES.putMessagesLoopGuard, T>) {
+      return request("PUT", V1_ROUTES.putMessagesLoopGuard); },
     async postMessagesIdAck<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postMessagesIdAck, id)); },
+    async getPackRemovals<T>(request: Request<"GET", typeof V1_ROUTES.getPackRemovals, T>) {
+      return request("GET", V1_ROUTES.getPackRemovals); },
+    async postPackRemovals<T>(request: Request<"POST", typeof V1_ROUTES.postPackRemovals, T>) {
+      return request("POST", V1_ROUTES.postPackRemovals); },
+    async deletePackRemovalsId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deletePackRemovalsId, id)); },
+    async putPacksIdWaivers<T>(request: Request<"PUT", string, T>, id: string) {
+      return request("PUT", bind(V1_ROUTES.putPacksIdWaivers, id)); },
     async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", threadOutputPath(V1_ROUTES.getThreadOutput, id)); },
     async getThreads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getThreads, T>] |

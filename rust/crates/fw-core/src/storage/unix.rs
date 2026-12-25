@@ -18,7 +18,7 @@ pub(super) fn root(p: &Path) -> io::Result<File> {
 }
 pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
     let flags = match mode {
-        Mode::Directory => libc::O_RDONLY | libc::O_DIRECTORY,
+        Mode::Directory | Mode::DirPin => libc::O_RDONLY | libc::O_DIRECTORY,
         Mode::Read | Mode::Probe | Mode::Cleanup | Mode::Rotate => libc::O_RDONLY,
         Mode::Append => libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
         Mode::Stage | Mode::Legacy => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
@@ -73,9 +73,37 @@ pub(super) fn rename(parent: &File, src: &str, _: &File, dst: &str) -> io::Resul
         )
     })
 }
+#[cfg(test)]
+thread_local! { static FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 pub(super) fn remove(parent: &File, src: &str, _: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_UNLINK.replace(false) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     ok(unsafe { libc::unlinkat(parent.as_raw_fd(), name(src)?.as_ptr(), 0) })
 }
+pub(super) fn restore_staged(parent: &File, stage: &str, dst: &str) -> io::Result<()> {
+    let fd = parent.as_raw_fd();
+    let src = name(stage)?;
+    let dst = name(dst)?;
+    #[cfg(target_os = "linux")]
+    let renamed = ok(unsafe {
+        libc::syscall(libc::SYS_renameat2, fd, src.as_ptr(), fd, dst.as_ptr(), libc::RENAME_NOREPLACE) as i32
+    });
+    #[cfg(target_os = "macos")]
+    let renamed = ok(unsafe {
+        libc::renameatx_np(fd, src.as_ptr(), fd, dst.as_ptr(), libc::RENAME_EXCL)
+    });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match renamed {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL)) => {}
+        result => return result,
+    }
+    ok(unsafe { libc::linkat(fd, src.as_ptr(), fd, dst.as_ptr(), 0) })?;
+    ok(unsafe { libc::unlinkat(fd, src.as_ptr(), 0) })
+}
+
 pub(super) fn try_lock(file: &File) -> io::Result<()> {
     ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
 }
@@ -218,4 +246,43 @@ pub(super) fn host() -> Option<String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn local(_: &File, _: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod estop_tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn estop_restore_staged_directory_never_overwrites() {
+        use std::fs;
+        let root = std::env::temp_dir().join(unique_token().unwrap());
+        fs::create_dir(&root).unwrap();
+        let parent = File::open(&root).unwrap();
+        fs::create_dir(root.join("stage")).unwrap();
+        fs::create_dir(root.join("dst")).unwrap();
+        assert_eq!(restore_staged(&parent, "stage", "dst").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        fs::remove_dir(root.join("dst")).unwrap();
+        restore_staged(&parent, "stage", "dst").unwrap();
+        assert!(!root.join("stage").exists());
+        fs::remove_dir(root.join("dst")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn estop_unlink_failure_restores_manual_and_latch_markers() {
+        use std::fs;
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap().join(unique_token().unwrap());
+        fs::create_dir(&root).unwrap();
+        let dir = VerifiedDir::strict(&root).unwrap();
+        for marker in ["ESTOP", ".daemon.estop-latch"] {
+            fs::write(root.join(marker), b"paused").unwrap();
+            FAIL_UNLINK.set(true);
+            let result = dir.remove_if_present_checked(marker, 6, |_| Ok(()));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(root.join(marker)).unwrap(), b"paused");
+            fs::remove_file(root.join(marker)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
 }

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod claims;
+mod host_limits;
 pub(crate) mod linked;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
@@ -66,6 +67,9 @@ pub struct BalancePolicy {
     pub local_capabilities: Vec<String>,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
+    /// Saved with the engine settings and read again for each decision.
+    #[serde(skip)]
+    pub host_guards: Vec<fw_core::host_guards::HostGuard>,
 }
 
 impl Default for BalancePolicy {
@@ -78,6 +82,7 @@ impl Default for BalancePolicy {
             node_weights: BTreeMap::new(),
             local_capabilities: Vec::new(),
             peers: BTreeMap::new(),
+            host_guards: Vec::new(),
         }
     }
 }
@@ -169,17 +174,6 @@ impl BalancePolicy {
     fn weight(&self, id: &str) -> f64 {
         self.node_weights.get(id).copied().unwrap_or(DEFAULT_NODE_WEIGHT)
     }
-
-    pub fn effective_max_heavy_jobs(
-        &self, ram_pct: Option<f64>, cpu_pct: Option<f64>, allow_scale_up: bool, require_known_cpu: bool,
-    ) -> fw_core::resource_scaling::ResourceScalingResult {
-        fw_core::resource_scaling::scale_slots(fw_core::resource_scaling::ResourceScalingInput {
-            base_slots: self.max_heavy_jobs, min_step_down_floor: 1,
-            hard_cap: Some(self.max_heavy_jobs.clamp(fw_core::resource_scaling::MAX_SCALED_HEAVY_JOBS, MAX_HEAVY_JOBS_PER_NODE)),
-            ram_pct, max_ram_pct: self.max_ram_pct, cpu_pct, max_cpu_pct: self.max_cpu_pct,
-            allow_scale_up, require_known_ram: true, require_known_cpu,
-        })
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -233,7 +227,7 @@ fn ranked_nodes<'a>(
         {
             return None;
         }
-        let scaling = policy.effective_max_heavy_jobs(Some(ram), Some(cpu), allow_scale_up, true);
+        let scaling = policy.node_slots(&node.node_id, Some(ram), Some(cpu), allow_scale_up, true);
         if scaling.gated || node.active_heavy_jobs >= scaling.effective_slots {
             return None;
         }
@@ -359,6 +353,7 @@ pub(crate) struct WorkloadBalancer {
     policy_write: Mutex<()>,
     claim_write: Mutex<()>,
     pub(crate) fence: crate::failover_leases::Fence,
+    pub(crate) config_sync: crate::config_sync::ConfigSync,
 }
 
 impl WorkloadBalancer {
@@ -366,6 +361,7 @@ impl WorkloadBalancer {
         let cache = PeerCache::restore(&state_dir);
         Self {
             fence: crate::failover_leases::Fence::new(&state_dir),
+            config_sync: crate::config_sync::ConfigSync::new(&state_dir),
             state_dir,
             recent: Mutex::default(),
             peers: Arc::new(Mutex::new(cache)),
@@ -411,8 +407,8 @@ impl WorkloadBalancer {
         telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>) -> Result<bool, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let local = Capacity::local(&policy, Some(sessions), telemetry);
-        let scaling = policy.effective_max_heavy_jobs(
-            local.ram_pct.or(admitted_ram_pct), local.cpu_pct, self.allow_scale_up(), false,
+        let scaling = policy.node_slots(
+            "local", local.ram_pct.or(admitted_ram_pct), local.cpu_pct, self.allow_scale_up(), false,
         );
         // Transport admission supplies provider support until an allowlist is configured.
         let mut providers = local.capabilities.iter().filter_map(|cap| cap.strip_prefix("provider:")).peekable();
@@ -428,15 +424,17 @@ impl WorkloadBalancer {
     fn policy(&self) -> io::Result<BalancePolicy> {
         verify_dir_no_reparse(&self.state_dir)?;
         let path = self.state_dir.join(POLICY_FILE);
+        let host_guards = host_limits::saved(&self.state_dir)?;
         if !regular_exists_no_follow(&path)? {
-            return Ok(BalancePolicy::default());
+            return Ok(BalancePolicy { host_guards, ..Default::default() });
         }
         let bytes = read(&path, MAX_POLICY_BYTES)?;
-        let policy: BalancePolicy = parse_json_body_with_limit(&bytes, MAX_POLICY_BYTES)
+        let mut policy: BalancePolicy = parse_json_body_with_limit(&bytes, MAX_POLICY_BYTES)
             .map_err(|_| io::Error::other("invalid delegation balance policy"))?;
         if !policy.valid() {
             return Err(io::Error::other("invalid delegation balance policy"));
         }
+        policy.host_guards = host_guards;
         Ok(policy)
     }
 
@@ -640,7 +638,7 @@ impl WorkloadBalancer {
             let weight = policy.weight(id);
             let recent_dispatches = counts.get(id).copied().unwrap_or_default();
             let scaling = (ram_pct.is_some() && cpu_pct.is_some())
-                .then(|| policy.effective_max_heavy_jobs(ram_pct, cpu_pct, allow_scale_up, true));
+                .then(|| policy.node_slots(id, ram_pct, cpu_pct, allow_scale_up, true));
             if let Some(active_heavy_jobs) = active_heavy_jobs {
                 nodes.push(NodeCapacitySample {
                     node_id: id.into(),
@@ -703,7 +701,7 @@ impl WorkloadBalancer {
         }
         let local_scaling = local.ram_pct.filter(|p| valid_pct(*p))
             .zip(local.cpu_pct.filter(|p| valid_pct(*p)))
-            .map(|(r, c)| policy.effective_max_heavy_jobs(Some(r), Some(c), allow_scale_up, true));
+            .map(|(r, c)| policy.node_slots("local", Some(r), Some(c), allow_scale_up, true));
         Ok(Placement {
             policy,
             local,
@@ -721,11 +719,11 @@ pub(crate) struct Placement {
     pub alternatives: Vec<String>,
     pub decision: BalanceDecision,
     pub endpoints: BTreeMap<String, PeerEndpoint>,
-    policy: BalancePolicy,
+    pub(crate) policy: BalancePolicy,
     pub(crate) local: Capacity,
     effective_max_heavy_jobs: Option<usize>,
     resource_headroom_slots: Option<usize>,
-    views: Vec<serde_json::Value>,
+    pub(crate) views: Vec<serde_json::Value>,
 }
 
 pub(crate) fn respond(

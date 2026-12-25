@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -118,7 +118,8 @@ fn render(fw_dir: &Path, rules: &Rules) -> Result<Projections, &'static str> {
     let paths = HARNESS_TARGETS.map(|(_, rel)| home.join(rel));
     let input = serde_json::to_vec(&(code, fw_dir.join(RULES_FILE), &rules.content, paths))
         .map_err(|_| "Invalid projector input")?;
-    let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut cmd = fw_core::child_env::command(python, fw_core::child_env::Child::Tool);
     cmd.args(["-I", "-B", "-S", "-X", "utf8", "-c", RENDER])
         .arg(script)
         .stdin(Stdio::piped())

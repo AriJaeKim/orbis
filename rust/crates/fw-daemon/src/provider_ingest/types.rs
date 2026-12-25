@@ -135,12 +135,18 @@ pub struct CustomProviderRecord {
 }
 
 impl CustomProviderRecord {
+    /// Structural validation used when loading/saving the persisted store.
+    ///
+    /// `api_key_env` checks syntax only so legacy entries (e.g. `GROQ_API_KEY`)
+    /// stay listable, editable, and deletable instead of bricking the store.
+    /// Strict prefix checks remain enforced on upsert and at every secret lookup
+    /// (`to_view`, `EnvSecretLookup`, runtime, ingest).
     pub(super) fn validate(&self) -> Result<(), ProviderIngestError> {
         validate_custom_provider_id(&self.id)?;
         validate_display_name(&self.display_name)?;
         validate_provider_base_url(self.kind, &self.base_url)?;
         if let Some(ref env_name) = self.api_key_env {
-            validate_api_key_env(env_name)?;
+            validate_env_var_syntax(env_name)?;
         }
         if let Some(ref model) = self.default_model {
             validate_model_id(model)?;
@@ -171,7 +177,10 @@ impl CustomProviderRecord {
     pub fn to_view(&self, secrets: &dyn SecretLookup) -> CustomProviderView {
         let (api_key_present, api_key_status) = match self.api_key_env.as_deref() {
             None => (false, ApiKeyStatus::None),
-            Some(env_name) => match secrets.lookup(env_name) {
+            Some(env_name) => match validate_api_key_env(env_name)
+                .ok()
+                .and_then(|()| secrets.lookup(env_name))
+            {
                 Some(_) => (true, ApiKeyStatus::Redacted),
                 None => (false, ApiKeyStatus::Missing),
             },
@@ -275,6 +284,8 @@ pub struct ProviderIngestReport {
 /// Errors produced by custom provider CRUD or capability ingestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderIngestError {
+    /// Global stop blocks new probes (HTTP 503).
+    EstopActive,
     /// Persisted store is corrupt, redirected, unreadable, or unwritable (HTTP 503).
     StoreUnavailable,
     /// Caller supplied an invalid field, forbidden secret, or bad URL (HTTP 400).
@@ -290,6 +301,7 @@ pub enum ProviderIngestError {
 impl fmt::Display for ProviderIngestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EstopActive => f.write_str(crate::estop::BLOCKED),
             Self::StoreUnavailable => f.write_str("custom provider store unavailable"),
             Self::InvalidInput(code) => f.write_str(code),
             Self::NotFound => f.write_str("provider_not_found"),
@@ -312,13 +324,22 @@ pub trait SecretLookup: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnvSecretLookup;
 
-impl SecretLookup for EnvSecretLookup {
-    fn lookup(&self, env_name: &str) -> Option<String> {
-        if validate_api_key_env(env_name).is_err() {
+impl EnvSecretLookup {
+    pub(super) fn lookup_with(
+        &self,
+        env_name: &str,
+        getter: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        if validate_api_key_env(env_name).is_err() || !has_custom_api_key_env_prefix(env_name) {
             return None;
         }
-        std::env::var(env_name)
-            .ok()
+        getter(env_name)
             .filter(|v| !v.trim().is_empty() && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
+    }
+}
+
+impl SecretLookup for EnvSecretLookup {
+    fn lookup(&self, env_name: &str) -> Option<String> {
+        self.lookup_with(env_name, |name| std::env::var(name).ok())
     }
 }

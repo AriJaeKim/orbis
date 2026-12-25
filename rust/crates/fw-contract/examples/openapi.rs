@@ -4,7 +4,9 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
+    schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
+    schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -46,6 +48,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("POST", "/v1/token-efficiency/rollback") => write(
             content::<EfficiencyRollback>(schemas), content::<EfficiencyRestored>(schemas),
         ),
+        ("GET", "/v1/slot-refill/pools") => read(content::<ProjectPoolsResponse>(schemas)),
         ("GET", "/v1/hooks/health") => read(content::<HealthReport>(schemas)),
         ("POST", "/v1/hooks/repair") => write(
             content::<HookRepairRequest>(schemas),
@@ -75,9 +78,45 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<CloseBacklogRequest>(schemas),
             content::<BacklogClosed>(schemas),
         ),
+        ("POST", "/v1/backlog/split-slice") => write(
+            content::<SplitSliceRequest>(schemas),
+            content::<SplitSliceResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/claim-next") => write(
+            content::<ClaimNextBacklogRequest>(schemas),
+            content::<BacklogLeaseResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/claim") => write(
+            content::<ClaimBacklogRequest>(schemas),
+            content::<BacklogLeaseResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/heartbeat") => write(
+            content::<HeartbeatBacklogRequest>(schemas),
+            content::<BacklogHeartbeatResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/release") => write(
+            content::<ReleaseBacklogRequest>(schemas),
+            content::<BacklogLeaseEnded>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/complete") => write(
+            content::<CompleteBacklogRequest>(schemas),
+            content::<BacklogLeaseEnded>(schemas),
+        ),
         ("POST", "/v1/schedules/{id}/run") => write(
             content::<RunScheduleRequest>(schemas),
             content::<ScheduleQueued>(schemas),
+        ),
+        ("GET" | "DELETE", schedule_state::NOTEPAD) => {
+            read(content::<ScheduleNotepadResponse>(schemas))
+        }
+        ("PUT", schedule_state::NOTEPAD) => write(
+            content::<SetScheduleNote>(schemas),
+            content::<ScheduleNotepadResponse>(schemas),
+        ),
+        ("GET", schedule_incidents::INCIDENTS) => read(content::<ScheduleIncidentsResponse>(schemas)),
+        ("PATCH", schedule_incidents::INCIDENT) => write(
+            content::<UpdateScheduleIncident>(schemas),
+            content::<ScheduleIncidentResponse>(schemas),
         ),
         ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
         ("POST", "/v1/projects/{project_id}/memory") => write(
@@ -93,6 +132,8 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         }
         ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
         ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
+        ("GET" | "DELETE", "/v1/estop") => read(content::<EstopStatus>(schemas)),
+        ("POST", "/v1/estop") => write(content::<EstopRequest>(schemas), content::<EstopStatus>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
@@ -178,8 +219,42 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<AckMessageRequest>(schemas),
             content::<AckMessageResponse>(schemas),
         ),
+        ("GET", DELIVERIES) => read(content::<DeliveriesResponse>(schemas)),
+        ("POST", DELIVERY_REPLAY) => write(
+            content::<DeliveryReplayRequest>(schemas),
+            content::<DeliveryActionResponse>(schemas),
+        ),
+        ("POST", DELIVERY_DISCARD) => write(
+            content::<DeliveryDiscardRequest>(schemas),
+            content::<DeliveryActionResponse>(schemas),
+        ),
+        ("GET", DEAD_TARGETS) => read(content::<DeadTargetsResponse>(schemas)),
+        ("POST", DEAD_TARGETS_CLEAR) => write(
+            content::<DeadTargetsClearRequest>(schemas),
+            content::<DeadTargetsClearResponse>(schemas),
+        ),
+        ("GET", LOOP_GUARD) => read(content::<LoopGuardResponse>(schemas)),
+        ("PUT", LOOP_GUARD) => write(
+            content::<LoopGuardSettings>(schemas),
+            content::<LoopGuardResponse>(schemas),
+        ),
         _ => (None, None),
     }
+}
+
+// Keep each path and schema on its own line for stable, local diffs.
+fn render(value: &Value, indent: &str) -> String {
+    let entries = value.as_object().expect("OpenAPI section");
+    let nested = format!("{indent}  ");
+    let lines = entries.iter().map(|(key, entry)| {
+        let name = serde_json::to_string(key).unwrap();
+        let body = match key.as_str() {
+            "components" | "schemas" | "paths" => render(entry, &nested),
+            _ => entry.to_string(),
+        };
+        format!("{nested}{name}: {body}")
+    }).collect::<Vec<_>>();
+    format!("{{\n{}\n{indent}}}", lines.join(",\n"))
 }
 
 fn main() {
@@ -208,7 +283,16 @@ fn main() {
                 | "/v1/prompt"
                 | "/v1/threads/{id}"
                 | "/v1/backlog/{id}/close"
+                | "/v1/backlog/split-slice"
+                | "/v1/backlog/claim-next"
+                | "/v1/backlog/{id}/claim"
+                | "/v1/backlog/{id}/heartbeat"
+                | "/v1/backlog/{id}/release"
+                | "/v1/backlog/{id}/complete"
                 | "/v1/schedules/{id}/run"
+                | schedule_state::NOTEPAD
+                | schedule_incidents::INCIDENTS
+                | schedule_incidents::INCIDENT
         ) {
             // Web hosts also accept session cookies, with Origin checks on mutations.
             vec![
@@ -234,6 +318,7 @@ fn main() {
                     | "/v1/live"
                     | "/v1/threads/{id}"
                     | "/v1/threads"
+                    | fw_contract::thread_api::T3_THREADS
                     | fw_contract::thread_api::T3_THREAD
                     | "/v1/rag/query"
             )
@@ -252,6 +337,16 @@ fn main() {
                 responses["409"] = json!({
                     "description": "ML delivery refused. Includes the scrubbed receipt.",
                     "content": content::<RefusedMessageResponse>(&mut schemas)
+                });
+            }
+            if route.method == "POST" && route.path.starts_with("/v1/backlog/") && !route.path.ends_with("/close") {
+                responses["409"] = json!({
+                    "description": "The lease was refused. No task changed owner.",
+                    "content": content::<BacklogLeaseConflict>(&mut schemas)
+                });
+                responses["503"] = json!({
+                    "description": "Main cannot be reached or is not configured. No lease was granted here.",
+                    "content": error
                 });
             }
             responses["2XX"]["content"] = body;
@@ -275,6 +370,17 @@ fn main() {
             ("GET", "/v1/rag/threads/search") => {
                 operation.insert("description", "Supply q or its alias query.".into());
             }
+            ("GET", "/v1/token-economics") => {
+                operation.insert(
+                    "description",
+                    concat!(
+                        "The optional usage_anchor object compares local token estimates with ",
+                        "provider-reported prompt tokens for recent prompts. It is omitted until a ",
+                        "prompt completes. Its token and drift fields are null when status is ",
+                        "unknown, never zero."
+                    ).into(),
+                );
+            }
             ("GET", EVENT_STREAM) => {
                 operation.insert(
                     "description",
@@ -288,6 +394,16 @@ fn main() {
                     ).into(),
                 );
             }
+            ("GET", "/v1/live") => {
+                operation.insert(
+                    "description",
+                    concat!(
+                        "Served from a short-lived snapshot. Send its ETag in If-None-Match to get ",
+                        "304 while it is current. Use view=summary for counts and status only. Its ",
+                        "tag ignores generated_at. Use refresh=1 to rerun every probe first."
+                    ).into(),
+                );
+            }
             ("GET", "/v1/threads/{id}") => {
                 operation.insert(
                     "description",
@@ -295,21 +411,30 @@ fn main() {
                         "Returns up to 20 messages by default. Use cursor for older messages ",
                         "with or without max_bytes. Setting max_bytes replaces the row limit. ",
                         "Use full=1 alone for a full export or preview=1 for a single truncated ",
-                        "message preview. Preview accepts cursor but excludes max_bytes."
+                        "message preview. Preview accepts cursor but excludes max_bytes. ",
+                        "subthread_total and subthread_running are exact. delegates holds the ",
+                        "running subthreads and the newest finished ones."
                     ).into(),
+                );
+            }
+            ("DELETE", schedule_state::NOTEPAD) => {
+                operation.insert(
+                    "description",
+                    "Supply exactly one of key or all=true. A delete without either is refused.".into(),
                 );
             }
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair" | MESSAGE_ACK);
+            let required = !matches!(route.path, "/v1/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+                | MESSAGE_ACK | DELIVERY_REPLAY | DELIVERY_DISCARD | DEAD_TARGETS_CLEAR);
             operation.insert(
                 "requestBody",
                 json!({"required": required, "content": request}),
             );
         }
         let mut parameters = Vec::new();
-        for name in ["project_id", "id"] {
+        for name in ["project_id", "id", "run"] {
             if route.path.contains(&format!("{{{name}}}")) {
                 parameters.push(object([
                     ("name", name.into()),
@@ -325,9 +450,12 @@ fn main() {
                 "schema": {"type": "string"}
             }));
         }
-        if route.method == "GET" {
+        let removes_note = route.method == "DELETE" && route.path == schedule_state::NOTEPAD;
+        if route.method == "GET" || removes_note {
             let query: &[(&str, &str)] = match route.path {
+                schedule_state::NOTEPAD if removes_note => &[("key", "string"), ("all", "boolean")],
                 EVENT_STREAM => &[("since", "string")],
+                "/v1/live" => &[("view", "string"), ("refresh", "integer")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[
@@ -340,6 +468,12 @@ fn main() {
                     ("since", "integer"),
                     ("limit", "integer"),
                     ("include_refused", "boolean"),
+                ],
+                DELIVERIES => &[
+                    ("state", "string"),
+                    ("target", "string"),
+                    ("limit", "integer"),
+                    ("before", "integer"),
                 ],
                 TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
                 "/v1/threads/{id}" => &[
@@ -362,6 +496,10 @@ fn main() {
             for &(name, kind) in query {
                 let schema = if name == "max_bytes" {
                     json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else if name == "view" {
+                    json!({"type": kind, "enum": ["full", "summary"], "default": "full"})
+                } else if name == "refresh" {
+                    json!({"type": kind, "enum": [0, 1]})
                 } else if matches!(name, "full" | "preview") {
                     json!({"type": kind, "enum": [1]})
                 } else {
@@ -411,7 +549,7 @@ fn main() {
         ("paths", to_value(paths).unwrap()),
     ]);
     doc.sort_all_objects();
-    let output = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+    let output = render(&doc, "") + "\n";
     if std::env::args().nth(1).as_deref() == Some("--stdout") {
         print!("{output}");
     } else {

@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function section(start, end) {
   const i = html.indexOf(start);
@@ -352,10 +352,12 @@ test("CORE Gate renders unavailable/unknown when available is false", () => {
 
 test("buildLiveMachines local host card reports unavailable/unknown when gate_queue.available is false", () => {
   const ctx = vm.createContext({
+    window: {},
     fmtPctOrUnknown: (v) => (v == null ? "Unknown" : `${v}%`),
     fmtDurShort: (s) => `${s}s`,
     fmtDateTimeShort: (s) => String(s || "")
   });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/assets/gpu_memory.js"), "utf8"), ctx);
   vm.runInContext(
     section("  function buildLiveMachines(data) {", "  function renderTeamGatePoolsMarkup("),
     ctx

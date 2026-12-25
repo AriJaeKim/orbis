@@ -34,6 +34,22 @@ impl PromptTurn<'_> {
         }
     }
 
+    /// Keep how long retrieval took with the durable turn.
+    pub(super) fn note_retrieval(&mut self, augmentation: &prompt_preparation::PromptAugmentation) {
+        if let Some((running, (trace, _))) = self.durable.as_mut().zip(augmentation.rag.as_ref()) {
+            running.rag_ms = Some(trace.rag_latency_ms);
+        }
+    }
+
+    /// Keep the spawn and first-output times seen so far with the durable turn.
+    pub(super) fn note_marks(&mut self, store: Option<&PromptTraceStore>, prompt_id: Option<&str>) {
+        if let Some(running) = self.durable.as_mut()
+            && let Some(marks) = store.zip(prompt_id).and_then(|(store, id)| store.marks(id))
+        {
+            running.marks = marks;
+        }
+    }
+
     /// Saves the logged turn's outcome while the thread's prompt slot is
     /// still held, then releases the slot.
     pub(super) fn finish(self, response: &Response) {
@@ -53,8 +69,17 @@ impl PromptTurn<'_> {
             mutated,
             steer_carry_over,
             pending_wakes,
+            created_thread,
             ..
         } = self;
+        // Nothing recorded the prompt, so nothing refers to its new thread. The
+        // prompt slot is still held, so a retry cannot be using it.
+        if let Some(created) = created_thread
+            && (400..=599).contains(&response.status)
+            && !dispatched && !mutated && durable.is_none()
+        {
+            created.discard();
+        }
         if let Some(ticket) = receipt {
             let saved = match response.status {
                 400..=599 if !dispatched && !mutated => ticket.release(),
@@ -99,18 +124,34 @@ pub(crate) fn assemble(
     let prefs = crate::project_memory::Store::new(&store.source.0).preferences(project, thread);
     let packet = Packet::new(Audience::Orchestrator, project, Some(&store.source), None);
     core.include_packet(store, project, "");
-    let mut spent = request.prompt.len().saturating_sub(raw.len());
     // Reserve all protected history before selecting optional preferences.
-    for item in &request.history {
-        if item.protected() {
-            spent = spent.saturating_add(item.content.len());
-        }
-    }
+    let spent = supplement_bytes(request, raw.len());
     let block = packet
         .build(core.text(), spent, &[("routine", &prefs)])
         .map_err(|e| error(413, e))?;
-    let mut remaining = Audience::Orchestrator.bytes() - spent - core.len() - block.len();
-    // Keep protected turns. Select only complete turns, newest first.
+    let remaining = Audience::Orchestrator.bytes() - spent - core.len() - block.len();
+    core.include_packet(store, project, &block);
+    select_history(request, remaining);
+    Ok(())
+}
+
+/// Bytes sent on top of the user's own `raw_bytes`: text added to the prompt and
+/// all protected history.
+fn supplement_bytes(request: &ResolvedPromptRequest, raw_bytes: usize) -> usize {
+    request.history.iter().filter(|item| item.protected())
+        .fold(request.prompt.len().saturating_sub(raw_bytes), |sum, item| sum.saturating_add(item.content.len()))
+}
+
+/// Hold an assembled request to `limit` after its prompt grew, or refuse it when
+/// text that cannot be dropped is already over.
+pub(super) fn refit_supplement(request: &mut ResolvedPromptRequest, raw_bytes: usize, limit: usize) -> Result<(), ()> {
+    let remaining = limit.checked_sub(supplement_bytes(request, raw_bytes)).ok_or(())?;
+    select_history(request, remaining);
+    Ok(())
+}
+
+/// Keep protected turns. Select only complete turns, newest first.
+fn select_history(request: &mut ResolvedPromptRequest, mut remaining: usize) {
     request.history.reverse();
     request.history.retain(|item| {
         if item.protected() {
@@ -124,6 +165,4 @@ pub(crate) fn assemble(
         true
     });
     request.history.reverse();
-    core.include_packet(store, project, &block);
-    Ok(())
 }

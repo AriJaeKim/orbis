@@ -1,0 +1,151 @@
+/* === POLISH BATCH 2026-12-10 === */
+/* (2) Hide the chats thread list completely when the Workers / Subagents pane is active */
+.fw-chats-thread-list[hidden],
+#chatsThreadList[hidden] { display: none !important; }
+
+/* (1) Left drawer matches the right drawer's rounded inner edge (drawer mode) */
+@media (max-width: 1023px) {
+  #fwChatsSidebar,
+  .fw-chats-sidebar {
+    border-radius: 0 22px 22px 0 !important;
+    overflow: hidden;
+  }
+}
+
+/* (4) Monitor > Providers: legible cards */
+#overviewProvidersGrid .overview-prov-card .meter-nums,
+#overviewProvidersGrid .overview-prov-card .overview-prov-pct {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+#overviewProvidersGrid .overview-prov-card .meter-label {
+  color: var(--ink);
+  opacity: 0.88;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+#overviewProvidersGrid .overview-prov-card .overview-prov-short,
+#overviewProvidersGrid .overview-prov-card .overview-prov-foot,
+#overviewProvidersGrid .overview-prov-card .overview-prov-foot > span {
+  color: var(--ink-2, var(--ink));
+  opacity: 0.9;
+}
+#overviewProvidersGrid .overview-prov-card .meter-track {
+  height: 8px;
+  border-radius: 999px;
+}
+#overviewProvidersGrid .overview-prov-card .meter-fill {
+  border-radius: 999px;
+}
+#overviewProvidersGrid .overview-prov-card .meter-tick {
+  width: 2px;
+  top: -3px;
+  bottom: -3px;
+  opacity: 1;
+  background: var(--ink);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+#overviewProvidersGrid .overview-prov-card .overview-prov-cat {
+  font-size: 9px;
+  opacity: 0.6;
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-3);
+  letter-spacing: 0.06em;
+}
+
+/* (5) Light mode: RAG & Stores contrast */
+:root[data-theme="light"] .frv,
+:root[data-theme="light"] .frc {
+  --frv-ink: #1f2937;
+  --frv-mut: #475569;
+  --frv-line: rgba(15, 23, 42, 0.16);
+  --frv-glass: #ffffff;
+  --frv-ok: #047857;
+  --frv-amb: #b45309;
+  --frv-bad: #be123c;
+  color: #1f2937;
+}
+:root[data-theme="light"] .frc-list {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+:root[data-theme="light"] .frc-file {
+  background: #ffffff;
+  color: var(--ink, #1f2937);
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+:root[data-theme="light"] .frc-file:nth-child(odd) {
+  background: #f4f6fa !important;
+  border-color: rgba(15, 23, 42, 0.08) !important;
+}
+:root[data-theme="light"] .frc-file-path,
+:root[data-theme="light"] .frc-file-path * {
+  color: var(--ink, #1f2937) !important;
+}
+:root[data-theme="light"] .frc-kpi,
+:root[data-theme="light"] .frc-col,
+:root[data-theme="light"] .frc-src,
+:root[data-theme="light"] .fwx-rag-stat {
+  background: #ffffff !important;
+  border-color: rgba(15, 23, 42, 0.16) !important;
+  color: var(--ink, #1f2937) !important;
+}
+:root[data-theme="light"] .frc-src[aria-pressed="true"] {
+  background: rgba(14, 116, 144, 0.1) !important;
+  border-color: rgba(14, 116, 144, 0.5) !important;
+}
+:root[data-theme="light"] .frc-kpi-v,
+:root[data-theme="light"] .frc-col b,
+:root[data-theme="light"] .frc-src-name,
+:root[data-theme="light"] .fwx-rag-stat b {
+  color: var(--ink, #1f2937) !important;
+}
+:root[data-theme="light"] .frc-kpi-k,
+:root[data-theme="light"] .frc-kpi-s,
+:root[data-theme="light"] .frc-col span,
+:root[data-theme="light"] .frc-src-meta,
+:root[data-theme="light"] .frc-sub,
+:root[data-theme="light"] .frc-h,
+:root[data-theme="light"] .frc-count,
+:root[data-theme="light"] .frc-empty,
+:root[data-theme="light"] .frc-pill,
+:root[data-theme="light"] .fwx-rag-stat span {
+  color: #475569 !important;
+}
+:root[data-theme="light"] .frc-src-track { background: rgba(15, 23, 42, 0.1); }
+:root[data-theme="light"] .frc-pill.ck { color: #047857 !important; border-color: rgba(4, 120, 87, 0.35); background: rgba(16, 185, 129, 0.1); }
+:root[data-theme="light"] .frc-input,
+:root[data-theme="light"] .frc-select,
+:root[data-theme="light"] .frc-btn {
+  background: #ffffff;
+  color: #1f2937;
+  border-color: rgba(15, 23, 42, 0.2);
+}
+:root[data-theme="light"] .fw-vp-rag-file-name { color: var(--ink, #1f2937) !important; }
+
+/* (6) Orbis Live Telemetry: flex column rows were shrinking (overflow:hidden) and clipping in half */
+#orbLiveTelemetryList .orb-live-feed-row,
+#orbLiveTelemetryList .orb-live-feed-idle,
+.orb-live-feed-stream .orb-live-feed-row,
+.orb-live-feed-stream .orb-live-feed-idle {
+  flex: 0 0 auto;
+  line-height: 1.45;
+  height: auto;
+  min-height: 0;
+  padding-block: 2px;
+}
+
+/* (7) Phone Settings */
+#fwPhoneSettingsGroup[hidden], #fwPhonePipRow[hidden] { display: none !important; }
+#fwPhonePipRow { flex-wrap: wrap; gap: 8px; }
+#fwPhonePipRow > div { flex: 1 1 12rem; }
+#fwPhoneSettingsGroup .setting-row > .mini-btn,
+#fwPhoneSettingsGroup .setting-row > .hw-toggle { flex-shrink: 0; }
+/* Compact Android Picture-in-Picture layout */
+html.fw-pip-mode .nav-orb-fab,
+html.fw-pip-mode .mobile-nav-orb,
+html.fw-pip-mode .toast,
+html.fw-pip-mode #settingsBackdrop { display: none !important; }
+html.fw-pip-mode body { font-size: 13px; }

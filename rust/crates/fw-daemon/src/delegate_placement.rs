@@ -26,6 +26,7 @@ fn place_delegate(
 ) -> Result<DelegatePlacement, Response> {
     use crate::execution_journal::{Admission, Ticket};
     let mut input: CreateDelegateBody = parse_json_body(body)?;
+    delegate_schema::validate(&input)?;
     let mut ticket = None;
     let is_keyed = input.client_request_id.is_some();
     // Legacy mesh callers may omit both ids. Scope an implicit peer claim to the
@@ -88,7 +89,7 @@ fn place_delegate(
                 }
                 let response = match svc.get_delegate(&receipt.root) {
                     Ok(run) if run.parent_thread_id == input.parent_thread_id =>
-                        json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": run, "replayed": true, "routing": receipt.routing})),
+                        json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": crate::host_label::here(run), "replayed": true, "routing": receipt.routing})),
                     Ok(_) => return Err(error(409, "delegate_id_already_exists")),
                     Err(ServiceError::NotFound(_)) => json_response(202, &json!({
                         "schema_version":SCHEMA_VERSION,"run_id":receipt.root,"phase":receipt.phase,"replayed":true,
@@ -213,11 +214,11 @@ fn place_admitted_delegate(
     // Check caller intent before the lineage ceiling can turn a write request into read-only.
     let handoff = input.remote_project_id.is_some();
     let implicit_link = input.provider == "auto" && input.target_node.is_none();
-    let requested_link = (handoff || implicit_link || input.target_node.as_deref() == Some("auto"))
+    let requested_link = input.output_schema.is_none() && (handoff || implicit_link || input.target_node.as_deref() == Some("auto"))
         && peers::portable_request(&input);
     lineage.enforce_on(&mut input)?;
     let mut lineage = lineage.into_lineage();
-    lineage.prompt_fingerprint = balance.prompt_fingerprint.map(str::to_owned);
+    lineage.prompt_fingerprint = delegate_schema::fingerprint(balance.prompt_fingerprint, &input);
     if input.worktree.is_none()
         && input.task_kind.is_some_and(|kind| kind.requires_worktree(input.text_only.unwrap_or(false)))
     {
@@ -338,7 +339,8 @@ fn place_admitted_delegate(
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
         let (services, ram) = delegate_guards::admit_placement(&admitted, &classification, svc, live, now,
-            mode == PermissionMode::ReadOnly, balance.portable.is_some())?;
+            mode == PermissionMode::ReadOnly,
+            mode == PermissionMode::ReadOnly && balance.portable.is_some())?;
         peers_only = balance.portable.is_some() && ram >= admitted.resource_guards.max_ram_pct;
         link_policy = Some((admitted, classification.suggested_category));
         guarded = services;
@@ -375,6 +377,7 @@ fn place_admitted_delegate(
         && isolation.is_none() && input.worktree.is_none() && input.repo_path.is_none()
         && batch.is_none() && input.parent_run_id.is_none() && balance.caller_run_id.is_none()
         && input.text_only != Some(true) && input.base_branch.is_none();
+    if handoff { delegate_schema::refuse_peer(&input)?; }
     if handoff && (!can_link || input.target_node.as_deref().is_none_or(|node| !crate::workload_balancer::linked::valid_host(node))
         || input.task_kind.is_none() || input.provider == "auto" || explicit_text
         || parent.archived || input.id.is_none()) {
@@ -535,7 +538,8 @@ fn place_admitted_delegate(
     let runner_provider = peers::provider_key(&provider);
     let _reservation = delegate_guards::admit_delegate_launch(
         toggles, svc, live, balance.telemetry, snap.status, snap.providers, &provider,
-        runner_provider, mode == PermissionMode::ReadOnly, now,
+        runner_provider, mode == PermissionMode::ReadOnly,
+        input.target_node.is_none() || balance.balancer.is_none(), now,
     ).map_err(delegate_guards::LaunchGateDenial::into_response)?;
     let automatic = input.provider == "auto" || balance.inherited_auto;
     let mut receipt = fw_contract::work::DelegateRouting {
@@ -679,13 +683,13 @@ fn place_admitted_delegate(
             provider,
             model,
             worktree: None,
-        }, custom, Some(lineage), dispatch.prompt, pinned, local_limit, batch, now).map_err(map_service_error)?;
+        }, custom, Some(lineage), dispatch.prompt, input.output_schema.as_ref(), pinned, local_limit, batch, now).map_err(map_service_error)?;
         if let Some(balancer) = balance.balancer {
             balancer.record_dispatch("local");
         }
         return Ok(DelegatePlacement::Local(json_response(201, &json!({
             "schema_version": SCHEMA_VERSION,
-            "delegate": delegate,
+            "delegate": crate::host_label::here(&delegate),
             "command_plan": null,
             "routing": receipt,
             "routing_reason": receipt.reason,
@@ -720,6 +724,7 @@ fn place_admitted_delegate(
             worktree: input.worktree,
             permission_mode: Some(mode),
             parent_permission_ceiling: None,
+            output_schema: input.output_schema,
         },
         Some(lineage), isolation, effort, batch, None, Some(ml_isolation), now,
     ) {
@@ -743,7 +748,7 @@ fn place_admitted_delegate(
             };
             let mut payload = json!({
                 "schema_version": SCHEMA_VERSION,
-                "delegate": delegate,
+                "delegate": crate::host_label::here(&delegate),
                 "command_plan": command_plan,
                 "routing": receipt,
                 "isolation": isolation,

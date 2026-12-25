@@ -1,6 +1,7 @@
 //! Scheduler, backlog and delegation wire types. Store validation stays in the daemon.
 use crate::delegation_contract::{CapabilityGrant, ExecutionRole, ResultReceipt, TaskPacket};
 use crate::dispatch::{AuthorProvider, DispatchTaskKind, RiskLevel, ScopeSize};
+use crate::schedule_state::ScheduleMonitor;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -158,6 +159,8 @@ pub struct CreateScheduleRequest {
     pub actions_mode: Option<ActionsMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<ScheduleMonitor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
     #[serde(
@@ -424,6 +427,15 @@ pub struct BacklogEntry {
     pub pr_number: Option<i64>,
     pub head_sha: Option<String>,
     pub notes: Option<String>,
+    /// Groups the tasks of one slice for claim-next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_id: Option<String>,
+    /// Item this task was split from. Set when the task is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Repository-relative paths. Tasks with overlapping paths are never leased together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_scope: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -433,7 +445,7 @@ pub enum BacklogRequest {
     Transition { id: String, action: String },
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BacklogItem {
     pub id: String,
     #[serde(flatten)]
@@ -441,6 +453,16 @@ pub struct BacklogItem {
     pub created_at: String,
     pub updated_at: String,
     pub terminal_receipt_json: Option<Value>,
+    /// Computer that holds the lease. Host, worker and expiry are absent when unclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_owner_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<String>,
+    /// Pull request reported when the task was completed. Kept after the lease ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_pr_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -486,6 +508,9 @@ pub struct DelegateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Text targets accept bounded prompts only. No worktree, edit grant, tools or MCP.
     pub text_only: Option<bool>,
+    /// JSON Schema for the final reply. One read-only repair attempt when it does not match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk_level: Option<RiskLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -590,6 +615,9 @@ pub struct DelegateCheckpoint {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Delegate {
+    /// The computer that runs this delegate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_receipt: Option<PeerReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -611,7 +639,15 @@ pub struct Delegate {
     pub state: String,
     pub updated_at: String,
     pub worktree: Option<String>,
+    /// List rows only: the start of the task objective.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub summary: Option<String>,
+    /// List rows only: `summary` is a preview. The whole text is on `/v1/delegates/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_truncated: Option<bool>,
     pub restart_continuation: Option<Value>,
     #[serde(default)]
     pub execution_role: ExecutionRole,
@@ -637,6 +673,13 @@ pub struct Delegate {
 pub struct DelegatesResponse {
     pub schema_version: u8,
     pub delegates: Vec<Delegate>,
+    /// Paging fields are absent with `view=full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

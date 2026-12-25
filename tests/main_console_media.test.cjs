@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const { readFileSync } = require("node:fs");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = file => readFileSync(require.resolve("../web/" + file), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 const tick = () => new Promise(setImmediate);
 function section(from, to) {
   const start = html.indexOf(from), end = html.indexOf(to, start);

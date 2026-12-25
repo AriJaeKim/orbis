@@ -18,8 +18,8 @@
 /* On Chats, hide the app header shortcuts for Inbox and Settings. */
 body.fw-on-chats-tab .app-header #openInboxBtn,
 body.fw-on-chats-tab .app-header #openSettingsBtn,
-.app-header:has(~ .app-main #tab-overview.is-active) #openInboxBtn,
-.app-header:has(~ .app-main #tab-overview.is-active) #openSettingsBtn {
+.app-header:where(.fw-ov-active):not(#_._._) #openInboxBtn,
+.app-header:where(.fw-ov-active):not(#_._._) #openSettingsBtn {
   display: none !important;
 }
 

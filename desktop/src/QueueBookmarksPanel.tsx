@@ -3,6 +3,7 @@
 // borders/outlines so no state is ever communicated by color alone.
 
 import { useMemo, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { ForceReleaseButton, LeaseBadge } from "./BacklogLease";
 import {
   BOOKMARK_VERDICT_LABELS,
   QUEUE_GATE_LABELS,
@@ -33,6 +34,8 @@ export interface QueueBookmarksPanelProps {
   onTabChange?: (tab: QueueBookmarksTab) => void;
   selectedQueueItemId?: string | null;
   onSelectQueueItem?: (item: QueueItemView) => void;
+  /** Ends another computer's lease. The button is hidden without it. */
+  onForceRelease?: (id: string) => Promise<unknown>;
   initialStatusFilter?: QueueStatusFilter;
   initialQueueTrackFilter?: string;
   initialQueueQuery?: string;
@@ -62,6 +65,8 @@ export interface QueueBookmarksViewProps {
   onBookmarkQueryChange: (query: string) => void;
   selectedQueueItemId?: string | null;
   onSelectQueueItem?: (item: QueueItemView) => void;
+  /** Ends another computer's lease. The button is hidden without it. */
+  onForceRelease?: (id: string) => Promise<unknown>;
   mode?: UiComplexityMode;
 }
 
@@ -223,6 +228,7 @@ export function QueueBookmarksPanel({
   onTabChange,
   selectedQueueItemId = null,
   onSelectQueueItem,
+  onForceRelease,
   initialStatusFilter = "all",
   initialQueueTrackFilter = "all",
   initialQueueQuery = "",
@@ -268,6 +274,7 @@ export function QueueBookmarksPanel({
       onBookmarkQueryChange={setBookmarkQuery}
       selectedQueueItemId={selectedQueueItemId}
       onSelectQueueItem={onSelectQueueItem}
+      onForceRelease={onForceRelease}
       mode={mode}
     />
   );
@@ -296,6 +303,7 @@ export function QueueBookmarksView({
   onBookmarkQueryChange,
   selectedQueueItemId = null,
   onSelectQueueItem,
+  onForceRelease,
   mode = "pro",
 }: QueueBookmarksViewProps) {
   const counts = summarizeQueueCounts(queueItems);
@@ -484,8 +492,10 @@ export function QueueBookmarksView({
                             {QUEUE_GATE_LABELS[item.gateState]}
                           </span>
                         )}
+                        {item.claim && <LeaseBadge claim={item.claim} />}
                       </div>
                     </button>
+                    {item.claim && onForceRelease && <ForceReleaseButton id={item.id} onRelease={onForceRelease} />}
                   </li>
                 );
               })}

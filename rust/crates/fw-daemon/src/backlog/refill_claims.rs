@@ -97,6 +97,7 @@ pub(crate) fn reconcile_refills(store: &ThreadStore) -> io::Result<Recovery> {
 }
 
 fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Result<Recovery> {
+    distributed_claims::sweep(tx, now)?;
     let mut recovery = Recovery::default();
     let mut statement = tx.prepare(
         "SELECT item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms,

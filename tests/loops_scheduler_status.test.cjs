@@ -2,7 +2,7 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 require("../web/assets/schedule-run.js");
-const html = require("node:fs").readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function between(start, end) {
   const from = html.indexOf(start);

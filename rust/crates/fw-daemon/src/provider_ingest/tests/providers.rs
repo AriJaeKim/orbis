@@ -5,8 +5,12 @@ use fw_core::secrets::REDACTED;
 fn crud_persistence_and_atomic_reload() {
     let dir = temp_root("fw-custom-providers-crud");
     let store = CustomProviderStore::new(&dir);
-    let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("GROQ_API_KEY", "gsk_supersecretvalue1234567890"));
+    let secrets: Arc<dyn SecretLookup> = Arc::new(
+        MapSecretLookup::default().with(
+            "ORBIS_CUSTOM_PROVIDER_KEY_GROQ",
+            "gsk_supersecretvalue1234567890",
+        ),
+    );
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
@@ -36,7 +40,7 @@ fn crud_persistence_and_atomic_reload() {
         "display_name": "Groq Cloud",
         "kind": "groq",
         "base_url": "https://api.groq.com/openai/v1/",
-        "api_key_env": "GROQ_API_KEY",
+        "api_key_env": "ORBIS_CUSTOM_PROVIDER_KEY_GROQ",
         "default_model": "llama-3.3-70b-versatile"
     }))
     .unwrap();
@@ -63,7 +67,10 @@ fn crud_persistence_and_atomic_reload() {
         body["provider"]["base_url"],
         "https://api.groq.com/openai/v1"
     );
-    assert_eq!(body["provider"]["api_key_env"], "GROQ_API_KEY");
+    assert_eq!(
+        body["provider"]["api_key_env"],
+        "ORBIS_CUSTOM_PROVIDER_KEY_GROQ"
+    );
     assert_eq!(body["provider"]["api_key_present"], true);
     assert_eq!(body["provider"]["api_key_status"], "redacted");
 
@@ -73,7 +80,7 @@ fn crud_persistence_and_atomic_reload() {
         "display_name": "Groq Production",
         "kind": "groq",
         "base_url": "https://api.groq.com/openai/v1",
-        "api_key_env": "GROQ_API_KEY",
+        "api_key_env": "ORBIS_CUSTOM_PROVIDER_KEY_GROQ",
         "default_model": "llama-3.3-70b-versatile"
     }))
     .unwrap();
@@ -146,8 +153,9 @@ fn raw_api_keys_are_rejected_and_never_persisted() {
     let dir = temp_root("fw-custom-providers-secrets");
     let store = CustomProviderStore::new(&dir);
     let raw_secret = concat!("sk-proj-", "neverpersist", "thissecret1234567890");
-    let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("OPENROUTER_API_KEY", raw_secret));
+    let secrets: Arc<dyn SecretLookup> = Arc::new(
+        MapSecretLookup::default().with("ORBIS_CUSTOM_PROVIDER_KEY_OPENROUTER", raw_secret),
+    );
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
@@ -221,7 +229,7 @@ fn raw_api_keys_are_rejected_and_never_persisted() {
         "display_name": "OpenRouter",
         "kind": "openrouter",
         "base_url": "https://openrouter.ai/api/v1",
-        "api_key_env": "OPENROUTER_API_KEY"
+        "api_key_env": "ORBIS_CUSTOM_PROVIDER_KEY_OPENROUTER"
     }))
     .unwrap();
     let resp = route_with_custom_providers(
@@ -241,12 +249,12 @@ fn raw_api_keys_are_rejected_and_never_persisted() {
     assert_eq!(resp.status, 201);
     let resp_text = std::str::from_utf8(&resp.body).unwrap();
     assert!(!resp_text.contains(raw_secret));
-    assert!(resp_text.contains("OPENROUTER_API_KEY"));
+    assert!(resp_text.contains("ORBIS_CUSTOM_PROVIDER_KEY_OPENROUTER"));
     assert!(resp_text.contains("\"redacted\""));
 
     let on_disk = fs::read_to_string(store.path()).unwrap();
     assert!(!on_disk.contains(raw_secret));
-    assert!(on_disk.contains("OPENROUTER_API_KEY"));
+    assert!(on_disk.contains("ORBIS_CUSTOM_PROVIDER_KEY_OPENROUTER"));
 
     // Verify TransportRequest Debug redacts Authorization and x-api-key headers.
     let tr = TransportRequest {
@@ -398,6 +406,285 @@ fn http_routes_enforce_auth_methods_and_fail_closed_corrupt_store() {
     );
     assert_eq!(resp.status, 503);
     assert_eq!(fs::read(store.path()).unwrap(), b"{corrupt json");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_key_env_requires_dedicated_prefix_and_blocks_ambient_secret_probing() {
+    for valid in [
+        "ORBIS_CUSTOM_PROVIDER_KEY_GROQ",
+        "ORBIS_CUSTOM_PROVIDER_KEY_OPENROUTER_2",
+        "FW_CUSTOM_KEY_LOCAL",
+        "FW_CUSTOM_KEY_1",
+    ] {
+        assert_eq!(validate_api_key_env(valid), Ok(()), "expected valid: {valid}");
+        assert_eq!(
+            EnvSecretLookup.lookup_with(valid, |_| Some("synthetic-custom-value".into())),
+            Some("synthetic-custom-value".into()),
+            "expected lookup success for {valid}"
+        );
+    }
+
+    for rejected in [
+        "GITHUB_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "PATH",
+        "CARGO_PKG_NAME",
+        "ORBIS_CUSTOM_PROVIDER_KEY_",
+        "ORBIS_CUSTOM_PROVIDER_KEY___",
+        "FW_CUSTOM_KEY_",
+        "FW_CUSTOM_KEY___",
+        "fw_custom_key_lower",
+    ] {
+        assert_eq!(
+            validate_api_key_env(rejected),
+            Err(ProviderIngestError::InvalidInput("invalid_api_key_env")),
+            "expected rejection for {rejected}"
+        );
+        assert_eq!(
+            EnvSecretLookup.lookup_with(rejected, |_| Some("ambient-secret".into())),
+            None,
+            "EnvSecretLookup must never resolve {rejected}"
+        );
+    }
+
+    // Real process env vars (guaranteed set under cargo test) must never be readable.
+    for ambient in ["PATH", "CARGO", "CARGO_PKG_NAME"] {
+        assert_eq!(
+            EnvSecretLookup.lookup(ambient),
+            None,
+            "ambient process env var {ambient} must not be readable"
+        );
+    }
+
+    // HTTP POST /v1/providers/custom rejects non-prefixed env var names before storing or probing.
+    let dir = temp_root("fw-custom-providers-prefix-guard");
+    let store = CustomProviderStore::new(&dir);
+    let secrets: Arc<dyn SecretLookup> = Arc::new(
+        MapSecretLookup::default()
+            .with("GITHUB_TOKEN", "synthetic-gh-token")
+            .with("ANTHROPIC_API_KEY", "synthetic-ant-token")
+            .with("CLAUDE_CODE_OAUTH_TOKEN", "synthetic-oauth-token")
+            .with("OPENAI_API_KEY", "synthetic-oai-token")
+            .with("GEMINI_API_KEY", "synthetic-gem-token"),
+    );
+    let status = json!({});
+    let providers = json!({});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let tok = bearer();
+    for forbidden_env in [
+        "GITHUB_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+    ] {
+        let payload = serde_json::to_vec(&json!({
+            "id": "probe-attempt",
+            "display_name": "Probe",
+            "kind": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key_env": forbidden_env
+        }))
+        .unwrap();
+        let resp = route_with_custom_providers(
+            &http_req("POST", CUSTOM_PROVIDERS_PATH, Some(&payload), Some(TEST_TOKEN)),
+            &snap,
+            Some(&store),
+            None,
+            Some(&secrets),
+            Some(&tok),
+            fixed_now(),
+        );
+        assert_eq!(resp.status, 400, "must reject {forbidden_env}");
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_api_key_env");
+    }
+
+    // Even a manually constructed record with a non-prefixed env var never probes secrets in to_view.
+    let crafted = CustomProviderRecord {
+        id: "crafted".into(),
+        display_name: "Crafted".into(),
+        kind: CustomProviderKind::OpenaiCompatible,
+        base_url: "http://127.0.0.1:9999".into(),
+        api_key_env: Some("GITHUB_TOKEN".into()),
+        default_model: None,
+        ingested_models: Vec::new(),
+        created_at: fixed_now().to_rfc3339(),
+        updated_at: fixed_now().to_rfc3339(),
+        last_ingested_at: None,
+    };
+    let view = crafted.to_view(secrets.as_ref());
+    assert!(!view.api_key_present);
+    assert_eq!(view.api_key_status, ApiKeyStatus::Missing);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_store_entry_remains_manageable_while_blocking_ambient_secret_lookup() {
+    let dir = temp_root("fw-custom-providers-legacy-store");
+    let store = CustomProviderStore::new(&dir);
+    let legacy_doc = json!({
+        "schema_version": 1,
+        "providers": [
+            {
+                "id": "groq-legacy",
+                "display_name": "Legacy Groq",
+                "kind": "groq",
+                "base_url": "https://api.groq.com/openai/v1",
+                "api_key_env": "GROQ_API_KEY",
+                "default_model": "llama-3.3-70b-versatile",
+                "ingested_models": [],
+                "created_at": fixed_now().to_rfc3339(),
+                "updated_at": fixed_now().to_rfc3339(),
+                "last_ingested_at": null
+            },
+            {
+                "id": "groq-legacy-delete",
+                "display_name": "Legacy Delete",
+                "kind": "groq",
+                "base_url": "https://api.groq.com/openai/v1",
+                "api_key_env": "GROQ_API_KEY",
+                "default_model": null,
+                "ingested_models": [],
+                "created_at": fixed_now().to_rfc3339(),
+                "updated_at": fixed_now().to_rfc3339(),
+                "last_ingested_at": null
+            }
+        ]
+    });
+    fs::write(store.path(), serde_json::to_vec_pretty(&legacy_doc).unwrap()).unwrap();
+
+    let ambient_secret = "gsk_ambient_secret_must_never_be_read";
+    let prefixed_secret = "gsk_prefixed_secret_value";
+    let secrets: Arc<dyn SecretLookup> = Arc::new(
+        MapSecretLookup::default()
+            .with("GROQ_API_KEY", ambient_secret)
+            .with("ORBIS_CUSTOM_PROVIDER_KEY_GROQ", prefixed_secret),
+    );
+    let status = json!({});
+    let providers = json!({});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let tok = bearer();
+
+    // EnvSecretLookup still refuses to read legacy unprefixed env vars.
+    assert_eq!(
+        EnvSecretLookup.lookup_with("GROQ_API_KEY", |_| Some(ambient_secret.into())),
+        None
+    );
+
+    // Store list succeeds (no 503) and to_view reports missing without probing GROQ_API_KEY.
+    let records = store.list().unwrap();
+    assert_eq!(records.len(), 2);
+    let direct_view = records[0].to_view(secrets.as_ref());
+    assert!(!direct_view.api_key_present);
+    assert_eq!(direct_view.api_key_status, ApiKeyStatus::Missing);
+
+    let resp = route_with_custom_providers(
+        &http_req("GET", CUSTOM_PROVIDERS_PATH, None, Some(TEST_TOKEN)),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body_text = std::str::from_utf8(&resp.body).unwrap();
+    assert!(!body_text.contains(ambient_secret));
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["providers"][0]["id"], "groq-legacy");
+    assert_eq!(body["providers"][0]["api_key_env"], "GROQ_API_KEY");
+    assert_eq!(body["providers"][0]["api_key_present"], false);
+    assert_eq!(body["providers"][0]["api_key_status"], "missing");
+
+    // Re-upserting with legacy GROQ_API_KEY is still rejected with 400.
+    let bad_update = serde_json::to_vec(&json!({
+        "id": "groq-legacy",
+        "display_name": "Legacy Groq",
+        "kind": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key_env": "GROQ_API_KEY"
+    }))
+    .unwrap();
+    let resp = route_with_custom_providers(
+        &http_req(
+            "POST",
+            CUSTOM_PROVIDERS_PATH,
+            Some(&bad_update),
+            Some(TEST_TOKEN),
+        ),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 400);
+    let err_body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(err_body["error"]["code"], "invalid_api_key_env");
+
+    // Upserting to a dedicated prefix succeeds even while another legacy entry remains.
+    let migrated = serde_json::to_vec(&json!({
+        "id": "groq-legacy",
+        "display_name": "Migrated Groq",
+        "kind": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key_env": "ORBIS_CUSTOM_PROVIDER_KEY_GROQ"
+    }))
+    .unwrap();
+    let resp = route_with_custom_providers(
+        &http_req(
+            "POST",
+            CUSTOM_PROVIDERS_PATH,
+            Some(&migrated),
+            Some(TEST_TOKEN),
+        ),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["created"], false);
+    assert_eq!(body["provider"]["api_key_present"], true);
+    assert_eq!(body["provider"]["api_key_status"], "redacted");
+
+    // Deleting an untouched legacy entry works cleanly.
+    let resp = route_with_custom_providers(
+        &http_req(
+            "DELETE",
+            "/v1/providers/custom/groq-legacy-delete",
+            None,
+            Some(TEST_TOKEN),
+        ),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(store.list().unwrap().len(), 1);
 
     let _ = fs::remove_dir_all(&dir);
 }

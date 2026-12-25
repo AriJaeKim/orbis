@@ -8,6 +8,7 @@
   const LOCAL_STORAGE_KEY = "fw.uiTheme.v1";
   const STYLE_ELEMENT_ID = "fwUiThemeSidebarStyle";
   const POLL_INTERVAL_MS = 3000;
+  const IDLE_POLL_INTERVAL_MS = 60000;
 
   let v1RoutesPromise = null;
   function loadV1Routes() {
@@ -189,8 +190,10 @@
       }
     }
 
+    const demoActive = () => Boolean(win && (win.fwDemoActive?.() || win.FW_DEMO));
+
     async function syncFromDaemon(syncOpts) {
-      if (!fetchFn || inFlight) return { ok: false, skipped: true };
+      if (!fetchFn || inFlight || demoActive()) return { ok: false, skipped: true };
       const force = Boolean(syncOpts && syncOpts.force);
       inFlight = true;
       try {
@@ -223,6 +226,7 @@
     }
 
     async function patchDaemon(patch) {
+      if (demoActive()) return { ok: false, skipped: true };
       if (!fetchFn || !patch || typeof patch !== "object") {
         return { ok: false, error: "invalid_patch" };
       }
@@ -250,7 +254,7 @@
     function bindUiControls() {
       if (!doc || typeof doc.addEventListener !== "function") return;
       doc.addEventListener("click", (event) => {
-        if (win && win.FW_DEMO) return;
+        if (demoActive()) return;
         const target = event && event.target;
         if (!target || typeof target.closest !== "function") return;
         const themeBtn = target.closest("[data-set-theme]");
@@ -273,11 +277,14 @@
 
     function start() {
       hydrateLocalSidebar();
-      if (win && win.FW_DEMO) return;
+      if (demoActive()) return;
       bindUiControls();
       syncFromDaemon();
-      if (win && typeof win.fwVisibleInterval === "function") {
-        timerHandle = win.fwVisibleInterval(() => { syncFromDaemon(); }, pollMs);
+      // The page declares the scheduler as a script-scope const, not a window property.
+      const schedule = win?.fwVisibleInterval
+        || (win && typeof fwVisibleInterval === "function" ? fwVisibleInterval : null); // eslint-disable-line no-undef
+      if (schedule) {
+        timerHandle = schedule(() => { syncFromDaemon(); }, pollMs, IDLE_POLL_INTERVAL_MS);
       } else if (typeof setInterval === "function") {
         timerHandle = setInterval(() => { syncFromDaemon(); }, pollMs);
       }
@@ -285,8 +292,10 @@
 
     function stop() {
       if (!timerHandle) return;
-      if (win && typeof win.fwStopInterval === "function") {
-        win.fwStopInterval(timerHandle);
+      const cancel = win?.fwStopInterval
+        || (win && typeof fwStopInterval === "function" ? fwStopInterval : null); // eslint-disable-line no-undef
+      if (cancel) {
+        cancel(timerHandle);
       } else if (typeof clearInterval === "function") {
         clearInterval(timerHandle);
       }

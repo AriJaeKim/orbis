@@ -145,6 +145,9 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
     let make_records = |count: usize| -> PersistedSchedules {
         let items = (0..count)
             .map(|i| ScheduleRecord {
+                monitor: None,
+                retry: None,
+                free_runs: 0,
                 read_only: false, target_node: None,
                 auto_retire: false,
                 stall: None,

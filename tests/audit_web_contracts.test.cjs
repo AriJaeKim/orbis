@@ -6,7 +6,7 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
 
-const html = fs.readFileSync("web/index.html", "utf8").replace(/\r\n/g, "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 const rust = (f) => fs.readFileSync("rust/crates/fw-daemon/src/" + f, "utf8");
 const httpRs = [
   rust("http.rs"),
@@ -298,6 +298,34 @@ test("the burn stream floor stays unset until edited, saves, clears and cannot e
   const next = engineHarness();
   await next.hydrate(saved);
   assert.equal(next.$("fwxBurnStreams").value, "3");
+});
+
+test("the launch gap stays unset until edited, survives other saves and is bounded", async () => {
+  const h = engineHarness();
+  await h.hydrate(serverEngine());
+  const gap = h.$("fwxPrefixStagger");
+  assert.equal(gap.value, "");
+  for (const bad of ["-1", "1.5", "30001"]) {
+    gap.edit(bad);
+    h.ap.click();
+    await flush();
+    assert.deepEqual(h.posts, [], bad);
+  }
+  for (const [value, sent] of [["5000", 5000], ["0", 0], ["", null]]) {
+    gap.edit(value);
+    h.ap.click();
+    await flush();
+    assert.equal(h.posts.at(-1).engine_settings.prefix_stagger_ms, sent);
+  }
+  const saved = serverEngine();
+  saved.engine_settings.prefix_stagger_ms = 4000;
+  const next = engineHarness();
+  await next.hydrate(saved);
+  assert.equal(next.$("fwxPrefixStagger").value, "4000");
+  next.disk.edit("50");
+  next.ap.click();
+  await flush();
+  assert.equal(next.posts[0].engine_settings.prefix_stagger_ms, 4000);
 });
 
 test("unrelated Engine saves preserve legacy refill policy inheritance", async () => {
@@ -722,7 +750,7 @@ test("RAG GET reads the daemon's external_url field", () => {
 test("removed unmatched targets stay removed and the delegate list uses the real route", () => {
   assert.doesNotMatch(html, /\/api\/providers\/install|\/api\/t3-schedules|\/api\/delegates/);
   assert.match(httpRs, /"\/v1\/delegates" => Some\(Resource::Delegates\)/);
-  assert.match(between("async function refreshOrchSubagentStrip()", "]);"), /fwPanelRead\("\/v1\/delegates\?limit=500"\)/);
+  assert.match(between("async function refreshOrchSubagentStrip()", "]);"), /fwPanelRead\(DELEGATE_LIST_URL\)/);
   for (const dead of ["/api/providers/install", "/api/t3-schedules", "/api/delegates"]) assert.ok(!httpRs.includes('"' + dead), dead + " has no daemon route; the web must not call it");
 });
 

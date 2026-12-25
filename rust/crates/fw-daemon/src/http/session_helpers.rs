@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn map_service_error(err: ServiceError) -> Response {
+pub(crate) fn map_service_error(err: ServiceError) -> Response {
     match err {
         ServiceError::InvalidInput(code) if code == "protected_context_too_large" => {
             error(413, "protected_context_too_large")
@@ -10,6 +10,7 @@ pub(super) fn map_service_error(err: ServiceError) -> Response {
         ServiceError::InvalidInput(code) if code == "invalid_permission_ceiling" => {
             error(400, "invalid_permission_ceiling")
         }
+        ServiceError::InvalidInput(code) if code == "invalid_effort" => error(400, "invalid_effort"),
         ServiceError::InvalidInput(_) => error(400, "invalid_request"),
         ServiceError::NotFound(_) => error(404, "not_found"),
         ServiceError::Conflict(code) if code == "claude_ml_context_excluded" => error(409, &code),

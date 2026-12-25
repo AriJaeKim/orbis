@@ -124,12 +124,16 @@ pub const V1_PROMPT_PATH: &str = "/v1/prompt";
 pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
 /// Persistent, user-defined hook declarations.
 pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
+/// Accepted findings for the write security scan hook.
+pub const API_HOOKS_WRITE_SCAN_PATH: &str = "/v1/hooks/write-scan";
 /// Per-client hook health from the shared doctor.
 pub const API_HOOKS_HEALTH_PATH: &str = "/v1/hooks/health";
 /// Local-session dry-run or apply of the shared hook repair.
 pub const API_HOOKS_REPAIR_PATH: &str = "/v1/hooks/repair";
 /// Bound JSON edits, including the custom hook script field.
 pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
+/// A full waiver list replaces the stored one.
+pub(crate) const MAX_HOOKS_WRITE_SCAN_BODY_BYTES: usize = 256 * 1024;
 /// Canonical v1 route path for Safety tab hook module toggles.
 pub const V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
@@ -374,6 +378,7 @@ mod cli_runner_io;
 pub use cli_runner_io::*;
 
 mod cli_prompt_runner;
+pub(crate) use cli_prompt_runner::warm::AgySessions;
 
 mod harness_executor;
 pub use harness_executor::*;
@@ -394,11 +399,13 @@ struct CachedWebUiIndex {
     gzip: OnceLock<Option<(Vec<u8>, String)>>,
     zstd: OnceLock<Option<(Vec<u8>, String)>>,
     etag: String,
+    asset_stamps: Vec<web_ui::AssetStamp>,
 }
 
 #[derive(Debug, Default)]
 struct WebUiIndexCacheState {
     entry: Option<Arc<CachedWebUiIndex>>,
+    manifest: Option<Arc<web_ui::CachedManifest>>,
     hits: u64,
     misses: u64,
 }
@@ -446,6 +453,7 @@ pub struct WebHostConfig {
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
+    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
@@ -455,8 +463,7 @@ pub struct WebHostConfig {
     pub(crate) cache_monitor: Arc<crate::cache_advice::Monitor>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
-    /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
-    /// modes; injectable for tests.
+    /// Managed policy file with the `limits.max_runtime_mode` ceiling. Tests inject their own.
     pub(crate) managed_policy_path: PathBuf,
 }
 
@@ -556,7 +563,11 @@ mod prompt_dispatch;
 mod prompt_request_validation;
 mod prompt_provider_selection;
 mod prompt_preparation;
+mod prompt_retrieval;
+mod prompt_new_thread;
+mod prompt_fast_path;
 mod prompt_execution_response;
+mod prompt_delivery;
 
 use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};
 use prompt_provider_selection::{
@@ -564,6 +575,7 @@ use prompt_provider_selection::{
 };
 pub(crate) use prompt_provider_selection::thread_permission_limit;
 use prompt_preparation::prepare_prompt;
+use prompt_retrieval::AdmittedLimits;
 use prompt_execution_response::{PromptExecution, execution_response};
 
 mod trace_steer_output;
@@ -580,13 +592,31 @@ mod hooks_config;
 mod hooks_custom;
 mod hooks_health;
 pub(crate) use hooks_health::{HookHosts, respond_hooks_health};
+mod hooks_write_scan;
+pub(crate) use hooks_write_scan::respond_hooks_write_scan;
 mod hooks_toggle;
 pub use hooks_toggle::*;
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::http::{BearerToken, LoopbackServer, route_with_web_host};
+    use crate::http::{BearerToken, LoopbackServer};
+
+    // Give standalone prompt fixtures a state directory without overriding a
+    // test's real prompt store or routing toggles.
+    fn route_with_web_host(
+        raw: &[u8], snap: &Snapshot, host: &WebHostConfig, token: Option<&BearerToken>, now: DateTime<Utc>,
+    ) -> Response {
+        if raw.starts_with(b"POST ") && host.core_dir.is_none()
+            && host.prompt_threads.is_none() && host.task_routing_toggles.is_none()
+        {
+            let dir = crate::storage::tests::TempDir::new("web-host");
+            let mut configured = host.clone();
+            configured.core_dir = Some(dir.path().to_owned());
+            return crate::http::route_with_web_host(raw, snap, &configured, token, now);
+        }
+        crate::http::route_with_web_host(raw, snap, host, token, now)
+    }
     use chrono::TimeZone;
     use std::{
         fs,
@@ -634,7 +664,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct StubPromptExecutor {
-        recorded: Mutex<Vec<ResolvedPromptRequest>>,
+        pub(crate) recorded: Mutex<Vec<ResolvedPromptRequest>>,
         reply: String,
         override_model: Option<String>,
         latency_ms: Option<u64>,
@@ -999,8 +1029,9 @@ pub(crate) mod tests {
         let req_bytes = raw_request.to_vec();
         let client = thread::spawn(move || {
             let mut stream = TcpStream::connect(addr).unwrap();
+            // Password hashing in a debug build can take over 2 seconds under load.
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(2)))
@@ -2387,6 +2418,7 @@ pub(crate) mod tests {
 
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_web_ui_index_path(index_path)
             .with_prompt_executor(executor)
             .with_thread_output_reader(reader);
@@ -3123,6 +3155,7 @@ pub(crate) mod tests {
 
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_prompt_executor(exec)
             .with_uploads_dir(dir.clone());
 
@@ -3173,6 +3206,7 @@ pub(crate) mod tests {
         let exec = Arc::new(HarnessPromptExecutor::unavailable().with_cli_runner(cli.clone()));
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_prompt_executor(exec)
             .with_uploads_dir(dir.clone());
         let (status, providers) = (json!({}), json!({}));
@@ -3476,6 +3510,7 @@ pub(crate) mod tests {
 
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_prompt_executor(exec)
             .with_uploads_dir(dir.clone());
 
@@ -3666,7 +3701,7 @@ pub(crate) mod tests {
             assert_eq!(report.selected_count, Some(2));
             assert_eq!(report.total_count, ALLOWED_HOOK_NAMES.len());
             assert!(report.modules.iter().all(|m| is_valid_hook_name(&m.key)));
-            for key in ["prompt_cache_guard", "surgical_read_guard"] {
+            for key in ["prompt_cache_guard", "surgical_read_guard", "write_security_scan"] {
                 assert!(report.modules.iter().any(|m| m.key == key && !m.enabled));
             }
             assert_eq!(report.active_count, None);
@@ -5098,7 +5133,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             let shim = root.join(format!("codex.{extension}"));
             for invalid in ["a\rb", "a\nb", "a\0b", "100%"] {
                 assert!(matches!(
-                    cmd_shim_command(&shim, &[invalid.into()]),
+                    cmd_shim_command(&shim, &[invalid.into()], "codex"),
                     Err(PromptError::InvalidInput(_))
                 ));
             }
@@ -5827,7 +5862,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         ] {
             let input = format!("{noise}{frame}");
             assert!(input.len() > limit);
-            let (out, _) = read_and_stream_stdout(
+            let (out, ..) = read_and_stream_stdout(
                 input.as_bytes(),
                 limit,
                 true,
@@ -5835,7 +5870,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 || panic!("non-response frames must not trigger repetition"),
                 Instant::now(),
                 &activity,
-            );
+            ).unwrap();
             assert!(out.len() <= limit);
             assert_eq!(
                 extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
@@ -5844,7 +5879,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         }
         let failed = format!(r#"{noise}{{"type":"result","result":"stale"}}
 {{"type":"turn.failed","error":{{"message":"failed"}}}}"#);
-        let (out, _) = read_and_stream_stdout(
+        let (out, ..) = read_and_stream_stdout(
             failed.as_bytes(),
             limit,
             true,
@@ -5852,14 +5887,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
-        );
+        ).unwrap();
         let err = extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap_err();
         assert!(err.to_string().contains("failed"));
 
         let huge = "x".repeat(limit + 1);
         let input = format!("{huge}\n{event}");
         let mut traced = Vec::new();
-        let (out, _) = read_and_stream_stdout(
+        let (out, _, cut) = read_and_stream_stdout(
             input.as_bytes(),
             limit,
             true,
@@ -5867,14 +5902,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
-        );
-        assert_eq!(out.len(), limit + 1);
+        ).unwrap();
+        assert_eq!((out.len(), cut), (limit + 1, true));
         assert_eq!(traced, event.trim().as_bytes());
 
         let mut plain = noise.as_bytes();
-        let (out, _) = read_and_stream_stdout(
+        let (out, ..) = read_and_stream_stdout(
             &mut plain, limit, false, None, || {}, Instant::now(), &activity,
-        );
+        ).unwrap();
         assert_eq!(out.len(), limit + 1);
         assert!(plain.is_empty());
     }

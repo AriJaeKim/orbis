@@ -19,6 +19,10 @@ pub(super) struct Disk {
 }
 
 impl Disk {
+    pub(super) fn dir(&self) -> Option<&Path> {
+        self.path.parent()
+    }
+
     fn lock(&self) -> io::Result<fw_core::storage::SidecarLock> {
         fw_core::storage::lock_sidecar(
             &self.path.with_extension("lock"),
@@ -50,6 +54,7 @@ impl Disk {
         }
         let mailbox_changed =
             previous.mailbox != current.mailbox || previous.bot_loops != current.bot_loops
+                || previous.loop_chain != current.loop_chain
                 || previous.mailbox_discarded_through != current.mailbox_discarded_through;
         if mailbox_changed && !previous.mailbox_available {
             return Err(storage::invalid("mailbox outbox unavailable"));
@@ -68,7 +73,7 @@ impl Disk {
             None
         };
         let mailbox_bytes = if mailbox_changed {
-            let previous_tail = previous.mailbox.last().map_or(0, |&(seq, _)| seq);
+            let previous_tail = previous.mailbox.last().map_or(0, |&(seq, ..)| seq);
             Some(mailbox::encode(state, previous_tail)?)
         } else {
             None
@@ -128,8 +133,10 @@ struct Sidecars {
     account: Vec<(u64, bool)>,
     last_batch: Option<String>,
     mailbox_discarded_through: u64,
-    mailbox: Vec<(u64, mailbox::MessageState)>,
+    /// Sequence, state and whether delivery stopped: all that changes after insertion.
+    mailbox: Vec<(u64, mailbox::MessageState, bool)>,
     bot_loops: Vec<u8>,
+    loop_chain: loop_chain::ChainGuard,
     pr_available: bool,
     account_available: bool,
     mailbox_available: bool,
@@ -151,8 +158,9 @@ impl Sidecars {
             account: keys(account::is_account),
             last_batch: state.last_account_batch.clone(),
             mailbox_discarded_through: state.mailbox_discarded_through,
-            mailbox: state.messages.iter().map(|m| (m.seq, m.state)).collect(),
+            mailbox: state.messages.iter().map(|m| (m.seq, m.state, m.delivery_stopped)).collect(),
             bot_loops: serde_json::to_vec(&state.bot_loops).unwrap_or_default(),
+            loop_chain: state.loop_chain.clone(),
             pr_available,
             account_available,
             mailbox_available,
@@ -304,6 +312,7 @@ impl Disk {
             state.mailbox_discarded_through = old.mailbox_discarded_through;
             state.messages = old.messages.clone();
             state.bot_loops = old.bot_loops.clone();
+            state.loop_chain = old.loop_chain.clone();
             true
         } else {
             match self.read_mailbox(&mut state) {
@@ -351,6 +360,8 @@ impl Disk {
                 state.messages = saved.messages.into();
                 state.bot_loops = saved.bot_loops;
                 state.bot_loops.trim_to(mailbox::MAX_BOT_LOOP_PAIRS);
+                state.loop_chain = saved.loop_chain;
+                state.loop_chain.trim();
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

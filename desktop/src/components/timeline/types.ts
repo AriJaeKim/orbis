@@ -134,15 +134,20 @@ export interface MaximizeUsageState {
 
 export type MaximizeUsageMode = "ON" | "OFF" | "HOLD";
 
+/** Why the mode is held: a reading is unknown, or no metered provider has a window to pace. */
+export type MaximizeUsageHoldReason = "telemetry_unknown" | "unmetered_only";
+
 export interface MaximizeUsageProjection {
   mode: MaximizeUsageMode;
+  /** Set only while mode is HOLD. */
+  holdReason: MaximizeUsageHoldReason | null;
   telemetryUnknown: boolean;
   enabled: boolean;
   activeCount: number;
   total: number;
   baseline: number;
   gain: number;
-  /** Null when telemetry is unknown (fail-closed: never coerced to 0). */
+  /** Null while mode is HOLD (fail-closed: never coerced to 0). */
   projected: number | null;
 }
 

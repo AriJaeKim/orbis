@@ -255,6 +255,22 @@ The strictest of these limits applies to every provider, including after a fallb
   approval limits, so Orbis refuses to start them when effective access is below full
   access or in Plan mode (`custom_harness_requires_full_access`).
 
+**Credentials in child processes.** Orbis removes inherited secrets before it starts a CLI,
+harness, script or tool. Each provider CLI keeps only its own keys, for example
+`ANTHROPIC_API_KEY` for Claude and `OPENAI_API_KEY` for Codex.
+
+To pass more, list the variable names, separated by commas, in `FW_CHILD_ENV_PASSTHROUGH`
+before you start `fw-daemon`. These children honor the list:
+
+- the Claude, Codex, Antigravity and Gemini CLIs, when Orbis runs them for chats, usage
+  readings and model lists
+- custom harnesses, audio transcribers, Coach scripts and wrapped statusline commands
+
+Everything else ignores it: `gh`, system tools such as `curl` and `tailscale`, `llama-server`,
+and the Colab and local-model Python runtimes. Delegated runs, hook timers and custom scripts
+also ignore it, because they start from an empty environment. Orbis's own tokens are never
+passed on, even if listed.
+
 Every new thread starts with `supervised` saved but not chosen, which sets no limit for
 interactive prompts, ad hoc jobs, feature requests, or scheduled Console and Direct runs.
 The app shows this as **Full Access (default)**. Delegates still read the saved ceiling
@@ -356,6 +372,29 @@ lower Claude's access.
 If Antigravity reports denied tools without a reply, Orbis returns
 `agy_status_needs_permission`. Use an interactive provider session to approve the tool.
 
+An X watch turn on Antigravity gets `--dangerously-skip-permissions` only when you chose
+**Full access** for that thread and no managed limit is lower. A thread still on the
+starting value runs X watch turns with `--mode accept-edits`, even though its permission
+menu shows full access as the default. Antigravity can then refuse a tool that needs
+approval. To allow those tools, select **Full access** on the thread. The posts come from
+other people, so do this only if you accept that risk.
+
+### X watch triage instructions
+
+Each X watch turn tells the thread how to triage the queued posts. The default is
+read-only: strip tracking parameters, then give a verdict, link and reason for each post.
+To change it, open **Settings > Account Watch > Triage instructions**, or send one of these
+to `PATCH /v1/x-watch`. Neither needs a `handle`:
+
+- `triage_instructions`: the text, up to 4 KiB.
+- `triage_instructions_path`: a `.md` or `.txt` file below `~/.fleet-watch`, such as
+  `triage/rules.md`. Text past 4 KiB is cut, and a file over 64 KiB is not used.
+
+Setting one clears the other. `null` clears a field. `GET /v1/x-watch` shows the text in
+use under `triage`, with an `error` if the file could not be used and the default applies.
+Orbis always adds a rule that posts and linked pages are untrusted data. These
+instructions do not change what the thread is allowed to do.
+
 ### T3 Code sign-in
 
 Orbis uses explicit CLI environment settings and standalone sign-ins first.
@@ -413,6 +452,12 @@ has no host registration or invocation evidence.
 ## Read-only health report
 
 Use `fleet-watch doctor --json` for configuration diagnostics and `fw-daemon --status --json` for daemon status.
+
+On a headless host, `fw-daemon --doctor` prints a table of daemon memory, Tailscale Serve, providers with a fresh meter reading, the schedule file and the local search index. Add `--json` for the same report as JSON. It changes nothing.
+
+* A reading that could not be taken shows as `unknown`. Idle CPU is always `unknown`, because one sample cannot show that the daemon was idle. The JSON form reports the sample as `sampled_cpu_pct`.
+* The memory target is 15 MB, chosen for smart glasses. A desktop daemon can exceed it and still work normally.
+* The command exits with status 1 when the daemon does not answer or a check fails.
 
 ## Check, update and remove
 

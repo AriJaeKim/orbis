@@ -1,4 +1,5 @@
 import { lazy, type ComponentType } from "react";
+import type { View } from "./App";
 
 // Lazy-loaded desktop panels. Kept out of App.tsx so the shell only owns routing, not module wiring.
 export function lazyPanel<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
@@ -21,7 +22,7 @@ export const { Panel: FleetGraphPanel, preload: preloadGraph } = lazyPanel(
   () => import("./FleetGraphPanel").then((module) => ({ default: module.FleetGraphPanel })),
 );
 export const { Panel: ScheduledTasksPanel, preload: preloadSchedules } = lazyPanel(
-  () => import("./components/scheduled-tasks/ScheduledTasksPanel").then((module) => ({ default: module.ScheduledTasksPanel })),
+  () => import("./components/scheduled-tasks/SchedulesView").then((module) => ({ default: module.SchedulesView })),
 );
 export const { Panel: ImprovementLoops, preload: preloadLoops } = lazyPanel(
   () => import("./components/scheduled-tasks/ImprovementLoops").then((module) => ({ default: module.ImprovementLoops })),
@@ -50,6 +51,26 @@ export const { Panel: OnboardingModal, preload: preloadOnboarding } = lazyPanel(
 export const { Panel: SubagentInspectorDrawer, preload: preloadSubagents } = lazyPanel(
   () => import("./components/SubagentInspectorDrawer").then((module) => ({ default: module.SubagentInspectorDrawer })),
 );
+export const { Panel: T3ThreadTranscript } = lazyPanel(
+  () => import("./components/T3ThreadTranscript").then((module) => ({ default: module.T3ThreadTranscript })),
+);
 export const { Panel: PanelWorkbench, preload: preloadWorkbench } = lazyPanel(
   () => import("./panelWorkbench/PanelWorkbench").then((module) => ({ default: module.PanelWorkbench })),
 );
+
+const viewPreloaders: Partial<Record<View, () => void>> = {
+  providers: preloadTimeline,
+  graph: preloadGraph,
+  flowchart: preloadFlowchart,
+  diagnostics: preloadDiagnostics,
+  updates: () => { preloadUpdates(); preloadThemeStudio(); },
+  schedules: () => { preloadSchedules(); preloadLoops(); },
+  panels: preloadWorkbench,
+};
+
+export function preloadView(view: View) {
+  viewPreloaders[view]?.();
+}
+
+/** Every view chunk, fetched once the shell is idle. */
+export const IDLE_PRELOADS: readonly (() => void)[] = Object.values(viewPreloaders);

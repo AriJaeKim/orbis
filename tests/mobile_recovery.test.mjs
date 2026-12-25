@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
-const html = fs.readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 function between(start, end) {
   const a = html.indexOf(start);
   const b = html.indexOf(end, a);
@@ -216,7 +216,7 @@ function chats(t, fetch) {
   });
   vm.runInContext([
     between("let allThreads = [];", "const LONG_PRESS_MS"),
-    between("const THREAD_LIST_LIMIT =", "const threadActionDialog"),
+    between("const THREAD_LIST_PAGE =", "const threadActionDialog"),
     "let archivedThreads = [];",
     between("const pendingAdhocIds = new Set();", "function saveMainConsoleSnapshot()"),
     between("function isScheduledThreadRecord(", "const SCHEDULED_SORT_STORAGE_KEY"),
@@ -279,16 +279,17 @@ for (const failure of ["503", "body timeout", "network", "malformed"]) {
   });
 }
 
-test("online, pageshow, bfcache restore, visibility and resume recover status and threads", async t => {
+test("online, bfcache restore, visibility and resume recover status and threads", async t => {
   const calls = [];
   const ctx = chats(t, async url => {
     calls.push(url.split("?")[0]);
     return response(200, { connected: true, threads: [], delegates: [] });
   });
-  for (const [target, type, persisted] of [[ctx, "online"], [ctx, "pageshow", false],
-    [ctx, "pageshow", true], [ctx.document, "visibilitychange"], [ctx.document, "resume"]]) {
+  for (const [target, type, persisted] of [[ctx, "online"], [ctx, "pageshow", true],
+    [ctx.document, "visibilitychange"], [ctx.document, "resume"]]) {
     calls.length = 0;
     target.dispatchEvent(Object.assign(new Event(type), { persisted }));
+    t.mock.timers.tick(vm.runInContext("FW_RECONNECT_DEBOUNCE_MS", ctx));
     assert.ok(calls.includes("/v1/status") && calls.includes("/v1/threads"));
     await tick();
     assert.equal(ctx.status, "Connected");
@@ -298,7 +299,7 @@ test("online, pageshow, bfcache restore, visibility and resume recover status an
 test("reconnect during stale status and thread reads queues just one fresh read of each", async t => {
   const status = [], threads = [];
   const ctx = chats(t, async url => {
-    if (url.startsWith("/v1/delegates")) return response(200, []);
+    if (url.startsWith("/v1/delegates") || url.includes("view=summary")) return response(200, []);
     const pending = url === "/v1/status" ? status : threads;
     return new Promise((resolve, reject) => pending.push({ resolve, reject }));
   });
@@ -307,8 +308,9 @@ test("reconnect during stale status and thread reads queues just one fresh read 
   ctx.fetchThreads();
   const reconnect = () => {
     ctx.dispatchEvent(new Event("online"));
-    ctx.dispatchEvent(new Event("pageshow"));
+    ctx.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
     ctx.document.dispatchEvent(new Event("resume"));
+    t.mock.timers.tick(vm.runInContext("FW_RECONNECT_DEBOUNCE_MS", ctx));
   };
   reconnect();
   assert.deepEqual([status.length, threads.length], [1, 1]);

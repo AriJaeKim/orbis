@@ -168,6 +168,7 @@ impl SessionService {
             &run.provider,
             &run.provider,
             permission_mode == PermissionMode::ReadOnly,
+            true,
             Utc::now(),
         )
         .map_err(|denial| match denial {
@@ -186,6 +187,9 @@ impl SessionService {
             }
             LaunchGateDenial::EngineCountUnavailable => {
                 GateDenial::AtCapacity("engine concurrency count unavailable".into())
+            }
+            LaunchGateDenial::HostGuard(reason) => {
+                GateDenial::AtCapacity(format!("this computer is at its saved limit ({reason})"))
             }
         })
     }
@@ -223,6 +227,13 @@ impl SessionService {
         _handover_lock: &crate::storage::FileLock,
     ) -> Result<(), Stop> {
         let deadline = Instant::now() + RELAUNCH_CAPACITY_WAIT;
+        let inherited = service
+            .upgrade()
+            .map_or(Ok(None), |service| {
+                service.read_store().and_then(|store| Ok(store.structured_schema(&run.id)?))
+            })
+            .map_err(|err| Stop::blocked(RELAUNCH_FAILED, err.to_string()))?
+            .map(|schema| schema.source().clone());
         loop {
             if crate::runtime::shutdown_requested() {
                 return Err(Stop::blocked(
@@ -320,6 +331,7 @@ impl SessionService {
                     worktree: run.worktree.clone(),
                     permission_mode: Some(launch.permission_mode),
                     parent_permission_ceiling: None,
+                    output_schema: inherited.clone(),
                 },
                 Some(next_lineage(run)),
                 None,

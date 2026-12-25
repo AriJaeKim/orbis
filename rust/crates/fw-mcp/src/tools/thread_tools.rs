@@ -30,8 +30,8 @@ const SUMMARY_CURSOR_LEN: usize = SUMMARY_OFFSET_LEN + 64;
 pub(super) fn tool(name: &str) -> Value {
     match name {
         "thread_list" => descriptor(name, concat!(
-            "List full local threads by default. Use view=summary for metadata and ",
-            "include_children=true for child links. Pass next_cursor as cursor with the same view, filters and limit."
+            "List local threads. Rows hold metadata and subthread counts. Read messages with ",
+            "thread_read. Use include_children=true for child links. Pass next_cursor as cursor with the same view, filters and limit."
         ),
             json!({"project":string(64),"limit":integer(1,1000),"archived":boolean(),
                 "view":{"type":"string","enum":["full","summary"]},"include_children":boolean(),
@@ -225,10 +225,10 @@ fn validate_call(name: &str, args: &Map<String, Value>) -> Result<(), BadArgumen
     }
     // Validate the wire format here. The daemon checks the snapshot or thread generation.
     let cursor = args.get("cursor").and_then(Value::as_str);
-    if args.contains_key("include_children")
-        && args.get("view").and_then(Value::as_str) != Some("summary")
-    {
-        return Err(BadArguments("include_children requires view=summary".into()));
+    // Slim rows are the default, so only an explicit full view cannot page.
+    let full = args.get("view").and_then(Value::as_str) == Some("full");
+    if args.contains_key("include_children") && full {
+        return Err(BadArguments("include_children cannot be used with view=full".into()));
     }
     if args.get("include_delegates") == Some(&Value::Bool(false)) && cursor.is_none() {
         return Err(BadArguments(
@@ -238,13 +238,13 @@ fn validate_call(name: &str, args: &Map<String, Value>) -> Result<(), BadArgumen
     if let Some(token) = cursor {
         let hex = token.bytes().all(|b| b.is_ascii_hexdigit());
         if name == "thread_list" {
-            if args.get("view").and_then(Value::as_str) != Some("summary")
+            if full
                 || !hex
                 || token.len() != SUMMARY_CURSOR_LEN
                 || token.bytes().take(SUMMARY_OFFSET_LEN).all(|b| b == b'0')
             {
                 return Err(BadArguments(
-                    "expected view=summary and a summary cursor".into(),
+                    "expected a thread list cursor, without view=full".into(),
                 ));
             }
         } else if !hex || token.len() % 2 != 0 {

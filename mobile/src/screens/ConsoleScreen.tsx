@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { AppState, Image, View } from 'react-native';
 import type { ThreadSummary } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
-import { UNKNOWN } from '../api/formatters';
+import { formatListTruncation, UNKNOWN } from '../api/formatters';
 import { imageGroups } from '../api/threadImages';
 import { ThreadHistory } from './threadHistory';
 import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from './threadPreviews';
@@ -198,8 +198,11 @@ function BacklogCard({ client, backlog }: {
     }
   }
 
+  const truncation = backlog.data ? formatListTruncation(backlog.data.items.length, backlog.data.total) : null;
+
   return <Card title="Backlog">
     <Metric label="Total items" value={formatCount(backlog.data?.total)} />
+    {truncation && <Copy tone="muted">{truncation}</Copy>}
     {!!backlog.error && <Copy tone="error">{backlog.error}</Copy>}
     {notice && <Copy tone={notice.failed ? 'error' : 'muted'}>{notice.text}</Copy>}
     {backlog.data?.items.length === 0 && <Copy tone="muted">No backlog items.</Copy>}
