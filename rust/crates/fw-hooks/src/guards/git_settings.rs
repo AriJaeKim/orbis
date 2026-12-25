@@ -66,6 +66,8 @@ const SETTINGS: [&str; 28] = [
 ];
 /// The most values of one variable that are read.
 const MAX_VALUES: usize = 8;
+/// Cap accumulated length from `+=` appends.
+const MAX_VAR_LEN: usize = 4096;
 const EXT: &str = "ext::";
 
 /// The commands that the settings in the text name.
@@ -137,73 +139,258 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
 /// `Set-Item env:NAME value`. The names are in upper case when the case does not matter.
 fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, String)> {
     let mut found = Vec::new();
+    let mut live: HashMap<String, Vec<String>> = HashMap::new();
     let named = |name: &str, on_drive: bool| match ps || on_drive {
         true => name.to_ascii_uppercase(),
         false => name.to_owned(),
     };
     for words in statements {
+        if words.iter().any(|word| is_git_program(word)) {
+            flush_live(&mut found, &live);
+        }
         if !ps {
             // `printf -v NAME text` and `read NAME <<<text`
             if let Some((Some(name), value)) = held_commands::printed(words) {
-                found.push((name.to_owned(), value));
+                record_var(&mut found, &mut live, name.to_owned(), value, false);
             }
             let read = words.iter().position(|word| word == "read");
             if let Some((at, value)) = read.zip(redirects::here_string(words)) {
                 let names = redirects::plain(words).get(at + 1..).unwrap_or_default();
-                let names = names.iter().filter(|x| !x.starts_with('-'));
-                found.extend(names.map(|name| (name.clone(), value.to_owned())));
+                for name in names.iter().filter(|x| !x.starts_with('-')) {
+                    record_var(
+                        &mut found,
+                        &mut live,
+                        name.clone(),
+                        value.to_owned(),
+                        false,
+                    );
+                }
             }
         }
         for (at, word) in words.iter().enumerate() {
-            let is_drive = |at: &usize| {
-                let before = word.get(at.wrapping_sub(4)..*at);
-                before.is_some_and(|x| x.eq_ignore_ascii_case("env:"))
-            };
-            let colon = word.find(':').map(|at| at + 1).filter(is_drive);
+            let colon = env_colon(word);
             let rest = &word[colon.unwrap_or(0)..];
             let rest = rest.trim_start_matches(['\\', '/', '{']);
             if let Some((name, value)) = rest.split_once('=') {
+                let raw_name = name.trim_end_matches(' ');
+                let (raw_name, appends) = match raw_name.strip_suffix('+') {
+                    Some(stripped) => (stripped, true),
+                    None => (raw_name, false),
+                };
                 let value = match value {
                     "" if colon.is_some() => words.get(at + 1).map_or("", String::as_str),
                     value => value,
                 };
-                let name = named(name.trim_end_matches(['}', ' ']), colon.is_some());
-                found.push((name, value.trim_start().to_owned()));
+                let value = if appends { value } else { value.trim_start() };
+                let name = named(raw_name.trim_end_matches(['}', ' ']), colon.is_some());
+                record_var(&mut found, &mut live, name, value.to_owned(), appends);
             } else if colon.is_some() {
-                let after = words[at + 1..].iter();
-                let after = after.map(|x| x.strip_prefix('=').unwrap_or(x));
-                let mut after = after.filter_map(|x| match x.strip_prefix('-') {
-                    // `-Value:text` is one word, and other options are not the value.
-                    Some(option) => option
-                        .split_once(':')
-                        .filter(|x| is_value(x.0))
-                        .map(|x| x.1),
-                    None => Some(x).filter(|x| !x.is_empty()),
-                });
-                let value = after.next().or_else(|| {
-                    // The value can come before the path.
-                    let mut before = words[..at].iter().rev().zip(words[..=at].iter().rev());
-                    let is_option = |x: &str| x.strip_prefix('-').is_some_and(is_value);
-                    let glued = |x: &'_ str| {
-                        let (option, _) = x.split_once(':')?;
-                        is_option(option).then_some(option.len() + 1)
-                    };
-                    before.find_map(|(x, next)| match glued(x) {
-                        Some(from) => Some(&x[from..]),
-                        None => is_option(x).then_some(next.as_str()),
-                    })
-                });
-                let name = named(rest.trim_end_matches('}'), true);
-                found.extend(value.map(|value| (name, value.to_owned())));
+                let base_name = rest.trim_end_matches('}');
+                if let Some(next) = words.get(at + 1) {
+                    if let Some(rest_val) = next.strip_prefix("+=") {
+                        let val = if rest_val.is_empty() {
+                            words.get(at + 2).map(String::as_str)
+                        } else {
+                            Some(rest_val)
+                        };
+                        if let Some(val) = val {
+                            record_var(
+                                &mut found,
+                                &mut live,
+                                named(base_name, true),
+                                val.to_owned(),
+                                true,
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(rest_val) = next.strip_prefix('=') {
+                        let val = if rest_val.is_empty() {
+                            words.get(at + 2).map(String::as_str)
+                        } else {
+                            Some(rest_val)
+                        };
+                        if let Some(val) = val {
+                            record_var(
+                                &mut found,
+                                &mut live,
+                                named(base_name, true),
+                                val.trim_start().to_owned(),
+                                false,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                let (opt_name, opt_value, positional_after) = parse_drive_args(words, at);
+                let (var_name, var_value) = if base_name.is_empty() {
+                    if let Some(name) = opt_name {
+                        (Some(name), opt_value.or(positional_after))
+                    } else if opt_value.is_some() {
+                        (positional_after, opt_value)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (Some(base_name), opt_value.or(positional_after))
+                };
+                if let (Some(name), Some(value)) = (var_name, var_value) {
+                    let appends = words.first().is_some_and(|cmd| {
+                        let cmd = cmd.rsplit('\\').next().unwrap_or(cmd);
+                        cmd.eq_ignore_ascii_case("add-content") || cmd.eq_ignore_ascii_case("ac")
+                    });
+                    record_var(
+                        &mut found,
+                        &mut live,
+                        named(name.trim_start_matches(['\\', '/']), true),
+                        value.to_owned(),
+                        appends,
+                    );
+                }
             }
         }
     }
+    flush_live(&mut found, &live);
     found
 }
 
-/// Whether the option is `-Value`, which can be cut short.
-fn is_value(option: &str) -> bool {
-    !option.is_empty() && "value".starts_with(&option.to_ascii_lowercase())
+/// Byte index right after `env:` when `word` addresses the PowerShell `env:` drive.
+fn env_colon(word: &str) -> Option<usize> {
+    word.match_indices(':').find_map(|(i, _)| {
+        let end = i + 1;
+        let start = end.checked_sub(4)?;
+        let before = word.get(..start)?;
+        let valid_prefix = before.is_empty() || before.ends_with(['$', '{', ':', '\\', '/']);
+        let drive = word
+            .get(start..end)
+            .is_some_and(|s| s.eq_ignore_ascii_case("env:"));
+        (valid_prefix && drive).then_some(end)
+    })
+}
+
+/// Parse `-Name`, `-Value`, and the first positional argument after `path_at` for a PowerShell
+/// drive-item statement, skipping common parameters and their arguments so they do not shadow
+/// `-Value` or positional operands.
+fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let mut name = None;
+    let mut value = None;
+    let mut positional_after = None;
+    let mut i = 1;
+    while i < words.len() {
+        let w = &words[i];
+        if i == path_at {
+            i += 1;
+            continue;
+        }
+        if let Some(option) = w.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']) {
+            let (opt, glued) = match option.split_once(':') {
+                Some((opt, val)) => (opt, Some(val)),
+                None => (option, None),
+            };
+            let is = |full: &str| !opt.is_empty() && full.starts_with(&opt.to_ascii_lowercase());
+            let is_switch = [
+                "force",
+                "passthru",
+                "confirm",
+                "whatif",
+                "verbose",
+                "debug",
+                "nonewline",
+            ]
+            .into_iter()
+            .any(is);
+            if is_switch {
+                i += 1;
+                continue;
+            }
+            let arg = match glued {
+                Some(v) => Some(v),
+                None => {
+                    if i + 1 < words.len() && i + 1 != path_at {
+                        i += 1;
+                        Some(words[i].as_str())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if is("name") {
+                name = arg;
+            } else if is("value") {
+                value = arg;
+            }
+            i += 1;
+            continue;
+        }
+        if i > path_at && positional_after.is_none() && !w.is_empty() {
+            positional_after = Some(w.as_str());
+        }
+        i += 1;
+    }
+    (name, value, positional_after)
+}
+
+fn flush_live(found: &mut Vec<(String, String)>, live: &HashMap<String, Vec<String>>) {
+    for (name, values) in live {
+        for value in values {
+            if !found.iter().any(|(k, v)| k == name && v == value) {
+                found.push((name.clone(), value.clone()));
+            }
+        }
+    }
+}
+
+fn record_var(
+    found: &mut Vec<(String, String)>,
+    live: &mut HashMap<String, Vec<String>>,
+    name: String,
+    value: String,
+    appends: bool,
+) {
+    if name.is_empty() {
+        return;
+    }
+    if !appends {
+        if let Some(existing) = live.get(&name) {
+            for val in existing {
+                if !found.iter().any(|(k, v)| k == &name && v == val) {
+                    found.push((name.clone(), val.clone()));
+                }
+            }
+        }
+        found.push((name.clone(), value.clone()));
+        let active = live.entry(name).or_default();
+        if active.len() < MAX_VALUES && !active.contains(&value) {
+            active.push(value);
+        }
+        return;
+    }
+    let unknown_val = if COMMANDS.contains(&name.as_str()) {
+        "bash <(eval)".to_owned()
+    } else {
+        "$unknown".to_owned()
+    };
+    let is_open = value
+        .trim_start_matches(['"', ' '])
+        .starts_with(['$', '`']);
+    if let Some(active) = live.get_mut(&name) {
+        let mut overflowed = is_open;
+        for current in active.iter_mut() {
+            if current.len().saturating_add(value.len()) <= MAX_VAR_LEN {
+                current.push_str(&value);
+            } else {
+                overflowed = true;
+            }
+        }
+        if overflowed {
+            found.push((name, unknown_val));
+        }
+    } else {
+        // Appending to a variable not set earlier in this text depends on inherited state.
+        found.push((name.clone(), value.clone()));
+        found.push((name.clone(), unknown_val));
+        live.insert(name, vec![value]);
+    }
 }
 
 /// The command of one setting.

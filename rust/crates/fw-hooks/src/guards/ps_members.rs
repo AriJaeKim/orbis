@@ -20,11 +20,12 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
     static VALUE: OnceLock<Regex> = OnceLock::new();
     static STORED: OnceLock<Regex> = OnceLock::new();
     static COMPUTED: OnceLock<Regex> = OnceLock::new();
+    static REFLECT: OnceLock<Regex> = OnceLock::new();
     let used = USED.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)script`?block|powershell|process|runspace|wscript|shell\.application",
             r"|invoke|progid|new-object|executioncontext|setenvironmentvariable",
-            r"|type\s*\]|gettype|::\W*(?:create|start)"
+            r"|type\s*\]|gettype|getmethod|getmember|activator|::\W*(?:create|start)"
         ))
         .unwrap()
     });
@@ -99,7 +100,17 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
         ))
         .unwrap()
     });
-    let unknown = truncated || stored.is_match(&out) || computed.is_match(&out);
+    // Reflection member lookup/invocation and Activator::CreateInstance can run arbitrary code.
+    let reflect = REFLECT.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)\.\s*['"]?(?:getmethods?|getmembers?|invokemember)['"]?"#,
+            r#"\s*(?:$|[;,)}|\r\n]|\.\s*['"]?invoke|\()"#,
+            r#"|\[\s*(?:system\s*\.\s*)?activator\s*\](?:\s*\))*\s*::\s*['"]?createinstance['"]?\b"#
+        ))
+        .unwrap()
+    });
+    let unknown =
+        truncated || stored.is_match(&out) || computed.is_match(&out) || reflect.is_match(&out);
     ((out != text).then_some(out), unknown)
 }
 

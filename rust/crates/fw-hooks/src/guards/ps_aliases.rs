@@ -57,6 +57,9 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
             let Some(program) = command.first() else {
                 continue;
             };
+            if program.start < from {
+                continue;
+            }
             let word = &text[program.clone()];
             let new = match word {
                 "." if calls_command(text, command) => Some("&".to_owned()),

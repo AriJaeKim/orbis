@@ -99,6 +99,10 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
         "type]",
         "::create",
         "gettype",
+        "getmethod",
+        "getmember",
+        "invokemember",
+        "createinstance",
     ]
     .iter()
     .any(|kw| low.contains(kw) || bare.contains(kw))

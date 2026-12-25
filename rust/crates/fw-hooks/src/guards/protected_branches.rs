@@ -426,6 +426,9 @@ impl Guard<'_> {
 pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     let mut found = evaluate_text(text, opts, ps);
     let denies = |decision: &Checked<String>| matches!(decision, Ok(raw) if raw.contains(r#""permissionDecision": "deny""#));
+    if denies(&found) {
+        return found;
+    }
     let readings = text_readings::others(text, ps);
     let allowed = matches!(&found, Ok(raw) if raw == ALLOW);
     if readings.truncated && allowed && git_branches::needs_branch_inspection(text) {

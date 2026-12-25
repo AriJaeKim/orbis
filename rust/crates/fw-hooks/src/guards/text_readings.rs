@@ -63,8 +63,11 @@ pub(super) fn strictest(
     too_many: impl Fn() -> Finding,
 ) -> Option<Finding> {
     let mut found = inspect(text);
+    if found.is_some_and(Finding::is_deny) {
+        return found;
+    }
     let readings = others(text, powershell);
-    if readings.truncated && !found.is_some_and(Finding::is_deny) {
+    if readings.truncated {
         found = Some(too_many());
     }
     for reading in readings.texts {
