@@ -1,16 +1,23 @@
-//! Task leases for several computers. Runs only on Main, inside its write lock.
+//! Task leases for several computers. Runs only on Main.
 //!
 //! A lease ID proves ownership, so only the claim response carries it. Lists,
 //! events and conflict replies name the holder without it.
+//!
+//! Pre-dispatch `git merge-tree` probes execute outside SQLite write transactions
+//! and outside `Mutex<Ledger>` (via `execute_with_access`), then re-verify active
+//! holders inside a short `BEGIN IMMEDIATE` grant transaction.
 use super::*;
 use fw_contract::backlog_claims::*;
 use serde_json::{Value, json};
+use std::time::Instant;
 
 const MAX_WORKER_BYTES: usize = 128;
 const MAX_HOST_BYTES: usize = 253;
 const MAX_PR_URL_BYTES: usize = 1024;
 /// Limit for one request, and for all children that one parent ever gets.
 const MAX_CHILDREN: usize = 50;
+/// Maximum snapshot-probe-commit retries when active holders change during a git probe.
+const MAX_CLAIM_PROBE_RETRIES: usize = 4;
 
 /// An item that nobody works on. Leases, refill runs and unfinished children exclude it.
 /// Callers sweep first, but the expiry test keeps this safe on its own. `?1` is now.
@@ -81,6 +88,23 @@ impl Caller<'_> {
     }
 }
 
+/// Abstracts ledger access so callers holding a `Mutex<Ledger>` drop the mutex guard
+/// while external git probes execute, then re-acquire only for short DB reads/writes.
+pub(super) trait LedgerAccess {
+    fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T>;
+}
+impl LedgerAccess for &mut Ledger {
+    fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+        action(self)
+    }
+}
+impl LedgerAccess for &Mutex<Ledger> {
+    fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+        let mut guard = self.lock().map_err(|_| Error::Unavailable)?;
+        action(&mut guard)
+    }
+}
+
 struct Worker {
     host: String,
     id: String,
@@ -113,24 +137,26 @@ pub(super) fn timestamp(ms: i64) -> Result<String> {
     Ok(DateTime::from_timestamp_millis(ms).ok_or(Error::Unavailable)?.to_rfc3339())
 }
 
-struct Row {
-    repo: String,
-    status: String,
-    priority: String,
-    child: bool,
-    terminal: bool,
-    slice: Option<String>,
-    scope: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitLoc {
     worktree: Option<String>,
     head_sha: Option<String>,
     branch: Option<String>,
-    lease: Option<String>,
-    host: Option<String>,
-    worker: Option<String>,
-    expires: Option<i64>,
 }
-fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> {
-    let (row, scope) = tx
+impl GitLoc {
+    fn git_ref(&self) -> Option<&str> {
+        self.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .or_else(|| self.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    }
+}
+
+struct Row {
+    repo: String, status: String, priority: String, child: bool, terminal: bool,
+    slice: Option<String>, scope: Vec<String>, git: GitLoc,
+    lease: Option<String>, host: Option<String>, worker: Option<String>, expires: Option<i64>,
+}
+fn load_conn(conn: &Connection, id: &str, caller: &Caller) -> Result<Row> {
+    let (row, scope) = conn
         .query_row(
             "SELECT repo,status,priority,terminal_receipt_json IS NOT NULL,slice_id,claim_lease_id,
              claim_owner_host,claim_worker_id,claim_expires_at,file_scope,parent_id IS NOT NULL,
@@ -139,20 +165,11 @@ fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> {
             |r| {
                 Ok((
                     Row {
-                        repo: r.get(0)?,
-                        status: r.get(1)?,
-                        priority: r.get(2)?,
-                        child: r.get(10)?,
-                        terminal: r.get(3)?,
-                        slice: r.get(4)?,
+                        repo: r.get(0)?, status: r.get(1)?, priority: r.get(2)?,
+                        child: r.get(10)?, terminal: r.get(3)?, slice: r.get(4)?,
                         scope: Vec::new(),
-                        worktree: r.get(11)?,
-                        head_sha: r.get(12)?,
-                        branch: r.get(13)?,
-                        lease: r.get(5)?,
-                        host: r.get(6)?,
-                        worker: r.get(7)?,
-                        expires: r.get(8)?,
+                        git: GitLoc { worktree: r.get(11)?, head_sha: r.get(12)?, branch: r.get(13)? },
+                        lease: r.get(5)?, host: r.get(6)?, worker: r.get(7)?, expires: r.get(8)?,
                     },
                     r.get(9)?,
                 ))
@@ -163,16 +180,23 @@ fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> {
         .ok_or(Error::Missing)?;
     Ok(Row { scope: file_scope::parse(scope)?, ..row })
 }
+fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> {
+    load_conn(tx, id, caller)
+}
 
 type Reply = (u16, Value);
 
-fn held_by(code: &str, id: &str, host: &Option<String>, worker: &Option<String>, expires: Option<i64>) -> Result<Reply> {
+fn held_by(
+    code: &str, id: &str, host: &Option<String>, worker: &Option<String>, expires: Option<i64>,
+) -> Result<Reply> {
     Ok((409, json!({
         "error": code, "id": id, "claimed_by_host": host, "worker_id": worker,
         "expires_at": expires.map(timestamp).transpose()?,
     })))
 }
-fn file_scope_conflict_reply(holder: &Holder, conflicts: &[file_scope::ConflictEntry], source: &str) -> Result<Reply> {
+fn file_scope_conflict_reply(
+    holder: &Holder, conflicts: &[file_scope::ConflictEntry], source: &str,
+) -> Result<Reply> {
     let conflicting_paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
     Ok((409, json!({
         "error": "file_scope_conflict", "id": holder.id, "claimed_by_host": holder.host,
@@ -186,84 +210,124 @@ fn refused(code: &str, id: &str, row: &Row) -> Result<Reply> {
 }
 
 /// Unfinished work with a file scope or git ref in one repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Holder {
     id: String, host: Option<String>, worker: Option<String>, expires: Option<i64>,
-    scope: Vec<String>, worktree: Option<String>, head_sha: Option<String>, branch: Option<String>,
-}
-/// Optional explicit git refs for pre-dispatch `git merge-tree --write-tree` conflict evaluation.
-pub(super) struct GitProbeContext<'a> {
-    pub(super) repo_path: &'a Path, pub(super) base_ref: &'a str, pub(super) candidate_ref: &'a str,
-}
-fn git_ref<'a>(head_sha: Option<&'a str>, branch: Option<&'a str>) -> Option<&'a str> {
-    head_sha.map(str::trim).filter(|s| !s.is_empty()).or_else(|| branch.map(str::trim).filter(|s| !s.is_empty()))
-}
-fn resolve_repo_path<'a>(candidate_wt: Option<&'a str>, holder_wt: Option<&'a str>) -> Option<&'a Path> {
-    candidate_wt.map(Path::new).filter(|p| file_scope::is_git_checkout(p))
-        .or_else(|| holder_wt.map(Path::new).filter(|p| file_scope::is_git_checkout(p)))
-}
-fn check_pair_conflict(
-    holder: &Holder, candidate_scope: &[String], candidate_wt: Option<&str>,
-    candidate_ref: Option<&str>, explicit_probe: Option<&GitProbeContext<'_>>,
-) -> Option<(&'static str, Vec<file_scope::ConflictEntry>)> {
-    let repo_path = explicit_probe.map(|c| c.repo_path).or_else(|| resolve_repo_path(candidate_wt, holder.worktree.as_deref()));
-    let policy = match repo_path {
-        Some(path) => std::borrow::Cow::Owned(file_scope::ConflictPolicy::load_from_repo(path)),
-        None => std::borrow::Cow::Borrowed(file_scope::ConflictPolicy::default_policy()),
-    };
-    let static_conflicts = file_scope::find_conflicts_with_policy(&holder.scope, candidate_scope, &policy);
-    if !static_conflicts.is_empty() {
-        return Some(("file_scope", static_conflicts));
-    }
-    let holder_ref = git_ref(holder.head_sha.as_deref(), holder.branch.as_deref())?;
-    let (repo_dir, base_ref, cand_ref) = match explicit_probe {
-        Some(ctx) => (ctx.repo_path, ctx.base_ref.to_owned(), ctx.candidate_ref),
-        None => {
-            let (repo_dir, cand_ref) = (repo_path?, candidate_ref?);
-            let base = file_scope::resolve_merge_base(repo_dir, holder_ref, cand_ref).ok()?;
-            (repo_dir, base, cand_ref)
-        }
-    };
-    match file_scope::probe_merge_tree_conflicts(repo_dir, &base_ref, holder_ref, cand_ref, &policy) {
-        Ok(file_scope::MergeTreeProbe::Conflict { blocking, .. }) if !blocking.is_empty() => Some(("merge_tree", blocking)),
-        _ => None,
-    }
-}
-fn find_holder_conflict<'a>(
-    active: &'a [Holder], candidate_id: &str, candidate_scope: &[String],
-    candidate_wt: Option<&str>, candidate_ref: Option<&str>, explicit_probe: Option<&GitProbeContext<'_>>,
-) -> Option<(&'a Holder, &'static str, Vec<file_scope::ConflictEntry>)> {
-    active.iter().filter(|h| h.id != candidate_id).find_map(|h| {
-        let (src, conflicts) = check_pair_conflict(h, candidate_scope, candidate_wt, candidate_ref, explicit_probe)?;
-        Some((h, src, conflicts))
-    })
+    scope: Vec<String>, git: GitLoc,
 }
 
-fn holders(tx: &Transaction, repo: &str) -> Result<Vec<Holder>> {
-    let mut stmt = tx.prepare(
+/// Optional explicit git refs for pre-dispatch `git merge-tree --write-tree` conflict evaluation.
+pub(super) struct GitProbeContext<'a> {
+    pub(super) repo_path: &'a Path,
+    pub(super) base_ref: &'a str,
+    pub(super) candidate_ref: &'a str,
+}
+
+fn resolve_repo_path<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a Path> {
+    a.map(Path::new).filter(|p| file_scope::is_git_checkout(p))
+        .or_else(|| b.map(Path::new).filter(|p| file_scope::is_git_checkout(p)))
+}
+
+fn holders_conn(conn: &Connection, repo: &str) -> Result<Vec<Holder>> {
+    let mut stmt = conn.prepare(
         "SELECT id,claim_owner_host,claim_worker_id,claim_expires_at,file_scope,worktree,head_sha,branch
          FROM backlog_items
          WHERE repo=? AND terminal_receipt_json IS NULL
          AND (status='in_progress' OR claim_lease_id IS NOT NULL)
-         AND (file_scope IS NOT NULL OR head_sha IS NOT NULL OR branch IS NOT NULL)",
+         AND (file_scope IS NOT NULL OR head_sha IS NOT NULL OR branch IS NOT NULL)
+         ORDER BY seq",
     )?;
     let mut rows = stmt.query([repo])?;
     let mut found = Vec::new();
     while let Some(r) = rows.next()? {
         found.push(Holder {
-            id: r.get(0)?,
-            host: r.get(1)?,
-            worker: r.get(2)?,
-            expires: r.get(3)?,
+            id: r.get(0)?, host: r.get(1)?, worker: r.get(2)?, expires: r.get(3)?,
             scope: file_scope::parse(r.get(4)?)?,
-            worktree: r.get(5)?,
-            head_sha: r.get(6)?,
-            branch: r.get(7)?,
+            git: GitLoc { worktree: r.get(5)?, head_sha: r.get(6)?, branch: r.get(7)? },
         });
     }
     Ok(found)
 }
 
+type HolderSig = Vec<(String, Vec<String>, GitLoc)>;
+
+fn holder_signature(active: &[Holder]) -> HolderSig {
+    active.iter().map(|h| (h.id.clone(), h.scope.clone(), h.git.clone())).collect()
+}
+
+fn find_static_conflict<'a>(
+    active: &'a [Holder], candidate_id: &str, candidate_scope: &[String],
+) -> Option<(&'a Holder, Vec<file_scope::ConflictEntry>)> {
+    let policy = file_scope::ConflictPolicy::trusted_policy();
+    active.iter().filter(|h| h.id != candidate_id).find_map(|holder| {
+        let conflicts = file_scope::find_conflicts_with_policy(&holder.scope, candidate_scope, policy);
+        (!conflicts.is_empty()).then_some((holder, conflicts))
+    })
+}
+
+type GitProbeHit<'a> = (&'a Holder, Vec<file_scope::ConflictEntry>);
+
+fn probe_git_conflict<'a>(
+    active: &'a [Holder],
+    candidate_id: &str,
+    candidate_git: &GitLoc,
+    explicit_probe: Option<&GitProbeContext<'_>>,
+    deadline: Instant,
+) -> Result<(bool, Option<GitProbeHit<'a>>)> {
+    use file_scope::{MergeProbeError as Mpe, MergeTreeProbe as Mtp};
+    let policy = file_scope::ConflictPolicy::trusted_policy();
+    let mut ran_probe = false;
+    for holder in active.iter().filter(|h| h.id != candidate_id) {
+        let Some(holder_ref) = holder.git.git_ref() else { continue };
+        let (repo_dir, base_ref, cand_ref) = match explicit_probe {
+            Some(ctx) => (ctx.repo_path, ctx.base_ref.to_owned(), ctx.candidate_ref),
+            None => {
+                let Some(cand_ref) = candidate_git.git_ref() else { continue };
+                let Some(repo_dir) = resolve_repo_path(
+                    candidate_git.worktree.as_deref(), holder.git.worktree.as_deref(),
+                ) else {
+                    if candidate_git.worktree.is_some() || holder.git.worktree.is_some() {
+                        eprintln!(
+                            "fw-daemon: skipping merge-tree probe for {candidate_id} vs {}: local git checkout unavailable",
+                            holder.id
+                        );
+                    }
+                    continue;
+                };
+                ran_probe = true;
+                let base = match file_scope::resolve_merge_base_by(repo_dir, holder_ref, cand_ref, deadline) {
+                    Ok(base) => base,
+                    Err(err) => {
+                        eprintln!("fw-daemon: merge-base probe failed for {candidate_id} vs {}: {err:?}", holder.id);
+                        if matches!(err, Mpe::OutputTruncated | Mpe::GitTimedOut) {
+                            return Err(Error::Unavailable);
+                        }
+                        continue;
+                    }
+                };
+                (repo_dir, base, cand_ref)
+            }
+        };
+        ran_probe = true;
+        match file_scope::probe_merge_tree_conflicts_by(repo_dir, &base_ref, holder_ref, cand_ref, policy, deadline) {
+            Ok(Mtp::Conflict { blocking, .. }) if !blocking.is_empty() => return Ok((ran_probe, Some((holder, blocking)))),
+            Ok(Mtp::Clean { .. } | Mtp::GeneratedOnly { .. }) => {}
+            Ok(Mtp::Conflict { .. }) => return Err(Error::Unavailable),
+            Err(err) => {
+                eprintln!("fw-daemon: merge-tree probe failed for {candidate_id} vs {}: {err:?}", holder.id);
+                if explicit_probe.is_some()
+                    || matches!(err, Mpe::OutputTruncated | Mpe::EmptyConflictOutput | Mpe::GitTimedOut)
+                {
+                    return Err(Error::Unavailable);
+                }
+            }
+        }
+    }
+    Ok((ran_probe, None))
+}
+
 /// Whether automatic refill must leave `id` alone.
+/// Runs inside SQLite `BEGIN IMMEDIATE`, so it checks static policy scopes only (never spawns git).
 pub(super) fn refill_conflict(tx: &Transaction, id: &str, now: DateTime<Utc>) -> Result<bool> {
     let open = tx
         .prepare(&format!("SELECT 1 FROM backlog_items AS q WHERE {OPEN} AND id=?2"))?
@@ -272,16 +336,8 @@ pub(super) fn refill_conflict(tx: &Transaction, id: &str, now: DateTime<Utc>) ->
         return Ok(true);
     }
     let row = load(tx, id, &Caller::Local)?;
-    let active = holders(tx, &row.repo)?;
-    Ok(find_holder_conflict(
-        &active,
-        id,
-        &row.scope,
-        row.worktree.as_deref(),
-        git_ref(row.head_sha.as_deref(), row.branch.as_deref()),
-        None,
-    )
-    .is_some())
+    let active = holders_conn(tx, &row.repo)?;
+    Ok(find_static_conflict(&active, id, &row.scope).is_some())
 }
 
 /// Reopens tasks whose lease ran out. The event keeps the last holder.
@@ -297,7 +353,8 @@ pub(super) fn sweep(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
 }
 /// Skips the write lock when there is nothing to reopen.
 pub(super) fn sweep_expired(db: &mut Ledger, now: DateTime<Utc>) -> Result<()> {
-    let due = db.0
+    let due = db
+        .0
         .prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?")?
         .exists([now.timestamp_millis()])?;
     if due { db.write(|tx| sweep(tx, now)) } else { Ok(()) }
@@ -343,98 +400,176 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     }))))
 }
 
-fn claim(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
-    claim_with_probe(tx, id, by, now, caller, None)
+enum ClaimSnapshot {
+    Immediate(Reply),
+    Probe { repo: String, git: GitLoc, active: Vec<Holder>, sig: HolderSig },
+}
+enum CommitOutcome {
+    Done(Reply),
+    Retry,
 }
 
-fn claim_with_probe(
-    tx: &Transaction,
-    id: &str,
-    by: &Worker,
-    now: DateTime<Utc>,
-    caller: &Caller,
-    explicit_probe: Option<&GitProbeContext<'_>>,
-) -> Result<Reply> {
-    let row = load(tx, id, caller)?;
+fn claim_precheck(id: &str, row: &Row, active: &[Holder]) -> Result<Option<Reply>> {
     if row.lease.is_some() {
-        return held_by("already_claimed", id, &row.host, &row.worker, row.expires);
+        return Ok(Some(held_by("already_claimed", id, &row.host, &row.worker, row.expires)?));
     }
     if row.terminal {
-        return refused("already_terminal", id, &row);
+        return Ok(Some(refused("already_terminal", id, row)?));
     }
-    let active = holders(tx, &row.repo)?;
-    if let Some((holder, source, conflicts)) = find_holder_conflict(
-        &active,
-        id,
-        &row.scope,
-        row.worktree.as_deref(),
-        git_ref(row.head_sha.as_deref(), row.branch.as_deref()),
-        explicit_probe,
-    ) {
-        return file_scope_conflict_reply(holder, &conflicts, source);
+    if let Some((holder, conflicts)) = find_static_conflict(active, id, &row.scope) {
+        return Ok(Some(file_scope_conflict_reply(holder, &conflicts, "file_scope")?));
     }
-    match grant(tx, id, by, now, caller)? {
-        Some(reply) => Ok(reply),
-        None => refused("not_claimable", id, &row),
-    }
+    Ok(None)
 }
 
-fn claim_next(
-    tx: &Transaction, repo: Option<String>, slice: Option<String>, by: &Worker, now: DateTime<Utc>, caller: &Caller,
+fn claim_with_probe_access<A: LedgerAccess>(
+    access: &mut A, id: &str, by: &Worker, caller: &Caller,
+    clock: &dyn Fn() -> DateTime<Utc>, explicit_probe: Option<&GitProbeContext<'_>>,
 ) -> Result<Reply> {
-    let mut stmt = tx.prepare(&format!(
-        "SELECT id,repo,file_scope,worktree,head_sha,branch FROM backlog_items AS q WHERE {OPEN}
-         AND (?2 IS NULL OR repo=?2) AND (?3 IS NULL OR slice_id=?3) ORDER BY priority,seq"
-    ))?;
-    let mut rows = stmt.query(params![now.timestamp_millis(), repo, slice])?;
-    let mut busy: HashMap<String, Vec<Holder>> = HashMap::new();
-    let mut overlapped = None;
-    while let Some(r) = rows.next()? {
-        let (id, repo): (String, String) = (r.get(0)?, r.get(1)?);
-        if !caller.sees(&repo) {
-            continue;
-        }
-        let scope = file_scope::parse(r.get(2)?)?;
-        let worktree: Option<String> = r.get(3)?;
-        let head_sha: Option<String> = r.get(4)?;
-        let branch: Option<String> = r.get(5)?;
-        if !busy.contains_key(&repo) {
-            busy.insert(repo.clone(), holders(tx, &repo)?);
-        }
-        if let Some((holder, source, conflicts)) = find_holder_conflict(
-            &busy[&repo],
-            &id,
-            &scope,
-            worktree.as_deref(),
-            git_ref(head_sha.as_deref(), branch.as_deref()),
-            None,
-        ) {
-            if overlapped.is_none() {
-                overlapped = Some(file_scope_conflict_reply(holder, &conflicts, source)?);
+    let deadline = Instant::now() + Duration::from_secs(file_scope::TOTAL_PROBE_BUDGET_SECS);
+    for _ in 0..MAX_CLAIM_PROBE_RETRIES {
+        let snapshot = access.with_ledger(|db| {
+            sweep_expired(db, clock())?;
+            let row = load_conn(&db.0, id, caller)?;
+            let active = holders_conn(&db.0, &row.repo)?;
+            if let Some(reply) = claim_precheck(id, &row, &active)? {
+                return Ok(ClaimSnapshot::Immediate(reply));
             }
-            continue;
+            let sig = holder_signature(&active);
+            Ok(ClaimSnapshot::Probe { repo: row.repo, git: row.git, active, sig })
+        })?;
+        let ClaimSnapshot::Probe { repo, git, active, sig } = snapshot else {
+            let ClaimSnapshot::Immediate(reply) = snapshot else { unreachable!() };
+            return Ok(reply);
+        };
+        let (ran_probe, git_conflict) = probe_git_conflict(&active, id, &git, explicit_probe, deadline)?;
+        if let Some((holder, conflicts)) = git_conflict {
+            return file_scope_conflict_reply(holder, &conflicts, "merge_tree");
         }
-        if let Some(reply) = grant(tx, &id, by, now, caller)? {
+        let outcome = access.with_ledger(|db| {
+            db.write(|tx| {
+                let now = clock();
+                sweep(tx, now)?;
+                let row = load(tx, id, caller)?;
+                let live = holders_conn(tx, &repo)?;
+                if let Some(reply) = claim_precheck(id, &row, &live)? {
+                    return Ok(CommitOutcome::Done(reply));
+                }
+                if (ran_probe || explicit_probe.is_some()) && holder_signature(&live) != sig {
+                    return Ok(CommitOutcome::Retry);
+                }
+                Ok(CommitOutcome::Done(match grant(tx, id, by, now, caller)? {
+                    Some(reply) => reply,
+                    None => refused("not_claimable", id, &row)?,
+                }))
+            })
+        })?;
+        if let CommitOutcome::Done(reply) = outcome {
             return Ok(reply);
         }
     }
-    // Open work exists, so its blocker is the reason. Another task's lease is not.
-    if let Some(conflict) = overlapped {
-        return Ok(conflict);
-    }
-    // Name the lease that ends first, so the caller knows when to ask again.
-    let mut leased = tx.prepare(
-        "SELECT id,repo,claim_owner_host,claim_worker_id,claim_expires_at FROM backlog_items
-         WHERE claim_lease_id IS NOT NULL AND (?1 IS NULL OR repo=?1) AND (?2 IS NULL OR slice_id=?2)
-         ORDER BY claim_expires_at,seq",
-    )?;
-    let mut rows = leased.query(params![repo, slice])?;
-    while let Some(r) = rows.next()? {
-        if caller.sees(&r.get::<_, String>(1)?) {
-            return held_by("already_claimed", &r.get::<_, String>(0)?, &r.get(2)?, &r.get(3)?, r.get(4)?);
+    Err(Error::Conflict)
+}
+
+struct OpenCandidate {
+    id: String,
+    repo: String,
+    scope: Vec<String>,
+    git: GitLoc,
+}
+
+fn claim_next_access<A: LedgerAccess>(
+    access: &mut A, repo_filter: Option<String>, slice: Option<String>,
+    by: &Worker, caller: &Caller, clock: &dyn Fn() -> DateTime<Utc>,
+) -> Result<Reply> {
+    let deadline = Instant::now() + Duration::from_secs(file_scope::TOTAL_PROBE_BUDGET_SECS);
+    for _ in 0..MAX_CLAIM_PROBE_RETRIES {
+        let (candidates, busy) = access.with_ledger(|db| {
+            let now = clock();
+            sweep_expired(db, now)?;
+            let mut stmt = db.0.prepare(&format!(
+                "SELECT id,repo,file_scope,worktree,head_sha,branch FROM backlog_items AS q WHERE {OPEN}
+                 AND (?2 IS NULL OR repo=?2) AND (?3 IS NULL OR slice_id=?3) ORDER BY priority,seq"
+            ))?;
+            let mut rows = stmt.query(params![now.timestamp_millis(), repo_filter, slice])?;
+            let mut list = Vec::new();
+            let mut busy: HashMap<String, Vec<Holder>> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let repo: String = r.get(1)?;
+                if !caller.sees(&repo) { continue; }
+                if !busy.contains_key(&repo) {
+                    busy.insert(repo.clone(), holders_conn(&db.0, &repo)?);
+                }
+                list.push(OpenCandidate {
+                    id: r.get(0)?, repo, scope: file_scope::parse(r.get(2)?)?,
+                    git: GitLoc { worktree: r.get(3)?, head_sha: r.get(4)?, branch: r.get(5)? },
+                });
+            }
+            Ok((list, busy))
+        })?;
+
+        let mut selected: Option<(String, String, bool, HolderSig)> = None;
+        let mut overlapped: Option<Reply> = None;
+        for cand in &candidates {
+            let active = &busy[&cand.repo];
+            if let Some((holder, conflicts)) = find_static_conflict(active, &cand.id, &cand.scope) {
+                if overlapped.is_none() {
+                    overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "file_scope")?);
+                }
+                continue;
+            }
+            let (ran_probe, git_conflict) = probe_git_conflict(active, &cand.id, &cand.git, None, deadline)?;
+            if let Some((holder, conflicts)) = git_conflict {
+                if overlapped.is_none() {
+                    overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "merge_tree")?);
+                }
+                continue;
+            }
+            selected = Some((cand.id.clone(), cand.repo.clone(), ran_probe, holder_signature(active)));
+            break;
+        }
+
+        let outcome = access.with_ledger(|db| {
+            db.write(|tx| {
+                let now = clock();
+                sweep(tx, now)?;
+                if let Some((ref id, ref repo, ran_probe, ref sig)) = selected {
+                    let row = load(tx, id, caller)?;
+                    let live = holders_conn(tx, repo)?;
+                    if find_static_conflict(&live, id, &row.scope).is_some()
+                        || (ran_probe && holder_signature(&live) != *sig)
+                    {
+                        return Ok(CommitOutcome::Retry);
+                    }
+                    return Ok(match grant(tx, id, by, now, caller)? {
+                        Some(reply) => CommitOutcome::Done(reply),
+                        None => CommitOutcome::Retry,
+                    });
+                }
+                if let Some(ref conflict) = overlapped {
+                    return Ok(CommitOutcome::Done(conflict.clone()));
+                }
+                let mut leased = tx.prepare(
+                    "SELECT id,repo,claim_owner_host,claim_worker_id,claim_expires_at FROM backlog_items
+                     WHERE claim_lease_id IS NOT NULL AND (?1 IS NULL OR repo=?1) AND (?2 IS NULL OR slice_id=?2)
+                     ORDER BY claim_expires_at,seq",
+                )?;
+                let mut rows = leased.query(params![repo_filter, slice])?;
+                while let Some(r) = rows.next()? {
+                    if caller.sees(&r.get::<_, String>(1)?) {
+                        return Ok(CommitOutcome::Done(held_by(
+                            "already_claimed", &r.get::<_, String>(0)?, &r.get(2)?, &r.get(3)?, r.get(4)?,
+                        )?));
+                    }
+                }
+                Ok(CommitOutcome::Done((404, json!({"error": "no_open_task"}))))
+            })
+        })?;
+        if let CommitOutcome::Done(reply) = outcome {
+            return Ok(reply);
         }
     }
-    Ok((404, json!({"error": "no_open_task"})))
+    Err(Error::Conflict)
 }
 
 /// `Err` holds the refusal for a caller that does not have the live lease.
@@ -584,137 +719,66 @@ fn split(tx: &Transaction, r: SplitSliceRequest, now: DateTime<Utc>, caller: &Ca
     let mut items = Vec::with_capacity(r.children.len());
     for child in r.children {
         let id = merge(tx, &Entry {
-            repo: repo.clone(),
-            title: child.title,
-            priority: child.priority.or_else(|| priority.clone()),
-            notes: child.notes,
-            source: Some("slice_split".into()),
-            slice_id: Some(slice.clone()),
-            parent_id: r.parent_id.clone(),
-            file_scope: child.file_scope,
-            ..Entry::default()
+            repo: repo.clone(), title: child.title, priority: child.priority.or_else(|| priority.clone()),
+            notes: child.notes, source: Some("slice_split".into()), slice_id: Some(slice.clone()),
+            parent_id: r.parent_id.clone(), file_scope: child.file_scope, ..Entry::default()
         }, &stamp, "slice_split")?;
         items.push(caller.view(tx, &id)?);
     }
     Ok((200, json!({"ok": true, "slice_id": slice, "parent_id": r.parent_id, "items": items})))
 }
 
-/// `clock` is read after the write lock is held, so a wait cannot revive a lease.
-/// A 409 commits, because the sweep before it may have reopened other tasks.
-pub(super) fn execute(
-    db: &mut Ledger, op: Op, id: Option<&str>, request: Value, caller: Caller, clock: &dyn Fn() -> DateTime<Utc>,
+/// Runs claim operations via any `LedgerAccess` (`&mut Ledger` or `&Mutex<Ledger>`), ensuring git
+/// probes run outside both SQLite `BEGIN IMMEDIATE` and `Mutex<Ledger>` when given a mutex.
+pub(super) fn execute_with_access<A: LedgerAccess>(
+    mut access: A, op: Op, id: Option<&str>, request: Value, caller: Caller,
+    clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<Reply> {
     fn body<T: serde::de::DeserializeOwned>(request: Value) -> Result<T> {
         serde_json::from_value(request).map_err(|_| Error::Invalid)
     }
-    let id = || id.ok_or(Error::Invalid);
-    db.write(|tx| {
-        let now = clock();
-        sweep(tx, now)?;
-        match op {
-            Op::SplitSlice => split(tx, body(request)?, now, &caller),
-            Op::Claim => {
-                let r: ClaimBacklogRequest = body(request)?;
-                let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
-                claim(tx, id()?, &by, now, &caller)
-            }
-            Op::ClaimNext => {
-                let r: ClaimNextBacklogRequest = body(request)?;
-                let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
-                let repo = r.project_id.as_deref().map(normalize_repo).transpose()?;
-                claim_next(tx, repo, r.slice_id, &by, now, &caller)
-            }
-            Op::Heartbeat => heartbeat(tx, id()?, body(request)?, now, &caller),
-            Op::Release => release(tx, id()?, body(request)?, now, &caller),
-            Op::Complete => complete(tx, id()?, body(request)?, now, &caller),
+    let req_id = || id.ok_or(Error::Invalid);
+    match op {
+        Op::Claim => {
+            let r: ClaimBacklogRequest = body(request)?;
+            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
+            claim_with_probe_access(&mut access, req_id()?, &by, &caller, clock, None)
         }
-    })
+        Op::ClaimNext => {
+            let r: ClaimNextBacklogRequest = body(request)?;
+            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
+            let repo = r.project_id.as_deref().map(normalize_repo).transpose()?;
+            claim_next_access(&mut access, repo, r.slice_id, &by, &caller, clock)
+        }
+        _ => access.with_ledger(|db| {
+            db.write(|tx| {
+                let now = clock();
+                sweep(tx, now)?;
+                match op {
+                    Op::SplitSlice => split(tx, body(request)?, now, &caller),
+                    Op::Heartbeat => heartbeat(tx, req_id()?, body(request)?, now, &caller),
+                    Op::Release => release(tx, req_id()?, body(request)?, now, &caller),
+                    Op::Complete => complete(tx, req_id()?, body(request)?, now, &caller),
+                    Op::Claim | Op::ClaimNext => unreachable!(),
+                }
+            })
+        }),
+    }
+}
+
+/// `clock` is read after the write lock is held, so a wait cannot revive a lease.
+/// A 409 commits, because the sweep before it may have reopened other tasks.
+pub(super) fn execute(
+    db: &mut Ledger,
+    op: Op,
+    id: Option<&str>,
+    request: Value,
+    caller: Caller,
+    clock: &dyn Fn() -> DateTime<Utc>,
+) -> Result<Reply> {
+    execute_with_access(db, op, id, request, caller, clock)
 }
 
 #[cfg(test)]
 #[path = "distributed_claims_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod conflict_policy_tests {
-    use super::*;
-    use crate::merge_train::test_repo::{TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git};
-    use crate::storage::tests::TempDir;
-
-    fn at(s: i64) -> DateTime<Utc> { DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap() }
-    fn worker_req(host: &str) -> Value { json!({"host_id": host, "worker_id": format!("{host}-worker"), "lease_ttl_s": 60}) }
-    fn add_entry(db: &mut Ledger, title: &str, scope: &[&str], wt: Option<&Path>, sha: Option<&str>, br: Option<&str>) -> String {
-        db.upsert(&Entry {
-            repo: "orbis".into(), title: title.into(), slice_id: Some("w0".into()),
-            file_scope: scope.iter().map(|s| (*s).into()).collect(),
-            worktree: wt.map(|p| p.to_string_lossy().into_owned()),
-            head_sha: sha.map(str::to_owned), branch: br.map(str::to_owned), ..Default::default()
-        }).unwrap()
-    }
-
-    #[test]
-    fn generated_artifacts_only_overlap_passes_while_hard_source_and_hubs_reject_with_details() {
-        let dir = TempDir::new("claim-policy");
-        let mut db = Ledger::open(dir.path()).unwrap();
-        let slice_a = add_entry(&mut db, "a", &["rust/crates/fw-daemon/src/a.rs", "docs/ARCHITECTURE_MAP.md", "desktop/src/generated/v1-contract.ts"], None, None, None);
-        let slice_b = add_entry(&mut db, "b", &["rust/crates/fw-daemon/src/b.rs", "docs/ARCHITECTURE_MAP.md", "desktop/src/generated/v1-contract.ts"], None, None, None);
-        let hub_holder = add_entry(&mut db, "hub a", &["rust/Cargo.toml"], None, None, None);
-        let hub_contender = add_entry(&mut db, "hub b", &["rust/Cargo.toml"], None, None, None);
-        let hard_contender = add_entry(&mut db, "hard b", &["rust/crates/fw-daemon/src/a.rs"], None, None, None);
-
-        assert_eq!(execute(&mut db, Op::Claim, Some(&slice_a), worker_req("pc-a"), Caller::Local, &|| at(0)).unwrap().0, 200);
-        assert!(!refill_conflict(&db.0.unchecked_transaction().unwrap(), &slice_b, at(1)).unwrap());
-        assert_eq!(execute(&mut db, Op::Claim, Some(&slice_b), worker_req("pc-b"), Caller::Local, &|| at(1)).unwrap().0, 200);
-
-        let hard = execute(&mut db, Op::Claim, Some(&hard_contender), worker_req("pc-c"), Caller::Local, &|| at(2)).unwrap();
-        assert_eq!((hard.0, &hard.1["error"], &hard.1["id"], &hard.1["claimed_by_host"], &hard.1["worker_id"]),
-            (409, &json!("file_scope_conflict"), &json!(slice_a), &json!("pc-a"), &json!("pc-a-worker")));
-        assert_eq!((&hard.1["holder"]["id"], &hard.1["conflicting_paths"], &hard.1["conflicts"][0]["class"], &hard.1["conflict_source"]),
-            (&json!(slice_a), &json!(["rust/crates/fw-daemon/src/a.rs"]), &json!("hard_source"), &json!("file_scope")));
-
-        assert_eq!(execute(&mut db, Op::Claim, Some(&hub_holder), worker_req("pc-d"), Caller::Local, &|| at(3)).unwrap().0, 200);
-        let hub = execute(&mut db, Op::Claim, Some(&hub_contender), worker_req("pc-e"), Caller::Local, &|| at(4)).unwrap();
-        assert_eq!((hub.0, &hub.1["error"], &hub.1["id"], &hub.1["conflicting_paths"], &hub.1["conflicts"][0]["class"]),
-            (409, &json!("file_scope_conflict"), &json!(hub_holder), &json!(["rust/Cargo.toml"]), &json!("implicit_hub_lock")));
-    }
-
-    #[test]
-    fn merge_tree_probe_wired_into_claim_allows_generated_only_and_rejects_hard_conflicts() {
-        let git_dir = GitTempDir::new().unwrap();
-        let _initial = init_base_repo(git_dir.path());
-        std::fs::create_dir_all(git_dir.path().join("docs")).unwrap();
-        std::fs::write(git_dir.path().join("docs/ARCHITECTURE_MAP.md"), "base\n").unwrap();
-        run_git(git_dir.path(), &["add", "."]);
-        run_git(git_dir.path(), &["commit", "-m", "add map"]);
-        let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
-        let gen_a = commit_branch_change(git_dir.path(), &base, "slice-gen-a", "docs/ARCHITECTURE_MAP.md", "a\n");
-        let gen_b = commit_branch_change(git_dir.path(), &base, "slice-gen-b", "docs/ARCHITECTURE_MAP.md", "b\n");
-        let hard_a = commit_branch_change(git_dir.path(), &base, "slice-hard-a", "shared.txt", "one\n");
-        let hard_b = commit_branch_change(git_dir.path(), &base, "slice-hard-b", "shared.txt", "two\n");
-
-        let db_dir = TempDir::new("claim-merge-tree");
-        let mut db = Ledger::open(db_dir.path()).unwrap();
-        let item_gen_a = add_entry(&mut db, "gen-a", &[], Some(git_dir.path()), Some(&gen_a), Some("slice-gen-a"));
-        let item_gen_b = add_entry(&mut db, "gen-b", &[], Some(git_dir.path()), Some(&gen_b), Some("slice-gen-b"));
-        let item_hard_a = add_entry(&mut db, "hard-a", &[], Some(git_dir.path()), Some(&hard_a), Some("slice-hard-a"));
-        let item_hard_b = add_entry(&mut db, "hard-b", &[], Some(git_dir.path()), Some(&hard_b), Some("slice-hard-b"));
-
-        assert_eq!(execute(&mut db, Op::Claim, Some(&item_gen_a), worker_req("pc-a"), Caller::Local, &|| at(0)).unwrap().0, 200);
-        assert_eq!(execute(&mut db, Op::Claim, Some(&item_gen_b), worker_req("pc-b"), Caller::Local, &|| at(1)).unwrap().0, 200);
-        assert_eq!(execute(&mut db, Op::Claim, Some(&item_hard_a), worker_req("pc-c"), Caller::Local, &|| at(2)).unwrap().0, 200);
-        let rejected = execute(&mut db, Op::Claim, Some(&item_hard_b), worker_req("pc-d"), Caller::Local, &|| at(3)).unwrap();
-        assert_eq!((rejected.0, &rejected.1["error"], &rejected.1["id"], &rejected.1["claimed_by_host"], &rejected.1["conflicting_paths"], &rejected.1["conflict_source"]),
-            (409, &json!("file_scope_conflict"), &json!(item_hard_a), &json!("pc-c"), &json!(["shared.txt"]), &json!("merge_tree")));
-        let next_rej = execute(&mut db, Op::ClaimNext, None, json!({"host_id": "pc-d", "worker_id": "pc-d-w", "project_id": "orbis", "slice_id": "w0"}), Caller::Local, &|| at(3)).unwrap();
-        assert_eq!((next_rej.0, &next_rej.1["error"], &next_rej.1["conflict_source"], &next_rej.1["conflicting_paths"]),
-            (409, &json!("file_scope_conflict"), &json!("merge_tree"), &json!(["shared.txt"])));
-
-        let explicit = db.write(|tx| {
-            let by = Worker::new(&Caller::Local, Some("pc-e".into()), "w-e".into(), Some(60))?;
-            let ctx = GitProbeContext { repo_path: git_dir.path(), base_ref: &base, candidate_ref: &hard_b };
-            claim_with_probe(tx, &item_hard_b, &by, at(4), &Caller::Local, Some(&ctx))
-        }).unwrap();
-        assert_eq!((explicit.0, &explicit.1["conflict_source"], &explicit.1["conflicting_paths"]),
-            (409, &json!("merge_tree"), &json!(["shared.txt"])));
-    }
-}

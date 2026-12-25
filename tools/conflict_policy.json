@@ -16,9 +16,7 @@
     "rust/crates/fw-core/src/lib.rs",
     "rust/crates/fw-contract/src/lib.rs"
   ],
-  "hard_source": [
-    "**"
-  ],
+  "hard_source": [],
   "regenerators": {
     "docs/ARCHITECTURE_MAP.md": "python -I -B -X utf8 tools/generate_architecture_map.py",
     "docs/FEATURE_CATALOG.md": "python -I -B -X utf8 tools/generate_feature_catalog.py",

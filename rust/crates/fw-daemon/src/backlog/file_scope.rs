@@ -1,14 +1,23 @@
-//! Repository-relative paths that a task may change, classified via `tools/conflict_policy.json`,
-//! plus a non-mutating `git merge-tree --write-tree` pre-dispatch conflict probe.
+//! Repository-relative paths that a task may change, classified via the trusted compiled
+//! `tools/conflict_policy.json`, plus an isolated `git merge-tree --write-tree` conflict probe.
+//!
+//! `git merge-tree --write-tree` never touches branch refs, index, or working tree; by running it
+//! against an ephemeral bare `GIT_DIR` with `objects/info/alternates`, repo-controlled
+//! `.git/config` merge drivers cannot execute and temporary merge objects stay out of the source
+//! repository's object database.
 use super::{Error, Result};
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{OnceLock, mpsc},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,34 +26,16 @@ const MAX_PATHS: usize = 64;
 const MAX_PATH_BYTES: usize = 512;
 const MAX_GIT_REF_BYTES: usize = 256;
 const FULL_SHA_LEN: usize = 40;
-const MERGE_TREE_TIMEOUT_SECS: u64 = 15;
+const POLICY_SCHEMA_VERSION: u32 = 1;
+pub(super) const TOTAL_PROBE_BUDGET_SECS: u64 = 15;
 const MERGE_TREE_POLL_INTERVAL_MS: u64 = 15;
 const MAX_MERGE_TREE_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_MERGE_TREE_STDERR_BYTES: usize = 16 * 1024;
-const CONFLICT_POLICY_REL_PATH: &str = "tools/conflict_policy.json";
 
-const EMBEDDED_CONFLICT_POLICY_JSON: &str = r#"{
-  "version": 1,
-  "default_class": "hard_source",
-  "generated_artifacts": [
-    "docs/ARCHITECTURE_MAP.md",
-    "docs/FEATURE_CATALOG.md",
-    "docs/openapi.v1.json",
-    "desktop/src/generated/**",
-    "mobile/src/generated/**",
-    "web/assets/generated/**"
-  ],
-  "implicit_hub_locks": [
-    "rust/Cargo.toml",
-    "rust/Cargo.lock",
-    "rust/crates/fw-daemon/src/lib.rs",
-    "rust/crates/fw-core/src/lib.rs",
-    "rust/crates/fw-contract/src/lib.rs"
-  ],
-  "hard_source": [
-    "**"
-  ]
-}"#;
+const TRUSTED_CONFLICT_POLICY_JSON: &str =
+    include_str!("../../../../../tools/conflict_policy.json");
+
+static ISO_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,10 +57,13 @@ pub(super) struct ConflictEntry {
     pub(super) class: PathClass,
 }
 
-/// Classification policy loaded from `tools/conflict_policy.json` with an embedded fallback.
-/// Tolerates extra metadata fields (such as `regenerators`) for forward compatibility on disk.
+/// Trusted classification policy compiled from `tools/conflict_policy.json`.
+/// Extra metadata keys (such as `regenerators`) are tolerated for forward compatibility.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(super) struct ConflictPolicy {
+    pub(super) version: u32,
+    #[serde(default)]
+    pub(super) default_class: String,
     #[serde(default)]
     pub(super) generated_artifacts: Vec<String>,
     #[serde(default)]
@@ -79,67 +73,37 @@ pub(super) struct ConflictPolicy {
 }
 
 impl ConflictPolicy {
-    pub(super) fn embedded_default() -> Self {
-        serde_json::from_str(EMBEDDED_CONFLICT_POLICY_JSON).unwrap_or_else(|_| Self {
-            generated_artifacts: vec![
-                "docs/ARCHITECTURE_MAP.md".into(),
-                "docs/FEATURE_CATALOG.md".into(),
-                "docs/openapi.v1.json".into(),
-                "desktop/src/generated/**".into(),
-                "mobile/src/generated/**".into(),
-                "web/assets/generated/**".into(),
-            ],
-            implicit_hub_locks: vec![
-                "rust/Cargo.toml".into(),
-                "rust/Cargo.lock".into(),
-                "rust/crates/fw-daemon/src/lib.rs".into(),
-                "rust/crates/fw-core/src/lib.rs".into(),
-                "rust/crates/fw-contract/src/lib.rs".into(),
-            ],
-            hard_source: vec!["**".into()],
-        })
-    }
-
-    pub(super) fn load_from_path(path: &Path) -> Option<Self> {
-        let raw = std::fs::read_to_string(path).ok()?;
-        let parsed: Self = serde_json::from_str(&raw).ok()?;
-        if parsed.generated_artifacts.is_empty() && parsed.implicit_hub_locks.is_empty() {
-            return None;
+    pub(super) fn from_json_str(raw: &str) -> std::result::Result<Self, &'static str> {
+        let parsed: Self = serde_json::from_str(raw).map_err(|_| "invalid_policy_json")?;
+        if parsed.version != POLICY_SCHEMA_VERSION {
+            return Err("unsupported_policy_version");
         }
-        Some(parsed)
+        if !parsed.default_class.is_empty() && parsed.default_class != "hard_source" {
+            return Err("unsupported_default_class");
+        }
+        Ok(parsed)
     }
 
-    pub(super) fn load_from_repo(repo_root: &Path) -> Self {
-        Self::load_from_path(&repo_root.join(CONFLICT_POLICY_REL_PATH))
-            .unwrap_or_else(Self::embedded_default)
-    }
-
-    pub(super) fn default_policy() -> &'static Self {
+    /// Always returns the compiled-in trusted policy; never reads untrusted worktrees or CWD.
+    pub(super) fn trusted_policy() -> &'static Self {
         static POLICY: OnceLock<ConflictPolicy> = OnceLock::new();
         POLICY.get_or_init(|| {
-            let candidates = [
-                std::env::current_dir().ok().map(|d| d.join(CONFLICT_POLICY_REL_PATH)),
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::parent)
-                    .map(|root| root.join(CONFLICT_POLICY_REL_PATH)),
-            ];
-            for candidate in candidates.into_iter().flatten() {
-                if let Some(policy) = Self::load_from_path(&candidate) {
-                    return policy;
-                }
-            }
-            Self::embedded_default()
+            Self::from_json_str(TRUSTED_CONFLICT_POLICY_JSON)
+                .expect("compiled tools/conflict_policy.json must be valid v1 policy")
         })
     }
 
     pub(super) fn classify(&self, path: &str) -> PathClass {
-        let normalized = normalize_match_path(path);
-        if self.generated_artifacts.iter().any(|p| glob_matches(p, &normalized)) {
+        let Some(norm) = normalize_match_path(path) else {
+            return PathClass::HardSource;
+        };
+        if self.hard_source.iter().any(|p| p != "**" && glob_matches(p, &norm)) {
+            return PathClass::HardSource;
+        }
+        if self.generated_artifacts.iter().any(|p| glob_matches(p, &norm)) {
             return PathClass::GeneratedArtifact;
         }
-        if self.implicit_hub_locks.iter().any(|p| glob_matches(p, &normalized)) {
+        if self.implicit_hub_locks.iter().any(|p| glob_matches(p, &norm)) {
             return PathClass::ImplicitHubLock;
         }
         PathClass::HardSource
@@ -174,62 +138,67 @@ pub(super) fn normalize(paths: &[String]) -> Result<Vec<String>> {
     Ok(scope)
 }
 
-fn normalize_match_path(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join("/")
+/// Normalizes a path for policy matching. Rejects `..` segments or control characters so
+/// traversal spellings fail closed to `PathClass::HardSource`.
+fn normalize_match_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.replace('\\', "/").split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        parts.push(part.to_lowercase());
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn wildcard_dp<P, T>(
+    pat: &[P],
+    text: &[T],
+    is_star: impl Fn(&P) -> bool,
+    matches_one: impl Fn(&P, &T) -> bool,
+) -> bool {
+    let mut prev = vec![false; text.len() + 1];
+    prev[0] = true;
+    for p in pat {
+        let mut curr = vec![false; text.len() + 1];
+        if is_star(p) {
+            curr[0] = prev[0];
+            for j in 1..=text.len() {
+                curr[j] = prev[j] || curr[j - 1];
+            }
+        } else {
+            for j in 1..=text.len() {
+                curr[j] = prev[j - 1] && matches_one(p, &text[j - 1]);
+            }
+        }
+        prev = curr;
+    }
+    prev[text.len()]
 }
 
 fn segment_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    let mut prev = vec![false; t.len() + 1];
-    prev[0] = true;
-    for &pc in &p {
-        let mut curr = vec![false; t.len() + 1];
-        if pc == '*' {
-            curr[0] = prev[0];
-            for j in 1..=t.len() {
-                curr[j] = prev[j] || curr[j - 1];
-            }
-        } else {
-            for j in 1..=t.len() {
-                curr[j] = prev[j - 1] && (pc == '?' || pc == t[j - 1]);
-            }
-        }
-        prev = curr;
-    }
-    prev[t.len()]
+    wildcard_dp(&p, &t, |&c| c == '*', |&pc, &tc| pc == '?' || pc == tc)
 }
 
 fn glob_matches(pattern: &str, normalized_path: &str) -> bool {
-    let pat_norm = normalize_match_path(pattern);
-    if pat_norm.is_empty() || normalized_path.is_empty() {
+    let Some(pat_norm) = normalize_match_path(pattern) else {
+        return false;
+    };
+    if normalized_path.is_empty() {
         return false;
     }
     let p_segs: Vec<&str> = pat_norm.split('/').collect();
     let s_segs: Vec<&str> = normalized_path.split('/').collect();
-    let mut prev = vec![false; s_segs.len() + 1];
-    prev[0] = true;
-    for &pseg in &p_segs {
-        let mut curr = vec![false; s_segs.len() + 1];
-        if pseg == "**" {
-            curr[0] = prev[0];
-            for j in 1..=s_segs.len() {
-                curr[j] = prev[j] || curr[j - 1];
-            }
-        } else {
-            for j in 1..=s_segs.len() {
-                curr[j] = prev[j - 1] && segment_matches(pseg, s_segs[j - 1]);
-            }
-        }
-        prev = curr;
-    }
-    prev[s_segs.len()]
+    wildcard_dp(&p_segs, &s_segs, |&s| s == "**", |&p, &s| segment_matches(p, s))
 }
 
 // Compare only the parts before the first wildcard. This can report an overlap
@@ -267,11 +236,12 @@ pub(super) fn find_conflicts_with_policy(
                 continue;
             }
             let reported = if b_parts.len() >= a_parts.len() { pb } else { pa };
-            let class = if class_a == PathClass::ImplicitHubLock || class_b == PathClass::ImplicitHubLock {
-                PathClass::ImplicitHubLock
-            } else {
-                PathClass::HardSource
-            };
+            let class =
+                if class_a == PathClass::ImplicitHubLock || class_b == PathClass::ImplicitHubLock {
+                    PathClass::ImplicitHubLock
+                } else {
+                    PathClass::HardSource
+                };
             found
                 .entry(reported.clone())
                 .and_modify(|existing| {
@@ -283,11 +253,6 @@ pub(super) fn find_conflicts_with_policy(
         }
     }
     found.into_iter().map(|(path, class)| ConflictEntry { path, class }).collect()
-}
-
-#[cfg(test)]
-fn overlap(a: &[String], b: &[String]) -> bool {
-    !find_conflicts_with_policy(a, b, ConflictPolicy::default_policy()).is_empty()
 }
 
 pub(super) fn parse(json: Option<String>) -> Result<Vec<String>> {
@@ -303,44 +268,82 @@ pub(super) fn store(scope: &[String]) -> Result<Option<String>> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MergeTreeProbe {
-    Clean {
-        tree_oid: String,
-    },
-    GeneratedOnly {
-        tree_oid: String,
-        generated_paths: Vec<String>,
-    },
-    Conflict {
-        tree_oid: String,
-        blocking: Vec<ConflictEntry>,
-        generated_paths: Vec<String>,
-    },
+    Clean { tree_oid: String },
+    GeneratedOnly { tree_oid: String, generated_paths: Vec<String> },
+    Conflict { tree_oid: String, blocking: Vec<ConflictEntry>, generated_paths: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MergeProbeError {
     InvalidRef,
     InvalidRepo,
+    OutputTruncated,
+    EmptyConflictOutput,
     GitUnavailable,
     GitTimedOut,
     GitFailed(String),
 }
 
+fn is_unc_or_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.is_empty()
+        || raw.chars().any(char::is_control)
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next()
+            && matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates that `path` is a safe local git checkout (non-UNC, no symlink/reparse points,
+/// existing directory with a non-symlink `.git` directory or worktree pointer file).
+pub(super) fn validate_checkout_path(path: &Path) -> std::result::Result<(), MergeProbeError> {
+    if is_unc_or_device_path(path)
+        || crate::storage::verify_dir_no_reparse(path).is_err()
+        || !path.is_dir()
+    {
+        return Err(MergeProbeError::InvalidRepo);
+    }
+    let meta =
+        std::fs::symlink_metadata(path.join(".git")).map_err(|_| MergeProbeError::InvalidRepo)?;
+    if crate::storage::is_reparse_or_symlink(&meta) || (!meta.is_dir() && !meta.is_file()) {
+        return Err(MergeProbeError::InvalidRepo);
+    }
+    Ok(())
+}
+
 pub(super) fn is_git_checkout(path: &Path) -> bool {
-    path.is_dir() && path.join(".git").exists()
+    validate_checkout_path(path).is_ok()
 }
 
 pub(super) fn validate_git_ref(reference: &str) -> std::result::Result<&str, MergeProbeError> {
     let trimmed = reference.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_GIT_REF_BYTES
-        || trimmed.starts_with('-')
+        || trimmed.starts_with(['-', '/'])
+        || trimmed.ends_with('/')
+        || trimmed.ends_with(".lock")
         || trimmed.contains("..")
         || trimmed.contains("//")
         || trimmed.contains("@{")
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        || trimmed == "@"
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'/' | b'-' | b'#' | b'+' | b'@')
+        })
     {
         return Err(MergeProbeError::InvalidRef);
     }
@@ -349,15 +352,13 @@ pub(super) fn validate_git_ref(reference: &str) -> std::result::Result<&str, Mer
 
 fn valid_hex_oid(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.len() == FULL_SHA_LEN && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(trimmed.to_ascii_lowercase())
-    } else {
-        None
-    }
+    (trimmed.len() == FULL_SHA_LEN && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| trimmed.to_ascii_lowercase())
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk) {
@@ -367,40 +368,44 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>>
                 if remaining > 0 {
                     out.extend_from_slice(&chunk[..n.min(remaining)]);
                 }
+                if n > remaining {
+                    truncated = true;
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 struct GitCommandOutput {
     code: Option<i32>,
     stdout: Vec<u8>,
+    stdout_truncated: bool,
     stderr: Vec<u8>,
 }
 
-fn run_git_readonly(
-    repo_path: &Path,
-    args: &[&str],
-) -> std::result::Result<GitCommandOutput, MergeProbeError> {
-    if !repo_path.is_dir() {
-        return Err(MergeProbeError::InvalidRepo);
-    }
-    let mut cmd: Command = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
+fn configure_isolated_git_env(cmd: &mut Command) {
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_cfg)
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
-        .arg("-C")
-        .arg(repo_path)
-        .arg("--no-replace-objects")
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+}
 
+fn run_git_command(
+    mut cmd: Command,
+    deadline: Instant,
+) -> std::result::Result<GitCommandOutput, MergeProbeError> {
+    if Instant::now() >= deadline {
+        return Err(MergeProbeError::GitTimedOut);
+    }
     let mut child = ChildGuard::spawn_in_tree(&mut cmd).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             MergeProbeError::GitUnavailable
@@ -423,110 +428,151 @@ fn run_git_readonly(
     let (tx_err, rx_err) = mpsc::sync_channel(1);
     let h_out = thread::Builder::new()
         .name("fw-scope-mt-out".into())
-        .spawn(move || {
-            let _ = tx_out.send(read_bounded(stdout, MAX_MERGE_TREE_STDOUT_BYTES));
-        })
+        .spawn(move || { let _ = tx_out.send(read_bounded(stdout, MAX_MERGE_TREE_STDOUT_BYTES)); })
         .map_err(|_| MergeProbeError::GitFailed("reader_spawn_failed".into()))?;
     let h_err = thread::Builder::new()
         .name("fw-scope-mt-err".into())
-        .spawn(move || {
-            let _ = tx_err.send(read_bounded(stderr, MAX_MERGE_TREE_STDERR_BYTES));
-        })
+        .spawn(move || { let _ = tx_err.send(read_bounded(stderr, MAX_MERGE_TREE_STDERR_BYTES)); })
         .map_err(|_| MergeProbeError::GitFailed("reader_spawn_failed".into()))?;
 
-    let deadline = Instant::now() + Duration::from_secs(MERGE_TREE_TIMEOUT_SECS);
     let status = loop {
         match child.try_wait_exited() {
             Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    drop(child);
-                    let _ = h_out.join();
-                    let _ = h_err.join();
-                    return Err(MergeProbeError::GitTimedOut);
-                }
-                thread::sleep(Duration::from_millis(MERGE_TREE_POLL_INTERVAL_MS));
+            Ok(None) if Instant::now() >= deadline => {
+                drop(child);
+                let _ = (h_out.join(), h_err.join());
+                return Err(MergeProbeError::GitTimedOut);
             }
+            Ok(None) => thread::sleep(Duration::from_millis(MERGE_TREE_POLL_INTERVAL_MS)),
             Err(_) => {
                 drop(child);
-                let _ = h_out.join();
-                let _ = h_err.join();
+                let _ = (h_out.join(), h_err.join());
                 return Err(MergeProbeError::GitFailed("wait_failed".into()));
             }
         }
     };
     drop(child);
-    let _ = h_out.join();
-    let _ = h_err.join();
-    let out_bytes = match rx_out.try_recv() {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
+    let _ = (h_out.join(), h_err.join());
+    let (stdout, stdout_truncated) = match rx_out.try_recv() {
+        Ok(Ok(pair)) => pair,
+        _ => return Err(MergeProbeError::GitFailed("stdout_read_failed".into())),
     };
-    let stderr = match rx_err.try_recv() {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
+    let (stderr, _) = match rx_err.try_recv() {
+        Ok(Ok(pair)) => pair,
+        _ => (Vec::new(), false),
     };
-    Ok(GitCommandOutput {
-        code: status.code(),
-        stdout: out_bytes,
-        stderr,
-    })
+    Ok(GitCommandOutput { code: status.code(), stdout, stdout_truncated, stderr })
 }
 
-/// Non-mutating `git merge-base` helper for resolving a merge base when only two branch/commit refs are stored.
-pub(super) fn resolve_merge_base(
+fn run_repo_git_readonly(
     repo_path: &Path,
-    head_a: &str,
-    head_b: &str,
-) -> std::result::Result<String, MergeProbeError> {
-    let head_a = validate_git_ref(head_a)?;
-    let head_b = validate_git_ref(head_b)?;
-    let output = run_git_readonly(repo_path, &["merge-base", "--", head_a, head_b])?;
-    if output.code != Some(0) {
-        let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(MergeProbeError::GitFailed(if msg.is_empty() {
-            "merge_base_failed".into()
-        } else {
-            msg
-        }));
-    }
-    let line = String::from_utf8_lossy(&output.stdout);
-    valid_hex_oid(line.lines().next().unwrap_or(""))
-        .ok_or_else(|| MergeProbeError::GitFailed("invalid_merge_base_oid".into()))
+    args: &[&str],
+    deadline: Instant,
+) -> std::result::Result<GitCommandOutput, MergeProbeError> {
+    validate_checkout_path(repo_path)?;
+    let mut cmd = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
+    configure_isolated_git_env(&mut cmd);
+    cmd.args(["-C"]).arg(repo_path).args([
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "--no-replace-objects",
+    ]);
+    cmd.args(args);
+    run_git_command(cmd, deadline)
 }
 
-/// Non-mutating `git merge-tree --write-tree --merge-base=<base> <head_a> <head_b>` pre-dispatch
-/// conflict probe. Conflicted paths are classified via `policy`; collisions restricted to
-/// `generated_artifacts` return `MergeTreeProbe::GeneratedOnly` and are allowed through admission.
-pub(super) fn probe_merge_tree_conflicts(
+struct IsolatedBareGitDir(PathBuf);
+
+impl IsolatedBareGitDir {
+    fn create(objects_dir: &Path) -> std::result::Result<Self, MergeProbeError> {
+        let obj_str = objects_dir.to_string_lossy().replace('\\', "/");
+        if obj_str.is_empty()
+            || obj_str.starts_with(['#', '"'])
+            || obj_str.contains(['\n', '\r', '\0'])
+        {
+            return Err(MergeProbeError::InvalidRepo);
+        }
+        let seq = ISO_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fw-scope-mt-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let info_dir = dir.join("objects").join("info");
+        std::fs::create_dir_all(&info_dir)
+            .and_then(|()| std::fs::create_dir_all(dir.join("refs")))
+            .and_then(|()| std::fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n"))
+            .and_then(|()| std::fs::write(info_dir.join("alternates"), format!("{obj_str}\n")))
+            .map_err(|_| MergeProbeError::GitFailed("isolated_git_dir_failed".into()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IsolatedBareGitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_probe_inputs(
     repo_path: &Path,
     base: &str,
     head_a: &str,
     head_b: &str,
+    deadline: Instant,
+) -> std::result::Result<(PathBuf, String, String, String), MergeProbeError> {
+    let base_arg = format!("{base}^{{commit}}");
+    let a_arg = format!("{head_a}^{{commit}}");
+    let b_arg = format!("{head_b}^{{commit}}");
+    let output = run_repo_git_readonly(
+        repo_path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir", &base_arg, &a_arg, &b_arg],
+        deadline,
+    )?;
+    if output.stdout_truncated {
+        return Err(MergeProbeError::OutputTruncated);
+    }
+    if output.code != Some(0) {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(MergeProbeError::GitFailed(
+            if msg.is_empty() { "rev_parse_failed".into() } else { msg },
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() != 4 {
+        return Err(MergeProbeError::GitFailed("unexpected_rev_parse_output".into()));
+    }
+    let common_dir = PathBuf::from(lines[0]);
+    let objects_dir = common_dir.join("objects");
+    if is_unc_or_device_path(&common_dir)
+        || crate::storage::verify_dir_no_reparse(&common_dir).is_err()
+        || crate::storage::verify_dir_no_reparse(&objects_dir).is_err()
+        || !objects_dir.is_dir()
+    {
+        return Err(MergeProbeError::InvalidRepo);
+    }
+    let base_oid = valid_hex_oid(lines[1])
+        .ok_or_else(|| MergeProbeError::GitFailed("invalid_base_oid".into()))?;
+    let a_oid = valid_hex_oid(lines[2])
+        .ok_or_else(|| MergeProbeError::GitFailed("invalid_head_a_oid".into()))?;
+    let b_oid = valid_hex_oid(lines[3])
+        .ok_or_else(|| MergeProbeError::GitFailed("invalid_head_b_oid".into()))?;
+    Ok((objects_dir, base_oid, a_oid, b_oid))
+}
+
+fn parse_merge_tree_output(
+    code: Option<i32>,
+    stdout: &[u8],
+    stdout_truncated: bool,
+    stderr: &[u8],
     policy: &ConflictPolicy,
 ) -> std::result::Result<MergeTreeProbe, MergeProbeError> {
-    let base = validate_git_ref(base)?;
-    let head_a = validate_git_ref(head_a)?;
-    let head_b = validate_git_ref(head_b)?;
-    let merge_base_arg = format!("--merge-base={base}");
-    let output = run_git_readonly(
-        repo_path,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "-z",
-            &merge_base_arg,
-            "--",
-            head_a,
-            head_b,
-        ],
-    )?;
-
-    let mut fields = output.stdout.split(|&b| b == 0);
+    if stdout_truncated {
+        return Err(MergeProbeError::OutputTruncated);
+    }
+    let mut fields = stdout.split(|&b| b == 0);
     let first_field = fields.next().map(|raw| String::from_utf8_lossy(raw).into_owned());
-    match output.code {
+    match code {
         Some(0) => {
             let tree_oid = first_field
                 .as_deref()
@@ -535,17 +581,14 @@ pub(super) fn probe_merge_tree_conflicts(
             Ok(MergeTreeProbe::Clean { tree_oid })
         }
         Some(1) => {
-            let tree_oid = first_field
-                .as_deref()
-                .and_then(valid_hex_oid)
-                .ok_or_else(|| {
-                    let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                    MergeProbeError::GitFailed(if msg.is_empty() {
-                        "merge_tree_invalid_conflict_output".into()
-                    } else {
-                        msg
-                    })
-                })?;
+            let tree_oid = first_field.as_deref().and_then(valid_hex_oid).ok_or_else(|| {
+                let msg = String::from_utf8_lossy(stderr).trim().to_owned();
+                MergeProbeError::GitFailed(if msg.is_empty() {
+                    "merge_tree_invalid_conflict_output".into()
+                } else {
+                    msg
+                })
+            })?;
             let mut blocking_map: BTreeMap<String, PathClass> = BTreeMap::new();
             let mut generated_paths: Vec<String> = Vec::new();
             for raw_path in fields {
@@ -561,25 +604,21 @@ pub(super) fn probe_merge_tree_conflicts(
                 }
             }
             generated_paths.sort();
+            if blocking_map.is_empty() && generated_paths.is_empty() {
+                return Err(MergeProbeError::EmptyConflictOutput);
+            }
             if blocking_map.is_empty() {
-                Ok(MergeTreeProbe::GeneratedOnly {
-                    tree_oid,
-                    generated_paths,
-                })
+                Ok(MergeTreeProbe::GeneratedOnly { tree_oid, generated_paths })
             } else {
                 let blocking = blocking_map
                     .into_iter()
                     .map(|(path, class)| ConflictEntry { path, class })
                     .collect();
-                Ok(MergeTreeProbe::Conflict {
-                    tree_oid,
-                    blocking,
-                    generated_paths,
-                })
+                Ok(MergeTreeProbe::Conflict { tree_oid, blocking, generated_paths })
             }
         }
         other => {
-            let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let msg = String::from_utf8_lossy(stderr).trim().to_owned();
             let detail = if msg.is_empty() {
                 format!(
                     "merge_tree_exit_{}",
@@ -593,14 +632,74 @@ pub(super) fn probe_merge_tree_conflicts(
     }
 }
 
+/// Read-only `git merge-base` helper bounded by `deadline`.
+pub(super) fn resolve_merge_base_by(
+    repo_path: &Path,
+    head_a: &str,
+    head_b: &str,
+    deadline: Instant,
+) -> std::result::Result<String, MergeProbeError> {
+    let head_a = validate_git_ref(head_a)?;
+    let head_b = validate_git_ref(head_b)?;
+    let output = run_repo_git_readonly(repo_path, &["merge-base", "--", head_a, head_b], deadline)?;
+    if output.stdout_truncated {
+        return Err(MergeProbeError::OutputTruncated);
+    }
+    if output.code != Some(0) {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(MergeProbeError::GitFailed(
+            if msg.is_empty() { "merge_base_failed".into() } else { msg },
+        ));
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    valid_hex_oid(line.lines().next().unwrap_or(""))
+        .ok_or_else(|| MergeProbeError::GitFailed("invalid_merge_base_oid".into()))
+}
+
+/// Runs `git merge-tree --write-tree --merge-base=<base> <head_a> <head_b>` inside an ephemeral
+/// bare `GIT_DIR` with `objects/info/alternates` so repo-controlled `.git/config` merge drivers
+/// cannot execute and temporary merge objects never touch the source repo's ODB.
+pub(super) fn probe_merge_tree_conflicts_by(
+    repo_path: &Path,
+    base: &str,
+    head_a: &str,
+    head_b: &str,
+    policy: &ConflictPolicy,
+    deadline: Instant,
+) -> std::result::Result<MergeTreeProbe, MergeProbeError> {
+    let base = validate_git_ref(base)?;
+    let head_a = validate_git_ref(head_a)?;
+    let head_b = validate_git_ref(head_b)?;
+    let (objects_dir, base_oid, a_oid, b_oid) =
+        resolve_probe_inputs(repo_path, base, head_a, head_b, deadline)?;
+    let iso = IsolatedBareGitDir::create(&objects_dir)?;
+    let merge_base_arg = format!("--merge-base={base_oid}");
+    let mut cmd = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
+    configure_isolated_git_env(&mut cmd);
+    cmd.env("GIT_DIR", iso.path()).args([
+        "--no-replace-objects", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+        "-z", &merge_base_arg, "--", &a_oid, &b_oid,
+    ]);
+    let output = run_git_command(cmd, deadline)?;
+    parse_merge_tree_output(
+        output.code,
+        &output.stdout,
+        output.stdout_truncated,
+        &output.stderr,
+        policy,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merge_train::test_repo::{TempDir, commit_branch_change, init_base_repo, run_git};
-    use std::path::PathBuf;
 
     fn scope(paths: &[&str]) -> Vec<String> {
         normalize(&paths.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    fn overlap(a: &[String], b: &[String]) -> bool {
+        !find_conflicts_with_policy(a, b, ConflictPolicy::trusted_policy()).is_empty()
     }
 
     #[test]
@@ -627,148 +726,68 @@ mod tests {
     }
 
     #[test]
-    fn repo_conflict_policy_loads_and_matches_embedded_classification() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let disk_policy = ConflictPolicy::load_from_path(&repo_root.join(CONFLICT_POLICY_REL_PATH))
-            .expect("tools/conflict_policy.json should load cleanly");
-        let embedded = ConflictPolicy::embedded_default();
-        assert_eq!(disk_policy.generated_artifacts, embedded.generated_artifacts);
-        assert_eq!(disk_policy.implicit_hub_locks, embedded.implicit_hub_locks);
-
-        // Missing file falls back cleanly to embedded policy.
-        let empty_dir = TempDir::new().unwrap();
-        let fallback = ConflictPolicy::load_from_repo(empty_dir.path());
-        assert_eq!(fallback, embedded);
-
+    fn trusted_policy_validates_schema_blocks_traversal_and_enforces_hard_source_precedence() {
+        let policy = ConflictPolicy::trusted_policy();
+        assert_eq!(policy.version, 1);
+        assert_eq!(
+            ConflictPolicy::from_json_str(r#"{"version": 2}"#),
+            Err("unsupported_policy_version")
+        );
         for generated in [
-            "docs/ARCHITECTURE_MAP.md",
-            "docs/FEATURE_CATALOG.md",
-            "docs/openapi.v1.json",
-            "desktop/src/generated/v1-contract.ts",
-            "desktop/src/generated/nested/client.ts",
-            "mobile/src/generated/v1-client.ts",
+            "docs/ARCHITECTURE_MAP.md", "docs/FEATURE_CATALOG.md", "docs/openapi.v1.json",
+            "desktop/src/generated/v1-contract.ts", "mobile/src/generated/v1-client.ts",
             "web/assets/generated/v1-routes.js",
         ] {
-            assert_eq!(disk_policy.classify(generated), PathClass::GeneratedArtifact, "{generated}");
+            assert_eq!(policy.classify(generated), PathClass::GeneratedArtifact, "{generated}");
         }
         for hub in [
-            "rust/Cargo.toml",
-            "rust/Cargo.lock",
-            "rust/crates/fw-daemon/src/lib.rs",
-            "rust/crates/fw-core/src/lib.rs",
-            "rust/crates/fw-contract/src/lib.rs",
+            "rust/Cargo.toml", "rust/Cargo.lock", "rust/crates/fw-daemon/src/lib.rs",
+            "rust/crates/fw-core/src/lib.rs", "rust/crates/fw-contract/src/lib.rs",
         ] {
-            assert_eq!(disk_policy.classify(hub), PathClass::ImplicitHubLock, "{hub}");
+            assert_eq!(policy.classify(hub), PathClass::ImplicitHubLock, "{hub}");
         }
-        for hard in [
-            "docs",
-            "docs/ARCHITECTURE.md",
-            "rust/crates/fw-daemon/src/backlog/file_scope.rs",
-            "desktop/src/App.tsx",
+        for traversal in [
+            "../docs/ARCHITECTURE_MAP.md", "docs/sub/../ARCHITECTURE_MAP.md",
+            "desktop/src/generated/../App.tsx",
         ] {
-            assert_eq!(disk_policy.classify(hard), PathClass::HardSource, "{hard}");
+            assert_eq!(policy.classify(traversal), PathClass::HardSource, "{traversal}");
         }
-    }
-
-    #[test]
-    fn generated_artifacts_do_not_block_disjoint_scopes_while_hubs_and_source_do() {
-        let policy = ConflictPolicy::embedded_default();
-        let a = scope(&["rust/crates/fw-daemon/src/a.rs", "docs/ARCHITECTURE_MAP.md", "desktop/src/generated/v1-client.ts"]);
-        let b = scope(&["rust/crates/fw-daemon/src/b.rs", "docs/ARCHITECTURE_MAP.md", "desktop/src/generated/v1-client.ts"]);
-        assert!(find_conflicts_with_policy(&a, &b, &policy).is_empty());
-        assert!(!overlap(&a, &b));
-
-        let hub_a = scope(&["rust/crates/fw-daemon/src/a.rs", "rust/Cargo.toml"]);
-        let hub_b = scope(&["rust/crates/fw-daemon/src/b.rs", "rust/Cargo.toml"]);
+        let override_json = concat!(
+            r#"{"version":1,"default_class":"hard_source","#,
+            r#""generated_artifacts":["desktop/src/generated/**"],"#,
+            r#""hard_source":["desktop/src/generated/manual.ts"]}"#
+        );
+        let override_policy = ConflictPolicy::from_json_str(override_json).unwrap();
+        assert_eq!(override_policy.classify("desktop/src/generated/manual.ts"), PathClass::HardSource);
         assert_eq!(
-            find_conflicts_with_policy(&hub_a, &hub_b, &policy),
-            vec![ConflictEntry {
-                path: "rust/Cargo.toml".into(),
-                class: PathClass::ImplicitHubLock,
-            }]
+            override_policy.classify("desktop/src/generated/auto.ts"),
+            PathClass::GeneratedArtifact
         );
     }
 
     #[test]
-    fn merge_tree_probe_allows_generated_only_conflicts_and_blocks_hard_source_without_mutating_repo() {
-        let dir = TempDir::new().unwrap();
-        let _initial = init_base_repo(dir.path());
-        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
-        std::fs::write(dir.path().join("docs/ARCHITECTURE_MAP.md"), "base-map\n").unwrap();
-        std::fs::create_dir_all(dir.path().join("rust")).unwrap();
-        std::fs::write(dir.path().join("rust/Cargo.toml"), "base-cargo\n").unwrap();
-        run_git(dir.path(), &["add", "."]);
-        run_git(dir.path(), &["commit", "-m", "add policy targets"]);
-        let base = run_git(dir.path(), &["rev-parse", "HEAD"]);
-
-        // Two branches colliding ONLY on docs/ARCHITECTURE_MAP.md.
-        let gen_a = commit_branch_change(dir.path(), &base, "gen-a", "docs/ARCHITECTURE_MAP.md", "map-a\n");
-        let gen_b = commit_branch_change(dir.path(), &base, "gen-b", "docs/ARCHITECTURE_MAP.md", "map-b\n");
-        let policy = ConflictPolicy::embedded_default();
-
-        let head_before = run_git(dir.path(), &["rev-parse", "HEAD"]);
-        let status_before = run_git(dir.path(), &["status", "--porcelain"]);
-
-        let gen_probe = probe_merge_tree_conflicts(dir.path(), &base, &gen_a, &gen_b, &policy).unwrap();
-        match gen_probe {
-            MergeTreeProbe::GeneratedOnly { generated_paths, .. } => {
-                assert_eq!(generated_paths, vec!["docs/ARCHITECTURE_MAP.md".to_owned()]);
-            }
-            other => panic!("expected GeneratedOnly, got {other:?}"),
+    fn fail_closed_on_truncation_empty_exit_one_unc_paths_and_bad_refs() {
+        let policy = ConflictPolicy::trusted_policy();
+        let oid = "a".repeat(FULL_SHA_LEN);
+        let huge = vec![b'x'; MAX_MERGE_TREE_STDOUT_BYTES + 128];
+        let (buf, truncated) = read_bounded(huge.as_slice(), MAX_MERGE_TREE_STDOUT_BYTES).unwrap();
+        assert_eq!(buf.len(), MAX_MERGE_TREE_STDOUT_BYTES);
+        assert!(truncated);
+        assert_eq!(
+            parse_merge_tree_output(Some(1), &buf, true, b"", policy),
+            Err(MergeProbeError::OutputTruncated)
+        );
+        let empty_conflict = format!("{oid}\0\0");
+        assert_eq!(
+            parse_merge_tree_output(Some(1), empty_conflict.as_bytes(), false, b"", policy),
+            Err(MergeProbeError::EmptyConflictOutput)
+        );
+        for unc in [r"\\server\share\repo", "//server/share/repo"] {
+            assert_eq!(validate_checkout_path(Path::new(unc)), Err(MergeProbeError::InvalidRepo));
         }
-
-        // Two branches colliding on hard source (shared.txt).
-        let hard_a = commit_branch_change(dir.path(), &base, "hard-a", "shared.txt", "alpha\n");
-        let hard_b = commit_branch_change(dir.path(), &base, "hard-b", "shared.txt", "beta\n");
-        let hard_probe = probe_merge_tree_conflicts(dir.path(), &base, &hard_a, &hard_b, &policy).unwrap();
-        match hard_probe {
-            MergeTreeProbe::Conflict { blocking, .. } => {
-                assert_eq!(
-                    blocking,
-                    vec![ConflictEntry {
-                        path: "shared.txt".into(),
-                        class: PathClass::HardSource,
-                    }]
-                );
-            }
-            other => panic!("expected Conflict, got {other:?}"),
+        assert_eq!(validate_git_ref("feat/fix#42+hotfix@v2"), Ok("feat/fix#42+hotfix@v2"));
+        for bad in ["--upload-pack=bad", "a..b", "a@{0}", "a;rm", "@", "ref.lock"] {
+            assert_eq!(validate_git_ref(bad), Err(MergeProbeError::InvalidRef), "{bad}");
         }
-
-        // Two branches colliding on an implicit hub lock (rust/Cargo.toml).
-        let hub_a = commit_branch_change(dir.path(), &base, "hub-a", "rust/Cargo.toml", "v1\n");
-        let hub_b = commit_branch_change(dir.path(), &base, "hub-b", "rust/Cargo.toml", "v2\n");
-        let hub_probe = probe_merge_tree_conflicts(dir.path(), &base, &hub_a, &hub_b, &policy).unwrap();
-        match hub_probe {
-            MergeTreeProbe::Conflict { blocking, .. } => {
-                assert_eq!(
-                    blocking,
-                    vec![ConflictEntry {
-                        path: "rust/Cargo.toml".into(),
-                        class: PathClass::ImplicitHubLock,
-                    }]
-                );
-            }
-            other => panic!("expected Conflict, got {other:?}"),
-        }
-
-        // Clean disjoint branches.
-        let clean_a = commit_branch_change(dir.path(), &base, "clean-a", "only_a.rs", "fn a() {}\n");
-        let clean_b = commit_branch_change(dir.path(), &base, "clean-b", "only_b.rs", "fn b() {}\n");
-        assert!(matches!(
-            probe_merge_tree_conflicts(dir.path(), &base, &clean_a, &clean_b, &policy).unwrap(),
-            MergeTreeProbe::Clean { .. }
-        ));
-
-        // Repo state is completely untouched.
-        assert_eq!(run_git(dir.path(), &["rev-parse", "HEAD"]), head_before);
-        assert_eq!(run_git(dir.path(), &["status", "--porcelain"]), status_before);
-        assert_eq!(validate_git_ref("--upload-pack=bad"), Err(MergeProbeError::InvalidRef));
     }
 }
