@@ -648,7 +648,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (89 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (91 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -679,6 +679,8 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (89 
 | `t3-appointment.pending.json` | state_dir | LockOrLog | `http::thread_ownership` |
 | `t3-handoff-checkpoints.json` | state_dir | CanonicalJson | `t3_handoff` |
 | `t3-handoff-checkpoints.lock` | state_dir | LockOrLog | `t3_handoff` |
+| `stuck-turn-watchdog.json` | state_dir | CanonicalJson | `t3_chat::stuck_turn_watchdog::ledger` |
+| `stuck-turn-watchdog.lock` | state_dir | LockOrLog | `t3_chat::stuck_turn_watchdog::ledger` |
 | `t3-thread-links.json` | state_dir | CanonicalJson | `http::thread_ownership` |
 | `t3-history-*.json` | state_dir | CanonicalJson | `http::thread_ownership` |
 | `t3-images-*.bin` | state_dir | StagedMedia | `http::thread_ownership` |
