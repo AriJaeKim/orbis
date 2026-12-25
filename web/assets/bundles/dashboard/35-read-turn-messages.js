@@ -195,7 +195,7 @@
                     latency_ms: item.rag_latency_ms
                   };
                 }
-                acceptTrace(item, ev.type === "trace" ? Number(ev.lastEventId) : 0);
+                acceptTrace(item, ev.type === "trace" ? Number(String(ev.lastEventId).split("-").pop()) : 0);
               }
             });
             if (ev.type === "done" || payload.done === true) {
@@ -206,6 +206,10 @@
             }
           };
           es.onmessage = onTraceMsg;
+          // Replayed events after a restart or gap restart below the old cursor.
+          es.addEventListener("resnapshot_required", () => {
+            if (current() && turn.traceSource === es) traceCursor = 0;
+          });
           ["trace", "prompt_trace", "thinking", "tool_call", "tool_result", "delta", "status", "rag", "done", "error"].forEach((evName) => {
             es.addEventListener(evName, onTraceMsg);
           });

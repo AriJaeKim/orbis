@@ -84,7 +84,7 @@ function eventClient() {
   const api = ctx.fwDelegateEvents;
   const batches = [];
   const client = api.connect({ url: "/v1/events/stream", EventSource: FakeSource, onChange: changes => batches.push(changes),
-    setTimeout: (fn, ms) => timers.push({ fn, ms }) - 1, clearTimeout: id => { timers[id] = null; } });
+    random: () => 1, setTimeout: (fn, ms) => timers.push({ fn, ms }) - 1, clearTimeout: id => { timers[id] = null; } });
   const run = () => { const due = timers.splice(0); for (const t of due) t?.fn(); };
   return { api, client, sources, timers, batches, run };
 }

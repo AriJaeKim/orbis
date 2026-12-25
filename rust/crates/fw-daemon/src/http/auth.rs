@@ -666,7 +666,7 @@ mod tests {
             (pair, reader)
         };
         let (pair, mut events) = open("/v1/events/stream");
-        assert_eq!(events.by_ref().lines().take(3).count(), 3); // `open_requests` frame
+        assert_eq!(events.by_ref().lines().take(5).count(), 5); // retry + `open_requests` frames
         let (other, mut trace) = open("/v1/prompt/trace?id=live&stream=1");
         assert_eq!(post(&root, LOGOUT, "", &pair, true, now()).status, 200);
         assert_eq!(events.read(&mut [0]).unwrap(), 0);

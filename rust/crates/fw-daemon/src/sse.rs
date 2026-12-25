@@ -62,6 +62,8 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_WRITE_TI
 const SHUTDOWN_POLL_INTERVAL_MS: u64 = 250;
 /// Hard per-event serialized JSON byte cap enforced before retaining or broadcasting.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Room for the `id:`/`event:`/`data:` framing around one payload.
+const MAX_FRAME_OVERHEAD_BYTES: usize = 128;
 /// Control SSE `event:` name emitted when `Last-Event-ID` cannot be seamlessly resumed.
 pub const STREAM_RESET_EVENT: &str = "stream_reset";
 /// Recovery metadata for a missing cursor or slow reader.
@@ -200,7 +202,7 @@ enum Delivery {
     Lagged,
 }
 
-use crate::live_stream_coalescer::{DEFAULT_MAX_BYTES, EntityFamily, LiveStreamCoalescer};
+use crate::live_stream_coalescer::{EntityFamily, LiveStreamCoalescer};
 
 struct SubscriberQueue {
     queue: LiveStreamCoalescer<(), Arc<Broadcast>>,
@@ -218,7 +220,7 @@ impl SubscriberInner {
     fn new(capacity: usize) -> Self {
         Self {
             state: Mutex::new(SubscriberQueue {
-                queue: LiveStreamCoalescer::new(capacity, DEFAULT_MAX_BYTES),
+                queue: LiveStreamCoalescer::new(capacity, capacity.saturating_mul(MAX_EVENT_PAYLOAD_BYTES + MAX_FRAME_OVERHEAD_BYTES)),
                 last_reading: None,
                 closed: false,
                 lagged: false,
@@ -263,7 +265,7 @@ fn record_delta_key(state: &mut BusState, key: DeltaKey, seq: u64, capacity: usi
 
 static NEXT_EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn generate_bus_epoch() -> String {
+pub(crate) fn generate_bus_epoch() -> String {
     let seq = NEXT_EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut bytes = [0u8; 8];
     let rand_u64 = if getrandom::fill(&mut bytes).is_ok() {
@@ -448,7 +450,7 @@ impl EventBus {
             // A stale reading must never replace a fresher pending snapshot.
             let key = reading.filter(|at| q.last_reading.is_none_or(|last| *at >= last))
                 .map(|_| (EntityFamily::LocalReading, ()));
-            q.last_reading = reading;
+            q.last_reading = q.last_reading.max(reading);
             if q.queue.offer(sequenced.id, key, wire_bytes, Arc::clone(&broadcast)).is_err() {
                 // Slow consumer: free queued events immediately and trigger clean disconnect.
                 q.queue.clear_pending();

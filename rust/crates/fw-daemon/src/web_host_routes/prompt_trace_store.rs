@@ -62,12 +62,23 @@ pub(super) struct PromptTraceInner {
     seq_counter: u64,
 }
 
+/// Names one process lifetime of the buffer. Sequences restart with it.
+#[derive(Debug)]
+struct Epoch(String);
+
+impl Default for Epoch {
+    fn default() -> Self {
+        Self(crate::sse::generate_bus_epoch())
+    }
+}
+
 /// Thread-safe, bounded in-memory ring buffer of live [`PromptTraceEvent`]s keyed by `prompt_id`.
 #[derive(Debug, Default)]
 pub struct PromptTraceStore {
     inner: Mutex<PromptTraceInner>,
     changed: Condvar,
     history: history::HistoryLink,
+    epoch: Epoch,
 }
 
 impl PromptTraceStore {
@@ -371,7 +382,16 @@ impl PromptTraceStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = inner.entries.get(prompt_id) else {
+        Self::snapshot_of(inner.entries.get(prompt_id), prompt_id, after, detail)
+    }
+
+    fn snapshot_of(
+        entry: Option<&PromptTraceEntry>,
+        prompt_id: &str,
+        after: Option<usize>,
+        detail: bool,
+    ) -> PromptTraceSnapshot {
+        let Some(entry) = entry else {
             return PromptTraceSnapshot {
                 prompt_id: prompt_id.to_owned(),
                 found: false,
@@ -408,12 +428,53 @@ impl PromptTraceStore {
         }
     }
 
+    /// Where a reconnect resumes. A browser's `Last-Event-ID` is newer than the
+    /// `after` in its original URL; one from another epoch resumes from the start.
+    fn resume_point(&self, after: Option<usize>, last_event_id: Option<&str>) -> (usize, Option<&'static str>) {
+        let Some(id) = last_event_id else {
+            return (after.unwrap_or(0), None);
+        };
+        id.split_once('-')
+            .filter(|(epoch, _)| *epoch == self.epoch.0)
+            .and_then(|(_, seq)| seq.parse().ok())
+            .map_or((0, Some("epoch_mismatch")), |seq| (seq, None))
+    }
+
+    /// Events after `cursor`, plus a `resnapshot_required` frame when they cannot
+    /// all be sent (`cursor` then moves to the oldest one that can). `stale` forces
+    /// the frame. Both are read under one lock so no eviction slips between them.
+    fn read_resumed(
+        &self,
+        prompt_id: &str,
+        cursor: &mut usize,
+        resumed: bool,
+        stale: Option<&str>,
+    ) -> (Option<String>, PromptTraceSnapshot) {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = inner.entries.get(prompt_id);
+        let (oldest, current) =
+            entry.map_or((0, 0), |e| (e.base_seq, e.base_seq.saturating_add(e.events.len())));
+        let reason = match stale {
+            Some(reason) => Some(reason),
+            None if *cursor > current => Some("cursor_ahead"),
+            None if *cursor < oldest && (resumed || *cursor > 0) => Some("cursor_evicted"),
+            None => None,
+        };
+        let gap = reason.map(|reason| {
+            *cursor = oldest;
+            let data = json!({"reason": reason, "oldest_seq": oldest, "current_seq": current});
+            format!("event: resnapshot_required\ndata: {data}\n\n")
+        });
+        (gap, Self::snapshot_of(entry, prompt_id, Some(*cursor), false))
+    }
+
     /// Stream buffered and live [`PromptTraceEvent`] frames for `prompt_id` over SSE.
     pub(crate) fn serve_sse(
         &self,
         mut stream: crate::tls::HttpStream,
         prompt_id: &str,
         after: Option<usize>,
+        last_event_id: Option<String>,
         mut session: Option<crate::auth_store::StreamSession>,
         shutdown: Option<&AtomicBool>,
     ) {
@@ -435,7 +496,8 @@ impl PromptTraceStore {
         }
 
         let started = Instant::now();
-        let mut cursor = after.unwrap_or(0);
+        let resumed = after.is_some() || last_event_id.is_some();
+        let (mut cursor, mut stale) = self.resume_point(after, last_event_id.as_deref());
         let mut last_send = Instant::now();
 
         loop {
@@ -445,7 +507,12 @@ impl PromptTraceStore {
             {
                 break;
             }
-            let snap = self.read_snapshot(prompt_id, Some(cursor), false);
+            let (gap, snap) = self.read_resumed(prompt_id, &mut cursor, resumed, stale.take());
+            if let Some(frame) = gap
+                && (stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err())
+            {
+                return;
+            }
             if !snap.events.is_empty() {
                 let mut seq = snap.next_index.saturating_sub(snap.events.len());
                 for ev in &snap.events {
@@ -453,7 +520,7 @@ impl PromptTraceStore {
                     let Ok(payload) = serde_json::to_string(ev) else {
                         continue;
                     };
-                    let frame = format!("id: {seq}\nevent: trace\ndata: {payload}\n\n");
+                    let frame = format!("id: {}-{seq}\nevent: trace\ndata: {payload}\n\n", self.epoch.0);
                     if session.as_mut().is_some_and(|s| s.revoked())
                         || stream.write_all(frame.as_bytes()).is_err()
                     {
@@ -578,6 +645,47 @@ mod live_execution {
         ] {
             assert!(parse_cli_stream_line(line)[0].execution.is_none());
         }
+    }
+
+    fn streamed(store: &PromptTraceStore, after: Option<usize>, last_event_id: Option<String>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.serve_sse(server.into(), "turn", after, last_event_id, None, None));
+            let mut reply = String::new();
+            std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
+            reply
+        })
+    }
+
+    #[test]
+    fn reconnects_across_a_gap_or_restart_are_told_to_resnapshot() {
+        let store = PromptTraceStore::new();
+        let push = |kind: &str| store.push_event("turn", PromptTraceEvent::new(kind, "Run", "", "ok", 0));
+        for _ in 0..MAX_PROMPT_TRACE_EVENTS_PER_PROMPT + 1 {
+            push("status");
+        }
+        push("done");
+        let next = MAX_PROMPT_TRACE_EVENTS_PER_PROMPT + 2;
+        let epoch = store.epoch.0.clone();
+
+        let fresh = streamed(&store, None, None);
+        assert!(!fresh.contains("resnapshot_required"));
+        assert!(fresh.contains(&format!("id: {epoch}-{next}\n")));
+        let resumed = streamed(&store, None, Some(format!("{epoch}-{}", next - 1)));
+        assert!(!resumed.contains("resnapshot_required"));
+        assert_eq!(resumed.matches("event: trace").count(), 1);
+        for (after, id, reason) in [
+            (Some(1), None, "cursor_evicted"),
+            (Some(next + 1), None, "cursor_ahead"),
+            (None, Some(format!("0000-{next}")), "epoch_mismatch"),
+        ] {
+            let reply = streamed(&store, after, id);
+            assert!(reply.contains("event: resnapshot_required"), "{reason}");
+            assert!(reply.contains(&format!("\"reason\":\"{reason}\"")), "{reply}");
+        }
+        assert_ne!(PromptTraceStore::new().epoch.0, epoch);
     }
 
     #[test]
