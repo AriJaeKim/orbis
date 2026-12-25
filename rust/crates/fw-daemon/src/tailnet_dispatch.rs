@@ -394,8 +394,8 @@ fn check_config_reply(
     store: &crate::toggles::ToggleStore, sender: &str, head: &[u8], body: &[u8],
 ) -> Result<(), Failure> {
     let root = store.state_dir();
-    let require = store.load().map_err(|_| Failure::Refused)?.peer_verify_mode
-        == fw_contract::peer_identity::PeerVerifyMode::Require;
+    let mode = store.load().map_err(|_| Failure::Refused)?.peer_verify_mode;
+    let require = mode == fw_contract::peer_identity::PeerVerifyMode::Require;
     // Without an identity nothing can be verified. Skip the noise unless it is required.
     if !require && crate::peer_identity::keys::HostKeyStore::load_public_view_cached(root).is_none() {
         return Ok(());
@@ -404,7 +404,21 @@ fn check_config_reply(
     match crate::peer_identity::config::verify_reply(root, sender, head, body, now) {
         Ok(_) => Ok(()),
         Err(reason) => {
-            eprintln!("peer config reply from {sender} failed verification: {reason}");
+            let code = match reason.as_str() {
+                "this computer has no signing identity" => "peer_identity_missing",
+                "reply is unsigned" => "peer_signature_missing",
+                "reply was signed by a different computer" => "peer_sender_mismatch",
+                _ => "peer_reply_signature_invalid",
+            };
+            crate::http::peer_verify::record_external_failure(
+                root,
+                now,
+                code,
+                format!("config reply from {sender}: {reason}"),
+                "REPLY",
+                crate::peer_identity::config::TARGET,
+                mode,
+            );
             if require { Err(Failure::Refused) } else { Ok(()) }
         }
     }
@@ -537,10 +551,29 @@ mod tests {
         let store = crate::toggles::ToggleStore::new(&root);
         let head = b"HTTP/1.1 200 OK\r\n\r\n";
         let check = || check_config_reply(&store, "main.example.org", head, b"{}");
+        // Without a host identity in observe mode, unsigned replies are skipped without noise.
         assert_eq!(check(), Ok(()));
+        assert!(crate::http::peer_verify::recent_failures(&root).is_empty());
+
+        // With a host identity in observe mode, unsigned replies are allowed and recorded in recent_failures.
+        crate::peer_identity::keys::HostKeyStore::load_or_create(
+            &root, "worker.example.org", chrono::Utc::now().timestamp() as u64,
+        ).unwrap();
+        assert_eq!(check(), Ok(()));
+        let recorded = crate::http::peer_verify::recent_failures(&root);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].code, "peer_signature_missing");
+        assert_eq!(recorded[0].mode, fw_contract::peer_identity::PeerVerifyMode::Observe);
+        assert_eq!(recorded[0].method, "REPLY");
+        assert_eq!(recorded[0].path, crate::peer_identity::config::TARGET);
+
+        // In require mode, unsigned replies are refused and also recorded.
         let patch = serde_json::from_value(serde_json::json!({"peer_verify_mode":"require"})).unwrap();
         store.apply_patch(&patch, chrono::Utc::now().timestamp_millis()).unwrap();
         assert_eq!(check(), Err(Failure::Refused));
+        let recorded = crate::http::peer_verify::recent_failures(&root);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].mode, fw_contract::peer_identity::PeerVerifyMode::Require);
     }
 
     #[test]

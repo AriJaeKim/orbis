@@ -219,3 +219,238 @@ fn peer_identity_routes_are_local_owner_only() {
     assert_eq!(pin("ab".repeat(32)), (400, "invalid_public_key".into()));
     assert_eq!(pin(fw_core::peer_envelope::encode_hex(&mesh.sender.public_key())), (409, "peer_already_pinned".into()));
 }
+
+#[test]
+fn peer_sender_mismatch_rejects_peer_b_signing_on_peer_a_session() {
+    let mesh = PeerMesh::new();
+    let peer_b_root = crate::storage::tests::temp_root("fw-peer-b");
+    let peer_b = crate::peer_identity::keys::HostKeyStore::load_or_create(
+        &peer_b_root, "peer-b.example.org", epoch_secs(),
+    ).unwrap();
+    let (status, pinned) = mesh.owner_post("/v1/peers/identity/pin", json!({
+        "peer_id": "peer-b.example.org",
+        "public_key_hex": fw_core::peer_envelope::encode_hex(&peer_b.public_key()),
+    }));
+    assert_eq!(status, 200, "{pinned}");
+
+    // Configure shared project + backlog item so scope=backlog_claim can accept a real claim.
+    std::fs::write(
+        mesh.root.join("projects.json"),
+        json!([{"id": "shared", "name": "Library", "repoTag": "books"}]).to_string(),
+    ).unwrap();
+    let toggles = ToggleStore::new(&mesh.root);
+    toggles.apply_patch(
+        &serde_json::from_value(json!({"fleet_sharing": {
+            "backlog_main": "local", "shared_project_ids": ["shared"]
+        }})).unwrap(),
+        1,
+    ).unwrap();
+    let item = crate::backlog::Entry { repo: "books".into(), title: "task".into(), ..Default::default() };
+    let task_id = crate::backlog::Ledger::open(&mesh.root).unwrap().upsert(&item).unwrap();
+    let claim_body = json!({"op": "claim", "id": task_id, "request": {"host_id": "pretend", "worker_id": "w"}}).to_string();
+
+    let sign_with = |key: &crate::peer_identity::keys::HostSigningKey, method: &str, path: &str, body: &[u8]| {
+        let req = fw_core::peer_envelope::CanonicalRequest { method, path, raw_body: body };
+        let env = key.sign_request(req, RECEIVER_ID, epoch_secs(), fw_core::peer_envelope::generate_nonce().unwrap()).unwrap();
+        let mut extra = mesh.peer.clone();
+        for (name, value) in crate::peer_identity::headers::encode(&env) {
+            extra.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if method == "GET" { get(path, &extra) } else { post(path, &extra, body) }
+    };
+
+    // In Observe mode, peer B signing on peer A's session is logged as peer_sender_mismatch and allowed.
+    let snap2 = peer_snapshot(&mesh.root, 2);
+    assert_eq!(mesh.send(&sign_with(&peer_b, "POST", PEER_SYNC, &snap2)), (200, String::new()));
+    let (_, view) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers/identity", &mesh.owner));
+    assert!(view["recent_failures"].as_array().unwrap().iter().any(|f| {
+        f["code"] == "peer_sender_mismatch" && f["mode"] == "observe"
+    }), "{view}");
+
+    // In Require mode, peer B's valid Ed25519 signature on peer A's session/IP is refused on every linked-peer route.
+    mesh.set_mode("require");
+    let snap5 = peer_snapshot(&mesh.root, 5);
+    assert_eq!(mesh.send(&sign_with(&peer_b, "GET", PEER_SYNC, b"")), (403, "peer_sender_mismatch".into()));
+    assert_eq!(mesh.send(&sign_with(&peer_b, "POST", PEER_SYNC, &snap5)), (403, "peer_sender_mismatch".into()));
+    assert_eq!(mesh.send(&sign_with(&peer_b, "GET", "/v1/peers?scope=lease", b"")), (403, "peer_sender_mismatch".into()));
+    assert_eq!(mesh.send(&sign_with(&peer_b, "POST", "/v1/peers?scope=lease_handoff", b"{}")), (403, "peer_sender_mismatch".into()));
+    assert_eq!(mesh.send(&sign_with(&peer_b, "POST", "/v1/peers?scope=t3_checkpoints", b"{}")), (403, "peer_sender_mismatch".into()));
+    assert_eq!(mesh.send(&sign_with(&peer_b, "POST", "/v1/peers?scope=backlog_claim", claim_body.as_bytes())),
+        (403, "peer_sender_mismatch".into()));
+
+    // Verify peer B could not advance config_sync or claim the backlog item as peer A.
+    let (_, peers_view) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers", &mesh.owner));
+    assert_eq!(peers_view["config_sync"]["config_revision"], 2, "{peers_view}");
+    assert_eq!(mesh.send(&sign_with(&mesh.sender, "POST", PEER_SYNC, &snap5)), (200, String::new()));
+    let (status, claimed) = balance_request(
+        &mesh.server, &mesh.svc,
+        &sign_with(&mesh.sender, "POST", "/v1/peers?scope=backlog_claim", claim_body.as_bytes()),
+    );
+    assert_eq!((status, claimed["claimed_by_host"].as_str()), (200, Some(SENDER_ID)), "{claimed}");
+
+    // Ambiguous linked names at the same IP are refused even with a valid signature.
+    let (amb_root, amb_svc, _) = session_harness();
+    let amb_svc = Arc::new(amb_svc);
+    crate::auth_store::init(&amb_root, "owner", "test").unwrap();
+    let dup = serde_json::to_vec(&json!([
+        {"name": SENDER_ID, "ip": "127.0.0.1", "port": 8444, "session": null},
+        {"name": "peer-b.example.org", "ip": "127.0.0.1", "port": 8444, "session": null}
+    ])).unwrap();
+    crate::auth_store::peer_links::save(&amb_root, &dup).unwrap();
+    let amb_bal = Arc::new(crate::workload_balancer::WorkloadBalancer::new(amb_root.clone()));
+    let mut amb_server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+    amb_server.workload_balancer = Some(amb_bal);
+    amb_server.web_host.core_dir = Some(amb_root.clone());
+    amb_server.toggles = Some(ToggleStore::new(&amb_root));
+    let (st, _) = balance_request(&amb_server, &amb_svc, &post("/v1/peers/identity/host", &mesh.owner,
+        json!({"action":"init","peer_id":RECEIVER_ID}).to_string().as_bytes()));
+    assert_eq!(st, 200);
+    let (st, _) = balance_request(&amb_server, &amb_svc, &post("/v1/peers/identity/pin", &mesh.owner,
+        json!({"peer_id":SENDER_ID,"public_key_hex":fw_core::peer_envelope::encode_hex(&mesh.sender.public_key())}).to_string().as_bytes()));
+    assert_eq!(st, 200);
+    let (st, _) = balance_request(&amb_server, &amb_svc, &json_request("PATCH", "/v1/toggles", &mesh.owner,
+        br#"{"peer_verify_mode":"require"}"#));
+    assert_eq!(st, 200);
+    let (_, amb_login) = balance_request(&amb_server, &amb_svc, &post("/v1/auth/login", "",
+        br#"{"username":"owner","password":"test","scope":"peer"}"#));
+    let amb_peer = auth(&format!("Peer {}", amb_login["peer_session"].as_str().unwrap()));
+    let env = mesh.envelope("GET", PEER_SYNC, b"", RECEIVER_ID, epoch_secs());
+    let mut extra = amb_peer;
+    for (name, value) in crate::peer_identity::headers::encode(&env) {
+        extra.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let (status, _, body) = peer_wire(&amb_server, &amb_svc, &get(PEER_SYNC, &extra));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!((status, body["error"]["code"].as_str()), (403, Some("unlinked_peer")), "{body}");
+}
+
+#[test]
+fn peer_require_closes_remote_and_forwarded_bearer_bypass() {
+    let mut mesh = PeerMesh::new();
+    mesh.server.web_host.web_ui_index_path = Some(mesh.root.join("index.html"));
+    mesh.set_mode("require");
+
+    // (a) Direct loopback Bearer is allowed without signature in Require mode (socket + route_pipeline).
+    let local_req = get("/v1/status", &mesh.owner);
+    assert_eq!(mesh.send(&local_req), (200, String::new()));
+    let toggles = ToggleStore::new(&mesh.root);
+    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let pipe = |raw: &[u8]| route_full(
+        raw, &snap,
+        RouteServices { toggles: Some(&toggles), web_host: Some(&mesh.server.web_host), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), Utc::now(),
+    );
+    assert_eq!(pipe(&local_req).status, 200);
+
+    // (b) Direct non-loopback Bearer without signature is rejected with 403 peer_signature_missing.
+    let serve_direct = |peer_addr: &str, raw: Vec<u8>| -> (u16, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (server_sock, _) = listener.accept().unwrap();
+        let slot = try_acquire_slot(&mesh.server.active_connections, 16).unwrap();
+        mesh.server.serve_request(
+            dispatch_pool::Request {
+                stream: crate::tls::HttpStream::from(server_sock),
+                peer: peer_addr.parse().unwrap(),
+                secure: false,
+                raw,
+                conn_slot: slot,
+            },
+            &snap, Some(&mesh.svc), None, None, None,
+        );
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        let split = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let status: u16 = std::str::from_utf8(&wire[9..12]).unwrap().parse().unwrap();
+        let body: Value = serde_json::from_slice(&wire[split..]).unwrap();
+        (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
+    };
+    assert_eq!(
+        serve_direct("100.64.0.9:54321", local_req.clone()),
+        (403, "peer_signature_missing".into())
+    );
+    // Signed direct non-loopback Bearer succeeds in Require mode.
+    let env = mesh.envelope("GET", "/v1/status", b"", RECEIVER_ID, epoch_secs());
+    let mut signed_bearer = mesh.owner.clone();
+    for (name, value) in crate::peer_identity::headers::encode(&env) {
+        signed_bearer.push_str(&format!("{name}: {value}\r\n"));
+    }
+    assert_eq!(serve_direct("100.64.0.9:54321", get("/v1/status", &signed_bearer)), (200, String::new()));
+
+    // (c) Tailscale-forwarded Bearer without signature is rejected on both socket and route_pipeline paths.
+    for hdr in ["X-Forwarded-For: 100.64.0.9\r\n", "Tailscale-User-Login: peer@example.org\r\n"] {
+        let forwarded = get("/v1/status", &format!("{}{hdr}", mesh.owner));
+        assert_eq!(mesh.send(&forwarded), (403, "peer_signature_missing".into()), "{hdr}");
+        let res = pipe(&forwarded);
+        let parsed: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!((res.status, parsed["error"]["code"].as_str()), (403, Some("peer_signature_missing")), "{hdr}");
+    }
+
+    // Browser cookie session (no Bearer) still works without signature in Require mode.
+    let (st, head, _) = peer_wire(&mesh.server, &mesh.svc, &post(
+        "/v1/auth/login", "", br#"{"username":"owner","password":"test"}"#,
+    ));
+    assert_eq!(st, 200);
+    let head_str = std::str::from_utf8(&head).unwrap();
+    let cookie_pair = head_str.lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .unwrap()
+        .split_once(';').unwrap().0;
+    let cookie_req = get("/v1/status", &format!("Cookie: {cookie_pair}\r\nTailscale-User-Login: owner@example.org\r\n"));
+    assert_eq!(mesh.send(&cookie_req), (200, String::new()));
+
+    // In Observe mode, Tailscale-forwarded Bearer is allowed and recorded as peer_signature_missing.
+    mesh.set_mode("observe");
+    let forwarded = get("/v1/status", &format!("{}Tailscale-User-Login: peer@example.org\r\n", mesh.owner));
+    assert_eq!(mesh.send(&forwarded), (200, String::new()));
+    let (_, view) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers/identity", &mesh.owner));
+    assert!(view["recent_failures"].as_array().unwrap().iter().any(|f| {
+        f["code"] == "peer_signature_missing" && f["mode"] == "observe" && f["path"] == "/v1/status"
+    }), "{view}");
+}
+
+#[test]
+fn peer_guard_runs_before_estop_and_skips_recording_on_auth_exempt_routes() {
+    let mesh = PeerMesh::new();
+    let toggles = ToggleStore::new(&mesh.root);
+    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let pipe = |raw: &[u8]| route_full(
+        raw, &snap,
+        RouteServices { toggles: Some(&toggles), web_host: Some(&mesh.server.web_host), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), Utc::now(),
+    );
+    // Record one real authenticated failure first.
+    assert_eq!(mesh.send(&get(PEER_SYNC, &mesh.peer)), (200, String::new()));
+    let spam = get("/v1/health", "X-Orbis-Peer-Sender: spam.example.org\r\n");
+    for _ in 0..40 {
+        assert_eq!(pipe(&spam).status, 200);
+    }
+    mesh.set_mode("require");
+    for _ in 0..40 {
+        let res = pipe(&spam);
+        let body: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!((res.status, body["error"]["code"].as_str()), (403, Some("peer_signature_malformed")));
+    }
+    let (_, view) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers/identity", &mesh.owner));
+    let failures = view["recent_failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "auth-exempt /v1/health must not flush recent_failures: {view}");
+    assert_eq!(failures[0]["path"], PEER_SYNC);
+
+    // Activate estop: socket path must run peer_verify::guard before estop_response (matching route_pipeline).
+    let (st, estop) = mesh.owner_post("/v1/estop", json!({"reason": "test"}));
+    assert_eq!(st, 200, "{estop}");
+    let local = post(
+        "/v1/dispatch/evaluate",
+        &mesh.owner,
+        br#"{"task_kind":"implementation","risk_level":"medium"}"#,
+    );
+    assert_eq!(mesh.send(&local), (503, crate::estop::BLOCKED.into()));
+    let forwarded = post(
+        "/v1/dispatch/evaluate",
+        &format!("{}Tailscale-User-Login: peer@example.org\r\n", mesh.owner),
+        br#"{"task_kind":"implementation","risk_level":"medium"}"#,
+    );
+    assert_eq!(mesh.send(&forwarded), (403, "peer_signature_missing".into()));
+}

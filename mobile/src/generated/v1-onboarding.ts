@@ -268,6 +268,14 @@ export type Unrepairable = {
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
   return {
+    async postAuthInit<T>(request: Request<"POST", typeof V1_ROUTES.postAuthInit, T>) {
+      return request("POST", V1_ROUTES.postAuthInit); },
+    async postAuthLogin<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogin, T>) {
+      return request("POST", V1_ROUTES.postAuthLogin); },
+    async postAuthLogout<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogout, T>) {
+      return request("POST", V1_ROUTES.postAuthLogout); },
+    async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
+      return request("GET", V1_ROUTES.getAuthStatus); },
     async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
       return request("GET", V1_ROUTES.getDoctor); },
     async deleteEstop<T>(request: Request<"DELETE", typeof V1_ROUTES.deleteEstop, T>) {
@@ -292,6 +300,16 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postPairingDisconnect); },
     async getPairingSessions<T>(request: Request<"GET", typeof V1_ROUTES.getPairingSessions, T>) {
       return request("GET", V1_ROUTES.getPairingSessions); },
+    async getPeersIdentity<T>(request: Request<"GET", typeof V1_ROUTES.getPeersIdentity, T>) {
+      return request("GET", V1_ROUTES.getPeersIdentity); },
+    async postPeersIdentityHost<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityHost, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityHost); },
+    async postPeersIdentityPin<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityPin, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityPin); },
+    async postPeersIdentityRevoke<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityRevoke, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityRevoke); },
+    async postPeersIdentityRotate<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityRotate, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityRotate); },
     async postTokenEfficiencyApply<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyApply, T>) {
       return request("POST", V1_ROUTES.postTokenEfficiencyApply); },
     async postTokenEfficiencyRollback<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyRollback, T>) {

@@ -62,6 +62,8 @@ pub(super) fn route_full(
         .web_host
         .and_then(|cfg| cfg.ui_dir.as_ref())
         .is_some();
+    let remote_or_forwarded = source != "loopback"
+        || auth::has_forwarded_or_tailscale_header(&raw[..head.body_start.min(raw.len())]);
     let mut verified = None;
     let mut response = match preflight_head(
         &head,
@@ -79,7 +81,8 @@ pub(super) fn route_full(
             {
                 error(400, "malformed_request")
             } else if let Err(response) =
-                peer_verify::guard(services.toggles, &head, raw).map(|peer| verified = peer)
+                peer_verify::guard(services.toggles, res, &head, raw, remote_or_forwarded)
+                    .map(|peer| verified = peer)
             {
                 response
             } else if let Some(response) = res.estop_response(
@@ -145,6 +148,7 @@ pub(super) fn route_full(
                     services.host_memory,
                     services.resource_telemetry,
                     services.workload_balancer,
+                    verified.as_ref(),
                 )
             }
         }

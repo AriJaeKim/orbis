@@ -134,12 +134,15 @@ The CLI calls the same routes: `fleet-watch ops peer-identity`, and `peer-host`,
    `PATCH /v1/toggles` with `{"peer_verify_mode":"require"}` on each computer.
 
 `observe` (default) serves a request that fails the check and records why. `require` refuses it with
-HTTP 403 and an `error.code` such as `peer_signature_missing`, `peer_request_replayed` or
-`peer_key_revoked`. Private keys stay on the computer that made them.
+HTTP 403 and an `error.code` such as `peer_signature_missing`, `peer_sender_mismatch`,
+`peer_request_replayed` or `peer_key_revoked`. Private keys stay on the computer that made them.
 
-The check covers peer sessions and requests with `x-orbis-peer-*` headers. A peer that uses a
-configured delegation bearer token and sends no signature looks like a local API client and is not
-refused.
+The check covers peer sessions, non-loopback or forwarded/Tailscale requests carrying an
+`Authorization: Bearer` header, and any request with `x-orbis-peer-*` headers. Local loopback
+bearer clients and browser cookie sessions remain unsigned. On linked-peer scoped routes
+(`config_sync`, `lease`, `lease_handoff`, `t3_checkpoints`, `backlog_claim`), the verified signer's
+`peer_id` must match the unique linked computer name for that peer's address, or the request fails
+with `peer_sender_mismatch`.
 
 To replace a key: `stage` it on its computer, give the new public key to the other computer with
 `POST /v1/peers/identity/rotate`, then `activate`. The old key keeps working for 900 seconds unless

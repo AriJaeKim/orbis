@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Resources reachable without API bearer, browser cookie, or peer authentication.
+pub(super) fn is_auth_exempt(res: Resource<'_>) -> bool {
+    matches!(
+        res,
+        Resource::Health
+            | Resource::WebUiIndex
+            | Resource::WebUiSpaFallback
+            | Resource::WebUiAsset(_)
+            | Resource::WebUiVendorThree(_)
+            | Resource::ApkDownload
+            | Resource::ApkDownloadNamed(_)
+            | Resource::ApkManifest
+            | Resource::Healthz
+    )
+}
+
 /// Validates route existence, Bearer/cookie authentication, allowed HTTP method, and
 /// route-specific body size cap from the parsed headers BEFORE reading any POST
 /// body bytes from the socket.

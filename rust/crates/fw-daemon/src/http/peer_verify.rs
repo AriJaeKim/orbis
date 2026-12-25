@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Signature check for peer traffic: peer sessions and any request that carries
-//! `x-orbis-peer-*` headers. Local API and browser requests are not peer traffic.
+//! Signature check for peer traffic: peer sessions, non-loopback or forwarded/Tailscale
+//! `Authorization: Bearer` requests, and any request that carries `x-orbis-peer-*` headers.
+//! Direct loopback API bearer clients and browser cookie sessions are not peer traffic.
 
 use super::*;
 use crate::peer_identity::{
@@ -20,20 +21,20 @@ const RECENT_FAILURES: usize = 32;
 /// Longest request target kept with a recorded failure.
 const RECORDED_PATH_CHARS: usize = 128;
 
-#[derive(Clone, serde::Serialize)]
-pub(super) struct Failure {
-    at_secs: u64,
-    code: &'static str,
-    reason: String,
-    method: String,
-    path: String,
-    mode: PeerVerifyMode,
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct Failure {
+    pub(crate) at_secs: u64,
+    pub(crate) code: &'static str,
+    pub(crate) reason: String,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) mode: PeerVerifyMode,
 }
 
 static RECENT: Mutex<VecDeque<(PathBuf, Failure)>> = Mutex::new(VecDeque::new());
 
 /// Failures recorded for this state directory since the daemon started.
-pub(super) fn recent_failures(root: &Path) -> Vec<Failure> {
+pub(crate) fn recent_failures(root: &Path) -> Vec<Failure> {
     RECENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -43,12 +44,43 @@ pub(super) fn recent_failures(root: &Path) -> Vec<Failure> {
         .collect()
 }
 
+/// Record a peer verification failure from outside the HTTP guard (such as a config reply).
+pub(crate) fn record_external_failure(
+    root: &Path,
+    at_secs: u64,
+    code: &'static str,
+    reason: String,
+    method: &str,
+    path: &str,
+    mode: PeerVerifyMode,
+) {
+    record(
+        root,
+        Failure {
+            at_secs,
+            code,
+            reason,
+            method: method.to_owned(),
+            path: path.chars().take(RECORDED_PATH_CHARS).collect(),
+            mode,
+        },
+    );
+}
+
+fn has_bearer_auth(head: &Head<'_>) -> bool {
+    head.authorization
+        .and_then(|value| value.split_whitespace().next())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+}
+
 /// Call once per request, after authentication and after the whole body is read.
 /// A second call would report the nonce as replayed.
 pub(super) fn guard(
     toggles: Option<&ToggleStore>,
+    res: Resource<'_>,
     head: &Head<'_>,
     raw: &[u8],
+    remote_or_forwarded: bool,
 ) -> Result<Option<VerifiedPeerRequest>, Response> {
     let Some(store) = toggles else {
         return Ok(None);
@@ -56,7 +88,8 @@ pub(super) fn guard(
     let head_bytes = &raw[..head.body_start.min(raw.len())];
     let target = request_target(head_bytes).unwrap_or(head.path);
     let envelope = headers::parse(head_bytes, head.method, target);
-    if matches!(envelope, Ok(None)) && auth::peer_id(head).is_none() {
+    let bearer_peer = remote_or_forwarded && has_bearer_auth(head);
+    if matches!(envelope, Ok(None)) && auth::peer_id(head).is_none() && !bearer_peer {
         return Ok(None);
     }
     let root = store.state_dir();
@@ -95,23 +128,73 @@ pub(super) fn guard(
     let mode = store
         .load()
         .map_or(PeerVerifyMode::Require, |state| state.peer_verify_mode);
-    record(
-        root,
-        Failure {
-            at_secs: now,
-            code,
-            reason: reason.clone(),
-            method: head.method.to_owned(),
-            path: target.chars().take(RECORDED_PATH_CHARS).collect(),
-            mode,
-        },
-    );
+    if !preflight::is_auth_exempt(res) {
+        record(
+            root,
+            Failure {
+                at_secs: now,
+                code,
+                reason: reason.clone(),
+                method: head.method.to_owned(),
+                path: target.chars().take(RECORDED_PATH_CHARS).collect(),
+                mode,
+            },
+        );
+    }
     if mode == PeerVerifyMode::Observe {
         return Ok(None);
     }
     Err(json_response(
         403,
         &json!({"schema_version":SCHEMA_VERSION,"error":{"code":code,"message":reason}}),
+    ))
+}
+
+/// Enforce that a verified Ed25519 signer matches the resolved linked peer name.
+pub(super) fn check_sender(
+    toggles: Option<&ToggleStore>,
+    verified: Option<&VerifiedPeerRequest>,
+    expected_peer: &str,
+    head: &Head<'_>,
+) -> Result<(), Response> {
+    let Some(peer) = verified else {
+        return Ok(());
+    };
+    if peer.sender_peer_id.eq_ignore_ascii_case(expected_peer) {
+        return Ok(());
+    }
+    let Some(store) = toggles else {
+        return Ok(());
+    };
+    let mode = store
+        .load()
+        .map_or(PeerVerifyMode::Require, |state| state.peer_verify_mode);
+    let now = Utc::now().timestamp().max(0) as u64;
+    let path = match head.query {
+        Some(query) => format!("{}?{query}", head.path),
+        None => head.path.to_owned(),
+    };
+    let reason = format!(
+        "signed by {} but linked peer is {expected_peer}",
+        peer.sender_peer_id
+    );
+    record(
+        store.state_dir(),
+        Failure {
+            at_secs: now,
+            code: "peer_sender_mismatch",
+            reason: reason.clone(),
+            method: head.method.to_owned(),
+            path: path.chars().take(RECORDED_PATH_CHARS).collect(),
+            mode,
+        },
+    );
+    if mode == PeerVerifyMode::Observe {
+        return Ok(());
+    }
+    Err(json_response(
+        403,
+        &json!({"schema_version":SCHEMA_VERSION,"error":{"code":"peer_sender_mismatch","message":reason}}),
     ))
 }
 
@@ -122,6 +205,7 @@ pub(super) fn refuses_stream(
     res: Resource<'_>,
     head: &Head<'_>,
     raw: &[u8],
+    remote_or_forwarded: bool,
     stream: &mut crate::tls::HttpStream,
 ) -> bool {
     let streaming = head.method == "GET"
@@ -136,7 +220,7 @@ pub(super) fn refuses_stream(
     if !streaming {
         return false;
     }
-    match guard(toggles, head, raw) {
+    match guard(toggles, res, head, raw, remote_or_forwarded) {
         Ok(_) => false,
         Err(response) => {
             reject_from_head(stream, &response);

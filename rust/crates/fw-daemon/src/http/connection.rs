@@ -120,7 +120,9 @@ impl LoopbackServer {
                 self.web_host.ui_dir.is_some(),
             ) {
                 Ok(res) => {
-                    if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, &mut stream) { return; }
+                    let remote = !peer.ip().is_loopback()
+                        || auth::has_forwarded_or_tailscale_header(&raw[..head.body_start]);
+                    if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, remote, &mut stream) { return; }
                     if res == Resource::HarnessPrompt
                         && (self.harness.is_none() || self.token.is_none())
                     {
@@ -266,26 +268,26 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
-            let estop_store = self.estop_store(sessions);
-            if let Some(mut response) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
-                encode_api_json(&head, &mut response);
-                if is_head {
-                    response.body.clear();
+            let remote = !peer.ip().is_loopback()
+                || auth::has_forwarded_or_tailscale_header(&raw[..head.body_start]);
+            let verified = match peer_verify::guard(self.toggles.as_ref(), res, &head, &raw, remote) {
+                Ok(verified) => verified,
+                Err(mut r) => {
+                    encode_api_json(&head, &mut r);
+                    if is_head { r.body.clear(); }
+                    return write_response(&mut stream, r);
                 }
-                write_response(&mut stream, response);
-                return;
+            };
+            let estop_store = self.estop_store(sessions);
+            if let Some(mut r) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
+                encode_api_json(&head, &mut r);
+                if is_head { r.body.clear(); }
+                return write_response(&mut stream, r);
             }
             match self.admit(&res, &head) {
                 Ok(permit) => conn_slot.1 = permit,
-                Err(response) => {
-                    write_response(&mut stream, response);
-                    return;
-                }
-            }
-            let verified = match peer_verify::guard(self.toggles.as_ref(), &head, &raw) {
-                Ok(verified) => verified,
                 Err(response) => return write_response(&mut stream, response),
-            };
+            }
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -782,7 +784,7 @@ impl LoopbackServer {
                     Utc::now(),
                     host_memory,
                     self.resource_telemetry.as_deref(),
-                    self.workload_balancer.as_deref(),
+                    self.workload_balancer.as_deref(), verified.as_ref(),
                 )
             };
             drop(removal);

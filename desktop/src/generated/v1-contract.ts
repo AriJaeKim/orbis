@@ -182,6 +182,7 @@ export type HealthResponse = {
   service: string;
   version: string;
 };
+export type PeerVerifyMode = "observe" | "require";
 export type ReadyResponse = {
   max_snapshot_age_s: number;
   ready: boolean;
@@ -236,6 +237,7 @@ export type TogglePatch = {
   oss_reuse_check?: boolean;
   oss_reuse_licenses?: Array<string>;
   pace_goal?: unknown;
+  peer_verify_mode?: PeerVerifyMode | null;
   pq_tls?: TlsMode;
   prefer_local_colab_mesh_delegates?: boolean | null;
   provider_granularity?: Record<string, Record<string, unknown> | null>;

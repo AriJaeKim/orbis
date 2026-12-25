@@ -47,6 +47,7 @@ pub(super) fn respond_preflighted(
     host_memory: Option<MemorySnapshot>,
     resource_telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     workload_balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
+    verified_peer: Option<&crate::peer_identity::VerifiedPeerRequest>,
 ) -> Response {
     // The startup snapshot predates Settings edits. Overlay only the public API
     // profiles here so an explicit billing choice is never added to Auto routing.
@@ -584,7 +585,7 @@ pub(super) fn respond_preflighted(
         return peer_identity_routes::respond(head, toggles, now);
     }
     if res == Resource::Peers {
-        return peers::respond(head, token, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, now);
+        return peers::respond(head, token, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, verified_peer, now);
     }
     if matches!(res, Resource::DelegationBalance | Resource::DelegationBalancePolicy) {
         return crate::workload_balancer::respond(

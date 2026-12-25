@@ -26,7 +26,7 @@ mod token_efficiency;
 mod auth;
 mod peers;
 mod peer_identity_routes;
-mod peer_verify;
+pub(crate) mod peer_verify;
 mod peer_source;
 mod authority;
 mod delegate_schema;
