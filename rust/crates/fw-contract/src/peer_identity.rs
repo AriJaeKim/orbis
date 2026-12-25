@@ -46,6 +46,44 @@ pub const PUBLIC_KEY_HEX_BYTES: usize = 64;
 /// Exact byte length of a hex-encoded 64-byte Ed25519 signature.
 pub const SIGNATURE_HEX_BYTES: usize = 128;
 
+/// How this computer treats peer requests that fail signature verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerVerifyMode {
+    /// Log the failure and serve the request.
+    #[default]
+    Observe,
+    /// Reject the request with 403.
+    Require,
+}
+
+impl PeerVerifyMode {
+    /// The default is omitted from saved settings, so older daemons still read them.
+    pub fn is_observe(&self) -> bool {
+        *self == Self::Observe
+    }
+}
+
+/// A change to this computer's signing key. `peer_id` is only used by `init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKeyAction {
+    Init,
+    Stage,
+    Activate,
+    Discard,
+    Rotate,
+}
+
+/// Request payload for `POST /v1/peers/identity/host`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostKeyRequest {
+    pub action: HostKeyAction,
+    /// This computer's private DNS name, as linked computers address it.
+    pub peer_id: Option<String>,
+}
+
 /// Lifecycle state of a pinned peer public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

@@ -126,6 +126,11 @@ export const V1_ROUTES = Object.freeze({
   getPairingSessions: "/v1/pairing/sessions",
   getPeers: "/v1/peers",
   postPeers: "/v1/peers",
+  getPeersIdentity: "/v1/peers/identity",
+  postPeersIdentityHost: "/v1/peers/identity/host",
+  postPeersIdentityPin: "/v1/peers/identity/pin",
+  postPeersIdentityRevoke: "/v1/peers/identity/revoke",
+  postPeersIdentityRotate: "/v1/peers/identity/rotate",
   postPeersPairingCode: "/v1/peers/pairing-code",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -267,14 +272,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postApprovalsIdDecide, id)); },
   async postAttachments<T>(request: Request<"POST", typeof V1_ROUTES.postAttachments, T>) {
     return request("POST", V1_ROUTES.postAttachments); },
-  async postAuthInit<T>(request: Request<"POST", typeof V1_ROUTES.postAuthInit, T>) {
-    return request("POST", V1_ROUTES.postAuthInit); },
-  async postAuthLogin<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogin, T>) {
-    return request("POST", V1_ROUTES.postAuthLogin); },
-  async postAuthLogout<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogout, T>) {
-    return request("POST", V1_ROUTES.postAuthLogout); },
-  async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
-    return request("GET", V1_ROUTES.getAuthStatus); },
   async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
     return request("GET", V1_ROUTES.getBacklog); },
   async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {

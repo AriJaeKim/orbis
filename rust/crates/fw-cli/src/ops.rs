@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::harness::{credentials, parse_endpoint, render, request, Failure};
+use crate::harness::{credentials, exchange, parse_endpoint, render, request, Failure};
 use crate::{
     default_skill_dir, has_json_flag, invalid_args, json_strict, ok_out, take_value, CliOutput,
 };
@@ -43,6 +43,11 @@ Actions:
   traces-clear         DELETE /v1/traces (every stored trace)
   traces-policy        GET  /v1/traces/policy
   traces-policy-set    PUT  /v1/traces/policy (--body JSON)
+  peer-identity        GET  /v1/peers/identity (public keys, mode, recent refusals)
+  peer-host            POST /v1/peers/identity/host (--body JSON)
+  peer-pin             POST /v1/peers/identity/pin (--body JSON)
+  peer-rotate          POST /v1/peers/identity/rotate (--body JSON)
+  peer-revoke          POST /v1/peers/identity/revoke (--body JSON)
 
 Options:
   --id ID              Resource identifier (thread or numeric trace ID, as listed above)
@@ -50,6 +55,18 @@ Options:
   --skill-dir DIR      Fleet Watch data directory
   --endpoint URL       Loopback daemon URL override
   --json               Emit pretty-printed JSON";
+
+/// Signed peer setup. A refused change prints the daemon's reason code.
+fn peer_route(action: &str) -> Option<(&'static str, &'static str)> {
+    Some(match action {
+        "peer-identity" => ("GET", "/v1/peers/identity"),
+        "peer-host" => ("POST", "/v1/peers/identity/host"),
+        "peer-pin" => ("POST", "/v1/peers/identity/pin"),
+        "peer-rotate" => ("POST", "/v1/peers/identity/rotate"),
+        "peer-revoke" => ("POST", "/v1/peers/identity/revoke"),
+        _ => return None,
+    })
+}
 
 pub(crate) fn daemon_request(
     method: &str,
@@ -162,6 +179,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         | "local-llm-start"
         | "local-llm-stop"
         | "local-llm-config" => None,
+        other if peer_route(other).is_some() => None,
         _ => return invalid_args(&format!("unknown ops action '{action}'"), as_json),
     };
 
@@ -172,6 +190,14 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         Ok(creds) => creds,
         Err(err) => return err.output(as_json),
     };
+
+    if let Some((method, route)) = peer_route(action) {
+        return match exchange(port, &token, method, route, &body, timeout, true) {
+            Ok((200, value)) => ok_out(render(&value)),
+            Ok((status, value)) => crate::backlog::refusal(status, value, as_json),
+            Err(failure) => failure.output(as_json),
+        };
+    }
 
     let result = match action {
         "cutover-readiness" => daemon_request("GET", "/v1/cutover/readiness", port, &token, "", timeout),
@@ -265,5 +291,57 @@ mod tests {
 
         let bad_json = run(&["dispatch-evaluate".into(), "--body".into(), "{bad".into()]);
         assert_eq!(bad_json.exit_code, crate::EXIT_INVALID_ARGS);
+    }
+
+    #[test]
+    fn peer_actions_send_their_route_and_keep_the_refusal_reason() {
+        use std::io::{Read, Write};
+        for action in ["peer-identity", "peer-host", "peer-pin", "peer-rotate", "peer-revoke"] {
+            let (method, route) = peer_route(action).expect("peer action");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("address").port();
+            let dir = std::env::temp_dir().join(format!("fw-cli-{action}-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("daemon")).expect("state dir");
+            let record = format!(
+                r#"{{"http_port":{port},"token":"{}"}}"#,
+                "a".repeat(64)
+            );
+            std::fs::write(dir.join("daemon/local-api.json"), record).expect("record");
+            let server = std::thread::spawn(move || {
+                // A client that never connects must fail the test, not hang it.
+                listener.set_nonblocking(true).expect("nonblocking");
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(cause) => assert!(std::time::Instant::now() < deadline, "no request: {cause}"),
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                stream.set_nonblocking(false).expect("blocking");
+                stream.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+                let mut received = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !received.ends_with(b"{}") && !received.ends_with(b"close\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("read");
+                    assert!(read > 0, "request ended early");
+                    received.extend_from_slice(&chunk[..read]);
+                }
+                let body = r#"{"schema_version":1,"error":{"code":"peer_already_pinned"}}"#;
+                write!(stream, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .expect("reply");
+                String::from_utf8(received).expect("request")
+            });
+            let mut args = vec![action.to_owned(), "--skill-dir".into(), dir.display().to_string()];
+            if method == "POST" {
+                args.extend(["--body".into(), "{}".into()]);
+            }
+            let out = run(&args);
+            let request = server.join().expect("server");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(request.starts_with(&format!("{method} {route} HTTP/1.1")), "{request}");
+            assert_eq!(out.exit_code, crate::EXIT_ERROR);
+            assert!(out.stderr.contains("peer_already_pinned"), "{}", out.stderr);
+        }
     }
 }

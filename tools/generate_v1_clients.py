@@ -452,7 +452,7 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
                     ("/v1/messages", "/v1/pack", "/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
+        elif (path.startswith(("/v1/auth/", "/v1/peers/identity", "/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/doctor", "/v1/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
         # Desktop calls the list, bookmark and release routes, so they stay in v1-client.ts for the caller scan.

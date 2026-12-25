@@ -1,4 +1,5 @@
 use super::*;
+use fw_contract::peer_identity::PeerVerifyMode;
 use fw_core::slot_refill::{MAX_ENGINE_COUNT, SlotRefill};
 
 #[path = "preferences.rs"]
@@ -309,6 +310,9 @@ pub struct ToggleState {
     pub maximize_usage: Option<MaximizeUsageSettings>,
     #[serde(default)]
     pub prefer_local_colab_mesh_delegates: bool,
+    /// Signed peer request enforcement. Local to this computer, never synced.
+    #[serde(default, skip_serializing_if = "PeerVerifyMode::is_observe")]
+    pub peer_verify_mode: PeerVerifyMode,
     #[serde(default = "default_rules")]
     pub auto_routing_rules: Vec<AutoRoutingRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +359,7 @@ impl Default for ToggleState {
             burn_mode_models: BTreeMap::new(),
             maximize_usage: None,
             prefer_local_colab_mesh_delegates: false,
+            peer_verify_mode: PeerVerifyMode::Observe,
             auto_routing_rules: default_rules(),
             default_schedule_provider: None,
             default_schedule_model: None,
@@ -570,6 +575,8 @@ pub struct TogglePatch {
     pub auto_routing_rules: Option<Vec<AutoRoutingRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer_local_colab_mesh_delegates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_verify_mode: Option<PeerVerifyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_schedule_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

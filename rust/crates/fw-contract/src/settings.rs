@@ -263,6 +263,8 @@ pub struct TogglePatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_local_colab_mesh_delegates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_verify_mode: Option<crate::peer_identity::PeerVerifyMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_schedule_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_schedule_model: Option<String>,

@@ -46,14 +46,11 @@ impl LoopbackServer {
             let until = Instant::now() + body_read_deadline(length);
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let caller = pairing_routes::Caller {
-                    root,
-                    source: &source,
-                    now: Utc::now().timestamp().max(0) as u64,
-                    tls: secure,
-                    token: self.token.as_ref(),
-                    cookie_ui: self.web_host.has_web_ui(),
+                    root, source: &source, now: Utc::now().timestamp().max(0) as u64,
+                    tls: secure, token: self.token.as_ref(), cookie_ui: self.web_host.has_web_ui(),
                 };
-                write_response(&mut stream, pairing_routes::respond(&raw, &caller));
+                let resp = peer_verify::respond_pairing(self.toggles.as_ref(), &raw, peer.ip().is_loopback(), &caller);
+                write_response(&mut stream, resp);
             }
             return;
         }
@@ -120,6 +117,8 @@ impl LoopbackServer {
                 self.web_host.ui_dir.is_some(),
             ) {
                 Ok(res) => {
+                    let remote = peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), &head, &raw);
+                    if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, remote, request_token, &mut stream) { return; }
                     if res == Resource::HarnessPrompt
                         && (self.harness.is_none() || self.token.is_none())
                     {
@@ -226,9 +225,7 @@ impl LoopbackServer {
                     }
                     let need = if method_carries_body(head.method) {
                         head.content_length.map(|n| n as usize)
-                    } else {
-                        None
-                    };
+                    } else { None };
                     (need, head.body_start, head.method == "HEAD")
                 }
                 Err(rejection) => {
@@ -267,21 +264,24 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
-            let estop_store = self.estop_store(sessions);
-            if let Some(mut response) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
-                encode_api_json(&head, &mut response);
-                if is_head {
-                    response.body.clear();
+            let remote = peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), &head, &raw);
+            let verified = match peer_verify::guard(self.toggles.as_ref(), Some(res), &head, &raw, remote, request_token) {
+                Ok(verified) => verified,
+                Err(mut r) => {
+                    encode_api_json(&head, &mut r);
+                    if is_head { r.body.clear(); }
+                    return write_response(&mut stream, r);
                 }
-                write_response(&mut stream, response);
-                return;
+            };
+            let estop_store = self.estop_store(sessions);
+            if let Some(mut r) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
+                encode_api_json(&head, &mut r);
+                if is_head { r.body.clear(); }
+                return write_response(&mut stream, r);
             }
             match self.admit(&res, &head) {
                 Ok(permit) => conn_slot.1 = permit,
-                Err(response) => {
-                    write_response(&mut stream, response);
-                    return;
-                }
+                Err(response) => return write_response(&mut stream, response),
             }
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
@@ -712,9 +712,7 @@ impl LoopbackServer {
                         return;
                     }
                 }
-            } else {
-                None
-            };
+            } else { None };
             let mut response = if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
                 rw_options_response(res, &head, self.rw_options.as_ref(), self.toggles.as_ref())
             } else if matches!(
@@ -781,11 +779,12 @@ impl LoopbackServer {
                     Utc::now(),
                     host_memory,
                     self.resource_telemetry.as_deref(),
-                    self.workload_balancer.as_deref(),
+                    self.workload_balancer.as_deref(), verified.as_ref(),
                 )
             };
             drop(removal);
             encode_api_json(&head, &mut response);
+            peer_verify::seal_reply(self.toggles.as_ref(), verified.as_ref(), &head, &mut response);
             if is_head {
                 response.body.clear();
             } else if matches!(head.method, "POST" | "PUT" | "PATCH" | "DELETE")

@@ -5,6 +5,8 @@
 //! overlap and immediate revocation (`trust`), and persistent restart-safe replay
 //! protection (`replay`) into a single verification entry point.
 
+pub mod config;
+pub(crate) mod headers;
 pub mod keys;
 pub mod replay;
 pub mod trust;

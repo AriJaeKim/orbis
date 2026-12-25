@@ -107,6 +107,7 @@ pub(super) fn representation_for(
         | Resource::TokenEconomics
         | Resource::TelemetryResources
         | Resource::Peers
+        | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
         | Resource::DelegationBalance
         | Resource::SlotRefillPools
         | Resource::DelegationBalancePolicy

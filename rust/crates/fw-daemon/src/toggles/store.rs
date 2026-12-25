@@ -386,6 +386,9 @@ impl ToggleStore {
                 }
             }
         }
+        if let Some(mode) = patch.peer_verify_mode {
+            next.peer_verify_mode = mode;
+        }
         if let Some(prefer) = patch.prefer_local_colab_mesh_delegates {
             next.prefer_local_colab_mesh_delegates = prefer;
         }

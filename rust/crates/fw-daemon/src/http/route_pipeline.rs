@@ -39,7 +39,7 @@ pub(super) fn route_full(
     if pairing_routes::is_route(&head) {
         let cookie_ui = services.web_host.is_some_and(WebHostConfig::has_web_ui);
         let caller = pairing_routes::Caller { root, source: &source, now: seconds, tls: false, token, cookie_ui };
-        return pairing_routes::respond(raw, &caller);
+        return peer_verify::respond_pairing(services.toggles, raw, source == "loopback", &caller);
     }
     let env_token = token.filter(|t| t.environment != environment).map(|t| BearerToken {
         environment,
@@ -62,6 +62,8 @@ pub(super) fn route_full(
         .web_host
         .and_then(|cfg| cfg.ui_dir.as_ref())
         .is_some();
+    let remote_or_forwarded = peer_verify::is_remote_or_forwarded(source == "loopback", &head, raw);
+    let mut verified = None;
     let mut response = match preflight_head(
         &head,
         token,
@@ -77,6 +79,11 @@ pub(super) fn route_full(
                 && head.body.len() as u64 != n
             {
                 error(400, "malformed_request")
+            } else if let Err(response) =
+                peer_verify::guard(services.toggles, Some(res), &head, raw, remote_or_forwarded, token)
+                    .map(|peer| verified = peer)
+            {
+                response
             } else if let Some(response) = res.estop_response(
                 &head,
                 estop_store,
@@ -140,12 +147,14 @@ pub(super) fn route_full(
                     services.host_memory,
                     services.resource_telemetry,
                     services.workload_balancer,
+                    verified.as_ref(),
                 )
             }
         }
         Err(r) => preflight::browser_rejection(r, &head, token, web_host_cookie_auth),
     };
     encode_api_json(&head, &mut response);
+    peer_verify::seal_reply(services.toggles, verified.as_ref(), &head, &mut response);
     api_sunset::annotate(&mut response, head.path);
     // HEAD never carries a body, errors included; Content-Length still describes GET.
     if head.method == "HEAD" {
