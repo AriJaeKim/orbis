@@ -42,9 +42,10 @@ const OWNER_WINDOW_MS: u64 = 26_000;
 /// Renew through the witness from this age. Leaves time for one slow attempt
 /// and one missed 10 s poll before the owner window ends.
 const WITNESS_RENEW_AFTER_MS: u64 = 8_000;
-/// Longest time between two witness reads that still counts as watching it.
-/// Allows one missed 10 s poll and a slow request. It must stay below `TTL_SECS`:
-/// a standby that received a lease does not read again for that long.
+/// Longest time between two witness reads that still counts as watching one tag,
+/// of a lease or of the placeholder written where no record exists. Allows one
+/// missed 10 s poll and a slow request. It must stay below `TTL_SECS`: a standby
+/// that received a lease does not read again for that long.
 const WITNESS_MAX_GAP_MS: u64 = 26_000;
 const MS_PER_SEC: u64 = 1_000;
 pub(crate) const MAX_BYTES: usize = 192 * 1024;
@@ -202,7 +203,7 @@ struct Seen {
 
 /// An unbroken run of witness reads with the same result, on the local boot clock.
 struct WitnessSeen {
-    /// The record's tag, or `witness::ABSENT`.
+    /// Of a lease or a placeholder. A missing record has no tag and never counts.
     tag: String,
     first_ms: u64,
     last_ms: u64,
@@ -446,5 +447,67 @@ mod witness_wait_tests {
             advance(&a, &b, TTL_SECS * MS_PER_SEC - gap_ms);
             assert_eq!(b.poll(), unbroken, "gap of {gap_ms} ms");
         }
+    }
+
+    #[test]
+    fn a_deletion_between_two_polls_does_not_extend_an_earlier_wait() {
+        let (a, b, wa, _) = witnessed();
+        link(&a, &b, false);
+        // Both lapse and wait on the same placeholder.
+        advance(&a, &b, 40_000);
+        assert!(!a.poll());
+        advance(&a, &b, 1_000);
+        assert!(!b.poll());
+        for _ in 0..3 {
+            advance(&a, &b, 9_000);
+            assert!(!a.poll());
+            advance(&a, &b, 1_000);
+            assert!(!b.poll());
+        }
+        advance(&a, &b, 9_000);
+        assert!(a.poll() && a.b.can_dispatch());
+        // B finds no record again and never saw A's.
+        wa.delete();
+        advance(&a, &b, 1_000);
+        assert!(!b.poll(), "took over from a live owner");
+        assert!(a.b.can_dispatch() && !b.b.can_dispatch());
+    }
+
+    #[test]
+    fn repeated_deletions_within_the_allowed_gap_do_not_add_up() {
+        let (a, b, wa, _) = witnessed();
+        let renew = |ms: u64| {
+            advance(&a, &b, ms);
+            assert!(a.poll(), "the owner replaces a placeholder at once");
+        };
+        link(&a, &b, false);
+        for _ in 0..4 {
+            renew(POLL_MS);
+        }
+        wa.delete();
+        assert!(!b.poll());
+        renew(POLL_MS);
+        renew(POLL_MS);
+        wa.delete();
+        advance(&a, &b, 5_000);
+        assert!(!b.poll(), "25 s after its last read");
+        renew(5_000);
+        wa.delete();
+        advance(&a, &b, 2_000);
+        assert!(!b.poll(), "took over from a live owner");
+        assert!(a.b.can_dispatch() && !b.b.can_dispatch());
+    }
+
+    #[test]
+    fn a_boot_clock_that_went_back_restarts_the_wait() {
+        let (_, b, _, _) = witnessed();
+        let expired = |now_ms| b.b.fence.witness_expired("tag", now_ms).unwrap();
+        let ttl_ms = TTL_SECS * MS_PER_SEC;
+        assert!(!expired(1_000));
+        assert!(!expired(21_000));
+        assert!(!expired(20_999), "the clock went back");
+        assert!(!expired(1_000 + ttl_ms), "counted from before the clock went back");
+        assert!(!expired(20_999 + ttl_ms - 1));
+        assert!(expired(20_999 + ttl_ms));
     }
 }

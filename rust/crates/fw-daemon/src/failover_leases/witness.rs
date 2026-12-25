@@ -12,7 +12,7 @@ use crate::{
 };
 use aws_lc_rs::hmac;
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -37,8 +37,6 @@ const MAX_REPLY_BYTES: usize = 2 * MAX_BYTES + MAX_HEAD_BYTES;
 /// R2 rejects signatures whose time is further off than 15 minutes.
 const MAX_SIGNING_SKEW: TimeDelta = TimeDelta::minutes(5);
 const GITHUB_API: &str = "https://api.github.com";
-/// Stands in for the tag of a missing record. No store issues it as a tag.
-const ABSENT: &str = "absent";
 const LEASE_PATH: &str = "lease.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +79,19 @@ pub(super) fn lease(record: &Record, next: &Lease) -> Option<Lease> {
     (lease.valid() && lease.members == next.members && lease.witness == next.witness).then_some(lease)
 }
 
+/// Written where no record exists, so that a wait has a tag that a later write or
+/// deletion ends for good. It gives nobody authority.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Placeholder {
+    /// Random. R2 derives the tag from the content, so equal bodies would share one.
+    wait_id: String,
+}
+
+fn is_placeholder(record: &Record) -> bool {
+    serde_json::from_slice::<Placeholder>(&record.body).is_ok_and(|p| super::valid_id(&p.wait_id))
+}
+
 impl Fence {
     /// Asks the witness to let `next` replace whatever it holds. A vote this node
     /// cannot confirm is no vote. The caller has started its own window already.
@@ -94,11 +105,9 @@ impl Fence {
         let read_ms = self.boot_ms()?;
         let mut newest = old.epoch;
         let mut current = false;
-        if let Some(record) = &record {
-            let Some(held) = lease(record, &next) else {
-                eprintln!("fw-daemon: failover witness holds an unusable record");
-                return None;
-            };
+        if let Some(record) = &record
+            && let Some(held) = lease(record, &next)
+        {
             current = held.epoch >= old.epoch;
             // Another owner may be live. It writes at least once per window, so
             // a tag that stays the same for a full wait means it stopped.
@@ -107,10 +116,20 @@ impl Fence {
             }
             newest = newest.max(held.epoch);
             next.absorb(&held.claims);
-        } else if !self.holds(me, old) && !self.witness_expired(ABSENT, read_ms)? {
-            // Someone may have deleted the record of a live owner. Only a node that
-            // is still active knows that nobody else is, so all others wait it out.
+        } else if record.as_ref().is_some_and(|r| !is_placeholder(r)) {
+            eprintln!("fw-daemon: failover witness holds an unusable record");
             return None;
+        } else if !self.holds(me, old) {
+            // Someone may have deleted the record of a live owner. Only a node that
+            // is still active knows that nobody else is, and it replaces a missing
+            // record or a placeholder at once. All others wait on a placeholder.
+            let Some(record) = &record else {
+                self.start_wait(store.as_ref(), &group).map_err(failed).ok()?;
+                return None;
+            };
+            if !self.witness_expired(&record.tag, read_ms)? {
+                return None;
+            }
         }
         // An excluded node lacks the newest reservations unless the record has them.
         if old.excluded.as_ref() == Some(me) && !current {
@@ -124,9 +143,27 @@ impl Fence {
         store.swap(&group, expected, &body).map_err(failed).ok()?.then_some(next)
     }
 
-    /// True once regular reads have returned the same `tag` for `TTL_SECS`.
-    /// After a longer gap the owner may have renewed unseen, so the wait restarts.
-    fn witness_expired(&self, tag: &str, now_ms: u64) -> Option<bool> {
+    /// Creates a placeholder and starts to wait on its tag. If another node wrote
+    /// first or the reply is lost, the next poll waits on what is there then.
+    fn start_wait(&self, store: &dyn WitnessClient, group: &str) -> Result<()> {
+        if let Ok(mut slot) = self.witness_seen.lock() {
+            *slot = None;
+        }
+        let wait_id = crate::storage::nonce().map_err(|_| WitnessError::InvalidReply)?;
+        let body = serde_json::to_vec(&Placeholder { wait_id }).map_err(|_| WitnessError::InvalidReply)?;
+        if store.swap(group, None, &body)?
+            && let Some(record) = store.read(group)?.filter(|r| r.body == body)
+            && let Some(now_ms) = self.boot_ms()
+        {
+            self.witness_expired(&record.tag, now_ms);
+        }
+        Ok(())
+    }
+
+    /// True once regular reads have returned the same `tag` for `TTL_SECS`. Every
+    /// write has a new tag, so a write or deletion in between restarts the wait.
+    /// So does a gap over `WITNESS_MAX_GAP_MS` or a boot clock that went back.
+    pub(super) fn witness_expired(&self, tag: &str, now_ms: u64) -> Option<bool> {
         let mut slot = self.witness_seen.lock().ok()?;
         let unbroken = |s: &WitnessSeen| {
             s.tag == tag && now_ms.checked_sub(s.last_ms).is_some_and(|gap| gap <= WITNESS_MAX_GAP_MS)
@@ -499,11 +536,12 @@ impl WitnessClient for GitHub {
 }
 
 #[cfg(test)]
-type Versioned = Option<(u64, Vec<u8>)>;
+type Versioned = (u64, Option<Vec<u8>>);
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
 
 /// One client of a store in memory. Clients made from each other share the store.
+/// The version survives a deletion, so no tag is ever used twice.
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Memory {
@@ -536,7 +574,7 @@ mod memory {
             *self.before_swap.lock().unwrap() = Some(Box::new(action));
         }
         pub(in super::super) fn delete(&self) {
-            *self.store.lock().unwrap() = None;
+            self.store.lock().unwrap().1 = None;
         }
         fn call(&self) -> Result<()> {
             self.calls.fetch_add(1, SeqCst);
@@ -550,8 +588,8 @@ mod memory {
         }
         fn read(&self, _: &str) -> Result<Option<Record>> {
             self.call()?;
-            let held = self.store.lock().unwrap().clone();
-            Ok(held.map(|(version, body)| Record { tag: version.to_string(), body }))
+            let (version, held) = self.store.lock().unwrap().clone();
+            Ok(held.map(|body| Record { tag: version.to_string(), body }))
         }
         fn swap(&self, _: &str, expected: Option<&str>, body: &[u8]) -> Result<bool> {
             self.call()?;
@@ -560,11 +598,10 @@ mod memory {
                 action();
             }
             let mut held = self.store.lock().unwrap();
-            if held.as_ref().map(|(version, _)| version.to_string()).as_deref() != expected {
+            if held.1.as_ref().map(|_| held.0.to_string()).as_deref() != expected {
                 return Ok(false);
             }
-            let version = held.as_ref().map_or(1, |(version, _)| version + 1);
-            *held = Some((version, body.to_vec()));
+            *held = (held.0 + 1, Some(body.to_vec()));
             if self.lose_reply.swap(false, SeqCst) { Err(WitnessError::Unreachable) } else { Ok(true) }
         }
     }
