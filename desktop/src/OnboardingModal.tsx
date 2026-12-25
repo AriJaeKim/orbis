@@ -174,7 +174,7 @@ export function gateEditorReducer(state: GateEditorState, action: GateEditorActi
     case "setTailscaleEnabled":
       return { ...state, envelope: { ...state.envelope, tailscaleEnabled: action.value } };
     case "setTailscaleHosts":
-      return { ...state, envelope: { ...state.envelope, tailscaleHosts: action.value } };
+      return { ...state, envelope: { ...state.envelope, tailscaleHosts: action.value.slice(0, 240) } };
     case "setTailscalePhoneBridge":
       return { ...state, envelope: { ...state.envelope, tailscalePhoneBridge: action.value } };
   }
@@ -674,6 +674,7 @@ export function OnboardingModal({
                     <input
                       id="ob-tailscale-hosts"
                       type="text"
+                      maxLength={240}
                       value={envelope.tailscaleHosts}
                       placeholder="workstation.tailnet.example, ci-node.tailnet.example"
                       onChange={(e) => dispatch({ type: "setTailscaleHosts", value: e.target.value })}

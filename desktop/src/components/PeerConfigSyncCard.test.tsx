@@ -81,7 +81,7 @@ describe("PeerConfigSyncCard", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Could not update config sync");
   });
 
-  it("does not livelock or stack concurrent /v1/peers polls when latency exceeds 10s", async () => {
+  it("does not livelock or stack concurrent peer config sync polls when latency exceeds 10s", async () => {
     vi.useFakeTimers();
     let resolveFirst!: (value: ReturnType<typeof parsePeerConfigSync>) => void;
     const load = vi.fn()

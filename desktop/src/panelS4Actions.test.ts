@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "./generated/v1-client";
-import { agentBrainReducer, createDefaultAgentBrainState, loadHostAgentBrainState, type McpServerEntry } from "./components/agent-brain/agentBrainState";
-import { mcpApplyCaveat } from "./components/agent-brain/mcpServerKey";
+import {
+  agentBrainReducer, createDefaultAgentBrainState, loadHostAgentBrainState, validateMcpDraft, type McpServerEntry,
+} from "./components/agent-brain/agentBrainState";
+import { deriveMcpServerId, mcpApplyCaveat } from "./components/agent-brain/mcpServerKey";
 import { isValidHostSweeperPreview } from "./components/pro-power/proPowerState";
 import type { ByokProviderConfig } from "./components/commercial-ops/types";
 import { ChatSubmissionRejectedError, type ChatSendRequest, type ChatStreamEvent } from "./components/live-chat/types";
@@ -113,6 +115,27 @@ describe("applyAgentBrainDraft", () => {
     expect(caveat).toContain("HTTP MCP servers stay local drafts");
     expect(caveat).toContain("Disabling previously registered MCP servers");
     expect(caveat).toContain("Credential references and tool lists stay local");
+  });
+
+  it("reserves sample MCP IDs, skips synthetic mcp-N candidates, and rejects un-slugifiable names", () => {
+    expect(deriveMcpServerId("mcp-local-gpu", [], () => "mcp-99")).toBe("mcp-local-gpu-2");
+    expect(deriveMcpServerId("mcp-5", [], () => "mcp-99")).toBe("mcp-5-2");
+    expect(deriveMcpServerId("mcp", ["mcp"], () => "mcp-99")).toBe("mcp-s2");
+
+    for (const badName of ["日本語", "!!!", "🚀✨"]) {
+      const draft: Omit<McpServerEntry, "id"> = {
+        name: badName,
+        category: "custom",
+        transport: "stdio",
+        endpoint: "npx",
+        args: ["-y", "probe"],
+        tools: [],
+        enabled: true,
+      };
+      expect(validateMcpDraft(draft)).toContain("ASCII");
+      const base = createDefaultAgentBrainState();
+      expect(agentBrainReducer(base, { type: "add_mcp_server", server: draft })).toBe(base);
+    }
   });
 
   it("fails closed when the daemon does not confirm the add or is unreachable", async () => {

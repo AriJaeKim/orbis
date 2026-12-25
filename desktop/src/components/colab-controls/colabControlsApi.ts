@@ -132,8 +132,12 @@ export function unwrapDaemonError(payload: unknown, httpStatus?: number): string
     }
   }
 
+  const daemonCode = nonEmptyString(payload.daemon_code);
+  if (daemonCode && Object.prototype.hasOwnProperty.call(FRIENDLY_ERROR_MESSAGES, daemonCode)) {
+    return FRIENDLY_ERROR_MESSAGES[daemonCode];
+  }
   const topMessage = nonEmptyString(payload.message);
-  const topCode = nonEmptyString(payload.daemon_code) ?? nonEmptyString(payload.code);
+  const topCode = daemonCode ?? nonEmptyString(payload.code);
   if (topMessage && topCode) return `${topMessage} (${topCode})`;
   if (topMessage) return topMessage;
   if (topCode) return FRIENDLY_ERROR_MESSAGES[topCode] ?? `Daemon error: ${topCode}`;

@@ -28,9 +28,20 @@ function lastReading<T>(load: () => Promise<T>, revision: number, refreshRevisio
     : { kind: "cached", data, revision, refreshRevision };
 }
 
+function serializeReading(data: unknown): string | null {
+  if (data === null || data === undefined) return null;
+  try {
+    return JSON.stringify(data);
+  } catch {
+    return null;
+  }
+}
+
 export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) {
   const revisionRef = useRef(0);
   const refreshRevRef = useRef(0);
+  const prevLoadRef = useRef(load);
+  const lastJsonRef = useRef<string | null>(serializeReading(readView<T>(load)));
   const [state, setState] = useState<FeedState<T>>(() => lastReading(load, 0, 0));
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
@@ -40,12 +51,21 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let isManualRefresh = attempt > 0;
+    if (prevLoadRef.current !== load) {
+      prevLoadRef.current = load;
+      lastJsonRef.current = serializeReading(readView<T>(load));
+    }
     async function refresh() {
       try {
         const data = await load();
         writeView(load, data);
         if (alive) {
-          revisionRef.current += 1;
+          const nextJson = serializeReading(data);
+          const contentChanged = nextJson === null || nextJson !== lastJsonRef.current;
+          lastJsonRef.current = nextJson;
+          if (contentChanged) {
+            revisionRef.current += 1;
+          }
           if (isManualRefresh) {
             refreshRevRef.current += 1;
             isManualRefresh = false;
@@ -56,11 +76,13 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
         writeView(load, null);
         // Only data this mount saw live may show as stale; an unverified cached reading fails closed.
         if (alive) {
-          setState((prev) =>
-            (prev.kind === "ready" || prev.kind === "stale")
-              ? { kind: "stale", data: prev.data, revision: prev.revision, refreshRevision: prev.refreshRevision }
-              : { kind: "error", revision: revisionRef.current, refreshRevision: refreshRevRef.current },
-          );
+          setState((prev) => {
+            if (prev.kind === "ready" || prev.kind === "stale") {
+              return { kind: "stale", data: prev.data, revision: prev.revision, refreshRevision: prev.refreshRevision };
+            }
+            lastJsonRef.current = null;
+            return { kind: "error", revision: revisionRef.current, refreshRevision: refreshRevRef.current };
+          });
         }
       }
       if (alive && pollMs) timer = setTimeout(refresh, pollMs);

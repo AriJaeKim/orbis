@@ -4,6 +4,12 @@ export const MCP_SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_MCP_NAME_LEN = 64;
 const SYNTHETIC_MCP_ID_PATTERN = /^mcp-\d+$/;
 const RESERVED_MCP_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+const DEFAULT_SAMPLE_MCP_IDS: ReadonlySet<string> = new Set([
+  "mcp-local-gpu",
+  "mcp-remote-ci",
+  "mcp-github-collab",
+  "mcp-custom-http",
+]);
 
 export function isValidMcpServerName(value: string): boolean {
   return MCP_SERVER_NAME_PATTERN.test(value) && !RESERVED_MCP_NAMES.has(value);
@@ -20,20 +26,29 @@ export function slugifyMcpServerName(name: string): string | null {
   return isValidMcpServerName(slug) ? slug : null;
 }
 
+function isBlockedMcpId(id: string, used: ReadonlySet<string>): boolean {
+  return used.has(id) || SYNTHETIC_MCP_ID_PATTERN.test(id) || !isValidMcpServerName(id);
+}
+
 export function deriveMcpServerId(
   name: string,
   existingIds: readonly string[],
   fallback: () => string,
+  reservedIds: Iterable<string> = DEFAULT_SAMPLE_MCP_IDS,
 ): string {
   const base = slugifyMcpServerName(name);
   if (!base) return fallback();
-  const used = new Set(existingIds);
-  if (!used.has(base)) return base;
+  const used = new Set<string>([...existingIds, ...DEFAULT_SAMPLE_MCP_IDS, ...reservedIds]);
+  if (!isBlockedMcpId(base, used)) return base;
   let suffixNum = 2;
   while (true) {
     const suffix = `-${suffixNum}`;
-    const candidate = `${base.slice(0, MAX_MCP_NAME_LEN - suffix.length)}${suffix}`;
-    if (!used.has(candidate)) return candidate;
+    let candidate = `${base.slice(0, MAX_MCP_NAME_LEN - suffix.length)}${suffix}`;
+    if (SYNTHETIC_MCP_ID_PATTERN.test(candidate)) {
+      const altSuffix = `-s${suffixNum}`;
+      candidate = `${base.slice(0, MAX_MCP_NAME_LEN - altSuffix.length)}${altSuffix}`;
+    }
+    if (!isBlockedMcpId(candidate, used)) return candidate;
     suffixNum += 1;
   }
 }

@@ -100,6 +100,15 @@ describe("colabControlsApi", () => {
       unwrapDaemonError({ error: { code: "cu_cap_reached", settled_cu: 200, cap_cu: 200 } }, 409),
     ).toContain("200.0 / 200.0 CU");
 
+    expect(
+      unwrapDaemonError({
+        code: "http_error",
+        status: 409,
+        daemon_code: "cu_cap_reached",
+        message: "The daemon returned HTTP 409.",
+      }),
+    ).toBe("Colab CU cap reached.");
+
     expect(unwrapDaemonError({ error: { nested: true } }, 500)).not.toContain("[object Object]");
     expect(unwrapDaemonError("[object Object]", 500)).toBe("Colab request failed (HTTP 500).");
     expect(unwrapDaemonError({ unexpected: {} }, 503)).toBe("Colab request failed (HTTP 503).");
@@ -167,7 +176,9 @@ describe("ColabControlsCard", () => {
       if (route === COLAB_STATUS_PATH) return { schema_version: 1, ...makeStatus({ status: "stopped", gpu_tier: "l4" }) };
       if (route === COLAB_START_PATH) return { schema_version: 1, ...makeStatus({ status: "running", gpu_tier: "a100" }) };
       if (route === COLAB_SETTINGS_PATH) return { schema_version: 1, ...makeStatus({ status: "running", always_active: Boolean(body?.always_active) }) };
-      if (route === COLAB_STOP_PATH) throw { code: "http_error", daemon_code: "cu_cap_reached" };
+      if (route === COLAB_STOP_PATH) {
+        throw { code: "http_error", status: 409, daemon_code: "cu_cap_reached", message: "The daemon returned HTTP 409." };
+      }
       throw new Error(`unexpected ${route}`);
     });
     try {

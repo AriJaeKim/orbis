@@ -287,7 +287,7 @@ export function App(
     setMode(chosenMode); saveMode(chosenMode);
     setOnboarding(nextState); saveOnboardingState(nextState);
     setOnboardingOpen(false);
-    if (chosenMode === "pro") void persistEnvelopeToDaemon(proEnvelope);
+    if (chosenMode === "pro") void persistEnvelopeToDaemon(proEnvelope, { setOnboarding });
   }, []);
 
   const handleSkipOnboarding = useCallback(() => {
