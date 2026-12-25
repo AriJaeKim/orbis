@@ -22,6 +22,7 @@ pub use model::{
     diff, parse_pr_url, run_id_from_url, snapshot_from_view,
 };
 
+use crate::ci_heal::{self, BudgetStore};
 use crate::pr_links::{self, PrLink};
 use crate::wake_inbox::{KIND_PR_UPDATE, WakeInbox};
 use chrono::{DateTime, Utc};
@@ -139,6 +140,7 @@ pub struct PrWatcher {
     dir: Option<VerifiedDir>,
     lock_path: Option<std::path::PathBuf>,
     toggles: Option<crate::toggles::ToggleStore>,
+    ci_heal_budget: BudgetStore,
     watches: Mutex<Live>,
     running: AtomicBool,
     last_tick: Mutex<Option<Instant>>,
@@ -171,12 +173,14 @@ impl PrWatcher {
             }
             None => (None, Live::default()),
         };
+        let ci_heal_budget = BudgetStore::new(state_dir)?;
         Ok(Self {
             gh,
             inbox,
             dir,
             lock_path: state_dir.map(|p| p.join("pr_watches.lock")),
             toggles: state_dir.map(crate::toggles::ToggleStore::new),
+            ci_heal_budget,
             watches: Mutex::new(watches),
             running: AtomicBool::new(false),
             last_tick: Mutex::new(None),
@@ -467,6 +471,7 @@ impl PrWatcher {
                 Ok(out) => runs.push(json!({
                     "run_id": run,
                     "log": crate::worktrees::redact_multiline(&out.text),
+                    "classification": ci_heal::classify_log(&out.text),
                     "truncated": out.truncated,
                 })),
                 Err(GhError::Unavailable) => return Err(GhError::Unavailable.into()),
@@ -517,6 +522,28 @@ impl PrWatcher {
             "rerun": rerun,
             "errors": errors,
         }))
+    }
+
+    /// Advisory CI failure classification and current retry/repair budget state for a watched PR.
+    pub fn ci_heal_advise(&self, id: &str, raw_log: &str) -> Result<Value, PrWatchError> {
+        let pr = self.watched_pr(id)?;
+        let classification = ci_heal::classify_log(raw_log);
+        let budget = self
+            .ci_heal_budget
+            .state_for(&pr.url())
+            .map_err(|_| PrWatchError::new(503, "ci_heal_budget_unavailable"))?;
+        Ok(json!({
+            "id": id,
+            "url": pr.url(),
+            "classification": classification,
+            "budget": budget,
+            "limits": self.ci_heal_budget.limits(),
+        }))
+    }
+
+    /// Access the restart-safe CI heal budget store owned by this watcher.
+    pub fn ci_heal_budget(&self) -> &BudgetStore {
+        &self.ci_heal_budget
     }
 
     /// Poll up to [`MAX_POLLS_PER_TICK`] watches (least recently polled first), push one
@@ -585,8 +612,12 @@ impl PrWatcher {
                     report.wakes += 1;
                 }
             }
+            if !snapshot.head_sha.is_empty() {
+                let _ = self.ci_heal_budget.observe_head_sha(&watch.pr.url(), &snapshot.head_sha, now);
+            }
             watch.snapshot = Some(snapshot);
             if ends {
+                let _ = self.ci_heal_budget.remove_pr(&watch.pr.url());
                 watches.remove(index);
                 report.unwatched += 1;
             }

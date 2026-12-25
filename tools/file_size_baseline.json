@@ -552,12 +552,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/phone_pwa.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/pr_watch.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1636,
-      "lineage_id": "rust/crates/fw-daemon/src/pr_watch.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/preview_routes.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 900,
@@ -783,6 +777,7 @@
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/modular_choices.rs": "rust/crates/fw-daemon/src/modular_choices.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
+    "rust/crates/fw-daemon/src/pr_watch.rs": "rust/crates/fw-daemon/src/pr_watch.rs",
     "rust/crates/fw-daemon/src/provider_eval.rs": "rust/crates/fw-daemon/src/provider_eval.rs",
     "rust/crates/fw-daemon/src/provider_ingest.rs": "rust/crates/fw-daemon/src/provider_ingest.rs",
     "rust/crates/fw-daemon/src/rag_indexer.rs": "rust/crates/fw-daemon/src/rag_indexer.rs",

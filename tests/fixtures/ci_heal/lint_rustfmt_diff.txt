@@ -1,5 +1,5 @@
 2026-12-25T10:52:01.000Z ##[group]Run cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-2026-12-25T10:52:01.812Z Diff in /home/runner/work/orbis/orbis/rust/crates/fw-daemon/src/ci_heal/budget.rs at line 42:
+2026-12-25T10:52:01.812Z Diff in /workspace/orbis/rust/crates/fw-daemon/src/ci_heal/budget.rs at line 42:
 2026-12-25T10:52:01.813Z -pub struct BudgetLimits{
 2026-12-25T10:52:01.813Z +pub struct BudgetLimits {
 2026-12-25T10:52:01.820Z ##[error]Process completed with exit code 1.
