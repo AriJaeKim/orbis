@@ -7,6 +7,7 @@ use fw_contract::trace_history::{TraceDetailPage, TraceRetentionPolicy, TraceSum
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{Timing, TraceRecord, UNKNOWN};
+use crate::db_maintenance::{StoreOutcome, maintain_with_opener};
 use crate::worktrees::redact_multiline;
 
 pub(super) const FILE_NAME: &str = "trace-history.sqlite3";
@@ -64,6 +65,13 @@ pub(super) fn exists(path: &Path) -> rusqlite::Result<bool> {
         found = crate::storage::regular_exists_no_follow(Path::new(&name)).map_err(refused)?;
     }
     Ok(found)
+}
+
+/// Maintenance opens the existing file only; it never creates it or its schema.
+pub(crate) fn maintain_store(state_dir: &Path) -> StoreOutcome {
+    maintain_with_opener(state_dir, FILE_NAME, |path, flags| {
+        Connection::open_with_flags(path, flags)
+    })
 }
 
 pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {

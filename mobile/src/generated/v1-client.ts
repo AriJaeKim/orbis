@@ -223,6 +223,11 @@ export const V1_ROUTES = Object.freeze({
   postTokenEfficiencyApply: "/v1/token-efficiency/apply",
   postTokenEfficiencyRollback: "/v1/token-efficiency/rollback",
   getTokenEfficiencyStatus: "/v1/token-efficiency/status",
+  deleteTraces: "/v1/traces",
+  getTraces: "/v1/traces",
+  getTracesPolicy: "/v1/traces/policy",
+  putTracesPolicy: "/v1/traces/policy",
+  getTracesId: "/v1/traces/{id}",
   postTranscribe: "/v1/transcribe",
   getTurnsEvents: "/v1/turns/events",
   getTurnsSettlement: "/v1/turns/settlement",
@@ -478,6 +483,16 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postToggles); },
   async getTokenEconomics<T>(request: Request<"GET", typeof V1_ROUTES.getTokenEconomics, T>) {
     return request("GET", V1_ROUTES.getTokenEconomics); },
+  async deleteTraces<T>(request: Request<"DELETE", typeof V1_ROUTES.deleteTraces, T>) {
+    return request("DELETE", V1_ROUTES.deleteTraces); },
+  async getTraces<T>(request: Request<"GET", typeof V1_ROUTES.getTraces, T>) {
+    return request("GET", V1_ROUTES.getTraces); },
+  async getTracesPolicy<T>(request: Request<"GET", typeof V1_ROUTES.getTracesPolicy, T>) {
+    return request("GET", V1_ROUTES.getTracesPolicy); },
+  async putTracesPolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putTracesPolicy, T>) {
+    return request("PUT", V1_ROUTES.putTracesPolicy); },
+  async getTracesId<T>(request: Request<"GET", string, T>, id: string) {
+    return request("GET", bind(V1_ROUTES.getTracesId, id)); },
   async postTranscribe<T>(request: Request<"POST", typeof V1_ROUTES.postTranscribe, T>) {
     return request("POST", V1_ROUTES.postTranscribe); },
   async getTurnsEvents<T>(request: Request<"GET", typeof V1_ROUTES.getTurnsEvents, T>) {

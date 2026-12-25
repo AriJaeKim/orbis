@@ -271,6 +271,55 @@ export type TogglesResponse = {
   tls_group?: string | null;
   toggles: ToggleSettings;
 };
+export type TraceDeletedResponse = {
+  deleted: number;
+  schema_version: number;
+};
+export type TraceDetailResponse = {
+  duration_ms?: number | null;
+  finished_at?: number | null;
+  has_more: boolean;
+  host: string;
+  id: number;
+  limit: number;
+  offset: number;
+  output_bytes?: number | null;
+  output_chunk: string;
+  run_id: string;
+  schema_version: number;
+  started_at?: number | null;
+  state: string;
+  thread_id: string;
+  tool_name: string;
+  total_bytes?: number | null;
+};
+export type TraceListResponse = {
+  next_before_id?: number | null;
+  schema_version: number;
+  traces: Array<TraceSummaryRow>;
+};
+export type TracePolicyResponse = {
+  policy: TraceRetentionPolicy;
+  removed: number;
+  schema_version: number;
+};
+export type TraceRetentionPolicy = {
+  enabled: boolean;
+  max_bytes: number;
+  retention_days: number;
+};
+export type TraceSummaryRow = {
+  duration_ms?: number | null;
+  finished_at?: number | null;
+  host: string;
+  id: number;
+  output_bytes?: number | null;
+  run_id: string;
+  started_at?: number | null;
+  state: string;
+  thread_id: string;
+  tool_name: string;
+};
 
 export type V1Requests = {
   postApprovalsIdDecide: DecisionInput;
@@ -325,6 +374,7 @@ export type V1Requests = {
   postToggles: TogglePatch;
   postTokenEfficiencyApply: EfficiencyApply;
   postTokenEfficiencyRollback: EfficiencyRollback;
+  putTracesPolicy: TraceRetentionPolicy;
 };
 
 export type V1Responses = {
@@ -425,6 +475,11 @@ export type V1Responses = {
   postTokenEfficiencyApply: EfficiencyReport;
   postTokenEfficiencyRollback: EfficiencyRestored;
   getTokenEfficiencyStatus: EfficiencyStatus;
+  deleteTraces: TraceDeletedResponse;
+  getTraces: TraceListResponse;
+  getTracesPolicy: TracePolicyResponse;
+  putTracesPolicy: TracePolicyResponse;
+  getTracesId: TraceDetailResponse;
   getTurnsEvents: TurnEventsResponse;
   getTurnsSettlement: TurnSettlementResponse;
 };

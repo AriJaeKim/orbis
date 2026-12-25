@@ -22,6 +22,8 @@ use std::{
 use fw_contract::trace_history::{TraceDetailPage, TraceRetentionPolicy, TraceSummaryRow};
 use rusqlite::Connection;
 
+pub(crate) use store::maintain_store;
+
 pub(crate) const UNKNOWN: &str = "unknown";
 
 /// One observation of a tool call or subagent. Text is redacted by the store.
