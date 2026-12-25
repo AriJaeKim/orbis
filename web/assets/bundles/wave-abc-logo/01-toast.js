@@ -402,10 +402,10 @@
   // WAVE B: RAG Engine Type Selector + Improvement & Autopilot Loops
   // ═══════════════════════════════════════════════════════════════
   const RAG_ENGINE_LABELS = {
-    hybrid_bge_small: "Hybrid FTS5 + BGE-Small (Unavailable)",
-    binary_compact_1bit: "1-Bit Binary Compact (Unavailable)",
+    hybrid_bge_small: "Hybrid FTS5 + Local BGE-Small",
+    binary_compact_1bit: "1-Bit Binary Compact",
     fts5_keyword_only: "FTS5 Keyword-Only",
-    external_http: "Custom HTTP / External (Unavailable)",
+    external_http: "Custom HTTP / External",
     tree_index: "Markdown Tree Index",
     hybrid: "Hybrid Tree + Keyword",
     off: "Off"
@@ -417,15 +417,29 @@
   const ragActiveTag = document.getElementById("fwRagEngineActiveTag");
   const ragEngineLed = document.getElementById("fwRagEngineLed");
   const ragEngineGrid = document.getElementById("fwRagEngineGrid");
+  const ragBgeBadge = document.getElementById("fwRagBgeBadge");
+  const ragBgeConfigRow = document.getElementById("fwRagBgeConfigRow");
+  const ragBgeModelDir = document.getElementById("fwRagBgeModelDir");
+  const ragBgeStatusHint = document.getElementById("fwRagBgeStatusHint");
   const ragCustomRow = document.getElementById("fwRagEngineCustomRow");
   const ragCustomUrl = document.getElementById("fwRagEngineCustomUrl");
+  const ragExternalAdapter = document.getElementById("fwRagExternalAdapter");
+  const ragExternalCollection = document.getElementById("fwRagExternalCollection");
+  const ragExternalApiKeyEnv = document.getElementById("fwRagExternalApiKeyEnv");
+  const ragExternalTimeoutMs = document.getElementById("fwRagExternalTimeoutMs");
   const ragApplyBtn = document.getElementById("fwRagEngineApplyBtn");
   const ragRefreshBtn = document.getElementById("fwRagEngineRefreshBtn");
   const ragStatus = document.getElementById("fwRagEngineStatus");
 
   const engRagActiveTag = document.getElementById("fwEngineRagActiveTag");
   const engRagSelect = document.getElementById("fwEngineRagEngineSelect");
+  const engRagBgeModelDir = document.getElementById("fwEngineRagBgeModelDir");
+  const engRagCustomFields = document.getElementById("fwEngineRagCustomFields");
   const engRagCustomUrl = document.getElementById("fwEngineRagCustomUrl");
+  const engRagExternalAdapter = document.getElementById("fwEngineRagExternalAdapter");
+  const engRagExternalCollection = document.getElementById("fwEngineRagExternalCollection");
+  const engRagExternalApiKeyEnv = document.getElementById("fwEngineRagExternalApiKeyEnv");
+  const engRagExternalTimeoutMs = document.getElementById("fwEngineRagExternalTimeoutMs");
   const engRagApplyBtn = document.getElementById("fwEngineRagApplyBtn");
   const engRagStatus = document.getElementById("fwEngineRagStatus");
 

@@ -67,25 +67,49 @@ pub(crate) fn respond_rag_engine(
     if !matches!(head.method, "GET" | "HEAD" | "POST") {
         return error_with_allow(405, "method_not_allowed", Some("GET, HEAD, POST"));
     }
-    if head.query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
+    let probe_external = match head.query.filter(|q| !q.is_empty()) {
+        None => false,
+        Some("probe=1" | "probe=true") if matches!(head.method, "GET" | "HEAD") => true,
+        Some(_) => return error(400, "unknown_query_parameter"),
+    };
     let Some(store) = store else {
         return error(503, "endpoint_unavailable");
     };
+    let build_payload = |config: &RagEngineConfig, include_ok: bool| {
+        let bge_status = crate::rag_bge_embedder::inspect_bge_availability(
+            store.state_dir(),
+            config.bge_model_dir.as_deref(),
+        );
+        let external_health = if probe_external && config.engine == RagEngineType::ExternalHttp {
+            Some(crate::rag_external_http::probe_external_rag(config))
+        } else {
+            None
+        };
+        let mut payload = json!({
+            "schema_version": SCHEMA_VERSION,
+            "engine": config.engine,
+            "external_url": config.external_url,
+            "external_adapter": config.external_adapter,
+            "external_api_key_env": config.external_api_key_env,
+            "external_collection": config.external_collection,
+            "external_timeout_ms": config.external_timeout_ms,
+            "bge_model_dir": config.bge_model_dir,
+            "bge_status": bge_status,
+            "updated_at_ms": config.updated_at_ms,
+            "config": config,
+            "choices": rag_engine_choices(),
+        });
+        if include_ok {
+            payload["ok"] = json!(true);
+        }
+        if let Some(health) = external_health {
+            payload["external_health"] = json!(health);
+        }
+        payload
+    };
     if matches!(head.method, "GET" | "HEAD") {
         return match store.load_rag_engine() {
-            Ok(config) => json_response(
-                200,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "engine": config.engine,
-                    "external_url": config.external_url,
-                    "updated_at_ms": config.updated_at_ms,
-                    "config": config,
-                    "choices": rag_engine_choices(),
-                }),
-            ),
+            Ok(config) => json_response(200, &build_payload(&config, false)),
             Err(err) => map_error(err),
         };
     }
@@ -95,18 +119,7 @@ pub(crate) fn respond_rag_engine(
         Err(resp) => return resp,
     };
     match store.set_rag_engine(&update, now.timestamp_millis()) {
-        Ok(config) => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "engine": config.engine,
-                "external_url": config.external_url,
-                "updated_at_ms": config.updated_at_ms,
-                "config": config,
-                "choices": rag_engine_choices(),
-            }),
-        ),
+        Ok(config) => json_response(200, &build_payload(&config, true)),
         Err(err) => map_error(err),
     }
 }

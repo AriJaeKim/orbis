@@ -92,6 +92,53 @@ fn query_input(head: &Head<'_>) -> Result<QueryRequest, Response> {
     })
 }
 
+fn query_bge_semantic_hits(
+    choices: Option<&crate::modular_choices::ModularChoicesStore>,
+    cfg: Option<&crate::modular_choices::RagEngineConfig>,
+    services: Option<&LiveServices>,
+    symbols_db: Option<&Path>,
+    query: &str,
+    project_id: Option<&str>,
+    limit: usize,
+) -> Vec<crate::live_routes::RawRagProbeHit> {
+    use crate::{
+        dynamic_rag::{RagVectorProvider, VectorSearch},
+        rag_bge_embedder::{LocalBgeEmbedder, resolve_bge_model_dir},
+        rag_vector_provider::CompactCollectionVectorProvider,
+    };
+    let Some(state_dir) = choices.map(|s| s.state_dir()) else {
+        return Vec::new();
+    };
+    let model_dir = resolve_bge_model_dir(state_dir, cfg.and_then(|c| c.bge_model_dir.as_deref()));
+    let Some(embedder) = LocalBgeEmbedder::load(&model_dir).into_arc_if_ready() else {
+        return Vec::new();
+    };
+    let fw_dir = services
+        .and_then(|s| s.fw_dir.as_deref())
+        .unwrap_or(state_dir);
+    let Some(provider) = CompactCollectionVectorProvider::for_fw_dir(fw_dir, embedder, symbols_db)
+    else {
+        return Vec::new();
+    };
+    let hits = match provider.search(query, project_id, false, limit) {
+        VectorSearch::Hits(h) | VectorSearch::Verified { hits: h, .. } => h,
+        VectorSearch::Fallback(_) => return Vec::new(),
+    };
+    hits.into_iter()
+        .map(|h| crate::live_routes::RawRagProbeHit {
+            path: h.path_or_id,
+            symbol: String::new(),
+            snippet: h.snippet,
+            source: h.source,
+            kind: h.kind,
+            lines: 1,
+            score: Some(h.score),
+            tokens_est: 1,
+            file_tokens_est: None,
+        })
+        .collect()
+}
+
 pub(crate) fn respond_query(
     head: &Head<'_>,
     choices: Option<&crate::modular_choices::ModularChoicesStore>,
@@ -115,53 +162,110 @@ pub(crate) fn respond_query(
         return error(400, "invalid_project_id");
     }
     use crate::rag_backend_select::{RagBackendSelection, RagQueryBackend, load_rag_backend};
-    let backend = match choices.filter(|store| store.rag_engine_path().exists()) {
-        None => RagQueryBackend::Sqlite,
+    let (backend, engine_cfg) = match choices.filter(|store| store.rag_engine_path().exists()) {
+        None => (RagQueryBackend::Sqlite, None),
         Some(store) => match load_rag_backend(store) {
-            RagBackendSelection::Selected { backend, .. } => backend,
+            RagBackendSelection::Selected { backend, .. } => {
+                (backend, store.load_rag_engine().ok())
+            }
             RagBackendSelection::Disabled { .. } => return error(503, "rag_disabled"),
-            RagBackendSelection::Unsupported { .. } => return error(503, "rag_backend_unsupported"),
             RagBackendSelection::SettingsUnavailable => return error(503, "rag_settings_unavailable"),
         },
     };
     let terms = extract_query_terms(query);
     let search = Instant::now();
-    let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
-        return error(503, "rag_query_unavailable");
-    };
-    let lexical = || index.search_local(&terms, project_id, input.limit);
-    let tree = || {
-        crate::rag_sqlite::documents::tree_search(
-            index.symbol_rebuild_path()?,
-            query,
-            &terms,
-            project_id,
-            input.limit,
-        )
-    };
     let raw = match backend {
-        RagQueryBackend::Sqlite => lexical(),
-        RagQueryBackend::TreeIndex => tree(),
-        RagQueryBackend::Hybrid => match (tree(), lexical()) {
-            (Some(mut sections), Some(hits)) => {
-                for hit in hits {
-                    if !sections.iter().any(|s| {
-                        s.kind == "tree_index" && s.source == hit.source && s.path == hit.path
-                    }) {
-                        sections.push(hit);
-                    }
-                }
-                Some(sections)
+        RagQueryBackend::ExternalHttp => {
+            let Some(cfg) = engine_cfg.as_ref() else {
+                return error(503, "rag_settings_unavailable");
+            };
+            match crate::rag_external_http::query_external_rag(cfg, query, project_id, input.limit) {
+                Ok(hits) => hits,
+                Err(err) => return error(503, err.as_code()),
             }
-            (sections, hits) => sections.or(hits),
-        },
-    };
-    let Some(raw) = raw else {
-        return error(503, "rag_query_unavailable");
+        }
+        RagQueryBackend::BinaryCompact1Bit => {
+            let persisted = choices
+                .map(|s| crate::rag_binary_compact::BinaryCompactStore::for_state_dir(s.state_dir()))
+                .and_then(|store| store.search_text(query, project_id, input.limit).ok())
+                .unwrap_or_default();
+            let lexical = services
+                .and_then(|live| live.rag.as_deref())
+                .and_then(|index| index.search_local(&terms, project_id, input.limit))
+                .unwrap_or_default();
+            if persisted.is_empty() && lexical.is_empty() && services.and_then(|l| l.rag.as_deref()).is_none() {
+                return error(503, "rag_query_unavailable");
+            }
+            crate::rag_binary_compact::rescore_and_fuse_binary(
+                query,
+                persisted,
+                lexical,
+                input.limit,
+            )
+        }
+        RagQueryBackend::HybridBgeSmall => {
+            let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
+                return error(503, "rag_query_unavailable");
+            };
+            let Some(lexical) = index.search_local(&terms, project_id, input.limit) else {
+                return error(503, "rag_query_unavailable");
+            };
+            let semantic = query_bge_semantic_hits(
+                choices,
+                engine_cfg.as_ref(),
+                services,
+                index.symbol_rebuild_path(),
+                query,
+                project_id,
+                input.limit,
+            );
+            crate::rag_bge_embedder::fuse_hybrid_rrf(lexical, semantic, input.limit)
+        }
+        RagQueryBackend::Sqlite | RagQueryBackend::TreeIndex | RagQueryBackend::Hybrid => {
+            let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
+                return error(503, "rag_query_unavailable");
+            };
+            let lexical = || index.search_local(&terms, project_id, input.limit);
+            let tree = || {
+                crate::rag_sqlite::documents::tree_search(
+                    index.symbol_rebuild_path()?,
+                    query,
+                    &terms,
+                    project_id,
+                    input.limit,
+                )
+            };
+            let found = match backend {
+                RagQueryBackend::Sqlite => lexical(),
+                RagQueryBackend::TreeIndex => tree(),
+                RagQueryBackend::Hybrid => match (tree(), lexical()) {
+                    (Some(mut sections), Some(hits)) => {
+                        for hit in hits {
+                            if !sections.iter().any(|s| {
+                                s.kind == "tree_index"
+                                    && s.source == hit.source
+                                    && s.path == hit.path
+                            }) {
+                                sections.push(hit);
+                            }
+                        }
+                        Some(sections)
+                    }
+                    (sections, hits) => sections.or(hits),
+                },
+                _ => unreachable!(),
+            };
+            let Some(found) = found else {
+                return error(503, "rag_query_unavailable");
+            };
+            found
+        }
     };
 
     let lexical_ms = search.elapsed().as_millis() as u64;
-    let db = index.sync_path();
+    let db = services
+        .and_then(|live| live.rag.as_deref())
+        .and_then(|index| index.sync_path());
     let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
         return error(503, "rag_query_unavailable");
     };

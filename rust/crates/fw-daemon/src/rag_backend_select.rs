@@ -12,6 +12,10 @@ pub enum RagQueryBackend {
     Sqlite,
     TreeIndex,
     Hybrid,
+    HybridBgeSmall,
+    #[serde(rename = "binary_compact_1bit")]
+    BinaryCompact1Bit,
+    ExternalHttp,
 }
 
 /// Only a selected backend may run a query. Never expose the configured URL.
@@ -21,9 +25,6 @@ pub enum RagBackendSelection {
     Selected {
         requested_engine: RagEngineType,
         backend: RagQueryBackend,
-    },
-    Unsupported {
-        requested_engine: RagEngineType,
     },
     Disabled {
         requested_engine: RagEngineType,
@@ -47,10 +48,19 @@ pub const fn select_rag_backend(requested_engine: RagEngineType) -> RagBackendSe
             requested_engine,
             backend: RagQueryBackend::Hybrid,
         },
+        RagEngineType::HybridBgeSmall => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::HybridBgeSmall,
+        },
+        RagEngineType::BinaryCompact1Bit => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::BinaryCompact1Bit,
+        },
+        RagEngineType::ExternalHttp => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::ExternalHttp,
+        },
         RagEngineType::Off => RagBackendSelection::Disabled { requested_engine },
-        RagEngineType::HybridBgeSmall
-        | RagEngineType::BinaryCompact1Bit
-        | RagEngineType::ExternalHttp => RagBackendSelection::Unsupported { requested_engine },
     }
 }
 
@@ -91,15 +101,19 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_choices_identify_the_request_without_a_backend() {
-        for engine in [
-            RagEngineType::HybridBgeSmall,
-            RagEngineType::BinaryCompact1Bit,
-            RagEngineType::ExternalHttp,
+    fn all_active_engines_select_their_dedicated_backends() {
+        for (engine, expected_backend) in [
+            (RagEngineType::HybridBgeSmall, "hybrid_bge_small"),
+            (RagEngineType::BinaryCompact1Bit, "binary_compact_1bit"),
+            (RagEngineType::ExternalHttp, "external_http"),
         ] {
             assert_eq!(
                 serde_json::to_value(select_rag_backend(engine)).unwrap(),
-                json!({"status": "unsupported", "requested_engine": engine.as_id()})
+                json!({
+                    "status": "selected",
+                    "requested_engine": engine.as_id(),
+                    "backend": expected_backend,
+                })
             );
         }
     }
@@ -126,6 +140,7 @@ mod tests {
         let update = RagEngineUpdate {
             engine: config.engine.as_id().into(),
             external_url: config.external_url,
+            ..Default::default()
         };
         store.set_rag_engine(&update, UPDATED_AT_MS).unwrap();
         assert_eq!(load_rag_backend(&store), expected);
@@ -137,7 +152,7 @@ mod tests {
         let store = ModularChoicesStore::new(dir.path());
         let mut update = RagEngineUpdate {
             engine: RagEngineType::Fts5KeywordOnly.as_id().into(),
-            external_url: None,
+            ..Default::default()
         };
         store.set_rag_engine(&update, UPDATED_AT_MS).unwrap();
         assert!(matches!(
@@ -153,7 +168,11 @@ mod tests {
         store.set_rag_engine(&update, UPDATED_AT_MS).unwrap();
         assert_eq!(
             serde_json::to_value(load_rag_backend(&store)).unwrap(),
-            json!({"status": "unsupported", "requested_engine": "external_http"})
+            json!({
+                "status": "selected",
+                "requested_engine": "external_http",
+                "backend": "external_http"
+            })
         );
     }
 

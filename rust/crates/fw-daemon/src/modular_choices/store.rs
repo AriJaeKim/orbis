@@ -105,10 +105,69 @@ impl ModularChoicesStore {
             },
             _ => None,
         };
+        let normalized_api_key_env = match update.external_api_key_env.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(name) => {
+                if !validate_rag_api_key_env(name) {
+                    return Err(ModularChoicesError::InvalidInput(
+                        "invalid_external_api_key_env",
+                    ));
+                }
+                Some(name.to_owned())
+            }
+        };
+        let normalized_collection = match update.external_collection.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(col) => {
+                if !validate_external_collection(col) {
+                    return Err(ModularChoicesError::InvalidInput(
+                        "invalid_external_collection",
+                    ));
+                }
+                Some(col.to_owned())
+            }
+        };
+        if let Some(timeout_ms) = update.external_timeout_ms
+            && !validate_external_timeout_ms(timeout_ms)
+        {
+            return Err(ModularChoicesError::InvalidInput(
+                "invalid_external_timeout_ms",
+            ));
+        }
+        let normalized_bge_dir = match update.bge_model_dir.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(dir) => {
+                if !validate_bge_model_dir(dir) {
+                    return Err(ModularChoicesError::InvalidInput("invalid_bge_model_dir"));
+                }
+                Some(dir.to_owned())
+            }
+        };
+        let (external_adapter, external_api_key_env, external_collection, external_timeout_ms) =
+            if engine == RagEngineType::ExternalHttp {
+                (
+                    update.external_adapter,
+                    normalized_api_key_env,
+                    normalized_collection,
+                    update.external_timeout_ms,
+                )
+            } else {
+                (None, None, None, None)
+            };
+        let bge_model_dir = if engine == RagEngineType::HybridBgeSmall {
+            normalized_bge_dir
+        } else {
+            None
+        };
         let next = RagEngineConfig {
             schema_version: MODULAR_CHOICES_SCHEMA_VERSION,
             engine,
             external_url,
+            external_adapter,
+            external_api_key_env,
+            external_collection,
+            external_timeout_ms,
+            bge_model_dir,
             updated_at_ms: now_ms,
         };
         next.validate()?;

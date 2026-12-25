@@ -219,17 +219,24 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
         );
     }
     let select = |engine: &str| choices.set_rag_engine(
-        &crate::modular_choices::RagEngineUpdate { engine: engine.into(), external_url: None },
+        &crate::modular_choices::RagEngineUpdate { engine: engine.into(), ..Default::default() },
         at(NOW).timestamp_millis(),
     ).unwrap();
     let default = choices.load_rag_engine().unwrap();
     select(default.engine.as_id());
     assert_eq!(send(&post(url, &hdr, query), Some(&bearer())).status, 200);
-    for (engine, reason) in [("off", "rag_disabled"), ("hybrid_bge_small", "rag_backend_unsupported")] {
+    select("off");
+    let reply = send(&post(url, &hdr, query), Some(&bearer()));
+    assert_eq!(reply.status, 503);
+    assert_eq!(code(&reply), "rag_disabled");
+    for (engine, expected_engine) in [
+        ("hybrid_bge_small", "hybrid_bge_small"),
+        ("binary_compact_1bit", "binary_compact_1bit"),
+    ] {
         select(engine);
         let reply = send(&post(url, &hdr, query), Some(&bearer()));
-        assert_eq!(reply.status, 503);
-        assert_eq!(code(&reply), reason);
+        assert_eq!(reply.status, 200, "{engine}: {:?}", body(&reply));
+        assert_eq!(body(&reply)["engine"], expected_engine);
     }
     select("fts5_keyword_only");
     let settings_before = std::fs::read(choices.rag_engine_path()).unwrap();

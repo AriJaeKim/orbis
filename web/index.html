@@ -2853,37 +2853,22 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <button class="fw-min-btn" type="button" data-min-target="fleet-rag-engine" aria-expanded="true" aria-label="Minimize RAG Engine Type" title="Minimize / Expand">&minus;</button>
               </div>
             </div>
-            <p class="section-sub" style="margin:0 0 10px;">Choose how Fleet Watch indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
+            <p class="section-sub" style="margin:0 0 10px;">Choose how Orbis indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
             <div class="fw-rag-engine-grid" id="fwRagEngineGrid" role="radiogroup" aria-label="RAG Engine Type">
-              <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="hybrid_bge_small" disabled>
-                <span class="fw-rag-opt-title">
-                  <span>Hybrid FTS5 + Local BGE-Small</span>
-                  <span class="tag">Unavailable</span>
-                </span>
-                <span class="fw-rag-opt-desc">Full semantic + keyword recall on local CPU/GPU (~180 MB RAM)</span>
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="hybrid_bge_small">
+                <span class="fw-rag-opt-title"><span>Hybrid FTS5 + Local BGE-Small</span><span class="tag" id="fwRagBgeBadge">Local ONNX</span></span>
+                <span class="fw-rag-opt-desc">Full semantic + keyword RRF recall on local CPU/GPU (FTS5 fallback if model files absent)</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="binary_compact_1bit" disabled>
-                <span class="fw-rag-opt-title">
-                  <span>1-Bit Binary Compact</span>
-                  <span class="tag">Unavailable</span>
-                </span>
-                <span class="fw-rag-opt-desc">32× smaller quantized vectors built for constrained &amp; wearable devices</span>
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="binary_compact_1bit">
+                <span class="fw-rag-opt-title"><span>1-Bit Binary Compact</span><span class="tag ok">32× Compact</span></span>
+                <span class="fw-rag-opt-desc">32× smaller 1-bit quantized vectors with Hamming popcount scoring · zero external service</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="fts5_keyword_only">
-                <span class="fw-rag-opt-title">
-                  <span>FTS5 Keyword-Only</span>
-                  <span class="tag ok">Default</span>
-                </span>
+                <span class="fw-rag-opt-title"><span>FTS5 Keyword-Only</span><span class="tag ok">Default</span></span>
                 <span class="fw-rag-opt-desc">Pure SQLite FTS5 lexical search · zero embedding model · instant startup</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="external_http" disabled>
-                <span class="fw-rag-opt-title">
-                  <span>Custom HTTP / External</span>
-                  <span class="tag">Unavailable</span>
-                </span>
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="external_http">
+                <span class="fw-rag-opt-title"><span>Custom HTTP / External</span><span class="tag">Qdrant / Chroma / JSON</span></span>
                 <span class="fw-rag-opt-desc">Delegate retrieval to an external Qdrant, Chroma, or custom HTTP RAG service</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="tree_index">
@@ -2899,8 +2884,18 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <span class="fw-rag-opt-desc">Disable local RAG indexing and vector retrieval completely</span>
               </button>
             </div>
-            <div class="fw-rag-custom-row" id="fwRagEngineCustomRow" hidden>
+            <div class="fw-rag-custom-row" id="fwRagBgeConfigRow" hidden style="display:grid;gap:6px;margin-top:8px;">
+              <input class="settings-input mono" id="fwRagBgeModelDir" type="text" placeholder="Optional local BGE-Small model dir (model.onnx + tokenizer.json)" aria-label="Local BGE-Small model directory">
+              <div class="fw-wave-status mono" id="fwRagBgeStatusHint" role="status" aria-live="polite"></div>
+            </div>
+            <div class="fw-rag-custom-row" id="fwRagEngineCustomRow" hidden style="display:grid;gap:6px;margin-top:8px;">
               <input class="settings-input mono" id="fwRagEngineCustomUrl" type="url" placeholder="http://127.0.0.1:6333 or https://rag.example.com/query" aria-label="Custom HTTP RAG endpoint URL">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:6px;">
+                <select class="tool-select" id="fwRagExternalAdapter" aria-label="External RAG adapter"><option value="generic">Generic JSON HTTP</option><option value="qdrant">Qdrant</option><option value="chroma">Chroma</option></select>
+                <input class="settings-input mono" id="fwRagExternalCollection" type="text" placeholder="Collection (default: orbis)" aria-label="External RAG collection name">
+                <input class="settings-input mono" id="fwRagExternalApiKeyEnv" type="text" placeholder="API key env (ORBIS_RAG_KEY_*)" aria-label="External RAG API key environment variable">
+                <input class="settings-input mono" id="fwRagExternalTimeoutMs" type="number" min="100" max="15000" step="100" placeholder="Timeout ms (3000)" aria-label="External RAG timeout milliseconds">
+              </div>
             </div>
             <div class="fw-wave-action-row" style="margin-top:10px;">
               <button class="keycap-btn is-accent" id="fwRagEngineApplyBtn" type="button">Apply RAG Engine</button>
@@ -5121,18 +5116,21 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="setting-desc">Synced with Fleet → RAG &amp; Stores via <code class="mono">/v1/rag/engine</code>.</div>
             <div class="settings-prompt-row" style="margin-top:6px;">
               <select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
-                <option value="hybrid_bge_small" disabled>Hybrid FTS5 + Local BGE-Small (Unavailable)</option>
-                <option value="binary_compact_1bit" disabled>1-Bit Binary Compact (Unavailable)</option>
+                <option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small</option>
+                <option value="binary_compact_1bit">1-Bit Binary Compact (32×)</option>
                 <option value="fts5_keyword_only" selected>FTS5 Keyword-Only (Default)</option>
-                <option value="external_http" disabled>Custom HTTP / External (Unavailable)</option>
+                <option value="external_http">Custom HTTP / External</option>
                 <option value="tree_index">Markdown Tree Index</option>
                 <option value="hybrid">Hybrid Tree + Keyword</option>
                 <option value="off">Off</option>
               </select>
               <button class="keycap-btn is-accent" id="fwEngineRagApplyBtn" type="button">Apply</button>
             </div>
-            <input class="settings-input mono" id="fwEngineRagCustomUrl" type="url"
-              placeholder="External RAG endpoint URL (e.g. http://127.0.0.1:6333)" aria-label="External RAG endpoint URL" style="margin-top:6px;" hidden>
+            <input class="settings-input mono" id="fwEngineRagBgeModelDir" type="text" placeholder="Optional BGE-Small model dir (model.onnx + tokenizer.json)" aria-label="Local BGE-Small model directory (Settings)" style="margin-top:6px;" hidden>
+            <div id="fwEngineRagCustomFields" style="display:grid;gap:6px;margin-top:6px;" hidden>
+              <input class="settings-input mono" id="fwEngineRagCustomUrl" type="url" placeholder="External RAG endpoint URL (e.g. http://127.0.0.1:6333)" aria-label="External RAG endpoint URL">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:6px;"><select class="tool-select" id="fwEngineRagExternalAdapter" aria-label="External RAG adapter (Settings)"><option value="generic">Generic JSON HTTP</option><option value="qdrant">Qdrant</option><option value="chroma">Chroma</option></select><input class="settings-input mono" id="fwEngineRagExternalCollection" type="text" placeholder="Collection (orbis)" aria-label="External RAG collection (Settings)"><input class="settings-input mono" id="fwEngineRagExternalApiKeyEnv" type="text" placeholder="Env var (ORBIS_RAG_KEY_*)" aria-label="External RAG API key env (Settings)"><input class="settings-input mono" id="fwEngineRagExternalTimeoutMs" type="number" min="100" max="15000" step="100" placeholder="Timeout ms (3000)" aria-label="External RAG timeout ms (Settings)"></div>
+            </div>
             <div class="fw-wave-status mono" id="fwEngineRagStatus" role="status" aria-live="polite" style="margin-top:6px;">—</div>
           </div>
 

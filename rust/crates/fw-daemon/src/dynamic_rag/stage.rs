@@ -241,7 +241,11 @@ impl DynamicRagStage {
                 match choices.load_rag_engine().map(|cfg| cfg.engine) {
                     Ok(RagEngineType::Off) | Err(_) => Some(RagEngineKind::None),
                     Ok(RagEngineType::TreeIndex) => Some(RagEngineKind::TreeIndex),
-                    Ok(RagEngineType::Hybrid) => Some(RagEngineKind::Hybrid),
+                    Ok(
+                        RagEngineType::Hybrid
+                        | RagEngineType::HybridBgeSmall
+                        | RagEngineType::BinaryCompact1Bit,
+                    ) => Some(RagEngineKind::Hybrid),
                     _ => None,
                 }
             }
