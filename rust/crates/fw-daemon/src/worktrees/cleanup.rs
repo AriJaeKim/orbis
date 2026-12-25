@@ -9,6 +9,62 @@ use std::{
     time::Instant,
 };
 
+pub(in crate::worktrees) const QUARANTINE_PREFIX: &str = ".orbis-gc-deleting-";
+
+pub(in crate::worktrees) fn quarantine_name() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("randomness unavailable"))?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Ok(format!(
+        "{QUARANTINE_PREFIX}{}-{}-{}-{}-{}",
+        &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]
+    ))
+}
+
+/// Process-wide set of quarantine directories currently being deleted by a live owner.
+fn in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// RAII registration of one quarantine path. Whoever holds it owns the deletion; a concurrent
+/// manual removal or cleanup pass must skip the path instead of racing its file handles.
+#[derive(Debug)]
+pub(in crate::worktrees) struct QuarantineGuard(PathBuf);
+impl QuarantineGuard {
+    /// `None` when another owner already registered this path.
+    pub(in crate::worktrees) fn acquire(path: &Path) -> Option<Self> {
+        let key = match (path.parent().map(fs::canonicalize), path.file_name()) {
+            (Some(Ok(parent)), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        };
+        Self::acquire_canonical(&key)
+    }
+
+    pub(in crate::worktrees) fn acquire_canonical(key: &Path) -> Option<Self> {
+        let mut set = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(key.to_path_buf())
+            .then(|| Self(key.to_path_buf()))
+    }
+}
+impl Drop for QuarantineGuard {
+    fn drop(&mut self) {
+        in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+pub(in crate::worktrees) use super::service::enqueue_graveyard_ticket;
+#[cfg(test)]
+pub(in crate::worktrees) use super::service::{
+    GRAVEYARD_WORKERS, graveyard_worker_count, wait_for_graveyard_idle,
+};
+
 const DEFAULT_MIN_IDLE_SECS: u64 = 1800;
 const DEFAULT_INTERVAL_SECS: u64 = 900;
 const BATCH: usize = 64;
@@ -132,6 +188,11 @@ impl WorktreeService {
         *c.last.lock().unwrap() = storage::read(&dir.join(SUMMARY), 65536)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
+        if !shared
+            && let Err(err) = self.recover_graveyard()
+        {
+            eprintln!("worktree graveyard recovery skipped: {err}");
+        }
         if c.enabled && !shared {
             let weak = Arc::downgrade(self);
             let interval = c.interval;
@@ -164,6 +225,78 @@ impl WorktreeService {
         }
         Ok(())
     }
+    /// Crash-resumable startup sweep: discover interrupted graveyard tickets and pinned
+    /// quarantine records left by a prior crash and enqueue them onto `fw-worktree-graveyard`.
+    pub(crate) fn recover_graveyard(&self) -> Result<usize, WorktreeError> {
+        if self.cleanup.shared() {
+            return Ok(0);
+        }
+        let root = validate_removal_root(self.worktree_root())?;
+        if let Some(pool) = CargoTargetPool::for_worktree_root(&root) {
+            let _ = pool.reclaim_stale();
+        }
+        let mut enqueued = self.recover_graveyard_tickets(&root)?;
+        let records = self.recovery_records(&root, self.git_timeout())?;
+        for (name, (_repo, admin)) in records {
+            let hidden = root.join(&name);
+            if verify_direct_child(&root, &hidden, &name).is_err() { continue; }
+            let Ok(record) = Record::read(&admin) else { continue; };
+            if !record.is_graveyard() || record.hidden != hidden || record.admin != admin {
+                continue;
+            }
+            let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else { continue; };
+            if validate_worktree_id(id).is_err()
+                || verify_direct_child(&root, &record.original, id).is_err()
+                || verify_worktree_absent(&record.original, id).is_err()
+                || self.while_idle(&[&record.original, &hidden], || Ok(())).is_err()
+            {
+                continue;
+            }
+            let Some(guard) = QuarantineGuard::acquire(&hidden) else { continue; };
+            release_cargo_target_slot(&root, id, Some(&record.original));
+            enqueue_graveyard_ticket(root.clone(), record, None, false, guard);
+            enqueued += 1;
+        }
+        Ok(enqueued)
+    }
+
+    fn recover_graveyard_tickets(&self, root: &Path) -> Result<usize, WorktreeError> {
+        let mut enqueued = 0usize;
+        for (_name, (_repo, ticket)) in self.graveyard_tickets(root, self.git_timeout())? {
+            let Ok(record) = Record::read_file(&ticket) else { continue; };
+            let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else { continue; };
+            let Some(guard) = QuarantineGuard::acquire(&record.hidden) else { continue; };
+            let hidden_present = entry_present(&record.hidden)?;
+            let Ok(admin_same) = record.admin_matches_identity() else { continue; };
+            if !hidden_present {
+                if !admin_same || entry_present(&record.original)? {
+                    let _ = storage::remove_if_present(&ticket);
+                    continue;
+                }
+                if self.while_idle(&[&record.original, &record.hidden], || Ok(())).is_err() {
+                    continue;
+                }
+            } else {
+                if record.pin_hidden().is_err() { continue; }
+                if admin_same
+                    && (verify_worktree_absent(&record.original, id).is_err()
+                        || self.while_idle(&[&record.original, &record.hidden], || Ok(())).is_err())
+                {
+                    continue;
+                }
+                if !admin_same && self.while_idle(&[&record.hidden], || Ok(())).is_err() {
+                    continue;
+                }
+            }
+            if admin_same {
+                release_cargo_target_slot(root, id, Some(&record.original));
+            }
+            enqueue_graveyard_ticket(root.to_path_buf(), record, Some(ticket), !admin_same, guard);
+            enqueued += 1;
+        }
+        Ok(enqueued)
+    }
+
     pub(crate) fn last_prune(&self) -> Option<Summary> {
         self.cleanup.last.lock().ok()?.clone()
     }
@@ -174,6 +307,11 @@ impl WorktreeService {
         END.set(Some(Instant::now() + Duration::from_secs(60)));
         let _budget = Budget;
         let root = validate_removal_root(self.worktree_root())?;
+        if !req.dry_run
+            && let Some(pool) = CargoTargetPool::for_worktree_root(&root)
+        {
+            let _ = pool.reclaim_stale();
+        }
         let mut result = Summary {
             dry_run: req.dry_run,
             ..Default::default()
@@ -190,9 +328,11 @@ impl WorktreeService {
                 ids.push(id)
             }
         }
-        // A crash can leave only the registration after the last unlink.
+        // A crash or transient background failure can leave a record or graveyard ticket.
         let records = self.recovery_records(&root, ttl)?;
+        let tickets = self.graveyard_tickets(&root, ttl)?;
         ids.extend(records.keys().cloned());
+        ids.extend(tickets.keys().cloned());
         ids.sort();
         ids.dedup();
         let offset = ids.partition_point(|id| id <= &*cursor);
@@ -207,7 +347,12 @@ impl WorktreeService {
             }
             // The cursor mutex covers both fresh and interrupted deletions.
             if id.starts_with(QUARANTINE_PREFIX) {
-                match self.recover(&root, &id, records.get(&id), ttl, req.dry_run) {
+                let outcome = if let Some((repo, ticket)) = tickets.get(&id) {
+                    self.recover_ticket(&root, &id, repo, ticket, ttl, req.dry_run)
+                } else {
+                    self.recover(&root, &id, records.get(&id), ttl, req.dry_run)
+                };
+                match outcome {
                     Ok(true) => {
                         result.candidates.push(id);
                         if !req.dry_run {
@@ -296,6 +441,94 @@ impl WorktreeService {
         }
         Ok(records)
     }
+    fn graveyard_tickets(
+        &self, root: &Path, ttl: Duration,
+    ) -> Result<BTreeMap<String, (&Path, PathBuf)>, WorktreeError> {
+        let mut tickets = BTreeMap::new();
+        if self.cleanup.shared() { return Ok(tickets); }
+        let timeout = self.git_timeout();
+        for repo in self.project_paths() {
+            verify_repo_root(repo, timeout)?;
+            let common = resolve_repo_common_git_dir_fast(repo, timeout)?;
+            let graveyard = common.join(GRAVEYARD_DIR);
+            storage::verify_dir_no_reparse(&graveyard)?;
+            if !entry_present(&graveyard)? { continue; }
+            let registrations = common.join("worktrees");
+            for (i, entry) in fs::read_dir(&graveyard)?.enumerate() {
+                remaining(ttl)?;
+                if i >= MAX_REMOVE_WALK_ENTRIES { return Err(conflict()); }
+                let ticket = entry?.path();
+                if ticket.extension().and_then(|e| e.to_str()) != Some("json")
+                    || !matches!(storage::regular_exists_no_follow(&ticket), Ok(true))
+                { continue; }
+                let Ok(record) = Record::read_file(&ticket) else { continue; };
+                let Some(name) = record.hidden.file_name().and_then(|n| n.to_str()) else { continue; };
+                let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else { continue; };
+                if !name.starts_with(QUARANTINE_PREFIX)
+                    || record.hidden != root.join(name)
+                    || validate_worktree_id(id).is_err()
+                    || verify_direct_child(root, &record.original, id).is_err()
+                    || record.admin.parent() != Some(registrations.as_path())
+                { continue; }
+                if tickets.len() >= MAX_REMOVE_WALK_ENTRIES
+                    || tickets.insert(name.to_owned(), (repo.as_path(), ticket)).is_some()
+                { return Err(conflict()); }
+            }
+        }
+        Ok(tickets)
+    }
+    fn recover_ticket(
+        &self, root: &Path, name: &str, repo: &Path, ticket: &Path, ttl: Duration, dry_run: bool,
+    ) -> Result<bool, WorktreeError> {
+        use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
+        if self.cleanup.shared() { return Err(conflict()); }
+        let hidden = root.join(name);
+        verify_direct_child(root, &hidden, name)?;
+        let Some(_guard) = QuarantineGuard::acquire(&hidden) else { return Ok(false); };
+        let record = Record::read_file(ticket)?;
+        let id = record.original.file_name().and_then(|n| n.to_str()).ok_or_else(conflict)?;
+        if record.hidden != hidden { return Err(conflict()); }
+        validate_worktree_id(id)?;
+        verify_direct_child(root, &record.original, id)?;
+        let hidden_present = entry_present(&hidden)?;
+        let admin_same = record.admin_matches_identity()?;
+        if !hidden_present && (!admin_same || entry_present(&record.original)?) {
+            if !dry_run { let _ = storage::remove_if_present(ticket); }
+            return Ok(false);
+        }
+        let finish = || -> Result<bool, WorktreeError> {
+            let _h = GLOBAL_COORDINATOR
+                .reserve_paths(&[&hidden], ReservationKind::Restore, true)
+                .ok_or_else(conflict)?;
+            let _lease = GLOBAL_COORDINATOR.try_acquire_lease(&hidden).ok_or_else(conflict)?;
+            if admin_same {
+                verify_worktree_absent(&record.original, id)?;
+                self.while_idle(&[&record.original, &hidden], || remaining(ttl))?;
+            } else {
+                self.while_idle(&[&hidden], || remaining(ttl))?;
+            }
+            if dry_run {
+                record.preflight_hidden()?;
+                if admin_same {
+                    storage::verify_dir_no_reparse(&record.admin)?;
+                    check_admin_markers(&record.admin)?;
+                }
+                return Ok(true);
+            }
+            if hidden_present { let _pin = record.pin_hidden()?; }
+            let _mutation = admin_same.then(|| diff::DiffCacheMutation::begin(&self.diff_cache));
+            drain_graveyard_ticket(root, &record, ticket, !admin_same)?;
+            if admin_same {
+                release_cargo_target_slot(root, id, Some(&record.original));
+            }
+            Ok(true)
+        };
+        if admin_same {
+            with_lifecycle_workspace(repo, &record.original, self.bridge_db.as_deref(), finish)
+        } else {
+            finish()
+        }
+    }
     fn recover(
         &self,
         root: &Path,
@@ -348,6 +581,7 @@ impl WorktreeService {
                 record.preflight()?;
             } else {
                 let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                release_cargo_target_slot(root, id, Some(original));
                 resume_quarantine(root, &record)?;
             }
             Ok(true)
@@ -409,7 +643,6 @@ impl WorktreeService {
                 }
                 collect_filter_drivers(removal_command(&dir, &target), &mut drivers, timeout)?;
                 let git = |args: &[&str]| removal_probe(&dir, &target, &drivers, timeout, args);
-                let inventory = inventory(&target)?;
                 let head = git(&["rev-parse", "HEAD"])?;
                 check_removal_index(&dir, &target, &drivers, timeout)?;
                 check_admin_markers(&dir)?;
@@ -450,7 +683,8 @@ impl WorktreeService {
                 if git(&["rev-parse", "HEAD"])? != head {
                     return Err(conflict());
                 }
-                metadata = Some((dir, inventory));
+                let inv = inventory(&target)?;
+                metadata = Some((dir, inv));
             }
             if !idle(&target, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
                 || metadata
@@ -473,6 +707,7 @@ impl WorktreeService {
                 // Keep the quarantine guard and workspace leases through unregister,
                 // but let unrelated sessions use the store during the file walk.
                 if let Some((record, _guard)) = pending {
+                    release_cargo_target_slot(root, id, Some(&target));
                     resume_quarantine(root, &record)?;
                 }
                 s.removed_count += 1;

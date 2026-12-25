@@ -10,8 +10,7 @@ use super::git::{
 use super::redaction::sanitized_stderr_bounded;
 use super::validation::{
     path_for_git, validate_base_ref, validate_branch_name, validate_repo_path,
-    validate_worktree_id, validate_worktree_root, verify_direct_child,
-    verify_tree_no_reparse_bounded, verify_worktree_absent,
+    validate_worktree_id, validate_worktree_root, verify_direct_child, verify_worktree_absent,
 };
 use super::{
     DEFAULT_GIT_TIMEOUT, MAX_COMMAND_STDOUT_BYTES, MAX_IGNORED_INVENTORY_BYTES,
@@ -65,6 +64,8 @@ pub(super) fn check_ignored_untracked(
         "--others",
         "--ignored",
         "--exclude-standard",
+        "--directory",
+        "--no-empty-directory",
         "-z",
     ]);
     let out =
@@ -94,12 +95,32 @@ pub(super) fn resolve_registered_worktree_git_dir(
     registered_worktree_metadata(canonical_repo, canonical_target, timeout)
 }
 
+pub(super) fn repo_has_regular_dot_git_dir(canonical_repo: &Path) -> bool {
+    let dot_git = canonical_repo.join(".git");
+    matches!(fs::symlink_metadata(&dot_git), Ok(m) if !is_reparse_or_symlink(&m) && m.is_dir())
+        && verify_dir_no_reparse(&dot_git).is_ok()
+        && matches!(
+            crate::storage::regular_exists_no_follow(&dot_git.join("HEAD")),
+            Ok(true)
+        )
+}
+
+pub(super) fn resolve_repo_common_git_dir_fast(
+    canonical_repo: &Path,
+    timeout: Duration,
+) -> Result<PathBuf, WorktreeError> {
+    if repo_has_regular_dot_git_dir(canonical_repo) {
+        return Ok(fs::canonicalize(canonical_repo.join(".git"))?);
+    }
+    resolve_repo_common_git_dir(canonical_repo, timeout)
+}
+
 pub(super) fn registered_worktree_metadata(
     canonical_repo: &Path,
     canonical_target: &Path,
     timeout: Duration,
 ) -> Result<PathBuf, WorktreeError> {
-    let common_git_dir = resolve_repo_common_git_dir(canonical_repo, timeout)?;
+    let common_git_dir = resolve_repo_common_git_dir_fast(canonical_repo, timeout)?;
     let worktrees_meta_dir = common_git_dir.join("worktrees");
     verify_dir_no_reparse(&worktrees_meta_dir).map_err(|err| {
         if err.kind() == io::ErrorKind::InvalidData {
@@ -195,9 +216,11 @@ pub fn create_worktree(
         Some(base_ref),
         None,
         DEFAULT_GIT_TIMEOUT,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_worktree_with_timeout(
     repo_path: &Path,
     worktree_root: &Path,
@@ -206,6 +229,7 @@ pub(super) fn create_worktree_with_timeout(
     base_ref: Option<&str>,
     bridge_db: Option<&Path>,
     timeout: Duration,
+    acquire_cargo_target_slot: bool,
 ) -> Result<WorktreeInfo, WorktreeError> {
     validate_worktree_id(worktree_id)?;
     validate_branch_name(branch_name)?;
@@ -225,6 +249,7 @@ pub(super) fn create_worktree_with_timeout(
             branch_name,
             base_ref,
             timeout,
+            acquire_cargo_target_slot,
         )
     })
 }
@@ -251,6 +276,7 @@ pub(super) fn with_lifecycle_workspace<R>(
     mutate()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_worktree_locked(
     canonical_repo: &Path,
     canonical_root: &Path,
@@ -259,6 +285,7 @@ fn create_worktree_locked(
     branch_name: &str,
     base_ref: Option<&str>,
     timeout: Duration,
+    acquire_cargo_target_slot: bool,
 ) -> Result<WorktreeInfo, WorktreeError> {
     verify_repo_root(canonical_repo, timeout)?;
 
@@ -381,6 +408,12 @@ fn create_worktree_locked(
         });
     }
 
+    if acquire_cargo_target_slot
+        && let Some(pool) = CargoTargetPool::for_worktree_root(canonical_root)
+    {
+        let _ = pool.acquire(worktree_id, &canonical_target);
+    }
+
     Ok(WorktreeInfo {
         id: worktree_id.to_owned(),
         path: path_for_git(&canonical_target)
@@ -392,14 +425,344 @@ fn create_worktree_locked(
     })
 }
 
+/// Number of reusable external `CARGO_TARGET_DIR` slots per host pool.
+pub(crate) const CARGO_TARGET_POOL_SLOTS: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CargoTargetLease {
+    pub(crate) slot: usize,
+    pub(crate) target_dir: PathBuf,
+    pub(crate) worktree_id: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotLeaseRecord {
+    slot: usize,
+    worktree_id: String,
+    worktree_path: PathBuf,
+    pid: u32,
+    acquired_at_ms: i64,
+}
+
+/// Host-local 2-slot external `CARGO_TARGET_DIR` lease pool (`slot-0` / `slot-1`).
+///
+/// Worktrees lease a reusable slot on creation and release it on teardown so warm Cargo
+/// artifacts are shared across worktrees instead of duplicating `rust/target/` per tree.
+#[derive(Debug, Clone)]
+pub(crate) struct CargoTargetPool {
+    root: PathBuf,
+}
+
+impl CargoTargetPool {
+    pub(crate) fn new(root: impl Into<PathBuf>) -> Self { Self { root: root.into() } }
+
+    pub(crate) fn for_worktree_root(worktree_root: &Path) -> Option<Self> {
+        if let Some(override_dir) = std::env::var_os("ORBIS_CARGO_TARGET_POOL")
+            && !override_dir.is_empty()
+        {
+            return Some(Self::new(PathBuf::from(override_dir)));
+        }
+        #[cfg(test)]
+        {
+            Self::normalize_path(worktree_root)
+                .parent()
+                .map(|parent| Self::new(parent.join(".orbis-cargo-target-pool")))
+        }
+        #[cfg(not(test))]
+        {
+            let _ = worktree_root;
+            #[cfg(windows)]
+            let base = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            #[cfg(not(windows))]
+            let base = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|h| PathBuf::from(h).join(".cache"))
+                })
+                .unwrap_or_else(std::env::temp_dir);
+            Some(Self::new(base.join("orbis").join("cargo-target-pool")))
+        }
+    }
+
+    fn normalize_path(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+            && stripped.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(stripped);
+        }
+        path_for_git(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    }
+    fn slot_dir(&self, slot: usize) -> PathBuf { self.root.join(format!("slot-{slot}")) }
+    fn lease_file(&self, slot: usize) -> PathBuf { self.root.join(format!("slot-{slot}.lease.json")) }
+    fn worktree_confirmed_missing(path: &Path) -> bool {
+        matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+
+    fn with_pool_lock<T>(&self, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        static PROCESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _mem_guard = PROCESS_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(fs::symlink_metadata(&self.root), Ok(m) if m.is_dir() && !is_reparse_or_symlink(&m)) {
+            crate::storage::ensure_dir_no_reparse(&self.root)?;
+        }
+        // `storage::lock` verifies `verify_parent_no_reparse(&lock_path)` (i.e. `self.root`).
+        let lock_path = self.root.join("pool.lock");
+        let mut file_lock = None;
+        for _ in 0..40 {
+            if let Some(guard) = crate::storage::lock(&lock_path)? {
+                file_lock = Some(guard);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _file_guard = file_lock.ok_or_else(|| io::Error::other("cargo target pool busy"))?;
+        action()
+    }
+
+    fn read_lease(&self, slot: usize) -> io::Result<Option<SlotLeaseRecord>> {
+        let path = self.lease_file(slot);
+        if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Ok(None);
+        }
+        let bytes = match crate::storage::read(&path, 8192) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let rec: SlotLeaseRecord = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if rec.slot != slot {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "slot mismatch"));
+        }
+        Ok(Some(rec))
+    }
+
+    fn lease_is_live(rec: &SlotLeaseRecord) -> bool {
+        matches!(fs::symlink_metadata(&rec.worktree_path), Ok(m) if m.is_dir() && !is_reparse_or_symlink(&m))
+    }
+
+    /// Acquire a free slot (`slot-0` or `slot-1`) for `worktree_id`. Returns `Ok(None)` when
+    /// both slots are currently held by live worktrees.
+    pub(crate) fn acquire(&self, worktree_id: &str, worktree_path: &Path) -> io::Result<Option<CargoTargetLease>> {
+        if validate_worktree_id(worktree_id).is_err() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid worktree_id"));
+        }
+        let norm_path = Self::normalize_path(worktree_path);
+        self.with_pool_lock(|| {
+            for slot in 0..CARGO_TARGET_POOL_SLOTS {
+                if let Ok(Some(rec)) = self.read_lease(slot)
+                    && rec.worktree_id == worktree_id && rec.worktree_path == norm_path
+                {
+                    let dir = self.slot_dir(slot);
+                    crate::storage::ensure_dir_no_reparse(&dir)?;
+                    return Ok(Some(CargoTargetLease { slot, target_dir: dir, worktree_id: worktree_id.to_owned() }));
+                }
+            }
+            for slot in 0..CARGO_TARGET_POOL_SLOTS {
+                let slot_free = match self.read_lease(slot) {
+                    Ok(None) => true,
+                    Ok(Some(rec)) => Self::worktree_confirmed_missing(&rec.worktree_path),
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => true,
+                    Err(_) => false,
+                };
+                if !slot_free { continue; }
+                let dir = self.slot_dir(slot);
+                crate::storage::ensure_dir_no_reparse(&dir)?;
+                let record = SlotLeaseRecord {
+                    slot, worktree_id: worktree_id.to_owned(), worktree_path: norm_path.clone(),
+                    pid: std::process::id(), acquired_at_ms: chrono::Utc::now().timestamp_millis(),
+                };
+                let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+                crate::storage::atomic_with(&self.lease_file(slot), None, |f| {
+                    use std::io::Write;
+                    f.write_all(&bytes)
+                })?;
+                return Ok(Some(CargoTargetLease { slot, target_dir: dir, worktree_id: worktree_id.to_owned() }));
+            }
+            Ok(None)
+        })
+    }
+
+    /// Release any slot leased to `worktree_id`, preserving warm build artifacts in `slot-N`.
+    pub(crate) fn release(&self, worktree_id: &str, worktree_path: Option<&Path>) -> io::Result<bool> {
+        if Self::worktree_confirmed_missing(&self.root) { return Ok(false); }
+        let norm_path = worktree_path.map(Self::normalize_path);
+        self.with_pool_lock(|| {
+            let mut released = false;
+            for slot in 0..CARGO_TARGET_POOL_SLOTS {
+                if let Ok(Some(rec)) = self.read_lease(slot)
+                    && rec.worktree_id == worktree_id
+                    && norm_path.as_deref().is_none_or(|p| rec.worktree_path == p)
+                {
+                    crate::storage::remove_if_present(&self.lease_file(slot))?;
+                    released = true;
+                }
+            }
+            Ok(released)
+        })
+    }
+
+    /// Look up the active slot lease for `worktree_id` without modifying pool state.
+    pub(crate) fn lookup(&self, worktree_id: &str, worktree_path: Option<&Path>) -> Option<CargoTargetLease> {
+        if verify_dir_no_reparse(&self.root).is_err() { return None; }
+        let norm_path = worktree_path.map(Self::normalize_path);
+        for slot in 0..CARGO_TARGET_POOL_SLOTS {
+            if let Ok(Some(rec)) = self.read_lease(slot)
+                && rec.worktree_id == worktree_id
+                && norm_path.as_deref().is_none_or(|p| rec.worktree_path == p)
+                && Self::lease_is_live(&rec)
+            {
+                return Some(CargoTargetLease { slot, target_dir: self.slot_dir(slot), worktree_id: rec.worktree_id });
+            }
+        }
+        None
+    }
+
+    /// Reclaim any slot whose owning worktree directory is confirmed `NotFound` (or corrupt lease).
+    pub(crate) fn reclaim_stale(&self) -> io::Result<usize> {
+        verify_dir_no_reparse(&self.root)?;
+        if Self::worktree_confirmed_missing(&self.root) { return Ok(0); }
+        self.with_pool_lock(|| {
+            verify_dir_no_reparse(&self.root)?;
+            let mut reclaimed = 0;
+            for slot in 0..CARGO_TARGET_POOL_SLOTS {
+                let path = self.lease_file(slot);
+                let stale = match self.read_lease(slot) {
+                    Ok(Some(rec)) => Self::worktree_confirmed_missing(&rec.worktree_path),
+                    Ok(None) => false,
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => true,
+                    Err(_) => false,
+                };
+                if stale {
+                    crate::storage::remove_if_present(&path)?;
+                    reclaimed += 1;
+                }
+            }
+            Ok(reclaimed)
+        })
+    }
+}
+
+pub(in crate::worktrees) fn release_cargo_target_slot(
+    worktree_root: &Path, worktree_id: &str, worktree_path: Option<&Path>,
+) {
+    if let Some(pool) = CargoTargetPool::for_worktree_root(worktree_root) {
+        let _ = pool.release(worktree_id, worktree_path);
+    }
+}
+
+pub(in crate::worktrees) fn entry_present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) const ADMIN_MARKERS: &[&str] = &[
+    "modules", "locked", "index.lock", "rebase-merge", "rebase-apply",
+    "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+    "BISECT_LOG", "AUTO_MERGE",
+];
+
+pub(super) fn is_admin_marker(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| ADMIN_MARKERS.iter().any(|m| s.eq_ignore_ascii_case(m)))
+}
+
+pub(in crate::worktrees) fn check_admin_markers(admin: &Path) -> Result<(), WorktreeError> {
+    for entry in fs::read_dir(admin)? {
+        if is_admin_marker(&entry?.file_name()) {
+            return Err(WorktreeError::Conflict(
+                "locked worktree, submodule or Git operation in progress".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+type Inventory = BTreeSet<String>;
+
+fn identity_of(file: &fs::File) -> io::Result<crate::tokens::FileIdentity> {
+    crate::tokens::file_identity(file, &file.metadata()?)
+        .ok_or_else(|| io::Error::other("missing file ID"))
+}
+
+// Hash the relative name, type, file ID and bytes. The record discloses
+// neither file names nor file contents. A partial walk can only lose entries.
+fn fingerprint(
+    relative: &Path,
+    mut file: &fs::File,
+    directory: bool,
+) -> Result<String, WorktreeError> {
+    use std::io::Read;
+    let meta = file.metadata()?;
+    let expected_type = if directory { meta.is_dir() } else { meta.is_file() };
+    if is_reparse_or_symlink(&meta) || !expected_type {
+        return Err(io::Error::other("unsafe inventory entry").into());
+    }
+    let relative = relative.as_os_str().as_encoded_bytes();
+    let mut hash = blake3::Hasher::new();
+    hash.update(&(relative.len() as u64).to_le_bytes());
+    hash.update(relative);
+    hash.update(&[u8::from(directory)]);
+    let id = identity_of(file)?;
+    if !directory {
+        let mut buf = [0; 4096];
+        let mut left = meta.len();
+        while left > 0 {
+            crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
+            let n = left.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n])?;
+            hash.update(&buf[..n]);
+            left -= n as u64;
+        }
+        let after = file.metadata()?;
+        if after.len() != meta.len() || after.modified()? != meta.modified()? {
+            return Err(io::Error::other("file changed during inventory").into());
+        }
+    }
+    hash.update(&serde_json::to_vec(&id).map_err(io::Error::other)?);
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+fn verify_entry(
+    contents: Option<&Inventory>,
+    relative: &Path,
+    file: &fs::File,
+    directory: bool,
+) -> Result<(), WorktreeError> {
+    if let Some(contents) = contents {
+        if !contents.contains(&fingerprint(relative, file, directory)?) {
+            return Err(WorktreeError::Conflict("quarantine entry changed".into()));
+        }
+    } else {
+        // Handle-pinned FileIdentity check (zero file content reads).
+        let meta = file.metadata()?;
+        let expected_type = if directory { meta.is_dir() } else { meta.is_file() };
+        if is_reparse_or_symlink(&meta) || !expected_type {
+            return Err(WorktreeError::ForbiddenPath("unsafe quarantine entry".into()));
+        }
+        let _id = identity_of(file)?;
+    }
+    Ok(())
+}
+
 #[path = "removal.rs"]
 mod removal;
 #[cfg(test)]
-pub(super) use removal::SWAP_AT_RENAME;
+pub(super) use removal::{SWAP_AT_RENAME, remove_tree};
 pub(super) use removal::{
-    Directory, QuarantineGuard, RECORD, Record, check_admin_markers, entry_present, inventory,
+    Directory, GRAVEYARD_DIR, RECORD, Record, drain_graveyard_ticket, execute_quarantine_removal,
+    inventory, quarantine, resume_quarantine,
 };
-pub(super) use removal::{
-    QUARANTINE_PREFIX, quarantine, remove_worktree_locked, remove_worktree_with_options_and_timeout, resume_quarantine,
-};
-pub use removal::{remove_worktree, remove_worktree_with_options};
+pub(super) use super::service::remove_worktree_locked;
+pub use super::service::{remove_worktree, remove_worktree_with_options};
