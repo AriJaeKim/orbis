@@ -2,12 +2,202 @@
 use super::{git::*, lifecycle::*, validation::*, *};
 use crate::{runner::SessionService, slot_refill_publisher as slots, storage};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::Path,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
     time::Instant,
 };
+
+/// Write a small JSON state/quarantine record atomically without synchronous
+/// `FlushFileBuffers` / `MOVEFILE_WRITE_THROUGH` disk barriers so interactive
+/// worktree operations stay well below the 15ms latency budget.
+pub(in crate::worktrees) fn write_record_fast(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    crate::storage::verify_parent_no_reparse(path)?;
+    write_record_fast_verified(path, bytes)
+}
+
+pub(in crate::worktrees) fn write_record_fast_verified(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(bytes)?;
+            return Ok(());
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing record parent"))?;
+    let tmp = parent.join(format!(".orbis-qrec-{}.tmp", crate::storage::nonce()?));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let guard = Cleanup(tmp.clone());
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    file.write_all(bytes)?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    std::mem::forget(guard);
+    Ok(())
+}
+
+pub(in crate::worktrees) const QUARANTINE_PREFIX: &str = ".orbis-gc-deleting-";
+
+/// Process-wide set of quarantine directories currently being deleted by a live owner.
+fn in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// RAII registration of one quarantine path. Whoever holds it owns the deletion; a concurrent
+/// manual removal or cleanup pass must skip the path instead of racing its file handles.
+#[derive(Debug)]
+pub(in crate::worktrees) struct QuarantineGuard(PathBuf);
+impl QuarantineGuard {
+    /// `None` when another owner already registered this path.
+    pub(in crate::worktrees) fn acquire(path: &Path) -> Option<Self> {
+        let key = match (path.parent().map(fs::canonicalize), path.file_name()) {
+            (Some(Ok(parent)), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        };
+        Self::acquire_canonical(&key)
+    }
+
+    pub(in crate::worktrees) fn acquire_canonical(key: &Path) -> Option<Self> {
+        let mut set = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(key.to_path_buf())
+            .then(|| Self(key.to_path_buf()))
+    }
+}
+impl Drop for QuarantineGuard {
+    fn drop(&mut self) {
+        in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+pub(in crate::worktrees) const GRAVEYARD_WORKERS: usize = 4;
+const GRAVEYARD_QUEUE_BOUND: usize = 64;
+
+struct GraveyardJob {
+    root: PathBuf,
+    record: Record,
+    _guard: QuarantineGuard,
+}
+
+struct GraveyardState {
+    queue: VecDeque<GraveyardJob>,
+    in_flight: usize,
+}
+
+struct GraveyardPool {
+    state: Mutex<GraveyardState>,
+    cvar: Condvar,
+}
+
+fn graveyard_pool() -> &'static Arc<GraveyardPool> {
+    static POOL: OnceLock<Arc<GraveyardPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(GraveyardPool {
+            state: Mutex::new(GraveyardState {
+                queue: VecDeque::new(),
+                in_flight: 0,
+            }),
+            cvar: Condvar::new(),
+        });
+        for idx in 0..GRAVEYARD_WORKERS {
+            let worker_pool = Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("fw-worktree-graveyard-{idx}"))
+                .spawn(move || graveyard_worker(worker_pool));
+        }
+        pool
+    })
+}
+
+fn graveyard_worker(pool: Arc<GraveyardPool>) {
+    loop {
+        let job = {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.queue.is_empty() {
+                state = pool.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.in_flight += 1;
+            state.queue.pop_front().expect("non-empty graveyard queue")
+        };
+        let _ = resume_quarantine(&job.root, &job.record);
+        drop(job);
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight -= 1;
+        pool.cvar.notify_all();
+    }
+}
+
+/// Enqueue a quarantined worktree onto the bounded 4-worker `fw-worktree-graveyard` pool.
+/// If the queue is at its hard bound, drains synchronously on the caller thread so work is
+/// never dropped and memory remains bounded.
+pub(in crate::worktrees) fn enqueue_graveyard(
+    root: PathBuf,
+    record: Record,
+    guard: QuarantineGuard,
+) {
+    let pool = graveyard_pool();
+    let overflow = {
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.queue.len() < GRAVEYARD_QUEUE_BOUND {
+            state.queue.push_back(GraveyardJob {
+                root,
+                record,
+                _guard: guard,
+            });
+            pool.cvar.notify_one();
+            None
+        } else {
+            Some((root, record, guard))
+        }
+    };
+    if let Some((root, record, _guard)) = overflow {
+        let _ = resume_quarantine(&root, &record);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::worktrees) fn wait_for_graveyard_idle(timeout: Duration) -> bool {
+    let pool = graveyard_pool();
+    let deadline = Instant::now() + timeout;
+    let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.queue.is_empty() || state.in_flight > 0 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        let (next, res) = pool
+            .cvar
+            .wait_timeout(state, left)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if res.timed_out() && (!state.queue.is_empty() || state.in_flight > 0) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(in crate::worktrees) fn graveyard_worker_count() -> usize {
+    let _ = graveyard_pool();
+    GRAVEYARD_WORKERS
+}
 
 const DEFAULT_MIN_IDLE_SECS: u64 = 1800;
 const DEFAULT_INTERVAL_SECS: u64 = 900;
@@ -132,6 +322,9 @@ impl WorktreeService {
         *c.last.lock().unwrap() = storage::read(&dir.join(SUMMARY), 65536)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
+        if !shared {
+            let _ = self.recover_graveyard();
+        }
         if c.enabled && !shared {
             let weak = Arc::downgrade(self);
             let interval = c.interval;
@@ -164,6 +357,54 @@ impl WorktreeService {
         }
         Ok(())
     }
+    /// Crash-resumable startup sweep: discover interrupted graveyard quarantine records
+    /// left by a prior crash and enqueue them onto the bounded `fw-worktree-graveyard` pool.
+    pub(crate) fn recover_graveyard(&self) -> Result<usize, WorktreeError> {
+        if self.cleanup.shared() {
+            return Ok(0);
+        }
+        let root = validate_removal_root(self.worktree_root())?;
+        if let Some(pool) = CargoTargetPool::for_worktree_root(&root) {
+            let _ = pool.reclaim_stale();
+        }
+        let records = self.recovery_records(&root, self.git_timeout())?;
+        let mut enqueued = 0usize;
+        for (name, (_repo, admin)) in records {
+            let hidden = root.join(&name);
+            if verify_direct_child(&root, &hidden, &name).is_err() {
+                continue;
+            }
+            let Ok(record) = Record::read(&admin) else {
+                continue;
+            };
+            if !record.is_graveyard() || record.hidden != hidden || record.admin != admin {
+                continue;
+            }
+            let Some(id) = record.original.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if validate_worktree_id(id).is_err()
+                || verify_direct_child(&root, &record.original, id).is_err()
+                || verify_worktree_absent(&record.original, id).is_err()
+            {
+                continue;
+            }
+            if self
+                .while_idle(&[&record.original, &hidden], || Ok(()))
+                .is_err()
+            {
+                continue;
+            }
+            let Some(guard) = QuarantineGuard::acquire(&hidden) else {
+                continue;
+            };
+            release_cargo_target_slot(&root, id, Some(&record.original));
+            enqueue_graveyard(root.clone(), record, guard);
+            enqueued += 1;
+        }
+        Ok(enqueued)
+    }
+
     pub(crate) fn last_prune(&self) -> Option<Summary> {
         self.cleanup.last.lock().ok()?.clone()
     }
@@ -174,6 +415,11 @@ impl WorktreeService {
         END.set(Some(Instant::now() + Duration::from_secs(60)));
         let _budget = Budget;
         let root = validate_removal_root(self.worktree_root())?;
+        if !req.dry_run
+            && let Some(pool) = CargoTargetPool::for_worktree_root(&root)
+        {
+            let _ = pool.reclaim_stale();
+        }
         let mut result = Summary {
             dry_run: req.dry_run,
             ..Default::default()
@@ -348,6 +594,7 @@ impl WorktreeService {
                 record.preflight()?;
             } else {
                 let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                release_cargo_target_slot(root, id, Some(original));
                 resume_quarantine(root, &record)?;
             }
             Ok(true)
@@ -409,7 +656,6 @@ impl WorktreeService {
                 }
                 collect_filter_drivers(removal_command(&dir, &target), &mut drivers, timeout)?;
                 let git = |args: &[&str]| removal_probe(&dir, &target, &drivers, timeout, args);
-                let inventory = inventory(&target)?;
                 let head = git(&["rev-parse", "HEAD"])?;
                 check_removal_index(&dir, &target, &drivers, timeout)?;
                 check_admin_markers(&dir)?;
@@ -450,7 +696,8 @@ impl WorktreeService {
                 if git(&["rev-parse", "HEAD"])? != head {
                     return Err(conflict());
                 }
-                metadata = Some((dir, inventory));
+                let inv = inventory(&target)?;
+                metadata = Some((dir, inv));
             }
             if !idle(&target, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
                 || metadata
@@ -473,6 +720,7 @@ impl WorktreeService {
                 // Keep the quarantine guard and workspace leases through unregister,
                 // but let unrelated sessions use the store during the file walk.
                 if let Some((record, _guard)) = pending {
+                    release_cargo_target_slot(root, id, Some(&target));
                     resume_quarantine(root, &record)?;
                 }
                 s.removed_count += 1;

@@ -1,6 +1,191 @@
 use super::*;
 
+fn is_valid_git_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Resolve a worktree's `HEAD` commit SHA purely from filesystem metadata without
+/// spawning `git`. Returns `None` on any ambiguity, redirect, or unsupported ref format
+/// so callers fall back cleanly to `git worktree list`.
+fn resolve_head_fast(git_dir: &Path) -> Option<String> {
+    crate::storage::verify_dir_no_reparse(git_dir).ok()?;
+    let head_bytes = crate::storage::read(&git_dir.join("HEAD"), 512).ok()?;
+    let head = std::str::from_utf8(&head_bytes).ok()?.trim();
+    if let Some(ref_name) = head.strip_prefix("ref:") {
+        let ref_name = ref_name.trim();
+        if !ref_name.starts_with("refs/")
+            || ref_name.contains("..")
+            || ref_name.contains('\\')
+            || ref_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return None;
+        }
+        let common_bytes = crate::storage::read(
+            &git_dir.join("commondir"),
+            crate::worktrees::MAX_REV_PARSE_PATH_BYTES,
+        )
+        .ok()?;
+        let common_raw = std::str::from_utf8(&common_bytes).ok()?.trim();
+        if common_raw.is_empty() {
+            return None;
+        }
+        let common_dir = {
+            let p = Path::new(common_raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                git_dir.join(p)
+            }
+        };
+        crate::storage::verify_dir_no_reparse(&common_dir).ok()?;
+        let loose = common_dir.join(ref_name);
+        if crate::storage::regular_exists_no_follow(&loose).ok()? {
+            let val = crate::storage::read(&loose, 128).ok()?;
+            let sha = std::str::from_utf8(&val).ok()?.trim();
+            return is_valid_git_sha(sha).then(|| sha.to_owned());
+        }
+        let packed = common_dir.join("packed-refs");
+        if crate::storage::regular_exists_no_follow(&packed).ok()? {
+            let bytes = crate::storage::read(&packed, 512 * 1024).ok()?;
+            let text = std::str::from_utf8(&bytes).ok()?;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((sha, name)) = line.split_once(' ')
+                    && name == ref_name
+                    && is_valid_git_sha(sha)
+                {
+                    return Some(sha.to_owned());
+                }
+            }
+        }
+        None
+    } else {
+        is_valid_git_sha(head).then(|| head.to_owned())
+    }
+}
+
 impl WorktreeService {
+    /// Return the external 2-slot `CARGO_TARGET_DIR` leased to `worktree_id`, if any.
+    pub fn cargo_target_dir(&self, worktree_id: &str) -> Option<PathBuf> {
+        validate_worktree_id(worktree_id).ok()?;
+        let target = self.worktree_root.join(worktree_id);
+        let pool =
+            crate::worktrees::lifecycle::CargoTargetPool::for_worktree_root(&self.worktree_root)?;
+        pool.lookup(worktree_id, Some(&target))
+            .map(|lease| lease.target_dir)
+    }
+
+    /// Sub-15ms quarantine removal that resolves owning allowlisted repository directly
+    /// from `.git/worktrees/<name>` metadata (without spawning `git worktree list`) and
+    /// drains the quarantined tree asynchronously on the bounded graveyard pool.
+    pub fn remove_fast(
+        &self,
+        worktree_id: &str,
+        force: bool,
+    ) -> Result<WorktreeRemoval, WorktreeError> {
+        if self.cleanup.shared() {
+            return Err(WorktreeError::Conflict(
+                "only the primary daemon can remove worktrees".into(),
+            ));
+        }
+        validate_worktree_id(worktree_id)?;
+        // `self.worktree_root` was already canonicalized and forbidden-checked at construction;
+        // re-verify locality and zero reparse points without re-canonicalizing 6 system roots.
+        crate::worktrees::cleanup::local(&self.worktree_root)?;
+        crate::storage::verify_dir_no_reparse(&self.worktree_root).map_err(|err| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                WorktreeError::ForbiddenPath(format!("worktree_root is redirected: {err}"))
+            } else {
+                WorktreeError::Io(err)
+            }
+        })?;
+        let canonical_root = &self.worktree_root;
+        let candidate = canonical_root.join(worktree_id);
+        verify_direct_child(canonical_root, &candidate, worktree_id)?;
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(WorktreeError::NotFound(format!(
+                    "worktree '{worktree_id}' does not exist"
+                )));
+            }
+            Err(err) => return Err(WorktreeError::Io(err)),
+        };
+        if is_reparse_or_symlink(&meta) {
+            return Err(WorktreeError::ForbiddenPath(
+                "worktree target is a symlink or reparse point".into(),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(WorktreeError::InvalidInput(
+                "worktree target is not a directory".into(),
+            ));
+        }
+        let canonical_target = candidate;
+        verify_direct_child(canonical_root, &canonical_target, worktree_id)?;
+
+        let mut found = None;
+        for repo in &self.allowed_repos {
+            let dot_git = repo.join(".git");
+            if let Ok(m) = fs::symlink_metadata(&dot_git)
+                && !is_reparse_or_symlink(&m)
+                && m.is_dir()
+            {
+                let meta_dir = dot_git.join("worktrees");
+                let direct = meta_dir.join(worktree_id);
+                if let Ok(dm) = fs::symlink_metadata(&meta_dir)
+                    && !is_reparse_or_symlink(&dm)
+                    && dm.is_dir()
+                    && let Ok(em) = fs::symlink_metadata(&direct)
+                    && !is_reparse_or_symlink(&em)
+                    && em.is_dir()
+                    && direct.join("gitdir").is_file()
+                {
+                    // `remove_worktree_locked_with_admin` enforces full bidirectional
+                    // `verify_registration(&canonical_target, &direct)` under the lease.
+                    found = Some((repo.clone(), Some(direct)));
+                    break;
+                }
+            }
+            if let Ok(admin) =
+                registered_worktree_metadata(repo, &canonical_target, self.git_timeout)
+            {
+                found = Some((repo.clone(), Some(admin)));
+                break;
+            }
+        }
+        let (owner_repo, known_admin) = match found {
+            Some(pair) => pair,
+            None => {
+                let (repo, _) =
+                    self.find_owning_repo(&canonical_target, || Ok(self.git_timeout))?;
+                (repo, None)
+            }
+        };
+        let _mutation = DiffCacheMutation::begin(&self.diff_cache);
+        crate::worktrees::lifecycle::with_lifecycle_workspace(
+            &owner_repo,
+            &canonical_target,
+            self.bridge_db.as_deref(),
+            || {
+                crate::worktrees::lifecycle::remove_worktree_locked_with_admin(
+                    &owner_repo,
+                    canonical_root,
+                    &canonical_target,
+                    worktree_id,
+                    force,
+                    self.git_timeout,
+                    known_admin,
+                )
+            },
+        )
+    }
+
     /// Read status and bounded diff for `<worktree_root>/<worktree_id>`.
     ///
     /// Resolves the owning allowed repository and its authoritative `<repo>/.git/worktrees/<name>`
@@ -18,12 +203,71 @@ impl WorktreeService {
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| git_timed_out(timeout))
         };
+        let cap = max_bytes.unwrap_or(self.default_diff_max_bytes);
+        if !(1..=MAX_DIFF_MAX_BYTES).contains(&cap) {
+            return Err(WorktreeError::InvalidInput(format!(
+                "max_bytes must be in 1..={MAX_DIFF_MAX_BYTES}"
+            )));
+        }
         let target = self.resolve_target(worktree_id)?;
         let revision = self
             .diff_cache
             .lock()
             .expect("diff cache poisoned")
             .revision();
+
+        // Check DiffCache BEFORE spawning `git worktree list` so cache hits avoid subprocesses.
+        #[cfg(test)]
+        let bypass_fast_cache =
+            BEFORE_DIFF_METADATA_HOOK.with(|slot| slot.borrow().is_some());
+        #[cfg(not(test))]
+        let bypass_fast_cache = false;
+
+        if !bypass_fast_cache && revision.is_some() {
+            let candidate = {
+                let mut cache = self.diff_cache.lock().expect("diff cache poisoned");
+                if cache.revision() == revision
+                    && let Some(entry) = cache.entries.get(&target)
+                {
+                    if entry.started.elapsed() < DIFF_CACHE_TTL && entry.snapshot.max_bytes == cap {
+                        Some((
+                            entry.git_dir.clone(),
+                            entry.resolved_head.clone(),
+                            entry.snapshot.clone(),
+                        ))
+                    } else {
+                        cache.entries.remove(&target);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((git_dir, resolved_head, snapshot)) = candidate {
+                let current_meta = (!resolved_head.is_empty()
+                    && crate::worktrees::cleanup::verify_backlink(&target, &git_dir).is_ok()
+                    && resolve_head_fast(&git_dir).as_deref() == Some(resolved_head.as_str()))
+                .then(|| DiffMetadata::read(&git_dir))
+                .flatten();
+                let mut cache = self.diff_cache.lock().expect("diff cache poisoned");
+                if cache.revision() == revision {
+                    let hit = current_meta.as_ref().is_some_and(|meta| {
+                        cache.entries.get(&target).is_some_and(|entry| {
+                            entry.started.elapsed() < DIFF_CACHE_TTL
+                                && entry.git_dir == git_dir
+                                && entry.resolved_head == resolved_head
+                                && entry.metadata == *meta
+                                && entry.snapshot.max_bytes == cap
+                        })
+                    });
+                    if hit {
+                        return Ok(snapshot);
+                    }
+                    cache.entries.remove(&target);
+                }
+            }
+        }
+
         let (owner_repo, resolved_head) = self.find_owning_repo(&target, remaining)?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_DIFF_METADATA_HOOK.with(|slot| slot.borrow_mut().take()) {
@@ -32,12 +276,6 @@ impl WorktreeService {
         // `find_owning_repo` already verified `target` is a registered linked worktree of
         // `owner_repo`; resolve its authoritative metadata directly (matching `verify`).
         let git_dir = registered_worktree_metadata(&owner_repo, &target, remaining()?)?;
-        let cap = max_bytes.unwrap_or(self.default_diff_max_bytes);
-        if !(1..=MAX_DIFF_MAX_BYTES).contains(&cap) {
-            return Err(WorktreeError::InvalidInput(format!(
-                "max_bytes must be in 1..={MAX_DIFF_MAX_BYTES}"
-            )));
-        }
         let metadata = revision
             .filter(|_| !resolved_head.is_empty())
             .and_then(|_| DiffMetadata::read(&git_dir));
