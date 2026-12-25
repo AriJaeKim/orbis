@@ -229,7 +229,7 @@ test("/v1/live schema: fwNormalizeCollab and swimlanes fall back to gate_queue a
     generated_at: "2026-12-25T01:00:00Z",
     gate_queue: {
       available: true,
-      running: [{ id: "r1", pr: 661, head_short: "abc1234", runner_host: "Ariels-PC", elapsed_s: 120 }],
+      running: [{ id: "r1", pr: 661, head_short: "abc1234", runner_host: "peer-alpha", elapsed_s: 120 }],
       queued: [{ id: "q1", pr: 662, head_short: "def5678", slot: "core" }]
     },
     collab: {
