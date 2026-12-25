@@ -152,6 +152,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("warm_budget", "<fw>/<warm-profile>/budget.json", ExternalJson, "colab_clear_lock", None),
     store!("warm_result", "<fw>/<warm-profile>/last-result.json", ExternalJson, "colab_clear_lock", None),
     store!("mcp_provider_configs", "<home>/<provider-mcp-config>", ExternalJson, "mcp_manager::config", None),
+    store!("token_cost_ledger", "token-cost-ledger.jsonl", LockOrLog, "token_economics::cost_ledger", None),
+    store!("token_cost_ledger_lock", "token-cost-ledger.lock", LockOrLog, "token_economics::cost_ledger", None),
     store!("config", "config.json", BootstrapOnly, "runtime::config", None),
 ];
 
