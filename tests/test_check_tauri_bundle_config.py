@@ -230,7 +230,7 @@ class UpdaterTests(Fixture):
         self.assert_fails("updater", "createUpdaterArtifacts")
 
     def test_updater_dependency_and_permission_fail(self):
-        self.edit_text(ctb.CARGO_TOML, 'serde_json = "1"', 'serde_json = "1"\ntauri-plugin-updater = "2"')
+        self.edit_text(ctb.CARGO_TOML, "[dependencies]\n", '[dependencies]\ntauri-plugin-updater = "2"\n')
         cap = self.root / ctb.TAURI_DIR / "capabilities" / "default.json"
         data = json.loads(cap.read_text(encoding="utf-8"))
         data["permissions"].append("updater:default")
@@ -240,8 +240,8 @@ class UpdaterTests(Fixture):
 
 
     def test_renamed_cargo_and_aliased_npm_updater_fail(self):
-        self.edit_text(ctb.CARGO_TOML, 'serde_json = "1"',
-                       'serde_json = "1"\nupd = { package = "tauri-plugin-updater", version = "2" }')
+        self.edit_text(ctb.CARGO_TOML, "[dependencies]\n",
+                       '[dependencies]\nupd = { package = "tauri-plugin-updater", version = "2" }\n')
         self.edit_text(ctb.PACKAGE_JSON, '"react": "^18.3.1",',
                        '"react": "^18.3.1",\n    "upd": "npm:@tauri-apps/plugin-updater@^2",')
         failed = self.assert_fails("updater", "upd (renamed tauri-plugin-updater)")
