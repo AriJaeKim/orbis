@@ -417,19 +417,19 @@ impl WorkloadBalancer {
 }
 
 #[cfg(test)]
-mod boot_clock_tests {
+pub(super) mod boot_clock_tests {
     use super::super::witness::Memory;
     use super::*;
     use fw_core::boot_clock::FakeBootClock;
     use std::sync::Weak;
 
     const PEER: &str = "linked.example.org";
-    const POLL_MS: u64 = 10_000;
+    pub(in super::super) const POLL_MS: u64 = 10_000;
     const START_MS: u64 = 5_000_000;
     const WALL_MS: i64 = 1_780_000_000_000;
 
-    struct Node {
-        b: Arc<WorkloadBalancer>,
+    pub(in super::super) struct Node {
+        pub(in super::super) b: Arc<WorkloadBalancer>,
         id: String,
         clock: Arc<FakeBootClock>,
     }
@@ -454,7 +454,7 @@ mod boot_clock_tests {
                 .unwrap();
             Self { b: Arc::new(b), id, clock }
         }
-        fn poll(&self) -> bool {
+        pub(in super::super) fn poll(&self) -> bool {
             self.b.refresh_lease(self.b.lease_links().unwrap()).is_some()
         }
         fn lease(&self) -> Lease {
@@ -471,13 +471,19 @@ mod boot_clock_tests {
         }
     }
 
-    fn link(a: &Node, b: &Node, up: bool) {
+    pub(in super::super) fn link(a: &Node, b: &Node, up: bool) {
         a.reach(up.then_some(b));
         b.reach(up.then_some(a));
     }
-    fn advance(a: &Node, b: &Node, ms: u64) {
+    pub(in super::super) fn advance(a: &Node, b: &Node, ms: u64) {
         a.clock.advance(ms);
         b.clock.advance(ms);
+    }
+    /// Waits `TTL_SECS`. `readers` poll once on the way so that their wait counts as unbroken.
+    pub(in super::super) fn wait_ttl(a: &Node, b: &Node, readers: &[&Node]) {
+        advance(a, b, TTL_SECS * MS_PER_SEC / 2);
+        assert!(readers.iter().all(|node| !node.poll()));
+        advance(a, b, TTL_SECS * MS_PER_SEC / 2);
     }
     /// A owns the lease and both sides are connected.
     fn pair(witness: [Option<Arc<Memory>>; 2]) -> (Node, Node) {
@@ -488,7 +494,7 @@ mod boot_clock_tests {
         assert!(a.b.can_dispatch() && !b.b.can_dispatch());
         (a, b)
     }
-    fn witnessed() -> (Node, Node, Arc<Memory>, Arc<Memory>) {
+    pub(in super::super) fn witnessed() -> (Node, Node, Arc<Memory>, Arc<Memory>) {
         let wa = Arc::new(Memory::default());
         let wb = Arc::new(wa.another_client());
         let (a, b) = pair([Some(wa.clone()), Some(wb.clone())]);
@@ -577,22 +583,6 @@ mod boot_clock_tests {
     }
 
     #[test]
-    fn a_replaced_owner_does_not_return_through_a_deleted_record() {
-        let (a, b, wa, _) = witnessed();
-        link(&a, &b, false);
-        advance(&a, &b, TTL_SECS * MS_PER_SEC);
-        assert!(!b.poll());
-        advance(&a, &b, TTL_SECS * MS_PER_SEC);
-        assert!(b.poll() && b.b.can_dispatch());
-        // A slept through this and still has its own old lease.
-        wa.delete();
-        assert!(!a.poll() && !a.b.can_dispatch());
-        advance(&a, &b, POLL_MS);
-        assert!(b.poll() && b.b.can_dispatch(), "the live owner writes the record again");
-        assert!(!a.poll() && !a.b.can_dispatch());
-    }
-
-    #[test]
     fn partition_has_no_owner_when_nobody_reaches_the_witness() {
         for (phase, b_first) in ORDERS {
             let (a, b, wa, wb) = witnessed();
@@ -620,7 +610,7 @@ mod boot_clock_tests {
             advance(&a, &b, 40_000);
             // Neither is active and there is no record, so both wait first.
             assert!(!a.poll() && !b.poll());
-            advance(&a, &b, TTL_SECS * MS_PER_SEC);
+            wait_ttl(&a, &b, &[&a, &b]);
             let (a, b) = (Arc::new(a), Arc::new(b));
             // The second node votes completely between the first one's read and swap.
             let (slow, fast, witness) = if a_swaps_first { (&b, &a, &wb) } else { (&a, &b, &wa) };
@@ -743,7 +733,9 @@ mod boot_clock_tests {
         // A stops. B first has to see the witness record stay unchanged for a full wait.
         advance(&a, &b, TTL_SECS * MS_PER_SEC);
         assert!(!b.poll());
-        advance(&a, &b, TTL_SECS * MS_PER_SEC - 1);
+        advance(&a, &b, POLL_MS);
+        assert!(!b.poll());
+        advance(&a, &b, TTL_SECS * MS_PER_SEC - POLL_MS - 1);
         assert!(!b.poll());
         advance(&a, &b, 1);
         assert!(b.poll());
@@ -763,7 +755,7 @@ mod boot_clock_tests {
         link(&a, &b, false);
         advance(&a, &b, 40_000);
         assert!(!a.poll() && !b.poll());
-        advance(&a, &b, TTL_SECS * MS_PER_SEC);
+        wait_ttl(&a, &b, &[&a, &b]);
         wa.lose_next_reply();
         assert!(!a.poll() && !a.b.can_dispatch());
         assert!(!b.poll(), "the write may have counted");

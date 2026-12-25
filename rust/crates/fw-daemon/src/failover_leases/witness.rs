@@ -6,7 +6,7 @@
 //!
 //! R2 and GitHub are alternatives, not failovers for each other. Two stores
 //! could each elect a different owner, so a lease names the one store it uses.
-use super::{Fence, Lease, MAX_BYTES, MS_PER_SEC, State, TTL_SECS};
+use super::{Fence, Lease, MAX_BYTES, MS_PER_SEC, State, TTL_SECS, WITNESS_MAX_GAP_MS, WitnessSeen};
 use crate::{
     browser_url_policy::resolve_public_addrs_with_deadline, preview_routes::fetch::DeadlineTcpStream,
 };
@@ -124,13 +124,16 @@ impl Fence {
         store.swap(&group, expected, &body).map_err(failed).ok()?.then_some(next)
     }
 
+    /// True once regular reads have returned the same `tag` for `TTL_SECS`.
+    /// After a longer gap the owner may have renewed unseen, so the wait restarts.
     fn witness_expired(&self, tag: &str, now_ms: u64) -> Option<bool> {
-        let mut seen = self.witness_seen.lock().ok()?;
-        let since = match seen.as_ref() {
-            Some((known, since)) if known == tag => *since,
-            _ => seen.insert((tag.to_owned(), now_ms)).1,
+        let mut slot = self.witness_seen.lock().ok()?;
+        let unbroken = |s: &WitnessSeen| {
+            s.tag == tag && now_ms.checked_sub(s.last_ms).is_some_and(|gap| gap <= WITNESS_MAX_GAP_MS)
         };
-        Some(now_ms.checked_sub(since)? >= TTL_SECS * MS_PER_SEC)
+        let first_ms = slot.take().filter(unbroken).map_or(now_ms, |s| s.first_ms);
+        *slot = Some(WitnessSeen { tag: tag.to_owned(), first_ms, last_ms: now_ms });
+        Some(now_ms.checked_sub(first_ms)? >= TTL_SECS * MS_PER_SEC)
     }
 }
 

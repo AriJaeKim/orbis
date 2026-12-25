@@ -42,6 +42,10 @@ const OWNER_WINDOW_MS: u64 = 26_000;
 /// Renew through the witness from this age. Leaves time for one slow attempt
 /// and one missed 10 s poll before the owner window ends.
 const WITNESS_RENEW_AFTER_MS: u64 = 8_000;
+/// Longest time between two witness reads that still counts as watching it.
+/// Allows one missed 10 s poll and a slow request. It must stay below `TTL_SECS`:
+/// a standby that received a lease does not read again for that long.
+const WITNESS_MAX_GAP_MS: u64 = 26_000;
 const MS_PER_SEC: u64 = 1_000;
 pub(crate) const MAX_BYTES: usize = 192 * 1024;
 const FILE: &str = "failover-leases.json";
@@ -196,6 +200,14 @@ struct Seen {
     boot_ms: u64,
 }
 
+/// An unbroken run of witness reads with the same result, on the local boot clock.
+struct WitnessSeen {
+    /// The record's tag, or `witness::ABSENT`.
+    tag: String,
+    first_ms: u64,
+    last_ms: u64,
+}
+
 /// This process may launch under `epoch` until `OWNER_WINDOW_MS` after `started_ms`.
 /// Never stored, so a restarted owner has to be voted in again.
 #[derive(Clone, Copy)]
@@ -216,8 +228,7 @@ pub(crate) struct Fence {
     clock_steps: Mutex<ClockStepDetector>,
     seen: Mutex<Option<Seen>>,
     witness: Option<Arc<dyn witness::WitnessClient>>,
-    /// The last witness tag, or `witness::ABSENT`, and when this process first read it.
-    witness_seen: Mutex<Option<(String, u64)>>,
+    witness_seen: Mutex<Option<WitnessSeen>>,
 }
 
 impl Fence {
@@ -337,7 +348,103 @@ impl Fence {
             }
             s.accept(next)
         })?;
-        self.lease_now(state.local.lease.as_ref()?)?;
+        let lease = state.local.lease.as_ref()?;
+        if lease.excluded.is_none() {
+            // The whole group is linked again. A later outage starts its own wait.
+            *self.witness_seen.lock().ok()? = None;
+        }
+        self.lease_now(lease)?;
         Some(state)
+    }
+}
+
+#[cfg(test)]
+mod witness_wait_tests {
+    use super::coordinator::boot_clock_tests::{POLL_MS, advance, link, wait_ttl, witnessed};
+    use super::*;
+
+    #[test]
+    fn a_replaced_owner_does_not_return_through_a_deleted_record() {
+        let (a, b, wa, _) = witnessed();
+        link(&a, &b, false);
+        advance(&a, &b, TTL_SECS * MS_PER_SEC);
+        assert!(!b.poll());
+        wait_ttl(&a, &b, &[&b]);
+        assert!(b.poll() && b.b.can_dispatch());
+        // A slept through this and still has its own old lease.
+        wa.delete();
+        assert!(!a.poll() && !a.b.can_dispatch());
+        advance(&a, &b, POLL_MS);
+        assert!(b.poll() && b.b.can_dispatch(), "the live owner writes the record again");
+        assert!(!a.poll() && !a.b.can_dispatch());
+    }
+
+    #[test]
+    fn a_missing_record_from_an_earlier_outage_does_not_count() {
+        let (a, b, wa, _) = witnessed();
+        // Outage 1: only B reaches the witness, and it finds no record.
+        link(&a, &b, false);
+        wa.set_up(false);
+        advance(&a, &b, TTL_SECS * MS_PER_SEC);
+        assert!(!a.poll() && !b.poll());
+        assert!(b.b.fence.witness_seen.lock().unwrap().is_some());
+
+        link(&a, &b, true);
+        wa.set_up(true);
+        for _ in 0..360 {
+            assert!(a.poll() && !b.poll());
+            advance(&a, &b, POLL_MS);
+        }
+        assert!(a.poll() && a.b.can_dispatch());
+        assert!(b.b.fence.witness_seen.lock().unwrap().is_none(), "a healthy group forgets the reading");
+
+        // Outage 2: A renews alone at 10, 20 and 30 s. Then the record is deleted.
+        link(&a, &b, false);
+        for _ in 0..3 {
+            advance(&a, &b, POLL_MS);
+            assert!(a.poll());
+        }
+        wa.delete();
+        advance(&a, &b, 2_000);
+        assert!(!b.poll(), "took over from a live owner");
+        assert!(a.b.can_dispatch() && !b.b.can_dispatch());
+    }
+
+    #[test]
+    fn a_standby_that_sleeps_during_an_outage_waits_again() {
+        let (a, b, wa, _) = witnessed();
+        let renew = |times: usize| {
+            for _ in 0..times {
+                advance(&a, &b, POLL_MS);
+                assert!(a.poll());
+            }
+        };
+        link(&a, &b, false);
+        renew(3);
+        wa.delete();
+        advance(&a, &b, 2_000);
+        assert!(!b.poll(), "first reading without a record");
+        // B sleeps while A renews. The record is deleted again before B wakes.
+        renew(4);
+        wa.delete();
+        assert!(!b.poll(), "took over from a live owner");
+        assert!(a.b.can_dispatch() && !b.b.can_dispatch());
+        // A stops. B takes over after a full wait of its own.
+        wait_ttl(&a, &b, &[&b]);
+        assert!(!a.b.can_dispatch() && b.poll() && b.b.can_dispatch());
+    }
+
+    #[test]
+    fn a_wait_survives_one_missed_poll_but_no_longer_gap() {
+        for (gap_ms, unbroken) in [(WITNESS_MAX_GAP_MS, true), (WITNESS_MAX_GAP_MS + 1, false)] {
+            let (a, b, _, _) = witnessed();
+            link(&a, &b, false);
+            advance(&a, &b, TTL_SECS * MS_PER_SEC);
+            assert!(!b.poll());
+            advance(&a, &b, gap_ms);
+            assert!(!b.poll());
+            advance(&a, &b, TTL_SECS * MS_PER_SEC - gap_ms);
+            assert_eq!(b.poll(), unbroken, "gap of {gap_ms} ms");
+        }
     }
 }
