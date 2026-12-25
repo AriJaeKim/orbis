@@ -126,6 +126,8 @@ export const V1_ROUTES = Object.freeze({
   postPeersIdentityRevoke: "/v1/peers/identity/revoke",
   postPeersIdentityRotate: "/v1/peers/identity/rotate",
   postPeersPairingCode: "/v1/peers/pairing-code",
+  postPreviewFetch: "/v1/preview/fetch",
+  postPreviewSnapshot: "/v1/preview/snapshot",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",

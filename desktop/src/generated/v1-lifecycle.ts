@@ -2,6 +2,47 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
+export type PreviewFetchRequest = {
+  max_chars?: number | null;
+  timeout_ms?: number | null;
+  url: string;
+};
+export type PreviewFetchResponse = {
+  content_notice: string;
+  content_type?: string | null;
+  final_url: string;
+  ok: boolean;
+  schema_version: number;
+  status: number;
+  text: string;
+  title?: string | null;
+  truncated: boolean;
+  untrusted_external_content: boolean;
+  url: string;
+};
+export type PreviewSnapshotRequest = {
+  height?: number | null;
+  max_chars?: number | null;
+  timeout_ms?: number | null;
+  url?: string | null;
+  width?: number | null;
+};
+export type PreviewSnapshotResponse = {
+  content_notice: string;
+  final_url: string;
+  ok: boolean;
+  schema_version: number;
+  text: string;
+  title?: string | null;
+  truncated: boolean;
+  untrusted_external_content: boolean;
+  url: string;
+  viewport: PreviewViewport;
+};
+export type PreviewViewport = {
+  height: number;
+  width: number;
+};
 export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
 export type ThreadLifecycleCacheImpact = {
   cold_rebuild_tokens: number;
@@ -53,6 +94,55 @@ export type ThreadLifecycleObservation = {
   task_handoff_complete?: boolean;
   task_profile?: string;
   tool_output_bloat_ratio?: number;
+};
+export type TraceDeletedResponse = {
+  deleted: number;
+  schema_version: number;
+};
+export type TraceDetailResponse = {
+  duration_ms?: number | null;
+  finished_at?: number | null;
+  has_more: boolean;
+  host: string;
+  id: number;
+  limit: number;
+  offset: number;
+  output_bytes?: number | null;
+  output_chunk: string;
+  run_id: string;
+  schema_version: number;
+  started_at?: number | null;
+  state: string;
+  thread_id: string;
+  tool_name: string;
+  total_bytes?: number | null;
+};
+export type TraceListResponse = {
+  next_before_id?: number | null;
+  schema_version: number;
+  traces: Array<TraceSummaryRow>;
+};
+export type TracePolicyResponse = {
+  policy: TraceRetentionPolicy;
+  removed: number;
+  schema_version: number;
+};
+export type TraceRetentionPolicy = {
+  enabled: boolean;
+  max_bytes: number;
+  retention_days: number;
+};
+export type TraceSummaryRow = {
+  duration_ms?: number | null;
+  finished_at?: number | null;
+  host: string;
+  id: number;
+  output_bytes?: number | null;
+  run_id: string;
+  started_at?: number | null;
+  state: string;
+  thread_id: string;
+  tool_name: string;
 };
 export type TurnDependency = {
   created_at: string;

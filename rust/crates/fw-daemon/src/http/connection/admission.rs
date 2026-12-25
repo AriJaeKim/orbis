@@ -33,6 +33,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         Resource::CoachLessonsVerify | Resource::ColabStart | Resource::CoreVerify
         | Resource::DeviceAction(_) | Resource::DeviceScreenshot(_) | Resource::ImportService
         | Resource::LocalLlmStart | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot | Resource::PreviewFetch
         | Resource::ModelRefresh | Resource::PrCiRerun(_) | Resource::PreviewOpen
         | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
         | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe
@@ -204,6 +205,8 @@ mod tests {
             (Resource::DeviceAction("d"), WorkKind::Job),
             (Resource::DeviceScreenshot("d"), WorkKind::Job),
             (Resource::PreviewScreenshot, WorkKind::Job),
+            (Resource::PreviewSnapshot, WorkKind::Job),
+            (Resource::PreviewFetch, WorkKind::Job),
             (Resource::AdHocThreads, WorkKind::Prompt),
             (Resource::AdHocThread("a"), WorkKind::Callback),
             (Resource::LocalLlmStop, WorkKind::Callback),

@@ -87,4 +87,43 @@ fn preview_url_policy_applies_over_http_to_open_and_screenshot() {
     );
     assert_eq!(resumed.status, 400);
     assert_eq!(body(&resumed)["error"]["code"], "preview_url_metadata_blocked");
+
+    // Snapshot & fetch enforce auth, POST-only (405), query rejection, and strict public SSRF policy.
+    for path in ["/v1/preview/snapshot", "/v1/preview/fetch"] {
+        assert_unauthorized(&send(path, "", &json!({"url": "https://example.com/"})), path);
+        let get_raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{hdr}\r\n");
+        let method_err = route_full(
+            get_raw.as_bytes(),
+            &snapshot,
+            RouteServices {
+                preview_sessions: Some(&store),
+                live_services: Some(&live),
+                ..RouteServices::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        );
+        assert_eq!(method_err.status, 405, "{path}");
+
+        let http_host = |h: &str| format!("http://{h}");
+        for (blocked_url, expected_code) in [
+            (http_host("127.0.0.1:8080/v1/health"), "preview_url_private_blocked"),
+            (http_host("localhost:3000/"), "preview_url_private_blocked"),
+            (http_host("10.0.0.1/"), "preview_url_private_blocked"),
+            (http_host("192.168.1.10/"), "preview_url_private_blocked"),
+            (http_host("100.64.0.1/"), "preview_url_private_blocked"),
+            ("http://169.254.169.254/latest/meta-data/".to_owned(), "preview_url_metadata_blocked"),
+            ("http://[fe80::1]/".to_owned(), "preview_url_link_local_blocked"),
+            ("file:///etc/passwd".to_owned(), "invalid_preview_url"),
+        ] {
+            let resp = send(path, &hdr, &json!({"url": blocked_url}));
+            assert_eq!(resp.status, 400, "{path} {blocked_url}");
+            assert_eq!(
+                body(&resp),
+                json!({"schema_version": 1, "error": {"code": expected_code}}),
+                "{path} {blocked_url}"
+            );
+        }
+    }
 }

@@ -188,24 +188,32 @@ def tool_schema_sanitization(wiring_status):
 
 
 def preview_url_policy(wiring_status):
+    daemon = "rust/crates/fw-daemon/src/"
     status = wiring_status((
-        ("rust/crates/fw-daemon/src/browser_url_policy.rs", "pub fn check_preview_url("),
-        ("rust/crates/fw-daemon/src/preview_routes.rs", "browser_url_policy::check_preview_url(trimmed)"),
-        ("rust/crates/fw-daemon/src/preview_routes.rs", "validate_preview_url(&req.url)"),
-        ("rust/crates/fw-daemon/src/preview_routes.rs", "validate_preview_url(raw_url)"),
-        ("rust/crates/fw-daemon/src/http/interaction_routes.rs", "preview_routes::respond_open("),
-        ("rust/crates/fw-daemon/src/http/connection.rs", "preview_routes::respond_screenshot("),
+        (daemon + "browser_url_policy.rs", "pub fn parse_preview_url("),
+        (daemon + "browser_url_policy.rs", "pub fn parse_public_url("),
+        (daemon + "preview_routes.rs", "browser_url_policy::parse_preview_url(raw)"),
+        (daemon + "preview_routes.rs", "validate_preview_url(&req.url)"),
+        (daemon + "preview_routes.rs", "validate_preview_url(raw_url)"),
+        (daemon + "http/interaction_routes.rs", "preview_routes::respond_open("),
+        (daemon + "http/connection.rs", "preview_routes::respond_screenshot("),
+        (daemon + "http/connection.rs", "preview_routes::respond_snapshot("),
+        (daemon + "http/connection.rs", "preview_routes::respond_fetch("),
     ))
     return (
         f"**Preview URL safety** \u00b7 {status}. "
-        "Preview open and screenshot requests check the URL with "
-        "[browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) before a browser starts. "
-        "Loopback, LAN, Tailscale and public addresses are allowed. Refusals return HTTP 400 without echoing the URL: "
-        "`preview_url_metadata_blocked` (cloud metadata), `preview_url_link_local_blocked`, "
-        "`preview_url_contains_secret` (userinfo or a key-shaped value) and `invalid_preview_url` "
-        "(malformed, or not `http`/`https`). "
-        "The check does not resolve hostnames or follow redirects, so a page that redirects to a blocked address, "
-        "or a hostname that resolves to one, is not stopped."
+        "Preview open and screenshot requests check URLs with "
+        "[browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) "
+        "(`parse_preview_url`) before a browser starts (allowing loopback, LAN, "
+        "Tailscale and public addresses while refusing cloud metadata, link-local, "
+        "secret-bearing, and malformed URLs). Public extraction routes "
+        "(`POST /v1/preview/snapshot` and `POST /v1/preview/fetch`) enforce "
+        "`parse_public_url`, post-DNS IP pinning, redirect validation, and an "
+        "in-daemon loopback HTTP/CONNECT filtering proxy for headless Chromium "
+        "snapshots. Refusals return HTTP 400 without echoing the URL: "
+        "`preview_url_metadata_blocked`, `preview_url_link_local_blocked`, "
+        "`preview_url_private_blocked`, `preview_url_contains_secret`, and "
+        "`invalid_preview_url`."
     )
 
 

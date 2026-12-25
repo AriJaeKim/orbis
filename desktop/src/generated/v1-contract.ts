@@ -29,13 +29,18 @@ export type {
   TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 import type {
-  ThreadLifecycleEvaluation, ThreadLifecycleObservation, TurnEventsResponse, TurnSettlementResponse
+  PreviewFetchRequest, PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse,
+  ThreadLifecycleEvaluation, ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse,
+  TraceListResponse, TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse,
+  TurnSettlementResponse
 } from "./v1-lifecycle";
 export type {
-  DependencyKind, DependencyStatus, SettlementState, ThreadLifecycleCacheImpact,
-  ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
-  ThreadLifecycleObservation, TurnDependency, TurnEvent, TurnEventKind, TurnEventPayload,
-  TurnEventsResponse, TurnSettlementResponse
+  DependencyKind, DependencyStatus, PreviewFetchRequest, PreviewFetchResponse,
+  PreviewSnapshotRequest, PreviewSnapshotResponse, PreviewViewport, SettlementState,
+  ThreadLifecycleCacheImpact, ThreadLifecycleCosts, ThreadLifecycleDecision,
+  ThreadLifecycleEvaluation, ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse,
+  TraceListResponse, TracePolicyResponse, TraceRetentionPolicy, TraceSummaryRow, TurnDependency,
+  TurnEvent, TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
 } from "./v1-lifecycle";
 import type {
   AckMessageRequest, AckMessageResponse, DeadTargetsClearRequest, DeadTargetsClearResponse,
@@ -273,55 +278,6 @@ export type TogglesResponse = {
   tls_group?: string | null;
   toggles: ToggleSettings;
 };
-export type TraceDeletedResponse = {
-  deleted: number;
-  schema_version: number;
-};
-export type TraceDetailResponse = {
-  duration_ms?: number | null;
-  finished_at?: number | null;
-  has_more: boolean;
-  host: string;
-  id: number;
-  limit: number;
-  offset: number;
-  output_bytes?: number | null;
-  output_chunk: string;
-  run_id: string;
-  schema_version: number;
-  started_at?: number | null;
-  state: string;
-  thread_id: string;
-  tool_name: string;
-  total_bytes?: number | null;
-};
-export type TraceListResponse = {
-  next_before_id?: number | null;
-  schema_version: number;
-  traces: Array<TraceSummaryRow>;
-};
-export type TracePolicyResponse = {
-  policy: TraceRetentionPolicy;
-  removed: number;
-  schema_version: number;
-};
-export type TraceRetentionPolicy = {
-  enabled: boolean;
-  max_bytes: number;
-  retention_days: number;
-};
-export type TraceSummaryRow = {
-  duration_ms?: number | null;
-  finished_at?: number | null;
-  host: string;
-  id: number;
-  output_bytes?: number | null;
-  run_id: string;
-  started_at?: number | null;
-  state: string;
-  thread_id: string;
-  tool_name: string;
-};
 
 export type V1Requests = {
   postApprovalsIdDecide: DecisionInput;
@@ -350,6 +306,8 @@ export type V1Requests = {
   postPairingApprove: PairingApproveRequest;
   postPairingBegin: PairingBeginRequest;
   postPairingDisconnect: PairingDisconnectRequest;
+  postPreviewFetch: PreviewFetchRequest;
+  postPreviewSnapshot: PreviewSnapshotRequest;
   postProjectsProjectIdMemory: CreateProjectMemory;
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
   postPrompt: PromptRequest;
@@ -428,6 +386,8 @@ export type V1Responses = {
   postPairingBegin: PairingGrant;
   postPairingDisconnect: PairingDisconnected;
   getPairingSessions: PairingSessions;
+  postPreviewFetch: PreviewFetchResponse;
+  postPreviewSnapshot: PreviewSnapshotResponse;
   getProjectsProjectIdMemory: ProjectMemoryList;
   postProjectsProjectIdMemory: ProjectMemoryResponse;
   deleteProjectsProjectIdMemoryId: ProjectMemoryDeleted;

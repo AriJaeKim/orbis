@@ -38,6 +38,10 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("POST", V1_ROUTES.postHarnesses); },
     async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
       return request("GET", V1_ROUTES.getMemoryFiles); },
+    async postPreviewFetch<T>(request: Request<"POST", typeof V1_ROUTES.postPreviewFetch, T>) {
+      return request("POST", V1_ROUTES.postPreviewFetch); },
+    async postPreviewSnapshot<T>(request: Request<"POST", typeof V1_ROUTES.postPreviewSnapshot, T>) {
+      return request("POST", V1_ROUTES.postPreviewSnapshot); },
     async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
       return request("GET", V1_ROUTES.getProjects); },
     async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
@@ -60,6 +64,22 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("POST", V1_ROUTES.postPromptSteer); },
     async getPromptTrace<T>(request: Request<"GET", typeof V1_ROUTES.getPromptTrace, T>) {
       return request("GET", V1_ROUTES.getPromptTrace); },
+    async getPrs<T>(request: Request<"GET", typeof V1_ROUTES.getPrs, T>) {
+      return request("GET", V1_ROUTES.getPrs); },
+    async postPrsLinks<T>(request: Request<"POST", typeof V1_ROUTES.postPrsLinks, T>) {
+      return request("POST", V1_ROUTES.postPrsLinks); },
+    async deletePrsLinksId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deletePrsLinksId, id)); },
+    async putPrsSettings<T>(request: Request<"PUT", typeof V1_ROUTES.putPrsSettings, T>) {
+      return request("PUT", V1_ROUTES.putPrsSettings); },
+    async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
+      return request("POST", V1_ROUTES.postPrsWatch); },
+    async deletePrsWatchId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deletePrsWatchId, id)); },
+    async getPrsIdCiLogs<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", bind(V1_ROUTES.getPrsIdCiLogs, id)); },
+    async postPrsIdCiRerun<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postPrsIdCiRerun, id)); },
     async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
       return request("GET", V1_ROUTES.getReady); },
     async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {

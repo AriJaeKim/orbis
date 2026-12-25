@@ -37,11 +37,11 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs (1146)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 27 | `lib.rs (365)`, `thread_api.rs (749)`, `work.rs (705)`, `operations.rs (582)` |
+| fw-contract | `lib fw_contract` | 28 | `lib.rs (368)`, `thread_api.rs (749)`, `work.rs (705)`, `operations.rs (582)` |
 | fw-core | `lib fw_core` | 111 | `lib.rs (76)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1155 | `lib.rs (191)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1164 | `lib.rs (191)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 68 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 70 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
 
 ## Daemon HTTP API Surface
@@ -60,7 +60,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**69 API families / 291 paths / 378 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**69 API families / 293 paths / 380 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -243,9 +243,11 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/peers | `/v1/peers/identity/revoke` | POST |
 | /v1/peers | `/v1/peers/identity/rotate` | POST |
 | /v1/peers | `/v1/peers/pairing-code` | POST |
+| /v1/preview | `/v1/preview/fetch` | POST |
 | /v1/preview | `/v1/preview/html/validate` | POST |
 | /v1/preview | `/v1/preview/open` | POST |
 | /v1/preview | `/v1/preview/screenshot` | POST |
+| /v1/preview | `/v1/preview/snapshot` | POST |
 | /v1/preview | `/v1/preview/status` | GET |
 | /v1/projects | `/v1/projects/{id}` | DELETE, GET, PATCH |
 | /v1/projects | `/v1/projects/{id}/design-doc` | GET, POST, PUT |
@@ -398,7 +400,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | orchestrator_tools.rs | `orchestrator_capabilities` |
 | pace_status.rs | `pace_status` |
 | pr_tools.rs | `ci_logs`, `ci_rerun`, `link_pull_request`, `pr_list`, `pr_unwatch`, `pr_watch`, `unlink_pull_request`, `unwatch_pull_request`, `watch_pull_request` |
-| preview_tools.rs | `preview_open`, `preview_screenshot`, `preview_status` |
+| preview_tools.rs | `fetch_url`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status` |
 | project_memory.rs | `project_memory_delete`, `project_memory_list`, `project_memory_upsert` |
 | queue_status.rs | `queue_status` |
 | rag_document.rs | `rag_document` |

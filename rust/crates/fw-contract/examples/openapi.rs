@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
+    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, trace_history::*, work::*,
@@ -241,6 +241,14 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<DeadTargetsClearRequest>(schemas),
             content::<DeadTargetsClearResponse>(schemas),
         ),
+        ("POST", PREVIEW_SNAPSHOT) => write(
+            content::<PreviewSnapshotRequest>(schemas),
+            content::<PreviewSnapshotResponse>(schemas),
+        ),
+        ("POST", PREVIEW_FETCH) => write(
+            content::<PreviewFetchRequest>(schemas),
+            content::<PreviewFetchResponse>(schemas),
+        ),
         ("GET", LOOP_GUARD) => read(content::<LoopGuardResponse>(schemas)),
         ("PUT", LOOP_GUARD) => write(
             content::<LoopGuardSettings>(schemas),
@@ -435,6 +443,7 @@ fn main() {
         }
         if let Some(request) = request {
             let required = !matches!(route.path, "/v1/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+                | PREVIEW_SNAPSHOT
                 | MESSAGE_ACK | DELIVERY_REPLAY | DELIVERY_DISCARD | DEAD_TARGETS_CLEAR);
             operation.insert(
                 "requestBody",

@@ -186,6 +186,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::DeviceAction(_)
         | Resource::PreviewOpen
         | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch
         | Resource::PreviewHtmlValidate => "POST",
         Resource::ColabSettings => "PATCH",
         Resource::ModelDrift(route) => route.allow(),
@@ -364,7 +366,10 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::MemoryFile(_) => MAX_MEMORY_FILE_BODY_BYTES,
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
-        Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
+        Resource::PreviewOpen
+        | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch => MAX_PREVIEW_BODY_BYTES,
         Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
         Resource::PrWatchSettings
         | Resource::PrWatchCreate

@@ -113,13 +113,19 @@ pub fn parse_fields(value: &Value) -> Result<Vec<String>, BadArguments> {
     Ok(fields)
 }
 
-/// Select only the requested top-level keys (always preserving `available` and `reason` if present).
+/// Select only the requested top-level keys (always preserving `available`, `reason`,
+/// `untrusted_external_content`, and `content_notice` if present).
 pub fn project_payload(payload: Value, fields: &[String]) -> Value {
     let Value::Object(map) = payload else {
         return payload;
     };
     let mut out = Map::new();
-    let mut wanted: Vec<&str> = vec!["available", "reason"];
+    let mut wanted: Vec<&str> = vec![
+        "available",
+        "reason",
+        "untrusted_external_content",
+        "content_notice",
+    ];
     for f in fields {
         if !wanted.contains(&f.as_str()) {
             wanted.push(f.as_str());
