@@ -675,3 +675,63 @@ fn merge_tree_neutralizes_repo_merge_driver_and_reports_real_conflict() {
         other => panic!("expected Conflict on f, got {other:?}"),
     }
 }
+
+#[test]
+fn claim_retries_on_toctou_holder_change_and_validates_dot_git_pointer_files() {
+    use crate::merge_train::test_repo::{
+        TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,
+    };
+
+    // `.git` worktree pointer pointing to a UNC path must be rejected before `git -C`.
+    let bad_wt = TempDir::new("unc-gitdir-ptr");
+    std::fs::write(bad_wt.path().join(".git"), "gitdir: \\\\server\\share\\repo\\.git\n").unwrap();
+    assert_eq!(
+        file_scope::validate_checkout_path(bad_wt.path()),
+        Err(file_scope::MergeProbeError::InvalidRepo)
+    );
+
+    let git_dir = GitTempDir::new().unwrap();
+    let _initial = init_base_repo(git_dir.path());
+    let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
+    let head_a = commit_branch_change(git_dir.path(), &base, "toctou-a", "shared.txt", "a\n");
+    let head_b = commit_branch_change(git_dir.path(), &base, "toctou-b", "shared.txt", "b\n");
+
+    let db_dir = TempDir::new("claim-toctou");
+    let shared = Mutex::new(Ledger::open(db_dir.path()).unwrap());
+    let (item_a, item_b) = {
+        let mut db = shared.lock().unwrap();
+        (
+            add_scoped_git_entry(&mut db, "a", &[], Some(git_dir.path()), Some(&head_a), Some("toctou-a")),
+            add_scoped_git_entry(&mut db, "b", &[], Some(git_dir.path()), Some(&head_b), Some("toctou-b")),
+        )
+    };
+
+    // Custom LedgerAccess injects a concurrent claim on item_a right after item_b's Phase 1
+    // snapshot (when active holders were empty and no git probe ran yet). Phase 3 must detect
+    // the changed holder signature, retry, probe, and reject item_b with 409 file_scope_conflict.
+    struct InjectOnce<'a> {
+        shared: &'a Mutex<Ledger>,
+        calls: usize,
+        inject_id: String,
+    }
+    impl LedgerAccess for InjectOnce<'_> {
+        fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+            self.calls += 1;
+            if self.calls == 2 {
+                let mut db = self.shared.lock().unwrap();
+                let res = execute(&mut db, Op::Claim, Some(&self.inject_id), by("pc-racer"), Caller::Local, &|| at(0)).unwrap();
+                assert_eq!(res.0, 200);
+            }
+            let mut db = self.shared.lock().unwrap();
+            action(&mut db)
+        }
+    }
+    let mut access = InjectOnce { shared: &shared, calls: 0, inject_id: item_a.clone() };
+    let worker = Worker::new(&Caller::Local, Some("pc-b".into()), "w-b".into(), Some(60)).unwrap();
+    let reply = claim_with_probe_access(&mut access, &item_b, &worker, &Caller::Local, &|| at(1), None).unwrap();
+    assert_eq!(reply.0, 409);
+    assert_eq!(reply.1["error"], "file_scope_conflict");
+    assert_eq!(reply.1["id"], item_a);
+    assert_eq!(reply.1["conflict_source"], "merge_tree");
+    assert!(access.calls >= 3, "expected Phase 3 retry after concurrent holder change");
+}

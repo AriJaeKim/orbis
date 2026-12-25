@@ -3,7 +3,7 @@
 //! Backlog ledgers are not replicated, so automatic failover cannot choose Main.
 //! Every doubt is a refusal: a second grantor could lease the same task twice.
 use super::{
-    Error, Ledger,
+    Ledger,
     distributed_claims::{self, Caller, Op},
 };
 use crate::http::{Head, Response, error, json_response, parse_json_body_with_limit};
@@ -71,8 +71,14 @@ fn grant(dir: &Path, asked: Envelope, caller: Caller) -> Response {
     }
     let run = || {
         let shared = Ledger::shared(dir)?;
-        let mut db = shared.lock().map_err(|_| Error::Unavailable)?;
-        distributed_claims::execute(&mut db, asked.op, asked.id.as_deref(), asked.request, caller, &Utc::now)
+        distributed_claims::execute_with_access(
+            &*shared,
+            asked.op,
+            asked.id.as_deref(),
+            asked.request,
+            caller,
+            &Utc::now,
+        )
     };
     match run() {
         Ok((status, body)) => json_response(status, &body),
@@ -156,3 +162,86 @@ fn shared_repos(projects: &[SharedProject]) -> Vec<String> {
 #[cfg(test)]
 #[path = "authority_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod probe_lock_tests {
+    use super::*;
+    use crate::merge_train::test_repo::{
+        TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,
+    };
+    use crate::storage::tests::TempDir;
+    use serde_json::json;
+
+    #[test]
+    fn respond_runs_merge_tree_probe_without_holding_shared_ledger_mutex() {
+        let git_dir = GitTempDir::new().unwrap();
+        let _initial = init_base_repo(git_dir.path());
+        let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
+        let head_a = commit_branch_change(git_dir.path(), &base, "auth-a", "shared.txt", "a\n");
+        let head_b = commit_branch_change(git_dir.path(), &base, "auth-b", "shared.txt", "b\n");
+
+        let state_dir = TempDir::new("authority-probe-unlock");
+        let (id_a, id_b) = {
+            let shared = Ledger::shared(state_dir.path()).unwrap();
+            let mut db = shared.lock().unwrap();
+            let wt = Some(git_dir.path().to_string_lossy().into_owned());
+            let a = db
+                .upsert(&crate::backlog::Entry {
+                    repo: "orbis".into(),
+                    title: "a".into(),
+                    worktree: wt.clone(),
+                    head_sha: Some(head_a),
+                    branch: Some("auth-a".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let b = db
+                .upsert(&crate::backlog::Entry {
+                    repo: "orbis".into(),
+                    title: "b".into(),
+                    worktree: wt,
+                    head_sha: Some(head_b),
+                    branch: Some("auth-b".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            (a, b)
+        };
+
+        let claim_call = |id: &str, host: &str| {
+            let path = format!("/v1/backlog/{id}/claim");
+            let body = json!({"host_id": host, "worker_id": format!("{host}-w")}).to_string();
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            respond(&crate::http::parse(raw.as_bytes()).unwrap(), state_dir.path())
+        };
+        assert_eq!(claim_call(&id_a, "pc-a").status, 200);
+
+        // Concurrent reader acquires Ledger::shared mutex repeatedly while respond runs git probe.
+        let shared = Ledger::shared(state_dir.path()).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = std::sync::Arc::clone(&stop);
+        let shared_r = std::sync::Arc::clone(&shared);
+        let reader = std::thread::spawn(move || {
+            let mut acquired = 0usize;
+            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(_guard) = shared_r.try_lock() {
+                    acquired += 1;
+                }
+                std::thread::yield_now();
+            }
+            acquired
+        });
+        let resp = claim_call(&id_b, "pc-b");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let lock_hits = reader.join().unwrap();
+        assert!(lock_hits > 0, "Ledger mutex must remain acquirable during merge-tree probe");
+        assert_eq!(resp.status, 409);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"], "file_scope_conflict");
+        assert_eq!(body["conflict_source"], "merge_tree");
+        assert_eq!(body["conflicting_paths"], json!(["shared.txt"]));
+    }
+}

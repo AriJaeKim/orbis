@@ -93,6 +93,7 @@ impl Caller<'_> {
 pub(super) trait LedgerAccess {
     fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T>;
 }
+#[cfg(test)]
 impl LedgerAccess for &mut Ledger {
     fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
         action(self)
@@ -273,10 +274,9 @@ fn probe_git_conflict<'a>(
     candidate_git: &GitLoc,
     explicit_probe: Option<&GitProbeContext<'_>>,
     deadline: Instant,
-) -> Result<(bool, Option<GitProbeHit<'a>>)> {
+) -> Result<Option<GitProbeHit<'a>>> {
     use file_scope::{MergeProbeError as Mpe, MergeTreeProbe as Mtp};
     let policy = file_scope::ConflictPolicy::trusted_policy();
-    let mut ran_probe = false;
     for holder in active.iter().filter(|h| h.id != candidate_id) {
         let Some(holder_ref) = holder.git.git_ref() else { continue };
         let (repo_dir, base_ref, cand_ref) = match explicit_probe {
@@ -294,7 +294,6 @@ fn probe_git_conflict<'a>(
                     }
                     continue;
                 };
-                ran_probe = true;
                 let base = match file_scope::resolve_merge_base_by(repo_dir, holder_ref, cand_ref, deadline) {
                     Ok(base) => base,
                     Err(err) => {
@@ -308,9 +307,8 @@ fn probe_git_conflict<'a>(
                 (repo_dir, base, cand_ref)
             }
         };
-        ran_probe = true;
         match file_scope::probe_merge_tree_conflicts_by(repo_dir, &base_ref, holder_ref, cand_ref, policy, deadline) {
-            Ok(Mtp::Conflict { blocking, .. }) if !blocking.is_empty() => return Ok((ran_probe, Some((holder, blocking)))),
+            Ok(Mtp::Conflict { blocking, .. }) if !blocking.is_empty() => return Ok(Some((holder, blocking))),
             Ok(Mtp::Clean { .. } | Mtp::GeneratedOnly { .. }) => {}
             Ok(Mtp::Conflict { .. }) => return Err(Error::Unavailable),
             Err(err) => {
@@ -323,7 +321,7 @@ fn probe_git_conflict<'a>(
             }
         }
     }
-    Ok((ran_probe, None))
+    Ok(None)
 }
 
 /// Whether automatic refill must leave `id` alone.
@@ -442,7 +440,7 @@ fn claim_with_probe_access<A: LedgerAccess>(
             let ClaimSnapshot::Immediate(reply) = snapshot else { unreachable!() };
             return Ok(reply);
         };
-        let (ran_probe, git_conflict) = probe_git_conflict(&active, id, &git, explicit_probe, deadline)?;
+        let git_conflict = probe_git_conflict(&active, id, &git, explicit_probe, deadline)?;
         if let Some((holder, conflicts)) = git_conflict {
             return file_scope_conflict_reply(holder, &conflicts, "merge_tree");
         }
@@ -455,7 +453,9 @@ fn claim_with_probe_access<A: LedgerAccess>(
                 if let Some(reply) = claim_precheck(id, &row, &live)? {
                     return Ok(CommitOutcome::Done(reply));
                 }
-                if (ran_probe || explicit_probe.is_some()) && holder_signature(&live) != sig {
+                if (explicit_probe.is_some() || row.git.git_ref().is_some())
+                    && (row.git != git || holder_signature(&live) != sig)
+                {
                     return Ok(CommitOutcome::Retry);
                 }
                 Ok(CommitOutcome::Done(match grant(tx, id, by, now, caller)? {
@@ -508,8 +508,9 @@ fn claim_next_access<A: LedgerAccess>(
             Ok((list, busy))
         })?;
 
-        let mut selected: Option<(String, String, bool, HolderSig)> = None;
+        let mut selected: Option<(String, String, GitLoc, HolderSig)> = None;
         let mut overlapped: Option<Reply> = None;
+        let mut probe_failed = false;
         for cand in &candidates {
             let active = &busy[&cand.repo];
             if let Some((holder, conflicts)) = find_static_conflict(active, &cand.id, &cand.scope) {
@@ -518,26 +519,34 @@ fn claim_next_access<A: LedgerAccess>(
                 }
                 continue;
             }
-            let (ran_probe, git_conflict) = probe_git_conflict(active, &cand.id, &cand.git, None, deadline)?;
-            if let Some((holder, conflicts)) = git_conflict {
-                if overlapped.is_none() {
-                    overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "merge_tree")?);
+            match probe_git_conflict(active, &cand.id, &cand.git, None, deadline) {
+                Ok(Some((holder, conflicts))) => {
+                    if overlapped.is_none() {
+                        overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "merge_tree")?);
+                    }
+                    continue;
                 }
-                continue;
+                Ok(None) => {
+                    selected = Some((cand.id.clone(), cand.repo.clone(), cand.git.clone(), holder_signature(active)));
+                    break;
+                }
+                Err(_) => {
+                    probe_failed = true;
+                    continue;
+                }
             }
-            selected = Some((cand.id.clone(), cand.repo.clone(), ran_probe, holder_signature(active)));
-            break;
         }
 
         let outcome = access.with_ledger(|db| {
             db.write(|tx| {
                 let now = clock();
                 sweep(tx, now)?;
-                if let Some((ref id, ref repo, ran_probe, ref sig)) = selected {
+                if let Some((ref id, ref repo, ref snap_git, ref sig)) = selected {
                     let row = load(tx, id, caller)?;
                     let live = holders_conn(tx, repo)?;
                     if find_static_conflict(&live, id, &row.scope).is_some()
-                        || (ran_probe && holder_signature(&live) != *sig)
+                        || (row.git.git_ref().is_some()
+                            && (row.git != *snap_git || holder_signature(&live) != *sig))
                     {
                         return Ok(CommitOutcome::Retry);
                     }
@@ -548,6 +557,9 @@ fn claim_next_access<A: LedgerAccess>(
                 }
                 if let Some(ref conflict) = overlapped {
                     return Ok(CommitOutcome::Done(conflict.clone()));
+                }
+                if probe_failed {
+                    return Err(Error::Unavailable);
                 }
                 let mut leased = tx.prepare(
                     "SELECT id,repo,claim_owner_host,claim_worker_id,claim_expires_at FROM backlog_items
@@ -766,8 +778,8 @@ pub(super) fn execute_with_access<A: LedgerAccess>(
     }
 }
 
-/// `clock` is read after the write lock is held, so a wait cannot revive a lease.
-/// A 409 commits, because the sweep before it may have reopened other tasks.
+/// Test helper running via `&mut Ledger`; production callers use `execute_with_access(&*shared, ...)`.
+#[cfg(test)]
 pub(super) fn execute(
     db: &mut Ledger,
     op: Op,
