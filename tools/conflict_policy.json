@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "default_class": "hard_source",
+  "generated_artifacts": [
+    "docs/ARCHITECTURE_MAP.md",
+    "docs/FEATURE_CATALOG.md",
+    "docs/openapi.v1.json",
+    "desktop/src/generated/**",
+    "mobile/src/generated/**",
+    "web/assets/generated/**"
+  ],
+  "implicit_hub_locks": [
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/crates/fw-daemon/src/lib.rs",
+    "rust/crates/fw-core/src/lib.rs",
+    "rust/crates/fw-contract/src/lib.rs"
+  ],
+  "hard_source": [],
+  "regenerators": {
+    "docs/ARCHITECTURE_MAP.md": "python -I -B -X utf8 tools/generate_architecture_map.py",
+    "docs/FEATURE_CATALOG.md": "python -I -B -X utf8 tools/generate_feature_catalog.py",
+    "docs/openapi.v1.json": "cargo run --locked --manifest-path rust/Cargo.toml -p fw-contract --example openapi",
+    "desktop/src/generated/**": "python -I -B -X utf8 tools/generate_v1_clients.py",
+    "mobile/src/generated/**": "python -I -B -X utf8 tools/generate_v1_clients.py",
+    "web/assets/generated/**": "python -I -B -X utf8 tools/generate_v1_clients.py"
+  }
+}

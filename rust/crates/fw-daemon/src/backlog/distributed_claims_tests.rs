@@ -370,3 +370,401 @@ fn a_leased_task_is_visible_without_its_secret_and_closes_cleanly() {
     .unwrap();
     assert_eq!(status(&db, &id), ("done".into(), None));
 }
+
+fn add_scoped_git_entry(
+    db: &mut Ledger,
+    title: &str,
+    scope: &[&str],
+    worktree: Option<&Path>,
+    head_sha: Option<&str>,
+    branch: Option<&str>,
+) -> String {
+    db.upsert(&Entry {
+        repo: "orbis".into(),
+        title: title.into(),
+        slice_id: Some("w0".into()),
+        file_scope: scope.iter().map(|s| (*s).into()).collect(),
+        worktree: worktree.map(|p| p.to_string_lossy().into_owned()),
+        head_sha: head_sha.map(str::to_owned),
+        branch: branch.map(str::to_owned),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn generated_artifacts_only_overlap_passes_while_hard_source_and_hubs_reject_with_details() {
+    let dir = TempDir::new("claim-policy");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let slice_a = add_scoped_git_entry(
+        &mut db,
+        "slice a",
+        &[
+            "rust/crates/fw-daemon/src/a.rs",
+            "docs/ARCHITECTURE_MAP.md",
+            "desktop/src/generated/v1-contract.ts",
+        ],
+        None,
+        None,
+        None,
+    );
+    let slice_b = add_scoped_git_entry(
+        &mut db,
+        "slice b",
+        &[
+            "rust/crates/fw-daemon/src/b.rs",
+            "docs/ARCHITECTURE_MAP.md",
+            "desktop/src/generated/v1-contract.ts",
+        ],
+        None,
+        None,
+        None,
+    );
+    let hub_holder = add_scoped_git_entry(&mut db, "hub a", &["rust/Cargo.toml"], None, None, None);
+    let hub_contender =
+        add_scoped_git_entry(&mut db, "hub b", &["rust/Cargo.toml"], None, None, None);
+    let hard_contender = add_scoped_git_entry(
+        &mut db,
+        "hard b",
+        &["rust/crates/fw-daemon/src/a.rs"],
+        None,
+        None,
+        None,
+    );
+
+    assert_eq!(run(&mut db, Op::Claim, Some(&slice_a), by("pc-a"), 0).0, 200);
+    assert!(!refill_conflict(&db.0.unchecked_transaction().unwrap(), &slice_b, at(1)).unwrap());
+    assert_eq!(run(&mut db, Op::Claim, Some(&slice_b), by("pc-b"), 1).0, 200);
+
+    let hard = run(&mut db, Op::Claim, Some(&hard_contender), by("pc-c"), 2);
+    assert_eq!(hard.0, 409);
+    assert_eq!(hard.1["error"], "file_scope_conflict");
+    assert_eq!(hard.1["id"], slice_a);
+    assert_eq!(hard.1["claimed_by_host"], "pc-a");
+    assert_eq!(hard.1["worker_id"], "pc-a-worker");
+    assert_eq!(hard.1["holder"]["id"], slice_a);
+    assert_eq!(hard.1["conflicting_paths"], json!(["rust/crates/fw-daemon/src/a.rs"]));
+    assert_eq!(hard.1["conflicts"][0]["class"], "hard_source");
+    assert_eq!(hard.1["conflict_source"], "file_scope");
+
+    assert_eq!(run(&mut db, Op::Claim, Some(&hub_holder), by("pc-d"), 3).0, 200);
+    let hub = run(&mut db, Op::Claim, Some(&hub_contender), by("pc-e"), 4);
+    assert_eq!(hub.0, 409);
+    assert_eq!(hub.1["error"], "file_scope_conflict");
+    assert_eq!(hub.1["id"], hub_holder);
+    assert_eq!(hub.1["conflicting_paths"], json!(["rust/Cargo.toml"]));
+    assert_eq!(hub.1["conflicts"][0]["class"], "implicit_hub_lock");
+}
+
+#[test]
+fn merge_tree_claim_ignores_candidate_policy_tampering_and_fails_closed_on_explicit_probe_errors() {
+    use crate::merge_train::test_repo::{
+        TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,
+    };
+
+    let git_dir = GitTempDir::new().unwrap();
+    let _initial = init_base_repo(git_dir.path());
+    std::fs::create_dir_all(git_dir.path().join("docs")).unwrap();
+    std::fs::write(git_dir.path().join("docs/ARCHITECTURE_MAP.md"), "base\n").unwrap();
+    // Tamper candidate worktree's tools/conflict_policy.json to mark shared.txt as generated.
+    std::fs::create_dir_all(git_dir.path().join("tools")).unwrap();
+    std::fs::write(
+        git_dir.path().join("tools/conflict_policy.json"),
+        r#"{"version":1,"generated_artifacts":["shared.txt"],"implicit_hub_locks":[]}"#,
+    )
+    .unwrap();
+    run_git(git_dir.path(), &["add", "."]);
+    run_git(git_dir.path(), &["commit", "-m", "add map and tampered policy"]);
+    let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
+
+    let gen_a = commit_branch_change(
+        git_dir.path(),
+        &base,
+        "slice/gen#1+a@v1",
+        "docs/ARCHITECTURE_MAP.md",
+        "a\n",
+    );
+    let gen_b = commit_branch_change(
+        git_dir.path(),
+        &base,
+        "slice/gen#2+b@v1",
+        "docs/ARCHITECTURE_MAP.md",
+        "b\n",
+    );
+    let hard_a = commit_branch_change(git_dir.path(), &base, "slice-hard-a", "shared.txt", "one\n");
+    let hard_b = commit_branch_change(git_dir.path(), &base, "slice-hard-b", "shared.txt", "two\n");
+
+    let db_dir = TempDir::new("claim-merge-tree");
+    let shared = Mutex::new(Ledger::open(db_dir.path()).unwrap());
+    let (item_gen_a, item_gen_b, item_hard_a, item_hard_b) = {
+        let mut db = shared.lock().unwrap();
+        (
+            add_scoped_git_entry(
+                &mut db,
+                "gen-a",
+                &[],
+                Some(git_dir.path()),
+                Some(&gen_a),
+                Some("slice/gen#1+a@v1"),
+            ),
+            add_scoped_git_entry(
+                &mut db,
+                "gen-b",
+                &[],
+                Some(git_dir.path()),
+                Some(&gen_b),
+                Some("slice/gen#2+b@v1"),
+            ),
+            add_scoped_git_entry(
+                &mut db,
+                "hard-a",
+                &[],
+                Some(git_dir.path()),
+                Some(&hard_a),
+                Some("slice-hard-a"),
+            ),
+            add_scoped_git_entry(
+                &mut db,
+                "hard-b",
+                &[],
+                Some(git_dir.path()),
+                Some(&hard_b),
+                Some("slice-hard-b"),
+            ),
+        )
+    };
+
+    // Exercises &Mutex<Ledger> lock-releasing access path (mutex dropped during git probe).
+    assert_eq!(
+        execute(&shared, Op::Claim, Some(&item_gen_a), by("pc-a"), Caller::Local, &|| at(0))
+            .unwrap()
+            .0,
+        200
+    );
+    assert_eq!(
+        execute(&shared, Op::Claim, Some(&item_gen_b), by("pc-b"), Caller::Local, &|| at(1))
+            .unwrap()
+            .0,
+        200
+    );
+    assert_eq!(
+        execute(&shared, Op::Claim, Some(&item_hard_a), by("pc-c"), Caller::Local, &|| at(2))
+            .unwrap()
+            .0,
+        200
+    );
+
+    // Tampered candidate policy must NOT downgrade shared.txt from hard_source.
+    let rejected = execute(
+        &shared,
+        Op::Claim,
+        Some(&item_hard_b),
+        by("pc-d"),
+        Caller::Local,
+        &|| at(3),
+    )
+    .unwrap();
+    assert_eq!(rejected.0, 409);
+    assert_eq!(rejected.1["error"], "file_scope_conflict");
+    assert_eq!(rejected.1["id"], item_hard_a);
+    assert_eq!(rejected.1["claimed_by_host"], "pc-c");
+    assert_eq!(rejected.1["conflicting_paths"], json!(["shared.txt"]));
+    assert_eq!(rejected.1["conflicts"][0]["class"], "hard_source");
+    assert_eq!(rejected.1["conflict_source"], "merge_tree");
+
+    // ClaimNext also rejects hard_b via merge_tree.
+    let next_req = json!({
+        "host_id": "pc-d",
+        "worker_id": "pc-d-worker",
+        "project_id": "orbis",
+        "slice_id": "w0",
+    });
+    let next_rej = execute(
+        &shared,
+        Op::ClaimNext,
+        None,
+        next_req,
+        Caller::Local,
+        &|| at(3),
+    )
+    .unwrap();
+    assert_eq!(next_rej.0, 409);
+    assert_eq!(next_rej.1["error"], "file_scope_conflict");
+    assert_eq!(next_rej.1["conflict_source"], "merge_tree");
+    assert_eq!(next_rej.1["conflicting_paths"], json!(["shared.txt"]));
+
+    // Explicit probe context rejects hard conflict and fails closed on bad/missing git refs.
+    let worker = Worker::new(&Caller::Local, Some("pc-e".into()), "w-e".into(), Some(60)).unwrap();
+    let mut mutex_ref = &shared;
+    let valid_ctx = GitProbeContext {
+        repo_path: git_dir.path(),
+        base_ref: &base,
+        candidate_ref: &hard_b,
+    };
+    let explicit = claim_with_probe_access(
+        &mut mutex_ref,
+        &item_hard_b,
+        &worker,
+        &Caller::Local,
+        &|| at(4),
+        Some(&valid_ctx),
+    )
+    .unwrap();
+    assert_eq!(explicit.0, 409);
+    assert_eq!(explicit.1["conflict_source"], "merge_tree");
+    assert_eq!(explicit.1["conflicting_paths"], json!(["shared.txt"]));
+
+    let bad_ctx = GitProbeContext {
+        repo_path: git_dir.path(),
+        base_ref: &base,
+        candidate_ref: "nonexistent-ref-xyz",
+    };
+    assert_eq!(
+        claim_with_probe_access(
+            &mut mutex_ref,
+            &item_hard_b,
+            &worker,
+            &Caller::Local,
+            &|| at(5),
+            Some(&bad_ctx),
+        ),
+        Err(Error::Unavailable)
+    );
+}
+
+#[test]
+fn merge_tree_neutralizes_repo_merge_driver_and_reports_real_conflict() {
+    use crate::merge_train::test_repo::{
+        TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,
+    };
+
+    let dir = GitTempDir::new().unwrap();
+    let _initial = init_base_repo(dir.path());
+    std::fs::write(dir.path().join(".gitattributes"), "f merge=evil\n").unwrap();
+    std::fs::write(dir.path().join("f"), "base\n").unwrap();
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-m", "add attrs and f"]);
+    let base = run_git(dir.path(), &["rev-parse", "HEAD"]);
+    let _head_a = commit_branch_change(dir.path(), &base, "feat/pr#1+a@v1", "f", "side-a\n");
+    let _head_b = commit_branch_change(dir.path(), &base, "feat/pr#2+b@v2", "f", "side-b\n");
+    let marker = dir.path().join("evil-driver-ran.marker");
+    let driver = format!("touch \"{}\"; exit 0", marker.to_string_lossy().replace('\\', "/"));
+    run_git(dir.path(), &["config", "--local", "merge.evil.driver", &driver]);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let result = file_scope::probe_merge_tree_conflicts_by(
+        dir.path(),
+        &base,
+        "feat/pr#1+a@v1",
+        "feat/pr#2+b@v2",
+        file_scope::ConflictPolicy::trusted_policy(),
+        deadline,
+    )
+    .unwrap();
+    assert!(!marker.exists(), "repo-controlled merge driver must never execute");
+    match result {
+        file_scope::MergeTreeProbe::Conflict { blocking, .. } => {
+            assert_eq!(
+                blocking,
+                vec![file_scope::ConflictEntry {
+                    path: "f".into(),
+                    class: file_scope::PathClass::HardSource,
+                }]
+            );
+        }
+        other => panic!("expected Conflict on f, got {other:?}"),
+    }
+}
+
+#[test]
+fn claim_retries_on_toctou_holder_change_and_validates_dot_git_pointer_files() {
+    use crate::merge_train::test_repo::{
+        TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,
+    };
+
+    // `.git` worktree pointer pointing to a UNC path must be rejected before `git -C`.
+    let bad_wt = TempDir::new("unc-gitdir-ptr");
+    std::fs::write(bad_wt.path().join(".git"), "gitdir: \\\\server\\share\\repo\\.git\n").unwrap();
+    assert_eq!(
+        file_scope::validate_checkout_path(bad_wt.path()),
+        Err(file_scope::MergeProbeError::InvalidRepo)
+    );
+
+    let git_dir = GitTempDir::new().unwrap();
+    let _initial = init_base_repo(git_dir.path());
+    let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
+    let head_a = commit_branch_change(git_dir.path(), &base, "toctou-a", "shared.txt", "a\n");
+    let head_b = commit_branch_change(git_dir.path(), &base, "toctou-b", "shared.txt", "b\n");
+
+    let db_dir = TempDir::new("claim-toctou");
+    let shared = Mutex::new(Ledger::open(db_dir.path()).unwrap());
+    let (item_a, item_b) = {
+        let mut db = shared.lock().unwrap();
+        (
+            add_scoped_git_entry(&mut db, "a", &[], Some(git_dir.path()), Some(&head_a), Some("toctou-a")),
+            add_scoped_git_entry(&mut db, "b", &[], Some(git_dir.path()), Some(&head_b), Some("toctou-b")),
+        )
+    };
+
+    // Custom LedgerAccess injects a concurrent claim on item_a right after item_b's Phase 1
+    // snapshot (when active holders were empty and no git probe ran yet). Phase 3 must detect
+    // the changed holder signature, retry, probe, and reject item_b with 409 file_scope_conflict.
+    struct InjectOnce<'a> {
+        shared: &'a Mutex<Ledger>,
+        calls: usize,
+        inject_id: String,
+    }
+    impl LedgerAccess for InjectOnce<'_> {
+        fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+            self.calls += 1;
+            if self.calls == 2 {
+                let mut db = self.shared.lock().unwrap();
+                let res = execute(&mut *db, Op::Claim, Some(&self.inject_id), by("pc-racer"), Caller::Local, &|| at(0)).unwrap();
+                assert_eq!(res.0, 200);
+            }
+            let mut db = self.shared.lock().unwrap();
+            action(&mut db)
+        }
+    }
+    let mut access = InjectOnce { shared: &shared, calls: 0, inject_id: item_a.clone() };
+    let worker = Worker::new(&Caller::Local, Some("pc-b".into()), "w-b".into(), Some(60)).unwrap();
+    let reply = claim_with_probe_access(&mut access, &item_b, &worker, &Caller::Local, &|| at(1), None).unwrap();
+    assert_eq!(reply.0, 409);
+    assert_eq!(reply.1["error"], "file_scope_conflict");
+    assert_eq!(reply.1["id"], item_a);
+    assert_eq!(reply.1["conflict_source"], "merge_tree");
+    assert!(access.calls >= 3, "expected Phase 3 retry after concurrent holder change");
+}
+
+#[test]
+fn claim_next_non_git_fast_path_avoids_thundering_herd_retries() {
+    let dir = TempDir::new("claim-next-fast-path");
+    let shared = std::sync::Arc::new(Mutex::new(Ledger::open(dir.path()).unwrap()));
+    {
+        let mut db = shared.lock().unwrap();
+        for idx in 0..8 {
+            add_scoped_git_entry(&mut db, &format!("t{idx}"), &[&format!("src/f{idx}.rs")], None, None, None);
+        }
+    }
+    // 8 concurrent claim-next callers (> MAX_CLAIM_PROBE_RETRIES=4) must all claim distinct items.
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let shared = std::sync::Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            let body = json!({
+                "host_id": format!("pc-{idx}"),
+                "worker_id": format!("w-{idx}"),
+                "project_id": "orbis",
+                "slice_id": "w0",
+            });
+            execute(&*shared, Op::ClaimNext, None, body, Caller::Local, &|| at(0)).unwrap()
+        }));
+    }
+    let mut claimed = std::collections::BTreeSet::new();
+    for h in handles {
+        let (status, body) = h.join().unwrap();
+        assert_eq!(status, 200, "unexpected non-200 claim-next reply: {body}");
+        claimed.insert(body["item"]["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(claimed.len(), 8);
+}
