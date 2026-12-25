@@ -27,7 +27,7 @@ pub use egress::{DEFAULT_DNS_TIMEOUT, EgressPolicy, always_refused_host_patterns
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
-use url::{Host, Url};
+use url::Url;
 
 /// Maximum accepted URL length in bytes.
 pub const MAX_URL_LEN: usize = 2048;
@@ -96,26 +96,7 @@ fn parse_base_url(raw: &str) -> Result<Url, UrlBlock> {
     if url.port() == Some(0) {
         return Err(UrlBlock::Unparseable);
     }
-    match url.host().ok_or(UrlBlock::Unparseable)? {
-        Host::Domain(name) => validate_domain_syntax(name)?,
-        Host::Ipv4(_) | Host::Ipv6(_) => {}
-    }
     Ok(url)
-}
-
-fn validate_domain_syntax(name: &str) -> Result<(), UrlBlock> {
-    let stripped = name.strip_suffix('.').unwrap_or(name);
-    if stripped.is_empty()
-        || stripped.starts_with('.')
-        || stripped.ends_with('.')
-        || stripped.contains("..")
-        || !stripped
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return Err(UrlBlock::Unparseable);
-    }
-    Ok(())
 }
 
 /// Parse and validate a URL for local-dev-friendly preview routes (`preview_open`, `preview_screenshot`).

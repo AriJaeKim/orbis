@@ -83,6 +83,7 @@ impl EgressPolicy {
         match host {
             Host::Domain(name) => {
                 let name = name.as_ref();
+                check_domain_syntax(name)?;
                 check_metadata_domain(name)?;
                 if self == Self::Public { check_public_domain(name) } else { Ok(()) }
             }
@@ -228,6 +229,20 @@ fn percent_decode(input: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Refuse names with an empty label, such as `localhost..`. Some resolvers ignore the extra
+/// dots, so the name checks below would miss a host that still resolves. One trailing dot is
+/// the root label and stays valid.
+fn check_domain_syntax(name: &str) -> Result<(), UrlBlock> {
+    let valid_label = |label: &str| {
+        !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if name.strip_suffix('.').unwrap_or(name).split('.').all(valid_label) {
+        Ok(())
+    } else {
+        Err(UrlBlock::Unparseable)
+    }
 }
 
 fn check_metadata_domain(name: &str) -> Result<(), UrlBlock> {

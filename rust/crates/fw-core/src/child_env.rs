@@ -244,17 +244,23 @@ fn is_secret_name(name: &str) -> bool {
         || segments
             .windows(2)
             .any(|w| matches!(w, ["API" | "ACCESS" | "PRIVATE", "KEY"]))
+        // Extra request headers usually carry the login, as in `ANTHROPIC_CUSTOM_HEADERS`.
+        || segments.ends_with(&["CUSTOM", "HEADERS"])
 }
 
 fn is_daemon_name(name: &str) -> bool {
     DAEMON_PREFIXES.iter().any(|p| starts_with(name, p))
 }
 
+fn is_proxy_name(name: &str) -> bool {
+    name.to_ascii_uppercase().ends_with("_PROXY")
+}
+
 /// A proxy URL may hold a login, but the child cannot reach the network without it.
 fn is_secret_value(name: &str, value: &OsStr) -> bool {
     if contains(BASELINE_ENV_VARS, name)
         || contains(RUNTIME_ENV_VARS, name)
-        || (name.to_ascii_uppercase().ends_with("_PROXY") && !is_daemon_name(name))
+        || (is_proxy_name(name) && !is_daemon_name(name))
     {
         return false;
     }
@@ -265,7 +271,7 @@ fn is_secret_value(name: &str, value: &OsStr) -> bool {
 /// a child that starts from `env_clear()`.
 ///
 /// Refuses every daemon-owned name whatever its value, credential names, values that look
-/// like credentials, and [`FORBIDDEN_ENV_KEYS`]. No setting overrides this, including
+/// like credentials (a proxy login too), and [`FORBIDDEN_ENV_KEYS`]. No setting overrides this, including
 /// [`PASSTHROUGH_ENV`]: the program receiving the value is user content, not a provider CLI.
 pub fn passthrough_value(name: &str) -> Option<OsString> {
     passthrough_from(name, |key| std::env::var_os(key))
@@ -275,7 +281,11 @@ fn passthrough_from(name: &str, lookup: impl Fn(&str) -> Option<OsString>) -> Op
     if is_daemon_name(name) || is_secret_name(name) || contains(&FORBIDDEN_ENV_KEYS, name) {
         return None;
     }
-    lookup(name).filter(|value| !is_secret_value(name, value))
+    lookup(name).filter(|value| {
+        let value = value.to_string_lossy();
+        // Proxy settings also accept `user:password@host` without a scheme.
+        !env_value_has_secret(&value) && !(is_proxy_name(name) && value.contains('@'))
+    })
 }
 
 /// Values of this process's credential variables, for checking that text about to leave
@@ -384,6 +394,8 @@ mod passthrough_tests {
             "GH_TOKEN",
             "SIGNING_KEY_HEX",
             "SESSION_COOKIE",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "my_custom_headers",
             "PATH",
             "Node_Options",
             "LD_PRELOAD",
@@ -399,6 +411,38 @@ mod passthrough_tests {
         let kept = passthrough_from("APP_MODE", |key| (key == "APP_MODE").then(|| "fast".into()));
         assert_eq!(kept, Some(OsString::from("fast")));
         assert_eq!(passthrough_from("APP_MODE", |_| None), None);
+    }
+
+    #[test]
+    fn passthrough_denies_a_proxy_login_and_keeps_a_plain_proxy() {
+        let key = format!("sk-{}", "a1B2".repeat(5));
+        for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "CORP_PROXY"] {
+            for leaked in [
+                "http://user:hunter2@proxy.example:8080",
+                "http://user@proxy.example:8080",
+                "socks5h://user:hunter2@proxy.example:1080",
+                "user:hunter2@proxy.example:8080",
+                key.as_str(),
+            ] {
+                assert_eq!(passthrough_from(name, |_| Some(leaked.into())), None, "{name}: {leaked}");
+            }
+            for plain in ["http://proxy.example:8080", "proxy.example:8080", "localhost,.example"] {
+                assert_eq!(passthrough_from(name, |_| Some(plain.into())), Some(plain.into()), "{name}: {plain}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_headers_reach_only_claude_and_programs_the_operator_names() {
+        const NAME: &str = "ANTHROPIC_CUSTOM_HEADERS";
+        let held = [(OsString::from(NAME), OsString::from("X-Team: demo"))];
+        assert!(withheld(Child::Claude, &held).is_empty());
+        for child in [Child::Codex, Child::Operator, Child::Tool] {
+            assert_eq!(withheld(child, &held), [NAME], "{child:?}");
+        }
+        let opted_in = [held[0].clone(), (PASSTHROUGH_ENV.into(), NAME.into())];
+        assert!(!withheld(Child::Operator, &opted_in).contains(&NAME.into()));
+        assert!(withheld(Child::Tool, &opted_in).contains(&NAME.into()));
     }
 
     #[test]

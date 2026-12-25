@@ -1064,11 +1064,7 @@ fn spawn_bounded_pipe_reader<R>(
         let _ = tx.send((is_stdout, Vec::new(), false));
         return;
     };
-    let name = if is_stdout {
-        "fw-script-stdout"
-    } else {
-        "fw-script-stderr"
-    };
+    let name = if is_stdout { "fw-script-stdout" } else { "fw-script-stderr" };
     let tx_worker = tx.clone();
     if thread::Builder::new()
         .name(name.into())
@@ -1135,12 +1131,26 @@ fn node_permission_support(version: &str) -> (bool, bool) {
 }
 
 fn probe_node_version() -> Option<String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(child_env::command("node", child_env::Child::Tool).arg("--version").output());
-    });
-    let output = rx.recv_timeout(NODE_PROBE_TIMEOUT).ok()?.ok()?;
-    String::from_utf8(output.stdout).ok()
+    let mut cmd = child_env::command("node", child_env::Child::Tool);
+    probe_stdout(cmd.arg("--version"), NODE_PROBE_TIMEOUT)
+}
+
+/// What `cmd` prints if it succeeds within `timeout`. Its process tree is gone on return.
+fn probe_stdout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut guard = ChildGuard::spawn_in_tree(cmd).ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match guard.try_wait_exited().ok()? {
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(SCRIPT_POLL_INTERVAL_MS)),
+            // On a timeout, dropping the guard kills and reaps the tree.
+            exited => break exited?,
+        }
+    };
+    guard.kill_and_wait();
+    let mut text = String::new();
+    guard.child_mut().stdout.take()?.read_to_string(&mut text).ok()?;
+    status.success().then_some(text)
 }
 
 /// Flags that make the runtime itself enforce the permissions. Deno starts from deny-all,
@@ -1874,10 +1884,7 @@ mod tests {
         req.permissions.policy = RunPolicy::Unrestricted;
         let record = store.create(req, test_now()).unwrap();
         let mut edit = UpdateCustomScriptRequest {
-            permissions: Some(ScriptPermissions {
-                policy: RunPolicy::Confirm,
-                ..Default::default()
-            }),
+            permissions: Some(ScriptPermissions { policy: RunPolicy::Confirm, ..Default::default() }),
             ..Default::default()
         };
         assert!(store.update(&record.id, edit.clone(), test_now()).is_err());
@@ -1889,19 +1896,11 @@ mod tests {
         let saved = store.update(&record.id, edit, test_now()).unwrap();
         assert!(saved.updated_at_ms > record.updated_at_ms);
         for revision in [None, Some(record.updated_at_ms)] {
-            let run = RunCustomScriptRequest {
-                confirmed_revision: revision,
-                ..Default::default()
-            };
-            assert_eq!(
-                store.run(&saved.id, run, test_now()),
-                Err(CustomScriptsError::ConfirmationRequired)
-            );
+            let run = RunCustomScriptRequest { confirmed_revision: revision, ..Default::default() };
+            assert_eq!(store.run(&saved.id, run, test_now()), Err(CustomScriptsError::ConfirmationRequired));
         }
-        let approved = RunCustomScriptRequest {
-            confirmed_revision: Some(saved.updated_at_ms),
-            ..Default::default()
-        };
+        let confirmed_revision = Some(saved.updated_at_ms);
+        let approved = RunCustomScriptRequest { confirmed_revision, ..Default::default() };
         assert!(store.run(&saved.id, approved, test_now()).unwrap().success);
         assert_eq!(store.run(&saved.id, Default::default(), test_now()),
             Err(CustomScriptsError::ConfirmationRequired));
@@ -1972,6 +1971,21 @@ mod tests {
         assert!(!has("FW_LOCAL_API_TOKEN") && !has("ANTHROPIC_API_KEY"));
         assert!(has("APP_MODE"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_version_probe_that_fails_or_hangs_reports_nothing() {
+        let started = Instant::now();
+        for (code, limit_secs, expected) in [
+            ("print('v24.0.0')", 30, Some("v24.0.0")),
+            ("print('v24.0.0', flush=True); raise SystemExit(3)", 30, None),
+            ("import time; print('v24.0.0', flush=True); time.sleep(300)", 2, None),
+        ] {
+            let mut cmd = child_env::command(python_executable(), child_env::Child::Tool);
+            let printed = probe_stdout(cmd.args(["-c", code]), Duration::from_secs(limit_secs));
+            assert_eq!(printed.as_deref().map(str::trim), expected, "{code}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(120));
     }
 
     #[test]
@@ -2297,29 +2311,18 @@ mod tests {
             "PYTHONSTARTUP",
             "COMSPEC",
         ] {
-            let err = store.create(
-                CreateCustomScriptRequest {
-                    env: BTreeMap::from([(key.into(), "1".into())]),
-                    ..script_req("bad_env_key", "ok.py", InvocationMethod::Python)
-                },
-                test_now(),
-            );
+            let mut req = script_req("bad_env_key", "ok.py", InvocationMethod::Python);
+            req.env = BTreeMap::from([(key.into(), "1".into())]);
+            let err = store.create(req, test_now());
             assert_eq!(
                 err,
                 Err(CustomScriptsError::InvalidInput("forbidden_env_key")),
                 "env key {key} must be rejected"
             );
 
-            let passthrough_err = store.create(
-                CreateCustomScriptRequest {
-                    permissions: ScriptPermissions {
-                        allow_env_passthrough: vec![key.into()],
-                        ..ScriptPermissions::default()
-                    },
-                    ..script_req("bad_passthrough", "ok.py", InvocationMethod::Python)
-                },
-                test_now(),
-            );
+            let mut req = script_req("bad_passthrough", "ok.py", InvocationMethod::Python);
+            req.permissions.allow_env_passthrough = vec![key.into()];
+            let passthrough_err = store.create(req, test_now());
             assert_eq!(
                 passthrough_err,
                 Err(CustomScriptsError::InvalidInput("forbidden_env_key")),
@@ -2331,14 +2334,9 @@ mod tests {
         store
             .create(script_req("good_one", "ok.py", InvocationMethod::Python), test_now())
             .expect("valid script should register");
-        let run_err = store.run(
-            "good_one",
-            RunCustomScriptRequest {
-                env: BTreeMap::from([("FW_SCRIPT_SANDBOX".into(), "0".into())]),
-                ..RunCustomScriptRequest::default()
-            },
-            test_now(),
-        );
+        let env = BTreeMap::from([("FW_SCRIPT_SANDBOX".into(), "0".into())]);
+        let run_req = RunCustomScriptRequest { env, ..Default::default() };
+        let run_err = store.run("good_one", run_req, test_now());
         assert_eq!(run_err, Err(CustomScriptsError::InvalidInput("forbidden_env_key")));
 
         // Tampering with custom-scripts.json on disk to inject LD_PRELOAD must fail closed on load/run.

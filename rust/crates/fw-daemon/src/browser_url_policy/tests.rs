@@ -8,6 +8,7 @@ use chrono::Utc;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use url::Host;
 
 const METADATA: &[&str] = &[
     "http://169.254.169.254/",
@@ -450,6 +451,13 @@ const REFUSED_ENDPOINT_HOSTS: &[&str] = &[
     "[64:ff9b:1::a9fe:a9fe]",
     "[2002:a9fe:a9fe::1]",
     "[2001:0:a9fe:a9fe::1]",
+    // Empty labels, which a check that strips one trailing dot would let through.
+    "metadata.google.internal..",
+    "localhost..",
+    "...",
+    ".",
+    "api..example.com",
+    ".example.com",
 ];
 
 const ALLOWED_ENDPOINT_HOSTS: &[&str] = &[
@@ -486,6 +494,29 @@ fn every_configured_endpoint_check_applies_the_shared_policy() {
         for port in ["00443", "0443", "0", "65536", ""] {
             assert!(!allowed(&format!("https://api.example.com:{port}/v1")), "{caller}: {port}");
         }
+    }
+}
+
+#[test]
+fn every_policy_refuses_a_name_with_an_empty_label() {
+    let deadline = Instant::now() + DEFAULT_DNS_TIMEOUT;
+    for policy in [EgressPolicy::Public, EgressPolicy::Preview, EgressPolicy::Endpoint] {
+        for name in
+            ["metadata.google.internal..", "localhost..", "...", ".", "", "a..example.com", ".example.com"]
+        {
+            let host = Host::Domain(name);
+            assert_eq!(policy.check_host(&host), Err(UrlBlock::Unparseable), "{policy:?}: {name}");
+            assert_eq!(policy.check_host_text(name), Err(UrlBlock::Unparseable), "{policy:?}: {name}");
+            let resolved = policy.resolve(&host, 443, deadline);
+            assert_eq!(resolved, Err(UrlResolveError::Blocked(UrlBlock::Unparseable)), "{policy:?}: {name}");
+        }
+        assert_eq!(policy.check_host_text("example.com."), Ok(()), "{policy:?}");
+        assert_eq!(policy.check_host_text("metadata.google.internal."), Err(UrlBlock::Metadata));
+    }
+    for host in ["localhost..", "metadata.google.internal..", "..."] {
+        let url = format!("http://{host}/");
+        assert_eq!(check_preview_url(&url), Err(UrlBlock::Unparseable), "{url}");
+        assert_eq!(parse_public_url(&url), Err(UrlBlock::Unparseable), "{url}");
     }
 }
 

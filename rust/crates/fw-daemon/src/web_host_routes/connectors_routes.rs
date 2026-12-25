@@ -175,6 +175,9 @@ mod endpoint_tests {
             "[::ffff:169.254.169.254]",
             "0.0.0.0",
             "hooks.example.com:0443",
+            "metadata.google.internal..",
+            "localhost..",
+            "...",
         ] {
             assert!(!endpoint_url(&format!("https://{host}/hook")), "{host}");
         }
