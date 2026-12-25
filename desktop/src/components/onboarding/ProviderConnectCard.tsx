@@ -11,6 +11,7 @@ import {
   type ProviderStatus,
 } from "./providerConnectModel";
 import "./providerConnectCard.css";
+import { startVisibleInterval } from "../../useIdlePreload";
 
 type Action<T> = (value: T) => void | Promise<void>;
 
@@ -68,8 +69,7 @@ export function ProviderConnectCard({
   useEffect(() => {
     if (nowMs !== undefined) return;
     setClockMs(Date.now());
-    const timer = setInterval(() => setClockMs(Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return startVisibleInterval(() => setClockMs(Date.now()), 1_000);
   }, [nowMs]);
 
   async function run(action: () => void | Promise<void>, success: string) {

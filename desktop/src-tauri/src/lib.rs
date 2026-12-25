@@ -1,8 +1,11 @@
 //! Fleet Watch desktop shell: typed Tauri commands over the headless Fleet Watch JSON contracts.
 
 pub mod contract;
+pub mod crash_report;
 pub mod daemon_client;
+pub mod daemon_start;
 pub mod daemon_state;
+pub mod deep_link;
 pub mod license_diag;
 pub mod lifecycle_ipc;
 pub mod mailbox_ipc;
@@ -10,7 +13,9 @@ pub mod panel_ipc;
 pub mod providers;
 pub mod release_ipc;
 pub mod runner;
+pub mod single_instance;
 pub mod updates;
+pub mod window_shell;
 
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
@@ -723,8 +728,21 @@ async fn export_diagnostics_bundle() -> Result<DiagnosticsExport, ShellError> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crash_report::install();
+    let startup_view = deep_link::from_args(std::env::args_os().skip(1));
+    let context = tauri::generate_context!();
+    let local_data = runner::process_env("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join(&context.config().identifier));
+    let Some(instance) = single_instance::claim(local_data.as_deref(), startup_view) else {
+        return;
+    };
     tauri::Builder::default()
         .manage(daemon_client::EventStream::default())
+        .manage(window_shell::ShellState::new(startup_view))
+        .setup(move |app| {
+            window_shell::setup(app, instance);
+            Ok(())
+        })
+        .on_window_event(window_shell::on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
             get_daemon_live_view,
@@ -786,10 +804,13 @@ pub fn run() {
             mailbox_ipc::daemon_list_messages,
             mailbox_ipc::daemon_send_message,
             mailbox_ipc::daemon_ack_message,
-            mailbox_ipc::daemon_list_t3_threads, mailbox_ipc::daemon_get_t3_thread
+            mailbox_ipc::daemon_list_t3_threads, mailbox_ipc::daemon_get_t3_thread,
+            daemon_start::start_local_daemon,
+            window_shell::take_deep_link
         ])
-        .run(tauri::generate_context!())
-        .expect("the Fleet Watch window could not start");
+        .build(context)
+        .expect("the Fleet Watch window could not start")
+        .run(window_shell::on_run_event);
 }
 
 #[cfg(test)]

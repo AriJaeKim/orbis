@@ -40,6 +40,7 @@ import type {
   TokenEfficiencyTelemetry,
 } from "./types";
 import "./pro-power.css";
+import { startVisibleInterval } from "../../useIdlePreload";
 
 export interface ProPowerPanelViewProps {
   airGapControl?: ReactNode;
@@ -290,8 +291,7 @@ export function ProPowerPanel({
       setNowMs(fixedNowMs);
       return;
     }
-    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => clearInterval(timer);
+    return startVisibleInterval(() => setNowMs(Date.now()), 30_000);
   }, [fixedNowMs]);
 
   const updatePreferences = useCallback(

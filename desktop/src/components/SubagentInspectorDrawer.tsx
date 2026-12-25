@@ -3,6 +3,7 @@ import { HostBadge } from "../HostBadge";
 import { formatCompactThreadLabel } from "../threadLabel";
 import { FLEET_ORCHESTRATOR_ID } from "./subagentTreeAdapter";
 import "./subagentInspectorDrawer.css";
+import { startVisibleInterval } from "../useIdlePreload";
 
 export type SubagentStatus = "working" | "completed" | "failed" | "waiting";
 
@@ -300,8 +301,7 @@ export function SubagentInspectorDrawer({
   useEffect(() => {
     if (!shouldTick) return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), MS_PER_SECOND);
-    return () => window.clearInterval(timer);
+    return startVisibleInterval(() => setNowMs(Date.now()), MS_PER_SECOND);
   }, [shouldTick]);
 
   const activeId = isControlled ? selectedId : internalSelectedId;

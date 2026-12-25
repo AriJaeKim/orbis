@@ -1,16 +1,45 @@
-import { lazy, type ComponentType } from "react";
+import { lazy, useState, type ComponentProps, type ComponentType } from "react";
 import type { View } from "./App";
 
 // Lazy-loaded desktop panels. Kept out of App.tsx so the shell only owns routing, not module wiring.
+const failedResets: (() => void)[] = [];
+
+/// React.lazy keeps a rejected import forever, so an error boundary calls this before it renders again.
+export function retryFailedPanels() {
+  failedResets.forEach((reset) => reset());
+}
+
 export function lazyPanel<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
   let pending: ReturnType<typeof load> | undefined;
-  const loadOnce = () => pending ??= load().catch((error: unknown) => {
-    // A failed speculative load should still allow the first render to try again.
-    pending = undefined;
-    throw error;
+  let loaded: T | undefined;
+  let failed = false;
+  const loadOnce = () => pending ??= load().then(
+    (module) => {
+      loaded = module.default;
+      return module;
+    },
+    (error: unknown) => {
+      // A failed speculative load should still allow the first render to try again.
+      pending = undefined;
+      failed = true;
+      throw error;
+    },
+  );
+  let deferred = lazy(loadOnce);
+  failedResets.push(() => {
+    if (!failed) return;
+    failed = false;
+    deferred = lazy(loadOnce);
   });
+  // A chunk that is already here renders at once. The choice is made once per mount, so a chunk that
+  // arrives later never swaps the component type and drops panel state.
+  function Panel(props: ComponentProps<T>) {
+    const [Component] = useState<ComponentType<any>>(() => loaded ?? deferred);
+    return <Component {...props} />;
+  }
   return {
-    Panel: lazy(loadOnce),
+    Panel,
+    ready: () => loadOnce().then(() => undefined),
     preload: () => { void loadOnce().catch(() => undefined); },
   };
 }
@@ -58,12 +87,58 @@ export const { Panel: PanelWorkbench, preload: preloadWorkbench } = lazyPanel(
   () => import("./panelWorkbench/PanelWorkbench").then((module) => ({ default: module.PanelWorkbench })),
 );
 
+// Modals, settings views and cards that the Overview never needs.
+const addProvider = lazyPanel(
+  () => import("./components/add-provider/AddProviderModal").then((module) => ({ default: module.AddProviderModal })),
+);
+const newProject = lazyPanel(
+  () => import("./components/project-create/NewProjectModal").then((module) => ({ default: module.NewProjectModal })),
+);
+const burnModeModels = lazyPanel(
+  () => import("./components/burn-mode-models/BurnModeModelsCard").then((module) => ({ default: module.BurnModeModelsCard })),
+);
+const colabControls = lazyPanel(
+  () => import("./components/colab-controls/ColabControlsCard").then((module) => ({ default: module.ColabControlsCard })),
+);
+const providersPacing = lazyPanel(
+  () => import("./ProvidersPacingPanel").then((module) => ({ default: module.ProvidersPacing })),
+);
+const fleetSettings = lazyPanel(
+  () => import("./settings/FleetSettingsView").then((module) => ({ default: module.FleetSettingsView })),
+);
+const safetySettings = lazyPanel(
+  () => import("./settings/SafetySettingsView").then((module) => ({ default: module.SafetySettingsView })),
+);
+
+export const { Panel: AddProviderModal, preload: preloadAddProvider } = addProvider;
+export const { Panel: NewProjectModal, preload: preloadNewProject } = newProject;
+export const { Panel: BurnModeModelsCard } = burnModeModels;
+export const { Panel: ColabControlsCard } = colabControls;
+export const { Panel: ProvidersPacing } = providersPacing;
+export const { Panel: FleetSettingsView } = fleetSettings;
+export const { Panel: SafetySettingsView } = safetySettings;
+
+/// Resolves once every deferred modal, settings view and card is loaded (used by the test setup).
+export async function preloadDeferred(): Promise<void> {
+  await Promise.allSettled(
+    [addProvider, newProject, burnModeModels, colabControls, providersPacing, fleetSettings, safetySettings]
+      .map((panel) => panel.ready()),
+  );
+}
+
 const viewPreloaders: Partial<Record<View, () => void>> = {
-  providers: preloadTimeline,
+  providers: () => {
+    preloadTimeline();
+    providersPacing.preload();
+    burnModeModels.preload();
+    colabControls.preload();
+    addProvider.preload();
+    newProject.preload();
+  },
   graph: preloadGraph,
   flowchart: preloadFlowchart,
-  diagnostics: preloadDiagnostics,
-  updates: () => { preloadUpdates(); preloadThemeStudio(); },
+  diagnostics: () => { safetySettings.preload(); preloadDiagnostics(); },
+  updates: () => { fleetSettings.preload(); preloadUpdates(); preloadThemeStudio(); },
   schedules: () => { preloadSchedules(); preloadLoops(); },
   panels: preloadWorkbench,
 };
@@ -71,6 +146,3 @@ const viewPreloaders: Partial<Record<View, () => void>> = {
 export function preloadView(view: View) {
   viewPreloaders[view]?.();
 }
-
-/** Every view chunk, fetched once the shell is idle. */
-export const IDLE_PRELOADS: readonly (() => void)[] = Object.values(viewPreloaders);
