@@ -10,8 +10,8 @@
 //! `vault/master.key` in the state directory, created on first use. The second one only guards
 //! against a leaked secret file. Copying the whole state directory copies the key too.
 //!
-//! [`SecretKeyVault::decrypt`] also reads what older builds wrote. Reads never rewrite a file,
-//! because another daemon or a rolled-back build may share the state directory.
+//! [`SecretKeyVault::decrypt`] also reads what older builds wrote. The vault never rewrites a
+//! file: each store decides when to replace an old one. Older builds cannot read an envelope.
 use crate::storage::invalid;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use std::{io, path::Path};
@@ -84,9 +84,23 @@ impl<'a> SecretKeyVault<'a> {
         }
     }
 
+    /// False for the formats that older builds stored.
+    pub(crate) fn is_wrapped(stored: &[u8]) -> bool {
+        stored.starts_with(MAGIC)
+    }
+
+    /// What an older build stored for `secret` on this system.
+    #[cfg(test)]
+    pub(crate) fn old_format(secret: &[u8]) -> Vec<u8> {
+        #[cfg(windows)]
+        return dpapi::protect(secret, &[]).unwrap().to_vec();
+        #[cfg(not(windows))]
+        return secret.to_vec();
+    }
+
     /// Decrypt an envelope for `context`, or read the format an older build stored.
     pub(crate) fn decrypt(&self, context: &str, stored: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-        if !stored.starts_with(MAGIC) {
+        if !Self::is_wrapped(stored) {
             // Older builds used DPAPI without entropy on Windows and owner-only plaintext elsewhere.
             #[cfg(windows)]
             return dpapi::unprotect(stored, &[]);
@@ -238,17 +252,20 @@ mod master_key {
 
     /// 32 raw bytes, or 64 hex digits with an optional trailing newline.
     fn read(path: &Path) -> io::Result<DataKey> {
+        // The permissions come from the opened file, so the path cannot be swapped in between.
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let (bytes, permissions) = storage::read_with_permissions(path, FILE_LIMIT_BYTES)?;
+        let bytes = Zeroizing::new(bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             const GROUP_AND_OTHER: u32 = 0o077;
-            if std::fs::symlink_metadata(path)?.permissions().mode() & GROUP_AND_OTHER != 0 {
+            if permissions.mode() & GROUP_AND_OTHER != 0 {
                 return Err(invalid(
                     "master key file must be readable by its owner only",
                 ));
             }
         }
-        let bytes = Zeroizing::new(storage::read(path, FILE_LIMIT_BYTES)?);
         if bytes.len() == KEY_BYTES {
             return data_key(&bytes);
         }
@@ -468,7 +485,7 @@ mod tests {
         let sealed = dpapi::protect(SECRET, &dpapi::entropy(CONTEXT)).unwrap();
         assert!(dpapi::unprotect(&sealed, &[]).is_err());
         assert!(dpapi::unprotect(&sealed, &dpapi::entropy("test/two")).is_err());
-        let old = dpapi::protect(SECRET, &[]).unwrap();
+        let old = SecretKeyVault::old_format(SECRET);
         let vault = SecretKeyVault::new(root.path());
         assert_eq!(&**vault.decrypt(CONTEXT, &old).unwrap(), SECRET);
         assert!(

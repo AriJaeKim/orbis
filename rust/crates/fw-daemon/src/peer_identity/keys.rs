@@ -309,6 +309,8 @@ fn decode_seed_and_verify(
     Ok((seed, derived_pub))
 }
 
+/// Callers hold the store lock. Plain seeds from an older build are replaced by wrapped ones. If
+/// that fails the old file stays, the key keeps working and the next load tries again.
 fn load_locked(root: &Path) -> Result<Option<HostSigningKey>, KeyStoreError> {
     let path = key_path(root);
     if !storage::regular_exists_no_follow(&path)? {
@@ -344,7 +346,10 @@ fn load_locked(root: &Path) -> Result<Option<HostSigningKey>, KeyStoreError> {
         }
         None => None,
     };
-    Ok(Some(HostSigningKey {
+    let plain = |seed: &str| !seed.starts_with(WRAPPED_SEED_PREFIX);
+    let migrate = plain(&stored.seed_hex)
+        || stored.staged_key.as_ref().is_some_and(|s| plain(&s.seed_hex));
+    let key = HostSigningKey {
         peer_id: stored.peer_id.clone(),
         key_id: stored.key_id.clone(),
         seed,
@@ -352,7 +357,11 @@ fn load_locked(root: &Path) -> Result<Option<HostSigningKey>, KeyStoreError> {
         created_at_secs: stored.created_at_secs,
         rotated_at_secs: stored.rotated_at_secs,
         staged,
-    }))
+    };
+    if migrate && let Err(error) = save_locked(root, &key) {
+        eprintln!("peer host key was not re-encrypted: {error}");
+    }
+    Ok(Some(key))
 }
 
 fn save_locked(root: &Path, key: &HostSigningKey) -> Result<(), KeyStoreError> {
@@ -631,18 +640,36 @@ mod tests {
     }
 
     #[test]
-    fn plain_seed_from_an_older_build_loads_and_is_wrapped_on_the_next_write() {
+    fn plain_seeds_from_an_older_build_are_wrapped_on_load() {
         let root = temp_root();
-        let key = HostKeyStore::load_or_create(&root, PEER_ID, 1).unwrap();
-        let mut value = stored(&root);
-        value["seed_hex"] = encode_hex(&key.seed.0).into();
-        store(&root, &value);
-        let loaded = HostKeyStore::load_or_create(&root, PEER_ID, 2).unwrap();
-        assert_eq!(loaded.public_key, key.public_key);
-        assert_eq!(stored(&root)["seed_hex"], value["seed_hex"]);
-        HostKeyStore::stage_rotation(&root, PEER_ID, 3).unwrap();
-        let wrapped = stored(&root)["seed_hex"].as_str().unwrap().to_owned();
-        assert!(wrapped.starts_with(WRAPPED_SEED_PREFIX));
+        HostKeyStore::load_or_create(&root, PEER_ID, 1).unwrap();
+        HostKeyStore::stage_rotation(&root, PEER_ID, 2).unwrap();
+        let key = load_locked(&root).unwrap().unwrap();
+        let staged = key.staged.as_ref().unwrap();
+        let (active_hex, staged_hex) = (encode_hex(&key.seed.0), encode_hex(&staged.seed.0));
+        let wrapped = stored(&root);
+        // Both seeds plain, then each one alone.
+        for (plain_active, plain_staged) in [(true, true), (true, false), (false, true)] {
+            let mut old = wrapped.clone();
+            if plain_active {
+                old["seed_hex"] = active_hex.clone().into();
+            }
+            if plain_staged {
+                old["staged_key"]["seed_hex"] = staged_hex.clone().into();
+            }
+            store(&root, &old);
+            let view = HostKeyStore::load_public_view(&root).unwrap().unwrap();
+            assert_eq!(view, key.public_view());
+            let text = std::fs::read_to_string(key_path(&root)).unwrap();
+            assert!(!text.contains(&active_hex) && !text.contains(&staged_hex));
+            let loaded = load_locked(&root).unwrap().unwrap();
+            assert_eq!(loaded.seed.0, key.seed.0);
+            assert_eq!(loaded.staged.unwrap().seed.0, staged.seed.0);
+        }
+        // A wrapped file is not written again.
+        let before = std::fs::read(key_path(&root)).unwrap();
+        HostKeyStore::load_or_create(&root, PEER_ID, 3).unwrap();
+        assert_eq!(std::fs::read(key_path(&root)).unwrap(), before);
         std::fs::remove_dir_all(root).unwrap();
     }
 

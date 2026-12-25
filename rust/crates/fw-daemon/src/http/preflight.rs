@@ -24,7 +24,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         Resource::UpdaterStatus | Resource::UpdaterCheck | Resource::UpdaterRemove
         | Resource::UpdaterRestore | Resource::UpdaterRestart(_) => &[AdminDeploy],
         // These handlers check the primary bearer again themselves.
-        Resource::Reviews | Resource::EventsStream | Resource::HarnessPrompt => &[],
+        Resource::Reviews | Resource::Review(_) | Resource::EventsStream | Resource::HarnessPrompt => &[],
         Resource::RagProbe | Resource::RagThreadsSearch => &[McpTool, HookIngest],
         // Each of these can start, stop or place agent work.
         Resource::Delegates | Resource::Delegate(_) | Resource::DelegateCancel(_)
@@ -59,7 +59,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
 /// True when a scoped token opens this request. An invalid or expired one gets 401 and one
 /// without a matching scope gets 403. Every other credential returns false, and the primary
 /// bearer and cookie rules decide.
-fn scoped_grant(
+pub(super) fn scoped_grant(
     head: &Head<'_>,
     token: Option<&BearerToken>,
     res: Resource<'_>,
@@ -563,6 +563,10 @@ mod tests {
             ("POST", "/v1/estop", &[AdminEstop]),
             ("POST", "/v1/updater/check", &[AdminDeploy]),
             ("POST", "/v1/reviews", &[]),
+            ("GET", "/v1/reviews/abc", &[]),
+            ("DELETE", "/v1/worktrees/wt_1", &[WorkerDelegate]),
+            ("GET", "/v1/worktrees/wt_1/diff", &[AdminControl]),
+            ("POST", "/v1/worktrees/prune", &[AdminControl]),
         ] {
             for scope in TokenScope::ALL {
                 let expected = if accepted.contains(&scope) {
@@ -592,6 +596,48 @@ mod tests {
         for (method, path) in [("POST", "/v1/estop"), ("GET", "/v1/packs"), ("POST", "/v1/mcp/servers"), ("GET", "/v1/auth/status"), ("POST", "/v1/reviews")] {
             assert_eq!(send(Some(&token), method, path, TOK).0, 200, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn worktree_handler_accepts_the_scoped_tokens_preflight_admits() {
+        use TokenScope::{AdminControl, McpTool, WorkerDelegate};
+        let fix = crate::worktrees::tests::TempGitFixture::new("fw-http-wt-scoped");
+        let svc = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+        svc.create("wt_1", "feat/scoped", None, None).unwrap();
+        let token = BearerToken::new(TOK).unwrap();
+        let send = |method: &str, path: &str, body: &str, credential: &str| {
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {credential}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let head = parse_head(raw.as_bytes()).unwrap();
+            let res = worktree_routes::request_resource(&head).unwrap();
+            let admitted = preflight_head(&head, Some(&token), false, false, true, false);
+            let response = respond_worktree(res, &head, Some(&svc), Some(&token), true);
+            if let Err(denied) = admitted {
+                assert_eq!(denied.status, response.status, "{method} {path}");
+            }
+            response.status
+        };
+        let prune = r#"{"dry_run":true,"min_idle_secs":60}"#;
+        let create = r#"{"id":"wt_2","branch":"feat/scoped-two"}"#;
+        for (method, path, body, scope, status) in [
+            ("GET", "/v1/worktrees", "", McpTool, 200),
+            ("GET", "/v1/worktrees", "", WorkerDelegate, 403),
+            ("GET", "/v1/worktrees/wt_1/diff", "", AdminControl, 200),
+            ("GET", "/v1/worktrees/wt_1/diff", "", WorkerDelegate, 403),
+            ("POST", "/v1/worktrees/prune", prune, WorkerDelegate, 403),
+            ("POST", "/v1/worktrees/prune", prune, AdminControl, 200),
+            ("POST", "/v1/worktrees", create, McpTool, 403),
+            ("POST", "/v1/worktrees", create, WorkerDelegate, 201),
+            ("DELETE", "/v1/worktrees/wt_1", "", McpTool, 403),
+            ("DELETE", "/v1/worktrees/wt_1", "", WorkerDelegate, 200),
+        ] {
+            assert_eq!(send(method, path, body, &mint(&token, &[scope])), status, "{scope:?} {method} {path}");
+        }
+        let expired = token.mint_scoped(&TokenScope::ALL, 60, 1_000).unwrap();
+        assert_eq!(send("GET", "/v1/worktrees", "", &expired), 401);
+        assert_eq!(send("GET", "/v1/worktrees", "", TOK), 200);
     }
 
     #[test]
