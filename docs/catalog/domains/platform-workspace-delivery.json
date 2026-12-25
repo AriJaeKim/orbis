@@ -1,0 +1,81 @@
+{
+  "capabilities": {
+    "Feature requests & backlog": [
+      "feature-requests",
+      "backlog"
+    ],
+    "PR watch & CI logs": [
+      "prs"
+    ],
+    "SSE events": [
+      "events/stream",
+      "prompt/trace"
+    ],
+    "Workspace files & Git": [
+      "workspace"
+    ],
+    "Worktrees": [
+      "worktrees"
+    ]
+  },
+  "domain": "platform-workspace-delivery",
+  "entries": [
+    {
+      "id": "pr-watch-and-ci-logs",
+      "requires": {
+        "tools": [
+          "ci_logs",
+          "ci_rerun",
+          "unwatch_pull_request",
+          "watch_pull_request"
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. The primary daemon saves `pr_watch.enabled` and applies it immediately.",
+      "title": "PR watch & CI logs"
+    },
+    {
+      "id": "backlog-claims",
+      "status": "Live & Wired",
+      "summary": "**Task claims across computers** · {status}. One Main computer grants timed leases on backlog tasks through HTTP, five `backlog_*` MCP tools and `fleet-watch backlog`. A lost claim returns HTTP 409 with the holder. If Main is unreachable, the request fails and no local lease is created. Overlapping file scopes in one project are not leased together. Web and Desktop show the holder, the remaining time and **Force Release**. See [Peer computers](PEER_NODES.md).",
+      "title": "Task claims across computers",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/backlog/authority.rs",
+          "distributed_claims::execute("
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/authority.rs",
+          "relay(balancer.ask_backlog_main("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/peers.rs",
+          "crate::backlog::receive("
+        ],
+        [
+          "rust/crates/fw-mcp/src/tools/mod.rs",
+          "backlog_tools::"
+        ],
+        [
+          "rust/crates/fw-cli/src/lib.rs",
+          "backlog::run("
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "\"/release\", {force: true}"
+        ],
+        [
+          "desktop/src/panelWorkbench/panelRegistry.tsx",
+          "forceReleaseBacklog(id)"
+        ]
+      ]
+    }
+  ],
+  "order": 30,
+  "schema_version": 1,
+  "section": "Core Platform & Control Plane",
+  "source_modules": [
+    "sse",
+    "pr_watch"
+  ]
+}

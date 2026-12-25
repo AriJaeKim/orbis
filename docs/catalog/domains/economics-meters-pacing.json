@@ -1,0 +1,72 @@
+{
+  "capabilities": {
+    "Delegation balance policy": [
+      "delegation/balance"
+    ],
+    "Pacing modes": [
+      "pacing",
+      "providers/pacing-mode"
+    ],
+    "Provider token efficiency": [
+      "token-efficiency"
+    ],
+    "Usage meters & token economics": [
+      "token-economics"
+    ]
+  },
+  "domain": "economics-meters-pacing",
+  "entries": [
+    {
+      "id": "token-efficiency",
+      "status": "Live & Wired",
+      "summary": "**Token Efficiency ({status}).** On the Monitor / Safety tab under Safety & Hooks, [Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude and Codex limits. Gemini and rtk are inspection only. [fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same daemon routes. Run `apply --dry-run --provider codex` to preview defaults. Rollback requires one provider and restores the entire selected file from `~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. Each restore saves the previous state. Orbis keeps the latest 20 backups per provider and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden.",
+      "title": "Token Efficiency",
+      "wiring_checks": [
+        [
+          "web/assets/bundles/custom-config/02-build-form-fields.js",
+          "import(\"/assets/token_efficiency.js\")"
+        ],
+        [
+          "web/assets/token_efficiency.js",
+          "V1_ROUTES.getTokenEfficiencyStatus"
+        ],
+        [
+          "web/assets/token_efficiency.js",
+          "V1_ROUTES.postTokenEfficiencyApply"
+        ],
+        [
+          "web/assets/token_efficiency.js",
+          "V1_ROUTES.postTokenEfficiencyRollback"
+        ],
+        [
+          "rust/crates/fw-cli/src/lib.rs",
+          "token_efficiency::run"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "token_efficiency::respond"
+        ]
+      ]
+    },
+    {
+      "id": "subscription-optimization",
+      "requires": {
+        "settings": [
+          "Subscription Optimization"
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "Web Settings includes **Subscription Optimization**.",
+      "title": "Subscription Optimization"
+    }
+  ],
+  "order": 10,
+  "schema_version": 1,
+  "section": "Token Economics, Meters & Pacing",
+  "source_modules": [
+    "http/rw_options",
+    "meters",
+    "token_economics",
+    "balance_input"
+  ]
+}

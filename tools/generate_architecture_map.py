@@ -50,18 +50,21 @@ def workspace_rows():
                 default = name.replace("-", "_") if kind == "lib" else name
                 targets.append(kind + " " + (target[1] if target else default))
         src = crate / "src"
-        sizes = {p.relative_to(src).as_posix(): len(read(p).splitlines())
-                 for p in sorted(src.rglob("*.rs")) if re.fullmatch(r"[\w/-]+\.rs", p.relative_to(src).as_posix())}
-        keys = [k for k in ("lib.rs", "main.rs") if k in sizes]
-        keys.extend(sorted((k for k in sizes if k not in keys and "test" not in k),
-                           key=lambda k: (-sizes[k], k))[:3])
-        rows.append([name, codes(targets), str(len(sizes) - len({"lib.rs", "main.rs"} & sizes.keys())),
-                     codes(f"{k} ({sizes[k]})" for k in keys)])
+        files = sorted(
+            p.relative_to(src).as_posix()
+            for p in src.rglob("*.rs")
+            if re.fullmatch(r"[\w/-]+\.rs", p.relative_to(src).as_posix())
+        )
+        file_set = set(files)
+        entry_points = [k for k in ("lib.rs", "main.rs") if k in file_set]
+        entry_points.extend(k for k in files if k.startswith("bin/"))
+        rows.append([name, codes(targets), str(len(files) - len({"lib.rs", "main.rs"} & file_set)),
+                     codes(entry_points)])
     return rows
 
 
 def workspace():
-    return table(["Crate", "Targets", "Module files", "Entry points and largest sources (lines)"], workspace_rows())
+    return table(["Crate", "Targets", "Module files", "Entry points"], workspace_rows())
 
 
 def production(path):
@@ -233,7 +236,7 @@ def web_inventory():
             if assets := web_assets(block):
                 block = web_asset(assets[0])
             exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
-            scripts.append([name, f"{first}–{number}", codes(exports) or "—"])
+            scripts.append([name, codes(exports) or "—"])
             current = None
         for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
             tabs.setdefault(tab, number)
@@ -271,15 +274,16 @@ def web():
     if dyn := dynamic_assets(page):
         on_demand += "\n\nDynamic ES module imports: " + codes(dyn) + "."
     return "\n\n".join([
-        "Tab IDs (first button, Orbis uses the constellation ID) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
+        "Tab IDs (Orbis uses the constellation ID) · " + codes(tabs),
         "### Dashboard assets in document order",
         codes(web_assets(page)),
         "### Named scripts",
-        table(["Script ID", "Inclusive lines", "Direct window assignments"], scripts),
+        table(["Script ID", "Direct window assignments"], scripts),
         "### Scripts loaded on demand",
         on_demand,
         "### Settings groups",
-        table(["Label", "First line"], [[k, str(v)] for k, v in settings.items()]),
+        f"**{len(settings)} settings groups** in document order.",
+        table(["Label"], [[k] for k in settings]),
         "### Global contracts",
         "Direct assignments across all scripts, including anonymous blocks. Prefix each with `window.`.",
         *[codes(contracts[i:i+8]) for i in range(0, len(contracts), 8)]])
@@ -331,7 +335,6 @@ The proxy is optional. Local clients can connect directly. The CLI and MCP serve
 ## Rust Workspace Crates & Binaries
 
 Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude main and lib roots.
-Line counts include inline tests.
 
 {workspace()}
 
@@ -376,7 +379,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 
 ## Web UI Architecture
 
-`web/index.html` uses one-based line numbers below. Search by ID after local edits.
+Search `web/index.html` by script ID or setting label.
 Large scripts and styles are bundles under `web/assets/bundles/`. A bundle either holds its code or lists `#part` files.
 The daemon joins the parts in list order (`web_host_routes/web_ui/bundles.rs`). Parts are fragments that share one scope, so
 they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the same order.
@@ -422,11 +425,11 @@ Native prompts and recorded web prompts both use `assemble_thread_messages`.
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | {len(list((ROOT / 'tests').glob('*.test.*')))} files matching `tests/*.test.*` |
-| Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
+| Web | Files matching `tests/*.test.*` |
+| Android web settings | `tests/fw_android/phone_settings.test.js` (discovered separately from Web) |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
-| Desktop | {len(list(desktop.rglob('*.test.*')))} files matching `desktop/src/**/*.test.*` |
-| OSS metadata and privacy | {len(list((ROOT / 'tests').glob('test_oss_*.py')))} files matching `tests/test_oss_*.py` |
+| Desktop | Files matching `desktop/src/**/*.test.*` |
+| OSS metadata and privacy | Files matching `tests/test_oss_*.py` |
 | CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
 
 See `.github/workflows/ci.yml` for the PR matrix. Focused map checks cover only this reference.

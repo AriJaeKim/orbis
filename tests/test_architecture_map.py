@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 if __package__:
     from .test_oss_privacy_guard import findings
@@ -130,13 +131,52 @@ class ArchitectureMapTests(unittest.TestCase):
         self.assertIn(f"| API operations (excluding HEAD) | {len(ops)} |", catalog)
         self.assertIn(f"| API route families | {len(groups)} |", catalog)
 
-    def test_script_positions(self):
-        lines = (ROOT / "web/index.html").read_text(encoding="utf-8").splitlines()
-        rows = re.findall(r"(?m)^\| ([\w-]+) \| (\d+)–(\d+) \|", MAP.read_text(encoding="utf-8"))
-        self.assertEqual(len(rows), sum('<script id="' in line for line in lines))
-        for name, start, end in rows:
-            self.assertIn(f'id="{name}"', lines[int(start) - 1])
-            self.assertIn("</script>", lines[int(end) - 1])
+    def test_named_scripts_and_low_churn_format(self):
+        page = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        expected_ids = re.findall(r'<script\b[^>]*\bid="([\w-]+)"', page)
+        doc = MAP.read_text(encoding="utf-8")
+        named = doc.split("### Named scripts\n")[1].split("\n### Scripts loaded on demand")[0]
+        rows = re.findall(r"(?m)^\| ([A-Za-z][\w-]*) \| ([^|]+) \|$", named)
+        self.assertEqual([name for name, _ in rows], expected_ids)
+        # Ensure volatile line numbers, line ranges, crate line counts, and test-file counts are absent.
+        self.assertNotIn("Inclusive lines", doc)
+        self.assertNotIn("First line", doc)
+        self.assertNotIn("largest sources (lines)", doc)
+        self.assertNotRegex(doc, r"`[a-z_]+\.rs \(\d+\)`")
+        self.assertNotRegex(doc, r"`(?:chats|project|constellation|monitor|fleet) L\d+`")
+        self.assertNotRegex(doc, r"\b\d+ files matching `")
+
+    def test_rust_and_html_line_shift_zero_diff_invariant(self):
+        baseline = MAP.read_bytes()
+        rust_targets = {
+            (ROOT / rel).resolve()
+            for rel in (
+                "rust/crates/fw-cli/src/main.rs",
+                "rust/crates/fw-core/src/lib.rs",
+                "rust/crates/fw-daemon/src/http.rs",
+                "rust/crates/fw-daemon/src/store_registry.rs",
+            )
+        }
+        html_target = (ROOT / "web/index.html").resolve()
+        orig_read_text = Path.read_text
+
+        def shifted_read_text(path_obj, *args, **kwargs):
+            text = orig_read_text(path_obj, *args, **kwargs)
+            resolved = path_obj.resolve()
+            if resolved in rust_targets:
+                return ("// volatile comment line\n" * 500) + text
+            if resolved == html_target:
+                return ("<!-- volatile comment line -->\n" * 50) + text
+            return text
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=shifted_read_text):
+            shifted = atlas.render().encode("utf-8")
+        self.assertEqual(shifted, baseline, "Inserting comment lines must produce a 0-byte diff in ARCHITECTURE_MAP.md")
+
+    def test_gitattributes_marks_generated_monolithic_docs(self):
+        attrs = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("docs/ARCHITECTURE_MAP.md linguist-generated=true", attrs)
+        self.assertIn("docs/FEATURE_CATALOG.md linguist-generated=true", attrs)
 
     def test_dashboard_assets(self):
         page = (ROOT / "web/index.html").read_text(encoding="utf-8")

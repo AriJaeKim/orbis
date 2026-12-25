@@ -1,12 +1,18 @@
-"""Generate the Orbis feature catalog from public source declarations."""
+"""Generate the Orbis feature catalog from sharded domain metadata and public source declarations."""
 from collections import defaultdict
+import json
 from pathlib import Path
-import json, re, sys
+import re
+import sys
+
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import catalog_admission, catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
+from tools import feature_reality, generate_architecture_map as atlas
+
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
+CATALOG_DIR = ROOT / "docs/catalog"
+EXPECTED_DOMAIN_SHARDS = 16
 codes, table = atlas.codes, atlas.table
 
 PLATFORM = "Core Platform & Control Plane"
@@ -14,90 +20,223 @@ ROUTING = "Multi-Agent Orchestration & Routing"
 ECONOMICS = "Token Economics, Meters & Pacing"
 KNOWLEDGE = "RAG, Knowledge & Memory"
 GOVERNANCE = "Governance, Safety & Review"
-
-DOMAINS = {  # Specific prefixes win regardless of order.
-    PLATFORM: {
-        "Authentication & sessions": "auth devices",
-        "Tailscale & Serve proxy": "tailscale",
-        "Updater & rollback": "updater",
-        "Diagnostics & health": "diagnostics doctor health ready status telemetry",
-        "Browser pairing (origin-bound)": "pairing",
-        "Licensing": "license",
-        "Secrets request flow": "secrets",
-        "SSE events": "events/stream prompt/trace", "Worktrees": "worktrees",
-        "PR watch & CI logs": "prs",
-        "Workspace files & Git": "workspace",
-        "Fleet & dashboard": "fleet dashboard live",
-        "Import & export": "import export",
-        "Standalone cutover": "standalone cutover",
-        "Preview": "preview", "Attachments & transcription": "attachments transcribe",
-        "Local thread images": "media",
-        "Feature requests & backlog": "feature-requests backlog",
-        "Runtime switches & capabilities": "toggles capabilities",
-        "Connectors": "connectors",
-        "Smart glasses HUD": "glasses",
-        "Team & cloud collaboration": "team",
-        "UI theme & display": "ui",
-        "Account Watch": "x-watch",
-    },
-    ROUTING: {
-        "Auto-delegation & resource guards": "auto delegates",
-        "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
-        "Dispatch evaluation & ledger": "dispatch",
-        "Global emergency stop": "estop",
-        "Model drift": "models/drift", "Custom cores": "cores",
-        "Multi-provider adapters & models": "providers models local-llm",
-        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs pack-removals",
-        "Schedules": "schedules",
-        "24/7 improvement loops": "loops",
-        "Coach lessons (L2.5)": "coach",
-        "T3 SQLite reads & CLI delivery": "t3 integrations/t3",
-        "Threads & output": "threads thread-output", "Wake delivery": "wake",
-        "Thread mailbox": "messages", "Shared skills": "skills",
-        "Slot refill & elastic pools": "slot-refill", "Turn events": "turns",
-        "MCP servers": "mcp", "Experiments": "experiments",
-        "Trace & subagent history": "traces",
-    },
-    ECONOMICS: {
-        "Provider token efficiency": "token-efficiency",
-        "Usage meters & token economics": "token-economics",
-        "Pacing modes": "pacing providers/pacing-mode",
-        "Delegation balance policy": "delegation/balance",
-        "Authenticated peer computers": "peers",
-        "Colab pacing": "colab/pacing",
-        "Colab runtime pool, leases & aggregate CU": "colab",
-    },
-    KNOWLEDGE: {
-        "Retrieval & collections": "rag",
-        "Incremental sync": "rag/sync",
-        "Memory files": "memory-files",
-        "Thread search": "rag/threads/search",
-        "Context policy": "context-policy",
-        "Projects": "projects",
-    },
-    GOVERNANCE: {
-        "File visibility policy": "file-policy",
-        "Hooks, timers & scripts": "hooks hook-modules hook-timers custom-scripts",
-        "Agent rules": "agent-rules",
-        "Approval inbox": "approvals",
-        "Runtime requests": "runtime-requests",
-        "Grants": "grants",
-        "Review process": "review-process reviews",
-        "Verification gates & regression": "verify regression",
-    },
-}
+SECTIONS = (PLATFORM, ROUTING, ECONOMICS, KNOWLEDGE, GOVERNANCE)
+VALID_STATUSES = feature_reality.STATUSES
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SHARD_REQUIRED = frozenset({"schema_version", "domain", "section", "order", "capabilities", "entries"})
+SHARD_ALLOWED = SHARD_REQUIRED | {"source_modules"}
+ENTRY_REQUIRED = frozenset({"id", "title", "status", "summary"})
+ENTRY_ALLOWED = ENTRY_REQUIRED | {"wiring_checks", "wiring_mode", "requires", "render_mode"}
+REQUIRES_ALLOWED = frozenset({
+    "tools", "settings", "files", "tokens", "production_tokens", "web_assets", "dynamic_rag_tokens",
+})
+OVERRIDE_ALLOWED = frozenset({"id", "reason", "status", "summary"})
 
 
-def capabilities(paths):
-    index = {prefix: (heading, label) for heading, groups in DOMAINS.items()
-             for label, prefixes in groups.items() for prefix in prefixes.split()}
+def _nonempty_str(value, label):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label}: expected a non-empty string")
+    return value
+
+
+def _rel_path(value, label):
+    text = _nonempty_str(value, label)
+    if text.startswith(("/", "\\")) or "\\" in text or ".." in Path(text).parts:
+        raise ValueError(f"{label}: expected a repository-relative POSIX path, got {text!r}")
+    return text
+
+
+def _token_pairs(items, label):
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"{label}: expected a non-empty list of [path, token] pairs")
+    out = []
+    for i, pair in enumerate(items):
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError(f"{label}[{i}]: expected a 2-element [path, token] pair")
+        out.append((_rel_path(pair[0], f"{label}[{i}][0]"), _nonempty_str(pair[1], f"{label}[{i}][1]")))
+    return out
+
+
+def load_sorted_json(path):
+    """Load JSON while rejecting duplicate keys and unsorted object keys."""
+    def checked_pairs(pairs):
+        keys = [k for k, _ in pairs]
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"{path.name}: duplicate JSON keys")
+        if keys != sorted(keys):
+            raise ValueError(f"{path.name}: JSON object keys must be deterministically sorted")
+        return dict(pairs)
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=checked_pairs)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path.name}: invalid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name}: top-level JSON value must be an object")
+    return data
+
+
+def _validate_requires(raw, label):
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{label}: expected a non-empty object")
+    extra = set(raw) - REQUIRES_ALLOWED
+    if extra:
+        raise ValueError(f"{label}: unknown keys {sorted(extra)}")
+    for key in ("tools", "settings", "dynamic_rag_tokens"):
+        if key in raw:
+            val = raw[key]
+            if not isinstance(val, list) or not val or not all(isinstance(x, str) and x.strip() for x in val):
+                raise ValueError(f"{label}.{key}: expected a non-empty list of strings")
+    if "files" in raw:
+        val = raw["files"]
+        if not isinstance(val, list) or not val:
+            raise ValueError(f"{label}.files: expected a non-empty list of paths")
+        for i, item in enumerate(val):
+            _rel_path(item, f"{label}.files[{i}]")
+    for key in ("tokens", "production_tokens", "web_assets"):
+        if key in raw:
+            _token_pairs(raw[key], f"{label}.{key}")
+
+
+def _validate_entry(entry, label, seen_ids):
+    if not isinstance(entry, dict):
+        raise ValueError(f"{label}: expected an object")
+    missing, extra = ENTRY_REQUIRED - set(entry), set(entry) - ENTRY_ALLOWED
+    if missing or extra:
+        raise ValueError(f"{label}: invalid keys (missing={sorted(missing)}, extra={sorted(extra)})")
+    entry_id = _nonempty_str(entry["id"], f"{label}.id")
+    if not SLUG_RE.fullmatch(entry_id):
+        raise ValueError(f"{label}.id: expected kebab-case slug, got {entry_id!r}")
+    if entry_id in seen_ids:
+        raise ValueError(f"Duplicate catalog entry ID {entry_id!r}")
+    seen_ids.add(entry_id)
+    _nonempty_str(entry["title"], f"{label}.title")
+    if entry["status"] not in VALID_STATUSES:
+        raise ValueError(f"{label}.status: invalid status {entry['status']!r}")
+    summary = _nonempty_str(entry["summary"], f"{label}.summary")
+    has_checks = "wiring_checks" in entry
+    if has_checks:
+        _token_pairs(entry["wiring_checks"], f"{label}.wiring_checks")
+        if "{status}" not in summary:
+            raise ValueError(f"{label}.summary: must include '{{status}}' when wiring_checks is set")
+    elif "{status}" in summary:
+        raise ValueError(f"{label}.summary: '{{status}}' requires wiring_checks")
+    mode = entry.get("wiring_mode")
+    if mode is not None and (not has_checks or mode not in ("raw", "production_compact")):
+        raise ValueError(f"{label}.wiring_mode: invalid value {mode!r}")
+    if entry.get("render_mode", "prose") not in ("prose", "oss_gates"):
+        raise ValueError(f"{label}.render_mode: invalid value {entry.get('render_mode')!r}")
+    if "requires" in entry:
+        _validate_requires(entry["requires"], f"{label}.requires")
+
+
+def _apply_overrides(overrides_dir, entry_index):
+    if not overrides_dir.is_dir():
+        return
+    seen_override_ids = set()
+    for path in sorted(overrides_dir.glob("*.json")):
+        doc = load_sorted_json(path)
+        if doc.get("schema_version") != 1 or set(doc) != {"schema_version", "overrides"} or not isinstance(doc["overrides"], list):
+            raise ValueError(f"{path.name}: expected schema_version=1 and overrides list")
+        for i, item in enumerate(doc["overrides"]):
+            lbl = f"{path.name}:overrides[{i}]"
+            if not isinstance(item, dict) or (set(item) - OVERRIDE_ALLOWED) or "id" not in item or "reason" not in item:
+                raise ValueError(f"{lbl}: invalid override keys")
+            target_id = _nonempty_str(item["id"], f"{lbl}.id")
+            _nonempty_str(item["reason"], f"{lbl}.reason")
+            if target_id not in entry_index:
+                raise ValueError(f"{lbl}: unknown entry ID {target_id!r}")
+            if target_id in seen_override_ids:
+                raise ValueError(f"{lbl}: duplicate override for {target_id!r}")
+            seen_override_ids.add(target_id)
+            if "status" not in item and "summary" not in item:
+                raise ValueError(f"{lbl}: override must set status or summary")
+            if "status" in item:
+                if item["status"] not in VALID_STATUSES:
+                    raise ValueError(f"{lbl}.status: invalid status {item['status']!r}")
+                entry_index[target_id]["status"] = item["status"]
+            if "summary" in item:
+                entry_index[target_id]["summary"] = _nonempty_str(item["summary"], f"{lbl}.summary")
+
+
+def load_catalog_shards(catalog_dir=CATALOG_DIR, expected_shards=EXPECTED_DOMAIN_SHARDS):
+    """Load, validate, and deterministically order all domain shards and optional overrides."""
+    domains_dir = catalog_dir / "domains"
+    if not domains_dir.is_dir():
+        raise ValueError(f"Missing catalog domains directory: {domains_dir}")
+    files = sorted(domains_dir.glob("*.json"))
+    if expected_shards is not None and len(files) != expected_shards:
+        raise ValueError(f"Expected {expected_shards} domain shards in {domains_dir}, found {len(files)}")
+    shards, seen_ids, seen_prefixes, seen_orders = [], set(), {}, set()
+    domains_by_section = {section: {} for section in SECTIONS}
+    entry_index = {}
+    for path in files:
+        shard = load_sorted_json(path)
+        missing = SHARD_REQUIRED - set(shard)
+        extra = set(shard) - SHARD_ALLOWED
+        if missing or extra:
+            raise ValueError(f"{path.name}: invalid keys (missing={sorted(missing)}, extra={sorted(extra)})")
+        if shard["schema_version"] != 1:
+            raise ValueError(f"{path.name}: unsupported schema_version {shard['schema_version']!r}")
+        domain = _nonempty_str(shard["domain"], f"{path.name}.domain")
+        if domain != path.stem or not SLUG_RE.fullmatch(domain):
+            raise ValueError(f"{path.name}: domain {domain!r} must match kebab-case filename stem")
+        section = shard["section"]
+        if section not in SECTIONS:
+            raise ValueError(f"{path.name}: unknown section {section!r}")
+        order = shard["order"]
+        if isinstance(order, bool) or not isinstance(order, int):
+            raise ValueError(f"{path.name}: order must be an integer")
+        if (section, order) in seen_orders:
+            raise ValueError(f"{path.name}: duplicate order {order} in section {section!r}")
+        seen_orders.add((section, order))
+        caps = shard["capabilities"]
+        if not isinstance(caps, dict) or not caps:
+            raise ValueError(f"{path.name}: capabilities must be a non-empty object")
+        for cap_label, prefixes in caps.items():
+            _nonempty_str(cap_label, f"{path.name}.capabilities key")
+            if cap_label in domains_by_section[section]:
+                raise ValueError(f"{path.name}: duplicate capability {cap_label!r} in {section!r}")
+            if not isinstance(prefixes, list) or not prefixes:
+                raise ValueError(f"{path.name}: capability {cap_label!r} requires a non-empty prefix list")
+            cleaned = []
+            for prefix in prefixes:
+                p = _nonempty_str(prefix, f"{path.name}.capabilities[{cap_label!r}]")
+                if p in seen_prefixes:
+                    raise ValueError(f"{path.name}: duplicate route prefix {p!r} (already in {seen_prefixes[p]})")
+                seen_prefixes[p] = path.name
+                cleaned.append(p)
+            domains_by_section[section][cap_label] = cleaned
+        modules = shard.get("source_modules", [])
+        if not isinstance(modules, list) or len(set(modules)) != len(modules):
+            raise ValueError(f"{path.name}: source_modules must be a list of unique module stems")
+        for i, mod in enumerate(modules):
+            _rel_path(mod, f"{path.name}.source_modules[{i}]")
+        entries = shard["entries"]
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"{path.name}: entries must be a non-empty list")
+        validated_entries = []
+        for i, raw_entry in enumerate(entries):
+            _validate_entry(raw_entry, f"{path.name}:entries[{i}]", seen_ids)
+            copy = dict(raw_entry)
+            validated_entries.append(copy)
+            entry_index[copy["id"]] = copy
+        shards.append({**shard, "entries": validated_entries, "source_modules": modules})
+    _apply_overrides(catalog_dir / "overrides", entry_index)
+    shards.sort(key=lambda s: (SECTIONS.index(s["section"]), s["order"], s["domain"]))
+    return shards, domains_by_section
+
+
+def capabilities(paths, domains_by_section):
+    index = {prefix: (heading, label) for heading, groups in domains_by_section.items()
+             for label, prefixes in groups.items() for prefix in prefixes}
     rows = defaultdict(list)
     for path in sorted(paths):
         topic = path.split("/", 2)[2].rstrip("/")
         while topic and topic not in index:
             topic = topic.rpartition("/")[0]
         rows[index.get(topic, ("Other API surfaces", path.split("/")[2]))].append(path)
-    for heading in [*DOMAINS, "Other API surfaces"]:
+    for heading in [*SECTIONS, "Other API surfaces"]:
         entries = [[label, codes(routes)] for (domain, label), routes in rows.items() if domain == heading]
         if entries:
             yield heading, table(["Capability", "API entry points"], sorted(entries))
@@ -109,9 +248,9 @@ def declarations():
     packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
     pacing = atlas.production(DAEMON / "toggles/providers.rs")
     modes = json.loads(atlas.read(ROOT / "docs/openapi.v1.json"))["components"]["schemas"]["ProviderPacingMode"]["enum"]
-    daemon = re.search(r'fn validate_pacing_mode\b[^{]*\{([^}]*)', pacing)[1]
-    desktop = re.search(r'const PACING_MODES: PacingMode\[\] = ([^;]+);', atlas.read(DESKTOP / "registry.ts"))[1]
-    if "ProviderPacingMode" not in daemon or "PACING_MODE_CATALOG" not in desktop:
+    daemon = re.search(r"fn validate_pacing_mode\b[^{]*\{([^}]*)", pacing)[1]
+    desktop_src = re.search(r"const PACING_MODES: PacingMode\[\] = ([^;]+);", atlas.read(DESKTOP / "registry.ts"))[1]
+    if "ProviderPacingMode" not in daemon or "PACING_MODE_CATALOG" not in desktop_src:
         raise ValueError("Desktop pacing choices differ from the daemon write route")
     return {
         "Built-in harness adapters": re.findall(r"(?m)^\s*(\w+),", kinds),
@@ -120,218 +259,68 @@ def declarations():
     }
 
 
-def evidence(settings, tools):
+def _dynamic_rag_source():
+    files = [DAEMON / "dynamic_rag.rs", *sorted((DAEMON / "dynamic_rag").glob("*.rs"))]
+    return "\n".join(atlas.production(p) for p in files if p.is_file())
+
+
+def _requires_met(req, settings, tools, dynamic_source):
+    if not req:
+        return True
+    if "tools" in req and not (set(req["tools"]) <= tools):
+        return False
+    if "settings" in req and not all(label in settings for label in req["settings"]):
+        return False
+    if "files" in req and not all((ROOT / rel).is_file() for rel in req["files"]):
+        return False
+    if "tokens" in req and not all(tok in atlas.read(ROOT / rel) for rel, tok in req["tokens"]):
+        return False
+    if "production_tokens" in req and not all(tok in atlas.production(ROOT / rel) for rel, tok in req["production_tokens"]):
+        return False
+    if "web_assets" in req and not all(tok in atlas.web_asset(asset) for asset, tok in req["web_assets"]):
+        return False
+    if "dynamic_rag_tokens" in req and not all(tok in dynamic_source for tok in req["dynamic_rag_tokens"]):
+        return False
+    return True
+
+
+def _eval_wiring(checks, mode):
+    if mode == "production_compact":
+        wired = all(tok in "".join(atlas.production(ROOT / rel).split()) for rel, tok in checks)
+    else:
+        wired = all(tok in atlas.read(ROOT / rel) for rel, tok in checks)
+    return "Live & Wired" if wired else "Partially Wired / Drifted"
+
+
+def evidence(shards, settings, tools):
     details = defaultdict(list)
-    if {"watch_pull_request", "unwatch_pull_request", "ci_logs", "ci_rerun"} <= tools:
-        details[PLATFORM].append(
-            "With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch "
-            "and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. "
-            "Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. "
-            "A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch "
-            "or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. "
-            "Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
-            "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
-            "The primary daemon saves `pr_watch.enabled` and applies it immediately."
-        )
-    def wiring_status(checks):
-        wired = all(token in atlas.read(ROOT / path) for path, token in checks)
-        return "Live & Wired" if wired else "Partially Wired / Drifted"
-    details[ECONOMICS].append(catalog_wiring.token_efficiency(wiring_status))
-    details[ROUTING].extend(catalog_admission.notes(wiring_status))
-    receipt_wiring = (
-        ("http/session_routes.rs", "store.append_tool_output"),
-        ("harness_api/context.rs", "receipts::lookup("),
-        ("harness_api.rs", "assemble_thread_messages("),
-        ("web_host_routes/prompt_recording.rs", "harness_api::recorded_history("),
-    )
-    wired = all(token in "".join(atlas.production(DAEMON / path).split())
-                for path, token in receipt_wiring)
-    status = "Live & Wired" if wired else "Partially Wired / Drifted"
-    details[KNOWLEDGE].append(
-        f"**Search pruned tool output** \u00b7 {status}. With auto-compaction enabled, "
-        "use `/receipt <message_id> <phrase>` or `/receipt <message_id> #12` in the same "
-        "project thread. Native and recorded web prompts receive up to eight redacted lines "
-        "as quoted data. Lookup expires 24 hours after the output was recorded and stops "
-        "at clear or deletion. [Input and limits](tool-receipts.md)."
-    )
-    delegation_status = wiring_status((
-        ("web/assets/bundles/dashboard/46-target-btn.js", "persistDelegationToDaemon({ always_delegate:"),
-        ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
-        ("desktop/src/prompterShell.ts", "await sendRecordedTurn("),
-        ("desktop/src/prompterShell.ts", "webPrompt: sendDaemonWebPrompt"),
-        ("desktop/src/daemonThreads.ts", "daemon_web_prompt"),
-        ("desktop/src-tauri/src/daemon_client.rs", 'api, "POST", "/v1/prompt"'),
-        ("rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch.rs", "settings.always_delegate"),
-        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "portable::place("),
-        ("rust/crates/fw-daemon/src/http/portable.rs", "place_delegate("),
-    ))
-    daemon = "rust/crates/fw-daemon/src"
-    watch_status = wiring_status((
-        ("web/index.html", "/assets/x_watch_panel.js"),
-        ("web/assets/x_watch_panel.js", "V1_ROUTES.patchXWatch"),
-        ("web/assets/x_watch_panel.js", "V1_ROUTES.getXWatch"),
-        ("web/assets/x_watch_panel.js", "triage.update(data.triage"),
-        (f"{daemon}/x_watch.rs", "triage::patch("),
-        (f"{daemon}/x_watch/drain.rs", "wake_rules("),
-        (f"{daemon}/http/preflighted_dispatch.rs", "x_watch::respond("),
-        (f"{daemon}/runtime/daemon_loop.rs", "x_watcher.spawn_tick_if_due("),
-        (f"{daemon}/x_watch/outbox.rs", "inbox.push_account_batch("),
-        (f"{daemon}/wake_inbox/durable.rs", "self.read_accounts("),
-        (f"{daemon}/web_host_routes.rs", "self.inbox.mark_applied_to_prompt("),
-    ))
-    details[PLATFORM].append(
-        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. "
-        "The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox "
-        "accepts the batch. Restarting retries the same batch without fetching those posts again."
-    )
-    details[PLATFORM].append(catalog_notes.restart_when_idle(wiring_status))
-    details[PLATFORM].append(catalog_notes.backlog_claims(wiring_status))
-    classification_status = wiring_status((
-        (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
-        (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),
-        (f"{daemon}/auto_policy/classification.rs", "get_or_init(OnnxGliClassClassifier::configured)"),
-        (f"{daemon}/auto_policy/classification.rs", "model.classify(&[question], &policy)"),
-        (f"{daemon}/decision_model/onnx_gliclass.rs", "impl Backend for OnnxGliClassClassifier"),
-    ))
-    details[ROUTING].extend([
-        f"**Auto classification** \u00b7 {classification_status}. "
-        "`POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category "
-        "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
-        "Standard daemon builds include GLiClass (`onnx-decision`). To opt in, set "
-        "`FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` "
-        "and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. "
-        "Restart after changes; the daemon caches the first load result. High-risk prompts bypass "
-        "inference. Missing or incompatible artifacts, uncertain predictions and builds without "
-        "`onnx-decision` keep deterministic policy rules and report `backend`, `confidence` and "
-        "`fallback_reason`. Category suggestions cannot relax confirmation, provider restrictions "
-        "or Claude ML isolation.",
-    ])
-    reuse_status = wiring_status((
-        ("web/assets/bundles/dashboard/09-save-maximize-usage.js", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
-        ("rust/crates/fw-daemon/src/toggles/store.rs", "next.oss_reuse_check = enabled"),
-        ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.oss_reuse_check = reuse"),
-        ("rust/crates/fw-daemon/src/delegate_placement.rs", "crate::oss_reuse::append"),
-        ("rust/crates/fw-daemon/src/web_host_routes/prompt_preparation.rs", "crate::oss_reuse::append"),
-    ))
-    details[ROUTING].extend([
-        catalog_notes.tool_schema_sanitization(wiring_status),
-        catalog_notes.child_checkpoint_relaunch(wiring_status),
-        catalog_notes.delegate_hardening(wiring_status),
-        f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
-        "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
-        "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "
-        "Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, "
-        "ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) "
-        "returns THANKS.md and NOTICE metadata for exact matches only.",
-        "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, records observed turns and probes models. Alert acknowledgments last for the browser tab.",
-        f"**Always delegate while on** \u00b7 {delegation_status}. Web and Desktop save `auto_delegation.always_delegate` "
-        "through /v1/toggles. When enabled, eligible thread prompts launch a worker through the "
-        "[delegate admission path](../rust/crates/fw-daemon/src/delegate_placement.rs). Off keeps the turn inline. "
-        "Requires a configured delegate runner. Web and Desktop preserve provider pins. Schedules stay separate.",
-        "Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, Colab and registered "
-        "loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. "
-        "Custom CLIs need a loopback text bridge. "
-        "Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.",
-        "Interactive Codex turns send queued text through `turn/steer`. Only a matching turn "
-        "acknowledgment removes the message. Unaccepted input stays available for the next turn. "
-        "Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 "
-        "when confirming receipt, retry the same message IDs.",
-        "**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and "
-        "Ctrl+Enter steers. Both send through `POST /v1/prompt/steer`. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without "
-        "mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers. "
-        "`delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt` is API only. No Orbis app sends it.",
-        "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. "
-        "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
-        "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
-        "(`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). "
-        "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) "
-        "runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
-        "Select Auto to return to automatic pacing.",
-        "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. "
-        "When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.",
-        "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. "
-        "Reported capabilities and successful prompt or delegate completions confirm provider-specific models. "
-        "Only measured samples contribute to performance profiles. A name alone stays pending. "
-        "Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.",
-        "**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. "
-        "Blind reviews require `author_provider` and `reviewer_family`. "
-        "When `claude_ml_context_isolation` is enabled, routing excludes Claude from ML context. "
-        "Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`). "
-        "Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected "
-        "provider, model, effort, node, mode, reason and failed candidates.",
-        "Auto classification stays in process. The loopback logprob "
-        "classifier and decision receipt writer remain unused here to avoid "
-        "forwarding prompts or creating a second log. Policy-only callers use "
-        "the full risk and touched-path rules, since the generic heuristic "
-        "predicts tiers. Dispatch uses "
-        "`fw_core::routing_receipt::prepare_eligible_menu`. "
-        "`revalidate_and_decide` handles provider selections, which GLiClass "
-        "never makes.",
-        *catalog_notes.T3_DELIVERY_AND_RESTORE,
-        "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. "
-        "The web client displays the last transcript for up to 16 recently viewed T3 threads "
-        "while refreshing from the daemon. This cache lives only in page memory.",
-        "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
-    ])
-    dedup = ROOT / "tools/research_dedup.py"
-    starter = ROOT / "examples/starter-config/schedules.example.json"
-    if dedup.is_file() and starter.is_file() and "WATCH_RECHECK_INTERVAL_DAYS" in atlas.read(dedup):
-        details[ROUTING].append(
-            "The [research pre-filter](../tools/research_dedup.py) rechecks `[WATCH]` duplicates on a changed "
-            "tag (`--observed-tag` or `--observed-release`), an unusable date or seven elapsed days. "
-            "The [Tier-0 starter](../examples/starter-config/schedules.example.json) is a paused daily "
-            "Colab check on synthetic cases. See [setup and activation](../examples/starter-config/README.md) "
-            "for `POST /v1/schedules` and the required native harness."
-        )
+    dynamic_source = _dynamic_rag_source()
+    section_modules = defaultdict(list)
+    for shard in shards:
+        section = shard["section"]
+        section_modules[section].extend(shard["source_modules"])
+        for entry in shard["entries"]:
+            if not _requires_met(entry.get("requires"), settings, tools, dynamic_source):
+                continue
+            if entry.get("render_mode") == "oss_gates":
+                gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
+                if gates:
+                    details[section].append(f"{entry['summary']} · {codes(gates)}")
+                continue
+            summary = entry["summary"]
+            if "wiring_checks" in entry:
+                live_status = _eval_wiring(entry["wiring_checks"], entry.get("wiring_mode", "raw"))
+                summary = summary.replace("{status}", live_status)
+            details[section].append(summary)
     for label, values in declarations().items():
         if not values:
             raise ValueError(f"Missing source declarations for {label}")
         group = ECONOMICS if "pacing" in label else ROUTING
         details[group].append(f"{label} · {codes(values)}")
-    for group, modules in (
-        (PLATFORM, ("auth_store", "tailscale", "updater", "secrets_prompt", "sse", "pr_watch")),
-        (ROUTING, ("http/delegate_guards", "queued_run_order", "auto_router", "schedule_runner", "t3_chat", "cores")),
-        (ECONOMICS, ("http/rw_options", "meters", "token_economics", "balance_input", "colab_pacing")),
-        (KNOWLEDGE, ("rag_indexer", "rag_sqlite", "rag_vector_provider", "dynamic_rag", "thread_rag")),
-        (GOVERNANCE, ("file_policy", "hook_timers", "grants", "review_process", "regression")),
-    ):
+    for section, modules in section_modules.items():
         links = [f"[{m}](../rust/crates/fw-daemon/src/{m}.rs)" for m in modules if (DAEMON / f"{m}.rs").is_file()]
         if links:
-            details[group].append("Source · " + ", ".join(links))
-    if "Subscription Optimization" in settings:
-        details[ECONOMICS].append("Web Settings includes **Subscription Optimization**.")
-    dynamic = "\n".join(
-        atlas.production(p)
-        for p in [DAEMON / "dynamic_rag.rs", *sorted((DAEMON / "dynamic_rag").glob("*.rs"))]
-        if p.is_file()
-    )
-    if "FTS5" in dynamic and (DAEMON / "rag_sqlite.rs").is_file():
-        details[KNOWLEDGE].append("SQLite FTS5 supports lexical lookup.")
-    if "int8" in atlas.production(DAEMON / "rag_vector_provider.rs") and "HybridRrf" in dynamic:
-        details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
-    if "start_thread_search(" in dynamic:
-        details[KNOWLEDGE].append(
-            "**Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. "
-            "Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets "
-            "and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.")
-    if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
-        "fwProjectOrchestrator" in atlas.web_asset("assets/bundles/projects-overhaul.js")
-        and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")
-    ):
-        details[KNOWLEDGE].append(
-            "Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop."
-        )
-    if 'data-proj-card="rules"' in atlas.read(ROOT / "web/index.html"):
-        details[KNOWLEDGE].append("The project page exposes **Project Rules**.")
-    if 'data-proj-card="memory"' in atlas.read(ROOT / "web/index.html"):
-        details[KNOWLEDGE].append(
-            "In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA. "
-            "Edits check the last read revision and keep the draft on conflict."
-        )
-    details[KNOWLEDGE].extend(catalog_notes.knowledge_notes(ROOT, wiring_status))
-    gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
-    if gates: details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
-    details[GOVERNANCE].extend(catalog_notes.governance(wiring_status))
+            details[section].append("Source · " + ", ".join(links))
     return details
 
 
@@ -385,7 +374,6 @@ def mobile():
 
 
 def suites():
-    # Count stand-alone suite files, excluding Rust support modules and inline tests.
     patterns = {
         "Python": "tests/**/test_*.py",
         "Web": "tests/*.test.*",
@@ -396,11 +384,11 @@ def suites():
         "Android Java": "android/*/test/**/*Test.java",
         "Android JS": "android/*/test/*.test.js",
     }
-    return [[name, str(sum(p.is_file() for p in ROOT.glob(pattern))), f"`{pattern}`"]
-            for name, pattern in patterns.items()]
+    return [[name, f"`{pattern}`"] for name, pattern in patterns.items()]
 
 
 def render():
+    shards, domains_by_section = load_catalog_shards()
     crates = [row[0] for row in atlas.workspace_rows()]
     operations = atlas.route_operations()
     families = atlas.route_groups(operations)
@@ -430,11 +418,11 @@ def render():
         "Curated loops": len(matrix[feature_reality.LOOP_SURFACE]),
         "Mobile shells and screens": len(matrix["Mobile shells and screens"]),
         "Daemon stores (registered)": len(atlas.daemon_stores()),
-        "Test suites (files)": sum(int(row[1]) for row in tests),
     }
     sections = [
         "# Orbis Feature Catalog",
-        "Generated from repository source. Some capabilities depend on build flags, configuration or access. "
+        "Generated from repository source and the 16 domain shards under `docs/catalog/domains/`. "
+        "Some capabilities depend on build flags, configuration or access. "
         "See the [Architecture Map](ARCHITECTURE_MAP.md) for dispatch, storage and system topology.",
         "## Executive Feature Summary",
         table(["Surface", "Count"], [[name, str(n)] for name, n in counts.items()]),
@@ -443,12 +431,15 @@ def render():
         "`(root)`. Braces mark dynamic path segments. Each method and path pair counts once. The tables below group paths by task.",
         feature_reality.scorecard(matrix, gaps, signals, advisories),
     ]
-    notes = evidence(settings, tools)
-    for heading, routes in capabilities(paths):
+    notes = evidence(shards, settings, tools)
+    for heading, routes in capabilities(paths, domains_by_section):
         sections.extend(["## " + heading, routes, *notes[heading]])
         if heading == GOVERNANCE:
-            sections.extend(["### Test suites", table(["Suite", "Files", "Discovery"], tests),
-                             "Counts exclude inline Rust tests and nested integration helpers."])
+            sections.extend([
+                "### Test suites",
+                table(["Suite", "Discovery"], tests),
+                "Discovery patterns cover standalone test suites; inline Rust tests run under `cargo test`.",
+            ])
     sections.extend([
         "## Client Surfaces",
         "### Web tabs & Settings groups",
@@ -471,15 +462,17 @@ def render():
             for module, names in modules.items()]),
         """## How Continuous Updates Work
 
-Run from the repository root and commit the regenerated catalog with the source change.
+Edit the owning domain shard under `docs/catalog/domains/` (or add an override under
+`docs/catalog/overrides/`), then recompile from the repository root.
 
 ```sh
 python -I -B -X utf8 tools/generate_feature_catalog.py
 python -I -B -X utf8 tools/generate_feature_catalog.py --check
 ```
 
-Python test discovery checks the committed bytes. Update the shared scanners when declaration
-formats change. New route topics appear under Other API surfaces until categorized.
+Python test discovery checks the committed bytes and validates all 16 domain shards.
+Update the shared scanners when declaration formats change. New route topics appear under
+Other API surfaces until assigned to a domain shard.
 
 For a daily scheduler, use `--out <registered-root>/docs/FEATURE_CATALOG.md` and verify that
 path with `--check --out`. The next enabled RAG sync indexes changed Markdown.""",

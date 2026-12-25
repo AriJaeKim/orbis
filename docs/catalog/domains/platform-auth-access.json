@@ -1,0 +1,54 @@
+{
+  "capabilities": {
+    "Authentication & sessions": [
+      "auth",
+      "devices"
+    ],
+    "Browser pairing (origin-bound)": [
+      "pairing"
+    ],
+    "Licensing": [
+      "license"
+    ],
+    "Secrets request flow": [
+      "secrets"
+    ],
+    "Tailscale & Serve proxy": [
+      "tailscale"
+    ],
+    "Team & cloud collaboration": [
+      "team"
+    ]
+  },
+  "domain": "platform-auth-access",
+  "entries": [
+    {
+      "id": "auth-pairing-secrets",
+      "status": "Live & Wired",
+      "summary": "**Authentication, browser pairing & secrets** · {status}. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane.",
+      "title": "Authentication, browser pairing & secrets",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/auth_store.rs",
+          "pub fn init(root: &Path"
+        ],
+        [
+          "rust/crates/fw-daemon/src/secrets_prompt.rs",
+          "pub struct SecretPromptStore"
+        ],
+        [
+          "rust/crates/fw-daemon/src/tailscale.rs",
+          "pub fn collect_status("
+        ]
+      ]
+    }
+  ],
+  "order": 10,
+  "schema_version": 1,
+  "section": "Core Platform & Control Plane",
+  "source_modules": [
+    "auth_store",
+    "tailscale",
+    "secrets_prompt"
+  ]
+}

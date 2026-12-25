@@ -1,0 +1,29 @@
+{
+  "capabilities": {
+    "Review process": [
+      "review-process",
+      "reviews"
+    ],
+    "Verification gates & regression": [
+      "verify",
+      "regression"
+    ]
+  },
+  "domain": "governance-review-verification",
+  "entries": [
+    {
+      "id": "oss-privacy-gates",
+      "render_mode": "oss_gates",
+      "status": "Live & Wired",
+      "summary": "OSS and privacy gates",
+      "title": "OSS and privacy gates"
+    }
+  ],
+  "order": 30,
+  "schema_version": 1,
+  "section": "Governance, Safety & Review",
+  "source_modules": [
+    "review_process",
+    "regression"
+  ]
+}

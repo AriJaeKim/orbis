@@ -1,0 +1,34 @@
+{
+  "capabilities": {
+    "Authenticated peer computers": [
+      "peers"
+    ],
+    "Colab pacing": [
+      "colab/pacing"
+    ],
+    "Colab runtime pool, leases & aggregate CU": [
+      "colab"
+    ]
+  },
+  "domain": "economics-peers-colab",
+  "entries": [
+    {
+      "id": "colab-pacing-and-leases",
+      "status": "Live & Wired",
+      "summary": "**Colab pacing & runtime leases** · {status}. `GET /v1/colab/pacing` and the Colab runtime routes coordinate lease pacing, probe checks and lock recovery across Colab compute units. See [Colab offload](COLAB_OFFLOAD.md).",
+      "title": "Colab pacing & runtime leases",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/colab_pacing.rs",
+          "pub fn evaluate_colab_pacing("
+        ]
+      ]
+    }
+  ],
+  "order": 20,
+  "schema_version": 1,
+  "section": "Token Economics, Meters & Pacing",
+  "source_modules": [
+    "colab_pacing"
+  ]
+}

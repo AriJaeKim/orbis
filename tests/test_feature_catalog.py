@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 if __package__:
     from .test_oss_privacy_guard import findings
@@ -566,3 +567,126 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertEqual(pairs, [("/v1/dashboard", "/v1/dashboard/snapshot"),
                                  ("/v1/models", "/v1/models/catalog")])
         self.assertEqual(called, {"/v1/dashboard/snapshot", "/v1/models/catalog"})
+
+    def test_sharded_domain_catalog_validates_and_round_trips(self):
+        shards, domains_by_section = catalog.load_catalog_shards()
+        self.assertEqual(len(shards), 16)
+        shard_files = sorted((ROOT / "docs/catalog/domains").glob("*.json"))
+        self.assertEqual(len(shard_files), 16)
+        seen_ids = set()
+        for path in shard_files:
+            raw = path.read_text(encoding="utf-8")
+            data = catalog.load_sorted_json(path)
+            canonical = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            self.assertEqual(raw, canonical, f"{path.name} must round-trip deterministically with sorted keys")
+            self.assertEqual(list(findings(path.read_bytes(), f"docs/catalog/domains/{path.name}".encode("utf-8"))), [])
+            for entry in data["entries"]:
+                self.assertNotIn(entry["id"], seen_ids)
+                seen_ids.add(entry["id"])
+                self.assertIn(entry["status"], reality.STATUSES)
+        self.assertEqual(set(domains_by_section), set(catalog.SECTIONS))
+
+    def test_shard_validator_rejects_invalid_shards_and_applies_overrides(self):
+        def make_shard(domain="alpha-domain", entry_id="alpha-item", status="Live & Wired", prefix="alpha", order=10):
+            return {
+                "capabilities": {f"Cap {domain}": [prefix]},
+                "domain": domain,
+                "entries": [{
+                    "id": entry_id,
+                    "status": status,
+                    "summary": "Verified capability summary.",
+                    "title": "Alpha Capability",
+                }],
+                "order": order,
+                "schema_version": 1,
+                "section": catalog.PLATFORM,
+                "source_modules": [],
+            }
+
+        def write_json(path, obj, *, sort_keys=True):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(obj, indent=2, sort_keys=sort_keys) + "\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp) / "catalog"
+            write_json(cat / "domains/alpha-domain.json", make_shard())
+            shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
+            self.assertEqual(len(shards), 1)
+
+            # Valid override applies cleanly.
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Temporary status override for test.",
+                    "status": "Partially Wired / Drifted",
+                    "summary": "Overridden summary.",
+                }],
+                "schema_version": 1,
+            })
+            shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
+            self.assertEqual(shards[0]["entries"][0]["status"], "Partially Wired / Drifted")
+            self.assertEqual(shards[0]["entries"][0]["summary"], "Overridden summary.")
+            (cat / "overrides/01-note.json").unlink()
+
+            # Duplicate entry IDs across shards fail.
+            write_json(cat / "domains/beta-domain.json", make_shard("beta-domain", entry_id="alpha-item", prefix="beta", order=20))
+            with self.assertRaisesRegex(ValueError, "Duplicate catalog entry ID"):
+                catalog.load_catalog_shards(cat, expected_shards=2)
+            (cat / "domains/beta-domain.json").unlink()
+
+            # Invalid status fails.
+            write_json(cat / "domains/alpha-domain.json", make_shard(status="Unknown"))
+            with self.assertRaisesRegex(ValueError, "invalid status"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Missing required field fails.
+            bad_missing = make_shard()
+            del bad_missing["entries"][0]["title"]
+            write_json(cat / "domains/alpha-domain.json", bad_missing)
+            with self.assertRaisesRegex(ValueError, "invalid keys"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Unsorted JSON keys fail.
+            unsorted_path = cat / "domains/alpha-domain.json"
+            unsorted_path.write_text('{"section": "Core Platform & Control Plane", "domain": "alpha-domain"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "deterministically sorted"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Wrong shard count fails.
+            write_json(cat / "domains/alpha-domain.json", make_shard())
+            with self.assertRaisesRegex(ValueError, "Expected 16 domain shards"):
+                catalog.load_catalog_shards(cat, expected_shards=16)
+
+    def test_no_volatile_global_test_file_counts(self):
+        doc = CATALOG.read_text(encoding="utf-8")
+        self.assertNotIn("| Test suites (files) |", doc)
+        self.assertNotIn("| Suite | Files | Discovery |", doc)
+        self.assertIn("| Suite | Discovery |", doc)
+
+    def test_rust_and_html_line_shift_zero_diff_invariant(self):
+        baseline = CATALOG.read_bytes()
+        rust_targets = {
+            (ROOT / rel).resolve()
+            for rel in (
+                "rust/crates/fw-cli/src/main.rs",
+                "rust/crates/fw-core/src/lib.rs",
+                "rust/crates/fw-daemon/src/http.rs",
+                "rust/crates/fw-daemon/src/store_registry.rs",
+                "rust/crates/fw-daemon/src/auto_policy.rs",
+            )
+        }
+        html_target = (ROOT / "web/index.html").resolve()
+        orig_read_text = Path.read_text
+
+        def shifted_read_text(path_obj, *args, **kwargs):
+            text = orig_read_text(path_obj, *args, **kwargs)
+            resolved = path_obj.resolve()
+            if resolved in rust_targets:
+                return ("// volatile comment line\n" * 500) + text
+            if resolved == html_target:
+                return ("<!-- volatile comment line -->\n" * 50) + text
+            return text
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=shifted_read_text):
+            shifted = catalog.render().encode("utf-8")
+        self.assertEqual(shifted, baseline, "Inserting comment lines must produce a 0-byte diff in FEATURE_CATALOG.md")

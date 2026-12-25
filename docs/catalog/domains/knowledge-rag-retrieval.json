@@ -1,0 +1,93 @@
+{
+  "capabilities": {
+    "Incremental sync": [
+      "rag/sync"
+    ],
+    "Retrieval & collections": [
+      "rag"
+    ],
+    "Thread search": [
+      "rag/threads/search"
+    ]
+  },
+  "domain": "knowledge-rag-retrieval",
+  "entries": [
+    {
+      "id": "search-pruned-tool-output",
+      "status": "Live & Wired",
+      "summary": "**Search pruned tool output** · {status}. With auto-compaction enabled, use `/receipt <message_id> <phrase>` or `/receipt <message_id> #12` in the same project thread. Native and recorded web prompts receive up to eight redacted lines as quoted data. Lookup expires 24 hours after the output was recorded and stops at clear or deletion. [Input and limits](tool-receipts.md).",
+      "title": "Search pruned tool output",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/session_routes.rs",
+          "store.append_tool_output"
+        ],
+        [
+          "rust/crates/fw-daemon/src/harness_api/context.rs",
+          "receipts::lookup("
+        ],
+        [
+          "rust/crates/fw-daemon/src/harness_api.rs",
+          "assemble_thread_messages("
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/prompt_recording.rs",
+          "harness_api::recorded_history("
+        ]
+      ],
+      "wiring_mode": "production_compact"
+    },
+    {
+      "id": "rag-fts5-lexical",
+      "requires": {
+        "dynamic_rag_tokens": [
+          "FTS5"
+        ],
+        "files": [
+          "rust/crates/fw-daemon/src/rag_sqlite.rs"
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "SQLite FTS5 supports lexical lookup.",
+      "title": "SQLite FTS5 lexical lookup"
+    },
+    {
+      "id": "rag-hybrid-rrf-int8",
+      "requires": {
+        "dynamic_rag_tokens": [
+          "HybridRrf"
+        ],
+        "production_tokens": [
+          [
+            "rust/crates/fw-daemon/src/rag_vector_provider.rs",
+            "int8"
+          ]
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "Hybrid RRF combines ranked results with compact int8 vector search.",
+      "title": "Hybrid RRF int8 vector search"
+    },
+    {
+      "id": "rag-hybrid-retrieval",
+      "requires": {
+        "dynamic_rag_tokens": [
+          "start_thread_search("
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "**Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.",
+      "title": "Hybrid retrieval"
+    }
+  ],
+  "order": 10,
+  "schema_version": 1,
+  "section": "RAG, Knowledge & Memory",
+  "source_modules": [
+    "rag_indexer",
+    "rag_sqlite",
+    "rag_vector_provider",
+    "dynamic_rag",
+    "thread_rag"
+  ]
+}

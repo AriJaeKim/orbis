@@ -7,3 +7,7 @@ tests/fixtures/review_packet_eval/receipts/* -text whitespace=cr-at-eol
 
 # The legacy store inventory is checked in with CRLF.
 rust/store-policy/legacy.json -text whitespace=cr-at-eol
+
+# Generated monolithic reference views compiled from source and docs/catalog/ shards.
+docs/ARCHITECTURE_MAP.md linguist-generated=true
+docs/FEATURE_CATALOG.md linguist-generated=true
