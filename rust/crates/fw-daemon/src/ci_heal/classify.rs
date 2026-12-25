@@ -535,9 +535,11 @@ mod tests {
     #[test]
     fn redacts_multiline_pem_and_tokens_crossing_column_160_before_slicing() {
         let pad = "a".repeat(150);
+        let synthetic_token = ["ghp", "_abcdefghijklmnopqrstuvwxyz0123456789"].concat();
+        let token_prefix = ["ghp", "_abcdef"].concat();
         let log = format!(
             "-----BEGIN RSA PRIVATE KEY-----\nMII_SECRET_LINE_1\nMII_SECRET_LINE_2\n-----END RSA PRIVATE KEY-----\n\
-             {pad} ghp_abcdefghijklmnopqrstuvwxyz0123456789\n\
+             {pad} {synthetic_token}\n\
              error: Cargo.lock needs to be updated\n"
         );
         let sanitized = sanitize_untrusted_log(&log);
@@ -548,14 +550,14 @@ mod tests {
         for line in &sanitized.lines {
             assert!(!line.contains("MII_SECRET_LINE_1"), "PEM leaked: {line}");
             assert!(!line.contains("MII_SECRET_LINE_2"), "PEM leaked: {line}");
-            assert!(!line.contains("ghp_abcdef"), "token leaked: {line}");
+            assert!(!line.contains(&token_prefix), "token leaked: {line}");
         }
         let result = classify_log(&log);
         assert_eq!(result.class, FailureClass::StaleGeneratedFiles);
         assert!(!result.sanitized_excerpt.is_empty());
         for line in &result.sanitized_excerpt {
             assert!(!line.contains("MII_SECRET_LINE_1"), "PEM leaked: {line}");
-            assert!(!line.contains("ghp_abcdef"), "token prefix leaked: {line}");
+            assert!(!line.contains(&token_prefix), "token prefix leaked: {line}");
         }
     }
 
