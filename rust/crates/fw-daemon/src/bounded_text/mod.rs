@@ -145,6 +145,7 @@ fn check_host(
         .as_ref()
         .and_then(|f| f())
         .ok_or(HELD)?;
+    let status = admission::overlay_pacing_status(&status, Some(&state), false).unwrap_or(status);
     let age = std::fs::metadata(store.state_dir().join("status.json"))
         .and_then(|m| m.modified())
         .ok()
@@ -154,7 +155,7 @@ fn check_host(
         admission::safe_memory(&status, &providers, (dispatcher.memory_fn)()).map_err(|_| HELD)?;
     if age > Duration::from_secs(300)
         || endpoint_is_held(&status, &providers, Some(&state), provider)
-        || !admission::scheduled_available(&status, &providers, provider, false)
+        || !admission::scheduled_available(&status, &providers, Some(&state), false, provider, false)
         || (endpoint == Endpoint::Local
             && memory.is_none_or(|m| !(0.0..85.0).contains(&m.used_percent)))
     {

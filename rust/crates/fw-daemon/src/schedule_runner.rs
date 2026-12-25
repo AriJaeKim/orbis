@@ -108,7 +108,9 @@ impl PromptExecutorScheduleDispatcher {
         let compute = run
             .compute
             .filter(|_| requested_auto && !calibration && run.core_id.is_none());
-        let toggle_state = self.toggles.as_ref().and_then(|store| store.load().ok());
+        let toggles = self.toggles.as_ref().map(ToggleStore::load).transpose();
+        let toggle_unavailable = toggles.is_err();
+        let toggle_state = toggles.ok().flatten();
         // Calibration and classified auto ticks choose their own model and provider.
         let toggle_defaults =
             if !calibration && compute.is_none() && (requested_auto || explicit_model.is_none()) {
@@ -215,7 +217,15 @@ impl PromptExecutorScheduleDispatcher {
         let direct = force_direct || run.execution_mode == crate::schedules::ExecutionMode::Direct;
         let direct_auto = requested_auto && direct;
         let snapshot = if !direct_auto {
-            self.cloud_snapshot.as_ref().and_then(|f| f())
+            self.cloud_snapshot.as_ref().and_then(|f| f()).map(|(status, providers)| {
+                let status = admission::overlay_pacing_status(
+                    &status,
+                    toggle_state.as_ref(),
+                    toggle_unavailable,
+                )
+                .unwrap_or(status);
+                (status, providers)
+            })
         } else {
             None
         };
@@ -231,6 +241,8 @@ impl PromptExecutorScheduleDispatcher {
                 &req.provider,
                 req.model.as_deref(),
                 &admission::schedule_policy(&req, toggle_state.as_ref()),
+                toggle_state.as_ref(),
+                toggle_unavailable,
                 run.compute.unwrap_or_default(),
                 is_orchestrator,
                 (self.memory_fn)(),
@@ -281,7 +293,8 @@ impl PromptExecutorScheduleDispatcher {
                 Err(err)
                     if quota_fallback_from.is_some()
                         && (err.contains(NO_TOOL_CAPABLE_PROVIDER)
-                            || err.contains("no_eligible_provider")) =>
+                            || err.contains("no_eligible_provider")
+                            || err.contains("project_provider_unavailable")) =>
                 {
                     Err("quota_exhausted".into())
                 }
@@ -664,17 +677,20 @@ mod tests {
             ("claude", Some("claude-opus-5-5"))
         );
 
-        // Corrupt toggles.json fails closed (restores promotion and Claude exclusion).
+        // Corrupt toggles.json fails closed:
+        // - non-orchestrator codex is rejected by schedule admission (after ML promotion,
+        //   so it returns scheduled_thread_provider_unavailable rather than ml_provider_excluded)
+        // - claude is still rejected earlier with claude_ml_context_excluded
         std::fs::write(dir.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
-        dispatcher.dispatch(&run_for("codex", "gpt-6.2-sol")).unwrap();
-        assert_eq!(
-            exec.recorded.lock().unwrap().pop().unwrap().model.as_deref(),
-            Some("gpt-6.3-astra")
-        );
+        let codex_err = dispatcher
+            .dispatch(&run_for("codex", "gpt-6.2-sol"))
+            .expect_err("corrupt toggles must fail closed for non-orchestrator schedules");
+        assert_eq!(codex_err, "scheduled_thread_provider_unavailable");
         let err = dispatcher
             .dispatch(&run_for("claude", "claude-opus-5-5"))
             .expect_err("corrupt toggles must fail closed");
         assert!(err.contains("claude_ml_context_excluded"), "got: {err}");
+        assert!(exec.recorded.lock().unwrap().is_empty());
     }
 
     /// Takes the prompt, then answers HTTP 503.
