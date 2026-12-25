@@ -35,7 +35,7 @@ pub(super) enum Runner {
 
 /// What the last member in `name` does. An `Invoke` after it calls it, too.
 pub(super) fn runner(name: &str) -> Option<Runner> {
-    let mut names = name.rsplit(['.', ':']);
+    let mut names = name.rsplit('.').flat_map(|part| part.rsplit("::"));
     let name = names.find(|name| !name.eq_ignore_ascii_case("invoke"))?;
     match &*name.to_ascii_lowercase() {
         "create" | "newscriptblock" | "invokescript" | "addscript" | "createpipeline" => {
@@ -299,27 +299,13 @@ impl Reader<'_> {
         } else {
             program
         };
-        let starts = keyword::skip_blanks(&self.text[self.from..]);
-        let head = starts
-            .split(|c: char| c.is_whitespace() || ";|&(){},".contains(c))
-            .next()
-            .unwrap_or_default();
-        let head = head.rsplit(['\\', '/']).next().unwrap_or(head);
-        let writes = head.eq_ignore_ascii_case("echo")
-            || head.eq_ignore_ascii_case("write-output")
-            || head.eq_ignore_ascii_case("write");
-        let iex = matches!(program, "iex" | "invoke-expression");
-        // A command such as `git log` writes something else.
-        let value = iex
-            || writes
-            || starts.starts_with(|c: char| is_quote(c) || "([$@".contains(c));
         let text = self.text_at(self.from, &['|']);
         match text.filter(|text| !text.contains(UNKNOWN)) {
             Some(text) if !text.contains(['$', '`', '\0']) => {
                 let words = [shell, option, &text].map(str::to_owned);
                 native::write(&words, self.out);
             }
-            None if value && self.may_act() => self.numbers.asks.set(true),
+            None if self.may_act() => self.numbers.asks.set(true),
             _ => self.numbers.broken.set(true),
         }
     }

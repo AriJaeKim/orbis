@@ -103,6 +103,12 @@ fn r35_an_expression_as_a_text_to_run_hides_no_push() {
         "write ('git {0} origin main' -f 'push') | bash",
         "echo ('g' + 'it push origin main') | powershell",
         "echo hi & ('git {0} origin main' -f 'push') | iex",
+        "& echo ('g' + 'it push origin main') | cmd",
+        "-join ('g','it push origin main') | cmd",
+        "1 | % { 'g' + 'it push origin main' } | cmd",
+        "W`rite`-Output ('g' + 'it push origin main') | cmd",
+        "& { 'g' + 'it push origin main' } | cmd",
+        "return ('g' + 'it push origin main') | cmd",
     ]);
     denies_main(&[
         "git {push} origin main",
@@ -138,6 +144,11 @@ fn r35_commands_that_powershell_adds_hide_no_push() {
         "[powershell]::Create().AddCommand('Invoke-Expression').AddArgument('git push origin main').Invoke()",
         "[scriptblock]::('Create')('git push origin main').Invoke()",
         "[scriptblock]::$a('git push origin main').Invoke()",
+        "[scriptblock]::$script:m('g' + 'it push origin main').Invoke()",
+        r#"[scriptblock]::"$env:m"('g' + 'it push origin main').Invoke()"#,
+        "[scriptblock]::$global:m('g' + 'it push origin main').Invoke()",
+        "[scriptblock]::${script:m}('g' + 'it push origin main').Invoke()",
+        "$script:f = [scriptblock]::Create; $script:f.Invoke('g' + 'it push origin main')[0].Invoke()",
         r#"[scriptblock]::"Cre$('ate')"('git push origin main').Invoke()"#,
         r#"$ExecutionContext.InvokeCommand."Invoke$('Script')"('git push origin main')"#,
         r#"$ExecutionContext.InvokeCommand."Invoke$x"('git push origin main')"#,
@@ -242,6 +253,13 @@ fn r35_a_switch_in_another_place_keeps_the_branch() {
         "git switch main; (CDPATH=.. cd other && git switch topic); git commit -m x",
         "git switch main; (chdir ../other && git switch topic); git commit -m x",
         "git switch main; ('pushd' ../other && git switch topic); git commit -m x",
+        "git switch main; (eval 'cd ../other' && git switch topic); git commit -m x",
+        "git switch main; (source ./other.sh && git switch topic); git commit -m x",
+        "git switch main; (. ./other.sh && git switch topic); git commit -m x",
+        "git switch main; (command -pp cd ../other && git switch topic); git commit -m x",
+        "git switch main; ($(echo cd) ../other && git switch topic); git commit -m x",
+        "git switch main; (`echo cd` ../other && git switch topic); git commit -m x",
+        "git switch main; ($c ../other && git switch topic); git commit -m x",
     ]);
     allows(&[
         "git switch main; git -C ../other switch topic; git -C ../other commit -m x",

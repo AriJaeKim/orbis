@@ -127,6 +127,16 @@ impl Marker {
 
     /// Starts a group, which has commands of its own.
     fn start(&mut self, sign: &str, text: &str, open: Open) {
+        if matches!(open, Open::Expansion | Open::Tick)
+            && !self.begun
+            && !is_assignment(&self.word)
+        {
+            if let Some((_, leaves @ false)) = self.shells.last_mut() {
+                *leaves = true;
+                let at = self.out.len() - self.word.len();
+                self.out.insert_str(at, &format!(" {LEAVES} "));
+            }
+        }
         self.out.push_str(sign);
         self.open.push(open);
         self.shells.push((self.open.len(), false));
@@ -211,9 +221,14 @@ impl Marker {
             _ if is_assignment(&word) => {}
             _ => match &*unquote(&word) {
                 "builtin" | "command" => self.wrapper = true,
-                "-p" if self.wrapper => {}
+                flag if self.wrapper
+                    && flag
+                        .strip_prefix('-')
+                        .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b == b'p')) => {}
                 "--" if self.wrapper => self.wrapper = false,
-                "cd" | "pushd" | "chdir" => {
+                cmd if matches!(cmd, "cd" | "pushd" | "chdir" | "eval" | "source" | ".")
+                    || cmd.starts_with(['$', '`']) =>
+                {
                     self.begun = true;
                     self.wrapper = false;
                     if let Some((_, leaves @ false)) = self.shells.last_mut() {
