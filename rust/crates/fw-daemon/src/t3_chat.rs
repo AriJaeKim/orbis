@@ -27,6 +27,8 @@ pub(crate) use mcp::close_sessions;
 pub(crate) use mcp::CLOSED;
 mod project;
 pub(crate) use project::project_export;
+mod stuck_turn_watchdog;
+pub(crate) use stuck_turn_watchdog::StuckTurnWatchdog;
 pub(crate) mod transfer;
 pub(crate) use history::{Target, attachment_id};
 

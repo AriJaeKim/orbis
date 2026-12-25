@@ -39,7 +39,7 @@ Line counts include inline tests.
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs (1146)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
 | fw-contract | `lib fw_contract` | 24 | `lib.rs (352)`, `thread_api.rs (749)`, `work.rs (705)`, `delegation_contract.rs (545)` |
 | fw-core | `lib fw_core` | 110 | `lib.rs (74)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1071 | `lib.rs (184)`, `main.rs (534)`, `web_host_routes.rs (10436)`, `http.rs (9988)`, `rag_sqlite.rs (2932)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1076 | `lib.rs (184)`, `main.rs (534)`, `web_host_routes.rs (10436)`, `http.rs (9988)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 68 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -648,7 +648,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (89 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (91 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -679,6 +679,8 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (89 
 | `t3-appointment.pending.json` | state_dir | LockOrLog | `http::thread_ownership` |
 | `t3-handoff-checkpoints.json` | state_dir | CanonicalJson | `t3_handoff` |
 | `t3-handoff-checkpoints.lock` | state_dir | LockOrLog | `t3_handoff` |
+| `stuck-turn-watchdog.json` | state_dir | CanonicalJson | `t3_chat::stuck_turn_watchdog::ledger` |
+| `stuck-turn-watchdog.lock` | state_dir | LockOrLog | `t3_chat::stuck_turn_watchdog::ledger` |
 | `t3-thread-links.json` | state_dir | CanonicalJson | `http::thread_ownership` |
 | `t3-history-*.json` | state_dir | CanonicalJson | `http::thread_ownership` |
 | `t3-images-*.bin` | state_dir | StagedMedia | `http::thread_ownership` |
