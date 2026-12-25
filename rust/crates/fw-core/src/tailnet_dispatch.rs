@@ -7,8 +7,10 @@
 
 use crate::signing::verify_ed25519;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
+
+const TAILSCALE_ULA_PREFIX: [u16; 3] = [0xfd7a, 0x115c, 0xa1e0];
 
 const DOMAIN: &[u8] = b"fw-daemon/tailnet-dispatch/v1\0";
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -40,17 +42,32 @@ pub enum Error {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct TailnetHost(String);
 
-fn tailnet_ip(ip: Ipv4Addr) -> bool {
+fn tailnet_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     a == 100 && (64..=127).contains(&b)
+}
+
+fn tailnet_ipv6(ip: Ipv6Addr) -> bool {
+    let [a, b, c, ..] = ip.segments();
+    [a, b, c] == TAILSCALE_ULA_PREFIX
+}
+
+/// Return `true` when `ip` is a Tailscale CGNAT IPv4 (`100.64.0.0/10`)
+/// or Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) address.
+#[must_use]
+pub fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => tailnet_ipv4(v4),
+        IpAddr::V6(v6) => tailnet_ipv6(v6),
+    }
 }
 
 impl FromStr for TailnetHost {
     type Err = Error;
 
     fn from_str(host: &str) -> Result<Self, Error> {
-        if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            return tailnet_ip(ip)
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return is_tailnet_ip(ip)
                 .then(|| Self(ip.to_string()))
                 .ok_or(Error::InvalidHost);
         }
@@ -74,6 +91,9 @@ impl FromStr for TailnetHost {
 impl TailnetHost {
     /// Connect using one of these exact socket addresses, without a second DNS lookup.
     pub fn resolve(&self, port: u16) -> Result<Vec<SocketAddr>, Error> {
+        if let Ok(ip) = self.0.parse::<IpAddr>() {
+            return checked_addresses(std::iter::once(SocketAddr::new(ip, port)));
+        }
         let addresses = (self.0.as_str(), port)
             .to_socket_addrs()
             .map_err(|_| Error::Resolution)?;
@@ -86,7 +106,7 @@ fn checked_addresses(
 ) -> Result<Vec<SocketAddr>, Error> {
     let mut checked = Vec::new();
     for addr in addresses {
-        if !matches!(addr.ip(), IpAddr::V4(ip) if tailnet_ip(ip)) {
+        if !is_tailnet_ip(addr.ip()) {
             return Err(Error::InvalidHost);
         }
         checked.push(addr);
@@ -96,6 +116,112 @@ fn checked_addresses(
     } else {
         Ok(checked)
     }
+}
+
+#[cfg(windows)]
+pub fn exchange_tailscale_localapi_pipe(
+    path: &str,
+    request: &[u8],
+    max_response_bytes: usize,
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    if !path.starts_with(r"\\.\pipe\") || path.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tailscale localapi path must be a Windows named pipe",
+        ));
+    }
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let flags = FILE_ATTRIBUTE_NORMAL
+        | FILE_FLAG_OVERLAPPED
+        | SECURITY_SQOS_PRESENT
+        | SECURITY_IDENTIFICATION;
+    // SAFETY: `wide` is NUL-terminated; valid handles are wrapped in `OwnedHandle`.
+    let raw_pipe = unsafe {
+        CreateFileW(
+            wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut(),
+        )
+    };
+    if raw_pipe == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error()); }
+    let pipe = unsafe { OwnedHandle::from_raw_handle(raw_pipe) };
+    let raw_evt = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if raw_evt.is_null() { return Err(std::io::Error::last_os_error()); }
+    let event = unsafe { OwnedHandle::from_raw_handle(raw_evt) };
+
+    let finish = |ok: i32, imm: u32, ov: &mut OVERLAPPED, deadline: Instant| -> std::io::Result<usize> {
+        if ok != 0 { return Ok(imm as usize); }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) { return Err(err); }
+        let rem = deadline.saturating_duration_since(Instant::now()).as_millis();
+        let ms = rem.min(u128::from(u32::MAX - 1)) as u32;
+        let ready = ms > 0 && unsafe { WaitForSingleObject(event.as_raw_handle(), ms) } == WAIT_OBJECT_0;
+        if !ready {
+            // SAFETY: Cancel and drain completion before `ov`/buffer can go out of scope.
+            unsafe {
+                CancelIoEx(pipe.as_raw_handle(), ov);
+                let mut ignored = 0u32;
+                GetOverlappedResult(pipe.as_raw_handle(), ov, &mut ignored, 1);
+            }
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let mut n = 0u32;
+        if unsafe { GetOverlappedResult(pipe.as_raw_handle(), ov, &mut n, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < request.len() {
+        let (mut ov, mut imm) = (unsafe { std::mem::zeroed::<OVERLAPPED>() }, 0u32);
+        ov.hEvent = event.as_raw_handle();
+        let slice = &request[written..];
+        let ok = unsafe {
+            WriteFile(
+                pipe.as_raw_handle(), slice.as_ptr(),
+                slice.len().min(u32::MAX as usize) as u32, &mut imm, &mut ov,
+            )
+        };
+        let n = finish(ok, imm, &mut ov, deadline)?;
+        if n == 0 { return Err(std::io::ErrorKind::WriteZero.into()); }
+        written += n;
+    }
+
+    let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        if out.len() > max_response_bytes {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "localapi response too large"));
+        }
+        let (mut ov, mut imm) = (unsafe { std::mem::zeroed::<OVERLAPPED>() }, 0u32);
+        ov.hEvent = event.as_raw_handle();
+        let ok = unsafe {
+            ReadFile(pipe.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, &mut imm, &mut ov)
+        };
+        match finish(ok, imm, &mut ov, deadline) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +421,7 @@ impl Receiver {
         frame: &[u8],
         now: u64,
     ) -> Result<Accepted, Error> {
-        if !matches!(remote_ip, IpAddr::V4(ip) if tailnet_ip(ip)) {
+        if !is_tailnet_ip(remote_ip) {
             return Err(Error::InvalidHost);
         }
         if self
@@ -429,7 +555,14 @@ mod tests {
 
     #[test]
     fn hosts_and_resolved_addresses_are_tailnet_only() {
-        for host in ["100.64.0.0", "100.127.255.255", "Node.Example.TS.NET"] {
+        for host in [
+            "100.64.0.0",
+            "100.127.255.255",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12::34",
+            "fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff",
+            "Node.Example.TS.NET",
+        ] {
             assert!(host.parse::<TailnetHost>().is_ok(), "{host}");
         }
         for host in [
@@ -438,6 +571,11 @@ mod tests {
             "127.0.0.1",
             "10.0.0.1",
             "::ffff:100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "fd7a:115c:a1df::1",
+            "fd7a:115c:a1e1::1",
             "ts.net",
             ".ts.net",
             "bad..ts.net",
@@ -461,7 +599,19 @@ mod tests {
             "100.64.0.1".parse::<TailnetHost>().unwrap().resolve(443),
             Ok(vec![addr])
         );
-        for other in ["8.8.8.8:443", "[::1]:443"] {
+        let v6_addr: SocketAddr = "[fd7a:115c:a1e0::42]:8444".parse().unwrap();
+        assert_eq!(
+            "fd7a:115c:a1e0::42"
+                .parse::<TailnetHost>()
+                .unwrap()
+                .resolve(8444),
+            Ok(vec![v6_addr])
+        );
+        assert_eq!(
+            checked_addresses([addr, v6_addr].into_iter()),
+            Ok(vec![addr, v6_addr])
+        );
+        for other in ["8.8.8.8:443", "[::1]:443", "[fd7a:115c:a1e1::1]:443"] {
             assert_eq!(
                 checked_addresses([addr, other.parse().unwrap()].into_iter()),
                 Err(Error::InvalidHost)
@@ -471,6 +621,38 @@ mod tests {
             checked_addresses(std::iter::empty()),
             Err(Error::Resolution)
         );
+    }
+
+    #[test]
+    fn ipv6_ula_peer_can_deliver_and_enforce_literal_ip() {
+        let sender_ip: IpAddr = "fd7a:115c:a1e0::10".parse().unwrap();
+        let other_ula: IpAddr = "fd7a:115c:a1e0::11".parse().unwrap();
+        let mut msg = message(Kind::Dispatch, 0, 9);
+        msg.sender = "fd7a:115c:a1e0::10".parse().unwrap();
+        msg.recipient = "fd7a:115c:a1e0::20".parse().unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let mut rx = Receiver::new(msg.recipient.clone(), msg.sender.clone(), key).unwrap();
+        let frame = sign(&msg, 7);
+        assert_eq!(
+            rx.receive("fe80::1".parse().unwrap(), &frame, 500),
+            Err(Error::InvalidHost)
+        );
+        assert_eq!(rx.receive(other_ula, &frame, 500), Err(Error::WrongPeer));
+        assert_eq!(
+            rx.receive(sender_ip, &frame, 500),
+            Ok(Accepted::NewTask(msg))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn localapi_pipe_rejects_non_pipe_paths() {
+        let req = b"GET /localapi/v0/status HTTP/1.0\r\n\r\n";
+        let timeout = std::time::Duration::from_millis(50);
+        for bad in [r"C:\Windows\System32\cmd.exe", r"\\server\share\pipe", "rel/path", "\\\\.\\pipe\\a\0b"] {
+            let err = exchange_tailscale_localapi_pipe(bad, req, 1024, timeout).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
     }
 
     #[test]

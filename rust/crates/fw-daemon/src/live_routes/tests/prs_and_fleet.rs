@@ -511,6 +511,7 @@ fn fleet_peers_route_exposes_share_toggle_and_enforces_auth_and_methods() {
             endpoint: format!("http://{}:11434", "100.64.0.20"),
             reachable: true,
         }],
+        ..Default::default()
     };
     let services = LiveServices::new().with_fleet_peers(Arc::new(StubFleetPeers(vec![peer])));
 
@@ -696,6 +697,7 @@ fn per_peer_local_llms_override_disables_probing_for_single_peer_only() {
             endpoint: format!("http://{}:11434", "100.100.1.25"),
             reachable: true,
         }],
+        ..Default::default()
     };
     let peer_b = FleetPeer {
         host: "peer-disabled".into(),
@@ -714,6 +716,7 @@ fn per_peer_local_llms_override_disables_probing_for_single_peer_only() {
             endpoint: format!("http://{}:11434", "100.100.1.26"),
             reachable: true,
         }],
+        ..Default::default()
     };
     let services =
         LiveServices::new().with_fleet_peers(Arc::new(StubFleetPeers(vec![peer_a, peer_b])));

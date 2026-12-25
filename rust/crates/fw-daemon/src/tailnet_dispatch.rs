@@ -1,6 +1,8 @@
 //! Authenticated delegation calls to a configured Tailscale Serve peer.
 #![forbid(unsafe_code)]
 
+mod keepalive;
+
 use crate::{
     http::{BearerToken, Response, SCHEMA_VERSION, json_response},
     workload_balancer::{Capacity, PeerEndpoint, valid_capabilities},
@@ -9,18 +11,23 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
-    time::{Duration, Instant},
+    io::Write,
+    net::SocketAddr,
+    time::Instant,
 };
 
-const PEER_PROBE_TIMEOUT_SECS: u64 = 3;
-const PEER_DISPATCH_TIMEOUT_SECS: u64 = 10;
 const HTTPS_OK: u16 = 200;
 const HTTPS_CREATED: u16 = 201;
+const HTTPS_NOT_MODIFIED: u16 = 304;
 const CREDENTIAL_ENV_PREFIX: &str = "FW_DELEGATION_PEER_TOKEN_";
 const MAX_PEER_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
+
+/// Conditional `GET /v1/peers?scope=config_sync` outcome supporting `ETag` / `304 Not Modified`.
+pub(crate) enum ConfigSyncFetch {
+    Body { body: Vec<u8>, etag: Option<String> },
+    NotModified { etag: Option<String> },
+}
 
 /// Why a peer gave no usable reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,27 +240,42 @@ fn try_request<T: serde::Serialize>(
     payload: Option<&T>,
     before_send: impl FnOnce() -> Option<()>,
 ) -> Result<(u16, Vec<u8>), Failure> {
+    let reply = try_request_full(store, endpoint, path, payload, None, before_send)?;
+    Ok((reply.status, reply.body))
+}
+
+fn try_request_full<T: serde::Serialize>(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    path: &str,
+    payload: Option<&T>,
+    if_none_match: Option<&str>,
+    before_send: impl FnOnce() -> Option<()>,
+) -> Result<keepalive::HttpReply, Failure> {
     if let Some(token) = &endpoint.session {
         if path != "/v1/auth/logout" && !crate::toggles::FleetSharingConfig::from_store(Some(store))
             .effective(&[&endpoint.name], crate::toggles::FleetCapability::Services) {
-            return Ok((403, Vec::new()));
+            return Ok(keepalive::HttpReply {
+                status: 403, body: Vec::new(), head: Vec::new(), etag: None, reusable: false,
+            });
         }
         let path = if path == "/v1/delegates" { "/v1/peers?scope=delegate" } else { path };
-        return exchange(store, endpoint, path, payload, before_send, Some(("Peer", token)));
+        return exchange(store, endpoint, path, payload, if_none_match, before_send, Some(("Peer", token)));
     }
     let token = std::env::var(credential_env(&endpoint.name, endpoint.config.port))
         .ok()
         .and_then(|token| BearerToken::new(&token).ok())
         .ok_or(Failure::Refused)?;
-    exchange(store, endpoint, path, payload, before_send, Some(("Bearer", &token)))
+    exchange(store, endpoint, path, payload, if_none_match, before_send, Some(("Bearer", &token)))
 }
 
 pub(crate) fn login(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: &Value,
 ) -> Result<BearerToken, Response> {
     let unavailable = || crate::http::error(502, "peer_login_unavailable");
-    let (status, body) = exchange(store, endpoint, "/v1/auth/login", Some(payload), || Some(()), None)
+    let reply = exchange(store, endpoint, "/v1/auth/login", Some(payload), None, || Some(()), None)
         .map_err(|_| unavailable())?;
+    let (status, body) = (reply.status, reply.body);
     match status {
         200 => {
             let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
@@ -292,18 +314,57 @@ pub(crate) fn lease(
     request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
 }
 
-/// The body of a successful reply. Only [`Failure::Unreachable`] may start a fallback.
-pub(crate) fn config_sync(
-    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::config_sync::Snapshot>,
-) -> Result<Vec<u8>, Failure> {
+fn peer_verify_requires_signature(store: &crate::toggles::ToggleStore) -> Result<bool, Failure> {
+    Ok(store.load().map_err(|_| Failure::Refused)?.peer_verify_mode
+        == fw_contract::peer_identity::PeerVerifyMode::Require)
+}
+
+fn effective_config_sync_inm<'a>(
+    store: &crate::toggles::ToggleStore,
+    has_payload: bool,
+    if_none_match: Option<&'a str>,
+) -> Result<Option<&'a str>, Failure> {
+    if has_payload || peer_verify_requires_signature(store)? {
+        Ok(None)
+    } else {
+        Ok(if_none_match)
+    }
+}
+
+fn classify_config_sync_fetch(
+    store: &crate::toggles::ToggleStore,
+    has_payload: bool,
+    status: u16,
+    body: Vec<u8>,
+    etag: Option<String>,
+) -> Result<ConfigSyncFetch, Failure> {
+    if !has_payload && status == HTTPS_NOT_MODIFIED {
+        // Unsigned 304 replies must never keep an older cached copy alive in Require mode.
+        if peer_verify_requires_signature(store)? {
+            return Err(Failure::Refused);
+        }
+        return Ok(ConfigSyncFetch::NotModified { etag });
+    }
+    let body = config_sync_reply(status, body)?;
+    Ok(ConfigSyncFetch::Body { body, etag })
+}
+
+/// Conditional config-sync exchange supporting `If-None-Match` / `ETag` / `304 Not Modified`.
+/// Only [`Failure::Unreachable`] may start a backup fallback.
+pub(crate) fn config_sync_conditional(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    payload: Option<&crate::config_sync::Snapshot>,
+    if_none_match: Option<&str>,
+) -> Result<ConfigSyncFetch, Failure> {
     if endpoint.session.is_none() { return Err(Failure::Refused); }
     let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
     if !sharing.effective(&[&endpoint.name, &endpoint.ip], crate::toggles::FleetCapability::Services) {
         return Err(Failure::Refused);
     }
-    let (status, body) =
-        try_request(store, endpoint, "/v1/peers?scope=config_sync", payload, || Some(()))?;
-    config_sync_reply(status, body)
+    let inm = effective_config_sync_inm(store, payload.is_some(), if_none_match)?;
+    let reply = try_request_full(store, endpoint, "/v1/peers?scope=config_sync", payload, inm, || Some(()))?;
+    classify_config_sync_fetch(store, payload.is_some(), reply.status, reply.body, reply.etag)
 }
 
 /// Tailscale Serve answers 502 or 504 when the daemon behind it is stopped. A running
@@ -322,51 +383,38 @@ fn config_sync_reply(status: u16, body: Vec<u8>) -> Result<Vec<u8>, Failure> {
 
 fn exchange<T: serde::Serialize>(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<&T>,
-    before_send: impl FnOnce() -> Option<()>, authorization: Option<(&str, &BearerToken)>,
-) -> Result<(u16, Vec<u8>), Failure> {
+    if_none_match: Option<&str>, before_send: impl FnOnce() -> Option<()>,
+    authorization: Option<(&str, &BearerToken)>,
+) -> Result<keepalive::HttpReply, Failure> {
     let mode = store.load().map_err(|_| Failure::Refused)?.pq_tls;
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = mode.client(roots).map_err(|_| Failure::Refused)?;
-    let name = rustls::pki_types::ServerName::try_from(endpoint.name.clone())
-        .map_err(|_| Failure::Refused)?;
-    let conn = rustls::ClientConnection::new(config.into(), name).map_err(|_| Failure::Refused)?;
+    let config = mode.cached_client().map_err(|_| Failure::Refused)?;
     let port = endpoint.config.port;
     let addr = SocketAddr::new(endpoint.ip.parse().map_err(|_| Failure::Refused)?, port);
-    let timeout = Duration::from_secs(if path.ends_with("scope=lease_handoff") || path.ends_with("scope=lease") {
-        1
-    } else if payload.is_some() {
-        PEER_DISPATCH_TIMEOUT_SECS
-    } else {
-        PEER_PROBE_TIMEOUT_SECS
-    });
-    let until = Instant::now() + timeout;
-    let socket = TcpStream::connect_timeout(&addr, timeout)?;
-    let mut stream = rustls::StreamOwned::new(conn, Deadline { socket, until });
-    // HTTP/1.0 requests a close-delimited or fixed-length reply without chunking.
-    // No redirects, proxy lookup, DNS re-resolution or retry of a dispatch.
+    let is_derp = crate::live_routes::TailscalePeersBackend::is_peer_derp_relayed(&endpoint.name);
+    let timeout = keepalive::adaptive_timeout(path, payload.is_some(), is_derp);
+    let keep_alive = keepalive::keepalive_enabled();
     let (method, body) = match payload {
         Some(value) => ("POST", serde_json::to_vec(value).map_err(|_| Failure::Refused)?),
         None => ("GET", Vec::new()),
     };
+    let (version, conn_hdr) = if keep_alive { ("HTTP/1.1", "keep-alive") } else { ("HTTP/1.0", "close") };
     let mut request = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {}:{port}\r\nConnection: close\r\n",
+        "{method} {path} {version}\r\nHost: {}:{port}\r\nConnection: {conn_hdr}\r\n",
         endpoint.name,
     );
+    if let Some(tag) = if_none_match.filter(|t| !t.is_empty() && !t.contains(['\r', '\n'])) {
+        request.push_str(&format!("If-None-Match: {tag}\r\n"));
+    }
     if let Some((scheme, token)) = authorization {
         request.push_str(&format!("Authorization: {scheme} {}\r\n", token.raw_token()));
     }
     if payload.is_some() {
-        request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        ));
+        request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     }
-    // Signed with this computer's key when it has one. Sign-in carries no authorization.
     let now = chrono::Utc::now().timestamp().max(0) as u64;
     if authorization.is_some() {
         let signed = fw_core::peer_envelope::CanonicalRequest { method, path, raw_body: &body };
-        let envelope =
-            crate::peer_identity::headers::sign(store.state_dir(), &endpoint.name, signed, now);
+        let envelope = crate::peer_identity::headers::sign(store.state_dir(), &endpoint.name, signed, now);
         if let Some(envelope) = envelope {
             for (name, value) in crate::peer_identity::headers::encode(&envelope) {
                 request.push_str(&format!("{name}: {value}\r\n"));
@@ -374,19 +422,46 @@ fn exchange<T: serde::Serialize>(
         }
     }
     request.push_str("\r\n");
-    // Finish TLS before binding a claim. No application data has been submitted yet.
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock)?;
+
+    let key = keepalive::PoolKey { host: endpoint.name.clone(), ip: endpoint.ip.clone(), port, mode };
+    let can_pool_reuse = keep_alive && payload.is_none();
+    if can_pool_reuse
+        && let Some(mut pooled) = keepalive::global_pool().take(&key, Instant::now() + timeout)
+        && pooled.write_all(request.as_bytes()).is_ok()
+        && pooled.flush().is_ok()
+        && let Ok(reply) = keepalive::read_http_response(&mut pooled, true)
+    {
+        if reply.reusable {
+            keepalive::global_pool().put(key, pooled);
+        }
+        if path == crate::peer_identity::config::TARGET {
+            if reply.status == HTTPS_OK {
+                check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
+            } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {
+                return Err(Failure::Refused);
+            }
+        }
+        return Ok(reply);
     }
+
+    let until = Instant::now() + timeout;
+    let mut stream = keepalive::dial_tls(config, &endpoint.name, addr, timeout, until)?;
     before_send().ok_or(Failure::Refused)?;
     stream.write_all(request.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()?;
-    let (status, reply_body, head) = read_response(stream)?;
-    if path == crate::peer_identity::config::TARGET && status == 200 {
-        check_config_reply(store, &endpoint.name, &head, &reply_body)?;
+    let reply = keepalive::read_http_response(&mut stream, keep_alive)?;
+    if reply.reusable {
+        keepalive::global_pool().put(key, stream);
     }
-    Ok((status, reply_body))
+    if path == crate::peer_identity::config::TARGET {
+        if reply.status == HTTPS_OK {
+            check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
+        } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {
+            return Err(Failure::Refused);
+        }
+    }
+    Ok(reply)
 }
 
 /// A config snapshot is applied to this computer, so `require` refuses an unsigned one.
@@ -424,71 +499,10 @@ fn check_config_reply(
     }
 }
 
-struct Deadline {
-    socket: TcpStream,
-    until: Instant,
-}
-impl Read for Deadline {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.socket
-            .set_read_timeout(Some(self.until.saturating_duration_since(Instant::now())))?;
-        self.socket.read(buf)
-    }
-}
-impl Write for Deadline {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.socket
-            .set_write_timeout(Some(self.until.saturating_duration_since(Instant::now())))?;
-        self.socket.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.socket.flush()
-    }
-}
-
-/// Status, body, and the raw status line with headers.
-fn read_response(stream: impl Read) -> Result<(u16, Vec<u8>, Vec<u8>), Failure> {
-    let mut bytes = Vec::new();
-    stream
-        .take((MAX_HEAD + MAX_PEER_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.is_empty() {
-        return Err(Failure::Unreachable);
-    }
-    let (status, body) = parse_response(&bytes).ok_or(Failure::Refused)?;
-    let head = bytes[..bytes.len() - body.len()].to_vec();
-    Ok((status, body, head))
-}
-
-fn parse_response(bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut res = httparse::Response::new(&mut headers);
-    let httparse::Status::Complete(offset) = res.parse(bytes).ok()? else {
-        return None;
-    };
-    let body = &bytes[offset..];
-    if offset > MAX_HEAD || body.len() > MAX_PEER_RESPONSE_BYTES {
-        return None;
-    }
-    let mut saw_length = false;
-    for header in res.headers.iter() {
-        if header.name.eq_ignore_ascii_case("transfer-encoding") {
-            return None;
-        }
-        if header.name.eq_ignore_ascii_case("content-length") {
-            if saw_length
-                || std::str::from_utf8(header.value)
-                    .ok()?
-                    .parse::<usize>()
-                    .ok()?
-                    != body.len()
-            {
-                return None;
-            }
-            saw_length = true;
-        }
-    }
-    Some((res.code?, body.to_vec()))
+#[cfg(test)]
+fn read_response(mut stream: impl std::io::Read) -> Result<(u16, Vec<u8>, Vec<u8>), Failure> {
+    let reply = keepalive::read_http_response(&mut stream, false)?;
+    Ok((reply.status, reply.body, reply.head))
 }
 
 #[cfg(test)]
@@ -577,8 +591,29 @@ mod tests {
     }
 
     #[test]
+    fn config_sync_304_is_refused_and_if_none_match_suppressed_in_require_mode() {
+        let root = crate::storage::tests::temp_root("fw-config-sync-require-304");
+        let store = crate::toggles::ToggleStore::new(&root);
+        let tag = Some("\"abc123\"");
+        assert_eq!(effective_config_sync_inm(&store, false, tag), Ok(tag));
+        assert!(matches!(
+            classify_config_sync_fetch(&store, false, 304, Vec::new(), Some("\"abc123\"".into())),
+            Ok(ConfigSyncFetch::NotModified { .. })
+        ));
+
+        let patch = serde_json::from_value(json!({"peer_verify_mode": "require"})).unwrap();
+        store.apply_patch(&patch, chrono::Utc::now().timestamp_millis()).unwrap();
+        assert_eq!(effective_config_sync_inm(&store, false, tag), Ok(None));
+        assert!(matches!(
+            classify_config_sync_fetch(&store, false, 304, Vec::new(), Some("\"abc123\"".into())),
+            Err(Failure::Refused)
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn only_a_missing_peer_counts_as_unreachable() {
-        use std::io::{Error, ErrorKind};
+        use std::io::{Error, ErrorKind, Read};
         struct Broken(ErrorKind);
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {

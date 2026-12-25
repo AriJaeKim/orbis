@@ -548,7 +548,7 @@ pub(super) fn respond(
                         format!("source address matches {} linked peers", names.len()),
                     )?,
                 }
-                Ok(json_response(200, &json!(b.serve_config().map_err(sync_error)?)))
+                b.serve_config_http(head).map_err(sync_error)
             }
             ("POST", Some("scope=config_sync")) => {
                 let name = linked_peer("unlinked_peer")?;

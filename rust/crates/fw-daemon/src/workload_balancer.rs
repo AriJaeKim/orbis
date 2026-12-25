@@ -4,6 +4,7 @@
 mod claims;
 mod host_limits;
 pub(crate) mod linked;
+mod peer_health;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -213,54 +214,16 @@ pub fn select_balanced_node(
             candidates_checked: nodes.len(),
         };
     }
-    decision(&ranked_nodes(policy, nodes, requirements, true), nodes.len())
+    peer_health::decision(&ranked_nodes(policy, nodes, requirements, true), nodes.len())
 }
 
 fn ranked_nodes<'a>(
-    policy: &BalancePolicy, nodes: &'a [NodeCapacitySample], requirements: &[String],
+    policy: &BalancePolicy,
+    nodes: &'a [NodeCapacitySample],
+    requirements: &[String],
     allow_scale_up: bool,
 ) -> Vec<(&'a NodeCapacitySample, f64)> {
-    let score = |node: &NodeCapacitySample| {
-        let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
-        if !node.reachable || !valid_weight(node.weight)
-            || !requirements.iter().all(|req| node.capabilities.contains(req))
-        {
-            return None;
-        }
-        let scaling = policy.node_slots(&node.node_id, Some(ram), Some(cpu), allow_scale_up, true);
-        if scaling.gated || node.active_heavy_jobs >= scaling.effective_slots {
-            return None;
-        }
-        let jobs_pct = PERCENT_SCALE * node.active_heavy_jobs as f64 / scaling.effective_slots as f64;
-        Some(
-            (ram + cpu + jobs_pct) / (LOAD_COMPONENTS * node.weight)
-                + policy.anti_pin_spread_penalty * f64::from(node.recent_dispatches),
-        )
-    };
-    let mut selected: Vec<_> = nodes
-        .iter()
-        .filter_map(|node| score(node).map(|score| (node, score)))
-        .collect();
-    selected.sort_by(|(a, a_score), (b, b_score)| {
-            a_score
-                .total_cmp(b_score)
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        });
-    selected
-}
-
-fn decision(ranked: &[(&NodeCapacitySample, f64)], checked: usize) -> BalanceDecision {
-    match ranked.first().copied() {
-        Some((node, score)) => BalanceDecision::Selected {
-            node_id: node.node_id.clone(),
-            score,
-            reason: "lowest_weighted_load",
-        },
-        None => BalanceDecision::Saturated {
-            reason: "no_reachable_node_with_verified_capacity_and_capabilities",
-            candidates_checked: checked,
-        },
-    }
+    peer_health::ranked_nodes_with_derp(policy, nodes, requirements, allow_scale_up, &BTreeMap::new())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -323,6 +286,7 @@ struct PeerCache {
     links: BTreeMap<String, PeerEndpoint>,
     reports: BTreeMap<String, linked::Report>,
     observations: BTreeMap<String, PeerObservation>,
+    backoff: peer_health::PeerBackoffTracker,
     link_refresh: Refresh,
     fleet_refresh: Refresh,
 }
@@ -490,12 +454,20 @@ impl WorkloadBalancer {
             .peers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let due: Vec<PeerEndpoint> = endpoints
+            .into_iter()
+            .filter(|ep| cache.backoff.is_due(&ep.name, now))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
         let state = cache.refresh_state(linked);
         if state.running || state.last.is_some_and(|at| at.elapsed() < PEER_REFRESH_INTERVAL) {
             return;
         }
         state.running = true;
-        state.last = Some(Instant::now());
+        state.last = Some(now);
         let shared_cache = Arc::clone(&self.peers);
         let store = crate::toggles::ToggleStore::new(&self.state_dir);
         struct RefreshResetGuard(Arc<Mutex<PeerCache>>, bool);
@@ -511,30 +483,37 @@ impl WorkloadBalancer {
             .name("fw-delegation-peer-sampler".into())
             .spawn(move || {
                 let _reset = RefreshResetGuard(Arc::clone(&shared_cache), linked);
-                for endpoint in endpoints {
+                for endpoint in due {
+                    let name = endpoint.name.clone();
                     if endpoint.session.is_some() {
                         let reply = crate::tailnet_dispatch::report(&store, &endpoint);
-                        shared_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .observe(endpoint, reply);
+                        let mut cache = shared_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cache.observe(endpoint, reply);
+                        if cache.observations.contains_key(&name) {
+                            cache.backoff.record_success(&name);
+                        } else {
+                            cache.backoff.record_failure(&name, Instant::now());
+                        }
                         continue;
                     }
                     let capacity = crate::tailnet_dispatch::probe(&store, &endpoint);
                     let mut cache = shared_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if cache.links.contains_key(&endpoint.name) {
+                    if cache.links.contains_key(&name) {
                         continue; // A link superseded this Tailscale sample while the probe ran.
                     }
-                    cache.observations.remove(&endpoint.name);
+                    cache.observations.remove(&name);
                     if let Some(capacity) = capacity {
+                        cache.backoff.record_success(&name);
                         cache.observations.insert(
-                            endpoint.name.clone(),
-                            PeerObservation {
-                                endpoint,
-                                capacity,
-                                at: Instant::now(),
-                            },
+                            name,
+                            PeerObservation { endpoint, capacity, at: Instant::now() },
                         );
+                    } else {
+                        cache.backoff.record_failure(&name, Instant::now());
                     }
                     cache
                         .observations
@@ -569,6 +548,7 @@ impl WorkloadBalancer {
         let mut views = Vec::new();
         let mut endpoints = BTreeMap::new();
         let mut observed_peers = BTreeMap::new();
+        let mut derp_peers = BTreeMap::new();
         if scope != PlacementScope::Local {
             if let Some(backend) = live.and_then(|live| live.fleet_peers.as_ref()) {
                 for peer in backend
@@ -583,22 +563,19 @@ impl WorkloadBalancer {
                         .map(|dns| dns.trim_end_matches('.').to_ascii_lowercase())
                         .filter(|name| tailnet_name(name))
                     {
-                        let endpoint =
-                            policy
-                                .peers
-                                .get(&name)
-                                .filter(|_| peer.online)
-                                .and_then(|config| {
-                                    let ip = peer.tailscale_ips.iter().chain(peer.ip.iter()).find(
-                                        |ip| crate::live_routes::is_tailscale_cgnat_ipv4(ip),
-                                    )?;
-                                    Some(PeerEndpoint {
-                                        session: None,
-                                        name: name.clone(),
-                                        ip: ip.clone(),
-                                        config: config.clone(),
-                                    })
-                                });
+                        derp_peers.insert(name.clone(), peer.is_derp_relayed());
+                        let endpoint = policy
+                            .peers
+                            .get(&name)
+                            .filter(|_| peer.online)
+                            .and_then(|config| {
+                                let ip = peer.tailscale_ips.iter().chain(peer.ip.iter()).find(
+                                    |ip| crate::live_routes::is_tailscale_cgnat_ipv4(ip),
+                                )?;
+                                Some(PeerEndpoint {
+                                    session: None, name: name.clone(), ip: ip.clone(), config: config.clone(),
+                                })
+                            });
                         if let Some(endpoint) = endpoint {
                             endpoints.insert(name.clone(), endpoint);
                         }
@@ -653,6 +630,7 @@ impl WorkloadBalancer {
             }
             views.push(json!({
                 "node_id": id, "reachable": reachable,
+                "derp_relayed": derp_peers.get(id).copied().unwrap_or(false),
                 "load_status": if ram_pct.is_some() && cpu_pct.is_some() && active_heavy_jobs.is_some() { "known" } else { "unknown" },
                 "ram_pct": ram_pct, "cpu_pct": cpu_pct, "active_heavy_jobs": active_heavy_jobs,
                 "effective_max_heavy_jobs": scaling.map(|s| s.effective_slots),
@@ -686,12 +664,14 @@ impl WorkloadBalancer {
             let local_decision = if allow_scale_up {
                 select_balanced_node(&policy, &nodes, requirements)
             } else {
-                decision(&ranked_nodes(&policy, &nodes, requirements, false), views.len())
+                peer_health::decision(&ranked_nodes(&policy, &nodes, requirements, false), views.len())
             };
             (local_decision, Vec::new())
         } else {
-            let ranked = ranked_nodes(&policy, &nodes, requirements, allow_scale_up);
-            let decision = decision(&ranked, views.len());
+            let ranked = peer_health::ranked_nodes_with_derp(
+                &policy, &nodes, requirements, allow_scale_up, &derp_peers,
+            );
+            let decision = peer_health::decision(&ranked, views.len());
             let alternatives = ranked.into_iter().skip(1)
                 .map(|(node, _)| node.node_id.clone()).collect();
             (decision, alternatives)

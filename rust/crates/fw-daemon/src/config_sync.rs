@@ -9,8 +9,9 @@
 #![forbid(unsafe_code)]
 
 use crate::{
+    http::{Head, Response, etag, json_bytes_response},
     storage,
-    tailnet_dispatch::Failure,
+    tailnet_dispatch::{ConfigSyncFetch, Failure},
     toggles::{SyncableConfigSnapshot, ToggleStore},
     workload_balancer::{PeerEndpoint, WorkloadBalancer},
 };
@@ -134,10 +135,24 @@ struct Seen {
 #[derive(Default)]
 struct Live {
     peers: BTreeMap<String, Seen>,
+    /// Cached verified `(ETag, Wire)` per peer for `If-None-Match` / `304 Not Modified`.
+    peer_etags: BTreeMap<String, (String, Wire)>,
     /// The peer that supplied the current copy, when Main did not.
     fallback: bool,
     synced: Option<i64>,
     error: Option<Code>,
+}
+
+fn if_none_match_matches(header: &str, current_tag: &str) -> bool {
+    let trimmed = header.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|candidate| {
+        let token = candidate.trim();
+        let normalized = token.strip_prefix("W/").unwrap_or(token);
+        normalized == current_tag
+    })
 }
 
 /// Simulated peers, each with the name it knows this computer by.
@@ -320,6 +335,20 @@ impl ConfigSync {
         Ok(state)
     }
 
+    fn prepare_conditional_cache(&self, peer_name: &str, has_payload: bool) -> Option<(String, Wire)> {
+        let require_verify = self
+            .toggles()
+            .load()
+            .map_or(true, |state| {
+                state.peer_verify_mode == fw_contract::peer_identity::PeerVerifyMode::Require
+            });
+        if has_payload || require_verify {
+            locked(&self.live).peer_etags.remove(peer_name);
+            return None;
+        }
+        locked(&self.live).peer_etags.get(peer_name).cloned()
+    }
+
     fn send(&self, peer: &PeerEndpoint, payload: Option<&Snapshot>) -> Reply {
         #[cfg(test)]
         if let Some(remotes) = locked(&self.remote).clone() {
@@ -333,13 +362,39 @@ impl ConfigSync {
             return reply.map_or(Reply::Refused, |wire| Reply::Ready(Box::new(wire)));
         }
         // An explicit refusal or invalid reply isn't offline, so it never starts fallback.
-        match crate::tailnet_dispatch::config_sync(&self.toggles(), peer, payload) {
-            Err(Failure::Unreachable) => Reply::Unreachable,
-            Err(Failure::Refused) => Reply::Refused,
-            Ok(bytes) => serde_json::from_slice::<Wire>(&bytes)
-                .ok()
-                .filter(|wire| wire.schema_version == SCHEMA_VERSION)
-                .map_or(Reply::Refused, |wire| Reply::Ready(Box::new(wire))),
+        let cached = self.prepare_conditional_cache(&peer.name, payload.is_some());
+        let inm = cached.as_ref().map(|(tag, _)| tag.as_str());
+        match crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm) {
+            Err(Failure::Unreachable) => {
+                locked(&self.live).peer_etags.remove(&peer.name);
+                Reply::Unreachable
+            }
+            Err(Failure::Refused) => {
+                locked(&self.live).peer_etags.remove(&peer.name);
+                Reply::Refused
+            }
+            Ok(ConfigSyncFetch::NotModified { etag: next_tag }) => {
+                let Some((prev_tag, wire)) = cached else {
+                    return Reply::Refused;
+                };
+                if let Some(tag) = next_tag.filter(|t| t != &prev_tag) {
+                    locked(&self.live).peer_etags.insert(peer.name.clone(), (tag, wire.clone()));
+                }
+                Reply::Ready(Box::new(wire))
+            }
+            Ok(ConfigSyncFetch::Body { body, etag: next_tag }) => {
+                let Some(wire) = serde_json::from_slice::<Wire>(&body)
+                    .ok()
+                    .filter(|wire| wire.schema_version == SCHEMA_VERSION)
+                else {
+                    locked(&self.live).peer_etags.remove(&peer.name);
+                    return Reply::Refused;
+                };
+                if payload.is_none() && let Some(tag) = next_tag {
+                    locked(&self.live).peer_etags.insert(peer.name.clone(), (tag, wire.clone()));
+                }
+                Reply::Ready(Box::new(wire))
+            }
         }
     }
 
@@ -503,7 +558,9 @@ impl WorkloadBalancer {
             state.peers.remove(name);
             Ok(())
         })?;
-        locked(&sync.live).peers.remove(name);
+        let mut live = locked(&sync.live);
+        live.peers.remove(name);
+        live.peer_etags.remove(name);
         Ok(())
     }
 
@@ -565,6 +622,31 @@ impl WorkloadBalancer {
             },
             snapshot: state.and_then(|s| s.snapshot),
         })
+    }
+
+    /// HTTP response for `GET /v1/peers?scope=config_sync` with `ETag` and `304 Not Modified`.
+    pub(crate) fn serve_config_http(&self, head: &Head<'_>) -> Result<Response, Code> {
+        let wire = self.serve_config()?;
+        let body = serde_json::to_vec(&wire).map_err(|_| UNAVAILABLE)?;
+        let tag = etag(&body);
+        if head
+            .if_none_match
+            .is_some_and(|inm| if_none_match_matches(inm, &tag))
+        {
+            return Ok(Response {
+                status: 304,
+                headers: vec![
+                    ("Cache-Control", "no-store".into()),
+                    ("X-Content-Type-Options", "nosniff".into()),
+                    ("Connection", "close".into()),
+                    ("ETag", tag),
+                ],
+                body: Vec::new(),
+            });
+        }
+        let mut response = json_bytes_response(200, body);
+        response.headers.push(("ETag", tag));
+        Ok(response)
     }
 
     /// Accept a push only from the linked peer selected as Main on this computer.
@@ -642,5 +724,74 @@ impl WorkloadBalancer {
             "status": status,
             "error": error,
         })
+    }
+}
+
+#[cfg(test)]
+mod etag_tests {
+    use super::*;
+
+    fn req_head(inm: Option<&str>) -> Vec<u8> {
+        let mut raw = String::from("GET /v1/peers?scope=config_sync HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        if let Some(tag) = inm {
+            raw.push_str(&format!("If-None-Match: {tag}\r\n"));
+        }
+        raw.push_str("\r\n");
+        raw.into_bytes()
+    }
+
+    #[test]
+    fn config_sync_http_returns_etag_and_compact_304_until_changed() {
+        let root = crate::storage::tests::temp_root("config-sync-etag");
+        let b = WorkloadBalancer::new(root.clone());
+        b.set_sync_role(None, PeerRole::Main).unwrap();
+
+        let raw_first = req_head(None);
+        let head_first = crate::http::parse_head(&raw_first).unwrap();
+        let r200 = b.serve_config_http(&head_first).unwrap();
+        assert_eq!(r200.status, 200);
+        let tag = r200.header("ETag").expect("ETag header").to_owned();
+        assert!(!r200.body.is_empty());
+
+        // Matching If-None-Match returns 304 Not Modified with empty body and wire size <= 512 B.
+        let raw_304 = req_head(Some(&tag));
+        let head_304 = crate::http::parse_head(&raw_304).unwrap();
+        let r304 = b.serve_config_http(&head_304).unwrap();
+        assert_eq!(r304.status, 304);
+        assert!(r304.body.is_empty());
+        assert_eq!(r304.header("ETag"), Some(tag.as_str()));
+        let wire_bytes = r304.to_bytes();
+        assert!(
+            wire_bytes.len() <= 512,
+            "304 response exceeded 512 B: {} B",
+            wire_bytes.len()
+        );
+
+        // Comma-separated list and wildcard If-None-Match also trigger 304.
+        let list = format!("\"deadbeef\", {tag}");
+        let raw_list = req_head(Some(&list));
+        assert_eq!(b.serve_config_http(&crate::http::parse_head(&raw_list).unwrap()).unwrap().status, 304);
+        let raw_star = req_head(Some("*"));
+        assert_eq!(b.serve_config_http(&crate::http::parse_head(&raw_star).unwrap()).unwrap().status, 304);
+
+        // Mutating synced config changes the ETag and returns 200 with updated snapshot.
+        let patch = serde_json::from_value(json!({"burn_mode_models": {"org-new": true}})).unwrap();
+        b.config_sync.toggles().apply_patch(&patch, 2).unwrap();
+        let r_changed = b.serve_config_http(&head_304).unwrap();
+        assert_eq!(r_changed.status, 200);
+        let new_tag = r_changed.header("ETag").expect("new ETag");
+        assert_ne!(new_tag, tag);
+
+        // Switching to peer_verify_mode = Require clears cached peer_etags and suppresses If-None-Match.
+        let wire = b.serve_config().unwrap();
+        locked(&b.config_sync.live)
+            .peer_etags
+            .insert("main.example.org".into(), (tag.clone(), wire));
+        assert!(b.config_sync.prepare_conditional_cache("main.example.org", false).is_some());
+        let require_patch = serde_json::from_value(json!({"peer_verify_mode": "require"})).unwrap();
+        b.config_sync.toggles().apply_patch(&require_patch, 3).unwrap();
+        assert!(b.config_sync.prepare_conditional_cache("main.example.org", false).is_none());
+        assert!(!locked(&b.config_sync.live).peer_etags.contains_key("main.example.org"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
