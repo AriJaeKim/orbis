@@ -383,16 +383,10 @@ fn rename_to_hidden(
 }
 
 fn open_pinned_target(
-    root: &Path,
-    target: &Path,
-    id: &str,
-    before: &Directory,
-    check_reparse: bool,
+    root: &Path, target: &Path, id: &str, before: &Directory, check_reparse: bool,
 ) -> Result<(fs::File, fs::File), WorktreeError> {
     verify_direct_child(root, target, id)?;
-    if check_reparse {
-        verify_dir_no_reparse(target)?;
-    }
+    if check_reparse { verify_dir_no_reparse(target)?; }
     #[cfg(windows)]
     let (parent, pinned) = (pin_directory(root)?, directory_handle(target, true)?);
     #[cfg(unix)]
@@ -401,9 +395,7 @@ fn open_pinned_target(
         let d = crate::unix_dir::open(&p, OsStr::new(id))?;
         (p, d)
     };
-    if &Directory::from_handle(&pinned)? != before {
-        return Err(io::Error::other("target changed").into());
-    }
+    if &Directory::from_handle(&pinned)? != before { return Err(io::Error::other("target changed").into()); }
     Ok((parent, pinned))
 }
 
@@ -561,17 +553,13 @@ fn unlink_pinned_admin(record: &Record, pinned: PinnedAdmin) -> Result<(), Admin
             if unlinked { AdminUnlinkError::AfterPartialUnlink(err.into()) } else { before(err.into()) }
         };
         for (file, readonly) in pinned.files {
-            if let Err(err) = delete_open_regular(&file, readonly) {
-                return Err(fail(unlinked_any, err));
-            }
+            if let Err(err) = delete_open_regular(&file, readonly) { return Err(fail(unlinked_any, err)); }
             unlinked_any = true;
         }
         let mut dirs = pinned.dirs;
         dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, dir) in dirs {
-            if let Err(err) = crate::volume::mark_for_deletion(&dir) {
-                return Err(fail(unlinked_any, err));
-            }
+            if let Err(err) = crate::volume::mark_for_deletion(&dir) { return Err(fail(unlinked_any, err)); }
             unlinked_any = true;
         }
         Ok(())
@@ -584,9 +572,7 @@ fn unlink_pinned_admin(record: &Record, pinned: PinnedAdmin) -> Result<(), Admin
         verify_dir_no_reparse(registrations).map_err(|e| before(e.into()))?;
         record.verify_admin_common(false).map_err(before)?;
         let cur_id = Directory::capture(&record.admin).map_err(|e| before(e.into()))?.identity;
-        if cur_id != record.admin_identity
-            || inventory(&record.admin).map_err(before)? != record.admin_contents
-        {
+        if cur_id != record.admin_identity || inventory(&record.admin).map_err(before)? != record.admin_contents {
             return Err(before(WorktreeError::Conflict("quarantine registration changed".into())));
         }
         remove_tree(registrations, &record.admin, record.admin_identity, Some(&record.admin_contents))
@@ -594,29 +580,29 @@ fn unlink_pinned_admin(record: &Record, pinned: PinnedAdmin) -> Result<(), Admin
     }
 }
 
-fn remove_admin_without_record(record: &Record) -> Result<(), WorktreeError> {
+fn verify_admin_without_record(record: &Record) -> Result<(), WorktreeError> {
     let registrations = record.admin.parent().ok_or_else(|| io::Error::other("missing registry"))?;
     verify_dir_no_reparse(registrations)?;
-    #[cfg(windows)]
-    let _registry_pin = pin_directory(registrations)?;
     record.verify_admin_common(true)?;
     if Directory::capture(&record.admin)?.identity != record.admin_identity
         || !inventory(&record.admin)?.is_subset(&record.admin_contents)
     {
         return Err(WorktreeError::Conflict("quarantine registration changed".into()));
     }
+    Ok(())
+}
+
+fn remove_admin_without_record(record: &Record) -> Result<(), WorktreeError> {
+    let registrations = record.admin.parent().ok_or_else(|| io::Error::other("missing registry"))?;
+    verify_dir_no_reparse(registrations)?;
+    #[cfg(windows)]
+    let _registry_pin = pin_directory(registrations)?;
+    verify_admin_without_record(record)?;
     remove_tree(registrations, &record.admin, record.admin_identity, Some(&record.admin_contents))
 }
 
 fn drain_hidden_tree(root: &Path, record: &Record, present: bool) -> Result<(), WorktreeError> {
-    if present {
-        if record.contents.is_none() {
-            verify_tree_no_reparse_fast(
-                &record.hidden, MAX_REMOVE_WALK_ENTRIES, MAX_REMOVE_WALK_DEPTH, true, None,
-            )?;
-        }
-        remove_tree(root, &record.hidden, record.identity, record.contents.as_ref())?;
-    }
+    if present { remove_tree(root, &record.hidden, record.identity, record.contents.as_ref())?; }
     if entry_present(&record.hidden)? {
         return Err(WorktreeError::Conflict("quarantine still present".into()));
     }
@@ -628,17 +614,14 @@ pub(in crate::worktrees) fn drain_graveyard_ticket(
 ) -> Result<(), WorktreeError> {
     #[cfg(windows)]
     let _root_pin = pin_directory(root)?;
+    if !admin_removed && record.admin_matches_identity() { verify_admin_without_record(record)?; }
     drain_hidden_tree(root, record, record.preflight_hidden()?)?;
-    if !admin_removed && record.admin_matches_identity() {
-        remove_admin_without_record(record)?;
-    }
+    if !admin_removed && record.admin_matches_identity() { remove_admin_without_record(record)?; }
     crate::storage::remove_if_present(ticket_path)?;
     Ok(())
 }
 
-pub(in crate::worktrees) fn resume_quarantine(
-    root: &Path, record: &Record,
-) -> Result<(), WorktreeError> {
+pub(in crate::worktrees) fn resume_quarantine(root: &Path, record: &Record) -> Result<(), WorktreeError> {
     #[cfg(windows)]
     let _root_pin = pin_directory(root)?;
     let admin = &record.admin;
@@ -662,7 +645,14 @@ pub(in crate::worktrees) fn remove_tree(
     while let Some((path, visited, depth)) = stack.pop() {
         crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
         let m = fs::symlink_metadata(&path)?;
-        if is_reparse_or_symlink(&m) || depth > MAX_REMOVE_WALK_DEPTH {
+        if depth > MAX_REMOVE_WALK_DEPTH {
+            return Err(WorktreeError::ForbiddenPath("unsafe quarantine entry".into()));
+        }
+        if is_reparse_or_symlink(&m) {
+            if depth > 0 && contents.is_none() && !visited {
+                crate::volume::unlink_reparse_point(&path)?;
+                continue;
+            }
             return Err(WorktreeError::ForbiddenPath("unsafe quarantine entry".into()));
         }
         if depth == 0 && !m.is_dir() { return Err(io::Error::other("directory replaced").into()); }
@@ -676,9 +666,8 @@ pub(in crate::worktrees) fn remove_tree(
             crate::volume::mark_for_deletion(&pinned)?;
         } else {
             let pinned = directory_handle(&path, true)?;
-            if depth > 0 {
-                verify_entry(contents, relative, &pinned, true)?;
-            } else if identity_of(&pinned)? != identity {
+            if depth > 0 { verify_entry(contents, relative, &pinned, true)?; }
+            else if identity_of(&pinned)? != identity {
                 return Err(io::Error::other("directory replaced").into());
             }
             pins.push(pinned);
@@ -732,11 +721,8 @@ fn remove_regular_file(
     Ok(delete_open_regular(&file, meta.permissions().readonly())?)
 }
 
-// Keep ancestors open without FILE_SHARE_DELETE until their children are gone.
 #[cfg(windows)]
-fn pin_directory(path: &Path) -> io::Result<fs::File> {
-    directory_handle(path, false)
-}
+fn pin_directory(path: &Path) -> io::Result<fs::File> { directory_handle(path, false) }
 
 #[cfg(windows)]
 fn directory_handle(path: &Path, delete: bool) -> io::Result<fs::File> {
@@ -751,9 +737,7 @@ fn directory_handle(path: &Path, delete: bool) -> io::Result<fs::File> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let m = file.metadata()?;
-    if !m.is_dir() || is_reparse_or_symlink(&m) {
-        return Err(io::Error::other("unsafe directory"));
-    }
+    if !m.is_dir() || is_reparse_or_symlink(&m) { return Err(io::Error::other("unsafe directory")); }
     Ok(file)
 }
 
@@ -762,20 +746,34 @@ pub(in crate::worktrees) fn remove_tree(
     root: &Path, target: &Path, identity: FileIdentity, contents: Option<&Inventory>,
 ) -> Result<(), WorktreeError> {
     use crate::unix_dir::{entries, open, open_regular, open_root, unlink};
+    use crate::worktrees::service::{UnixEntryKind, graveyard_unix_entries, unlink_unix_symlink};
     fn walk(
         dir: &fs::File, relative: &Path, depth: usize, left: &mut usize, contents: Option<&Inventory>,
     ) -> Result<(), WorktreeError> {
-        let children = entries(dir, || -> Result<(), WorktreeError> {
+        let charge = || -> Result<(), WorktreeError> {
             crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
             if depth >= MAX_REMOVE_WALK_DEPTH || *left == 0 {
                 return Err(io::Error::other("walk limit").into());
             }
             *left -= 1;
             Ok(())
-        })?;
-        for (name, is_dir) in children {
+        };
+        let children = if contents.is_some() {
+            entries(dir, charge)?
+                .into_iter()
+                .map(|(n, d)| (n, if d { UnixEntryKind::Dir } else { UnixEntryKind::File }))
+                .collect()
+        } else {
+            graveyard_unix_entries(dir, charge)?
+        };
+        for (name, kind) in children {
             crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
             let child = name.as_os_str();
+            if matches!(kind, UnixEntryKind::Symlink) {
+                unlink_unix_symlink(dir, child)?;
+                continue;
+            }
+            let is_dir = matches!(kind, UnixEntryKind::Dir);
             let next = relative.join(child);
             let pinned = if is_dir { open(dir, child)? } else { open_regular(dir, child)? };
             verify_entry(contents, &next, &pinned, is_dir)?;

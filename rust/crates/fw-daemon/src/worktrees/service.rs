@@ -245,32 +245,26 @@ impl WorktreeService {
 
     /// Create a new worktree under `self.worktree_root` for an allowlisted repository.
     pub fn create(
-        &self,
-        worktree_id: &str,
-        branch_name: &str,
-        base_ref: Option<&str>,
-        repo_path: Option<&Path>,
+        &self, worktree_id: &str, branch_name: &str, base_ref: Option<&str>, repo_path: Option<&Path>,
     ) -> Result<WorktreeInfo, WorktreeError> {
-        self.checkout_branch(worktree_id, branch_name, Some(base_ref.unwrap_or("HEAD")), repo_path)
+        self.create_with_options(worktree_id, branch_name, Some(base_ref.unwrap_or("HEAD")), repo_path, true)
     }
 
     pub(super) fn checkout_branch(
-        &self,
-        worktree_id: &str,
-        branch_name: &str,
-        base_ref: Option<&str>,
-        repo_path: Option<&Path>,
+        &self, worktree_id: &str, branch_name: &str, base_ref: Option<&str>, repo_path: Option<&Path>,
+    ) -> Result<WorktreeInfo, WorktreeError> {
+        self.create_with_options(worktree_id, branch_name, base_ref, repo_path, false)
+    }
+
+    fn create_with_options(
+        &self, worktree_id: &str, branch_name: &str, base_ref: Option<&str>, repo_path: Option<&Path>,
+        acquire_cargo_target_slot: bool,
     ) -> Result<WorktreeInfo, WorktreeError> {
         let (canonical_root, resolved_repo) = self.resolve_repository(repo_path)?;
         let _mutation = DiffCacheMutation::begin(&self.diff_cache);
         create_worktree_with_timeout(
-            &resolved_repo,
-            &canonical_root,
-            worktree_id,
-            branch_name,
-            base_ref,
-            self.bridge_db.as_deref(),
-            self.git_timeout,
+            &resolved_repo, &canonical_root, worktree_id, branch_name, base_ref,
+            self.bridge_db.as_deref(), self.git_timeout, acquire_cargo_target_slot,
         )
     }
 
@@ -444,8 +438,8 @@ pub(in crate::worktrees) fn remove_worktree_locked(
 /// Fast single-pass reparse/symlink check.
 /// On Windows uses `FindFirstFileExW(FindExInfoBasic, LARGE_FETCH)` for zero per-file syscalls.
 /// When `sync_budget` is `Some(limit)`, returns `Ok(false)` once `limit` clean entries have been
-/// verified so huge forced teardowns can quarantine in O(1) and finish the full reparse check
-/// on the background graveyard worker before unlinking any entry.
+/// verified so huge forced teardowns stay O(1) synchronously while `remove_tree` unlinks any
+/// deeper nested symlinks/junctions safely without following their targets.
 pub(in crate::worktrees) fn verify_tree_no_reparse_fast(
     root: &Path,
     max_entries: usize,
@@ -467,11 +461,7 @@ pub(in crate::worktrees) fn verify_tree_no_reparse_fast(
     #[cfg(windows)]
     {
         crate::volume::verify_tree_no_reparse_win32(
-            root,
-            max_entries,
-            max_depth,
-            !force,
-            sync_budget,
+            root, max_entries, max_depth, !force, sync_budget,
         )
         .map_err(|err| match err {
             crate::volume::ReparseScanFailure::Forbidden(msg) => WorktreeError::ForbiddenPath(msg),
@@ -528,6 +518,89 @@ pub(in crate::worktrees) fn verify_tree_no_reparse_fast(
         }
         Ok(true)
     }
+}
+
+#[cfg(unix)]
+pub(in crate::worktrees) enum UnixEntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[cfg(unix)]
+pub(in crate::worktrees) fn graveyard_unix_entries<E: From<io::Error>>(
+    dir: &fs::File,
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<(std::ffi::OsString, UnixEntryKind)>, E> {
+    use std::ffi::CStr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    struct DirStream(*mut libc::DIR);
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            // SAFETY: exclusively owns a live `fdopendir` stream.
+            unsafe { libc::closedir(self.0); }
+        }
+    }
+    let copy = dir.try_clone()?;
+    // SAFETY: transfers ownership of duplicated fd to `fdopendir` on success.
+    let raw = unsafe { libc::fdopendir(copy.as_raw_fd()) };
+    if raw.is_null() { return Err(io::Error::last_os_error().into()); }
+    std::mem::forget(copy);
+    let stream = DirStream(raw);
+    let mut children = Vec::new();
+    loop {
+        // SAFETY: exclusive stream; `d_name` is used only until next `readdir`.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() { return Ok(children); }
+        // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") { continue; }
+        charge()?;
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: `dir` and `name` are live for the synchronous `fstatat` call.
+        if unsafe {
+            libc::fstatat(dir.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+        } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: `fstatat` succeeded.
+        let kind = match unsafe { stat.assume_init() }.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => UnixEntryKind::Dir,
+            libc::S_IFREG => UnixEntryKind::File,
+            libc::S_IFLNK => UnixEntryKind::Symlink,
+            _ => return Err(io::Error::other("unsafe quarantine entry").into()),
+        };
+        children.push((OsStr::from_bytes(name.to_bytes()).to_owned(), kind));
+    }
+}
+
+#[cfg(unix)]
+pub(in crate::worktrees) fn unlink_unix_symlink(dir: &fs::File, name: &OsStr) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if bytes.contains(&b'/') || matches!(bytes, b"." | b"..") {
+        return Err(io::Error::other("invalid child"));
+    }
+    let cname = CString::new(bytes).map_err(io::Error::other)?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: `dir` owns a live fd and `cname` is NUL-terminated for the synchronous call.
+    if unsafe {
+        libc::fstatat(dir.as_raw_fd(), cname.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+    } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` succeeded and initialized `stat`.
+    if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFLNK {
+        return Err(io::Error::other("symlink entry changed"));
+    }
+    // SAFETY: `dir` and `cname` are live; flags=0 unlinks only non-directory entries without following.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(in crate::worktrees) const GRAVEYARD_WORKERS: usize = 4;

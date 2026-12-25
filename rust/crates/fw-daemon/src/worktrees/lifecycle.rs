@@ -105,8 +105,6 @@ pub(super) fn repo_has_regular_dot_git_dir(canonical_repo: &Path) -> bool {
         )
 }
 
-pub(super) use super::service::verify_tree_no_reparse_fast;
-
 pub(super) fn resolve_repo_common_git_dir_fast(
     canonical_repo: &Path,
     timeout: Duration,
@@ -218,9 +216,11 @@ pub fn create_worktree(
         Some(base_ref),
         None,
         DEFAULT_GIT_TIMEOUT,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_worktree_with_timeout(
     repo_path: &Path,
     worktree_root: &Path,
@@ -229,6 +229,7 @@ pub(super) fn create_worktree_with_timeout(
     base_ref: Option<&str>,
     bridge_db: Option<&Path>,
     timeout: Duration,
+    acquire_cargo_target_slot: bool,
 ) -> Result<WorktreeInfo, WorktreeError> {
     validate_worktree_id(worktree_id)?;
     validate_branch_name(branch_name)?;
@@ -248,6 +249,7 @@ pub(super) fn create_worktree_with_timeout(
             branch_name,
             base_ref,
             timeout,
+            acquire_cargo_target_slot,
         )
     })
 }
@@ -274,6 +276,7 @@ pub(super) fn with_lifecycle_workspace<R>(
     mutate()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_worktree_locked(
     canonical_repo: &Path,
     canonical_root: &Path,
@@ -282,6 +285,7 @@ fn create_worktree_locked(
     branch_name: &str,
     base_ref: Option<&str>,
     timeout: Duration,
+    acquire_cargo_target_slot: bool,
 ) -> Result<WorktreeInfo, WorktreeError> {
     verify_repo_root(canonical_repo, timeout)?;
 
@@ -404,7 +408,9 @@ fn create_worktree_locked(
         });
     }
 
-    if let Some(pool) = CargoTargetPool::for_worktree_root(canonical_root) {
+    if acquire_cargo_target_slot
+        && let Some(pool) = CargoTargetPool::for_worktree_root(canonical_root)
+    {
         let _ = pool.acquire(worktree_id, &canonical_target);
     }
 

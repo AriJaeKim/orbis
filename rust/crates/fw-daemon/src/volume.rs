@@ -11,11 +11,14 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FIND_FIRST_EX_LARGE_FETCH,
-    FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, SetFileInformationByHandle,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FileDispositionInfo, FileDispositionInfoEx,
+    FileRenameInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetFileInformationByHandle, OPEN_EXISTING, SetFileInformationByHandle,
     WIN32_FIND_DATAW,
 };
 
@@ -169,6 +172,40 @@ pub(crate) enum ReparseScanFailure {
     Forbidden(String),
     NestedGit,
     Io(io::Error),
+}
+
+/// Unlink a Windows reparse point (junction or symlink) without following its target.
+/// Opens the link itself via `FILE_FLAG_OPEN_REPARSE_POINT`, verifies the open handle is a
+/// reparse point, and marks only the link entry for POSIX deletion.
+pub(crate) fn unlink_reparse_point(path: &Path) -> io::Result<()> {
+    use std::os::windows::io::FromRawHandle;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the synchronous CreateFileW call.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh owned Win32 HANDLE returned by `CreateFileW`.
+    let file = unsafe { File::from_raw_handle(raw) };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns the live handle and `info` is valid writable storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Err(io::Error::other("reparse entry changed"));
+    }
+    mark_for_deletion(&file)
 }
 
 /// Single-pass Windows directory walk using `FindFirstFileExW(FindExInfoBasic, LARGE_FETCH)`

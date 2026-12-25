@@ -171,8 +171,9 @@ fn graveyard_aborts_fail_closed_on_deep_nested_reparse_in_large_tree() {
         .join("shard_00");
     let _link = RedirectGuard::new(deep.join("escape_link"), &fix.outside);
 
-    // Either rejected synchronously with ForbiddenPath OR quarantined and aborted fail-closed
-    // by the graveyard worker (preserving the quarantine dir + ticket and leaving outside intact).
+    // On large forced removals (>16 entries), either rejected synchronously OR quarantined and
+    // drained cleanly by unlinking ONLY the nested junction/symlink without following its target
+    // and without leaving stuck `.orbis-gc-deleting-*` directories or tickets on disk.
     match service.remove("wt_big_rep", true) {
         Err(WorktreeError::ForbiddenPath(_)) => {
             assert!(wt_path.is_dir(), "rejected worktree must remain intact");
@@ -180,22 +181,24 @@ fn graveyard_aborts_fail_closed_on_deep_nested_reparse_in_large_tree() {
         Ok(res) => {
             assert!(res.removed);
             assert!(wait_for_graveyard_idle(Duration::from_secs(30)));
-            let hidden_left = fs::read_dir(&fix.worktree_root)
+            let stuck_quarantine = fs::read_dir(&fix.worktree_root)
                 .unwrap()
                 .filter_map(|e| e.ok())
                 .any(|e| e.file_name().to_string_lossy().starts_with(QUARANTINE_PREFIX));
             assert!(
-                hidden_left,
-                "graveyard must abort fail-closed and leave quarantined tree intact on nested reparse"
+                !stuck_quarantine,
+                "graveyard must unlink nested reparse safely without leaving stuck quarantine dir"
             );
             let tickets = fs::read_dir(fix.repo.join(".git").join(GRAVEYARD_DIR))
                 .unwrap()
                 .filter_map(|e| e.ok())
                 .count();
-            assert!(tickets >= 1, "graveyard ticket must remain on aborted drain");
+            assert_eq!(tickets, 0, "graveyard ticket must be cleaned after drain");
+            assert!(!fix.repo.join(".git").join("worktrees").join("wt_big_rep").exists());
         }
         Err(other) => panic!("unexpected error on nested reparse in large tree: {other:?}"),
     }
+    assert!(fix.outside.is_dir(), "reparse target directory must remain intact");
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
 }
 
@@ -337,7 +340,16 @@ fn cargo_target_pool_leases_two_slots_reuses_artifacts_and_reclaims_stale() {
     let fix = TempGitFixture::new("fw-wt-cargo-pool");
     let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
 
-    // First two worktrees acquire slot-0 and slot-1 automatically on create.
+    // Internal checkout_branch callers (e.g. refill) must NOT consume a pool slot.
+    service
+        .checkout_branch("wt_refill_only", "feat/refill-only", Some("main"), None)
+        .unwrap();
+    assert!(
+        service.cargo_target_dir("wt_refill_only").is_none(),
+        "checkout_branch must not leak CargoTargetPool slots"
+    );
+
+    // First two WorktreeService::create calls acquire slot-0 and slot-1 automatically.
     let wt1 = service
         .create("wt_slot1", "feat/slot1", Some("main"), None)
         .unwrap();
@@ -514,10 +526,11 @@ fn prune_retries_graveyard_ticket_and_recovers_partial_admin_unlink() {
     fs::rename(&original, &hidden).unwrap();
     fs::remove_file(admin.join("gitdir")).unwrap();
 
-    // Tampering with admin must still fail closed.
+    // Tampering with admin must fail closed BEFORE deleting `hidden`.
     let extra = admin.join("injected.txt");
     fs::write(&extra, b"bad").unwrap();
     assert!(drain_graveyard_ticket(&root, &record, &ticket, false).is_err());
+    assert!(hidden.exists(), "failed admin validation must not delete hidden quarantine");
     assert!(extra.is_file());
     fs::remove_file(&extra).unwrap();
 
