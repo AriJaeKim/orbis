@@ -29,13 +29,13 @@ impl std::error::Error for ToggleError {}
 #[derive(Debug, Clone)]
 pub struct ToggleStore {
     state_dir: PathBuf,
-    policy_path: PathBuf,
+    pub(super) policy_path: PathBuf,
 }
 
 // Assume one daemon process per state directory. This mutex is process-local.
 // Independently constructed route and worker stores must serialize read-modify-write.
 // Atomic replacement already gives readers a complete old or new snapshot.
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 // Legacy provider fields are a projection only. In particular, an old
 // providers.colab.always_active value cannot turn keep-warm back on.
@@ -78,12 +78,16 @@ impl ToggleStore {
         self.load_with_policy(policy.as_ref())
     }
 
-    fn policy(&self) -> Result<Option<fw_core::managed_policy::ManagedPolicy>, ToggleError> {
+    pub(super) fn policy(
+        &self,
+    ) -> Result<Option<fw_core::managed_policy::ManagedPolicy>, ToggleError> {
+        #[cfg(test)]
+        super::config_hub::DISK_READS.set(super::config_hub::DISK_READS.get() + 1);
         fw_core::managed_policy::read_managed_policy_file(&self.policy_path)
             .map_err(|_| ToggleError::StoreUnavailable)
     }
 
-    fn load_with_policy(
+    pub(super) fn load_with_policy(
         &self,
         policy: Option<&fw_core::managed_policy::ManagedPolicy>,
     ) -> Result<ToggleState, ToggleError> {
@@ -442,7 +446,7 @@ impl ToggleStore {
     }
 
     /// Finish a change begun under [`WRITE_LOCK`].
-    fn commit(
+    pub(super) fn commit(
         &self,
         mut next: ToggleState,
         policy: Option<&fw_core::managed_policy::ManagedPolicy>,
@@ -450,24 +454,30 @@ impl ToggleStore {
         mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
     ) -> Result<ToggleState, ToggleError> {
         next.schema_version = TOGGLES_SCHEMA_VERSION;
-        next.persisted_revision = next
-            .persisted_revision
-            .checked_add(1)
-            .ok_or(ToggleError::StoreUnavailable)?;
+        let base = next.persisted_revision;
+        next.persisted_revision = base.checked_add(1).ok_or(ToggleError::StoreUnavailable)?;
         next.updated_at_ms = now_ms;
         project_colab(&mut next);
         next.validate()?;
         let next = managed_settings(next, policy, false, true)?;
 
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
-        let path = self.path();
-        let _ = regular_exists_no_follow(&path).map_err(|_| ToggleError::StoreUnavailable)?;
+        let _ = regular_exists_no_follow(&self.path()).map_err(|_| ToggleError::StoreUnavailable)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(|_| ToggleError::StoreUnavailable)?;
         if bytes.len() > MAX_TOGGLES_FILE_BYTES {
             return Err(ToggleError::StoreUnavailable);
         }
         mirror(&next)?;
-        atomic(&path, &bytes, None).map_err(|_| ToggleError::StoreUnavailable)?;
+        // Another process may have saved since the read. Never replace its newer revision.
+        let unchanged = || match self.load_with_policy(policy) {
+            Ok(disk) if disk.persisted_revision == base => Ok(()),
+            _ => Err(std::io::Error::other("toggle store changed")),
+        };
+        std::path::absolute(&self.state_dir)
+            .and_then(|dir| fw_core::storage::VerifiedDir::strict(&dir))
+            .and_then(|dir| dir.atomic_replace_checked(TOGGLES_FILE_NAME, &bytes, unchanged))
+            .map_err(|_| ToggleError::StoreUnavailable)?;
+        super::config_hub::committed(self, &next);
         Ok(next)
     }
 }

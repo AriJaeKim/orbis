@@ -9,9 +9,7 @@
 use crate::{
     auto_task_routing::{AutoRoutingRule, default_rules, model_choices, validate_rules},
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
-    storage::{
-        atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
-    },
+    storage::{ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse},
 };
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
@@ -24,7 +22,10 @@ use std::{
     sync::Mutex,
 };
 
+#[cfg(test)]
+use crate::storage::atomic;
 mod approval;
+mod config_hub;
 mod providers;
 mod routes;
 mod safety_guardrails;
@@ -38,6 +39,9 @@ pub use approval::{
     AdversarialReviewSignOff, MultiFamilyApprovalConfig, MultiFamilyApprovalDecision,
     MultiFamilyApprovalPatch, canonical_agent_family, evaluate_multi_family_approval,
 };
+#[cfg(test)]
+pub(crate) use config_hub::DISK_READS;
+pub(crate) use config_hub::{ConfigHub, ConfigListener};
 pub(crate) use providers::validate_pacing_mode;
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,

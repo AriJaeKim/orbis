@@ -18,14 +18,36 @@ use std::{
     collections::HashMap,
     fs, io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 // Bound both the number of retained runs and their serialized payload.
 const MAX_CACHED_RUNS: usize = 16_384;
 const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) type DelegateCache = Arc<Mutex<Arc<Listing>>>;
+/// Polls share one immutable listing. A finished scan swaps in the next one.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DelegateCache(Arc<RwLock<Arc<Listing>>>);
+
+impl DelegateCache {
+    fn snapshot(&self) -> Arc<Listing> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn swap(&self, next: Listing) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, Arc<Listing>>> {
+        self.0.read()
+    }
+}
 #[derive(Default)]
 pub(super) struct Listing {
     entries: HashMap<String, (blake3::Hash, Arc<DelegateRun>)>,
@@ -274,7 +296,7 @@ impl ThreadStore {
         // Keep full recovery scans independent of the polling cache. Always open
         // safely, including on hits, so permission and redirect errors propagate.
         // Snapshot before I/O so concurrent polls never queue behind a cold scan.
-        let cache = self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cache = self.delegate_cache.snapshot();
         let mut next = Listing::default();
         let mut bytes = 0;
         self.visit_delegate_files(
@@ -314,7 +336,7 @@ impl ThreadStore {
             },
         )?;
         if limit != usize::MAX {
-            *self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+            self.delegate_cache.swap(next);
         }
         Ok(runs.into_values().map(Arc::unwrap_or_clone).collect())
     }
