@@ -621,7 +621,10 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
         }],
         "instructions": {"release": "Read the checklist."}
     });
-    put(&state.join("skills.json"), skills.to_string().as_bytes());
+    let mut settings =
+        crate::shared_skills::parse_for_put(skills.to_string().as_bytes()).unwrap();
+    crate::shared_skills::verify_before_save(&[], &mut settings, None).unwrap();
+    crate::shared_skills::save(&state, &settings).unwrap();
     put(
         &home.join(".claude.json"),
         br#"{"mcpServers":{"active-srv":{"command":"npx","args":["-y","srv"]},"paused-srv":{"command":"npx","disabled":true}},"unrelated":"skip"}"#,

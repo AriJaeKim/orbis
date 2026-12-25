@@ -219,6 +219,8 @@ class StoreRegistry(unittest.TestCase):
             ("config_sync_lock", "config-sync.json.lock", "LockOrLog", "config_sync"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Written on the first PUT /v1/skills save only.
+            ("skills_provenance", "skills_provenance.json", "CanonicalJson", "shared_skills"),
             # Written by a requested restart only.
             ("restart_intent", "restart-intent.json",
              "LockOrLog", "service::relaunch"),

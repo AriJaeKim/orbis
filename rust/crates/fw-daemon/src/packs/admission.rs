@@ -1,10 +1,12 @@
 //! Threat screening of pack text before it is saved, and the exact-line waivers that
 //! accept a single finding. It covers the assets and the labels used in loop prompts. Matched text is never returned or stored.
-use super::{MAX_BODY_BYTES, Pack, one_line, provenance, text};
-use crate::http::{Response, error, json_response, parse_json_body_with_limit};
-use fw_core::skills_guard::{
-    SkillGuardCategory, SkillGuardFinding, SkillGuardSeverity, SkillTrustTier, scan_skill,
+use super::{
+    MAX_BODY_BYTES, Pack, one_line, provenance,
+    scan::{self, Match},
+    text,
 };
+use crate::http::{Response, error, json_response, parse_json_body_with_limit};
+use fw_core::skills_guard::{SkillGuardCategory, SkillGuardSeverity, SkillTrustTier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
@@ -13,10 +15,6 @@ pub(super) const MAX_WAIVERS: usize = 32;
 const MAX_REASON_BYTES: usize = 512;
 /// Every string in a waiver at its limit, with each reason byte escaped as `\u00xx`.
 pub(super) const MAX_WAIVER_BYTES: usize = MAX_WAIVERS * (MAX_REASON_BYTES * 6 + 640);
-/// Matching lines listed for one rule in one asset. The last one cannot be waived, so
-/// an asset with more matches than this stays blocked.
-const MAX_LINES_PER_RULE: usize = 32;
-
 /// A pack label that the loop prompt shows.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,10 +67,10 @@ pub(super) struct Finding {
     asset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     field: Option<Field>,
-    rule_id: &'static str,
+    rule_id: String,
     severity: &'static str,
     line: Option<usize>,
-    message: &'static str,
+    message: String,
     asset_sha256: String,
     waivable: bool,
     waived: bool,
@@ -83,13 +81,13 @@ pub(super) struct Finding {
 }
 
 impl Finding {
-    fn new(part: &Part, found: &SkillGuardFinding) -> Self {
+    fn new(part: &Part, found: &Match) -> Self {
         use SkillGuardSeverity::{Critical, High, Low, Medium};
-        let coverage = found.category == SkillGuardCategory::ScanCoverage;
+        let Match { found, waivable } = found;
         Self {
             asset: part.asset,
             field: part.field,
-            rule_id: found.rule_id,
+            rule_id: found.rule_id.clone(),
             severity: match found.severity {
                 Low => "low",
                 Medium => "medium",
@@ -97,12 +95,12 @@ impl Finding {
                 Critical => "critical",
             },
             line: found.line,
-            message: found.message,
+            message: found.message.clone(),
             asset_sha256: part.digest.clone(),
-            waivable: !coverage && found.severity != Critical && found.line.is_some(),
+            waivable: *waivable,
             waived: false,
             level: found.severity,
-            coverage,
+            coverage: found.category == SkillGuardCategory::ScanCoverage,
         }
     }
 
@@ -153,32 +151,14 @@ fn parts(pack: &Pack) -> impl Iterator<Item = Part<'_>> {
     }))
 }
 
-/// Every matching line in the pack's assets and labels. The scanner reports the first match of a
-/// rule, so each reported line is blanked and the text scanned again for that rule.
+/// Every matching line in the pack's assets and labels.
 pub(super) fn findings(pack: &Pack) -> Vec<Finding> {
-    let tier = tier(pack);
     let mut out = Vec::new();
     for part in parts(pack) {
-        for first in scan_skill(part.text.as_bytes(), tier).findings {
-            let mut lines: Vec<&str> = part.text.split('\n').collect();
-            let mut next = Some(first);
-            for left in (0..MAX_LINES_PER_RULE).rev() {
-                let Some(found) = next.take() else { break };
-                let mut finding = Finding::new(&part, &found);
-                let line = found.line.and_then(|n| lines.get_mut(n - 1));
-                // A line that is already blank cannot be told apart from the last match.
-                let line = line.filter(|text| left > 0 && !text.is_empty());
-                finding.waivable &= line.is_some();
-                finding.waived = pack.waivers.iter().any(|w| w.covers(&finding));
-                let again = finding.waivable;
-                out.push(finding);
-                let Some(line) = line.filter(|_| again) else { break };
-                *line = "";
-                next = scan_skill(lines.join("\n").as_bytes(), tier)
-                    .findings
-                    .into_iter()
-                    .find(|f| f.rule_id == found.rule_id);
-            }
+        for found in scan::cached(&part.text).iter() {
+            let mut finding = Finding::new(&part, found);
+            finding.waived = pack.waivers.iter().any(|w| w.covers(&finding));
+            out.push(finding);
         }
     }
     out
