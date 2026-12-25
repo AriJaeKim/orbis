@@ -126,6 +126,47 @@ def _absolute(path):
     return path.absolute()
 
 
+def _receipt_groups(entries):
+    """Group `<stem>.json` and `<stem>.json.gate.json` into one retention unit."""
+    groups = {}
+    for path in entries:
+        name = path.name
+        key = name[:-len(".gate.json")] if name.endswith(".json.gate.json") else name
+        groups.setdefault(key, []).append(path)
+    return list(groups.values())
+
+
+def _snapshot_receipt_unit(base, group, cutoff):
+    """Validate a receipt and any `.gate.json` sidecar together against `max(st_mtime_ns)`."""
+    files = {}
+    newest_mtime_ns = None
+    # Unlink `.gate.json` before its companion `.json` so an interrupted apply cannot orphan a sidecar.
+    ordered = sorted(group, key=lambda p: (not p.name.endswith(".json.gate.json"), p.name))
+    for path in ordered:
+        if path.suffix != ".json" or not stat.S_ISREG(_inspect(base, path).st_mode):
+            raise ValueError("not a receipt")
+        part = _snapshot(base, path, cutoff=None, backup=False)
+        for item, meta in part.items():
+            newest_mtime_ns = meta[3] if newest_mtime_ns is None else max(newest_mtime_ns, meta[3])
+            files[item] = meta
+    if cutoff is not None and newest_mtime_ns is not None and newest_mtime_ns >= cutoff:
+        raise ValueError("protected")
+    return files
+
+
+def _companion_missing(group):
+    if len(group) != 1:
+        return True
+    only = group[0]
+    companion_name = (only.name[:-len(".gate.json")] if only.name.endswith(".json.gate.json")
+                      else only.name + ".gate.json")
+    try:
+        os.lstat(only.parent / companion_name)
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def prune(home, *, state_dir=None, apply=False, now_ns=None):
     home = _absolute(home)
     receipts = home / RECEIPTS if state_dir is None else _absolute(state_dir) / "gates/receipts"
@@ -148,6 +189,19 @@ def prune(home, *, state_dir=None, apply=False, now_ns=None):
             except (ValueError, OSError) as error:
                 report["errors"].append([relative, type(error).__name__])
 
+    def process_receipt_unit(base, group, files, cutoff):
+        labels = [label(path) for path in sorted(group)]
+        report["planned"].extend(labels)
+        report["planned_bytes"] += sum(v[4] for v in files.values() if stat.S_ISREG(v[2]))
+        if apply:
+            try:
+                if not _companion_missing(group) or files != _snapshot_receipt_unit(base, group, cutoff):
+                    raise ValueError("entry changed")
+                _remove(base, files)
+                report["removed"].extend(labels)
+            except (ValueError, OSError) as error:
+                report["errors"].append([labels[0], type(error).__name__])
+
     for folder, days in ((SCRATCH, SCRATCH_RETENTION_DAYS), (RECEIPTS, GATE_RECEIPT_RETENTION_DAYS),
                          (BACKUPS, None)):
         root = receipts if folder == RECEIPTS else home / folder
@@ -163,12 +217,21 @@ def prune(home, *, state_dir=None, apply=False, now_ns=None):
         except (ValueError, OSError) as error:
             report["errors"].append([label(root), type(error).__name__])
             continue
+        if folder == RECEIPTS:
+            for group in _receipt_groups(entries):
+                try:
+                    files = _snapshot_receipt_unit(base, group, cutoff)
+                except ValueError:
+                    report["skipped"] += 1
+                    continue
+                except OSError as error:
+                    report["errors"].append([label(group[0]), type(error).__name__])
+                    continue
+                process_receipt_unit(base, group, files, cutoff)
+            continue
         tags = []
         for path in entries:
             try:
-                if folder == RECEIPTS and (path.suffix != ".json" or
-                                           not stat.S_ISREG(_inspect(base, path).st_mode)):
-                    raise ValueError("not a receipt")
                 files = _snapshot(base, path, cutoff, backup=folder == BACKUPS)
             except ValueError:
                 report["skipped"] += 1

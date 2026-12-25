@@ -238,3 +238,44 @@ class StorageRetention(unittest.TestCase):
             self.assertEqual(retention.main([]), 0)
         self.assertFalse(json.loads(out.getvalue())["apply"])
         self.assertTrue(item.exists())
+
+    def test_receipt_and_gate_sidecar_evaluated_as_single_unit(self):
+        # Straddling cutoff (old receipt + fresh sidecar): neither deleted, no orphan sidecar.
+        r1 = self.file(RECEIPTS / "straddle-a.json", 31)
+        s1 = self.file(RECEIPTS / "straddle-a.json.gate.json", 29)
+        # Straddling cutoff (fresh receipt + old sidecar): neither deleted.
+        r2 = self.file(RECEIPTS / "straddle-b.json", 29)
+        s2 = self.file(RECEIPTS / "straddle-b.json.gate.json", 31)
+        # Both older than cutoff: both pruned together as one unit.
+        r3 = self.file(RECEIPTS / "expired.json", 35)
+        s3 = self.file(RECEIPTS / "expired.json.gate.json", 31)
+        # Existing orphan sidecar older than cutoff: still pruned.
+        orphan = self.file(RECEIPTS / "orphan.json.gate.json", 40)
+
+        plan = self.prune(apply=False)
+        expected = [
+            (RECEIPTS / "expired.json").as_posix(),
+            (RECEIPTS / "expired.json.gate.json").as_posix(),
+            (RECEIPTS / "orphan.json.gate.json").as_posix(),
+        ]
+        self.assertEqual(plan["planned"], expected)
+        self.assertEqual(plan["planned_bytes"], 9)
+
+        applied = self.prune(apply=True)
+        self.assertEqual(applied["errors"], [])
+        self.assertEqual(applied["removed"], expected)
+        for kept in (r1, s1, r2, s2):
+            self.assertTrue(kept.exists(), kept.name)
+        for gone in (r3, s3, orphan):
+            self.assertFalse(gone.exists(), gone.name)
+
+    def test_receipt_sidecar_safety_vetoes_whole_pair(self):
+        target = self.file("outside-sidecar")
+        receipt = self.file(RECEIPTS / "linked.json", 40)
+        sidecar = self.home / RECEIPTS / "linked.json.gate.json"
+        os.link(target, sidecar)
+        self.age(sidecar, 40)
+        report = self.prune(apply=True)
+        self.assertEqual(report["planned"], [])
+        self.assertEqual(report["removed"], [])
+        self.assertTrue(receipt.exists() and sidecar.exists() and target.exists())

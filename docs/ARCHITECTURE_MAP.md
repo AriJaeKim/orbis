@@ -49,13 +49,16 @@ Line counts include inline tests.
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
 The table follows `http/resource_lookup.rs`, `http/method_policy.rs`, browser auth and the
 desktop, experiment, model drift, review profile and custom core handlers. It covers
-the /v1 and /api namespaces, including aliases. Braces mark dynamic segments.
+the /v1 namespace, including aliases. Braces mark dynamic segments.
+Non-/v1 delivery routes in `http/resource_lookup.rs` and `http/web_delivery.rs` serve `GET /`
+(and SPA fallback), `GET /assets/{path}`, `GET /vendor/three/{name}`, `GET /apk/download`,
+`GET /apk/download/{filename}`, `GET /apk/manifest.json` and `GET /healthz`.
 The typed OpenAPI contract covers a subset of these operations.
 Webhook URL redaction in `webhook_triggers.rs` recognizes /v1/hooks/.
 These formats are listed separately from HTTP dispatch.
 Check each handler for access rules and accepted parameter values.
-`GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
-concern upstream connections.
+`GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
+use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
 **68 API families / 283 paths / 368 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
@@ -367,6 +370,9 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `backlog`, `compact-output` |
 | fw-daemon | fw-daemon/src/main.rs | `--apply-update`, `--background-run`, `--bundle`, `--config`, `--deadline-s`, `--demo`, `--doctor`, `--install-dir`, `--install-service`, `--json`, `--no-task`, `--port`, `--recover-update`, `--relaunch-after`, `--reset-update-rollbacks`, `--restart-when-idle`, `--run`, `--shared-state`, `--skill-dir`, `--staging`, `--start`, `--state-dir`, `--status`, `--stop`, `--version`, `--web`, `--web-index` |
 | fw-mcp | fw-mcp/src/main.rs | `--agent`, `--collab-file`, `--compact-default`, `--defer-tools`, `--help`, `--keep-delivery-receipts`, `--keep-empty-metadata`, `--max-line-bytes`, `--max-output-bytes`, `--max-tool-text-bytes`, `--omit-empty-metadata`, `--queue-file`, `--server-name`, `--skill-dir`, `--sources-config`, `--tool-profile`, `--version` |
+| fw-hook-shim | fw-hooks/src/main.rs → registry.rs | clients: `claude`, `codex`, `antigravity`; `--module` (14): `guard_protected_branches`, `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan`, `usage_hook`, `usage_statusline`, `dispatch_gate_hook`, `auto_refill`, `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` |
+| fw-golden | fw-daemon/src/bin/fw-golden.rs | `golden::main` |
+| fw-golden-worker | fw-daemon/src/bin/fw-golden-worker.rs | `golden::worker_main` |
 
 | Module under fw-mcp/src/tools | Tools (some configuration-dependent) |
 | --- | --- |
@@ -494,11 +500,14 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L695`, `projec
 
 `assets/bundles/tour.js`, `assets/bundles/orbis-trace-orbit.js` · each is a `rel="lazy-script"` link that `window.fwLoadScript(id)` runs once.
 
+Dynamic ES module imports: `assets/token_efficiency.js`.
+
 ### Settings groups
 
 | Label | First line |
 | --- | --- |
 | Peer Nodes | 1545 |
+| Multi-Project Elastic Pools | 1579 |
 | OSS reuse | 3643 |
 | Experience Presets | 3655 |
 | Reply defaults | 3748 |
@@ -508,12 +517,14 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L695`, `projec
 | Login & Remote Access | 3867 |
 | Overview Blocks | 3883 |
 | File Visibility & Access | 3898 |
+| Quick Jump & Live Commands | 3929 |
 | Phone Settings | 3947 |
 | Interface Style | 4016 |
 | Theme Presets | 4043 |
 | Font Size | 4108 |
 | Menu Size | 4125 |
 | Backgrounds & Local Wallpaper | 4141 |
+| Opt-In Companion Widget | 4179 |
 | Built-in SVG Avatars (Zero External URLs) | 4185 |
 | Theme Studio | 4216 |
 | Vibe a Theme | 4249 |
@@ -539,12 +550,14 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L695`, `projec
 | Thread Mailbox | 4600 |
 | Default Text-Gen / Local Model | 4603 |
 | Universal Providers (+ Add Any Provider) | 4625 |
+| Overview Compute & Provider Cards | 4730 |
 | Orbis Display & Nodes | 4922 |
 | Orbis Ring Order | 4954 |
 | Auto Task Delegation | 5025 |
 | Improvement & 24/7 Autopilot Loops | 5097 |
 | RAG Engine Type | 5118 |
 | Customizability Prompt | 5142 |
+| Local Engine Core (Bundled or Custom Daemon) | 5162 |
 | User Cores | 5206 |
 | Safety & Hooks | 5229 |
 | Hook Timers & Custom Scripts | 5302 |
@@ -555,8 +568,12 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L695`, `projec
 | License & Build | 5578 |
 | Provider & Compute Blocks | 5635 |
 | Install / Connect Your Own Core | 5697 |
-| Quick Jump & Live Commands | 5747 |
 | Model + Effort Routing | 6351 |
+| Connect a page to Orbis | 6384 |
+| Connected browsers | 6384 |
+| Check this computer | 6385 |
+| Pick a project folder & start | 6385 |
+| Model catalog & runtime checks | 6403 |
 | Engine Limits & Refill | 6428 |
 | Pro Routing Rules | 6428 |
 | Quick Connect | 6429 |
@@ -624,18 +641,110 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include `__tests__`, `components`, `generated`, `panelWorkbench`, `settings`, `styles`, `timeline`.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
+- Tauri IPC registers 62 `#[tauri::command]` handlers across `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), plus `panel_ipc.rs` (`daemon_panel_request`, 42 allowlisted `PANEL_ROUTES`).
 - Android APK build entrypoints include `android/build_apk.py`, `android/fw-app/build_fw_apk.py`. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
 
 ## RAG & Storage Architecture
 
-| Relative state location | Responsibility |
-| --- | --- |
-| `config.json` | The daemon_rag_sync section controls the opt-in incremental ticker. |
-| `daemon/local-api.json` | Local connection discovery. Keep its contents private. |
-| `index/symbols.sqlite3` | Registered roots, files, symbols and FTS5 search. |
-| `index/docs.sqlite3` | Document chunks and lexical lookup. Project entries and routine preferences have private tables outside general document search. |
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (89 active entries).
+`state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
+`<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
+`index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
+`rust/store-policy/legacy.json`.
+
+| Path (from `store_registry.rs`) | Root scope | Authority | Owner module |
+| --- | --- | --- | --- |
+| `ESTOP` | state_dir | CanonicalJson | `estop` |
+| `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
+| `<parent>/.<state_dir>.estop-latch` | external | CanonicalJson | `estop` |
+| `<parent>/.<state_dir>.estop-gen` | external | CanonicalJson | `estop` |
+| `<parent>/.<state_dir>.estop-lock` | external | LockOrLog | `estop` |
+| `prompt-turns.lock` | state_dir | LockOrLog | `web_host_routes::durable_turn` |
+| `prompt-turns.sqlite3` | state_dir | CanonicalSqlite | `web_host_routes::durable_turn` |
+| `pairing.json` | state_dir | CanonicalJson | `pairing` |
+| `pairing.json.lock` | state_dir | LockOrLog | `pairing` |
+| `execution-unknown-*.json` | state_dir | CanonicalJson | `execution_journal` |
+| `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
+| `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |
+| `pr_watches.json` | state_dir | CanonicalJson | `pr_watch` |
+| `pr_watches.lock` | state_dir | LockOrLog | `pr_watch` |
+| `pr-wake-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `pr-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `account-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `completion-outbox.lock` | state_dir | LockOrLog | `wake_inbox::durable` |
+| `completion-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `thread-messages.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `t3-appointment.pending.json` | state_dir | LockOrLog | `http::thread_ownership` |
+| `t3-handoff-checkpoints.json` | state_dir | CanonicalJson | `t3_handoff` |
+| `t3-handoff-checkpoints.lock` | state_dir | LockOrLog | `t3_handoff` |
+| `t3-thread-links.json` | state_dir | CanonicalJson | `http::thread_ownership` |
+| `t3-history-*.json` | state_dir | CanonicalJson | `http::thread_ownership` |
+| `t3-images-*.bin` | state_dir | StagedMedia | `http::thread_ownership` |
+| `projects.json` | state_dir | CanonicalJson | `http::projects` |
+| `projects.json.lock` | state_dir | LockOrLog | `http::projects` |
+| `projects.json.deleting` | state_dir | LockOrLog | `http::projects` |
+| `index/docs.sqlite3` | state_dir | CanonicalSqlite | `project_memory` |
+| `provider-outages.sqlite3` | state_dir | CanonicalSqlite | `provider_outage::store` |
+| `backlog.sqlite3` | state_dir | CanonicalSqlite | `backlog` |
+| `delivery-obligations.lock` | state_dir | LockOrLog | `delivery_ledger::schema` |
+| `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
+| `blind-review-receipts.json` | state_dir | CanonicalJson | `review_process_routes::receipts` |
+| `toggles.json` | state_dir | CanonicalJson | `toggles::store` |
+| `schedule-submit.lock` | state_dir | LockOrLog | `schedules::store` |
+| `schedules.json` | state_dir | CanonicalJson | `schedules::store` |
+| `schedule-state.sqlite3` | state_dir | CanonicalSqlite | `schedules::state_db` |
+| `schedule-blueprints.json` | state_dir | CanonicalJson | `schedules::blueprints` |
+| `schedule-blueprints.lock` | state_dir | LockOrLog | `schedules::blueprints` |
+| `approval_inbox.lock` | state_dir | LockOrLog | `approval_inbox` |
+| `approval_inbox.json` | state_dir | CanonicalJson | `approval_inbox` |
+| `steer_queue.lock` | state_dir | LockOrLog | `web_host_routes::steer_journal` |
+| `steer/steer-reservation-<hash>.lock` | state_dir | LockOrLog | `web_host_routes::steer_journal` |
+| `steer_queue.json` | state_dir | CanonicalJson | `web_host_routes::steer_journal` |
+| `config-sync.json` | state_dir | CanonicalJson | `config_sync` |
+| `config-sync.json.lock` | state_dir | LockOrLog | `config_sync` |
+| `failover-leases.json` | state_dir | CanonicalJson | `failover_leases` |
+| `failover-leases.json.lock` | state_dir | LockOrLog | `failover_leases` |
+| `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
+| `restart-intent.json` | state_dir | LockOrLog | `service::relaunch` |
+| `restart-result.json` | state_dir | LockOrLog | `service::relaunch` |
+| `provider-capabilities.v1.bak` | state_dir | CanonicalJson | `provider_eval::migration` |
+| `balance_input.json` | state_dir | ProjectionReadOnly | `balance_input` |
+| `local-api.json` | state_dir | ProjectionReadOnly | `api` |
+| `status.json` | state_dir | ProjectionReadOnly | `runtime::daemon_loop` |
+| `daemon.lock` | state_dir | LockOrLog | `runtime::daemon_loop` |
+| `daemon.log` | state_dir | LockOrLog | `runtime::daemon_loop` |
+| `sessions/delegates/*` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/delegates/*.structured` | state_dir | CanonicalJson | `threads::structured_output` |
+| `child-checkpoints/*` | state_dir | CanonicalJson | `runner::service::checkpoint` |
+| `sessions/restart-runs/*` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/clear-events/*` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/context-policy.json` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/bookmarks/*` | state_dir | CanonicalJson | `threads::bookmark` |
+| `sessions/profiles/*` | state_dir | CanonicalJson | `threads::profile` |
+| `sessions/threads/*` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/permission-ceilings/*` | state_dir | CanonicalJson | `threads::permission_ceiling` |
+| `team_collab.json` | state_dir | CanonicalJson | `team_collab` |
+| `rag-engine.json` | state_dir | CanonicalJson | `modular_choices::store` |
+| `loops-config.json` | state_dir | CanonicalJson | `modular_choices::store` |
+| `custom-hooks.json` | state_dir | CanonicalJson | `web_host_routes::hooks_custom` |
+| `pack-removals.json` | state_dir | CanonicalJson | `packs::removals` |
+| `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |
+| `hooks_toggles.json` | state_dir | CanonicalJson | `web_host_routes::hooks_toggle` |
+| `<fw>/SHARED_AGENT_RULES.md` | external | ExternalText | `agent_rules` |
+| `<fw>/agent-rules.lock` | external | LockOrLog | `agent_rules` |
+| `<fw>/x-watch-config.json` | external | ExternalJson | `x_watch` |
+| `<fw>/x-watch-config.json.lock` | external | LockOrLog | `x_watch` |
+| `media/*.png` | state_dir | StagedMedia | `storage::local_paths` |
+| `<fw>/backlog-queue.json` | external | ExternalJson | `backlog::queue` |
+| `<spill-dir>/<session>/*.txt` | external | ExternalText | `fw_hooks::output_spill` |
+| `<fw>/hooks-config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
+| `<skill>/config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
+| `<fw>/<warm-profile>/budget.json` | external | ExternalJson | `colab_clear_lock` |
+| `<fw>/<warm-profile>/last-result.json` | external | ExternalJson | `colab_clear_lock` |
+| `<home>/<provider-mcp-config>` | external | ExternalJson | `mcp_manager::config` |
+| `config.json` | state_dir | BootstrapOnly | `runtime::config` |
 
 1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.
    `POST /v1/rag/rebuild` scans sources when symbols are missing or `reindex` is true. Check `GET /v1/rag/sync` for sync progress.

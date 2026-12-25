@@ -64,8 +64,9 @@ class ArchitectureMapTests(unittest.TestCase):
                     defined.add(match[1])
                 self.assertIn(match[1], defined)
         self.assertTrue({"Daemon", "Clients", "Providers", "RAG", "Bridge"} <= defined)
-        for item in ("/v1/prompt", "/v1/health", "/v1/rag/sync", "schedule_task",
-                     "lesson_verify", "fleet-watch", "Reply defaults", "__fw"):
+        for item in ("/v1/prompt", "/v1/prompt/trace", "/v1/health", "/v1/rag/sync", "schedule_task",
+                     "lesson_verify", "fleet-watch", "fw-hook-shim", "fw-golden", "panel_ipc.rs",
+                     "store_registry.rs", "Reply defaults", "__fw"):
             self.assertIn(item, doc)
 
     def test_nested_mounts_and_helper_aliases(self):

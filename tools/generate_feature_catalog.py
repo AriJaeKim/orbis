@@ -24,7 +24,7 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Browser pairing (origin-bound)": "pairing",
         "Licensing": "license",
         "Secrets request flow": "secrets",
-        "SSE events": "events/stream", "Worktrees": "worktrees",
+        "SSE events": "events/stream prompt/trace", "Worktrees": "worktrees",
         "PR watch & CI logs": "prs",
         "Workspace files & Git": "workspace",
         "Fleet & dashboard": "fleet dashboard live",
@@ -34,6 +34,11 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Local thread images": "media",
         "Feature requests & backlog": "feature-requests backlog",
         "Runtime switches & capabilities": "toggles capabilities",
+        "Connectors": "connectors",
+        "Smart glasses HUD": "glasses",
+        "Team & cloud collaboration": "team",
+        "UI theme & display": "ui",
+        "Account Watch": "x-watch",
     },
     ROUTING: {
         "Auto-delegation & resource guards": "auto delegates",
@@ -43,11 +48,13 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Model drift": "models/drift", "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
         "Custom harnesses": "harness harnesses", "Polymath Packs": "packs pack-removals",
-        "Schedules": "schedules fw-schedules",
+        "Schedules": "schedules",
         "24/7 improvement loops": "loops",
         "Coach lessons (L2.5)": "coach",
         "T3 SQLite reads & CLI delivery": "t3 integrations/t3",
-        "Threads & output": "thread threads thread-output", "Wake delivery": "wake",
+        "Threads & output": "threads thread-output", "Wake delivery": "wake",
+        "Thread mailbox": "messages", "Shared skills": "skills",
+        "Slot refill & elastic pools": "slot-refill", "Turn events": "turns",
         "MCP servers": "mcp", "Experiments": "experiments",
     },
     ECONOMICS: {
@@ -69,7 +76,10 @@ DOMAINS = {  # Specific prefixes win regardless of order.
     },
     GOVERNANCE: {
         "File visibility policy": "file-policy",
-        "Hooks, timers & scripts": "hooks hook-timers custom-scripts scripts",
+        "Hooks, timers & scripts": "hooks hook-modules hook-timers custom-scripts",
+        "Agent rules": "agent-rules",
+        "Approval inbox": "approvals",
+        "Runtime requests": "runtime-requests",
         "Grants": "grants",
         "Review process": "review-process reviews",
         "Verification gates & regression": "verify regression",
@@ -184,11 +194,16 @@ def evidence(settings, tools):
     ))
     details[ROUTING].extend([
         f"**Auto classification** \u00b7 {classification_status}. "
-        "`POST /v1/auto/classify` uses local GLiClass when built with "
-        "`onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. "
-        "The model directory contains `model.onnx` and `tokenizer.json`. "
-        "High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions "
-        "keep the policy category and report `fallback_reason` with null confidence.",
+        "`POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category "
+        "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
+        "Standard daemon builds include GLiClass (`onnx-decision`). To opt in, set "
+        "`FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` "
+        "and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. "
+        "Restart after changes; the daemon caches the first load result. High-risk prompts bypass "
+        "inference. Missing or incompatible artifacts, uncertain predictions and builds without "
+        "`onnx-decision` keep deterministic policy rules and report `backend`, `confidence` and "
+        "`fallback_reason`. Category suggestions cannot relax confirmation, provider restrictions "
+        "or Claude ML isolation.",
     ])
     reuse_status = wiring_status((
         ("web/assets/bundles/dashboard/09-save-maximize-usage.js", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
@@ -243,19 +258,6 @@ def evidence(settings, tools):
         "Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`). "
         "Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected "
         "provider, model, effort, node, mode, reason and failed candidates.",
-        "**Auto classification (Live & Wired).** `POST /v1/auto/classify`, "
-        "Auto prompts, dispatch and slot refill share [category "
-        "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
-        "Standard daemon builds include GLiClass. To opt in, set "
-        "`FW_DECISION_MODEL_DIR` to a trusted absolute local directory "
-        "containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to "
-        "the absolute local ONNX Runtime 1.24+ library. Restart after "
-        "changes. The daemon caches the first load result. High-risk work "
-        "skips inference. Missing artifacts, uncertain predictions and builds "
-        "without `onnx-decision` use deterministic rules. Check `backend`, "
-        "`confidence` and `fallback_reason` in the response. Category "
-        "suggestions cannot relax confirmation, provider restrictions or "
-        "Claude ML isolation.",
         "Auto classification stays in process. The loopback logprob "
         "classifier and decision receipt writer remain unused here to avoid "
         "forwarding prompts or creating a second log. Policy-only callers use "
@@ -353,9 +355,18 @@ def desktop():
     labels = re.findall(r'label:\s*"([\w -]+)"', views)
     groups = defaultdict(list)
     for path in sorted(DESKTOP.rglob("*.tsx"), key=lambda p: p.as_posix()):
-        if re.fullmatch(r"[A-Z]\w*", path.stem) and "__tests__" not in path.parts:
+        if (re.fullmatch(r"[A-Za-z]\w*", path.stem) and path.stem != "main"
+                and "__tests__" not in path.parts and not path.name.endswith(".test.tsx")):
             groups[path.parent.relative_to(DESKTOP).as_posix()].append(path.stem)
     return labels, groups
+
+
+def desktop_panels(components):
+    registry = atlas.read(DESKTOP / "panelWorkbench/panelRegistry.tsx")
+    block = registry.split("export const WORKBENCH_PANELS:", 1)[1].split("];", 1)[0]
+    registered = set(re.findall(r'import\("\./([A-Z]\w*)"\)', block))
+    return sorted({name for group in components.values() for name in group
+                   if (name[0].isupper() and name.endswith("Panel")) or name in registered})
 
 
 def mobile():
@@ -375,7 +386,7 @@ def mobile():
 def suites():
     # Count stand-alone suite files, excluding Rust support modules and inline tests.
     patterns = {
-        "Python": "tests/test_*.py",
+        "Python": "tests/**/test_*.py",
         "Web": "tests/*.test.*",
         "Android web settings": "tests/fw_android/*.test.js",
         "Rust integration": "rust/crates/*/tests/*.rs",
@@ -398,8 +409,10 @@ def render():
     commands = atlas.cli_commands()
     tabs, settings, _, _ = atlas.web_inventory()
     views, components = desktop()
-    panels = [name for group in components.values() for name in group if name.endswith("Panel")]
+    panels = desktop_panels(components)
     tests = suites()
+    matrix, gaps, signals, advisories = feature_reality.classify(
+        families, modules, commands, tabs, settings, views, panels)
     counts = {
         "Workspace crates": len(crates),
         "API route families": len(families),
@@ -409,8 +422,13 @@ def render():
         "CLI commands": len(commands),
         "Web tabs": len(tabs),
         "Settings groups": len(settings),
+        "Tauri commands": len(matrix["Tauri commands"]),
         "Desktop views": len(views),
         "Desktop panels": len(panels),
+        "Hook modes": len(matrix[feature_reality.HOOK_SURFACE]),
+        "Curated loops": len(matrix[feature_reality.LOOP_SURFACE]),
+        "Mobile shells and screens": len(matrix["Mobile shells and screens"]),
+        "Daemon stores (registered)": len(atlas.daemon_stores()),
         "Test suites (files)": sum(int(row[1]) for row in tests),
     }
     sections = [
@@ -422,8 +440,7 @@ def render():
         "Workspace · " + codes(crates),
         "Route families follow the architecture map. Each namespace groups single-segment paths under "
         "`(root)`. Braces mark dynamic path segments. Each method and path pair counts once. The tables below group paths by task.",
-        feature_reality.scorecard(*feature_reality.classify(
-            families, modules, commands, tabs, settings, views, panels)),
+        feature_reality.scorecard(matrix, gaps, signals, advisories),
     ]
     notes = evidence(settings, tools)
     for heading, routes in capabilities(paths):
@@ -439,11 +456,15 @@ def render():
         table(["Catalog category", "Settings labels"], settings_rows(settings)),
         "### Desktop Tauri views, panels & components",
         "Navigation · " + codes(views),
-        "Panels are components whose names end in `Panel`. Paths are relative to `desktop/src`.",
+        f"Tauri IPC · {len(matrix['Tauri commands'])} registered `#[tauri::command]` handlers (see [Architecture Map](ARCHITECTURE_MAP.md)).",
+        "Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEvents`, `AccountWatch`). Paths are relative to `desktop/src`.",
         table(["Folder", "TSX components"], [[k, codes(v)] for k, v in components.items()]),
         "### Android APK, iOS WebView shell & Expo Mobile", mobile(),
         "### `fleet-watch` commands", codes(commands),
         "### `fw-mcp` tools by capability",
+        "Configuration-gated capabilities: collab tools and roster_status require --collab-file; "
+        "lesson tools require coach config (plus --agent for lesson_propose and lesson_verify); "
+        "PR and CI tools require pr_watch; mcp_server_update and team_gate honor daemon switches.",
         table(["Capability", "Tool names"], [
             [module.split(".")[0].removesuffix("_tools").replace("_", " ").title(), codes(names)]
             for module, names in modules.items()]),

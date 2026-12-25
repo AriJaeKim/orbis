@@ -7,6 +7,7 @@ import re
 
 from tools import catalog_wiring, feature_reality_callers, generate_architecture_map as atlas
 from tools import internal_module_callers
+from tools.feature_reality_manifest import apply_advisories, apply_gaps
 from tools.daemon_routes import ROUTE, code, rust
 from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
@@ -110,10 +111,28 @@ def web_requests(script):
 
 
 def native_callers():
-    for root in (CRATES / "fw-cli/src", CRATES / "fw-mcp/src", ROOT / "desktop/src-tauri/src"):
+    for root in (CRATES / "fw-cli/src", CRATES / "fw-mcp/src", CRATES / "fw-hooks/src",
+                 ROOT / "desktop/src-tauri/src"):
         for path in root.rglob("*.rs"):
             if not re.search(r"(^|/)(?:tests?|[^/]+_tests?)(?:/|\.rs$)", path.relative_to(root).as_posix()):
                 yield rust(path)
+
+
+def tool_probe_callers():
+    """Detect verified HTTP probes from tools/doctor_probe.py (e.g. GET /v1/ready)."""
+    called = set()
+    probe = ROOT / "tools/doctor_probe.py"
+    if probe.is_file():
+        src = atlas.read(probe)
+        if 'urllib.request.Request(' in src and '"/v1/ready"' in src:
+            called.add("/v1/ready")
+    return called
+
+
+V1_COMPAT_ALIASES = {
+    "/v1/dashboard": "/v1/dashboard/snapshot",
+    "/v1/models": "/v1/models/catalog",
+}
 
 
 def migrated_aliases(registry, registered, called):
@@ -168,7 +187,13 @@ def mounted(entry):
                 if names:
                     local, haystacks = [p.strip().split()[-1] for p in names.strip("{} \n").split(",") if p.strip() and not p.strip().startswith("type ")], (source,)
                 else:
-                    lazy = re.search(r"(export\s+const\s+\{[^;]*?)?Panel:\s*(\w+)[^;]*$", source[max(0, match.start() - 300):match.start()])
+                    prefix = source[max(0, match.start() - 300):match.start()]
+                    lazy = re.search(r"(export\s+const\s+\{[^;]*?)?Panel:\s*(\w+)[^;]*$", prefix)
+                    if (not lazy and "WORKBENCH_PANELS" in source
+                            and re.search(r'\bdef\(\s*"[\w-]+",[^;]*\(\)\s*=>\s*$', prefix)
+                            and "const Selected = panel.Component" in source and "<Selected" in source):
+                        pending.append(target)
+                        continue
                     local, haystacks = [lazy[2] if lazy else target.stem], (seen.values() if (lazy and lazy[1]) else (source,))
                 if not any(re.search(r"<" + re.escape(n) + r"(?=[\s/>])", t) for n in local for t in haystacks):
                     if not names and lazy and lazy[1]:
@@ -217,7 +242,7 @@ def web_tabs(tabs, script, page):
 
 def web_scripts(page):
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
-    for path in atlas.web_assets(page) + atlas.lazy_assets(page):
+    for path in atlas.web_assets(page) + atlas.lazy_assets(page) + atlas.dynamic_assets(page):
         source = atlas.web_asset(path).replace('import("/assets/', 'import("./assets/')
         # Resolve the generated module relative to the script that imports it.
         if Path(path).parent == Path("assets"):
@@ -367,42 +392,6 @@ def mobile():
     return result
 
 
-def apply_gaps(matrix, gaps, registered, bindings=()):
-    changes, evidence, sources = {}, {}, {}
-    for gap in gaps:
-        surface, status, names = gap["surface"], gap["status"], gap["items"]
-        note, path = gap["note"], gap["source"]
-        if (status not in (BUILT, PARTIAL, DEAD) or not names or not note.strip()
-                or any(char in note for char in "|\n\r[]<>`") or Path(path).is_absolute() or ".." in Path(path).parts
-                or not re.fullmatch(r"[\w./-]+", path) or not (ROOT / path).is_file()
-                or not (ROOT / path).resolve().is_relative_to(ROOT)
-                or ("route" in gap and gap["route"] not in registered)):
-            raise ValueError(f"Invalid reality gap: {gap}")
-        if path not in sources:
-            sources[path] = atlas.read(ROOT / path)
-        token = gap.get("source_token", gap.get("route"))
-        if not isinstance(token, str) or not token.strip() or token not in sources[path]:
-            raise ValueError(f"Missing or stale reality evidence in {path}: {token!r}")
-        for name in names:
-            if name not in matrix.get(surface, {}) or (surface, name) in changes:
-                raise ValueError(f"Stale or duplicate reality override: {surface} / {name}")
-            # Losing a mount or handler must remain visible even for a known gap.
-            current = matrix[surface][name]
-            if current == status:
-                raise ValueError(f"No-effect reality override: {surface} / {name}")
-            untracked_setting = surface == "Settings groups" and name not in bindings
-            applies = status == DEAD or current == LIVE or (untracked_setting and current == BUILT)
-            changes[surface, name] = status if applies else current
-        evidence.setdefault((surface, status, path, note), []).extend(names)
-    for (surface, name), status in changes.items():
-        matrix[surface][name] = status
-    rows = []
-    for (surface, _, path, note), names in evidence.items():
-        affected = atlas.codes(n.lstrip("/") for n in names) if len(names) <= 6 else f"{len(names)} entries"
-        rows.append([surface, affected, f"[{Path(path).name}](../{path}) · {note}"])
-    return rows
-
-
 def classify(families, modules, commands, tabs, settings, views, panels):
     manifest = json.loads(atlas.read(MANIFEST))
     page = atlas.read(ROOT / "web/index.html")
@@ -420,8 +409,12 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         called.update(requests(source))
     for source in native_callers():
         called.update(requests(source))
+    called.update(tool_probe_callers())
     client_routes = {key: request_keys(paths) for key, paths in families.items()}
     registered_keys = request_keys(registered)
+    for alias, successor in V1_COMPAT_ALIASES.items():
+        if alias in registered_keys and successor in registered_keys and successor in called:
+            called.add(alias)
     migrated = migrated_aliases(json.loads(atlas.read(ROOT / "docs/api_sunset.json")), registered_keys, called)
     # Score a compatibility family through its successors only after every caller has migrated.
     retired = sorted(key for key, paths in client_routes.items() if paths and paths <= migrated.keys())
@@ -449,15 +442,16 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         signals += " The scorecard uses registered, called successors for " + ", ".join(retired) + ". The legacy URLs have no callers."
     raw = {surface: items.copy() for surface, items in matrix.items()}
     rows = apply_gaps(matrix, manifest["gaps"], registered, manifest["bindings"])
+    advisories = apply_advisories(matrix, manifest.get("advisories", ()), registered)
     changed = sum(status != raw[surface][name] for surface, items in matrix.items()
                   for name, status in items.items())
     total = sum(map(len, matrix.values()))
     signals += (f" Static checks determine **{total - changed}** entries. "
                 f"Manifest overrides determine **{changed}** entries.")
-    return matrix, rows + proof_rows, signals
+    return matrix, rows + proof_rows, signals, advisories
 
 
-def scorecard(matrix, gaps, signals):
+def scorecard(matrix, gaps, signals, advisories=()):
     totals = Counter()
     counts, groups = [], []
     for surface, items in matrix.items():
@@ -469,7 +463,7 @@ def scorecard(matrix, gaps, signals):
             if names:
                 groups.append([surface, status, atlas.codes(names)])
     counts.append(["**Total**", *(str(totals[s]) for s in STATUSES), str(sum(totals.values()))])
-    return "\n\n".join([
+    sections = [
         "## Feature Reality Scorecard & Open Gaps",
         "These counts describe source wiring. Deployment and runtime behavior require separate checks. "
         "Each surface counts once per inventory. Tauri commands need registration and a reachable "
@@ -493,4 +487,12 @@ def scorecard(matrix, gaps, signals):
         "when controls change or a behavioral gap closes. Each override requires a registered route or "
         "an exact source excerpt. Remove the override after verifying the fix.",
         atlas.table(["Surface", "Affected entries", "Evidence and follow-up"], gaps),
-    ])
+    ]
+    if advisories:
+        sections.extend([
+            "### Known scope limits & local-only controls",
+            "Source-verified behavioral notes tracked in [feature_reality_manifest.json](feature_reality_manifest.json) "
+            "for controls whose UI is mounted/bound locally while full daemon wiring or cleanup remains follow-up work.",
+            atlas.table(["Surface", "Affected entries", "Audit classification", "Evidence and scope limit"], advisories),
+        ])
+    return "\n\n".join(sections)

@@ -9,13 +9,13 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
-from tools import daemon_routes
+from tools import atlas_inventory, daemon_routes
 
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
 ROUTE_LITERAL = r'"(/(?:api|v1)/[a-z0-9_/-]+)"'
 ROUTE_CONSTANT = r'const (\w+):\s*&str\s*=\s*' + ROUTE_LITERAL
-WEBHOOK_PREFIXES = {"API_HOOKS_PREFIX", "V1_HOOKS_PREFIX"}
+WEBHOOK_PREFIXES = {"V1_HOOKS_PREFIX"}
 
 
 def read(path):
@@ -150,6 +150,11 @@ def commands():
         entry = f"{name}/src/main.rs"
         flags = sorted(set(re.findall(r'"(--[a-z-]+)"', production(CRATES / entry))))
         rows.append([name, entry, codes(flags)])
+    clients, modes = atlas_inventory.hook_shim_summary(CRATES, production)
+    rows.append(["fw-hook-shim", "fw-hooks/src/main.rs → registry.rs",
+                 f"clients: {codes(clients)}; `--module` ({len(modes)}): {codes(modes)}"])
+    rows.append(["fw-golden", "fw-daemon/src/bin/fw-golden.rs", "`golden::main`"])
+    rows.append(["fw-golden-worker", "fw-daemon/src/bin/fw-golden-worker.rs", "`golden::worker_main`"])
     return table(["Binary", "Under rust/crates", "Commands or options"], rows)
 
 
@@ -160,6 +165,16 @@ def web_assets(page):
 def lazy_assets(page):
     """Scripts that `fwLoadScript` runs when a view first needs them."""
     return re.findall(r'<link\b[^>]*rel="lazy-script" href="/(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
+
+
+def dynamic_assets(page):
+    """ES modules loaded via dynamic `import("/assets/...")` from dashboard assets."""
+    found = []
+    for path in web_assets(page) + lazy_assets(page):
+        for target in re.findall(r'import\(\s*["\']/(assets/(?:[\w-]+/)*[\w.-]+\.js)["\']\s*\)', web_asset(path)):
+            if "/generated/" not in target and target not in found:
+                found.append(target)
+    return found
 
 
 def web_asset(path):
@@ -174,6 +189,8 @@ def setting_label(line):
     if not match:
         match = re.search(r'el\("div", (?:\{ class: )?"setting-group-label", '
                           r'(?:style: "[^"]*" \}, \[)?"([^"]+)"', line)
+    if not match:
+        match = re.search(r'(?:el|make)\("(?:div|summary)", "([^"]+)", "setting-group-label"\)', line)
     if match:
         value = html.unescape(match[1]).strip()
         if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
@@ -194,11 +211,18 @@ def asset_settings(line):
             yield label, (lines[i - 1] if i else "", "\n".join(lines[i:end]))
 
 
+def _clean_heading(raw):
+    value = html.unescape(raw).strip()
+    return value if re.fullmatch(r"[\w &+()/,-]{1,80}", value) else None
+
+
 def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
     scripts, settings, tabs = [], {}, {}
     current = None
+    pending_fold = False
+    pending_companion = False
     for number, line in enumerate(lines, 1):
         start = re.search(r'<script\b[^>]*\bid="([\w-]+)"', line)
         if start:
@@ -213,12 +237,29 @@ def web_inventory():
             current = None
         for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
             tabs.setdefault(tab, number)
+        if 'class="setting-group is-fold-card"' in line:
+            pending_fold = True
+        elif 'id="settingsCompanionGroup"' in line:
+            pending_companion = True
         if label := setting_label(line):
             settings.setdefault(label, number)
+            pending_fold = False
+            pending_companion = False
+        elif pending_fold and "<summary>" in line:
+            if not any('class="setting-group-label"' in row for row in lines[number:number + 3]):
+                if m := re.search(r"<summary>(?:<span>)?([^<]+)<", line):
+                    if label := _clean_heading(m[1]):
+                        settings.setdefault(label, number)
+            pending_fold = False
+        elif pending_companion and 'class="setting-name"' in line:
+            if m := re.search(r'class="setting-name"[^>]*>([^<]+)<', line):
+                if label := _clean_heading(m[1]):
+                    settings.setdefault(label, number)
+            pending_companion = False
         if "<script" in line and "src=" in line:
             for label, _ in asset_settings(line):
                 settings.setdefault(label, number)
-    sources = [page, *map(web_asset, web_assets(page) + lazy_assets(page))]
+    sources = [page, *map(web_asset, web_assets(page) + lazy_assets(page) + dynamic_assets(page))]
     contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", "\n".join(sources))))
     return tabs, settings, scripts, contracts
 
@@ -226,6 +267,9 @@ def web_inventory():
 def web():
     tabs, settings, scripts, contracts = web_inventory()
     page = read(ROOT / "web/index.html")
+    on_demand = (codes(lazy_assets(page)) + ' · each is a `rel="lazy-script"` link that `window.fwLoadScript(id)` runs once.')
+    if dyn := dynamic_assets(page):
+        on_demand += "\n\nDynamic ES module imports: " + codes(dyn) + "."
     return "\n\n".join([
         "Tab IDs (first button, Orbis uses the constellation ID) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
         "### Dashboard assets in document order",
@@ -233,18 +277,26 @@ def web():
         "### Named scripts",
         table(["Script ID", "Inclusive lines", "Direct window assignments"], scripts),
         "### Scripts loaded on demand",
-        codes(lazy_assets(page)) + " · each is a `rel=\"lazy-script\"` link that `window.fwLoadScript(id)` runs once.",
+        on_demand,
         "### Settings groups",
         table(["Label", "First line"], [[k, str(v)] for k, v in settings.items()]),
         "### Global contracts",
         "Direct assignments across all scripts, including anonymous blocks. Prefix each with `window.`.",
         *[codes(contracts[i:i+8]) for i in range(0, len(contracts), 8)]])
 
+
+def daemon_stores():
+    return atlas_inventory.daemon_stores(CRATES, production)
+
+
 def render():
     desktop = ROOT / "desktop/src"
     folders = sorted(p.name for p in desktop.iterdir() if p.is_dir() and re.fullmatch(r"[\w-]+", p.name) and p.name != "__pycache__")
     builds = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "android").glob("**/build*apk.py")
                     if re.fullmatch(r"android/(?:[\w-]+/)*build\w*apk\.py", p.relative_to(ROOT).as_posix()))
+    tauri_total, tauri_parts, panel_route_count = atlas_inventory.tauri_ipc_summary(ROOT, production)
+    store_count = len(daemon_stores())
+    stores_md = atlas_inventory.storage_table(CRATES, production, table)
     return f"""# Orbis Application Architecture Map
 
 Generated from repository source. Edit `tools/generate_architecture_map.py` and regenerate.
@@ -288,13 +340,16 @@ Line counts include inline tests.
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
 The table follows `http/resource_lookup.rs`, `http/method_policy.rs`, browser auth and the
 desktop, experiment, model drift, review profile and custom core handlers. It covers
-the /v1 and /api namespaces, including aliases. Braces mark dynamic segments.
+the /v1 namespace, including aliases. Braces mark dynamic segments.
+Non-/v1 delivery routes in `http/resource_lookup.rs` and `http/web_delivery.rs` serve `GET /`
+(and SPA fallback), `GET /assets/{{path}}`, `GET /vendor/three/{{name}}`, `GET /apk/download`,
+`GET /apk/download/{{filename}}`, `GET /apk/manifest.json` and `GET /healthz`.
 The typed OpenAPI contract covers a subset of these operations.
 Webhook URL redaction in `webhook_triggers.rs` recognizes {", ".join(webhook_formats())}.
 These formats are listed separately from HTTP dispatch.
 Check each handler for access rules and accepted parameter values.
-`GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
-concern upstream connections.
+`GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
+use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
 {routes()}
 
@@ -332,18 +387,20 @@ they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the sam
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include {codes(folders)}.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
+- Tauri IPC registers {tauri_total} `#[tauri::command]` handlers across {", ".join(tauri_parts)}, plus `panel_ipc.rs` (`daemon_panel_request`, {panel_route_count} allowlisted `PANEL_ROUTES`).
 - Android APK build entrypoints include {codes(builds)}. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
 
 ## RAG & Storage Architecture
 
-| Relative state location | Responsibility |
-| --- | --- |
-| `config.json` | The daemon_rag_sync section controls the opt-in incremental ticker. |
-| `daemon/local-api.json` | Local connection discovery. Keep its contents private. |
-| `index/symbols.sqlite3` | Registered roots, files, symbols and FTS5 search. |
-| `index/docs.sqlite3` | Document chunks and lexical lookup. Project entries and routine preferences have private tables outside general document search. |
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` ({store_count} active entries).
+`state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
+`<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
+`index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
+`rust/store-policy/legacy.json`.
+
+{stores_md}
 
 1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.
    `POST /v1/rag/rebuild` scans sources when symbols are missing or `reindex` is true. Check `GET /v1/rag/sync` for sync progress.
