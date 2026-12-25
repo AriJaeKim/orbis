@@ -45,9 +45,11 @@ pub(super) fn runner(name: &str) -> Option<Runner> {
         "start" | "run" | "exec" | "shellexecute" | "addcommand" | "parseinput" => {
             Some(Runner::Launch)
         }
-        // Only running it tells the name, as in `[scriptblock]::('Create')`.
+        // Only running it tells the name, as in `[scriptblock]::('Create')` or
+        // `[scriptblock]::"Cre$('ate')"`.
         name if (name.contains(UNKNOWN) && name.trim_matches('\u{fffd}').is_empty())
-            || name.starts_with('$') =>
+            || name.contains(TEXT)
+            || name.contains('$') =>
         {
             Some(Runner::Launch)
         }
@@ -298,8 +300,19 @@ impl Reader<'_> {
             program
         };
         let starts = keyword::skip_blanks(&self.text[self.from..]);
+        let head = starts
+            .split(|c: char| c.is_whitespace() || ";|&(){},".contains(c))
+            .next()
+            .unwrap_or_default();
+        let head = head.rsplit(['\\', '/']).next().unwrap_or(head);
+        let writes = head.eq_ignore_ascii_case("echo")
+            || head.eq_ignore_ascii_case("write-output")
+            || head.eq_ignore_ascii_case("write");
+        let iex = matches!(program, "iex" | "invoke-expression");
         // A command such as `git log` writes something else.
-        let value = starts.starts_with(|c: char| is_quote(c) || "([$@".contains(c));
+        let value = iex
+            || writes
+            || starts.starts_with(|c: char| is_quote(c) || "([$@".contains(c));
         let text = self.text_at(self.from, &['|']);
         match text.filter(|text| !text.contains(UNKNOWN)) {
             Some(text) if !text.contains(['$', '`', '\0']) => {
