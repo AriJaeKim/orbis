@@ -10,38 +10,60 @@ export interface SecureStorage {
   deleteItemAsync(key: string, options?: SecureStorageOptions): Promise<void>;
 }
 
-const KEY = 'orbis.connection.v1';
+const LEGACY_KEY = 'orbis.connection.v1';
+const KEY = 'orbis.connection.v2';
+
+function parseStoredConnection(stored: string): Connection {
+  try {
+    const value: unknown = JSON.parse(stored);
+    if (typeof value !== 'object' || !value || !('serverUrl' in value) || !('token' in value)
+      || typeof value.serverUrl !== 'string' || typeof value.token !== 'string') {
+      throw new Error();
+    }
+    return validateConnection({
+      serverUrl: value.serverUrl,
+      token: value.token,
+      allowPrivateHttp: 'allowPrivateHttp' in value && value.allowPrivateHttp === true,
+    });
+  } catch {
+    throw new Error('The saved connection is invalid. Enter your connection again.');
+  }
+}
 
 export function createConnectionStore(storage: SecureStorage, options?: SecureStorageOptions) {
+  const get = (key: string) =>
+    options ? storage.getItemAsync(key, options) : storage.getItemAsync(key);
+  const set = (key: string, value: string) =>
+    options ? storage.setItemAsync(key, value, options) : storage.setItemAsync(key, value);
+  const del = (key: string) =>
+    options ? storage.deleteItemAsync(key, options) : storage.deleteItemAsync(key);
+  const bestEffortDelete = async (key: string) => {
+    try {
+      await del(key);
+    } catch {
+      // Best-effort cleanup of the legacy key after v2 has been written.
+    }
+  };
+
   return {
     async load(): Promise<Connection | null> {
-      const stored = options
-        ? await storage.getItemAsync(KEY, options)
-        : await storage.getItemAsync(KEY);
-      if (stored === null) return null;
-      try {
-        const value: unknown = JSON.parse(stored);
-        if (typeof value !== 'object' || !value || !('serverUrl' in value) || !('token' in value)
-          || typeof value.serverUrl !== 'string' || typeof value.token !== 'string') {
-          throw new Error();
-        }
-        return validateConnection({
-          serverUrl: value.serverUrl,
-          token: value.token,
-          allowPrivateHttp: 'allowPrivateHttp' in value && value.allowPrivateHttp === true,
-        });
-      } catch {
-        throw new Error('The saved connection is invalid. Enter your connection again.');
-      }
+      const current = await get(KEY);
+      if (current !== null) return parseStoredConnection(current);
+      const legacy = await get(LEGACY_KEY);
+      if (legacy === null) return null;
+      const parsed = parseStoredConnection(legacy);
+      await set(KEY, JSON.stringify(parsed));
+      await bestEffortDelete(LEGACY_KEY);
+      return parsed;
     },
     async save(connection: Connection) {
       const serialized = JSON.stringify(validateConnection(connection));
-      if (options) await storage.setItemAsync(KEY, serialized, options);
-      else await storage.setItemAsync(KEY, serialized);
+      await set(KEY, serialized);
+      await bestEffortDelete(LEGACY_KEY);
     },
     async clear() {
-      if (options) await storage.deleteItemAsync(KEY, options);
-      else await storage.deleteItemAsync(KEY);
+      await del(KEY);
+      await del(LEGACY_KEY);
     },
   };
 }

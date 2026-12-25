@@ -436,7 +436,7 @@ public final class MainActivity extends Activity {
                             java.util.Collections.emptyMap(),
                             new ByteArrayInputStream(new byte[0]));
                 }
-                return webShell.intercept(savedUrl(MainActivity.this), request);
+                return webShell.intercept(saved, request);
             }
 
             @Override
@@ -1342,17 +1342,19 @@ public final class MainActivity extends Activity {
             if (cm == null) {
                 return false;
             }
+            if (isTailscaleCgnatVpn(cm, cm.getActiveNetwork())) {
+                return true;
+            }
             @SuppressWarnings("deprecation")
             Network[] networks = cm.getAllNetworks();
-            if (networks != null && networks.length > 0) {
+            if (networks != null) {
                 for (Network net : networks) {
                     if (isTailscaleCgnatVpn(cm, net)) {
                         return true;
                     }
                 }
-                return false;
             }
-            return isTailscaleCgnatVpn(cm, cm.getActiveNetwork());
+            return false;
         } catch (RuntimeException ignored) {
             return false;
         }
@@ -1378,7 +1380,14 @@ public final class MainActivity extends Activity {
             }
         }
         for (RouteInfo route : lp.getRoutes()) {
-            IpPrefix dest = route != null ? route.getDestination() : null;
+            if (route == null) {
+                continue;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && route.getType() != RouteInfo.RTN_UNICAST) {
+                continue;
+            }
+            IpPrefix dest = route.getDestination();
             InetAddress inet = dest != null ? dest.getAddress() : null;
             if (inet instanceof Inet4Address
                     && ApkUpdateVerifier.isTailscaleCgnatRoute(
