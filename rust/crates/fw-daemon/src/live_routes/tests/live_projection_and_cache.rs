@@ -78,7 +78,11 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         ]"#,
     )
     .unwrap();
-    std::fs::write(fw_dir.join("index").join("symbols.sqlite3"), b"sqlite-stub").unwrap();
+    {
+        let conn = rusqlite::Connection::open(fw_dir.join("index").join("symbols.sqlite3")).unwrap();
+        conn.execute_batch("CREATE TABLE files(repo TEXT, file TEXT, language TEXT);")
+            .unwrap();
+    }
 
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
@@ -153,7 +157,9 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
     // Missing/corrupt/oversized team_gate, scheduled_tasks, and missing RAG fail closed cleanly.
     std::fs::write(daemon_dir.join("team_gate.json"), b"{corrupt").unwrap();
     std::fs::write(&t3_sched_file, b"{corrupt").unwrap();
-    std::fs::remove_file(fw_dir.join("index").join("symbols.sqlite3")).unwrap();
+    let symbols_path = fw_dir.join("index").join("symbols.sqlite3");
+    crate::rag_sqlite::reader::release_fixture(&symbols_path);
+    std::fs::remove_file(&symbols_path).unwrap();
     let fail_resp = route_with_live_services(
         &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
@@ -384,7 +390,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     let mut head = crate::http::parse_head(&raw).unwrap();
     for group in ["X25519MLKEM768", "X25519", "unknown"] {
         head.tls_group = group;
-        let response = respond_live(&head, &snap, None, Some(&services), None, None, None, None, now);
+        let response = respond_live(&head, &snap, None, Some(&services), None, None, None, None, None, now);
         let mut expected = b1.clone();
         expected["tls_group"] = json!(group);
         assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap(), expected);

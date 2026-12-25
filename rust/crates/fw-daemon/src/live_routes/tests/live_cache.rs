@@ -198,3 +198,354 @@ fn a_snapshot_older_than_the_stale_window_is_rebuilt_first() {
     release.send(()).unwrap();
     assert_eq!(parse(&send(&live, &status, "/v1/live", ""))["services"]["bonsai"]["up"], true);
 }
+
+#[test]
+fn live_sanitizes_status_and_providers_on_fresh_and_stale_status_updates() {
+    let secret_a = concat!("sk-ant-", "livestatussecret", "1234567890abcdef");
+    let secret_b = concat!("sk-proj-", "liveprovsecret", "1234567890abcdef");
+    let secret_c = concat!("sk-ant-", "stalestatussecret", "1234567890abcdef");
+    let (release, gate) = mpsc::channel();
+    let probe = Arc::new(SlowAfterFirst { calls: AtomicUsize::new(0), release: Mutex::new(gate) });
+    let live = LiveServices::new()
+        .with_service_prober(probe)
+        .with_rag(Arc::new(StubRag))
+        .with_stale_window(Duration::ZERO, Duration::from_secs(600));
+    let tok = BearerToken::new(TOKEN).unwrap();
+
+    let status = json!({
+        "ok": true,
+        "api_key": secret_a,
+        "note": format!("leak {secret_a}")
+    });
+    let providers = json!({
+        "claude": {
+            "weekly_pct": 25,
+            "accessToken": secret_b,
+            "detail": format!("bearer {secret_b}")
+        }
+    });
+    let first = route_with_live_services(
+        &http_get("/v1/live", &auth_hdr()),
+        &Snapshot { status: &status, providers: &providers },
+        Some(&live),
+        Some(&tok),
+        Utc::now(),
+    );
+    assert_eq!(first.status, 200);
+    let first_text = std::str::from_utf8(&first.body).unwrap();
+    assert!(!first_text.contains(secret_a));
+    assert!(!first_text.contains(secret_b));
+    let first_json: Value = serde_json::from_slice(&first.body).unwrap();
+    assert!(first_json["status"].get("api_key").is_none());
+    assert!(first_json["providers"]["claude"].get("accessToken").is_none());
+
+    // Trigger stale-while-refresh with a changed status containing a secret (LiveBody::with_status).
+    let updated_status = json!({
+        "ok": true,
+        "authorization": secret_c,
+        "note": format!("stale {secret_c}")
+    });
+    let stale = route_with_live_services(
+        &http_get("/v1/live", &auth_hdr()),
+        &Snapshot { status: &updated_status, providers: &providers },
+        Some(&live),
+        Some(&tok),
+        Utc::now(),
+    );
+    assert_eq!(stale.status, 200);
+    let stale_text = std::str::from_utf8(&stale.body).unwrap();
+    assert!(!stale_text.contains(secret_c));
+    let stale_json: Value = serde_json::from_slice(&stale.body).unwrap();
+    assert!(stale_json["status"].get("authorization").is_none());
+    let _ = release.send(());
+}
+
+#[test]
+fn live_filters_rag_report_by_file_policy_and_fails_closed_when_blocked() {
+    struct FilesRag(RagContentsReport);
+    impl RagBackend for FilesRag {
+        fn contents(&self, _force_refresh: bool) -> RagContentsReport {
+            self.0.clone()
+        }
+        fn probe(&self, terms: &[String]) -> RagProbeReport {
+            RagProbeReport::unavailable(terms.to_vec())
+        }
+    }
+
+    let dir = crate::storage::tests::temp_root("fw-live-rag-policy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = crate::rag_indexer::Fixture::new();
+    let visible = fixture.0.join("visible.rs");
+    let blocked = fixture.0.join("secret.md");
+    std::fs::write(&visible, "fn main() {}").unwrap();
+    std::fs::write(&blocked, "private notes").unwrap();
+    let policy = json!({
+        "mode": "exclusions",
+        "allowed_roots": [],
+        "blocked_paths": [],
+        "blocked_globs": ["*.md"]
+    });
+    std::fs::write(dir.join("file-policy.json"), policy.to_string()).unwrap();
+
+    let report = RagContentsReport {
+        available: true,
+        index_path: Some("private/symbols.sqlite3".into()),
+        size_bytes: Some(128),
+        db_bytes: Some(128),
+        wal_bytes: Some(0),
+        total_files: Some(2),
+        total_chunks: Some(4),
+        vectors: None,
+        updated_at: Some("2026-12-09T00:00:00Z".into()),
+        sources: vec![json!({"name": "private-repo", "files": 2})],
+        collections: vec![json!({"name": "private-col", "vectors": 2})],
+        files: vec![
+            json!({"path": visible.display().to_string(), "source": "private-repo"}),
+            json!({"path": blocked.display().to_string(), "source": "private-repo"}),
+        ],
+        files_truncated: false,
+        languages: None,
+        backend: Some("stub".into()),
+    };
+    let live = LiveServices::new()
+        .with_daemon_dir(&dir)
+        .with_service_prober(Arc::new(StubServiceProber))
+        .with_rag(Arc::new(FilesRag(report)));
+    let tok = BearerToken::new(TOKEN).unwrap();
+    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+
+    let resp = route_with_live_services(
+        &http_get("/v1/live?refresh=1", &auth_hdr()),
+        &snap,
+        Some(&live),
+        Some(&tok),
+        Utc::now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(
+        body["rag_contents"]["files"],
+        json!([{"path": visible.display().to_string(), "source": "private-repo"}])
+    );
+    assert!(body["rag_contents"]["index_path"].is_null());
+    assert_eq!(body["rag_contents"]["sources"], json!([]));
+    assert_eq!(body["rag_contents"]["collections"], json!([]));
+    assert_eq!(body["rag"]["sources"], json!([]));
+    assert_eq!(body["rag"]["vector_collections"], json!([]));
+
+    // Corrupt file-policy.json must fail closed to null for rag, rag_contents, and rag_server.
+    std::fs::write(dir.join("file-policy.json"), b"{corrupt").unwrap();
+    let blocked_resp = route_with_live_services(
+        &http_get("/v1/live?refresh=1", &auth_hdr()),
+        &snap,
+        Some(&live),
+        Some(&tok),
+        Utc::now(),
+    );
+    assert_eq!(blocked_resp.status, 200);
+    let blocked_body: Value = serde_json::from_slice(&blocked_resp.body).unwrap();
+    assert!(blocked_body["rag"].is_null());
+    assert!(blocked_body["rag_contents"].is_null());
+    assert!(blocked_body["rag_server"].is_null());
+
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filters_fleet_nodes_local_llms_by_effective_peer_policy() {
+    use super::StubFleetPeers;
+    use crate::toggles::{
+        FleetSharingPatch, PeerSharingOverridesPatch, TogglePatch, ToggleStore,
+    };
+
+    let dir = crate::storage::tests::temp_root("fw-live-fleet-filter");
+    let store = ToggleStore::new(&dir);
+    let peer = |name: &str, ip: &str| FleetPeer {
+        host: name.into(),
+        hostname: name.into(),
+        dns: Some(format!("{name}.tailnet.ts.net")),
+        dns_name: Some(format!("{name}.tailnet.ts.net")),
+        os: "linux".into(),
+        online: true,
+        ip: Some(ip.into()),
+        tailscale_ips: vec![ip.into()],
+        last_seen: None,
+        is_self: false,
+        local_llms: vec![PeerLocalLlm {
+            kind: "ollama".into(),
+            port: 11434,
+            endpoint: format!("http://{ip}:11434"),
+            reachable: true,
+        }],
+    };
+    let live = LiveServices::new()
+        .with_service_prober(Arc::new(StubServiceProber))
+        .with_fleet_peers(Arc::new(StubFleetPeers(vec![
+            peer("peer-allowed", "100.100.1.10"),
+            peer("peer-denied", "100.100.1.11"),
+        ])));
+    let tok = BearerToken::new(TOKEN).unwrap();
+    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+
+    store
+        .apply_patch(
+            &TogglePatch {
+                fleet_sharing: Some(FleetSharingPatch {
+                    peers: Some(BTreeMap::from([(
+                        "peer-denied.tailnet.ts.net".into(),
+                        Some(PeerSharingOverridesPatch {
+                            local_llms: Some(Some(false)),
+                            ..Default::default()
+                        }),
+                    )])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+
+    let resp = crate::http::route_with_toggles_and_live(
+        &http_get("/v1/live?refresh=1", &auth_hdr()),
+        &snap,
+        Some(&store),
+        Some(&live),
+        Some(&tok),
+        Utc::now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["fleet"]["nodes"][0]["local_llms"].as_array().unwrap().len(), 1);
+    assert_eq!(body["fleet"]["nodes"][1]["local_llms"], json!([]));
+
+    // Without toggles (fail-closed), all peer local_llms are stripped.
+    let no_toggles = crate::http::route_with_toggles_and_live(
+        &http_get("/v1/live?refresh=1", &auth_hdr()),
+        &snap,
+        None,
+        Some(&live),
+        Some(&tok),
+        Utc::now(),
+    );
+    assert_eq!(no_toggles.status, 200);
+    let no_toggles_body: Value = serde_json::from_slice(&no_toggles.body).unwrap();
+    assert_eq!(no_toggles_body["fleet"]["nodes"][0]["local_llms"], json!([]));
+    assert_eq!(no_toggles_body["fleet"]["nodes"][1]["local_llms"], json!([]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_cache_invalidates_without_refresh_when_policy_changes() {
+    struct FilesRag(RagContentsReport);
+    impl RagBackend for FilesRag {
+        fn contents(&self, _force_refresh: bool) -> RagContentsReport {
+            self.0.clone()
+        }
+        fn probe(&self, terms: &[String]) -> RagProbeReport {
+            RagProbeReport::unavailable(terms.to_vec())
+        }
+    }
+
+    let policy_dir = crate::storage::tests::temp_root("fw-live-policy-cache");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    let fixture = crate::rag_indexer::Fixture::new();
+    let visible = fixture.0.join("visible.rs");
+    let blocked = fixture.0.join("secret.md");
+    std::fs::write(&visible, "fn main() {}").unwrap();
+    std::fs::write(&blocked, "private notes").unwrap();
+    let policy_v1 = json!({
+        "mode": "exclusions",
+        "allowed_roots": [],
+        "blocked_paths": [],
+        "blocked_globs": ["*.md"]
+    });
+    std::fs::write(policy_dir.join("file-policy.json"), policy_v1.to_string()).unwrap();
+
+    let report = RagContentsReport {
+        available: true,
+        index_path: Some("private/symbols.sqlite3".into()),
+        size_bytes: Some(128),
+        db_bytes: Some(128),
+        wal_bytes: Some(0),
+        total_files: Some(2),
+        total_chunks: Some(4),
+        vectors: None,
+        updated_at: Some("2026-12-09T00:00:00Z".into()),
+        sources: vec![json!({"name": "private-repo", "files": 2})],
+        collections: vec![json!({"name": "private-col", "vectors": 2})],
+        files: vec![
+            json!({"path": visible.display().to_string(), "source": "private-repo"}),
+            json!({"path": blocked.display().to_string(), "source": "private-repo"}),
+        ],
+        files_truncated: false,
+        languages: None,
+        backend: Some("stub".into()),
+    };
+    // Independent policy_dir without daemon_dir on LiveServices must still enforce file-policy.json.
+    let live = LiveServices::new()
+        .with_service_prober(Arc::new(StubServiceProber))
+        .with_rag(Arc::new(FilesRag(report)))
+        .with_snapshot_cache_ttl(Duration::from_secs(20));
+    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let raw = http_get("/v1/live", &auth_hdr());
+    let head = crate::http::parse_head(&raw).unwrap();
+    let poll = || {
+        respond_live(
+            &head,
+            &snap,
+            None,
+            Some(&live),
+            None,
+            None,
+            None,
+            None,
+            Some(&policy_dir),
+            Utc::now(),
+        )
+    };
+
+    let warm = parse(&poll());
+    assert_eq!(
+        warm["rag_contents"]["files"],
+        json!([{"path": visible.display().to_string(), "source": "private-repo"}])
+    );
+    assert_eq!(live.snapshot_cache_stats(), (0, 1));
+    assert_eq!(parse(&poll())["rag_contents"]["files"], warm["rag_contents"]["files"]);
+    assert_eq!(live.snapshot_cache_stats(), (1, 1));
+
+    // Editing file-policy.json immediately invalidates the warm cache without ?refresh=1.
+    let policy_v2 = json!({
+        "mode": "exclusions",
+        "allowed_roots": [],
+        "blocked_paths": [],
+        "blocked_globs": ["*.md", "*.rs"]
+    });
+    std::fs::write(policy_dir.join("file-policy.json"), policy_v2.to_string()).unwrap();
+    let edited = parse(&poll());
+    assert_eq!(edited["rag_contents"]["files"], json!([]));
+    assert_eq!(live.snapshot_cache_stats(), (1, 2));
+
+    // Corrupting file-policy.json immediately invalidates the warm cache and fails closed.
+    std::fs::write(policy_dir.join("file-policy.json"), b"{corrupt").unwrap();
+    let corrupt = parse(&poll());
+    assert!(corrupt["rag"].is_null());
+    assert!(corrupt["rag_contents"].is_null());
+    assert!(corrupt["rag_server"].is_null());
+    assert_eq!(live.snapshot_cache_stats(), (1, 3));
+
+    // Updating rag-policy.json also invalidates the warm cache without ?refresh=1.
+    std::fs::write(policy_dir.join("file-policy.json"), policy_v1.to_string()).unwrap();
+    assert_eq!(parse(&poll())["rag_contents"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(live.snapshot_cache_stats(), (1, 4));
+    std::fs::write(policy_dir.join("rag-policy.json"), b"{corrupt-rag-policy").unwrap();
+    let rag_corrupt = parse(&poll());
+    assert!(rag_corrupt["rag"].is_null());
+    assert!(rag_corrupt["rag_contents"].is_null());
+    assert_eq!(live.snapshot_cache_stats(), (1, 5));
+
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(&policy_dir);
+}

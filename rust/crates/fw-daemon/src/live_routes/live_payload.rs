@@ -38,6 +38,7 @@ pub(super) struct LiveInputs<'a> {
     pub(super) fw_dir: Option<&'a Path>,
     pub(super) lessons_path: Option<&'a Path>,
     pub(super) schedules: Option<&'a ScheduleAccess>,
+    pub(super) policy_dir: Option<&'a Path>,
 }
 
 fn burn_status(
@@ -56,11 +57,14 @@ fn burn_status(
 
 impl LiveInputs<'_> {
     pub(super) fn fingerprint(&self) -> LiveSnapshotFingerprint {
+        let toggle_dir = self.toggles.and_then(|t| t.path().parent().map(Path::to_path_buf));
+        let effective_policy_dir = self.policy_dir.or(self.daemon_dir).or(toggle_dir.as_deref());
         build_live_snapshot_fingerprint(
             self.daemon_dir,
             self.skill_dir,
             self.fw_dir,
             self.lessons_path,
+            effective_policy_dir,
             self.toggles,
             self.live,
             self.schedules,
@@ -86,9 +90,14 @@ impl LiveInputs<'_> {
         let (status, providers) = (self.status.clone(), self.providers.clone());
         let (toggles, live, schedules) =
             (self.toggles.cloned(), services.clone(), self.schedules.cloned());
-        let [daemon_dir, skill_dir, fw_dir, lessons_path] =
-            [self.daemon_dir, self.skill_dir, self.fw_dir, self.lessons_path]
-                .map(|path| path.map(Path::to_path_buf));
+        let [daemon_dir, skill_dir, fw_dir, lessons_path, policy_dir] = [
+            self.daemon_dir,
+            self.skill_dir,
+            self.fw_dir,
+            self.lessons_path,
+            self.policy_dir,
+        ]
+        .map(|path| path.map(Path::to_path_buf));
         let _ = std::thread::Builder::new()
             .name("fw-live-refresh".into())
             .spawn(move || {
@@ -102,6 +111,7 @@ impl LiveInputs<'_> {
                     fw_dir: fw_dir.as_deref(),
                     lessons_path: lessons_path.as_deref(),
                     schedules: schedules.as_ref(),
+                    policy_dir: policy_dir.as_deref(),
                 };
                 let body = Arc::new(LiveBody::new(inputs.build(false, Utc::now())));
                 body.prepare_like(&previous);
@@ -120,6 +130,7 @@ impl LiveInputs<'_> {
             fw_dir: effective_fw_dir,
             lessons_path: effective_lessons_path,
             schedules,
+            policy_dir,
         } = self;
         let toggle_state = toggles.map(ToggleStore::load).transpose();
         let pre_reset_burn = toggle_state.as_ref().map_or(Value::Null, |state| {
@@ -132,14 +143,17 @@ impl LiveInputs<'_> {
             .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
             .unwrap_or(Value::Null);
 
-        let rag_report = if let Some(rag) = live.and_then(|s| s.rag.as_ref()) {
-            Some(rag.contents(refresh))
+        let (rag_report, rag_db_path) = if let Some(rag) = live.and_then(|s| s.rag.as_ref()) {
+            (
+                Some(rag.contents(refresh)),
+                rag.sync_path().map(Path::to_path_buf),
+            )
         } else if let Some(fdir) = effective_fw_dir {
             let candidate = fdir.join("index").join("symbols.sqlite3");
-            let report = LocalRagBackend::new(candidate).contents(refresh);
-            report.available.then_some(report)
+            let report = LocalRagBackend::new(&candidate).contents(refresh);
+            (report.available.then_some(report), Some(candidate))
         } else {
-            None
+            (None, None)
         };
 
         let vector_fw_dir = if live.and_then(|s| s.rag.as_ref()).is_some() {
@@ -147,39 +161,59 @@ impl LiveInputs<'_> {
         } else {
             effective_fw_dir
         };
+        let toggle_dir = toggles.and_then(|t| t.path().parent().map(Path::to_path_buf));
+        let effective_policy_dir = policy_dir.or(effective_daemon_dir).or(toggle_dir.as_deref());
         let (rag, rag_contents, rag_server) = match rag_report {
             Some(mut report) if report.available => {
                 populate_vector_stats(&mut report, vector_fw_dir);
-                let sources_val = if report.sources.is_empty() && report.total_files.is_none() {
-                    Value::Null
+                if let Some(policy) =
+                    crate::file_policy::Disclosure::current(effective_policy_dir, rag_db_path.as_deref())
+                {
+                    let before = report.files.len();
+                    report.files.retain(|file| {
+                        file["path"].as_str().is_some_and(|path| {
+                            policy.allows(file["source"].as_str().unwrap_or_default(), path)
+                        })
+                    });
+                    if policy.restricted() || before != report.files.len() {
+                        // Aggregate labels and the index name can contain hidden paths.
+                        report.index_path = None;
+                        report.sources.clear();
+                        report.collections.clear();
+                    }
+                    let sources_val = if report.sources.is_empty() && report.total_files.is_none() {
+                        Value::Null
+                    } else {
+                        Value::Array(report.sources.clone())
+                    };
+                    let rag_val = json!({
+                        "healthy": true,
+                        "on_disk_bytes": report.size_bytes,
+                        "files_indexed": report.total_files,
+                        "chunks": report.total_chunks,
+                        "vectors": report.vectors,
+                        "vector_collections": report.collections,
+                        "sources": sources_val,
+                        "languages": report.languages,
+                        "updated_at": report.updated_at,
+                        "backend": report.backend,
+                    });
+                    let server_val = json!({
+                        "status": "idle",
+                        "endpoint": Value::Null,
+                        "port": Value::Null,
+                        "indexed_docs": report.total_files,
+                        "indexed_chunks": report.total_chunks,
+                        "corpus_updated_at": report.updated_at,
+                        "last_query_ms": Value::Null,
+                        "backend": report.backend,
+                        "mode": "in_process",
+                    });
+                    let contents_val = serde_json::to_value(report).unwrap_or(Value::Null);
+                    (rag_val, contents_val, server_val)
                 } else {
-                    Value::Array(report.sources.clone())
-                };
-                let rag_val = json!({
-                    "healthy": true,
-                    "on_disk_bytes": report.size_bytes,
-                    "files_indexed": report.total_files,
-                    "chunks": report.total_chunks,
-                    "vectors": report.vectors,
-                    "vector_collections": report.collections,
-                    "sources": sources_val,
-                    "languages": report.languages,
-                    "updated_at": report.updated_at,
-                    "backend": report.backend,
-                });
-                let server_val = json!({
-                    "status": "idle",
-                    "endpoint": Value::Null,
-                    "port": Value::Null,
-                    "indexed_docs": report.total_files,
-                    "indexed_chunks": report.total_chunks,
-                    "corpus_updated_at": report.updated_at,
-                    "last_query_ms": Value::Null,
-                    "backend": report.backend,
-                    "mode": "in_process",
-                });
-                let contents_val = serde_json::to_value(report).unwrap_or(Value::Null);
-                (rag_val, contents_val, server_val)
+                    (Value::Null, Value::Null, Value::Null)
+                }
             }
             _ => (Value::Null, Value::Null, Value::Null),
         };
@@ -201,10 +235,19 @@ impl LiveInputs<'_> {
             }),
         );
 
-        let fleet_nodes = live
+        let fleet_sharing = match toggle_state.as_ref() {
+            Ok(Some(state)) => state.fleet_sharing.clone(),
+            _ => crate::toggles::FleetSharingConfig::from_store(None),
+        };
+        let mut fleet_nodes = live
             .and_then(|s| s.fleet_peers.as_ref())
             .map(|backend| backend.list_peers())
             .unwrap_or_default();
+        for node in &mut fleet_nodes {
+            if !super::fleet_peers::effective_peer_local_llms(&fleet_sharing, node) {
+                node.local_llms.clear();
+            }
+        }
         let fleet = json!({
             "ok": !fleet_nodes.is_empty(),
             "nodes": fleet_nodes,
@@ -220,7 +263,7 @@ impl LiveInputs<'_> {
             now,
         );
         crate::colab_routes::project_fleet(&mut colab_pacing,live.and_then(|s|s.colab.as_ref()));
-        let mut providers_val = providers.clone();
+        let mut providers_val = crate::http::sanitize(providers);
         if let Some(map) = providers_val.as_object_mut()
             && (!map.contains_key("colab") || map.get("colab").is_some_and(Value::is_null))
         {
@@ -320,7 +363,7 @@ impl LiveInputs<'_> {
         payload.insert("mode".into(), json!("NATIVE_RUST"));
         payload.insert("generated_at".into(), json!(now.to_rfc3339()));
         payload.insert("refresh".into(), json!(refresh));
-        payload.insert("status".into(), status.clone());
+        payload.insert("status".into(), crate::http::sanitize(status));
         payload.insert("providers".into(), providers_val);
         payload.insert("colab".into(), colab_pacing);
         if let Some(dir) = effective_daemon_dir {

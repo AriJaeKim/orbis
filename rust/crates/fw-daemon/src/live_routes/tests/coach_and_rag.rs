@@ -25,7 +25,12 @@ impl RagSqliteProbeRunner for StubRagProbe {
 fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     let dir = crate::storage::tests::temp_root("fw-live-rag-stats");
     let db = dir.join("symbols.sqlite3");
-    std::fs::write(&db, b"sqlite-placeholder-bytes").unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE files(repo TEXT, file TEXT, language TEXT);")
+            .unwrap();
+    }
+    let db_len = std::fs::metadata(&db).unwrap().len();
 
     let stub = StubRagProbe(Some(RagSqliteStats {
         files_indexed: Some(42),
@@ -76,7 +81,7 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     assert_eq!(resp.status, 200);
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(body["rag"]["healthy"], true);
-    assert_eq!(body["rag"]["on_disk_bytes"], 24);
+    assert_eq!(body["rag"]["on_disk_bytes"], db_len);
     assert_eq!(body["rag"]["files_indexed"], 42);
     assert_eq!(body["rag"]["chunks"], 310);
     assert_eq!(body["rag"]["vectors"], 128);
@@ -84,8 +89,10 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     assert_eq!(body["rag"]["sources"][0]["name"], "fleet-watch");
 
     // When NativeSqliteRagProber runs on a non-SQLite file, it fails closed without panicking.
-    assert!(NativeSqliteRagProber.probe_sqlite(&db).is_none());
-    assert!(PythonSqliteRagProber.probe_sqlite(&db).is_none());
+    let bad_db = dir.join("not_sqlite.sqlite3");
+    std::fs::write(&bad_db, b"sqlite-placeholder-bytes").unwrap();
+    assert!(NativeSqliteRagProber.probe_sqlite(&bad_db).is_none());
+    assert!(PythonSqliteRagProber.probe_sqlite(&bad_db).is_none());
 
     // Real SQLite database via native in-process rusqlite read-only probe returns accurate counts.
     let real_db = dir.join("real_symbols.sqlite3");
@@ -112,6 +119,7 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
         vec![json!({"name": "fw", "files": 2, "chunks": 3})]
     );
 
+    crate::rag_sqlite::reader::release_fixture(&db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

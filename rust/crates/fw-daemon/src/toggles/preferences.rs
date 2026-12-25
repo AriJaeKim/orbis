@@ -137,7 +137,7 @@ impl ProviderGranularity {
         if let Some(name) = &self.env_var_name
             && !name.is_empty()
             && (name.len() > MAX_ENV_NAME_BYTES
-                || provider_ingest::validate_api_key_env(name).is_err()
+                || provider_ingest::validate_env_var_syntax(name).is_err()
                 || looks_like_raw_secret(&name.to_ascii_lowercase(), true))
         {
             return Err(ToggleError::InvalidInput("invalid_env_var_name"));

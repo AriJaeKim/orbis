@@ -61,6 +61,7 @@ pub(crate) fn respond_live(
     skill_dir: Option<&Path>,
     coach_lessons_path: Option<&Path>,
     schedules: Option<&ScheduleAccess>,
+    policy_dir: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Response {
     if crate::demo::is_demo_snapshot(snap.status) || crate::demo::is_demo_query(head.query) {
@@ -102,6 +103,7 @@ pub(crate) fn respond_live(
         lessons_path: coach_lessons_path
             .or_else(|| live.and_then(|s| s.coach_lessons_path.as_deref())),
         schedules,
+        policy_dir,
     };
     let Some(services) = live else {
         return LiveBody::new(inputs.build(refresh, now)).respond(head, view);

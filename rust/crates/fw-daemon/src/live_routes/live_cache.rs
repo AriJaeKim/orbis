@@ -81,7 +81,7 @@ impl LiveBody {
     /// Replace the parts that depend only on the daemon status.
     pub(super) fn with_status(&self, status: &Value, pre_reset_burn: Value) -> Option<Self> {
         let mut payload: Map<String, Value> = serde_json::from_slice(&self.full).ok()?;
-        payload.insert("status".into(), status.clone());
+        payload.insert("status".into(), crate::http::sanitize(status));
         payload.insert("pre_reset_burn".into(), pre_reset_burn);
         Some(Self::new(payload))
     }
