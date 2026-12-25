@@ -438,14 +438,15 @@ impl BinaryCompactStore {
         self.search_bits(&query, project_id, top_k)
     }
 
-    /// Populate or refresh `index/binary_compact.sqlite3` from indexed rows in `symbols.sqlite3`.
-    /// Bounded to `MAX_SYNC_ROWS` rows per pass so indexing stays fast and predictable.
+    /// Populate or refresh `index/binary_compact.sqlite3` from all indexed rows in
+    /// `symbols.sqlite3`, paginating deterministically by `rowid`, keying by
+    /// `repo:file:name:start_line`, and pruning removed/withdrawn rows.
     pub fn sync_from_symbols_db(
         &self,
         symbols_db: &Path,
         now_ms: i64,
     ) -> Result<usize, BinaryCompactError> {
-        const MAX_SYNC_ROWS: i64 = 10_000;
+        const PAGE_SIZE: i64 = 1_000;
         if !regular_exists_no_follow(symbols_db).unwrap_or(false) {
             return Ok(0);
         }
@@ -453,59 +454,26 @@ impl BinaryCompactStore {
             .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         let _ = src.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
         let mut stmt = match src.prepare(
-            "SELECT repo, file, name, kind, COALESCE(signature, ''), COALESCE(doc_summary, '')
-             FROM symbols LIMIT ?1",
+            "SELECT rowid, repo, file, name, kind, COALESCE(start_line, 0),
+                    COALESCE(signature, ''), COALESCE(doc_summary, '')
+             FROM symbols WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2",
         ) {
             Ok(s) => s,
             Err(_) => return Ok(0),
         };
-        let mut rows = stmt
-            .query(params![MAX_SYNC_ROWS])
-            .map_err(|_| BinaryCompactError::StoreUnavailable)?;
-        let mut batch: Vec<(BinaryRecordMeta, BinaryVector)> = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|_| BinaryCompactError::StoreUnavailable)?
-        {
-            let repo: String = row.get(0).unwrap_or_default();
-            let file: String = row.get(1).unwrap_or_default();
-            let name: String = row.get(2).unwrap_or_default();
-            let kind: String = row.get(3).unwrap_or_default();
-            let signature: String = row.get(4).unwrap_or_default();
-            let doc_summary: String = row.get(5).unwrap_or_default();
-            if file.is_empty() {
-                continue;
-            }
-            let snippet = if !doc_summary.is_empty() {
-                doc_summary
-            } else {
-                signature
-            };
-            let text = format!("{file} {name} {snippet}");
-            let Ok(bin) = BinaryVector::from_text_simhash(&text, DEFAULT_BINARY_DIMS) else {
-                continue;
-            };
-            let id = format!("{repo}:{file}:{name}");
-            batch.push((
-                BinaryRecordMeta {
-                    id,
-                    project_id: repo.clone(),
-                    source: repo,
-                    path: file,
-                    symbol: name,
-                    kind,
-                    snippet,
-                },
-                bin,
-            ));
-        }
-        if batch.is_empty() {
-            return Ok(0);
-        }
+
         let mut conn = self.open_rw()?;
         let tx = conn
             .transaction()
             .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _sync_live (id TEXT PRIMARY KEY);
+             DELETE FROM _sync_live;",
+        )
+        .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+
+        let mut total_synced = 0usize;
+        let mut last_rowid = 0i64;
         {
             let mut upsert = tx
                 .prepare(
@@ -524,26 +492,73 @@ impl BinaryCompactStore {
                          updated_at_ms = excluded.updated_at_ms",
                 )
                 .map_err(|_| BinaryCompactError::StoreUnavailable)?;
-            for (meta, bin) in &batch {
-                upsert
-                    .execute(params![
-                        meta.id,
-                        meta.project_id,
-                        meta.source,
-                        meta.path,
-                        meta.symbol,
-                        meta.kind,
-                        meta.snippet,
-                        bin.dims() as i64,
-                        bin.as_bytes(),
-                        now_ms,
-                    ])
+            let mut mark_live = tx
+                .prepare("INSERT OR IGNORE INTO _sync_live(id) VALUES (?1)")
+                .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+
+            loop {
+                let mut rows = stmt
+                    .query(params![last_rowid, PAGE_SIZE])
                     .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+                let mut page_count = 0usize;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|_| BinaryCompactError::StoreUnavailable)?
+                {
+                    page_count += 1;
+                    last_rowid = row.get(0).unwrap_or(last_rowid);
+                    let repo: String = row.get(1).unwrap_or_default();
+                    let file: String = row.get(2).unwrap_or_default();
+                    let name: String = row.get(3).unwrap_or_default();
+                    let kind: String = row.get(4).unwrap_or_default();
+                    let start_line: i64 = row.get(5).unwrap_or(0);
+                    let signature: String = row.get(6).unwrap_or_default();
+                    let doc_summary: String = row.get(7).unwrap_or_default();
+                    if file.is_empty() {
+                        continue;
+                    }
+                    let snippet = if !doc_summary.is_empty() {
+                        doc_summary
+                    } else {
+                        signature
+                    };
+                    let text = format!("{file} {name} {snippet}");
+                    let Ok(bin) = BinaryVector::from_text_simhash(&text, DEFAULT_BINARY_DIMS) else {
+                        continue;
+                    };
+                    let id = format!("{repo}:{file}:{name}:{start_line}");
+                    upsert
+                        .execute(params![
+                            &id,
+                            &repo,
+                            &repo,
+                            &file,
+                            &name,
+                            &kind,
+                            &snippet,
+                            bin.dims() as i64,
+                            bin.as_bytes(),
+                            now_ms,
+                        ])
+                        .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+                    mark_live
+                        .execute(params![&id])
+                        .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+                    total_synced += 1;
+                }
+                if page_count < PAGE_SIZE as usize {
+                    break;
+                }
             }
         }
+        tx.execute(
+            "DELETE FROM binary_vectors WHERE id NOT IN (SELECT id FROM _sync_live)",
+            [],
+        )
+        .map_err(|_| BinaryCompactError::StoreUnavailable)?;
         tx.commit()
             .map_err(|_| BinaryCompactError::StoreUnavailable)?;
-        Ok(batch.len())
+        Ok(total_synced)
     }
 }
 
@@ -709,5 +724,36 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, "src/auth.rs");
         assert!(hits.iter().all(|h| h.source == "orbis"));
+    }
+
+    #[test]
+    fn sync_from_symbols_db_disambiguates_same_name_lines_and_prunes_deleted_rows() {
+        let dir = TempDir::new("fw-binary-compact-sync-prune");
+        let symbols_db = dir.path().join("symbols.sqlite3");
+        let conn = Connection::open(&symbols_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE symbols (
+                 repo TEXT, file TEXT, name TEXT, kind TEXT,
+                 start_line INTEGER, signature TEXT, doc_summary TEXT
+             );
+             INSERT INTO symbols VALUES ('orbis', 'src/lib.rs', 'new', 'fn', 10, 'fn new()', 'alpha');
+             INSERT INTO symbols VALUES ('orbis', 'src/lib.rs', 'new', 'fn', 50, 'fn new()', 'beta');",
+        )
+        .unwrap();
+
+        let store = BinaryCompactStore::for_state_dir(dir.path());
+        assert_eq!(store.sync_from_symbols_db(&symbols_db, 100).unwrap(), 2);
+        assert_eq!(store.count().unwrap(), 2);
+
+        // Delete one symbol and verify sync prunes it.
+        conn.execute("DELETE FROM symbols WHERE start_line = 50", [])
+            .unwrap();
+        assert_eq!(store.sync_from_symbols_db(&symbols_db, 200).unwrap(), 1);
+        assert_eq!(store.count().unwrap(), 1);
+
+        // Empty symbols table prunes all remaining rows.
+        conn.execute("DELETE FROM symbols", []).unwrap();
+        assert_eq!(store.sync_from_symbols_db(&symbols_db, 300).unwrap(), 0);
+        assert_eq!(store.count().unwrap(), 0);
     }
 }

@@ -203,6 +203,9 @@ class StoreRegistry(unittest.TestCase):
             ("peer_identity_trust_store_lock", "peer_identity/trust_store.json.lock", "LockOrLog", "peer_identity::trust"),
             ("peer_identity_replay_cache", "peer_identity/replay_cache.json", "CanonicalJson", "peer_identity::replay"),
             ("peer_identity_replay_cache_lock", "peer_identity/replay_cache.json.lock", "LockOrLog", "peer_identity::replay"),
+            # Written on first observed PR head or CI heal budget mutation only.
+            ("ci_heal_budget", "ci_heal_budget.json", "CanonicalJson", "ci_heal::budget"),
+            ("ci_heal_budget_lock", "ci_heal_budget.lock", "LockOrLog", "ci_heal::budget"),
             # Written on the first accepted steer only.
             ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),

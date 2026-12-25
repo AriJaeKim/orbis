@@ -152,7 +152,7 @@ fn qdrant_adapter_sends_document_inference_object_or_vector_never_bare_string() 
 }
 
 #[test]
-fn chroma_adapter_resolves_collection_uuid_and_supports_embeddings_and_texts() {
+fn chroma_adapter_supports_v2_primary_and_automatic_v1_fallback() {
     let uuid = "123e4567-e89b-12d3-a456-426614174000";
     let lookup_reply = json!({ "id": uuid, "name": "orbis_docs" }).to_string();
     let query_reply = json!({
@@ -163,9 +163,9 @@ fn chroma_adapter_resolves_collection_uuid_and_supports_embeddings_and_texts() {
     })
     .to_string();
 
-    // 1. Named collection resolves UUID via GET, then POSTs query_embeddings when vector supplied.
+    // 1. Chroma v2 primary: resolves UUID via /api/v2/... and POSTs query_embeddings.
     let (url, captured, handle) = start_mock_sequence(vec![
-        ("200 OK", lookup_reply, Duration::ZERO),
+        ("200 OK", lookup_reply.clone(), Duration::ZERO),
         ("200 OK", query_reply.clone(), Duration::ZERO),
     ]);
     let vec_q = [0.1_f32, 0.9];
@@ -182,24 +182,32 @@ fn chroma_adapter_resolves_collection_uuid_and_supports_embeddings_and_texts() {
     assert_eq!(hits[0].path, "README.md");
     assert!((hits[0].score.unwrap() - 0.8).abs() < 1e-6);
     let reqs = captured.lock().unwrap();
-    assert!(reqs[0].starts_with("GET /api/v1/collections/orbis_docs HTTP/1.0"));
-    assert!(reqs[1].starts_with(&format!("POST /api/v1/collections/{uuid}/query HTTP/1.0")));
+    assert!(reqs[0].starts_with(
+        "GET /api/v2/tenants/default_tenant/databases/default_database/collections/orbis_docs HTTP/1.0"
+    ));
+    assert!(reqs[1].starts_with(&format!(
+        "POST /api/v2/tenants/default_tenant/databases/default_database/collections/{uuid}/query HTTP/1.0"
+    )));
     let body_json: Value = serde_json::from_str(reqs[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert!(body_json.get("query_embeddings").is_some());
 
-    // 2. UUID collection skips GET lookup and falls back to query_texts when no vector supplied.
-    let (url2, captured2, handle2) =
-        start_mock_sequence(vec![("200 OK", query_reply, Duration::ZERO)]);
-    let mut c2 = cfg(&url2, ExternalRagAdapter::Chroma);
-    c2.external_collection = Some(uuid.into());
-    let hits2 = query_external_rag(&c2, "readme", None, 4, None).unwrap();
+    // 2. Chroma v1 fallback when v2 returns 410 Gone (named collection + query_texts).
+    let (url2, captured2, handle2) = start_mock_sequence(vec![
+        ("410 Gone", "{}".into(), Duration::ZERO),
+        ("200 OK", lookup_reply, Duration::ZERO),
+        ("200 OK", query_reply, Duration::ZERO),
+    ]);
+    let hits2 =
+        query_external_rag(&cfg(&url2, ExternalRagAdapter::Chroma), "readme", None, 4, None)
+            .unwrap();
     handle2.join().unwrap();
     assert_eq!(hits2.len(), 1);
     let reqs2 = captured2.lock().unwrap();
-    assert_eq!(reqs2.len(), 1);
-    assert!(reqs2[0].starts_with(&format!("POST /api/v1/collections/{uuid}/query HTTP/1.0")));
+    assert_eq!(reqs2.len(), 3);
+    assert!(reqs2[1].starts_with("GET /api/v1/collections/orbis_docs HTTP/1.0"));
+    assert!(reqs2[2].starts_with(&format!("POST /api/v1/collections/{uuid}/query HTTP/1.0")));
     let body_json2: Value =
-        serde_json::from_str(reqs2[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        serde_json::from_str(reqs2[2].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body_json2["query_texts"], json!(["readme"]));
 }
 

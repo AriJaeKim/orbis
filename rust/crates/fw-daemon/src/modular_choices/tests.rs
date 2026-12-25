@@ -694,6 +694,14 @@ fn http_rag_engine_switching_all_engines_and_config_validation() {
             json!({"engine": "external_http", "external_url": "http://127.0.0.1:6333", "external_timeout_ms": 50}),
             "invalid_external_timeout_ms",
         ),
+        (
+            json!({"engine": "hybrid_bge_small", "bge_model_dir": "\\\\fileserver\\share\\bge"}),
+            "invalid_bge_model_dir",
+        ),
+        (
+            json!({"engine": "hybrid_bge_small", "bge_model_dir": "//fileserver/share/bge"}),
+            "invalid_bge_model_dir",
+        ),
     ] {
         let resp = post(payload);
         assert_eq!(resp.status, 400, "{expected_code}");

@@ -376,16 +376,22 @@ fn looks_like_uuid(value: &str) -> bool {
     true
 }
 
-/// Resolve a Chroma collection name to its UUID via `GET /api/v1/collections/<name>`
-/// (cached by `(endpoint, name)`), or return `collection` directly when already a UUID.
-fn resolve_chroma_collection_id(
+/// Chroma v2 API prefix (`default_tenant` / `default_database`), with automatic fallback to v1.
+const CHROMA_V2_COLLECTIONS: &str =
+    "/api/v2/tenants/default_tenant/databases/default_database/collections";
+const CHROMA_V1_COLLECTIONS: &str = "/api/v1/collections";
+
+/// Resolve a Chroma collection name to `(api_prefix, collection_uuid)` via Chroma v2
+/// (`GET /api/v2/tenants/default_tenant/databases/default_database/collections/<name>`)
+/// with automatic fallback to v1 (`GET /api/v1/collections/<name>`) on HTTP 404/410.
+fn resolve_chroma_collection(
     endpoint: &ParsedEndpoint,
     collection: &str,
     api_key: Option<&str>,
     deadline: Instant,
-) -> Result<String, ExternalRagError> {
+) -> Result<(&'static str, String), ExternalRagError> {
     if looks_like_uuid(collection) {
-        return Ok(collection.to_owned());
+        return Ok((CHROMA_V2_COLLECTIONS, collection.to_owned()));
     }
     let cache_key = (
         format!("{}{}", endpoint.host_header, endpoint.base_path),
@@ -393,43 +399,62 @@ fn resolve_chroma_collection_id(
     );
     let cache = CHROMA_COLLECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(id) = guard.get(&cache_key)
+        && let Some(cached) = guard.get(&cache_key)
+        && let Some((ver, id)) = cached.split_once('|')
     {
-        return Ok(id.clone());
+        let prefix = if ver == "v1" {
+            CHROMA_V1_COLLECTIONS
+        } else {
+            CHROMA_V2_COLLECTIONS
+        };
+        return Ok((prefix, id.to_owned()));
     }
-    let lookup_path = format!("{}/api/v1/collections/{collection}", endpoint.base_path);
-    let (status, body) = send_http_request(
-        endpoint,
-        "GET",
-        &lookup_path,
-        None,
-        api_key,
-        ExternalRagAdapter::Chroma,
-        deadline,
-    )?;
-    if !(200..300).contains(&status) {
-        return Err(ExternalRagError::HttpStatus(status));
-    }
-    let parsed: Value =
-        serde_json::from_slice(&body).map_err(|_| ExternalRagError::InvalidResponse)?;
-    let id = parsed
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '?', '#']))
-        .ok_or(ExternalRagError::InvalidResponse)?
-        .to_owned();
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= MAX_CHROMA_COLLECTION_CACHE && !guard.contains_key(&cache_key) {
-            guard.clear();
+    let mut last_status = 404u16;
+    for (ver_tag, prefix) in [("v2", CHROMA_V2_COLLECTIONS), ("v1", CHROMA_V1_COLLECTIONS)] {
+        let lookup_path = format!("{}{prefix}/{collection}", endpoint.base_path);
+        let (status, body) = send_http_request(
+            endpoint,
+            "GET",
+            &lookup_path,
+            None,
+            api_key,
+            ExternalRagAdapter::Chroma,
+            deadline,
+        )?;
+        if (200..300).contains(&status) {
+            let parsed: Value =
+                serde_json::from_slice(&body).map_err(|_| ExternalRagError::InvalidResponse)?;
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '?', '#']))
+                .ok_or(ExternalRagError::InvalidResponse)?
+                .to_owned();
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= MAX_CHROMA_COLLECTION_CACHE && !guard.contains_key(&cache_key) {
+                    guard.clear();
+                }
+                guard.insert(cache_key, format!("{ver_tag}|{id}"));
+            }
+            return Ok((prefix, id));
         }
-        guard.insert(cache_key, id.clone());
+        last_status = status;
+        if !matches!(status, 404 | 410) {
+            return Err(ExternalRagError::HttpStatus(status));
+        }
     }
-    Ok(id)
+    Err(ExternalRagError::HttpStatus(last_status))
 }
 
+#[path = "rag_external_http_parse.rs"]
+mod parse;
+use parse::parse_adapter_response;
+
+#[allow(clippy::too_many_arguments)]
 fn build_adapter_request(
     adapter: ExternalRagAdapter,
     base_path: &str,
+    chroma_prefix: &str,
     collection_id: &str,
     query: &str,
     project_id: Option<&str>,
@@ -471,7 +496,7 @@ fn build_adapter_request(
             (path, serde_json::to_vec(&payload).unwrap_or_default())
         }
         ExternalRagAdapter::Chroma => {
-            let path = format!("{base_path}/api/v1/collections/{collection_id}/query");
+            let path = format!("{base_path}{chroma_prefix}/{collection_id}/query");
             let mut payload = match query_vector {
                 Some(vec) if !vec.is_empty() => json!({
                     "query_embeddings": [vec],
@@ -490,177 +515,6 @@ fn build_adapter_request(
             (path, serde_json::to_vec(&payload).unwrap_or_default())
         }
     }
-}
-
-fn parse_hit_object(obj: &Value, default_source: &str) -> Option<RawRagProbeHit> {
-    let path = obj
-        .get("path")
-        .or_else(|| obj.get("path_or_id"))
-        .or_else(|| obj.get("id"))
-        .and_then(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
-                .or_else(|| v.as_u64().map(|n| n.to_string()))
-        })?;
-    let source = obj
-        .get("source")
-        .or_else(|| obj.get("project_id"))
-        .and_then(Value::as_str)
-        .unwrap_or(default_source)
-        .to_owned();
-    let symbol = obj
-        .get("symbol")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let kind = obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("external")
-        .to_owned();
-    let snippet = obj
-        .get("snippet")
-        .or_else(|| obj.get("text"))
-        .or_else(|| obj.get("content"))
-        .or_else(|| obj.get("document"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let score = obj
-        .get("score")
-        .and_then(Value::as_f64)
-        .filter(|s| s.is_finite());
-    Some(RawRagProbeHit {
-        path,
-        symbol,
-        snippet,
-        source,
-        kind,
-        lines: 1,
-        score,
-        tokens_est: 1,
-        file_tokens_est: None,
-    })
-}
-
-fn parse_adapter_response(
-    adapter: ExternalRagAdapter,
-    body: &[u8],
-    limit: usize,
-) -> Result<Vec<RawRagProbeHit>, ExternalRagError> {
-    let value: Value =
-        serde_json::from_slice(body).map_err(|_| ExternalRagError::InvalidResponse)?;
-    let mut hits = Vec::new();
-    match adapter {
-        ExternalRagAdapter::Generic => {
-            let items = value
-                .get("hits")
-                .or_else(|| value.get("results"))
-                .and_then(Value::as_array)
-                .or_else(|| value.as_array())
-                .ok_or(ExternalRagError::InvalidResponse)?;
-            for item in items.iter().take(limit) {
-                if let Some(hit) = parse_hit_object(item, "external_http") {
-                    hits.push(hit);
-                }
-            }
-        }
-        ExternalRagAdapter::Qdrant => {
-            let points = value
-                .get("result")
-                .and_then(|r| r.get("points").or(Some(r)))
-                .and_then(Value::as_array)
-                .ok_or(ExternalRagError::InvalidResponse)?;
-            for pt in points.iter().take(limit) {
-                let payload = pt.get("payload").unwrap_or(pt);
-                let mut merged = payload.clone();
-                if let Some(obj) = merged.as_object_mut() {
-                    if !obj.contains_key("path")
-                        && !obj.contains_key("id")
-                        && let Some(id) = pt.get("id")
-                    {
-                        obj.insert("id".into(), id.clone());
-                    }
-                    if let Some(score) = pt.get("score") {
-                        obj.insert("score".into(), score.clone());
-                    }
-                }
-                if let Some(hit) = parse_hit_object(&merged, "qdrant") {
-                    hits.push(hit);
-                }
-            }
-        }
-        ExternalRagAdapter::Chroma => {
-            let ids = value
-                .get("ids")
-                .and_then(Value::as_array)
-                .and_then(|outer| outer.first())
-                .and_then(Value::as_array)
-                .ok_or(ExternalRagError::InvalidResponse)?;
-            let docs = value
-                .get("documents")
-                .and_then(Value::as_array)
-                .and_then(|outer| outer.first())
-                .and_then(Value::as_array);
-            let metas = value
-                .get("metadatas")
-                .and_then(Value::as_array)
-                .and_then(|outer| outer.first())
-                .and_then(Value::as_array);
-            let distances = value
-                .get("distances")
-                .and_then(Value::as_array)
-                .and_then(|outer| outer.first())
-                .and_then(Value::as_array);
-            for (i, id_val) in ids.iter().take(limit).enumerate() {
-                let meta = metas.and_then(|m| m.get(i));
-                let path = meta
-                    .and_then(|m| m.get("path"))
-                    .and_then(Value::as_str)
-                    .or_else(|| id_val.as_str())
-                    .unwrap_or("chroma-doc")
-                    .to_owned();
-                let source = meta
-                    .and_then(|m| m.get("source").or_else(|| m.get("project_id")))
-                    .and_then(Value::as_str)
-                    .unwrap_or("chroma")
-                    .to_owned();
-                let symbol = meta
-                    .and_then(|m| m.get("symbol"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let kind = meta
-                    .and_then(|m| m.get("kind"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("chunk")
-                    .to_owned();
-                let snippet = docs
-                    .and_then(|d| d.get(i))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let score = distances
-                    .and_then(|d| d.get(i))
-                    .and_then(Value::as_f64)
-                    .filter(|d| d.is_finite())
-                    .map(|d| 1.0 / (1.0 + d.max(0.0)));
-                hits.push(RawRagProbeHit {
-                    path,
-                    symbol,
-                    snippet,
-                    source,
-                    kind,
-                    lines: 1,
-                    score,
-                    tokens_est: 1,
-                    file_tokens_est: None,
-                });
-            }
-        }
-    }
-    Ok(hits)
 }
 
 /// Execute a live query against the configured `external_http` RAG service.
@@ -684,21 +538,22 @@ pub fn query_external_rag(
         .unwrap_or(DEFAULT_EXTERNAL_RAG_COLLECTION);
     let api_key = resolve_api_key(&endpoint, config.external_api_key_env.as_deref())?;
     let deadline = Instant::now() + effective_timeout(config);
-    let collection_id = if adapter == ExternalRagAdapter::Chroma {
-        resolve_chroma_collection_id(&endpoint, collection, api_key.as_deref(), deadline)?
+    let (chroma_prefix, collection_id) = if adapter == ExternalRagAdapter::Chroma {
+        resolve_chroma_collection(&endpoint, collection, api_key.as_deref(), deadline)?
     } else {
-        collection.to_owned()
+        (CHROMA_V2_COLLECTIONS, collection.to_owned())
     };
     let (path, payload) = build_adapter_request(
         adapter,
         &endpoint.base_path,
+        chroma_prefix,
         &collection_id,
         query,
         project_id,
         limit,
         query_vector,
     );
-    let (status, body) = send_http_request(
+    let (mut status, mut body) = send_http_request(
         &endpoint,
         "POST",
         &path,
@@ -707,6 +562,33 @@ pub fn query_external_rag(
         adapter,
         deadline,
     )?;
+    // When a Chroma UUID was supplied directly and v2 returns 404/410, retry against v1.
+    if adapter == ExternalRagAdapter::Chroma
+        && chroma_prefix == CHROMA_V2_COLLECTIONS
+        && matches!(status, 404 | 410)
+    {
+        let (v1_path, v1_payload) = build_adapter_request(
+            adapter,
+            &endpoint.base_path,
+            CHROMA_V1_COLLECTIONS,
+            &collection_id,
+            query,
+            project_id,
+            limit,
+            query_vector,
+        );
+        let retry = send_http_request(
+            &endpoint,
+            "POST",
+            &v1_path,
+            Some(&v1_payload),
+            api_key.as_deref(),
+            adapter,
+            deadline,
+        )?;
+        status = retry.0;
+        body = retry.1;
+    }
     if !(200..300).contains(&status) {
         return Err(ExternalRagError::HttpStatus(status));
     }
@@ -754,10 +636,10 @@ pub fn probe_external_rag(config: &RagEngineConfig) -> ExternalRagProbeResult {
     let probe_path = match adapter {
         ExternalRagAdapter::Generic => format!("{}/health", endpoint.base_path),
         ExternalRagAdapter::Qdrant => format!("{}/readyz", endpoint.base_path),
-        ExternalRagAdapter::Chroma => format!("{}/api/v1/heartbeat", endpoint.base_path),
+        ExternalRagAdapter::Chroma => format!("{}/api/v2/heartbeat", endpoint.base_path),
     };
     let deadline = Instant::now() + effective_timeout(config).min(Duration::from_secs(2));
-    match send_http_request(
+    let res = match send_http_request(
         &endpoint,
         "GET",
         &probe_path,
@@ -766,6 +648,22 @@ pub fn probe_external_rag(config: &RagEngineConfig) -> ExternalRagProbeResult {
         adapter,
         deadline,
     ) {
+        Ok((status, _))
+            if adapter == ExternalRagAdapter::Chroma && matches!(status, 404 | 410) =>
+        {
+            send_http_request(
+                &endpoint,
+                "GET",
+                &format!("{}/api/v1/heartbeat", endpoint.base_path),
+                None,
+                api_key.as_deref(),
+                adapter,
+                deadline,
+            )
+        }
+        other => other,
+    };
+    match res {
         Ok((status, _)) => ExternalRagProbeResult {
             reachable: (200..300).contains(&status),
             adapter,

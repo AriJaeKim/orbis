@@ -139,6 +139,52 @@ fn query_bge_semantic_hits(
         .collect()
 }
 
+fn resolve_vectors_fw_dir(state_dir: &Path) -> std::path::PathBuf {
+    if state_dir
+        .join(crate::rag_vector_provider::VECTORS_SUBDIR)
+        .is_dir()
+    {
+        return state_dir.to_path_buf();
+    }
+    if let Some(fw) = default_home_dir()
+        .map(|h| h.join(".fleet-watch"))
+        .filter(|d| d.join(crate::rag_vector_provider::VECTORS_SUBDIR).is_dir())
+    {
+        return fw;
+    }
+    state_dir.to_path_buf()
+}
+
+fn fuse_stage_rrf(
+    lexical: Vec<crate::dynamic_rag::RagHitItem>,
+    secondary: Vec<crate::dynamic_rag::RagHitItem>,
+    limit: usize,
+) -> Vec<crate::dynamic_rag::RagHitItem> {
+    let to_raw = |h: crate::dynamic_rag::RagHitItem| crate::live_routes::RawRagProbeHit {
+        path: h.path_or_id,
+        symbol: String::new(),
+        snippet: h.snippet,
+        source: h.source,
+        kind: h.kind,
+        lines: 1,
+        score: Some(h.score),
+        tokens_est: 1,
+        file_tokens_est: None,
+    };
+    let lex_raw: Vec<_> = lexical.into_iter().map(to_raw).collect();
+    let sec_raw: Vec<_> = secondary.into_iter().map(to_raw).collect();
+    crate::rag_bge_embedder::fuse_hybrid_rrf(lex_raw, sec_raw, limit)
+        .into_iter()
+        .map(|h| crate::dynamic_rag::RagHitItem {
+            source: h.source,
+            path_or_id: h.path,
+            kind: h.kind,
+            score: h.score.unwrap_or(0.0),
+            snippet: h.snippet,
+        })
+        .collect()
+}
+
 /// Apply active `ExternalHttp`, `BinaryCompact1Bit`, or `HybridBgeSmall` retrieval in `DynamicRagStage`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_retrieve_engine(
@@ -167,15 +213,34 @@ pub(crate) fn stage_retrieve_engine(
         snippet: if metadata_only { String::new() } else { h.snippet },
     };
     match cfg.engine {
-        RagEngineType::ExternalHttp => match crate::rag_external_http::query_external_rag(
-            cfg, query, project, max_hits, None,
-        ) {
-            Ok(hits) => RagRetrievalOutcome::Hits(
-                hits.into_iter().map(|h| to_hit(h, true)).collect(),
-            ),
-            Err(crate::rag_external_http::ExternalRagError::Timeout) => RagRetrievalOutcome::Timeout,
-            Err(_) => RagRetrievalOutcome::Unavailable,
-        },
+        RagEngineType::ExternalHttp => {
+            let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
+                state_dir,
+                cfg.bge_model_dir.as_deref(),
+            );
+            let query_vec = crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir)
+                .as_ready_arc()
+                .and_then(|emb| {
+                    emb.embed(query, std::time::Duration::from_millis(500))
+                        .ok()
+                        .map(|e| e.vector)
+                });
+            match crate::rag_external_http::query_external_rag(
+                cfg,
+                query,
+                project,
+                max_hits,
+                query_vec.as_deref(),
+            ) {
+                Ok(hits) => RagRetrievalOutcome::Hits(
+                    hits.into_iter().map(|h| to_hit(h, true)).collect(),
+                ),
+                Err(crate::rag_external_http::ExternalRagError::Timeout) => {
+                    RagRetrievalOutcome::Timeout
+                }
+                Err(_) => RagRetrievalOutcome::Unavailable,
+            }
+        }
         RagEngineType::BinaryCompact1Bit => {
             let bstore = crate::rag_binary_compact::BinaryCompactStore::for_state_dir(state_dir);
             let Ok(bhits) = bstore.search_text(query, project, max_hits) else {
@@ -186,9 +251,8 @@ pub(crate) fn stage_retrieve_engine(
             }
             let mapped: Vec<RagHitItem> = bhits.into_iter().map(|h| to_hit(h, false)).collect();
             match existing {
-                RagRetrievalOutcome::Hits(mut lex) => {
-                    lex.extend(mapped);
-                    RagRetrievalOutcome::Hits(lex)
+                RagRetrievalOutcome::Hits(lex) => {
+                    RagRetrievalOutcome::Hits(fuse_stage_rrf(lex, mapped, max_hits))
                 }
                 _ => RagRetrievalOutcome::Hits(mapped),
             }
@@ -203,9 +267,12 @@ pub(crate) fn stage_retrieve_engine(
             else {
                 return existing;
             };
+            let vectors_dir = resolve_vectors_fw_dir(state_dir);
             let Some(provider) =
                 crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
-                    state_dir, embedder, symbols_db,
+                    &vectors_dir,
+                    embedder,
+                    symbols_db,
                 )
             else {
                 return existing;
@@ -218,9 +285,8 @@ pub(crate) fn stage_retrieve_engine(
                 return existing;
             }
             match existing {
-                RagRetrievalOutcome::Hits(mut lex) => {
-                    lex.extend(vhits);
-                    RagRetrievalOutcome::Hits(lex)
+                RagRetrievalOutcome::Hits(lex) => {
+                    RagRetrievalOutcome::Hits(fuse_stage_rrf(lex, vhits, max_hits))
                 }
                 _ => RagRetrievalOutcome::Hits(vhits),
             }
@@ -497,5 +563,43 @@ pub(crate) fn respond_document(
         Ok(Some(result)) => json_response(200, &result),
         Ok(None) => error(404, "document_not_found"),
         Err(_) => error(503, "rag_query_unavailable"),
+    }
+}
+
+#[cfg(test)]
+mod stage_rrf_tests {
+    use super::*;
+    use crate::dynamic_rag::RagHitItem;
+
+    fn item(source: &str, path: &str, score: f64) -> RagHitItem {
+        RagHitItem {
+            source: source.into(),
+            path_or_id: path.into(),
+            kind: "function".into(),
+            score,
+            snippet: format!("snippet for {path}"),
+        }
+    }
+
+    #[test]
+    fn stage_rrf_ranks_shared_and_top_binary_hits_into_full_lexical_window() {
+        let lexical = vec![
+            item("orbis", "src/lex1.rs", 10.0),
+            item("orbis", "src/shared.rs", 8.0),
+            item("orbis", "src/lex3.rs", 7.0),
+        ];
+        let binary = vec![
+            item("orbis", "src/shared.rs", 0.99),
+            item("orbis", "src/bin_top.rs", 0.95),
+        ];
+        // Even with max_hits == 3 (already filled by lexical), RRF promotes `shared.rs` to #1
+        // and ranks top binary hits ahead of lower-ranked lexical-only hits.
+        let fused = fuse_stage_rrf(lexical, binary, 3);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[0].path_or_id, "src/shared.rs");
+        assert!(
+            fused.iter().any(|h| h.path_or_id == "src/bin_top.rs"),
+            "top binary hit must not be crowded out by tail append: {fused:?}"
+        );
     }
 }
