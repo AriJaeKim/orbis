@@ -46,7 +46,8 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         // Reads, settings, and requests that end or feed running work.
         Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
         | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks
-        | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster
+        | Resource::Skills | Resource::UiTheme | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
+        | Resource::RagTelemetry | Resource::TeamRoster
         | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud | Resource::Health
         | Resource::Capabilities | Resource::WakeStatus | Resource::WakeDelivery | Resource::Status
         | Resource::Pacing | Resource::Providers | Resource::DashboardSnapshot | Resource::Ready

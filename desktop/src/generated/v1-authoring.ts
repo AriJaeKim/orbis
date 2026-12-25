@@ -32,6 +32,10 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("GET", V1_ROUTES.getFeatureRequests); },
     async postFeatureRequests<T>(request: Request<"POST", typeof V1_ROUTES.postFeatureRequests, T>) {
       return request("POST", V1_ROUTES.postFeatureRequests); },
+    async getHarnesses<T>(request: Request<"GET", typeof V1_ROUTES.getHarnesses, T>) {
+      return request("GET", V1_ROUTES.getHarnesses); },
+    async postHarnesses<T>(request: Request<"POST", typeof V1_ROUTES.postHarnesses, T>) {
+      return request("POST", V1_ROUTES.postHarnesses); },
     async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
       return request("GET", V1_ROUTES.getMemoryFiles); },
     async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
@@ -56,9 +60,21 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("POST", V1_ROUTES.postPromptSteer); },
     async getPromptTrace<T>(request: Request<"GET", typeof V1_ROUTES.getPromptTrace, T>) {
       return request("GET", V1_ROUTES.getPromptTrace); },
+    async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
+      return request("GET", V1_ROUTES.getReady); },
     async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
       return request("GET", V1_ROUTES.getSkills); },
     async putSkills<T>(request: Request<"PUT", typeof V1_ROUTES.putSkills, T>) {
       return request("PUT", V1_ROUTES.putSkills); },
+    async deleteTraces<T>(request: Request<"DELETE", typeof V1_ROUTES.deleteTraces, T>) {
+      return request("DELETE", V1_ROUTES.deleteTraces); },
+    async getTraces<T>(request: Request<"GET", typeof V1_ROUTES.getTraces, T>) {
+      return request("GET", V1_ROUTES.getTraces); },
+    async getTracesPolicy<T>(request: Request<"GET", typeof V1_ROUTES.getTracesPolicy, T>) {
+      return request("GET", V1_ROUTES.getTracesPolicy); },
+    async putTracesPolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putTracesPolicy, T>) {
+      return request("PUT", V1_ROUTES.putTracesPolicy); },
+    async getTracesId<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", bind(V1_ROUTES.getTracesId, id)); },
   };
 }

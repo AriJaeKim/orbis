@@ -37,9 +37,9 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs (1146)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 26 | `lib.rs (354)`, `thread_api.rs (749)`, `work.rs (705)`, `operations.rs (582)` |
+| fw-contract | `lib fw_contract` | 27 | `lib.rs (360)`, `thread_api.rs (749)`, `work.rs (705)`, `operations.rs (582)` |
 | fw-core | `lib fw_core` | 111 | `lib.rs (76)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1143 | `lib.rs (190)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1150 | `lib.rs (191)`, `main.rs (534)`, `rag_sqlite.rs (2932)`, `dispatch_eval.rs (2743)`, `export_import_routes.rs (2704)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 68 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -60,7 +60,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**68 API families / 283 paths / 368 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**69 API families / 286 paths / 373 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -112,6 +112,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/(root) | `/v1/threads` | GET, POST |
 | /v1/(root) | `/v1/toggles` | GET, PATCH, POST |
 | /v1/(root) | `/v1/token-economics` | GET |
+| /v1/(root) | `/v1/traces` | DELETE, GET |
 | /v1/(root) | `/v1/transcribe` | POST |
 | /v1/(root) | `/v1/verify` | POST |
 | /v1/(root) | `/v1/worktrees` | GET, POST |
@@ -327,6 +328,8 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/token-efficiency | `/v1/token-efficiency/apply` | POST |
 | /v1/token-efficiency | `/v1/token-efficiency/rollback` | POST |
 | /v1/token-efficiency | `/v1/token-efficiency/status` | GET |
+| /v1/traces | `/v1/traces/policy` | GET, PUT |
+| /v1/traces | `/v1/traces/{id}` | GET |
 | /v1/turns | `/v1/turns/events` | GET |
 | /v1/turns | `/v1/turns/settlement` | GET |
 | /v1/ui | `/v1/ui/theme` | GET, PATCH |
@@ -648,7 +651,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (100 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (101 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -747,6 +750,7 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (100
 | `<fw>/agent-rules.lock` | external | LockOrLog | `agent_rules` |
 | `<fw>/x-watch-config.json` | external | ExternalJson | `x_watch` |
 | `<fw>/x-watch-config.json.lock` | external | LockOrLog | `x_watch` |
+| `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `media/*.png` | state_dir | StagedMedia | `storage::local_paths` |
 | `<fw>/backlog-queue.json` | external | ExternalJson | `backlog::queue` |
 | `<spill-dir>/<session>/*.txt` | external | ExternalText | `fw_hooks::output_spill` |

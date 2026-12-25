@@ -8,6 +8,9 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::RuntimeRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
+        Resource::Traces => matches!(method, "GET" | "HEAD" | "DELETE"),
+        Resource::Trace(_) => matches!(method, "GET" | "HEAD"),
+        Resource::TracePolicy => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
         Resource::HooksHealth | Resource::EfficiencyStatus => matches!(method, "GET" | "HEAD"),
         Resource::HooksRepair

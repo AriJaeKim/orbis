@@ -37,12 +37,19 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     {
         return Some(Resource::RuntimeRequestConsume(id));
     }
+    if let Some(id) = path.strip_prefix("/v1/traces/") {
+        if id == "policy" {
+            return Some(Resource::TracePolicy);
+        }
+        return Some(Resource::Trace(id));
+    }
     match path {
         crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
         crate::approval_inbox::RUNTIME_REQUESTS_PATH => Some(Resource::RuntimeRequests),
         "/v1/skills" => Some(Resource::Skills),
         "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
         crate::ui_theme::UI_THEME_PATH => Some(Resource::UiTheme),
+        "/v1/traces" => Some(Resource::Traces),
         "/v1/rag/telemetry" => Some(Resource::RagTelemetry),
         "/v1/team/roster" => Some(Resource::TeamRoster),
         "/v1/team/invite" => Some(Resource::TeamInvite),

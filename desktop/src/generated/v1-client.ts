@@ -223,6 +223,11 @@ export const V1_ROUTES = Object.freeze({
   postTokenEfficiencyApply: "/v1/token-efficiency/apply",
   postTokenEfficiencyRollback: "/v1/token-efficiency/rollback",
   getTokenEfficiencyStatus: "/v1/token-efficiency/status",
+  deleteTraces: "/v1/traces",
+  getTraces: "/v1/traces",
+  getTracesPolicy: "/v1/traces/policy",
+  putTracesPolicy: "/v1/traces/policy",
+  getTracesId: "/v1/traces/{id}",
   postTranscribe: "/v1/transcribe",
   getTurnsEvents: "/v1/turns/events",
   getTurnsSettlement: "/v1/turns/settlement",
@@ -322,10 +327,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getGlassesHud); },
   async getGrants<T>(request: Request<"GET", typeof V1_ROUTES.getGrants, T>) {
     return request("GET", V1_ROUTES.getGrants); },
-  async getHarnesses<T>(request: Request<"GET", typeof V1_ROUTES.getHarnesses, T>) {
-    return request("GET", V1_ROUTES.getHarnesses); },
-  async postHarnesses<T>(request: Request<"POST", typeof V1_ROUTES.postHarnesses, T>) {
-    return request("POST", V1_ROUTES.postHarnesses); },
   async getHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHealth, T>) {
     return request("GET", V1_ROUTES.getHealth); },
   async postHookModulesToggle<T>(request: Request<"POST", typeof V1_ROUTES.postHookModulesToggle, T>) {
@@ -438,8 +439,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getRagThreadsSearch); },
   async postRagThreadsSearch<T>(request: Request<"POST", typeof V1_ROUTES.postRagThreadsSearch, T>) {
     return request("POST", V1_ROUTES.postRagThreadsSearch); },
-  async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
-    return request("GET", V1_ROUTES.getReady); },
   async getRuntimeRequests<T>(request: Request<"GET", typeof V1_ROUTES.getRuntimeRequests, T>) {
     return request("GET", V1_ROUTES.getRuntimeRequests); },
   async postRuntimeRequests<T>(request: Request<"POST", typeof V1_ROUTES.postRuntimeRequests, T>) {

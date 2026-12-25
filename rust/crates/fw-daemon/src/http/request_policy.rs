@@ -8,6 +8,9 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::RuntimeRequests => "GET, HEAD, POST",
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
         Resource::UiTheme => "GET, HEAD, PATCH",
+        Resource::Traces => "GET, HEAD, DELETE",
+        Resource::Trace(_) => "GET, HEAD",
+        Resource::TracePolicy => "GET, HEAD, PUT",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
         Resource::HooksHealth | Resource::EfficiencyStatus => ALLOW,
         Resource::HooksRepair
@@ -239,6 +242,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
         Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
         Resource::UiTheme => crate::ui_theme::MAX_BODY_BYTES,
+        Resource::TracePolicy => trace_history_routes::MAX_POLICY_BODY_BYTES,
         Resource::Peers => MAX_BODY_BYTES,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,

@@ -78,6 +78,7 @@ mod session_helpers;
 mod session_routes;
 mod settings_io;
 mod stream_io;
+mod trace_history_routes;
 mod verify_routes;
 pub use bearer::*;
 pub(crate) use bodies::*;

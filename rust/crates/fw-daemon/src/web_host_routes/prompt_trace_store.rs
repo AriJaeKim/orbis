@@ -5,6 +5,7 @@ use super::prompt_execution_response::tool_calls;
 use crate::threads::ToolCallRecord;
 
 mod accounting;
+mod history;
 mod marks;
 pub(super) use accounting::{CompletedPrompt, SentPrompt};
 pub(super) use marks::TurnMarks;
@@ -66,6 +67,7 @@ pub(super) struct PromptTraceInner {
 pub struct PromptTraceStore {
     inner: Mutex<PromptTraceInner>,
     changed: Condvar,
+    history: history::HistoryLink,
 }
 
 impl PromptTraceStore {
@@ -135,13 +137,22 @@ impl PromptTraceStore {
             entry.events.pop_front();
             entry.base_seq = entry.base_seq.saturating_add(1);
         }
+        let persisted = self.history.wants(&event).then(|| event.clone());
         entry.events.push_back(event);
         entry.updated_seq = seq;
-        if is_terminal && !entry.defer_terminal {
+        let ended = is_terminal && !entry.defer_terminal;
+        if ended {
             entry.done = true;
         }
         drop(inner);
+        // Wake readers first; the disk write happens outside the buffer lock.
         self.changed.notify_all();
+        if let Some(event) = persisted {
+            self.history.persist(prompt_id, &event);
+        }
+        if ended {
+            self.bind_thread(prompt_id, None);
+        }
     }
 
     /// The newest tool calls of a prompt, however many events followed them.

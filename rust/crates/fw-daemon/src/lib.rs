@@ -157,6 +157,7 @@ pub mod thread_rag;
 mod thread_rank;
 pub mod golden;
 pub mod threads;
+pub mod trace_history;
 pub mod tree_index;
 mod token_economics;
 mod resource_telemetry;

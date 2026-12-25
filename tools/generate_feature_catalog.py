@@ -56,6 +56,7 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Thread mailbox": "messages", "Shared skills": "skills",
         "Slot refill & elastic pools": "slot-refill", "Turn events": "turns",
         "MCP servers": "mcp", "Experiments": "experiments",
+        "Trace & subagent history": "traces",
     },
     ECONOMICS: {
         "Provider token efficiency": "token-efficiency",

@@ -175,6 +175,8 @@ class StoreRegistry(unittest.TestCase):
             ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_history", "t3-history-*.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_images", "t3-images-*.bin", "StagedMedia", "http::thread_ownership"),
+            # Created by the first recorded tool call or subagent trace only.
+            ("trace_history", "trace-history.sqlite3", "CanonicalSqlite", "trace_history::store"),
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),

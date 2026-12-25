@@ -136,6 +136,8 @@ impl ThreadStore {
         };
         self.initialize_log(&record)?;
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -521,6 +523,8 @@ impl ThreadStore {
             self.initialize_log(&record)?;
         }
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -583,6 +587,8 @@ impl ThreadStore {
         };
         self.initialize_log(&record)?;
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -732,6 +738,10 @@ impl ThreadStore {
         if crate::storage::regular_exists_no_follow(&deleting)? {
             self.forget_log(id);
             self.remove_native_bookmarks(id)?;
+            // Before the marker goes, so a failed cleanup is retried.
+            crate::trace_history::TraceHistory::shared(self.state_dir())
+                .delete_thread(id)
+                .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
             for path in [
                 self.messages_path(id),
                 self.clear_events_path(id)?,
