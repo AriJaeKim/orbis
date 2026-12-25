@@ -4,7 +4,9 @@ use super::{is_dash, is_double, is_quote, keyword, native, Numbers, Read, Reader
 use super::{NESTING, UNKNOWN};
 use crate::guards::git_names::{adds_git, is_git, names_git};
 use crate::guards::protected_branches::{shell_command, skip_options};
-use fw_core::threat_patterns::shell_args::{is_posix_shell, is_powershell};
+use fw_core::threat_patterns::shell_args::{
+    is_posix_shell, is_powershell, powershell_args, shell_args, PowerShellSource, ShellSource,
+};
 
 /// Stands for what only running a `$(...)` in quotes would tell. That is one argument, while a
 /// lone `UNKNOWN` may be several.
@@ -33,10 +35,49 @@ pub(super) enum Runner {
     Launch,
 }
 
+/// Splits a member chain on `.` and `::` outside braced PowerShell variable names `${...}`,
+/// respecting `` ` `` escapes inside `${...}` just as `Reader::braces` does.
+fn member_segments(name: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut chars = name.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '$' if chars.peek().is_some_and(|&(_, next)| next == '{') => {
+                chars.next();
+                while let Some((_, inner)) = chars.next() {
+                    match inner {
+                        '`' => {
+                            chars.next();
+                        }
+                        '}' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '.' => {
+                parts.push(&name[start..i]);
+                start = i + 1;
+            }
+            ':' if chars.peek().is_some_and(|&(_, next)| next == ':') => {
+                chars.next();
+                parts.push(&name[start..i]);
+                start = i + 2;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&name[start..]);
+    parts
+}
+
 /// What the last member in `name` does. An `Invoke` after it calls it, too.
 pub(super) fn runner(name: &str) -> Option<Runner> {
-    let mut names = name.rsplit('.').flat_map(|part| part.rsplit("::"));
-    let name = names.find(|name| !name.eq_ignore_ascii_case("invoke"))?;
+    let segments = member_segments(name);
+    let name = segments
+        .into_iter()
+        .rev()
+        .find(|name| !name.eq_ignore_ascii_case("invoke"))?;
     match &*name.to_ascii_lowercase() {
         "create" | "newscriptblock" | "invokescript" | "addscript" | "createpipeline" => {
             Some(Runner::Script)
@@ -250,7 +291,7 @@ impl Reader<'_> {
             }
             _ if is_powershell(program) || is_posix_shell(program) || program == "cmd" => {
                 // These run what a pipe gives them.
-                if args.last().is_none_or(|arg| arg == "-" || arg == "-s") {
+                if reads_input(program, args) {
                     self.run_piped(program);
                 } else if shell_command(program, args)
                     .is_ok_and(|text| text.trim_start().starts_with(UNKNOWN))
@@ -299,14 +340,19 @@ impl Reader<'_> {
         } else {
             program
         };
-        let text = self.text_at(self.from, &['|']);
-        match text.filter(|text| !text.contains(UNKNOWN)) {
-            Some(text) if !text.contains(['$', '`', '\0']) => {
-                let words = [shell, option, &text].map(str::to_owned);
-                native::write(&words, self.out);
+        let text = self
+            .text_at(self.from, &['|'])
+            .filter(|text| !text.contains(UNKNOWN));
+        if let Some(text) = text.as_deref().filter(|text| !text.contains('\0')) {
+            let words = [shell, option, text].map(str::to_owned);
+            native::write(&words, self.out);
+        }
+        if !text.is_some_and(|text| !text.contains(['$', '`', '\0'])) {
+            if self.may_act() {
+                self.numbers.asks.set(true);
+            } else {
+                self.numbers.broken.set(true);
             }
-            None if self.may_act() => self.numbers.asks.set(true),
-            _ => self.numbers.broken.set(true),
         }
     }
 
@@ -321,5 +367,25 @@ impl Reader<'_> {
             let words = ["powershell", "-command", text].map(str::to_owned);
             native::write(&words, self.out);
         }
+    }
+}
+
+/// Whether `program` with `args` reads commands from stdin.
+fn reads_input(program: &str, args: &[String]) -> bool {
+    if args.last().is_none_or(|arg| arg == "-" || arg == "-s") {
+        return true;
+    }
+    if is_powershell(program) {
+        let parsed = powershell_args(program, args);
+        parsed.source == PowerShellSource::Input || parsed.later == Some(PowerShellSource::Input)
+    } else if is_posix_shell(program) {
+        shell_args(program, args).source == ShellSource::Input
+    } else {
+        // `cmd` reads stdin unless a `/c`, `/k`, or `/r` switch runs a command.
+        !args.iter().any(|arg| {
+            arg.split('/')
+                .skip(1)
+                .any(|switch| switch.starts_with(['c', 'C', 'k', 'K', 'r', 'R']))
+        })
     }
 }
