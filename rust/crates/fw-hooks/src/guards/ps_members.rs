@@ -26,7 +26,8 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
             r"(?i)script`?block|powershell|process|runspace|wscript|shell\.application",
             r"|invoke|progid|new-object|executioncontext|setenvironmentvariable",
             r"|type\s*\]|gettype|getmethod|getmember|findmembers|getconstructor",
-            r"|getruntimemethod|activator|createinstance|::\W*(?:create|start)"
+            r"|getruntimemethod|activator|createinstance|::\W*(?:create|start)",
+            r#"|[\w)\]}'"]\s*(?:\.|::)\s*[\($"'\x{2018}-\x{201e}]"#
         ))
         .unwrap()
     });

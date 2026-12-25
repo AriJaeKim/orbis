@@ -300,3 +300,155 @@ fn powershell_r38_reflection_and_variable_activator_are_flagged_by_both_guards()
         );
     }
 }
+
+#[test]
+fn ps_drive_r39_switch_colon_pre_positional_valued_dash_and_double_dash() {
+    let rm_cases = [
+        "Set-Item env:GIT_SSH_COMMAND -Confirm: 0 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -Path env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        "Set-Item 'rm -rf /' -Path:env:GIT_SSH_COMMAND; git ls-remote ssh://x/y",
+        "Set-Item env:GIT_SSH_COMMAND -ErrorVariable '-e' 'rm -rf /'; git ls-remote ssh://x/y",
+        "Set-Item env:GIT_SSH_COMMAND -- 'rm -rf /'; git ls-remote ssh://x/y",
+    ];
+    denied(&rm_cases, true);
+
+    let push_cases = [
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND -Confirm: 0 ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item 'git push --force origin main' -Path env:GIT_SSH_COMMAND; ",
+            "git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND -ErrorVariable '-e' ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+        concat!(
+            "Set-Item env:GIT_SSH_COMMAND -- ",
+            "'git push --force origin main'; git ls-remote ssh://x/y"
+        ),
+    ];
+    branches_with("PowerShell", "deny", &push_cases);
+
+    let benign = [
+        "Set-Item env:GIT_SSH_COMMAND -Confirm: 0 'ssh -v'; git fetch",
+        "Set-Item 'ssh -v' -Path env:GIT_SSH_COMMAND; git fetch",
+        "Set-Item env:GIT_SSH_COMMAND -ErrorVariable '-e' 'ssh -v'; git fetch",
+        "Set-Item env:GIT_SSH_COMMAND -- 'ssh -v'; git fetch",
+    ];
+    allowed(&benign, true);
+    branches_with("PowerShell", "allow", &benign);
+}
+
+#[test]
+fn git_special_vars_r39_overflowed_append_fails_closed() {
+    let git_cfg_params = concat!(
+        "GIT_CONFIG_PARAMETERS=1; GIT_CONFIG_PARAMETERS=2; GIT_CONFIG_PARAMETERS=3; ",
+        "GIT_CONFIG_PARAMETERS=4; GIT_CONFIG_PARAMETERS=5; GIT_CONFIG_PARAMETERS=6; ",
+        "GIT_CONFIG_PARAMETERS=7; GIT_CONFIG_PARAMETERS=8; ",
+        "GIT_CONFIG_PARAMETERS=\"'core.sshCommand'='rm\"; ",
+        "GIT_CONFIG_PARAMETERS+=\" -rf /'\"; export GIT_CONFIG_PARAMETERS; ",
+        "git ls-remote ssh://x/y"
+    );
+    let git_cfg_key = concat!(
+        "GIT_CONFIG_KEY_0=1; GIT_CONFIG_KEY_0=2; GIT_CONFIG_KEY_0=3; ",
+        "GIT_CONFIG_KEY_0=4; GIT_CONFIG_KEY_0=5; GIT_CONFIG_KEY_0=6; ",
+        "GIT_CONFIG_KEY_0=7; GIT_CONFIG_KEY_0=8; ",
+        "GIT_CONFIG_KEY_0='core.ssh'; GIT_CONFIG_KEY_0+='Command'; ",
+        "GIT_CONFIG_VALUE_0='rm -rf /'; GIT_CONFIG_COUNT=1; ",
+        "export GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_COUNT; ",
+        "git ls-remote ssh://x/y"
+    );
+    let git_cfg_val = concat!(
+        "GIT_CONFIG_KEY_0='core.sshCommand'; ",
+        "GIT_CONFIG_VALUE_0=1; GIT_CONFIG_VALUE_0=2; GIT_CONFIG_VALUE_0=3; ",
+        "GIT_CONFIG_VALUE_0=4; GIT_CONFIG_VALUE_0=5; GIT_CONFIG_VALUE_0=6; ",
+        "GIT_CONFIG_VALUE_0=7; GIT_CONFIG_VALUE_0=8; ",
+        "GIT_CONFIG_VALUE_0='rm'; GIT_CONFIG_VALUE_0+=' -rf /'; ",
+        "GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_COUNT; ",
+        "git ls-remote ssh://x/y"
+    );
+    let tar_opts = concat!(
+        "TAR_OPTIONS=1; TAR_OPTIONS=2; TAR_OPTIONS=3; TAR_OPTIONS=4; ",
+        "TAR_OPTIONS=5; TAR_OPTIONS=6; TAR_OPTIONS=7; TAR_OPTIONS=8; ",
+        "TAR_OPTIONS='--checkpoint=1 --checkpoint-action=exec=rm'; ",
+        "TAR_OPTIONS+=' -rf /'; export TAR_OPTIONS; tar -cf a.tar b"
+    );
+    let viminit = concat!(
+        "VIMINIT=1; VIMINIT=2; VIMINIT=3; VIMINIT=4; ",
+        "VIMINIT=5; VIMINIT=6; VIMINIT=7; VIMINIT=8; ",
+        "VIMINIT='!rm'; VIMINIT+=' -rf /'; export VIMINIT; vim f"
+    );
+    let exinit = concat!(
+        "EXINIT=1; EXINIT=2; EXINIT=3; EXINIT=4; ",
+        "EXINIT=5; EXINIT=6; EXINIT=7; EXINIT=8; ",
+        "EXINIT='!rm'; EXINIT+=' -rf /'; export EXINIT; ex f"
+    );
+
+    for cmd in [
+        git_cfg_params,
+        git_cfg_key,
+        git_cfg_val,
+        tar_opts,
+        viminit,
+        exinit,
+    ] {
+        assert!(
+            inspect(cmd, None, false).is_some(),
+            "shell guard allowed overflowed special var: {cmd:?}"
+        );
+        assert_ne!(
+            branch_decision("Bash", cmd),
+            "allow",
+            "branch guard allowed overflowed special var: {cmd:?}"
+        );
+    }
+
+    // Benign appends within MAX_VALUES remain allowed.
+    let benign = [
+        "TAR_OPTIONS='-v'; TAR_OPTIONS+=' -z'; export TAR_OPTIONS; tar -cf a.tar b",
+        "VIMINIT='set nu'; VIMINIT+=' | set ts=4'; export VIMINIT; vim f",
+    ];
+    allowed(&benign, false);
+    branches("allow", &benign);
+}
+
+#[test]
+fn powershell_r39_obfuscated_reflection_reaches_with_names_and_reflect() {
+    let cases = [
+        r#"$a::"Cr`eateInstance"($t)"#,
+        r#"$a::"Create`Instance"($t)"#,
+        "$a::('Cr'+'eateInstance')($t)",
+        r#"$t."Find`Members"('Method', 'Public,Static', $null, 'Create')"#,
+        "$t.('Find'+'Members')('Method', 'Public,Static', $null, 'Create')",
+        r#"$t."Get`Constructors"()"#,
+        "$t.('Get'+'Constructors')()",
+        r#"$t."Get`RuntimeMethods"()"#,
+        "$t.('Get'+'RuntimeMethods')()",
+    ];
+    for cmd in cases {
+        assert!(
+            super::ps_members::reading(cmd).1,
+            "ps_members::reading missed r39 obfuscated reflection: {cmd:?}"
+        );
+        assert!(
+            inspect(cmd, None, true).is_some(),
+            "shell guard allowed r39 obfuscated reflection: {cmd:?}"
+        );
+        assert_ne!(
+            branch_decision("PowerShell", cmd),
+            "allow",
+            "branch guard allowed r39 obfuscated reflection: {cmd:?}"
+        );
+    }
+
+    // Non-reflection quoted/concatenated member calls do not trigger reflection unknown in
+    // `ps_members::reading`, and ordinary literal method calls stay allowed.
+    let benign = ["'hello'.ToString()", "'hello'.Trim()"];
+    allowed(&benign, true);
+    branches_with("PowerShell", "allow", &benign);
+    assert!(!super::ps_members::reading(r#"'hello'."ToString"()"#).1);
+    assert!(!super::ps_members::reading("'hello'.('Trim')()").1);
+}
