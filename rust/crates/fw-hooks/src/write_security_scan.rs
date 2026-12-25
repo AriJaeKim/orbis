@@ -153,9 +153,15 @@ fn shown_path(path: &str) -> String {
         .collect()
 }
 
+pub(crate) fn require_bloom_enabled(env_get: &impl Fn(&str) -> Option<String>) -> bool {
+    rules::require_bloom_enabled(env_get)
+}
+
 pub(crate) fn not_scanned(reason: &str, on_error: &str) -> String {
     let message = format!("Write security scan: not scanned ({reason}). Review this write by hand.");
-    if on_error == "ask" {
+    if on_error == "deny" {
+        envelope(MODULE_NAME, "deny", rules::PRIVACY_BLOOM_RULE.id, &message)
+    } else if on_error == "ask" {
         envelope(MODULE_NAME, "ask", "not_scanned", &message)
     } else {
         advisory("PreToolUse", &message)
@@ -168,13 +174,40 @@ pub(crate) fn evaluate(
     event: &Value,
     cfg: &Config,
 ) -> Checked<String> {
+    evaluate_with_env(tool, input, event, cfg, &|k| std::env::var(k).ok())
+}
+
+pub(super) fn evaluate_with_env(
+    tool: &str,
+    input: &Value,
+    event: &Value,
+    cfg: &Config,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Checked<String> {
     let on_error = cfg.opts["on_error"].as_str().unwrap_or("allow");
+    let require_bloom = rules::require_bloom_enabled(env_get);
     let targets = match content::extract(tool, input) {
         Extracted::NotAWrite => return Ok(ALLOW.to_owned()),
+        Extracted::Unknown if require_bloom => {
+            return Ok(envelope(
+                MODULE_NAME,
+                "deny",
+                rules::PRIVACY_BLOOM_RULE.id,
+                "Write security scan blocked: unrecognized write format cannot be verified under FW_PRIVACY_REQUIRE_BLOOM.",
+            ));
+        }
         Extracted::Unknown => return Ok(not_scanned("unrecognized write format", on_error)),
         Extracted::Targets(targets) => targets,
     };
     if targets.iter().map(|t| t.text.len()).sum::<usize>() > MAX_SCAN_BYTES {
+        if require_bloom {
+            return Ok(envelope(
+                MODULE_NAME,
+                "deny",
+                rules::PRIVACY_BLOOM_RULE.id,
+                "Write security scan blocked: text exceeds 256 KiB scan limit under FW_PRIVACY_REQUIRE_BLOOM.",
+            ));
+        }
         return Ok(not_scanned("the text is over 256 KiB", on_error));
     }
     let cwd = event["cwd"].as_str();
@@ -182,8 +215,25 @@ pub(crate) fn evaluate(
     let mut left = MAX_REPORTED_FINDINGS;
     let mut first_rule = None;
     let mut truncated = false;
+    let mut bloom_error = false;
+    let mut bloom_hit = false;
     for target in &targets {
-        for mut finding in scan(target, cwd, &cfg.waivers.entries)? {
+        let mut findings = scan(target, cwd, &cfg.waivers.entries)?;
+        match rules::scan_target_privacy_bloom_with_env(&target.path, &target.text, cwd, env_get) {
+            Ok(mut bloom_hits) if !bloom_hits.is_empty() => {
+                bloom_hit = true;
+                let more = bloom_hits.len() > MAX_LINES_PER_RULE;
+                bloom_hits.truncate(MAX_LINES_PER_RULE);
+                findings.push(Finding {
+                    rule: &rules::PRIVACY_BLOOM_RULE,
+                    lines: bloom_hits,
+                    more,
+                });
+            }
+            Ok(_) => {}
+            Err(_) => bloom_error = true,
+        }
+        for mut finding in findings {
             if left == 0 {
                 truncated = true;
                 break;
@@ -203,8 +253,16 @@ pub(crate) fn evaluate(
             ));
         }
     }
-    let Some(first_rule) = first_rule else {
-        return Ok(ALLOW.to_owned());
+    if bloom_error {
+        report.push(
+            "- keyed_privacy_bloom: keyed privacy Bloom filter failed closed (missing, empty, corrupt, or mismatched key/fixture)."
+                .to_owned(),
+        );
+    }
+    let first_rule = match first_rule {
+        Some(rule_id) => rule_id,
+        None if bloom_error || bloom_hit => rules::PRIVACY_BLOOM_RULE.id,
+        None => return Ok(ALLOW.to_owned()),
     };
     if truncated {
         report.push("- More findings were left out.".to_owned());
@@ -216,6 +274,9 @@ pub(crate) fn evaluate(
         "Write security scan found code to check. Fix it, or confirm that it is safe.\n{}",
         report.join("\n")
     );
+    if bloom_error || (require_bloom && bloom_hit) {
+        return Ok(envelope(MODULE_NAME, "deny", first_rule, &message));
+    }
     Ok(match cfg.opts["action"].as_str() {
         Some(action @ ("ask" | "deny")) => envelope(MODULE_NAME, action, first_rule, &message),
         _ => advisory("PreToolUse", &message),

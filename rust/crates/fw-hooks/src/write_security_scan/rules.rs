@@ -7,7 +7,13 @@
 
 //! Dangerous-code rules for the write security scan.
 use crate::guards::{Checked, Failure};
+use fw_core::privacy_bloom::{
+    normalize_rel_path, KeyedBloomFilter, PrivacyFilterKey, DEFAULT_FIXTURE_REL_PATH,
+    DEFAULT_KEY_REL_PATH, ENV_PRIVACY_BLOOM_FILE, ENV_PRIVACY_FILTER_KEY,
+    ENV_PRIVACY_FILTER_KEY_FILE, ENV_PRIVACY_REQUIRE_BLOOM,
+};
 use regex::Regex;
+use std::path::{Path, PathBuf};
 
 /// Longest argument list or line tail read after a match when a rule depends on its arguments.
 const MAX_CALL_BYTES: usize = 2048;
@@ -391,3 +397,162 @@ pub const RULES: [Rule; RULE_COUNT] = [
         ],
     },
 ];
+
+/// Static rule metadata for keyed-MAC Bloom privacy findings.
+///
+/// Kept outside `RULES` (`RULE_COUNT = 24`) so the 24 static SAST rules exposed by
+/// `/v1/hooks/write-scan` stay stable while `write_security_scan::scan()` runs this
+/// keyed-Bloom DLP check on every write target.
+pub(super) const PRIVACY_BLOOM_RULE: Rule = Rule {
+    id: "keyed_privacy_bloom",
+    advice: "Text matches a keyed local privacy filter entry. Remove private identifiers before writing.",
+    files: Files::Any,
+    checks: &[],
+};
+
+const MAX_FIXTURE_ANCESTOR_HOPS: usize = 8;
+
+pub(super) fn require_bloom_enabled(env_get: &impl Fn(&str) -> Option<String>) -> bool {
+    env_get(ENV_PRIVACY_REQUIRE_BLOOM).is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
+fn resolve_bloom_fixture_path(
+    cwd: Option<&str>,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> (Option<PathBuf>, bool, Option<PathBuf>) {
+    if let Some(raw) = env_get(ENV_PRIVACY_BLOOM_FILE) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let repo_root = derive_repo_root_from_fixture(&p);
+            return (Some(p), true, repo_root);
+        }
+    }
+    let mut cursor = cwd.map(Path::new);
+    for _ in 0..=MAX_FIXTURE_ANCESTOR_HOPS {
+        let Some(dir) = cursor else {
+            break;
+        };
+        let candidate = dir.join(DEFAULT_FIXTURE_REL_PATH);
+        if candidate.is_file() {
+            return (Some(candidate), false, Some(dir.to_path_buf()));
+        }
+        cursor = dir.parent();
+    }
+    (None, false, None)
+}
+
+fn derive_repo_root_from_fixture(fixture: &Path) -> Option<PathBuf> {
+    let norm = fixture.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with(DEFAULT_FIXTURE_REL_PATH)
+        .then(|| fixture.parent()?.parent()?.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
+fn load_key_with_env(
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<PrivacyFilterKey>, Failure> {
+    if let Some(raw) = env_get(ENV_PRIVACY_FILTER_KEY) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PrivacyFilterKey::parse(trimmed)
+                .map(Some)
+                .map_err(|_| Failure::Invalid);
+        }
+    }
+    if let Some(path_str) = env_get(ENV_PRIVACY_FILTER_KEY_FILE) {
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            return PrivacyFilterKey::from_file(Path::new(trimmed))
+                .map(Some)
+                .map_err(|_| Failure::Invalid);
+        }
+    }
+    let home = env_get("HOME")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env_get("USERPROFILE").filter(|v| !v.trim().is_empty()));
+    if let Some(home) = home {
+        let default_path = PathBuf::from(home).join(DEFAULT_KEY_REL_PATH);
+        if default_path.is_file() {
+            return PrivacyFilterKey::from_file(&default_path)
+                .map(Some)
+                .map_err(|_| Failure::Invalid);
+        }
+    }
+    Ok(None)
+}
+
+/// Relativize `target_path` against the repo root (or `cwd`) so per-file `allowlist_macs`
+/// match real `Write`/`Edit` tool calls carrying absolute paths.
+fn relativize_target_path(target_path: &str, cwd: Option<&str>, repo_root: Option<&Path>) -> String {
+    let target_norm = super::normalized_path(target_path, cwd);
+    let base_candidates = [
+        repo_root.and_then(|r| r.to_str()).and_then(|s| super::normalized_path(s, None)),
+        cwd.and_then(|s| super::normalized_path(s, None)),
+    ];
+    if let Some(abs_target) = target_norm.as_deref() {
+        let norm_target = abs_target.replace('\\', "/");
+        for base in base_candidates.into_iter().flatten() {
+            let norm_base = base.replace('\\', "/");
+            let trimmed_base = norm_base.trim_end_matches('/');
+            if cfg!(windows) {
+                let lt = norm_target.to_ascii_lowercase();
+                let lb = format!("{}/", trimmed_base.to_ascii_lowercase());
+                if lt.starts_with(&lb) {
+                    return normalize_rel_path(&norm_target[lb.len()..]);
+                }
+            } else {
+                let prefix = format!("{trimmed_base}/");
+                if let Some(rel) = norm_target.strip_prefix(&prefix) {
+                    return normalize_rel_path(rel);
+                }
+            }
+        }
+    }
+    normalize_rel_path(target_path)
+}
+
+/// Scan a write target against the configured keyed-MAC Bloom fixture.
+/// Fails closed when `FW_PRIVACY_REQUIRE_BLOOM=1`, when `FW_PRIVACY_BLOOM_FILE` is
+/// explicitly set and missing/invalid, or when a loaded key/fixture is corrupt or mismatched.
+/// Skips cleanly in unrelated repos (no fixture above `cwd`) when neither `FW_PRIVACY_REQUIRE_BLOOM`
+/// nor `FW_PRIVACY_BLOOM_FILE` is set.
+pub(super) fn scan_target_privacy_bloom_with_env(
+    path: &str,
+    text: &str,
+    cwd: Option<&str>,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Checked<Vec<usize>> {
+    let required = require_bloom_enabled(env_get);
+    let (fixture, explicit_fixture, repo_root) = resolve_bloom_fixture_path(cwd, env_get);
+
+    if explicit_fixture {
+        let Some(ref fixture_path) = fixture else {
+            return Err(Failure::Invalid);
+        };
+        if !fixture_path.is_file() {
+            return Err(Failure::Invalid);
+        }
+    }
+
+    let Some(fixture_path) = fixture else {
+        if required {
+            return Err(Failure::Invalid);
+        }
+        return Ok(Vec::new());
+    };
+    let Some(key) = load_key_with_env(env_get)? else {
+        if required {
+            return Err(Failure::Invalid);
+        }
+        return Ok(Vec::new());
+    };
+    let bloom = KeyedBloomFilter::from_file(&fixture_path).map_err(|_| Failure::Invalid)?;
+    bloom
+        .validate_for_key(&key, required)
+        .map_err(|_| Failure::Invalid)?;
+    let rel_path = relativize_target_path(path, cwd, repo_root.as_deref());
+    Ok(bloom.matching_lines(&key, text, Some(&rel_path)))
+}

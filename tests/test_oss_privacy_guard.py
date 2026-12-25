@@ -25,8 +25,18 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools import privacy_bloom_gen as _bloom_mod
+
 LOCAL_PATTERNS_ENV = "FW_PRIVACY_PATTERNS_FILE"
 DEFAULT_LOCAL_PATTERNS_PATH = ROOT / ".fleet-watch" / "local-privacy-patterns.json"
+DEFAULT_BLOOM_FIXTURE_PATH = ROOT / _bloom_mod.DEFAULT_FIXTURE_REL_PATH
+PRIVACY_KEY_ENV = _bloom_mod.ENV_PRIVACY_FILTER_KEY
+PRIVACY_KEY_FILE_ENV = _bloom_mod.ENV_PRIVACY_FILTER_KEY_FILE
+PRIVACY_BLOOM_FILE_ENV = _bloom_mod.ENV_PRIVACY_BLOOM_FILE
+PRIVACY_REQUIRE_BLOOM_ENV = _bloom_mod.ENV_PRIVACY_REQUIRE_BLOOM
+_UNSET = object()
 
 UUID = rb"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 PEM_KEY_HEADER = rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
@@ -312,6 +322,44 @@ def load_local_patterns(path=None, *, environ=None):
     return _parse_local_patterns_payload(raw, str(target))
 
 
+def load_bloom_scanner(bloom_path=None, *, environ=None):
+    """Load the keyed-MAC Bloom privacy scanner if a key is configured.
+
+    - Validates the committed fixture whenever it exists (or when explicitly required).
+    - When `ORBIS_PRIVACY_FILTER_KEY` / key file is present, returns `(filter, key_bytes)`.
+    - When key is absent and `FW_PRIVACY_REQUIRE_BLOOM=1`, fails closed with RuntimeError.
+    - When key is absent and not required (e.g. public fork PRs), returns None cleanly.
+    """
+    env = os.environ if environ is None else environ
+    require_bloom = _bloom_mod.require_bloom_enabled(environ=env)
+    explicit = bloom_path is not None
+    if bloom_path is None:
+        env_bloom = env.get(PRIVACY_BLOOM_FILE_ENV, "").strip()
+        if env_bloom:
+            explicit = True
+            target = Path(env_bloom)
+        else:
+            target = DEFAULT_BLOOM_FIXTURE_PATH
+    else:
+        target = Path(bloom_path)
+
+    key = _bloom_mod.load_key_from_env(environ=env)
+    if not target.is_file():
+        if explicit or require_bloom or key is not None:
+            raise FileNotFoundError(f"Configured privacy bloom fixture not found: {target}")
+        return None
+
+    bloom = _bloom_mod.KeyedBloomFilter.from_file(target)
+    if key is None:
+        if require_bloom:
+            raise RuntimeError(
+                f"{PRIVACY_REQUIRE_BLOOM_ENV} is set, but {PRIVACY_KEY_ENV} / key file is missing"
+            )
+        return None
+    bloom.validate_for_key(key, require_non_empty=require_bloom)
+    return (bloom, key)
+
+
 def word_digest_match(data, digests):
     """True when any word in data (letters/digits, any case) hashes to a digest in digests."""
     if not digests:
@@ -360,9 +408,11 @@ def tracked_path_findings(name):
         yield "local state file"
 
 
-def findings(data, path=None, *, local_rules=None):
+def findings(data, path=None, *, local_rules=None, bloom_scanner=_UNSET):
     if local_rules is None:
         local_rules = load_local_patterns()
+    if bloom_scanner is _UNSET:
+        bloom_scanner = load_bloom_scanner()
 
     for name, pattern in RULES.items():
         if pattern.search(data):
@@ -380,6 +430,11 @@ def findings(data, path=None, *, local_rules=None):
                 yield rule.label
     if is_text and local_rules.word_digests and word_digest_match(data, local_rules.word_digests):
         yield "local private word"
+    if is_text and bloom_scanner is not None:
+        bloom, key = bloom_scanner
+        rel_path = path.decode("utf-8", errors="ignore") if path else None
+        if bloom.matches_data(key, data, rel_path=rel_path):
+            yield "local keyed privacy filter match (bloom_v1)"
 
     allowed_users = EXAMPLE_HOME_USERS | SYNTHETIC_HOME_USERS.get(path, set())
     if any(match["user"].lower() not in allowed_users for match in HOME_PATH.finditer(data)):
@@ -420,11 +475,15 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
         if not (ROOT / ".git").exists():
             self.skipTest("Git index unavailable in an exported source snapshot")
         local_rules = load_local_patterns()
+        bloom_scanner = load_bloom_scanner()
         paths = subprocess.check_output(("git", "ls-files", "-z"), cwd=ROOT).split(b"\0")
         problems = []
         for name in filter(None, paths):
             path = ROOT / name.decode("utf-8")
-            path_tags = set(findings(name, local_rules=local_rules)) | set(tracked_path_findings(name))
+            path_tags = (
+                set(findings(name, local_rules=local_rules, bloom_scanner=bloom_scanner))
+                | set(tracked_path_findings(name))
+            )
             tags = path_tags.copy()
             # Check symlink targets as text and avoid reading outside the checkout.
             if path.is_symlink():
@@ -433,10 +492,15 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
                 data = path.read_bytes()
             else:
                 data = b""
-            tags.update(findings(data, name, local_rules=local_rules))
+            tags.update(findings(data, name, local_rules=local_rules, bloom_scanner=bloom_scanner))
             if data.startswith((b"\xff\xfe", b"\xfe\xff")):
                 tags.update(
-                    findings(data.decode("utf-16", errors="replace").encode("utf-8"), name, local_rules=local_rules)
+                    findings(
+                        data.decode("utf-16", errors="replace").encode("utf-8"),
+                        name,
+                        local_rules=local_rules,
+                        bloom_scanner=bloom_scanner,
+                    )
                 )
             if tags:
                 # A filename can itself contain private data. Never echo a matched value.
@@ -728,3 +792,127 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual(list(tracked_path_findings(path)), [])
+
+    def test_committed_bloom_fixture_schema_and_size(self):
+        self.assertTrue(DEFAULT_BLOOM_FIXTURE_PATH.is_file(), "oss_privacy_bloom.json missing")
+        raw = DEFAULT_BLOOM_FIXTURE_PATH.read_bytes()
+        self.assertLessEqual(len(raw), _bloom_mod.MAX_FIXTURE_BYTES)
+        bloom = _bloom_mod.KeyedBloomFilter.from_json_bytes(raw)
+        self.assertEqual(bloom.m_bits, _bloom_mod.DEFAULT_M_BITS)
+        self.assertEqual(bloom.k_hashes, _bloom_mod.DEFAULT_K_HASHES)
+        self.assertEqual(len(bloom.bits), _bloom_mod.DEFAULT_M_BITS // 8)
+
+    def test_keyed_bloom_gen_and_privacy_guard_enforcement(self):
+        secrets_list = [
+            "synth_user_91",
+            "DESKTOP-9X4K2M1",
+            "PrivateVaultDir",
+            "jane.synth@corp-priv.example",
+        ]
+        key_hex = "42" * 32
+        wrong_key_hex = "99" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            spec_path = tmp_dir / "local-privacy-patterns.json"
+            key_path = tmp_dir / "privacy_filter.key"
+            bloom_path = tmp_dir / "oss_privacy_bloom.json"
+            empty_bloom_path = tmp_dir / "empty_bloom.json"
+            spec_path.write_text(
+                json.dumps({
+                    "tokens": secrets_list,
+                    "allowlist": [{"path": "docs/allowed.md", "token": "PrivateVaultDir"}],
+                }),
+                encoding="utf-8",
+            )
+            # --generate-key refuses overwrite unless --force is given.
+            self.assertEqual(_bloom_mod.main(["--generate-key", str(key_path)]), 0)
+            with self.assertRaises(FileExistsError):
+                _bloom_mod.main(["--generate-key", str(key_path)])
+            self.assertEqual(_bloom_mod.main(["--generate-key", str(key_path), "--force"]), 0)
+            key_path.write_text(key_hex + "\n", encoding="utf-8")
+
+            # Reject non-extractable token and invalid base64 key characters.
+            with self.assertRaises(ValueError):
+                _bloom_mod.generate_filter(key=bytes.fromhex(key_hex), tokens=["bad/path"])
+            with self.assertRaises(ValueError):
+                _bloom_mod.parse_filter_key("Q" * 43 + "!!!")
+
+            self.assertEqual(_bloom_mod.main(["--empty", "--out", str(empty_bloom_path)]), 0)
+            self.assertEqual(
+                _bloom_mod.main(["--in", str(spec_path), "--key", str(key_path), "--out", str(bloom_path)]), 0
+            )
+            raw_bytes = bloom_path.read_bytes()
+            self.assertLessEqual(len(raw_bytes), _bloom_mod.MAX_FIXTURE_BYTES)
+            lower_raw = raw_bytes.lower()
+            bloom_obj = _bloom_mod.KeyedBloomFilter.from_json_bytes(raw_bytes)
+            self.assertIsNotNone(bloom_obj.key_check_mac)
+            lower_bits = bytes(bloom_obj.bits).lower()
+            for token in secrets_list:
+                needle = token.lower().encode("utf-8")
+                self.assertNotIn(needle, lower_raw, f"plaintext leaked in fixture JSON: {token}")
+                self.assertNotIn(needle, lower_bits, f"plaintext leaked in fixture bitset: {token}")
+
+            scanner = load_bloom_scanner(
+                bloom_path,
+                environ={PRIVACY_KEY_ENV: key_hex, PRIVACY_REQUIRE_BLOOM_ENV: "1"},
+            )
+            self.assertIsNotNone(scanner)
+            for sample in (
+                b"user = env-synth_user_91",
+                b"host = 'prefix_DESKTOP-9X4K2M1'",
+                b"dir = /mnt/d/PrivateVaultDir/notes.md",
+                b"contact: jane.synth@corp-priv.example",
+            ):
+                with self.subTest(sample=sample):
+                    self.assertIn(
+                        "local keyed privacy filter match (bloom_v1)",
+                        findings(sample, b"src/app.py", local_rules=EMPTY_LOCAL_RULES, bloom_scanner=scanner),
+                    )
+
+            # Keyed per-file allowlist suppresses only exact (path, token).
+            self.assertNotIn(
+                "local keyed privacy filter match (bloom_v1)",
+                findings(b"ref: PrivateVaultDir", b"docs/allowed.md", local_rules=EMPTY_LOCAL_RULES, bloom_scanner=scanner),
+            )
+            self.assertIn(
+                "local keyed privacy filter match (bloom_v1)",
+                findings(b"ref: PrivateVaultDir", b"docs/other.md", local_rules=EMPTY_LOCAL_RULES, bloom_scanner=scanner),
+            )
+
+            # Wrong key fails closed via key_check_mac, and FW_PRIVACY_REQUIRE_BLOOM=1 rejects all-zero bitsets.
+            with self.assertRaises(ValueError):
+                load_bloom_scanner(bloom_path, environ={PRIVACY_KEY_ENV: wrong_key_hex})
+            with self.assertRaises(ValueError):
+                load_bloom_scanner(
+                    empty_bloom_path,
+                    environ={PRIVACY_KEY_ENV: key_hex, PRIVACY_REQUIRE_BLOOM_ENV: "1"},
+                )
+
+            # Missing key skips cleanly by default, and fails closed with FW_PRIVACY_REQUIRE_BLOOM=1.
+            self.assertIsNone(load_bloom_scanner(bloom_path, environ={}))
+            with self.assertRaises(RuntimeError):
+                load_bloom_scanner(bloom_path, environ={PRIVACY_REQUIRE_BLOOM_ENV: "1"})
+
+            # Env var resolution inside findings() when bloom_scanner is omitted.
+            env_patch = {
+                PRIVACY_KEY_ENV: key_hex,
+                PRIVACY_BLOOM_FILE_ENV: str(bloom_path),
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                self.assertIn(
+                    "local keyed privacy filter match (bloom_v1)",
+                    findings(b"DESKTOP-9X4K2M1", b"src/app.py", local_rules=EMPTY_LOCAL_RULES),
+                )
+
+    def test_keyed_bloom_zero_false_positives_over_100k_benign_words(self):
+        tokens = [f"priv_secret_token_{i:03d}" for i in range(256)]
+        benign = [f"benign_code_identifier_{i:06d}" for i in range(100_000)]
+        for seed in (0x11, 0x37, 0x73, 0xA5, 0xEF):
+            key = bytes([seed] * 32)
+            bloom = _bloom_mod.generate_filter(key=key, tokens=tokens)
+            encoded = bloom.to_json_bytes()
+            self.assertLessEqual(len(encoded), _bloom_mod.MAX_FIXTURE_BYTES)
+            loaded = _bloom_mod.KeyedBloomFilter.from_json_bytes(encoded)
+            loaded.validate_for_key(key, require_non_empty=True)
+            fps = sum(1 for word in benign if loaded.contains_canonical(key, word))
+            self.assertEqual(fps, 0, f"seed 0x{seed:02x} had {fps} false positives")

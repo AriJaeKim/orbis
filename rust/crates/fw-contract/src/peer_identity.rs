@@ -209,7 +209,7 @@ mod tests {
     fn peer_identity_contract_roundtrip_and_rejects_secret_fields() {
         let view = HostIdentityView {
             schema_version: PEER_IDENTITY_SCHEMA_VERSION,
-            peer_id: "ariels-pc".into(),
+            peer_id: "peer-alpha".into(),
             active_key_id: "0123456789abcdef".into(),
             public_key_hex: "ab".repeat(32),
             created_at_secs: 1_760_000_000,
@@ -233,7 +233,7 @@ mod tests {
         let snapshot = PeerTrustSnapshot {
             schema_version: PEER_IDENTITY_SCHEMA_VERSION,
             peers: vec![TrustedPeerView {
-                peer_id: "desktop-5pr6m9a".into(),
+                peer_id: "peer-beta".into(),
                 label: Some("Worker PC".into()),
                 revoked: false,
                 revoked_at_secs: None,
@@ -257,8 +257,8 @@ mod tests {
     #[test]
     fn peer_identity_envelope_meta_roundtrip() {
         let meta = SignedEnvelopeMeta {
-            sender_peer_id: "ariels-pc".into(),
-            receiver_peer_id: "desktop-5pr6m9a".into(),
+            sender_peer_id: "peer-alpha".into(),
+            receiver_peer_id: "peer-beta".into(),
             key_id: "0123456789abcdef".into(),
             timestamp_secs: 1_760_000_123,
             nonce_hex: "11".repeat(16),

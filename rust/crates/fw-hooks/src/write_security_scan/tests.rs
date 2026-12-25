@@ -267,3 +267,293 @@ fn a_waiver_covers_one_rule_path_line_and_text() {
     cfg.waivers = Waivers { entries: Vec::new(), unavailable: true };
     assert!(context(&write("a.py", "eval(x)", &cfg)).contains("waivers could not be read"));
 }
+
+#[test]
+fn privacy_bloom_evaluate_catches_pii_relativizes_allowlist_and_fails_closed() {
+    use fw_core::privacy_bloom::{
+        KeyedBloomFilter, PrivacyFilterKey, ENV_PRIVACY_BLOOM_FILE, ENV_PRIVACY_FILTER_KEY,
+        ENV_PRIVACY_REQUIRE_BLOOM, KEY_BYTES,
+    };
+    use std::collections::HashMap;
+
+    let key = PrivacyFilterKey::from_bytes([0x42; KEY_BYTES]);
+    let mut bloom = KeyedBloomFilter::with_defaults();
+    for tok in [
+        "synth_user_91",
+        "DESKTOP-9X4K2M1",
+        "PrivateVaultDir",
+        "jane.synth@corp-priv.example",
+    ] {
+        bloom.insert_token(&key, tok).unwrap();
+    }
+    bloom
+        .insert_allowlist(&key, "docs/allowed.md", "PrivateVaultDir")
+        .unwrap();
+
+    let tmp_root = std::env::temp_dir().join(format!("orbis-hooks-bloom-{}", std::process::id()));
+    let fixture_dir = tmp_root.join("tests").join("fixtures");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let fixture_path = fixture_dir.join("oss_privacy_bloom.json");
+    let empty_fixture_path = fixture_dir.join("empty_bloom.json");
+    std::fs::write(&fixture_path, bloom.to_json_bytes().unwrap()).unwrap();
+    std::fs::write(
+        &empty_fixture_path,
+        KeyedBloomFilter::with_defaults().to_json_bytes().unwrap(),
+    )
+    .unwrap();
+
+    let cwd_str = tmp_root.to_string_lossy().into_owned();
+    let key_hex = "42".repeat(KEY_BYTES);
+    let wrong_key_hex = "99".repeat(KEY_BYTES);
+    let deny_cfg = config(json!({"action": "deny"}));
+
+    let eval_env = |tool: &str, input: Value, env: &HashMap<String, String>| -> Value {
+        let event = json!({"cwd": cwd_str});
+        serde_json::from_str(
+            &evaluate_with_env(tool, &input, &event, &deny_cfg, &|k| env.get(k).cloned())
+                .ok()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let mut env_active = HashMap::new();
+    env_active.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex.clone());
+    env_active.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+
+    // Live evaluate() blocks Write with synthetic PII and never echoes the secret token.
+    let write_res = eval_env(
+        "Write",
+        json!({
+            "file_path": tmp_root.join("src/config.rs").to_string_lossy(),
+            "content": concat!("let ok = 1;\nlet host = \"prefix_DESKTOP-9X4K2M1\";\nlet path = \"/home/", "synth_user_91", "/app\";")
+        }),
+        &env_active,
+    );
+    assert_eq!(write_res["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = write_res["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains("keyed_privacy_bloom"));
+    assert!(reason.contains("written line 2, 3:"));
+    assert!(!reason.contains("DESKTOP-9X4K2M1"));
+    assert!(!reason.contains("synth_user_91"));
+
+    // Live evaluate() blocks apply_patch containing a private email.
+    let patch_res = eval_env(
+        "apply_patch",
+        json!({
+            "command": "*** Begin Patch\n*** Add File: src/mail.rs\n+let x = 1;\n+let m = \"jane.synth@corp-priv.example\";\n*** End Patch"
+        }),
+        &env_active,
+    );
+    assert_eq!(patch_res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Absolute target path is relativized against repo root so allowlist_macs suppress it.
+    let allowed_abs = tmp_root.join("docs/allowed.md").to_string_lossy().into_owned();
+    let other_abs = tmp_root.join("docs/other.md").to_string_lossy().into_owned();
+    assert_eq!(
+        eval_env("Write", json!({"file_path": allowed_abs, "content": "dir = PrivateVaultDir"}), &env_active),
+        json!({})
+    );
+    assert_eq!(
+        eval_env("Write", json!({"file_path": other_abs, "content": "dir = PrivateVaultDir"}), &env_active)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // Wrong key fails closed via key_check_mac.
+    let mut env_wrong = HashMap::new();
+    env_wrong.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), wrong_key_hex);
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_wrong)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // FW_PRIVACY_REQUIRE_BLOOM=1 fails closed on empty all-zero bitset or missing key.
+    let mut env_empty_bitset = HashMap::new();
+    env_empty_bitset.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex.clone());
+    env_empty_bitset.insert(
+        ENV_PRIVACY_BLOOM_FILE.to_owned(),
+        empty_fixture_path.to_string_lossy().into_owned(),
+    );
+    env_empty_bitset.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_empty_bitset)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let mut env_missing_key = HashMap::new();
+    env_missing_key.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_missing_key)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // Explicit FW_PRIVACY_BLOOM_FILE pointing to missing fixture fails closed.
+    let mut env_missing_fixture = HashMap::new();
+    env_missing_fixture.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex.clone());
+    env_missing_fixture.insert(
+        ENV_PRIVACY_BLOOM_FILE.to_owned(),
+        tmp_root.join("missing.json").to_string_lossy().into_owned(),
+    );
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "clean"}), &env_missing_fixture)
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // P2-1: Corrupt default-path key must NOT discard static SAST findings like eval(x).
+    let fake_home = tmp_root.join("fake-home");
+    std::fs::create_dir_all(fake_home.join(".fleet-watch")).unwrap();
+    std::fs::write(fake_home.join(".fleet-watch").join("privacy_filter.key"), "not-a-valid-key").unwrap();
+    let mut env_corrupt_default = HashMap::new();
+    env_corrupt_default.insert("HOME".to_owned(), fake_home.to_string_lossy().into_owned());
+    let corrupt_eval = eval_env("Write", json!({"file_path": "a.py", "content": "eval(x)"}), &env_corrupt_default);
+    assert_eq!(corrupt_eval["hookSpecificOutput"]["permissionDecision"], "deny");
+    let corrupt_reason = corrupt_eval["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(corrupt_reason.contains("eval_injection"), "{corrupt_reason}");
+    assert!(corrupt_reason.contains("keyed_privacy_bloom"), "{corrupt_reason}");
+
+    // P2-2: Under FW_PRIVACY_REQUIRE_BLOOM=1, unrecognized write shape and >256 KiB writes deny
+    // even when config uses default advisory/allow on_error.
+    let advisory_cfg = config(json!({}));
+    let eval_advisory = |tool: &str, input: Value, env: &HashMap<String, String>| -> Value {
+        let event = json!({"cwd": cwd_str});
+        serde_json::from_str(
+            &evaluate_with_env(tool, &input, &event, &advisory_cfg, &|k| env.get(k).cloned())
+                .ok()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let unknown_res = eval_advisory("Write", json!({"file_path": "a.py", "body": "x"}), &env_active);
+    assert_eq!(unknown_res["hookSpecificOutput"]["permissionDecision"], "deny");
+    let big = "x".repeat(MAX_SCAN_BYTES + 1);
+    let big_res = eval_advisory("Write", json!({"file_path": "a.py", "content": big}), &env_active);
+    assert_eq!(big_res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Confirmed Bloom PII match under FW_PRIVACY_REQUIRE_BLOOM=1 denies even under default advisory config.
+    let advisory_hit = eval_advisory(
+        "Write",
+        json!({"file_path": "src/a.rs", "content": "host = \"DESKTOP-9X4K2M1\""}),
+        &env_active,
+    );
+    assert_eq!(advisory_hit["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Unrelated repo (no fixture above cwd) skips cleanly with ORBIS_PRIVACY_FILTER_KEY set
+    // AND even with a corrupt default-path key when neither FW_PRIVACY_REQUIRE_BLOOM nor FW_PRIVACY_BLOOM_FILE is set.
+    let unrelated_repo = std::env::temp_dir().join(format!("orbis-unrelated-repo-{}", std::process::id()));
+    std::fs::create_dir_all(&unrelated_repo).unwrap();
+    let mut env_key_only = HashMap::new();
+    env_key_only.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex);
+    let unrelated_event = json!({"cwd": unrelated_repo.to_string_lossy()});
+    let unrelated_res: Value = serde_json::from_str(
+        &evaluate_with_env(
+            "Write",
+            &json!({"file_path": "src/a.rs", "content": "clean"}),
+            &unrelated_event,
+            &deny_cfg,
+            &|k| env_key_only.get(k).cloned(),
+        )
+        .ok()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unrelated_res, json!({}));
+    let unrelated_corrupt_default: Value = serde_json::from_str(
+        &evaluate_with_env(
+            "Write",
+            &json!({"file_path": "src/a.rs", "content": "clean"}),
+            &unrelated_event,
+            &deny_cfg,
+            &|k| env_corrupt_default.get(k).cloned(),
+        )
+        .ok()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unrelated_corrupt_default, json!({}));
+    let _ = std::fs::remove_dir_all(&unrelated_repo);
+
+    // Unconfigured environment skips cleanly.
+    let env_none: HashMap<String, String> = HashMap::new();
+    assert_eq!(
+        eval_env("Write", json!({"file_path": "src/a.rs", "content": "DESKTOP-9X4K2M1"}), &env_none),
+        json!({})
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn run_with_reader_denies_not_scanned_fallbacks_when_bloom_required() {
+    use crate::guards::{run_with_reader_env, GuardCli};
+    use fw_core::privacy_bloom::ENV_PRIVACY_REQUIRE_BLOOM;
+    use std::collections::HashMap;
+    use std::io::Cursor;
+
+    let tmp_dir = std::env::temp_dir().join(format!("orbis-hooks-runner-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("guards.json");
+    std::fs::write(
+        &cfg_path,
+        json!({"enabled": true, "modules": {(MODULE_NAME): {"enabled": true}}}).to_string(),
+    )
+    .unwrap();
+    let cli = GuardCli {
+        config: cfg_path.clone(),
+        module: MODULE_NAME.to_owned(),
+    };
+    let mut env_req = HashMap::new();
+    env_req.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+    let env_off: HashMap<String, String> = HashMap::new();
+
+    // > 1 MiB input denies when FW_PRIVACY_REQUIRE_BLOOM=1, and stays advisory when unset.
+    let oversized = vec![b'x'; 1024 * 1024 + 64];
+    let over_req: Value = serde_json::from_str(&run_with_reader_env(
+        &cli,
+        Cursor::new(&oversized),
+        &|k| env_req.get(k).cloned(),
+    ))
+    .unwrap();
+    assert_eq!(over_req["hookSpecificOutput"]["permissionDecision"], "deny");
+    let over_off: Value = serde_json::from_str(&run_with_reader_env(
+        &cli,
+        Cursor::new(&oversized),
+        &|k| env_off.get(k).cloned(),
+    ))
+    .unwrap();
+    assert!(over_off["hookSpecificOutput"].get("permissionDecision").is_none());
+
+    // Invalid JSON and invalid tool call both deny when FW_PRIVACY_REQUIRE_BLOOM=1.
+    for payload in [b"{not json".as_slice(), b"{}".as_slice()] {
+        let res: Value = serde_json::from_str(&run_with_reader_env(
+            &cli,
+            Cursor::new(payload),
+            &|k| env_req.get(k).cloned(),
+        ))
+        .unwrap();
+        assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    // Invalid settings (missing config file) denies when FW_PRIVACY_REQUIRE_BLOOM=1.
+    let bad_cli = GuardCli {
+        config: tmp_dir.join("missing-guards.json"),
+        module: MODULE_NAME.to_owned(),
+    };
+    let bad_cfg: Value = serde_json::from_str(&run_with_reader_env(
+        &bad_cli,
+        Cursor::new(b"{}"),
+        &|k| env_req.get(k).cloned(),
+    ))
+    .unwrap();
+    assert_eq!(bad_cfg["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
