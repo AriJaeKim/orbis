@@ -401,6 +401,14 @@ impl VerifiedDir {
             Ok(())
         }
     }
+    /// Make a finished rename survive power loss. Some filesystems cannot sync a
+    /// directory, and the new file is already in place, so that alone is not a failure.
+    fn sync_replaced(&self) -> io::Result<()> {
+        match self.sync() {
+            Err(e) if !dir_sync_unsupported(&e) => Err(e),
+            _ => Ok(()),
+        }
+    }
     pub fn estop_latch_present(&self, name: &str) -> io::Result<bool> {
         if self.regular_exists(name)? {
             return Ok(true);
@@ -595,7 +603,8 @@ impl VerifiedDir {
                     {
                         std::thread::sleep(Duration::from_millis(50 * (attempt + 1)))
                     }
-                    other => return other.map_err(E::from),
+                    Ok(()) => return self.sync_replaced().map_err(E::from),
+                    Err(e) => return Err(E::from(e)),
                 }
             }
             unreachable!()
@@ -641,6 +650,50 @@ impl VerifiedDir {
         unreachable!()
     }
 }
+#[cfg(unix)]
+fn dir_sync_unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+        || e.raw_os_error().is_some_and(|code| {
+            [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)
+        })
+}
+#[cfg(not(unix))]
+fn dir_sync_unsupported(_: &io::Error) -> bool {
+    false
+}
 fn sharing(e: &io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn checked_replace_syncs_the_directory_and_keeps_the_old_file_on_refusal() {
+        let root = std::env::temp_dir().join(format!("fw-replace-{}", unique_token().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = VerifiedDir::strict(&root).unwrap();
+        let ok = || Ok::<_, io::Error>(());
+        dir.atomic_replace_checked("a.json", b"one", ok).unwrap();
+        dir.atomic_replace_checked("a.json", b"two", ok).unwrap();
+        dir.sync_replaced().unwrap();
+        dir.atomic_replace_checked("a.json", b"three", || Err(io::Error::other("changed")))
+            .unwrap_err();
+        assert_eq!(std::fs::read(root.join("a.json")).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        drop(dir);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_unsupported_directory_syncs_are_ignored() {
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::ENOSYS, libc::EACCES] {
+            assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::EIO, libc::ENOSPC] {
+            assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(code)));
+        }
+    }
 }

@@ -2,9 +2,10 @@
 //! header readers are bounded by the connection permits plus a small overflow
 //! reserve. Only ordinary requests enter the fixed handler pool.
 use super::*;
+use crate::toggles::{ConfigHub, ConfigListener};
 use std::{
     net::TcpStream,
-    sync::{Weak, mpsc},
+    sync::{PoisonError, RwLock, Weak, mpsc},
     thread::{self, JoinHandle},
 };
 
@@ -35,16 +36,40 @@ pub(super) struct Socket {
     slot: Option<ActiveSlotGuard>,
 }
 
+/// What handlers serve between heartbeats. Both parts are replaced together.
+struct View {
+    status: Value,
+    providers: Arc<Value>,
+}
+
+fn read_view(view: &RwLock<Arc<View>>) -> Arc<View> {
+    view.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 pub(crate) struct Dispatch {
     server: Arc<LoopbackServer>,
-    status: Arc<Mutex<Arc<Value>>>,
+    view: Arc<RwLock<Arc<View>>>,
+    _on_config_change: Arc<ConfigListener>,
     acceptor: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Dispatch {
     pub(crate) fn publish(&self, status: &Value) {
-        let next = Arc::new(status.clone());
-        *self.status.lock().unwrap() = next;
+        // Settings can also be edited outside the API. Check once per heartbeat, never
+        // per request. A failed read keeps the last good settings.
+        if let Some(store) = &self.server.toggles {
+            let _ = ConfigHub::for_store(store).and_then(|hub| hub.refresh());
+        }
+        let served = read_view(&self.view).providers.clone();
+        let providers = self
+            .server
+            .saved_providers(&served)
+            .map_or(served, Arc::new);
+        let next = Arc::new(View {
+            status: status.clone(),
+            providers,
+        });
+        *self.view.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 
     pub(crate) fn check(&mut self) -> io::Result<()> {
@@ -71,6 +96,51 @@ impl Drop for Dispatch {
 }
 
 impl LoopbackServer {
+    /// Provider settings as saved now, or `None` to keep the served ones: demo mode, no
+    /// settings directory, or a config that is missing or invalid.
+    fn saved_providers(&self, served: &Value) -> Option<Value> {
+        let rw = self
+            .rw_options
+            .as_ref()
+            .filter(|_| !self.web_host.demo_mode)?;
+        let registry = fw_core::providers::inspect(
+            fw_core::providers::Source::SkillDir(&rw.skill_dir),
+            |name| std::env::var_os(name).is_some(),
+        );
+        if !registry.ok || registry.source != Some("present") {
+            return None;
+        }
+        let mut providers = serde_json::to_value(registry.providers).ok()?;
+        // Auto routing reads this map. Adding an API billing profile must not opt it in.
+        providers.as_object_mut()?.retain(|id, _| {
+            fw_core::providers::codex_api_id(id).is_none() || served.get(id).is_some()
+        });
+        Some(providers)
+    }
+
+    /// The TLS policy for one handshake. Reads the disk only before the first good load.
+    fn tls_policy(&self) -> Option<crate::tls::Mode> {
+        let hub = ConfigHub::for_store(self.toggles.as_ref()?).ok()?;
+        Some(hub.snapshot().toggles.pq_tls)
+    }
+
+    /// Count a handler panic against settings changed moments ago.
+    fn report_handler_panic(&self) {
+        let hub = self.toggles.as_ref().map(ConfigHub::for_store);
+        let Some(Ok(hub)) = hub else {
+            return;
+        };
+        let outcome = match hub.report_fault(Instant::now(), Utc::now().timestamp_millis()) {
+            Ok(false) => return,
+            Ok(true) => "restored the last known good settings".to_owned(),
+            Err(err) => format!("could not restore the last known good settings: {err}"),
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "Repeated HTTP panics after a settings change; {outcome}"
+        );
+    }
+
     pub(crate) fn start_dispatch(
         self: &Arc<Self>,
         initial: &Snapshot,
@@ -84,9 +154,21 @@ impl LoopbackServer {
         let _ = thread::Builder::new()
             .name("fw-web-prewarm".into())
             .spawn(move || web_host.prewarm_index());
-        let status = Arc::new(Mutex::new(Arc::new(initial.status.clone())));
-        let current = status.clone();
-        let providers = initial.providers.clone();
+        let view = Arc::new(RwLock::new(Arc::new(View {
+            status: initial.status.clone(),
+            providers: Arc::new(initial.providers.clone()),
+        })));
+        let current = view.clone();
+        // Peer sync and rollback change settings without a local write request.
+        let live = self.live_services.clone();
+        let on_config_change: Arc<ConfigListener> = Arc::new(move |_: &_| {
+            if let Some(live) = &live {
+                live.invalidate_live_cache();
+            }
+        });
+        if let Some(Ok(hub)) = self.toggles.as_ref().map(ConfigHub::for_store) {
+            hub.subscribe(&on_config_change);
+        }
         let acceptor = thread::Builder::new()
             .name("fw-http-accept".into())
             .spawn(move || {
@@ -109,10 +191,10 @@ impl LoopbackServer {
                                         break;
                                     }
                                     let serve = || {
-                                        let status = current.lock().unwrap().clone();
+                                        let view = read_view(&current);
                                         let snap = Snapshot {
-                                            status: &status,
-                                            providers: &providers,
+                                            status: &view.status,
+                                            providers: &view.providers,
                                         };
                                         server.serve_request(
                                             request,
@@ -130,6 +212,7 @@ impl LoopbackServer {
                                             io::stderr(),
                                             "HTTP handler panicked; continuing with next request"
                                         );
+                                        server.report_handler_panic();
                                     }
                                 }
                             })?;
@@ -139,7 +222,8 @@ impl LoopbackServer {
             })?;
         Ok(Dispatch {
             server: self.clone(),
-            status,
+            view,
+            _on_config_change: on_config_change,
             acceptor: Some(acceptor),
         })
     }
@@ -277,8 +361,7 @@ impl LoopbackServer {
         stream.set_read_timeout(Some(IO_DEADLINE)).ok()?;
         stream.set_write_timeout(Some(IO_DEADLINE)).ok()?;
         let mut stream = if let Some(tls) = tls {
-            let state = self.toggles.as_ref()?.load().ok()?;
-            tls.handshake(stream, state.pq_tls, IO_DEADLINE).ok()?
+            tls.handshake(stream, self.tls_policy()?, IO_DEADLINE).ok()?
         } else {
             stream.into()
         };
@@ -314,11 +397,7 @@ impl LoopbackServer {
                 probe.headers.push(("Access-Control-Allow-Origin", "*".into()));
                 probe
             } else {
-                let mut health = health_value(self.environment, self.web_host.demo_mode);
-                if let Some(outages) = &self.web_host.outages {
-                    health["outage_store_degraded"] = json!(outages.degraded());
-                }
-                json_response(200, &health)
+                json_response(200, &live_health_value(self.environment, &self.web_host))
             };
             encode_api_json(&head, &mut response);
             if head.method == "HEAD" {
@@ -359,3 +438,94 @@ fn reject_connection_limit(stream: &mut crate::tls::HttpStream) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    use crate::{storage::tests::TempDir, tls::Mode, toggles::DISK_READS};
+
+    const HANDSHAKES: usize = 1_000;
+
+    fn server(dir: &TempDir) -> LoopbackServer {
+        let root = dir.path().to_owned();
+        LoopbackServer::bind(0, None)
+            .unwrap()
+            .with_rw_options(root.clone(), root)
+    }
+
+    fn save_providers(dir: &TempDir, providers: Value) {
+        let config = json!({"providers": providers}).to_string();
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+    }
+
+    #[test]
+    fn a_thousand_handshake_policies_read_the_disk_once_and_follow_edits() {
+        let dir = TempDir::new("tls-policy");
+        let server = server(&dir);
+        let initial = server.tls_policy().unwrap();
+        let warm = DISK_READS.get();
+        for _ in 0..HANDSHAKES {
+            assert_eq!(server.tls_policy(), Some(initial));
+        }
+        assert_eq!(DISK_READS.get(), warm);
+
+        let patch = serde_json::from_value(json!({"pq_tls": "hybrid_required"})).unwrap();
+        ToggleStore::new(dir.path()).apply_patch(&patch, 1).unwrap();
+        assert_ne!(initial, Mode::HybridRequired);
+        assert_eq!(server.tls_policy(), Some(Mode::HybridRequired));
+    }
+
+    #[test]
+    fn publish_serves_saved_providers_without_opting_in_api_billing() {
+        let dir = TempDir::new("live-providers");
+        let server = Arc::new(server(&dir));
+        let initial = Snapshot {
+            status: &json!({"beat": 0}),
+            providers: &json!({"claude": {"startup": true}}),
+        };
+        let dispatch = server.start_dispatch(&initial, None, None, None).unwrap();
+        dispatch.publish(&json!({"beat": 1}));
+        let view = read_view(&dispatch.view);
+        assert_eq!(view.status["beat"], 1);
+        assert_eq!(&*view.providers, initial.providers, "no config.json");
+
+        save_providers(
+            &dir,
+            json!({
+                "claude": {"enabled": false, "auth_mode": "subscription", "protocol": "cli"},
+                "codex_api_team": {
+                    "auth_mode": "api_key", "protocol": "cli", "api_key_env": "CODEX_API_KEY",
+                    "base_url": "https://api.openai.com/v1",
+                },
+            }),
+        );
+        let config = fw_core::providers::inspect(
+            fw_core::providers::Source::SkillDir(dir.path()),
+            |_| false,
+        );
+        assert!(config.providers.contains_key("codex_api_team"), "must be a valid profile");
+        dispatch.publish(&json!({"beat": 2}));
+        let saved = read_view(&dispatch.view).providers.clone();
+        assert_eq!(saved["claude"]["enabled"], false);
+        assert!(saved.get("codex_api_team").is_none());
+
+        save_providers(&dir, json!([]));
+        dispatch.publish(&json!({"beat": 3}));
+        assert_eq!(read_view(&dispatch.view).providers, saved, "invalid config");
+    }
+
+    #[test]
+    fn repeated_handler_panics_restore_the_previous_settings() {
+        let dir = TempDir::new("panic-canary");
+        let server = server(&dir);
+        server.tls_policy().unwrap();
+        let store = ToggleStore::new(dir.path());
+        let patch = serde_json::from_value(json!({"auto_clear": true})).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        for _ in 0..3 {
+            assert!(store.load().unwrap().auto_clear);
+            server.report_handler_panic();
+        }
+        assert!(!store.load().unwrap().auto_clear);
+    }
+}

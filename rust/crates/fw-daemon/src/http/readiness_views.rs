@@ -251,6 +251,35 @@ pub(super) fn health_value(environment: RuntimeEnvironment, demo: bool) -> Value
     value
 }
 
+/// `/v1/health` as the live server answers it. Without an outage store the key is absent.
+pub(super) fn live_health_value(
+    environment: RuntimeEnvironment,
+    web_host: &WebHostConfig,
+) -> Value {
+    let mut value = health_value(environment, web_host.demo_mode);
+    if let Some(outages) = &web_host.outages {
+        value["outage_store_degraded"] = json!(outages.degraded());
+    }
+    value
+}
+
 pub(super) fn health_value_for(snap: &Snapshot, environment: RuntimeEnvironment) -> Value {
     health_value(environment, crate::demo::is_demo_snapshot(snap.status))
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn live_health_reports_the_outage_store_only_when_there_is_one() {
+        let dir = crate::storage::tests::TempDir::new("health-outages");
+        let mut host = LoopbackServer::bind(0, None).unwrap().web_host.clone();
+        host.outages = None;
+        let env = RuntimeEnvironment::Production;
+        assert_eq!(live_health_value(env, &host), health_value(env, host.demo_mode));
+        let (outages, _) = crate::provider_outage::ProviderOutages::open(dir.path(), 0);
+        host.outages = Some(std::sync::Arc::new(outages));
+        assert_eq!(live_health_value(env, &host)["outage_store_degraded"], false);
+    }
 }
