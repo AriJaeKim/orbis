@@ -11,6 +11,7 @@ pub(super) struct Selection {
     pub effort: Option<crate::dispatch_eval::EffortLevel>,
     pub revision: String,
     pub position: (String, i64),
+    pub refill_mode: fw_core::elastic_pools::RefillMode,
 }
 
 pub(super) struct Routes<'a> {
@@ -27,9 +28,26 @@ pub(super) struct Routes<'a> {
     pub selected: BTreeMap<String, Selection>,
     /// Queued work goes to a burn provider, including work skipped because the pool is full.
     pub burn_queued: bool,
+    /// Providers eligible for `RefillMode::BurnUntilOnPace` (explicit burn or `CatchUp`).
+    pub burn_eligible: std::collections::BTreeSet<String>,
+    /// Pace-deficit / headroom weights for multi-provider balancing.
+    pub burn_weights: BTreeMap<String, u64>,
+    /// Number of tasks assigned to each provider during this refill pass.
+    pub burn_assigned: BTreeMap<String, u64>,
+    /// True when no claimable backlog work exists globally.
+    pub empty_backlog: bool,
     /// Set only when project pools are saved.
     pub budget: Option<pools::Budget>,
     pub resting: pools::Resting,
+}
+
+fn canonical_burn_provider(provider: &str) -> &str {
+    match provider.trim() {
+        "agy" | "gemini" => "antigravity",
+        "anthropic" => "claude",
+        "openai" => "codex",
+        other => other,
+    }
 }
 
 impl<'a> Routes<'a> {
@@ -67,6 +85,10 @@ impl<'a> Routes<'a> {
             checks: Default::default(),
             selected: BTreeMap::new(),
             burn_queued: false,
+            burn_eligible: Default::default(),
+            burn_weights: BTreeMap::new(),
+            burn_assigned: BTreeMap::new(),
+            empty_backlog: false,
             budget: None,
             resting: Default::default(),
         }
@@ -84,6 +106,37 @@ impl<'a> Routes<'a> {
                     SessionService::check_stream_limits(&store, self.toggles, provider, None).is_ok()
                 })
         })
+    }
+
+    /// Seed `burn_assigned` from live active workers per canonical provider so repeated
+    /// 1-slot refill ticks balance proportionally across eligible providers.
+    pub fn seed_burn_assigned(&mut self) {
+        self.burn_assigned.clear();
+        let Some(svc) = self.sessions else {
+            return;
+        };
+        let store_lock = svc.thread_store();
+        let Ok(store) = store_lock.lock() else {
+            return;
+        };
+        let _ = store.all_delegates(
+            || true,
+            |run| {
+                if !run.state.is_terminal() {
+                    let key = canonical_burn_provider(&run.provider);
+                    *self.burn_assigned.entry(key.to_owned()).or_default() += 1;
+                }
+                true
+            },
+        );
+    }
+
+    /// Record a candidate that survived capacity and checkout checks.
+    pub fn record_kept_candidate(&mut self, provider: &str) {
+        let key = canonical_burn_provider(provider);
+        if self.burn_eligible.contains(key) || self.burn_eligible.contains(provider) {
+            *self.burn_assigned.entry(key.to_owned()).or_default() += 1;
+        }
     }
 
     pub fn admission(&self, toggles: &ToggleState, prompt: &str) -> Option<AutoRoutePolicy> {
@@ -120,6 +173,7 @@ impl<'a> Routes<'a> {
         revision: String,
         position: (String, i64),
         snapshot: &SlotSnapshot,
+        refill_mode: fw_core::elastic_pools::RefillMode,
     ) -> Option<String> {
         let t = self.toggles;
         let admitted = self.policy.as_ref()?;
@@ -173,6 +227,13 @@ impl<'a> Routes<'a> {
                     .into_iter()
                     .map(|r| (r.provider, r.model, Some(r.effort))),
             );
+        let burn_only = refill_mode == fw_core::elastic_pools::RefillMode::BurnUntilOnPace;
+        let mut valid: Vec<(
+            crate::dispatch_eval::ProviderKind,
+            &'static str,
+            String,
+            Option<crate::dispatch_eval::EffortLevel>,
+        )> = Vec::new();
         for (kind, model, effort) in choices {
             let provider = kind.as_str();
             if pin.is_some_and(|p| {
@@ -181,6 +242,9 @@ impl<'a> Routes<'a> {
             }) || snapshot.provider_gates.get(provider) != Some(&ProviderGateDecision::Allow)
                 || !self.available(provider)
             {
+                continue;
+            }
+            if burn_only && !self.burn_eligible.contains(provider) {
                 continue;
             }
             if model_pin.is_some_and(|pin| pin != model) {
@@ -192,17 +256,65 @@ impl<'a> Routes<'a> {
             {
                 continue;
             }
-            self.selected.insert(
-                id.to_owned(),
-                Selection {
-                    model,
-                    effort,
-                    revision,
-                    position,
-                },
-            );
-            return Some(provider.to_owned());
+            if !valid.iter().any(|(_, existing, _, _)| *existing == provider) {
+                valid.push((kind, provider, model, effort));
+            }
         }
-        None
+        if valid.is_empty() {
+            return None;
+        }
+        // Only balance `BurnUntilOnPace` work, and only within the best gateway-health group
+        // so `Always` keeps router order and demoted providers never leapfrog healthy ones.
+        let chosen_idx = if burn_only && pin.is_none() && model_pin.is_none() {
+            use crate::model_drift::routing::GatewayHealth;
+            let health_rank = |kind: crate::dispatch_eval::ProviderKind| match policy
+                .feedback
+                .health
+                .get(&kind)
+                .copied()
+                .unwrap_or(GatewayHealth::Normal)
+            {
+                GatewayHealth::Normal => 0u8,
+                GatewayHealth::ProbeDue => 1u8,
+                GatewayHealth::Demoted => 2u8,
+            };
+            let best_health = valid
+                .iter()
+                .map(|(kind, _, _, _)| health_rank(*kind))
+                .min()
+                .unwrap_or(0);
+            let burn_candidates: Vec<(usize, &str, u64)> = valid
+                .iter()
+                .enumerate()
+                .filter(|(_, (kind, _, _, _))| health_rank(*kind) == best_health)
+                .map(|(idx, (_, provider, _, _))| {
+                    let weight = self.burn_weights.get(*provider).copied().unwrap_or(1);
+                    (idx, *provider, weight)
+                })
+                .collect();
+            if burn_candidates.len() >= 2 {
+                let weighted: Vec<(&str, u64)> =
+                    burn_candidates.iter().map(|&(_, p, w)| (p, w)).collect();
+                pacing::select_balanced_provider(&weighted, &self.burn_assigned)
+                    .map(|pos| burn_candidates[pos].0)
+                    .unwrap_or(burn_candidates[0].0)
+            } else {
+                burn_candidates.first().map_or(0, |&(idx, _, _)| idx)
+            }
+        } else {
+            0
+        };
+        let (_, provider, model, effort) = valid.swap_remove(chosen_idx);
+        self.selected.insert(
+            id.to_owned(),
+            Selection {
+                model,
+                effort,
+                revision,
+                position,
+                refill_mode,
+            },
+        );
+        Some(provider.to_owned())
     }
 }

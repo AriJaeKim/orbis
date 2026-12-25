@@ -28,6 +28,17 @@ fn default_weight() -> u32 {
     DEFAULT_PRIORITY_WEIGHT
 }
 
+/// Controls when automatic slot refill admits new work for a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefillMode {
+    /// Refill whenever any provider is allowed and slots are available.
+    #[default]
+    Always,
+    /// Refill only on providers in explicit burn mode or behind weekly pace (`CatchUp`).
+    BurnUntilOnPace,
+}
+
 /// One project's share of the refill ceiling, saved under `slot_refill.project_pools`.
 /// Saved values tolerate future fields. The toggles route rejects unknown ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +62,9 @@ pub struct ProjectPool {
     /// Empty allows any healthy host. Otherwise only these hosts are used.
     #[serde(default)]
     pub preferred_hosts: Vec<String>,
+    /// Controls whether automatic refill runs normally or only while burning/catching up.
+    #[serde(default)]
+    pub refill_mode: RefillMode,
 }
 
 impl ProjectPool {
@@ -64,6 +78,7 @@ impl ProjectPool {
             priority_weight: DEFAULT_PRIORITY_WEIGHT,
             stretch_enabled: true,
             preferred_hosts: Vec::new(),
+            refill_mode: RefillMode::Always,
         }
     }
 
@@ -138,6 +153,9 @@ pub struct ElasticInput<'a> {
     pub cpu_gated: bool,
     /// New workers the providers may take now. Zero holds every start.
     pub provider_headroom: usize,
+    /// New workers burn-eligible (`burn` or `CatchUp`) providers may take now.
+    /// None falls back to `provider_headroom`.
+    pub burn_provider_headroom: Option<usize>,
     /// Includes [`LOCAL_HOST`]. Capacity that is stale or missing blocks a host.
     pub hosts: &'a [HostCapacity],
 }
@@ -161,6 +179,8 @@ pub enum PoolReason {
     /// Queued tasks cannot start, for example because they need approval or have no
     /// usable checkout. Other projects use the share until the next retry.
     NoLaunchableWork,
+    /// Zero new claimable backlog work; refill paused to avoid churn.
+    EmptyBacklogPaused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,12 +237,23 @@ impl ElasticBudgets {
 
 /// Raise `alloc` toward `cap` by at most `slots`. Each slot goes to the entry with
 /// the highest `weight / (granted + 1)`, and ties go to the first entry.
-fn share_by_weight(alloc: &mut [usize], cap: &[usize], weight: &[u32], mut slots: usize) {
+/// Entries with `is_burn[i]` only consume `burn_left` once `alloc[i] >= active[i]`.
+fn share_by_weight(
+    alloc: &mut [usize],
+    cap: &[usize],
+    weight: &[u32],
+    is_burn: &[bool],
+    active: &[usize],
+    mut slots: usize,
+    burn_left: &mut usize,
+) {
     let mut granted = vec![0u64; alloc.len()];
     while slots > 0 {
         let mut best: Option<usize> = None;
         for i in 0..alloc.len() {
+            let burn_blocked = is_burn[i] && alloc[i] >= active[i] && *burn_left == 0;
             if alloc[i] < cap[i]
+                && !burn_blocked
                 && best.is_none_or(|b| {
                     u128::from(weight[i]) * u128::from(granted[b] + 1)
                         > u128::from(weight[b]) * u128::from(granted[i] + 1)
@@ -232,6 +263,9 @@ fn share_by_weight(alloc: &mut [usize], cap: &[usize], weight: &[u32], mut slots
             }
         }
         let Some(i) = best else { return };
+        if is_burn[i] && alloc[i] >= active[i] {
+            *burn_left = burn_left.saturating_sub(1);
+        }
         alloc[i] += 1;
         granted[i] += 1;
         slots -= 1;
@@ -271,11 +305,32 @@ struct Entry<'a> {
     kept: usize,
     /// Local starts are held, but another allowed host has room.
     remote: bool,
+    /// Project uses `BurnUntilOnPace` and no provider is currently burn/catch-up eligible.
+    burn_held: bool,
 }
 
-/// Reserve floors, then share the rest of `slots` by weight.
-fn set_targets(entries: &mut [&mut Entry<'_>], slots: usize) {
+/// Reserve floors, then share the rest of `slots` by weight, keeping total burn-only growth
+/// above active workers within `burn_headroom`.
+fn set_targets(entries: &mut [&mut Entry<'_>], slots: usize, burn_headroom: usize) {
     let mut targets: Vec<_> = entries.iter().map(|e| e.floor).collect();
+    let is_burn: Vec<_> = entries
+        .iter()
+        .map(|e| e.pool.refill_mode == RefillMode::BurnUntilOnPace)
+        .collect();
+    let active: Vec<_> = entries.iter().map(|e| e.load.active).collect();
+    let mut burn_new_floors: Vec<usize> = entries
+        .iter()
+        .zip(&is_burn)
+        .map(|(e, &burn)| if burn { e.floor.saturating_sub(e.load.active) } else { 0 })
+        .collect();
+    if burn_new_floors.iter().copied().sum::<usize>() > burn_headroom {
+        fit_floors(&mut burn_new_floors, burn_headroom);
+        for ((target, entry), extra) in targets.iter_mut().zip(entries.iter()).zip(burn_new_floors) {
+            if entry.pool.refill_mode == RefillMode::BurnUntilOnPace {
+                *target = entry.floor.min(entry.load.active).saturating_add(extra);
+            }
+        }
+    }
     fit_floors(&mut targets, slots);
     let left = slots.saturating_sub(targets.iter().sum());
     let caps: Vec<_> = entries
@@ -284,15 +339,28 @@ fn set_targets(entries: &mut [&mut Entry<'_>], slots: usize) {
         .map(|(e, floor)| if e.pool.stretch_enabled { e.cap } else { *floor })
         .collect();
     let weights: Vec<_> = entries.iter().map(|e| e.pool.priority_weight).collect();
-    share_by_weight(&mut targets, &caps, &weights, left);
+    let used_burn: usize = entries
+        .iter()
+        .zip(&targets)
+        .filter(|(e, _)| e.pool.refill_mode == RefillMode::BurnUntilOnPace)
+        .map(|(e, &t)| t.saturating_sub(e.load.active))
+        .sum();
+    let mut burn_left = burn_headroom.saturating_sub(used_burn);
+    share_by_weight(&mut targets, &caps, &weights, &is_burn, &active, left, &mut burn_left);
     for (entry, target) in entries.iter_mut().zip(targets) {
         entry.target = target;
     }
 }
 
-/// Start only into slots that are free now, filling reservations first.
-fn set_starts(entries: &mut [&mut Entry<'_>], slots: usize) {
+/// Start only into slots that are free now, filling reservations first, while keeping total
+/// `BurnUntilOnPace` starts within `burn_headroom`.
+fn set_starts(entries: &mut [&mut Entry<'_>], slots: usize, burn_headroom: usize) {
     let weights: Vec<_> = entries.iter().map(|e| e.pool.priority_weight).collect();
+    let is_burn: Vec<_> = entries
+        .iter()
+        .map(|e| e.pool.refill_mode == RefillMode::BurnUntilOnPace)
+        .collect();
+    let zeros = vec![0; entries.len()];
     let wants: Vec<_> = entries
         .iter()
         .map(|e| e.target.saturating_sub(e.load.active))
@@ -303,9 +371,10 @@ fn set_starts(entries: &mut [&mut Entry<'_>], slots: usize) {
         .map(|(e, want)| e.floor.saturating_sub(e.load.active).min(*want))
         .collect();
     let mut starts = vec![0; entries.len()];
-    share_by_weight(&mut starts, &owed, &weights, slots);
+    let mut burn_left = burn_headroom;
+    share_by_weight(&mut starts, &owed, &weights, &is_burn, &zeros, slots, &mut burn_left);
     let left = slots.saturating_sub(starts.iter().sum());
-    share_by_weight(&mut starts, &wants, &weights, left);
+    share_by_weight(&mut starts, &wants, &weights, &is_burn, &zeros, left, &mut burn_left);
     for (entry, count) in entries.iter_mut().zip(starts) {
         entry.starts = count;
     }
@@ -356,6 +425,10 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
             .is_some_and(|pct| (0.0..input.max_ram_pct).contains(&pct));
     let gated = !ram_open || input.cpu_gated;
     let held = gated || input.provider_headroom == 0;
+    let burn_headroom = input
+        .burn_provider_headroom
+        .unwrap_or(input.provider_headroom)
+        .min(input.provider_headroom);
 
     let local = input.hosts.iter().find(|h| h.host_id == LOCAL_HOST);
     let local_names = [LOCAL_HOST, local.map_or(LOCAL_HOST, |h| h.label.as_str())];
@@ -372,12 +445,12 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
                     std::borrow::Cow::Borrowed,
                 );
                 let load = input.loads.get(id).copied().unwrap_or_default();
-                let cap = if pool.enabled {
-                    load.active
-                        .saturating_add(load.queued)
-                        .min(pool.max_workers.map_or(usize::MAX, |max| max as usize))
-                } else {
+                let burn_held = pool.refill_mode == RefillMode::BurnUntilOnPace && burn_headroom == 0;
+                let cap = if !pool.enabled {
                     0
+                } else {
+                    let demand = if burn_held { load.active } else { load.active.saturating_add(load.queued) };
+                    demand.min(pool.max_workers.map_or(usize::MAX, |max| max as usize))
                 };
                 Entry {
                     configured,
@@ -389,6 +462,7 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
                     starts: 0,
                     kept: 0,
                     remote: false,
+                    burn_held,
                     pool,
                 }
             });
@@ -407,13 +481,17 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
         .map(|e| e.load.active)
         .fold(input.unattributed_active, usize::saturating_add);
     let mut here: Vec<_> = entries.iter_mut().filter(|e| e.local && e.pool.enabled).collect();
-    set_targets(&mut here, input.max_active_streams.saturating_sub(occupied));
+    set_targets(&mut here, input.max_active_streams.saturating_sub(occupied), burn_headroom);
     if held {
         for entry in &mut here {
             entry.target = entry.target.min(entry.load.active);
         }
     }
-    set_starts(&mut here, if held { 0 } else { free.min(input.provider_headroom) });
+    set_starts(
+        &mut here,
+        if held { 0 } else { free.min(input.provider_headroom) },
+        if held { 0 } else { burn_headroom },
+    );
 
     let mut hosts: Vec<_> = input
         .hosts
@@ -451,11 +529,17 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
             });
         entry.kept = entry.target;
     }
+    let local_burn_starts: usize = entries
+        .iter()
+        .filter(|e| e.local && !e.remote && e.pool.refill_mode == RefillMode::BurnUntilOnPace)
+        .map(|e| e.starts)
+        .sum();
+    let away_burn_headroom = burn_headroom.saturating_sub(local_burn_starts);
     let mut away: Vec<_> =
         entries.iter_mut().filter(|e| e.pool.enabled && (!e.local || e.remote)).collect();
     let away_active = away.iter().map(|e| e.load.active).fold(0, usize::saturating_add);
-    set_targets(&mut away, remote_free.saturating_add(away_active));
-    set_starts(&mut away, remote_free);
+    set_targets(&mut away, remote_free.saturating_add(away_active), away_burn_headroom);
+    set_starts(&mut away, remote_free, away_burn_headroom);
 
     // Restricted projects choose first, so flexible ones do not take their only hosts.
     let mut order: Vec<_> = (0..entries.len()).collect();
@@ -465,6 +549,12 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
         placements[i] = place(&entries[i].pool, entries[i].starts, &mut hosts);
     }
 
+    let burn_allocated: usize = entries
+        .iter()
+        .filter(|e| e.pool.refill_mode == RefillMode::BurnUntilOnPace)
+        .map(|e| e.starts)
+        .sum();
+    debug_assert!(burn_allocated <= burn_headroom);
     let mut reserved = 0;
     let projects = entries
         .into_iter()
@@ -483,15 +573,24 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
             }
             let reason = if !e.pool.enabled {
                 PoolReason::Disabled
-            } else if e.load.active + e.load.queued == 0 {
-                PoolReason::NoDemand
             } else if e.load.active > e.target {
                 PoolReason::Draining
-            } else if e.load.queued == 0 || e.load.active + e.starts >= e.load.active + e.load.queued {
+            } else if e.load.queued == 0 {
+                if e.pool.refill_mode == RefillMode::BurnUntilOnPace {
+                    PoolReason::EmptyBacklogPaused
+                } else if e.load.active == 0 {
+                    PoolReason::NoDemand
+                } else {
+                    PoolReason::DemandMet
+                }
+            } else if e.load.active + e.starts >= e.load.active + e.load.queued {
                 PoolReason::DemandMet
             } else if e.pool.max_workers.is_some_and(|max| e.load.active + e.starts >= max as usize) {
                 PoolReason::AtMaxWorkers
-            } else if input.provider_headroom == 0 {
+            } else if input.provider_headroom == 0
+                || e.burn_held
+                || (e.pool.refill_mode == RefillMode::BurnUntilOnPace && burn_allocated >= burn_headroom)
+            {
                 PoolReason::ProviderHeld
             } else if !e.local {
                 PoolReason::NoEligibleHost

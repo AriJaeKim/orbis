@@ -76,6 +76,8 @@ pub(crate) fn overlay(
 pub(crate) struct ProviderPace {
     pub reset_burn: Option<bool>,
     pub weekly_posture: Option<GlidePathPosture>,
+    pub weekly_gap_pct: Option<f64>,
+    pub weekly_used_pct: Option<f64>,
 }
 
 /// Reads the same windows and glide-path thresholds as Maximize Usage, even when that is off.
@@ -93,6 +95,7 @@ pub(crate) fn provider_pace(
     else {
         return ProviderPace::default();
     };
+    let glide = weekly_glide(status, providers, kind, now);
     ProviderPace {
         reset_burn: pre_reset_burn_active_with_toggles(
             status,
@@ -100,16 +103,18 @@ pub(crate) fn provider_pace(
             kind,
             &read_cloud_meter(status, kind, now),
         ),
-        weekly_posture: weekly_posture(status, providers, kind, now),
+        weekly_posture: glide.map(|(posture, _, _)| posture),
+        weekly_gap_pct: glide.map(|(_, gap_pct, _)| gap_pct),
+        weekly_used_pct: glide.map(|(_, _, used_pct)| used_pct),
     }
 }
 
-fn weekly_posture(
+fn weekly_glide(
     status: &Value,
     providers: &Value,
     provider: ProviderKind,
     now: DateTime<Utc>,
-) -> Option<GlidePathPosture> {
+) -> Option<(GlidePathPosture, f64, f64)> {
     let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
     let pace = telemetry(status, providers, provider, now, now_s);
     let snapshot = MaximizeSnapshot {
@@ -124,7 +129,12 @@ fn weekly_posture(
         .levers
         .into_iter()
         .find_map(|lever| match lever.action {
-            LeverAction::WeeklyGlidePath { posture, .. } => Some(posture),
+            LeverAction::WeeklyGlidePath {
+                posture,
+                used_pct,
+                gap_pct,
+                ..
+            } => Some((posture, gap_pct, used_pct)),
             _ => None,
         })
 }

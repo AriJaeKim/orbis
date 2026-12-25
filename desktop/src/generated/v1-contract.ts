@@ -76,7 +76,7 @@ import type {
 } from "./v1-pools";
 export type {
   ElasticPoolsReason, EngineLimits, HostGuard, HostPlacement, PoolHost, ProjectPool,
-  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse, SlotRefill
+  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse, RefillMode, SlotRefill
 } from "./v1-pools";
 import type {
   CreateProjectMemory, PatchProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,

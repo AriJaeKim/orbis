@@ -38,6 +38,7 @@ export type ProjectPool = {
   preferred_hosts?: Array<string>;
   priority_weight?: number;
   project_id: string;
+  refill_mode?: RefillMode;
   stretch_enabled?: boolean;
 };
 export type ProjectPoolReason =
@@ -52,7 +53,8 @@ export type ProjectPoolReason =
   | "cpu_gated"
   | "provider_held"
   | "no_eligible_host"
-  | "no_launchable_work";
+  | "no_launchable_work"
+  | "empty_backlog_paused";
 export type ProjectPoolStatus = {
   active_workers: number;
   allocated_budget: number;
@@ -70,6 +72,7 @@ export type ProjectPoolsResponse = {
   active_workers: number;
   cpu_gated: boolean;
   cpu_pct?: number | null;
+  empty_backlog_paused?: boolean;
   global_available_slots: number;
   hosts: Array<PoolHost>;
   max_active_streams: number;
@@ -84,6 +87,7 @@ export type ProjectPoolsResponse = {
   schema_version: number;
   unattributed_workers: number;
 };
+export type RefillMode = "always" | "burn_until_on_pace";
 export type SlotRefill = {
   burn_min_streams?: number | null;
   enabled: boolean;

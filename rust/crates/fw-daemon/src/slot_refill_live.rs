@@ -121,7 +121,10 @@ fn backlog(
     routes: &mut Routes,
     input: &mut Input,
 ) -> Option<()> {
-    let Some(mut db) = open_backlog(dir)? else { return Some(()) };
+    let Some(mut db) = open_backlog(dir)? else {
+        routes.empty_backlog = true;
+        return Some(());
+    };
     let tx = db.transaction().ok()?;
     let mut keys = tx.prepare("SELECT DISTINCT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL LIMIT ?").ok()?;
     input.snapshot.active_conflict_keys = keys
@@ -185,6 +188,7 @@ fn backlog(
                 path = Some(plan.path);
             }
             let prompt = crate::backlog::refill_prompt(&row.get::<_, String>(9)?, &repo, branch.as_deref().unwrap_or_default(), &title, &notes);
+            let refill_mode = budget.as_ref().map_or(fw_core::elastic_pools::RefillMode::Always, |b| b.refill_mode(&repo));
             Ok(Some((RefillCandidate {
                 task_id: id,
                 priority: match row.get::<_, String>(1)?.as_str() {
@@ -200,7 +204,7 @@ fn backlog(
                 is_heavy_local: true,
                 remote_eligible: false,
                 conflict_key: path,
-            }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?), project)))
+            }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?), project, refill_mode)))
         }).ok()?;
     let mut skipped_for_capacity = false;
     let mut last_position = None;
@@ -213,7 +217,7 @@ fn backlog(
             break;
         }
         scanned += 1;
-        let Some((mut candidate, provision, imported, prompt, revision, position, project)) = row.ok()? else {
+        let Some((mut candidate, provision, imported, prompt, revision, position, project, refill_mode)) = row.ok()? else {
             continue;
         };
         routes.rows_left -= 1;
@@ -235,7 +239,7 @@ fn backlog(
             }
         }
         // Revalidate at claim time too, since a checkout can disappear after planning.
-        let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, position.clone(), &input.snapshot) else {
+        let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, position.clone(), &input.snapshot, refill_mode) else {
             continue;
         };
         if automatic
@@ -266,12 +270,17 @@ fn backlog(
         }
         routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
         routes.cursor = None;
+        routes.record_kept_candidate(&provider);
         candidate.provider = provider;
         if let (Some(budget), Some(project)) = (&budget, project) {
             budget.offer(&project);
         }
         input.candidates.push(candidate);
     }
+    routes.empty_backlog = match &budget {
+        Some(budget) => !budget.queued,
+        None => complete && scanned == 0,
+    };
     if let Some(budget) = &budget
         && complete && scanned < MAX_POOL_ROWS && !skipped_for_capacity
     {
@@ -306,7 +315,11 @@ fn local(
     let policy = effective_policy(dir, t, config);
     let streams = ProviderStreams::read(t, policy.as_ref(), config, status, routes.providers, ram, cpu);
     let headroom = streams.headroom(active);
+    let burn_headroom = streams.burn_eligible_headroom(active);
     let burn = streams.allows_burn();
+    routes.burn_eligible = streams.burn_eligible;
+    routes.burn_weights = streams.burn_weights;
+    routes.seed_burn_assigned();
     let mut input = Input {
         snapshot: SlotSnapshot {
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
@@ -328,7 +341,8 @@ fn local(
     {
         // Unknown occupancy already blocks every start.
         let live = pools::Live {
-            t, policy, active: active.unwrap_or(usize::MAX), provider_headroom: headroom, burn, ram, cpu,
+            t, policy, active: active.unwrap_or(usize::MAX), provider_headroom: headroom,
+            burn_provider_headroom: burn_headroom, burn, ram, cpu,
         };
         let budget = live.budget(dir, &routes.resting)?;
         routes.burn_queued |= burn && budget.queued;
@@ -557,6 +571,13 @@ pub(crate) fn tick(
                                     {
                                         return Err("provider_held");
                                     }
+                                    if route.refill_mode == fw_core::elastic_pools::RefillMode::BurnUntilOnPace
+                                        && !pacing::provider_burn_until_on_pace_eligible(
+                                            status, &modes, routes.providers, Some(settings), &candidate.provider, chrono::Utc::now(),
+                                        )
+                                    {
+                                        return Err("provider_held");
+                                    }
                                     fresh = effective_policy(dir, settings, &config)
                                         .filter(|p| p.enabled)
                                         .ok_or("refill_disabled")?;
@@ -636,6 +657,7 @@ pub(crate) fn tick(
                 "ledger_error"
             }
         }
+        (_, Some(_), Some(_), Some(0)) if routes.empty_backlog => "empty_backlog_paused",
         _ => "idle",
     };
     let refresh = automatic
@@ -676,6 +698,7 @@ pub(crate) fn tick(
         "active_slots":active,"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
         "open_slots":active.map(|n|final_cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
     summary["burn_active"] = json!(burn_active);
+    summary["empty_backlog_paused"] = json!(dispatch_status == "empty_backlog_paused");
     summary["parallel_providers"] = json!(allowed_providers(&snapshot, &snapshot.burn_mode_providers));
     summary["serial_providers"] = json!(allowed_providers(&snapshot, &snapshot.serial_providers));
     if policy.elastic {
@@ -692,3 +715,7 @@ pub(crate) fn tick(
 #[cfg(test)]
 #[path = "slot_refill_live_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "slot_refill_burn_mode_tests.rs"]
+mod burn_mode_tests;

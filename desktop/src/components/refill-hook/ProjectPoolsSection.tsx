@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
-import type { ProjectPoolsResponse } from "../../generated/v1-contract";
+import type { ProjectPoolsResponse, RefillMode } from "../../generated/v1-contract";
 import {
   ANY_HOST, fromDraft, hostSummary, newGuard, newPool, projectSlug, projectSummary, toDraft, unlistedProjects,
   type GuardDraft, type PoolDraft, type PoolSettings,
@@ -41,6 +41,13 @@ function PoolCard({ pool, status, onChange, onRemove }: {
     </div>
     <Field label="Preferred computers">
       <input className="rh-input" value={pool.hosts} placeholder="Any" onChange={(e) => onChange({ hosts: e.target.value })} />
+    </Field>
+    <Field label="Refill mode">
+      <select className="rh-input" value={pool.refillMode}
+        onChange={(e) => onChange({ refillMode: e.target.value as RefillMode })}>
+        <option value="always">Always</option>
+        <option value="burn_until_on_pace">Burn until on pace</option>
+      </select>
     </Field>
     <div className="rh-input-row">
       <Check label="Enabled" checked={pool.enabled} onChange={(enabled) => onChange({ enabled })} />
@@ -110,6 +117,7 @@ export function ProjectPoolsSection({ settings, live, onSave }: EditorProps) {
         <span className="rh-pill">{live.global_available_slots} free</span>
         {live.ram_gated && <span className="rh-pill">RAM limit reached or unknown</span>}
         {live.cpu_gated && <span className="rh-pill">CPU limit reached or unknown</span>}
+        {live.empty_backlog_paused && <span className="rh-pill rh-pill-off" data-testid="project-pools-empty-backlog">Empty backlog — refill paused</span>}
         {!live.refill_enabled && <span className="rh-pill rh-pill-off">Automatic refill is off</span>}
       </div>}
     </header>

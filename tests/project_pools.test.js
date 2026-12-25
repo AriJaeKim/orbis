@@ -158,3 +158,29 @@ test("rejects long saved names and labels over 128 bytes", async () => {
   await ui.click("Save pools");
   assert.equal(ui.patches[0].engine_settings.slot_refill.project_pools[0].label, "é".repeat(64));
 });
+
+test("round-trips refill_mode and shows empty_backlog_paused status", async () => {
+  const state = engine();
+  state.slot_refill.project_pools = [{project_id: "orbis", label: "Orbis", refill_mode: "burn_until_on_pace"}];
+  const ui = await mount({engine_settings: state});
+  assert.equal(ui.inputs("Refill mode")[0].value, "burn_until_on_pace");
+  ui.live.empty_backlog_paused = true;
+  ui.live.projects[0].reason = "empty_backlog_paused";
+  await ui.window.tick();
+  assert.match(ui.section.text, /Empty backlog — refill paused/);
+  assert.match(ui.section.text, /Paused \(empty backlog\)/);
+
+  ui.inputs("Repository name")[0].value = "elnath";
+  ui.click("Add project");
+  assert.equal(ui.inputs("Refill mode")[1].value, "always");
+  ui.inputs("Refill mode")[1].value = "burn_until_on_pace";
+  ui.inputs("Refill mode")[0].value = "always";
+  await ui.click("Save pools");
+  assert.equal(ui.status(), "Saved.");
+  assert.deepEqual(
+    ui.patches[0].engine_settings.slot_refill.project_pools.map((p) => [p.project_id, p.refill_mode]),
+    [["orbis", "always"], ["elnath", "burn_until_on_pace"]]
+  );
+  assert.equal(ui.inputs("Refill mode")[0].value, "always");
+  assert.equal(ui.inputs("Refill mode")[1].value, "burn_until_on_pace");
+});
