@@ -24,10 +24,14 @@ use self::{
     scan::collect_candidates,
 };
 use super::{
-    DeliveryError, DeliveryMode, LiveServices, MAX_BODY, active_question, bridge, cache,
-    local_runtime, mcp, open, sendable, thread_binding,
+    DeliveryError, DeliveryMode, LiveServices, MAX_BODY, bridge, cache, local_runtime, mcp, open,
+    sendable, thread_binding,
 };
-use crate::threads::{ThreadKey, ThreadStore, bookmark::VerifiedBookmark};
+use crate::threads::{
+    ThreadKey, ThreadStore,
+    bookmark::{BookmarkSource, VerifiedBookmark},
+    profile::ThreadProfile,
+};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,7 +39,7 @@ use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -186,6 +190,7 @@ pub(crate) struct EscalationPlan {
     pub(crate) turn_age_secs: i64,
     pub(crate) idle_secs: i64,
     pub(crate) bookmark_label: &'static str,
+    pub(crate) ml_tainted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +224,24 @@ pub(crate) struct StuckTurnWatchdog {
     next_due: Arc<Mutex<Option<Instant>>>,
 }
 
+/// Resets `running` and schedules `next_due` on normal return OR unwind panic.
+struct RunGuard {
+    running: Arc<AtomicBool>,
+    next_due: Arc<Mutex<Option<Instant>>>,
+    tick_interval: Duration,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .next_due
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(Instant::now() + self.tick_interval);
+        self.running.store(false, Ordering::Release);
+    }
+}
+
 impl StuckTurnWatchdog {
     pub(crate) fn from_env() -> Self {
         Self::with_config(WatchdogConfig::from_env())
@@ -243,11 +266,24 @@ impl StuckTurnWatchdog {
         if live.daemon_dir.is_none() || live.bridge_userdata.is_none() {
             return false;
         }
+        let live = live.clone();
+        let config = self.config;
+        self.spawn_worker_if_due(permit, move || {
+            let _ = run_pass(&live, &threads, config, chrono::Utc::now().timestamp_millis());
+        })
+    }
+
+    pub(super) fn spawn_worker_if_due(
+        &self,
+        permit: impl Send + 'static,
+        work: impl FnOnce() + Send + 'static,
+    ) -> bool {
         let now = Instant::now();
         {
-            let Ok(guard) = self.next_due.lock() else {
-                return false;
-            };
+            let guard = self
+                .next_due
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if guard.is_some_and(|due| now < due) {
                 return false;
             }
@@ -259,19 +295,19 @@ impl StuckTurnWatchdog {
         {
             return false;
         }
-        let live = live.clone();
-        let config = self.config;
+        let tick_interval = self.config.tick_interval;
         let running = Arc::clone(&self.running);
         let next_due = Arc::clone(&self.next_due);
         let spawned = thread::Builder::new()
             .name("fw-stuck-turn-watchdog".into())
             .spawn(move || {
                 let _permit = permit;
-                let _ = run_pass(&live, &threads, config, chrono::Utc::now().timestamp_millis());
-                if let Ok(mut guard) = next_due.lock() {
-                    *guard = Some(Instant::now() + config.tick_interval);
-                }
-                running.store(false, Ordering::Release);
+                let _guard = RunGuard {
+                    running,
+                    next_due,
+                    tick_interval,
+                };
+                work();
             });
         if spawned.is_err() {
             self.running.store(false, Ordering::Release);
@@ -340,6 +376,7 @@ pub(crate) fn decide_escalation(
                 turn_age_secs,
                 idle_secs,
                 bookmark_label: bookmark.label(),
+                ml_tainted: *ml_tainted,
             }))
         }
         BookmarkStatus::Stale { .. } | BookmarkStatus::Missing => {
@@ -370,6 +407,7 @@ pub(crate) fn decide_escalation(
                 turn_age_secs,
                 idle_secs,
                 bookmark_label: bookmark.label(),
+                ml_tainted: false,
             }))
         }
     }
@@ -436,9 +474,23 @@ where
     report.scanned = candidates.len();
     let ml_isolation = crate::toggles::ml_isolation_enabled(daemon_dir);
     for candidate in candidates {
-        let bookmark = load_bookmark_status(threads, &candidate.thread_id, now_ms, config);
-        let ml_target_allowed = !ml_isolation
-            || thread_binding(userdata, &candidate.thread_id, DeliveryMode::Queue).is_some();
+        if crate::estop::active(daemon_dir) {
+            break;
+        }
+        let bookmark = load_bookmark_status(
+            threads,
+            &candidate.thread_id,
+            candidate.active_started_at_ms,
+            now_ms,
+            config,
+        );
+        let ml_target_allowed = if matches!(bookmark, BookmarkStatus::Fresh { ml_tainted: true, .. })
+            && ml_isolation
+        {
+            thread_binding(userdata, &candidate.thread_id, DeliveryMode::Auto).is_some()
+        } else {
+            true
+        };
         let plan = match decide_escalation(
             &candidate,
             &bookmark,
@@ -474,14 +526,46 @@ where
             }
         }
         let thread_id = plan.thread_id.clone();
-        let recheck = |_: bool| {
-            !crate::estop::active(daemon_dir)
-                && local_runtime(userdata, service.port)
-                && sendable(daemon_dir, &thread_id)
-                && open(userdata)
-                    .ok()
-                    .and_then(|db| active_question(&db, &thread_id).ok())
-                    == Some(false)
+        let active_run_id = plan.active_run_id.clone();
+        let queued_run_id = plan.queued_run_id.clone();
+        let ml_tainted_restart =
+            plan.action == EscalationAction::RestartFresh && plan.ml_tainted;
+        let recheck = |persist: bool| {
+            if crate::estop::active(daemon_dir)
+                || !local_runtime(userdata, service.port)
+                || !sendable(daemon_dir, &thread_id)
+            {
+                return false;
+            }
+            let Ok(db) = open(userdata) else {
+                return false;
+            };
+            if !scan::verify_candidate_still_stuck(
+                &db,
+                &thread_id,
+                &active_run_id,
+                &queued_run_id,
+                config,
+                now_ms,
+            ) {
+                return false;
+            }
+            drop(db);
+            if ml_tainted_restart {
+                if crate::toggles::ml_isolation_enabled(daemon_dir)
+                    && thread_binding(userdata, &thread_id, DeliveryMode::Auto).is_none()
+                {
+                    return false;
+                }
+                if persist
+                    && !threads
+                        .lock()
+                        .is_ok_and(|s| s.reconcile_takeover(&thread_id, None, true).is_ok())
+                {
+                    return false;
+                }
+            }
+            true
         };
         match send(userdata, service.port, &plan, &recheck) {
             Ok(_) => {
@@ -529,6 +613,7 @@ fn log_escalation(plan: &EscalationPlan, outcome: &str) {
 fn load_bookmark_status(
     threads: &Mutex<ThreadStore>,
     thread_id: &str,
+    active_started_at_ms: i64,
     now_ms: i64,
     config: WatchdogConfig,
 ) -> BookmarkStatus {
@@ -541,17 +626,13 @@ fn load_bookmark_status(
     let Ok((profile, Some(verified))) = store.load_bookmark_with_profile(&key) else {
         return BookmarkStatus::Missing;
     };
-    classify_bookmark(
-        &verified,
-        profile.bindings.ml_claude_excluded == Some(true),
-        now_ms,
-        config,
-    )
+    classify_bookmark(&verified, &profile, active_started_at_ms, now_ms, config)
 }
 
 pub(super) fn classify_bookmark(
     verified: &VerifiedBookmark,
-    profile_ml_excluded: bool,
+    profile: &ThreadProfile,
+    active_started_at_ms: i64,
     now_ms: i64,
     config: WatchdogConfig,
 ) -> BookmarkStatus {
@@ -564,11 +645,16 @@ pub(super) fn classify_bookmark(
         return BookmarkStatus::Missing;
     }
     let age_secs = elapsed_secs(now_ms, saved_ms);
-    if age_secs > config.bookmark_freshness_secs {
+    if age_secs > config.bookmark_freshness_secs
+        || profile.runtime.last_restore_sha.as_deref()
+            == Some(verified.bookmark.content_sha256.as_str())
+        || verified.bookmark.source == BookmarkSource::AutoCompact
+        || saved_ms < active_started_at_ms
+    {
         return BookmarkStatus::Stale { age_secs };
     }
     let prompt_context = verified.prompt_context();
-    let ml_tainted = profile_ml_excluded
+    let ml_tainted = profile.bindings.ml_claude_excluded == Some(true)
         || crate::dispatch_eval::ml_isolation::marker(&prompt_context)
         || crate::dispatch_eval::ml_isolation::marker(&verified.bookmark.summary);
     BookmarkStatus::Fresh {
@@ -578,7 +664,7 @@ pub(super) fn classify_bookmark(
     }
 }
 
-fn elapsed_secs(now_ms: i64, then_ms: i64) -> i64 {
+pub(super) fn elapsed_secs(now_ms: i64, then_ms: i64) -> i64 {
     if now_ms <= then_ms {
         0
     } else {
@@ -608,3 +694,7 @@ fn deterministic_request_id(
 #[cfg(test)]
 #[path = "stuck_turn_watchdog_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stuck_turn_watchdog_regression_tests.rs"]
+mod regression_tests;

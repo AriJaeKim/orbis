@@ -2,21 +2,14 @@
 use super::{EscalationAction, EscalationPlan, MS_PER_SEC};
 use crate::storage;
 use serde::{Deserialize, Serialize};
-use std::{
-    io,
-    path::Path,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{io, path::Path};
 
 const MAX_TRACKED_ATTEMPTS: usize = 512;
 const ATTEMPT_TTL_SECS: i64 = 24 * 60 * 60;
-const MAX_STATE_BYTES: usize = 256 * 1024;
+pub(super) const MAX_STATE_BYTES: usize = 256 * 1024;
 const STATE_SCHEMA_VERSION: u32 = 1;
-const STATE_FILE: &str = "stuck-turn-watchdog.json";
-const LOCK_FILE: &str = "stuck-turn-watchdog.lock";
-const LOCK_WAIT_MS: u64 = 250;
-const LOCK_POLL_MS: u64 = 5;
+pub(super) const STATE_FILE: &str = "stuck-turn-watchdog.json";
+pub(super) const LOCK_FILE: &str = "stuck-turn-watchdog.lock";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,8 +108,37 @@ fn read_ledger(path: &Path) -> io::Result<LedgerFile> {
     Ok(ledger)
 }
 
-fn write_ledger(path: &Path, ledger: &LedgerFile) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(ledger).map_err(io::Error::other)?;
+#[derive(Serialize)]
+struct LedgerView<'a> {
+    schema_version: u32,
+    attempts: &'a [AttemptRecord],
+}
+
+fn write_ledger(path: &Path, ledger: &mut LedgerFile) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(ledger).map_err(io::Error::other)?;
+    if bytes.len() > MAX_STATE_BYTES && !ledger.attempts.is_empty() {
+        let mut lo = 1usize;
+        let mut hi = ledger.attempts.len();
+        let mut best = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = serde_json::to_vec(&LedgerView {
+                schema_version: ledger.schema_version,
+                attempts: &ledger.attempts[mid..],
+            })
+            .map_err(io::Error::other)?;
+            if candidate.len() <= MAX_STATE_BYTES {
+                best = Some((mid, candidate));
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if let Some((drop_count, fitted)) = best {
+            ledger.attempts.drain(0..drop_count);
+            bytes = fitted;
+        }
+    }
     if bytes.len() > MAX_STATE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -126,29 +148,12 @@ fn write_ledger(path: &Path, ledger: &LedgerFile) -> io::Result<()> {
     storage::atomic_private(path, &bytes)
 }
 
-fn acquire_ledger_lock(daemon_dir: &Path) -> io::Result<storage::FileLock> {
-    let lock_path = daemon_dir.join(LOCK_FILE);
-    let deadline = Instant::now() + Duration::from_millis(LOCK_WAIT_MS);
-    loop {
-        if let Some(guard) = storage::lock(&lock_path)? {
-            return Ok(guard);
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "stuck-turn watchdog lock busy",
-            ));
-        }
-        thread::sleep(Duration::from_millis(LOCK_POLL_MS));
-    }
-}
-
 pub(super) fn reserve_attempt(
     daemon_dir: &Path,
     plan: &EscalationPlan,
     now_ms: i64,
 ) -> io::Result<bool> {
-    let _guard = acquire_ledger_lock(daemon_dir)?;
+    let _guard = storage::store_lock(&daemon_dir.join(LOCK_FILE))?;
     let path = daemon_dir.join(STATE_FILE);
     let mut ledger = read_ledger(&path)?;
     ledger.prune(now_ms);
@@ -167,7 +172,7 @@ pub(super) fn reserve_attempt(
         recorded_at_ms: now_ms,
     });
     ledger.prune(now_ms);
-    write_ledger(&path, &ledger)?;
+    write_ledger(&path, &mut ledger)?;
     Ok(true)
 }
 
@@ -176,7 +181,7 @@ pub(super) fn settle_attempt(
     request_id: &str,
     outcome: SettleOutcome,
 ) -> io::Result<()> {
-    let _guard = acquire_ledger_lock(daemon_dir)?;
+    let _guard = storage::store_lock(&daemon_dir.join(LOCK_FILE))?;
     let path = daemon_dir.join(STATE_FILE);
     let mut ledger = read_ledger(&path)?;
     match outcome {
@@ -206,5 +211,5 @@ pub(super) fn settle_attempt(
             });
         }
     }
-    write_ledger(&path, &ledger)
+    write_ledger(&path, &mut ledger)
 }

@@ -66,6 +66,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("t3_appointment_intent", "t3-appointment.pending.json", LockOrLog, "http::thread_ownership", None),
     store!("t3_handoff", "t3-handoff-checkpoints.json", CanonicalJson, "t3_handoff", None),
     store!("t3_handoff_lock", "t3-handoff-checkpoints.lock", LockOrLog, "t3_handoff", None),
+    store!("stuck_turn_watchdog", "stuck-turn-watchdog.json", CanonicalJson, "t3_chat::stuck_turn_watchdog::ledger", None),
+    store!("stuck_turn_watchdog_lock", "stuck-turn-watchdog.lock", LockOrLog, "t3_chat::stuck_turn_watchdog::ledger", None),
     store!("t3_thread_links", "t3-thread-links.json", CanonicalJson, "http::thread_ownership", None),
     store!("t3_thread_history", "t3-history-*.json", CanonicalJson, "http::thread_ownership", None),
     store!("t3_thread_images", "t3-images-*.bin", StagedMedia, "http::thread_ownership", None),

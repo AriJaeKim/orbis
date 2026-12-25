@@ -12,9 +12,9 @@ use std::{
     sync::{Arc, Barrier, Mutex},
 };
 
-const THREAD_ID: &str = "mcp:launch:watchdog-1";
-const PORT: u16 = 3773;
-const BASE_NOW_SECS: i64 = 1_798_000_000;
+pub(super) const THREAD_ID: &str = "mcp:launch:watchdog-1";
+pub(super) const PORT: u16 = 3773;
+pub(super) const BASE_NOW_SECS: i64 = 1_798_000_000;
 
 struct UpT3Prober;
 
@@ -31,12 +31,12 @@ impl ServiceProbeBackend for UpT3Prober {
     }
 }
 
-struct Fixture {
-    _daemon_dir: TempDir,
-    userdata_dir: TempDir,
-    live: LiveServices,
-    threads: Arc<Mutex<ThreadStore>>,
-    db_path: std::path::PathBuf,
+pub(super) struct Fixture {
+    pub(super) _daemon_dir: TempDir,
+    pub(super) userdata_dir: TempDir,
+    pub(super) live: LiveServices,
+    pub(super) threads: Arc<Mutex<ThreadStore>>,
+    pub(super) db_path: std::path::PathBuf,
 }
 
 impl Drop for Fixture {
@@ -46,7 +46,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let daemon_dir = TempDir::new(&format!("wd-daemon-{name}"));
         let userdata_dir = TempDir::new(&format!("wd-t3-{name}"));
         let db_path = userdata_dir.path().join("statev2.sqlite");
@@ -122,11 +122,11 @@ impl Fixture {
         }
     }
 
-    fn db(&self) -> Connection {
+    pub(super) fn db(&self) -> Connection {
         Connection::open(&self.db_path).unwrap()
     }
 
-    fn insert_run(
+    pub(super) fn insert_run(
         &self,
         run_id: &str,
         ordinal: i64,
@@ -145,7 +145,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn insert_turn_item(&self, item_id: &str, run_id: &str, ordinal: i64, updated_at_secs: i64) {
+    pub(super) fn insert_turn_item(&self, item_id: &str, run_id: &str, ordinal: i64, updated_at_secs: i64) {
         let ts = iso(updated_at_secs);
         self.db()
             .execute(
@@ -164,14 +164,23 @@ impl Fixture {
             .unwrap();
     }
 
-    fn save_bookmark(&self, summary: &str, saved_at_secs: i64) -> VerifiedBookmark {
+    pub(super) fn save_bookmark(&self, summary: &str, saved_at_secs: i64) -> VerifiedBookmark {
+        self.save_bookmark_with_source(summary, saved_at_secs, BookmarkSource::AutoClear)
+    }
+
+    pub(super) fn save_bookmark_with_source(
+        &self,
+        summary: &str,
+        saved_at_secs: i64,
+        source: BookmarkSource,
+    ) -> VerifiedBookmark {
         let key = ThreadKey::parse(&format!("t3:{THREAD_ID}")).unwrap();
         let store = self.threads.lock().unwrap();
         store
             .save_bookmark(
                 &key,
                 BookmarkInput {
-                    source: BookmarkSource::AutoClear,
+                    source,
                     summary: summary.into(),
                     message_id: None,
                     active_goals: vec!["Finish Slice 4".into()],
@@ -187,11 +196,11 @@ impl Fixture {
     }
 }
 
-fn iso(secs: i64) -> String {
+pub(super) fn iso(secs: i64) -> String {
     Utc.timestamp_opt(secs, 0).unwrap().to_rfc3339()
 }
 
-fn ok_receipt(plan: &EscalationPlan) -> Result<Value, DeliveryError> {
+pub(super) fn ok_receipt(plan: &EscalationPlan) -> Result<Value, DeliveryError> {
     let delivery = match plan.action {
         EscalationAction::RestartFresh => "restarted",
         EscalationAction::Steer => "steered",
