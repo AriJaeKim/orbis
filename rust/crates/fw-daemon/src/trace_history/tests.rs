@@ -594,3 +594,19 @@ fn list_normalizes_thread_id_filter_like_record_and_delete() {
     assert_eq!(history.delete_thread(&long_id).unwrap(), 1);
     assert!(history.list(Some(&long_id), None, 10).unwrap().is_empty());
 }
+
+#[test]
+fn purge_thread_clears_rows_without_blocking_future_records() {
+    let dir = TempDir::new("trace-purge-live");
+    let history = history(&dir);
+    history.record(&result("run-1", "call-1", "before purge"));
+    assert_eq!(history.list(Some("thread-1"), None, 10).unwrap().len(), 1);
+
+    assert_eq!(history.purge_thread("thread-1").unwrap(), 1);
+    assert!(history.list(Some("thread-1"), None, 10).unwrap().is_empty());
+
+    history.record(&result("run-2", "call-2", "after purge"));
+    let rows = history.list(Some("thread-1"), None, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].run_id, "run-2");
+}

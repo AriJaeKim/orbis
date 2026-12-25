@@ -66,8 +66,12 @@ struct DbState {
 /// disabled) and run bounded SQLite maintenance without creating a missing file.
 pub(crate) fn maintain_store(state_dir: &Path) -> StoreOutcome {
     let path = state_dir.join(store::FILE_NAME);
-    if matches!(store::exists(&path), Ok(true)) {
-        let _ = TraceHistory::shared(state_dir).enforce_retention();
+    if matches!(store::exists(&path), Ok(true))
+        && let Err(err) = TraceHistory::shared(state_dir).enforce_retention()
+    {
+        return StoreOutcome::Failed {
+            hint: crate::user_facing_errors::database_error(&err),
+        };
     }
     store::maintain_store(state_dir)
 }
@@ -220,6 +224,14 @@ impl TraceHistory {
             .map(Option::unwrap_or_default)
     }
 
+    /// Delete stored rows for `thread_id` without marking the thread deleted,
+    /// so a live thread continues recording new traces afterwards.
+    pub fn purge_thread(&self, thread_id: &str) -> rusqlite::Result<usize> {
+        self.with_db(false, |db| retention::delete(db, Some(thread_id)))
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Mark `thread_id` as deleted and remove its stored rows (for thread deletion).
     pub fn delete_thread(&self, thread_id: &str) -> rusqlite::Result<usize> {
         let normalized = store::field(thread_id);
         let mut state = lock(&self.db);

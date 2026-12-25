@@ -121,7 +121,7 @@ fn detail(head: &Head, history: &TraceHistory, id: &str) -> Result<Response, Res
 fn delete(head: &Head, history: &TraceHistory) -> Result<Response, Response> {
     let params = query(head, &["thread_id"])?;
     let deleted = match params.get("thread_id") {
-        Some(thread_id) => history.delete_thread(thread_id),
+        Some(thread_id) => history.purge_thread(thread_id),
         None => history.delete_all(),
     }
     .map_err(unavailable)?;
