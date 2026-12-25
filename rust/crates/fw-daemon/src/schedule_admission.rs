@@ -26,6 +26,28 @@ pub(in crate::web_host_routes) fn scheduled_allowed(
     check_scheduled_mode(name, policy).is_ok() && crate::managed::allows(policy, name)
 }
 
+pub(crate) fn overlay_pacing_status(
+    status: &Value,
+    toggle_state: Option<&ToggleState>,
+    toggle_unavailable: bool,
+) -> Option<Value> {
+    if toggle_state.is_none() && !toggle_unavailable {
+        return None;
+    }
+    let mut pacing_status = status.clone();
+    if let Some(state) = toggle_state {
+        crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, state);
+        crate::runtime::overlay_persisted_pacing_modes(
+            &mut pacing_status,
+            &Value::Null,
+            Some(state),
+        );
+    } else if let Some(obj) = pacing_status.as_object_mut() {
+        obj.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+    }
+    Some(pacing_status)
+}
+
 /// Apply the same eligibility mask to initial Auto selection and every retry.
 /// Scheduled Auto runs require tools, including on retries.
 pub(crate) fn auto_providers(
@@ -41,7 +63,7 @@ pub(crate) fn auto_providers(
         let name = kind.as_str();
         if toggle_unavailable
             || !scheduled_allowed(name, managed)
-            || !endpoint_available(snap.status, snap.providers, name, orchestrator)
+            || !endpoint_available(snap.status, snap.providers, None, name, orchestrator)
             || assignment.is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
         {
             disable_provider_in_map(&mut providers, name);
@@ -53,17 +75,19 @@ pub(crate) fn auto_providers(
 pub(super) fn scheduled_available(
     status: &Value,
     providers: &Value,
+    toggle_state: Option<&ToggleState>,
     name: &str,
     orchestrator: bool,
 ) -> bool {
     crate::managed::load(None).is_ok_and(|policy| {
         scheduled_allowed(name, policy.as_ref())
-            && endpoint_available(status, providers, name, orchestrator)
+            && endpoint_available(status, providers, toggle_state, name, orchestrator)
     })
 }
 
 pub(crate) fn available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
-    crate::managed::check(name).is_ok() && endpoint_available(status, providers, name, orchestrator)
+    crate::managed::check(name).is_ok()
+        && endpoint_available(status, providers, None, name, orchestrator)
 }
 
 pub(crate) fn endpoint_flags_available(status: &Value, providers: &Value, name: &str) -> bool {
@@ -89,8 +113,14 @@ pub(crate) fn endpoint_flags_available(status: &Value, providers: &Value, name: 
         })
 }
 
-fn endpoint_available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
-    (orchestrator || !endpoint_is_held(status, providers, None, name))
+fn endpoint_available(
+    status: &Value,
+    providers: &Value,
+    toggle_state: Option<&ToggleState>,
+    name: &str,
+    orchestrator: bool,
+) -> bool {
+    (orchestrator || !endpoint_is_held(status, providers, toggle_state, name))
         && endpoint_flags_available(status, providers, name)
 }
 
@@ -168,12 +198,15 @@ pub(crate) fn admit_pin(
     name: &str,
     model: Option<&str>,
     policy: &AutoRoutePolicy,
+    toggle_state: Option<&ToggleState>,
     context: ComputeContext,
     is_orchestrator: bool,
     live: Option<MemorySnapshot>,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    let memory = safe_memory(snap.status, snap.providers, live)?;
+    let pacing_status = overlay_pacing_status(snap.status, toggle_state, false);
+    let status = pacing_status.as_ref().unwrap_or(snap.status);
+    let memory = safe_memory(status, snap.providers, live)?;
     if model.is_some_and(is_forbidden_model) || (name == "bonsai" && is_qwen_model(model)) {
         return Err("forbidden_model".into());
     }
@@ -187,13 +220,13 @@ pub(crate) fn admit_pin(
     {
         return Err("ml_provider_excluded".into());
     }
-    if !scheduled_available(snap.status, snap.providers, name, is_orchestrator) {
+    if !scheduled_available(status, snap.providers, toggle_state, name, is_orchestrator) {
         return Err("scheduled_thread_provider_unavailable".into());
     }
     if let Some(kind) = cloud_kind(name) {
         let decision = evaluate_for_tier(
             &request(context, kind),
-            snap.status,
+            status,
             snap.providers,
             memory,
             now,
@@ -235,11 +268,14 @@ pub(crate) fn admit_pin(
 pub(in crate::web_host_routes) fn auto_cli(
     status: &Value,
     providers: &Value,
+    toggle_state: Option<&ToggleState>,
     memory: Option<MemorySnapshot>,
     is_orchestrator: bool,
     now: DateTime<Utc>,
     policy: &AutoRoutePolicy,
 ) -> Option<(String, Option<String>)> {
+    let pacing_status = overlay_pacing_status(status, toggle_state, false);
+    let status = pacing_status.as_ref().unwrap_or(status);
     let memory = safe_memory(status, providers, memory).ok()?;
     let decision = evaluate_for_tier(
         &request(ComputeContext::default(), ProviderKind::Codex),
@@ -254,7 +290,7 @@ pub(in crate::web_host_routes) fn auto_cli(
         },
         |kind| {
             SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind)
-                && scheduled_available(status, providers, kind.as_str(), is_orchestrator)
+                && scheduled_available(status, providers, toggle_state, kind.as_str(), is_orchestrator)
         },
     );
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {

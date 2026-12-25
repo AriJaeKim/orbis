@@ -121,7 +121,7 @@ mod schedule_admission_tests {
                 ("agy", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")] {
                 let result = schedule_runner::admission::admit_pin(
                     &Snapshot { status: &status, providers: &providers }, name, Some(model),
-                    &policy, ComputeContext::default(), false, None, fixed_now());
+                    &policy, store.load().ok().as_ref(), ComputeContext::default(), false, None, fixed_now());
                 if phase == "off" {
                     result.unwrap();
                 } else {
@@ -186,6 +186,7 @@ mod schedule_admission_tests {
                 "codex",
                 None,
                 &AutoRoutePolicy::default(),
+                None,
                 target().compute.unwrap(),
                 true,
                 None,
@@ -214,7 +215,7 @@ mod schedule_admission_tests {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let admit = |author| schedule_runner::admission::admit_pin(
             &Snapshot { status: &status, providers: &providers },
-            "claude", None, &AutoRoutePolicy::default(),
+            "claude", None, &AutoRoutePolicy::default(), None,
             ComputeContext { blind_review: true, author_provider: Some(author), ..Default::default() },
             false, None, fixed_now(),
         );
@@ -400,6 +401,200 @@ mod schedule_admission_tests {
             svc2.store().get(&sched2.id).unwrap().unwrap().run_history[0].status,
             OccurrenceStatus::Failed
         );
+    }
+
+    #[test]
+    fn schedule_admission_honors_toggle_holds_and_burn_overlays() {
+        use crate::toggles::{TogglePatch, ToggleStore};
+
+        let dir = crate::storage::tests::TempDir::new("sched-toggle-holds");
+        let toggles = ToggleStore::new(dir.path());
+        toggles
+            .apply_patch(
+                &serde_json::from_value::<TogglePatch>(json!({
+                    "default_schedule_provider": "codex",
+                    "provider_pacing": { "codex": { "mode": "hold" } }
+                }))
+                .unwrap(),
+                10,
+            )
+            .unwrap();
+        let state = toggles.load().unwrap();
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        // Status itself has no hold, but toggles.json holds codex -> admit_pin must reject.
+        assert_eq!(
+            schedule_runner::admission::admit_pin(
+                &Snapshot { status: &status, providers: &providers },
+                "codex",
+                None,
+                &AutoRoutePolicy::default(),
+                Some(&state),
+                ComputeContext::default(),
+                false,
+                None,
+                fixed_now(),
+            )
+            .unwrap_err(),
+            "scheduled_thread_provider_unavailable"
+        );
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let status_c = status.clone();
+        let providers_c = providers.clone();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_toggle_store(toggles.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(fixed_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status_c.clone(), providers_c.clone()))));
+
+        // Explicit pin to toggle-held provider fails pre-admission without calling executor.
+        let mut pinned = schedule_run_for_fallback_test();
+        pinned.provider = Some("codex".into());
+        assert_eq!(
+            dispatcher.dispatch(&pinned).unwrap_err(),
+            "scheduled_thread_provider_unavailable"
+        );
+        assert!(exec.recorded.lock().unwrap().is_empty());
+
+        // Auto schedule with held default_schedule_provider falls back to another CLI.
+        let auto_run = schedule_run_for_fallback_test();
+        dispatcher.dispatch(&auto_run).unwrap();
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(calls[0].provider, "codex");
+        drop(calls);
+
+        // Toggle mode="burn" overrides a stale status.json hold identically to /v1/prompt.
+        let mut stale_held = status.clone();
+        stale_held["provider_pacing_modes"]["codex"] = json!("hold");
+        toggles
+            .apply_patch(
+                &serde_json::from_value::<TogglePatch>(json!({
+                    "provider_pacing": { "codex": { "mode": "burn" } }
+                }))
+                .unwrap(),
+                20,
+            )
+            .unwrap();
+        let burn_state = toggles.load().unwrap();
+        schedule_runner::admission::admit_pin(
+            &Snapshot { status: &stale_held, providers: &providers },
+            "codex",
+            None,
+            &AutoRoutePolicy::default(),
+            Some(&burn_state),
+            ComputeContext::default(),
+            false,
+            None,
+            fixed_now(),
+        )
+        .expect("burn toggle must override stale snapshot hold");
+
+        // Pre-reset burn window in toggles.json is overlaid identically to /v1/prompt,
+        // prioritizing codex in auto_cli when its 5h window is close to reset.
+        let mut pace_status = status;
+        pace_status["meters"]["codex"]["five_hour"] = json!({
+            "pct": 80.0,
+            "resets_at": (fixed_now() + chrono::Duration::minutes(30)).to_rfc3339()
+        });
+        pace_status["meters"]["codex"]["weekly"] = json!({
+            "pct": 50.0,
+            "window_min": 10080,
+            "resets_at": (fixed_now() + chrono::Duration::hours(48)).to_rfc3339()
+        });
+        let without_window = schedule_runner::admission::auto_cli(
+            &pace_status,
+            &providers,
+            None,
+            None,
+            false,
+            fixed_now(),
+            &AutoRoutePolicy::default(),
+        );
+        assert_ne!(
+            without_window.as_ref().map(|(p, _)| p.as_str()),
+            Some("codex"),
+            "without pre-reset burn window, healthier peer should outrank 80% codex"
+        );
+        toggles
+            .apply_patch(
+                &serde_json::from_value::<TogglePatch>(json!({
+                    "provider_pacing": { "codex": { "mode": "normal", "pre_reset_burn_window_mins": 60 } }
+                }))
+                .unwrap(),
+                30,
+            )
+            .unwrap();
+        let window_state = toggles.load().unwrap();
+        let with_window = schedule_runner::admission::auto_cli(
+            &pace_status,
+            &providers,
+            Some(&window_state),
+            None,
+            false,
+            fixed_now(),
+            &AutoRoutePolicy::default(),
+        );
+        assert_eq!(
+            with_window.as_ref().map(|(p, _)| p.as_str()),
+            Some("codex"),
+            "pre-reset burn window toggle must prioritize codex identically to /v1/prompt"
+        );
+    }
+
+    #[test]
+    fn schedule_auto_falls_back_when_project_only_sets_target_provider() {
+        let dir = crate::storage::tests::TempDir::new("sched-target-fallback");
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let feed = store.ensure_project_thread("demo", Some("Demo")).unwrap();
+        fs::write(
+            dir.path().join("projects.json"),
+            json!([{
+                "id": "demo",
+                "orchestrator_thread_id": feed.id,
+                "target": { "provider": "codex", "model": "gpt-6.3-astra", "effort": "high" }
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let toggles = crate::toggles::ToggleStore::new(dir.path());
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "provider_pacing": { "codex": { "mode": "hold" } }
+                }))
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        let exec = Arc::new(ModelRecordingExecutor {
+            calls: Mutex::new(vec![]),
+            missing: vec![],
+        });
+        let mut cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone())
+            .for_schedule();
+        cfg.task_routing_toggles = Some(toggles);
+        cfg.schedule_auto = true;
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let payload = json!({
+            "thread_id": feed.id,
+            "prompt": "Summarize today's commits",
+            "provider": "auto",
+            "record_in_thread": true
+        });
+        let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), "");
+        let resp = route_with_web_host(
+            &raw,
+            &Snapshot { status: &status, providers: &providers },
+            &cfg,
+            None,
+            fixed_now(),
+        );
+        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(calls[0].0, "codex");
     }
 }
 

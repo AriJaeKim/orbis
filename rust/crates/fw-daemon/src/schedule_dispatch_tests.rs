@@ -697,3 +697,92 @@ fn redirected_delegate_schedule_honors_read_only_and_missing_legacy_target_ceili
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exhausted_pinned_schedule_on_restricted_project_reports_quota_exhausted() {
+    use crate::runner::StubAgentRunner;
+    use crate::schedules::{DueScheduleRun, ExecutionMode, ScheduleCategory, ScheduleDispatcher, ScheduleRouting};
+    use crate::threads::ThreadStore;
+    use crate::web_host_routes::{
+        PromptError, PromptExecutionOutput, PromptExecutor, PromptExecutorScheduleDispatcher,
+        ResolvedPromptRequest, WebHostConfig,
+    };
+
+    struct UnusedExec;
+    impl PromptExecutor for UnusedExec {
+        fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+            Err(PromptError::Unavailable("unexpected_call".into()))
+        }
+    }
+
+    let dir = crate::storage::tests::TempDir::new("sched-restricted-quota");
+    let now = Utc::now();
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let feed = store.ensure_project_thread("locked", Some("Locked")).unwrap();
+    std::fs::write(
+        dir.path().join("projects.json"),
+        json!([{"id": "locked", "providers": ["codex"]}]).to_string(),
+    )
+    .unwrap();
+    let mut svc = SessionService::new(store, Arc::new(StubAgentRunner::default()));
+    svc.managed_policy_path = dir.path().join("no-policy.json");
+    let svc = Arc::new(svc);
+    let web = WebHostConfig::new()
+        .with_managed_policy_path(dir.path().join("no-policy.json"))
+        .with_prompt_threads(svc.thread_store())
+        .with_prompt_executor(Arc::new(UnusedExec))
+        .for_schedule();
+    let routes = ScheduleRoutes {
+        balancer: None,
+        telemetry: None,
+        sessions: Arc::clone(&svc),
+        web,
+        policy: Some(AutoPolicyStore::new(dir.path())),
+        live: None,
+        eval: None,
+        toggles: Some(ToggleStore::new(dir.path())),
+        slots: Arc::new(AtomicUsize::new(0)),
+        completions: Arc::new(Completions::default()),
+    };
+
+    let as_of = now.to_rfc3339();
+    let reset = (now + chrono::Duration::hours(4)).to_rfc3339();
+    let status = json!({
+        "ok": true, "stale": false, "snapshot_at": as_of, "ram_used_pct": 40.0,
+        "provider_pacing_modes": {},
+        "meters": {
+            "codex": { "ok": true, "as_of": as_of, "five_hour": {"pct": 100.0, "resets_at": reset}, "weekly": {"pct": 100.0, "window_min": 10080, "resets_at": reset} },
+            "claude": { "ok": true, "as_of": as_of, "five_hour": {"pct": 10.0, "resets_at": reset}, "weekly": {"pct": 10.0, "window_min": 10080, "resets_at": reset} }
+        }
+    });
+    let providers = json!({
+        "codex": {"enabled": true, "available": true, "installed": true, "authenticated": true},
+        "claude": {"enabled": true, "available": true, "installed": true, "authenticated": true}
+    });
+    let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(UnusedExec))
+        .with_schedule_test_memory()
+        .with_toggle_store(ToggleStore::new(dir.path()))
+        .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+    let _ = dispatcher.routes.set(routes);
+    let run = DueScheduleRun {
+        schedule_id: "sched-locked".into(),
+        name: "Locked Check".into(),
+        occurrence_id: "occ-locked-1".into(),
+        run_number: 1,
+        scheduled_for_ms: now.timestamp_millis(),
+        prompt: "Summarize today's commits".into(),
+        provider: Some("codex".into()),
+        model: None,
+        reasoning_effort: None,
+        category: ScheduleCategory::Custom,
+        execution_mode: ExecutionMode::Console,
+        target_thread_id: Some(feed.id),
+        legacy_target: false,
+        use_schedule_provider: true,
+        compute: None,
+        core_id: None,
+        routing: ScheduleRouting::default(),
+    };
+    let err = dispatcher.dispatch(&run).expect_err("restricted exhausted project must fail");
+    assert_eq!(err, "quota_exhausted");
+}

@@ -163,6 +163,33 @@ fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result
     Ok(rows)
 }
 
+fn workspace_allowed(
+    roots: Option<&WorkspaceRoots>,
+    policy: &fw_core::file_policy::FilePolicy,
+    raw: &str,
+) -> bool {
+    let Some(roots) = roots else {
+        return false;
+    };
+    if roots.permits_project(raw, policy) {
+        return true;
+    }
+    let candidate = Path::new(raw.trim());
+    if !candidate.is_absolute() || storage::verify_dir_no_reparse(candidate).is_err() {
+        return false;
+    }
+    let Ok(canonical_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    roots.names().into_iter().any(|name| {
+        roots.permits_project(&name, policy)
+            && roots
+                .resolve_root(&name)
+                .and_then(|(_, root_path)| std::fs::canonicalize(root_path).ok())
+                .is_some_and(|canonical_root| canonical_root == canonical_candidate)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
@@ -275,6 +302,9 @@ pub(super) fn respond(
             return error(400, "reserved_project_field");
         }
         let appointment = fields.get("orchestrator_thread_id").cloned();
+        let workspace_unchanged = index.is_some_and(|i| {
+            !fields.contains_key("workspace") || fields.get("workspace") == rows[i].get("workspace")
+        });
         let mut p = if let Some(i) = index {
             let mut old = rows[i].clone();
             if fields.contains_key("id") {
@@ -363,8 +393,9 @@ pub(super) fn respond(
         if index.is_none() && rows.iter().any(|r| r["id"] == id) {
             return error(409, "duplicate_project");
         }
-        if let Some(root) = p["workspace"].as_str().filter(|s| !s.is_empty())
-            && !allowed(root)
+        if !workspace_unchanged
+            && let Some(root) = p["workspace"].as_str().filter(|s| !s.is_empty())
+            && !workspace_allowed(roots, &policy, root)
         {
             return error(403, "workspace_denied");
         }
@@ -444,4 +475,134 @@ pub(super) fn respond(
         return response;
     }
     json_response(if head.method == "POST" { 201 } else { 200 }, &result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::StubAgentRunner;
+    use crate::threads::ThreadStore;
+
+    #[test]
+    fn patch_accepts_unchanged_legacy_full_path_workspace_and_canonical_roots() {
+        let temp = crate::storage::tests::TempDir::new("projects-patch-ws");
+        let root = temp.path();
+        let allowed_dir = root.join("claude-usage-watch");
+        let other_allowed = root.join("orbis");
+        let forbidden_dir = root.join("outside");
+        for dir in [&allowed_dir, &other_allowed, &forbidden_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let legacy_path = allowed_dir.to_string_lossy().replace('\\', "/");
+        let other_full_path = other_allowed.to_string_lossy().replace('\\', "/");
+        let forbidden_path = forbidden_dir.to_string_lossy().replace('\\', "/");
+
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("claude-usage-watch", allowed_dir.clone());
+        roots.insert("orbis", other_allowed.clone());
+
+        let docs = DesignDocStore::new(root);
+        let svc = SessionService::new(
+            ThreadStore::open(root).unwrap(),
+            std::sync::Arc::new(StubAgentRunner::default()),
+        );
+        std::fs::write(
+            root.join("projects.json"),
+            json!([{
+                "id": "cuw",
+                "name": "Claude Usage Watch",
+                "workspace": legacy_path,
+                "priority": 2,
+                "revision": 1,
+                "docs": [], "timeline": [], "queue": [], "rules": [], "threads": [], "prompts": []
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let call = |method: &'static str, res: Resource<'_>, payload: Value| {
+            let body = serde_json::to_string(&payload).unwrap();
+            let raw = format!(
+                "{method} /v1/projects HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let head = parse_head(raw.as_bytes()).unwrap();
+            respond(
+                res,
+                &head,
+                Some(&docs),
+                Some(&svc),
+                Some(&roots),
+                Some(root),
+                Utc::now(),
+                None,
+            )
+        };
+
+        // 1. Unrelated metadata/provider PATCH without `workspace` succeeds with legacy full path.
+        let r1 = call(
+            "PATCH",
+            Resource::Project("cuw"),
+            json!({"providers": ["claude", "codex"]}),
+        );
+        assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.body));
+        let j1: Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(j1["project"]["providers"], json!(["claude", "codex"]));
+        assert_eq!(j1["project"]["workspace"], json!(legacy_path));
+
+        // 2. Echoing the unchanged legacy workspace alongside priority update succeeds.
+        let r2 = call(
+            "PATCH",
+            Resource::Project("cuw"),
+            json!({"workspace": legacy_path, "priority": 5}),
+        );
+        assert_eq!(r2.status, 200, "{}", String::from_utf8_lossy(&r2.body));
+
+        // 3. Changing workspace to a full path that canonicalizes to another allowed root succeeds.
+        let r3 = call(
+            "PATCH",
+            Resource::Project("cuw"),
+            json!({"workspace": other_full_path}),
+        );
+        assert_eq!(r3.status, 200, "{}", String::from_utf8_lossy(&r3.body));
+
+        // 4. Changing workspace to an unallowed full path is still rejected with 403 workspace_denied.
+        let r4 = call(
+            "PATCH",
+            Resource::Project("cuw"),
+            json!({"workspace": forbidden_path}),
+        );
+        assert_eq!(r4.status, 403, "{}", String::from_utf8_lossy(&r4.body));
+        let j4: Value = serde_json::from_slice(&r4.body).unwrap();
+        assert_eq!(j4["error"]["code"], "workspace_denied");
+
+        // 5. POST with an unallowed full path is still rejected with 403 workspace_denied.
+        let r5 = call(
+            "POST",
+            Resource::Projects,
+            json!({"id": "bad", "name": "Bad", "workspace": forbidden_path}),
+        );
+        assert_eq!(r5.status, 403, "{}", String::from_utf8_lossy(&r5.body));
+
+        // 6. Unrelated PATCH still succeeds even when the existing legacy workspace is not in roots.
+        let mut rows = read_projects(&root.join("projects.json")).unwrap();
+        rows[0]["workspace"] = json!("C:/nonexistent/legacy-path");
+        std::fs::write(root.join("projects.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+        let r6 = call("PATCH", Resource::Project("cuw"), json!({"priority": 9}));
+        assert_eq!(r6.status, 200, "{}", String::from_utf8_lossy(&r6.body));
+
+        // 7. File-policy blocked allowed root is rejected when explicitly changing workspace to it.
+        std::fs::write(
+            root.join("file-policy.json"),
+            json!({"allowed_roots": [], "blocked_paths": [other_allowed], "blocked_globs": []})
+                .to_string(),
+        )
+        .unwrap();
+        let r7 = call(
+            "PATCH",
+            Resource::Project("cuw"),
+            json!({"workspace": other_full_path}),
+        );
+        assert_eq!(r7.status, 403, "{}", String::from_utf8_lossy(&r7.body));
+    }
 }

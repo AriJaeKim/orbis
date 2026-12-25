@@ -108,7 +108,9 @@ impl PromptExecutorScheduleDispatcher {
         let compute = run
             .compute
             .filter(|_| requested_auto && !calibration && run.core_id.is_none());
-        let toggle_state = self.toggles.as_ref().and_then(|store| store.load().ok());
+        let toggles = self.toggles.as_ref().map(ToggleStore::load).transpose();
+        let toggle_unavailable = toggles.is_err();
+        let toggle_state = toggles.ok().flatten();
         // Calibration and classified auto ticks choose their own model and provider.
         let toggle_defaults =
             if !calibration && compute.is_none() && (requested_auto || explicit_model.is_none()) {
@@ -215,7 +217,15 @@ impl PromptExecutorScheduleDispatcher {
         let direct = force_direct || run.execution_mode == crate::schedules::ExecutionMode::Direct;
         let direct_auto = requested_auto && direct;
         let snapshot = if !direct_auto {
-            self.cloud_snapshot.as_ref().and_then(|f| f())
+            self.cloud_snapshot.as_ref().and_then(|f| f()).map(|(status, providers)| {
+                let status = admission::overlay_pacing_status(
+                    &status,
+                    toggle_state.as_ref(),
+                    toggle_unavailable,
+                )
+                .unwrap_or(status);
+                (status, providers)
+            })
         } else {
             None
         };
@@ -231,6 +241,7 @@ impl PromptExecutorScheduleDispatcher {
                 &req.provider,
                 req.model.as_deref(),
                 &admission::schedule_policy(&req, toggle_state.as_ref()),
+                toggle_state.as_ref(),
                 run.compute.unwrap_or_default(),
                 is_orchestrator,
                 (self.memory_fn)(),
@@ -281,7 +292,8 @@ impl PromptExecutorScheduleDispatcher {
                 Err(err)
                     if quota_fallback_from.is_some()
                         && (err.contains(NO_TOOL_CAPABLE_PROVIDER)
-                            || err.contains("no_eligible_provider")) =>
+                            || err.contains("no_eligible_provider")
+                            || err.contains("project_provider_unavailable")) =>
                 {
                     Err("quota_exhausted".into())
                 }
