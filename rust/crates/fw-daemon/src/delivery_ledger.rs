@@ -92,6 +92,12 @@ fn obligation(row: &Row<'_>) -> rusqlite::Result<Obligation> {
     })
 }
 
+/// One row by id. `db` may be an open transaction.
+fn find(db: &Connection, id: &str) -> rusqlite::Result<Option<DeliveryRecord>> {
+    let sql = format!("SELECT {COLUMNS} FROM delivery_obligations WHERE obligation_id=?1");
+    Ok(db.query_row(&sql, [id], obligation).optional()?.map(|row| row.record))
+}
+
 pub(crate) fn obligation_id(message_id: &str, target: &str, generation: u32) -> String {
     let key = format!("v1\0{TRANSPORT}\0{message_id}\0{target}\0{generation}");
     hex::encode(Sha256::digest(key.as_bytes()))
@@ -188,14 +194,15 @@ impl Ledger {
 
     /// Close open rows whose message the recipient already took or the mailbox dropped.
     /// `queued` was read at `read_ms`. A row written since may belong to a newer message.
+    /// One write transaction covers the read and the updates.
     pub(crate) fn cancel_missing(
-        &self,
+        &mut self,
         queued: &HashSet<&str>,
         read_ms: i64,
         now_ms: i64,
     ) -> rusqlite::Result<usize> {
-        let open: Vec<(String, String)> = self
-            .db
+        let tx = self.write()?;
+        let open: Vec<(String, String)> = tx
             .prepare(
                 "SELECT obligation_id, message_id FROM delivery_obligations
                  WHERE state IN ('pending','retry_wait','unconfirmed') AND updated_ms < ?1",
@@ -204,13 +211,15 @@ impl Ledger {
             .collect::<Result<_, _>>()?;
         let mut closed = 0;
         for (id, _) in open.iter().filter(|(_, message)| !queued.contains(message.as_str())) {
-            closed += self.db.execute(
+            closed += tx.execute(
                 "UPDATE delivery_obligations SET state='cancelled', last_code=?2,
                     next_attempt_ms=NULL, updated_ms=?3, settled_ms=?3
-                 WHERE obligation_id=?1 AND state IN ('pending','retry_wait','unconfirmed')",
-                params![id, code(DeliveryCode::MessageGone), now_ms],
+                 WHERE obligation_id=?1 AND state IN ('pending','retry_wait','unconfirmed')
+                 AND updated_ms < ?4",
+                params![id, code(DeliveryCode::MessageGone), now_ms, read_ms],
             )?;
         }
+        tx.commit()?;
         Ok(closed)
     }
 
@@ -327,8 +336,7 @@ impl Ledger {
     }
 
     pub(crate) fn get(&self, id: &str) -> rusqlite::Result<Option<DeliveryRecord>> {
-        let sql = format!("SELECT {COLUMNS} FROM delivery_obligations WHERE obligation_id=?1");
-        Ok(self.db.query_row(&sql, [id], obligation).optional()?.map(|row| row.record))
+        find(&self.db, id)
     }
 
     /// Newest first. Reads one extra row to learn whether an older page exists.

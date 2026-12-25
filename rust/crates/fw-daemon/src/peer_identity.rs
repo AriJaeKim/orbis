@@ -73,7 +73,12 @@ impl From<ReplayError> for PeerVerifyError {
 /// 2. Timestamp is within `now_secs +/- max_skew_secs`.
 /// 3. `(sender_peer_id, key_id)` resolves to an active or unexpired-retiring pinned key.
 /// 4. Method, path, raw body SHA-256, and Ed25519 signature verify strictly.
-/// 5. `(sender_peer_id, nonce)` is checked and durably recorded in the replay cache.
+/// 5. Under the trust store lock, the key is resolved again and `(sender_peer_id, nonce)`
+///    is checked and durably recorded in the replay cache. A revocation therefore lands
+///    either before this step, which rejects the request, or after the request is accepted.
+///
+/// The signature is checked before the lock is taken, so callers without a pinned key
+/// cannot make revocations wait.
 pub fn verify_incoming_envelope(
     root: &Path,
     local_peer_id: &str,
@@ -96,12 +101,21 @@ pub fn verify_incoming_envelope(
     )?;
     envelope.verify(request, local_peer_id, &public_key)?;
 
-    replay_cache.check_and_record(
+    PeerTrustStore::with_current_key(
+        root,
         &envelope.sender_peer_id,
-        &envelope.nonce,
-        envelope.timestamp_secs,
+        &envelope.key_id,
+        &public_key,
         now_secs,
-    )?;
+        || {
+            replay_cache.check_and_record(
+                &envelope.sender_peer_id,
+                &envelope.nonce,
+                envelope.timestamp_secs,
+                now_secs,
+            )
+        },
+    )??;
 
     Ok(VerifiedPeerRequest {
         sender_peer_id: envelope.sender_peer_id.clone(),
@@ -144,10 +158,10 @@ mod tests {
         let sender_dir = TempDir::new(&format!("{tag}-sender"));
         let receiver_dir = TempDir::new(&format!("{tag}-receiver"));
         let sender_key =
-            HostKeyStore::load_or_create(&sender_dir.0, "ariels-pc", now).expect("sender key");
+            HostKeyStore::load_or_create(&sender_dir.0, "peer-alpha", now).expect("sender key");
         PeerTrustStore::pin_peer(
             &receiver_dir.0,
-            "ariels-pc",
+            "peer-alpha",
             Some("Main PC".into()),
             sender_key.public_key(),
             Some(sender_key.key_id().to_owned()),
@@ -161,9 +175,9 @@ mod tests {
     fn peer_host_key_redacts_private_key_and_persists_across_reload() {
         let dir = TempDir::new("host-key");
         let now = 1_760_000_000;
-        let created = HostKeyStore::load_or_create(&dir.0, "ariels-pc", now).expect("create");
+        let created = HostKeyStore::load_or_create(&dir.0, "peer-alpha", now).expect("create");
         let reloaded =
-            HostKeyStore::load_or_create(&dir.0, "ariels-pc", now + 10).expect("reload");
+            HostKeyStore::load_or_create(&dir.0, "peer-alpha", now + 10).expect("reload");
         assert_eq!(created.key_id(), reloaded.key_id());
         assert_eq!(created.public_key(), reloaded.public_key());
 
@@ -191,7 +205,7 @@ mod tests {
             raw_body: br#"{"task":"build","count":1}"#,
         };
         let env = sender_key
-            .sign_request(req, "desktop-5pr6m9a", now, [0x01; NONCE_BYTES])
+            .sign_request(req, "host-a", now, [0x01; NONCE_BYTES])
             .expect("sign");
 
         // Changed single byte in raw body.
@@ -199,7 +213,7 @@ mod tests {
         tampered_body[0] ^= 0x01;
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &env,
             CanonicalRequest {
                 method: req.method,
@@ -233,7 +247,7 @@ mod tests {
         // Wrong path.
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &env,
             CanonicalRequest {
                 method: req.method,
@@ -252,14 +266,14 @@ mod tests {
         // Original unmodified request still succeeds (previous failures did not burn the nonce).
         let verified = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &env,
             req,
             now,
             DEFAULT_MAX_CLOCK_SKEW_SECS,
         )
         .expect("valid request");
-        assert_eq!(verified.sender_peer_id, "ariels-pc");
+        assert_eq!(verified.sender_peer_id, "peer-alpha");
         assert_eq!(verified.key_id, sender_key.key_id());
     }
 
@@ -273,12 +287,12 @@ mod tests {
             raw_body: b"hello",
         };
         let env = sender_key
-            .sign_request(req, "desktop-5pr6m9a", now, [0x09; NONCE_BYTES])
+            .sign_request(req, "host-a", now, [0x09; NONCE_BYTES])
             .expect("sign");
 
         verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &env,
             req,
             now,
@@ -289,7 +303,7 @@ mod tests {
         // Immediate replay rejected.
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &env,
             req,
             now + 5,
@@ -322,14 +336,14 @@ mod tests {
         let stale_env = sender_key
             .sign_request(
                 req,
-                "desktop-5pr6m9a",
+                "host-a",
                 now - DEFAULT_MAX_CLOCK_SKEW_SECS - 1,
                 [0x10; NONCE_BYTES],
             )
             .expect("sign stale");
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &stale_env,
             req,
             now,
@@ -344,14 +358,14 @@ mod tests {
         let future_env = sender_key
             .sign_request(
                 req,
-                "desktop-5pr6m9a",
+                "host-a",
                 now + DEFAULT_MAX_CLOCK_SKEW_SECS + 1,
                 [0x11; NONCE_BYTES],
             )
             .expect("sign future");
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &future_env,
             req,
             now,
@@ -379,11 +393,11 @@ mod tests {
 
         // Unknown peer (never TOFU).
         let rogue_env = unpinned_key
-            .sign_request(req, "desktop-5pr6m9a", now, [0x20; NONCE_BYTES])
+            .sign_request(req, "host-a", now, [0x20; NONCE_BYTES])
             .expect("sign rogue");
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &rogue_env,
             req,
             now,
@@ -394,12 +408,12 @@ mod tests {
 
         // Unknown key ID for a known peer.
         let mut unknown_key_env = sender_key
-            .sign_request(req, "desktop-5pr6m9a", now, [0x21; NONCE_BYTES])
+            .sign_request(req, "host-a", now, [0x21; NONCE_BYTES])
             .expect("sign");
         unknown_key_env.key_id = "0000000000000000".into();
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &unknown_key_env,
             req,
             now,
@@ -409,14 +423,14 @@ mod tests {
         assert!(matches!(err, PeerVerifyError::Trust(TrustStoreError::UnknownKey)));
 
         // Immediate key revocation.
-        PeerTrustStore::revoke_key(&rdir.0, "ariels-pc", sender_key.key_id(), now + 1)
+        PeerTrustStore::revoke_key(&rdir.0, "peer-alpha", sender_key.key_id(), now + 1)
             .expect("revoke key");
         let revoked_env = sender_key
-            .sign_request(req, "desktop-5pr6m9a", now + 2, [0x22; NONCE_BYTES])
+            .sign_request(req, "host-a", now + 2, [0x22; NONCE_BYTES])
             .expect("sign");
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &revoked_env,
             req,
             now + 2,
@@ -426,23 +440,23 @@ mod tests {
         assert!(matches!(err, PeerVerifyError::Trust(TrustStoreError::KeyRevoked)));
 
         // Immediate peer revocation.
-        let (new_key, _) = HostKeyStore::rotate(&sdir.0, "ariels-pc", now + 3).expect("rotate");
+        let (new_key, _) = HostKeyStore::rotate(&sdir.0, "peer-alpha", now + 3).expect("rotate");
         PeerTrustStore::rotate_peer_key(
             &rdir.0,
-            "ariels-pc",
+            "peer-alpha",
             new_key.public_key(),
             Some(new_key.key_id().to_owned()),
             300,
             now + 3,
         )
         .expect("add new key");
-        PeerTrustStore::revoke_peer(&rdir.0, "ariels-pc", now + 4).expect("revoke peer");
+        PeerTrustStore::revoke_peer(&rdir.0, "peer-alpha", now + 4).expect("revoke peer");
         let peer_revoked_env = new_key
-            .sign_request(req, "desktop-5pr6m9a", now + 5, [0x23; NONCE_BYTES])
+            .sign_request(req, "host-a", now + 5, [0x23; NONCE_BYTES])
             .expect("sign");
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &peer_revoked_env,
             req,
             now + 5,
@@ -458,13 +472,13 @@ mod tests {
         let overlap_secs = 300;
         let (sdir, rdir, old_key) = setup_pair("rotation", now);
         let (new_key, prev_id) =
-            HostKeyStore::rotate(&sdir.0, "ariels-pc", now + 10).expect("rotate host key");
+            HostKeyStore::rotate(&sdir.0, "peer-alpha", now + 10).expect("rotate host key");
         assert_eq!(prev_id.as_deref(), Some(old_key.key_id()));
 
         // Excessively large overlap window is rejected.
         let bad_overlap = PeerTrustStore::rotate_peer_key(
             &rdir.0,
-            "ariels-pc",
+            "peer-alpha",
             new_key.public_key(),
             Some(new_key.key_id().to_owned()),
             MAX_ROTATION_OVERLAP_SECS + 1,
@@ -477,7 +491,7 @@ mod tests {
 
         PeerTrustStore::rotate_peer_key(
             &rdir.0,
-            "ariels-pc",
+            "peer-alpha",
             new_key.public_key(),
             Some(new_key.key_id().to_owned()),
             overlap_secs,
@@ -494,11 +508,11 @@ mod tests {
         // During overlap: both old and new keys are accepted.
         let during = now + 10 + overlap_secs - 1;
         let old_env_during = old_key
-            .sign_request(req, "desktop-5pr6m9a", during, generate_nonce().expect("nonce"))
+            .sign_request(req, "host-a", during, generate_nonce().expect("nonce"))
             .expect("sign old during");
         verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &old_env_during,
             req,
             during,
@@ -507,11 +521,11 @@ mod tests {
         .expect("old key accepted during overlap");
 
         let new_env_during = new_key
-            .sign_request(req, "desktop-5pr6m9a", during, generate_nonce().expect("nonce"))
+            .sign_request(req, "host-a", during, generate_nonce().expect("nonce"))
             .expect("sign new during");
         verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &new_env_during,
             req,
             during,
@@ -522,11 +536,11 @@ mod tests {
         // At and after overlap expiry: old key rejected, new key still accepted.
         let after = now + 10 + overlap_secs;
         let old_env_after = old_key
-            .sign_request(req, "desktop-5pr6m9a", after, generate_nonce().expect("nonce"))
+            .sign_request(req, "host-a", after, generate_nonce().expect("nonce"))
             .expect("sign old after");
         let err = verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &old_env_after,
             req,
             after,
@@ -536,11 +550,11 @@ mod tests {
         assert!(matches!(err, PeerVerifyError::Trust(TrustStoreError::KeyExpired)));
 
         let new_env_after = new_key
-            .sign_request(req, "desktop-5pr6m9a", after, generate_nonce().expect("nonce"))
+            .sign_request(req, "host-a", after, generate_nonce().expect("nonce"))
             .expect("sign new after");
         verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &new_env_after,
             req,
             after,
@@ -556,22 +570,22 @@ mod tests {
         let now = 1_760_000_000;
 
         cache
-            .check_and_record("ariels-pc", &[1; NONCE_BYTES], now, now)
+            .check_and_record("peer-alpha", &[1; NONCE_BYTES], now, now)
             .expect("entry 1");
         cache
-            .check_and_record("ariels-pc", &[2; NONCE_BYTES], now, now)
+            .check_and_record("peer-alpha", &[2; NONCE_BYTES], now, now)
             .expect("entry 2");
 
         // Third unexpired entry fails closed instead of evicting.
         let err = cache
-            .check_and_record("ariels-pc", &[3; NONCE_BYTES], now, now)
+            .check_and_record("peer-alpha", &[3; NONCE_BYTES], now, now)
             .expect_err("full cache must fail closed");
         assert!(matches!(err, ReplayError::CapacityExceeded));
 
         // Once old entries expire, new entries are accepted again.
         let later = now + 61;
         cache
-            .check_and_record("ariels-pc", &[4; NONCE_BYTES], later, later)
+            .check_and_record("peer-alpha", &[4; NONCE_BYTES], later, later)
             .expect("expired entries pruned");
     }
 
@@ -581,22 +595,22 @@ mod tests {
         let (sdir, rdir, initial_key) = setup_pair("staged-rot", now);
 
         // Stage a replacement keypair without switching the active signing key.
-        let _ = HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5)
+        let _ = HostKeyStore::stage_rotation(&sdir.0, "peer-alpha", now + 5)
             .expect("stage rotation");
         // Staging again without discarding or activating must fail closed.
         assert!(matches!(
-            HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5),
+            HostKeyStore::stage_rotation(&sdir.0, "peer-alpha", now + 5),
             Err(keys::KeyStoreError::RotationAlreadyStaged)
         ));
         assert!(
-            HostKeyStore::discard_staged_rotation(&sdir.0, "ariels-pc")
+            HostKeyStore::discard_staged_rotation(&sdir.0, "peer-alpha")
                 .expect("discard staged")
         );
         assert!(
-            !HostKeyStore::discard_staged_rotation(&sdir.0, "ariels-pc")
+            !HostKeyStore::discard_staged_rotation(&sdir.0, "peer-alpha")
                 .expect("second discard returns false")
         );
-        let view = HostKeyStore::stage_rotation(&sdir.0, "ariels-pc", now + 5)
+        let view = HostKeyStore::stage_rotation(&sdir.0, "peer-alpha", now + 5)
             .expect("re-stage after discard");
         assert_eq!(view.active_key_id, initial_key.key_id());
         let staged_key_id = view.staged_key_id.expect("staged_key_id present");
@@ -608,7 +622,7 @@ mod tests {
 
         // Reloaded host key still signs with the initial active key while peers pin the staged key.
         let still_active =
-            HostKeyStore::load_or_create(&sdir.0, "ariels-pc", now + 6).expect("reload");
+            HostKeyStore::load_or_create(&sdir.0, "peer-alpha", now + 6).expect("reload");
         assert_eq!(still_active.key_id(), initial_key.key_id());
         let req = CanonicalRequest {
             method: "POST",
@@ -616,11 +630,11 @@ mod tests {
             raw_body: b"pre-activate",
         };
         let env_before = still_active
-            .sign_request(req, "desktop-5pr6m9a", now + 6, generate_nonce().expect("nonce"))
+            .sign_request(req, "host-a", now + 6, generate_nonce().expect("nonce"))
             .expect("sign with active");
         verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &env_before,
             req,
             now + 6,
@@ -631,7 +645,7 @@ mod tests {
         // Receiver pins the staged key with an overlap window.
         PeerTrustStore::rotate_peer_key(
             &rdir.0,
-            "ariels-pc",
+            "peer-alpha",
             staged_pk,
             Some(staged_key_id.clone()),
             300,
@@ -641,16 +655,16 @@ mod tests {
 
         // Now host activates the staged rotation and signs with the new key.
         let (activated, prev_id) =
-            HostKeyStore::activate_staged_rotation(&sdir.0, "ariels-pc", now + 8)
+            HostKeyStore::activate_staged_rotation(&sdir.0, "peer-alpha", now + 8)
                 .expect("activate staged");
         assert_eq!(prev_id, initial_key.key_id());
         assert_eq!(activated.key_id(), staged_key_id);
         let env_after = activated
-            .sign_request(req, "desktop-5pr6m9a", now + 8, generate_nonce().expect("nonce"))
+            .sign_request(req, "host-a", now + 8, generate_nonce().expect("nonce"))
             .expect("sign with activated");
         verify_incoming_envelope(
             &rdir.0,
-            "desktop-5pr6m9a",
+            "host-a",
             &env_after,
             req,
             now + 8,
@@ -660,7 +674,7 @@ mod tests {
 
         // Activating again without a new staged key fails closed.
         assert!(matches!(
-            HostKeyStore::activate_staged_rotation(&sdir.0, "ariels-pc", now + 9),
+            HostKeyStore::activate_staged_rotation(&sdir.0, "peer-alpha", now + 9),
             Err(keys::KeyStoreError::NoStagedRotation)
         ));
     }

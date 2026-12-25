@@ -126,6 +126,12 @@ impl ReplayCache {
         self.dir_path().join(REPLAY_CACHE_LOCK)
     }
 
+    /// Latest accepted time seen by this cache, or 0. It never moves back with the clock.
+    pub(super) fn high_water_secs(root: &Path) -> Result<u64, ReplayError> {
+        let cache = Self::with_defaults(root.to_path_buf());
+        Ok(load_locked(&cache.cache_path())?.high_water_secs)
+    }
+
     /// Verify timestamp freshness only (without touching disk or recording the nonce).
     pub fn check_timestamp_fresh(
         &self,
@@ -296,18 +302,18 @@ mod tests {
         let t0 = 1_760_000_000;
 
         cache
-            .check_and_record("ariels-pc", &[0x01; NONCE_BYTES], t0, t0)
+            .check_and_record("peer-alpha", &[0x01; NONCE_BYTES], t0, t0)
             .expect("initial nonce accepted");
 
         // Advance past expiry so the first nonce is pruned and high_water advances to t1.
         let t1 = t0 + 120;
         cache
-            .check_and_record("ariels-pc", &[0x02; NONCE_BYTES], t1, t1)
+            .check_and_record("peer-alpha", &[0x02; NONCE_BYTES], t1, t1)
             .expect("later nonce accepted and prunes t0");
 
         // Simulate system clock rolling back to t0; replaying the pruned t0 nonce must fail.
         let err = cache
-            .check_and_record("ariels-pc", &[0x01; NONCE_BYTES], t0, t0)
+            .check_and_record("peer-alpha", &[0x01; NONCE_BYTES], t0, t0)
             .expect_err("clock rollback must not reopen pruned nonce");
         assert!(matches!(err, ReplayError::StaleTimestamp));
     }
