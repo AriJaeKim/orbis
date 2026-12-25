@@ -171,7 +171,10 @@ impl CustomProviderRecord {
     pub fn to_view(&self, secrets: &dyn SecretLookup) -> CustomProviderView {
         let (api_key_present, api_key_status) = match self.api_key_env.as_deref() {
             None => (false, ApiKeyStatus::None),
-            Some(env_name) => match secrets.lookup(env_name) {
+            Some(env_name) => match validate_api_key_env(env_name)
+                .ok()
+                .and_then(|()| secrets.lookup(env_name))
+            {
                 Some(_) => (true, ApiKeyStatus::Redacted),
                 None => (false, ApiKeyStatus::Missing),
             },
@@ -315,13 +318,22 @@ pub trait SecretLookup: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnvSecretLookup;
 
-impl SecretLookup for EnvSecretLookup {
-    fn lookup(&self, env_name: &str) -> Option<String> {
-        if validate_api_key_env(env_name).is_err() {
+impl EnvSecretLookup {
+    pub(super) fn lookup_with(
+        &self,
+        env_name: &str,
+        getter: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        if validate_api_key_env(env_name).is_err() || !has_custom_api_key_env_prefix(env_name) {
             return None;
         }
-        std::env::var(env_name)
-            .ok()
+        getter(env_name)
             .filter(|v| !v.trim().is_empty() && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
+    }
+}
+
+impl SecretLookup for EnvSecretLookup {
+    fn lookup(&self, env_name: &str) -> Option<String> {
+        self.lookup_with(env_name, |name| std::env::var(name).ok())
     }
 }

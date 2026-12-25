@@ -7,7 +7,7 @@ fn mock_transport_capability_and_speed_ingestion_respects_estop() {
     let store = CustomProviderStore::new(&dir);
     let secret_val = concat!("sk-or-v1-", "testmockkey", "1234567890abcdef");
     let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("OR_KEY", secret_val));
+        Arc::new(MapSecretLookup::default().with("FW_CUSTOM_KEY_OPENROUTER", secret_val));
 
     store
         .upsert(
@@ -16,7 +16,7 @@ fn mock_transport_capability_and_speed_ingestion_respects_estop() {
                 display_name: "OpenRouter Test".into(),
                 kind: CustomProviderKind::Openrouter,
                 base_url: "https://openrouter.ai/api/v1".into(),
-                api_key_env: Some("OR_KEY".into()),
+                api_key_env: Some("FW_CUSTOM_KEY_OPENROUTER".into()),
                 default_model: None,
                 ingested_models: None,
             },
@@ -331,7 +331,7 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
     let store = CustomProviderStore::new(&dir);
     let secret_val = concat!("sk-ant-", "mockanthropic", "secret1234567890");
     let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("ANTHROPIC_CUSTOM_KEY", secret_val));
+        Arc::new(MapSecretLookup::default().with("ORBIS_CUSTOM_PROVIDER_KEY_ANTHROPIC", secret_val));
 
     store
         .upsert(
@@ -340,7 +340,7 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
                 display_name: "Anthropic Proxy".into(),
                 kind: CustomProviderKind::AnthropicCompatible,
                 base_url: "https://api.anthropic.com".into(),
-                api_key_env: Some("ANTHROPIC_CUSTOM_KEY".into()),
+                api_key_env: Some("ORBIS_CUSTOM_PROVIDER_KEY_ANTHROPIC".into()),
                 default_model: None,
                 ingested_models: None,
             },

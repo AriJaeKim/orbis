@@ -224,6 +224,7 @@ pub fn ingest_provider_models(
     let secret = record
         .api_key_env
         .as_deref()
+        .filter(|env_name| validate_api_key_env(env_name).is_ok())
         .and_then(|env_name| secrets.lookup(env_name));
 
     let (model_source, hints, discovered_count, skipped_denied_count) =

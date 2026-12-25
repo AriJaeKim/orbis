@@ -144,10 +144,16 @@ impl Listener {
             result.map_err(io::Error::other)?;
         }
         let group = negotiated_group(&conn);
-        let tls = BufReader::new(StreamOwned::new(conn, DeadlineSocket {
-            socket: socket.try_clone()?,
-            limit: None,
-        }));
+        let tls_socket = socket.try_clone()?;
+        tls_socket.set_read_timeout(None)?;
+        tls_socket.set_write_timeout(Some(timeout))?;
+        let tls = BufReader::new(StreamOwned::new(
+            conn,
+            DeadlineSocket {
+                socket: tls_socket,
+                limit: None,
+            },
+        ));
         Ok(HttpStream {
             socket,
             tls: Some(Arc::new(Mutex::new(tls))),
@@ -246,28 +252,40 @@ impl HttpStream {
         }
         self.socket.shutdown(how)
     }
+    fn with_active_socket<T>(&self, f: impl FnOnce(&TcpStream) -> T) -> T {
+        match &self.tls {
+            Some(tls) => f(&tls.lock().unwrap().get_ref().sock.socket),
+            None => f(&self.socket),
+        }
+    }
     /// End the reads that follow at `until`, or sooner after `idle` without a byte. Plain TCP
     /// callers must call this before every read; TLS applies it to each socket read itself.
     pub(crate) fn set_read_deadline(&self, until: Instant, idle: Duration) -> io::Result<()> {
         let limit = ReadLimit { until, idle };
         if let Some(tls) = &self.tls {
-            tls.lock().unwrap().get_mut().sock.limit = Some(limit);
+            let mut guard = tls.lock().unwrap();
+            guard.get_mut().sock.limit = Some(limit);
+            return limit.arm(&guard.get_ref().sock.socket);
         }
         limit.arm(&self.socket)
     }
     pub(crate) fn clear_read_deadline(&self) {
         if let Some(tls) = &self.tls {
-            tls.lock().unwrap().get_mut().sock.limit = None;
+            let mut guard = tls.lock().unwrap();
+            guard.get_mut().sock.limit = None;
+            let _ = guard.get_ref().sock.socket.set_read_timeout(None);
+        } else {
+            let _ = self.socket.set_read_timeout(None);
         }
     }
     pub(crate) fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.socket.set_write_timeout(d)
+        self.with_active_socket(|sock| sock.set_write_timeout(d))
     }
     pub(crate) fn set_nonblocking(&self, b: bool) -> io::Result<()> {
-        self.socket.set_nonblocking(b)
+        self.with_active_socket(|sock| sock.set_nonblocking(b))
     }
     pub(crate) fn set_nodelay(&self, b: bool) -> io::Result<()> {
-        self.socket.set_nodelay(b)
+        self.with_active_socket(|sock| sock.set_nodelay(b))
     }
 }
 impl Read for HttpStream {
@@ -375,5 +393,99 @@ mod tests {
             exchange(Mode::HybridRequired, "/v1/toggles", "").unwrap()["tls_group"],
             "X25519MLKEM768"
         );
+    }
+
+    #[test]
+    fn tls_socket_options_mutate_deadline_socket_and_clear_read_timeout() {
+        let id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = id.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let tls_listener = Listener::bind(
+            0,
+            vec![cert],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(id.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        tls_listener.socket.set_nonblocking(false).unwrap();
+        let addr = tls_listener.socket.local_addr().unwrap();
+
+        let client_config = Mode::HybridPreferred.client(roots).unwrap();
+        let client_thread = std::thread::spawn(move || {
+            let sock = TcpStream::connect(addr).unwrap();
+            let conn = rustls::ClientConnection::new(
+                client_config.into(),
+                "localhost".try_into().unwrap(),
+            )
+            .unwrap();
+            let mut client = StreamOwned::new(conn, sock);
+            client.write_all(b"ping").unwrap();
+            client.flush().unwrap();
+            client
+        });
+
+        let (accepted, _) = tls_listener.socket.accept().unwrap();
+        let mut server = tls_listener
+            .handshake(accepted, Mode::HybridPreferred, Duration::from_secs(5))
+            .unwrap();
+        let mut client = client_thread.join().unwrap();
+
+        // Drain the client's initial ping so the TLS record buffer is empty.
+        let mut ping = [0u8; 4];
+        server.read_exact(&mut ping).unwrap();
+        assert_eq!(&ping, b"ping");
+
+        // 1. set_write_timeout and set_nodelay mutate the underlying DeadlineSocket TcpStream.
+        let wt = Duration::from_millis(250);
+        server.set_write_timeout(Some(wt)).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.get_ref().sock.socket.write_timeout().unwrap(), Some(wt));
+        }
+        server.set_write_timeout(None).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.get_ref().sock.socket.write_timeout().unwrap(), None);
+        }
+
+        server.set_nodelay(true).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(guard.get_ref().sock.socket.nodelay().unwrap());
+        }
+        server.set_nodelay(false).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(!guard.get_ref().sock.socket.nodelay().unwrap());
+        }
+
+        // 2. set_read_deadline arms SO_RCVTIMEO on DeadlineSocket, and clear_read_deadline clears both limit and SO_RCVTIMEO.
+        server
+            .set_read_deadline(Instant::now() + Duration::from_millis(500), Duration::from_millis(120))
+            .unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(guard.get_ref().sock.limit.is_some());
+            assert!(guard.get_ref().sock.socket.read_timeout().unwrap().is_some());
+        }
+        server.clear_read_deadline();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(guard.get_ref().sock.limit.is_none());
+            assert_eq!(guard.get_ref().sock.socket.read_timeout().unwrap(), None);
+        }
+
+        // 3. set_nonblocking(true) mutates DeadlineSocket so peek returns WouldBlock immediately on an idle peer.
+        server.set_nonblocking(true).unwrap();
+        let err = server.peek(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "expected WouldBlock, got {err}");
+        server.set_nonblocking(false).unwrap();
+
+        // Keep client alive until after non-blocking peek check.
+        client.write_all(b"pong").unwrap();
+        client.flush().unwrap();
+        let mut pong = [0u8; 4];
+        server.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
     }
 }
