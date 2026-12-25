@@ -27,11 +27,6 @@ pub(super) const TOTAL_PROBE_BUDGET_SECS: u64 = 6;
 const MERGE_TREE_POLL_INTERVAL_MS: u64 = 15;
 const MAX_MERGE_TREE_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_MERGE_TREE_STDERR_BYTES: usize = 16 * 1024;
-const STRIP_GIT_ENV: &[&str] = &[
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-    "GIT_EXTERNAL_DIFF",
-];
 
 const TRUSTED_CONFLICT_POLICY_JSON: &str =
     include_str!("../../../../../tools/conflict_policy.json");
@@ -427,8 +422,10 @@ struct GitCommandOutput {
 }
 
 fn configure_isolated_git_env(cmd: &mut Command) {
-    for key in STRIP_GIT_ENV {
-        cmd.env_remove(key);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            cmd.env_remove(&key);
+        }
     }
     let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
     cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -539,7 +536,9 @@ impl IsolatedBareGitDir {
         let guard = Self(dir);
         let mut cmd = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
         configure_isolated_git_env(&mut cmd);
-        cmd.current_dir(guard.path()).args(["init", "--bare", "--quiet", "--template="]).arg(guard.path());
+        cmd.current_dir(guard.path())
+            .args(["init", "--bare", "--quiet", "--object-format=sha1", "--template="])
+            .arg(guard.path());
         let out = run_git_command(cmd, deadline)?;
         if out.code != Some(0) {
             return Err(MergeProbeError::GitFailed("isolated_git_init_failed".into()));

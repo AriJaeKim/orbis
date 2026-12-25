@@ -71,7 +71,7 @@ fn grant(dir: &Path, asked: Envelope, caller: Caller) -> Response {
     }
     let run = || {
         let shared = Ledger::shared(dir)?;
-        distributed_claims::execute_with_access(
+        distributed_claims::execute(
             &*shared,
             asked.op,
             asked.id.as_deref(),
@@ -177,14 +177,27 @@ mod probe_lock_tests {
         let git_dir = GitTempDir::new().unwrap();
         let _initial = init_base_repo(git_dir.path());
         let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
-        let head_a = commit_branch_change(git_dir.path(), &base, "auth-a", "shared.txt", "a\n");
-        let head_b = commit_branch_change(git_dir.path(), &base, "auth-b", "shared.txt", "b\n");
+        let head_a = commit_branch_change(git_dir.path(), &base, "auth-a", "only_a.rs", "a\n");
+        let head_b = commit_branch_change(git_dir.path(), &base, "auth-b", "only_b.rs", "b\n");
 
         let state_dir = TempDir::new("authority-probe-unlock");
-        let (id_a, id_b) = {
+        let (id_expired, id_a, id_b) = {
             let shared = Ledger::shared(state_dir.path()).unwrap();
             let mut db = shared.lock().unwrap();
             let wt = Some(git_dir.path().to_string_lossy().into_owned());
+            let exp = db
+                .upsert(&crate::backlog::Entry {
+                    repo: "other".into(),
+                    title: "expired-marker".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            db.0.execute(
+                "UPDATE backlog_items SET status='in_progress', claim_lease_id='expired-l1',
+                 claim_owner_host='pc-old', claim_worker_id='w-old', claim_expires_at=1 WHERE id=?",
+                [&exp],
+            )
+            .unwrap();
             let a = db
                 .upsert(&crate::backlog::Entry {
                     repo: "orbis".into(),
@@ -205,43 +218,68 @@ mod probe_lock_tests {
                     ..Default::default()
                 })
                 .unwrap();
-            (a, b)
+            (exp, a, b)
         };
 
-        let claim_call = |id: &str, host: &str| {
+        let claim_call = |dir: &Path, id: &str, host: &str| {
             let path = format!("/v1/backlog/{id}/claim");
             let body = json!({"host_id": host, "worker_id": format!("{host}-w")}).to_string();
             let raw = format!(
                 "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
-            respond(&crate::http::parse(raw.as_bytes()).unwrap(), state_dir.path())
+            respond(&crate::http::parse(raw.as_bytes()).unwrap(), dir)
         };
-        assert_eq!(claim_call(&id_a, "pc-a").status, 200);
+        assert_eq!(claim_call(state_dir.path(), &id_a, "pc-a").status, 200);
 
-        // Concurrent reader acquires Ledger::shared mutex repeatedly while respond runs git probe.
+        // Re-arm expired marker right before id_b's claim: Phase 1 sweeps it to 'todo', Phase 2
+        // runs git merge-tree OUTSIDE Mutex<Ledger>, and Phase 3 claims id_b to 'in_progress'.
+        // Observing (expired=='todo' && id_b=='todo') under shared.lock() is impossible unless
+        // Mutex<Ledger> was released strictly between Phase 1 and Phase 3 (the probe window).
         let shared = Ledger::shared(state_dir.path()).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_r = std::sync::Arc::clone(&stop);
-        let shared_r = std::sync::Arc::clone(&shared);
-        let reader = std::thread::spawn(move || {
-            let mut acquired = 0usize;
-            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok(_guard) = shared_r.try_lock() {
-                    acquired += 1;
-                }
-                std::thread::yield_now();
-            }
-            acquired
+        {
+            let db = shared.lock().unwrap();
+            db.0.execute(
+                "UPDATE backlog_items SET status='in_progress', claim_lease_id='expired-l2',
+                 claim_owner_host='pc-old', claim_worker_id='w-old', claim_expires_at=1 WHERE id=?",
+                [&id_expired],
+            )
+            .unwrap();
+        }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_w = std::sync::Arc::clone(&done);
+        let dir_w = state_dir.path().to_path_buf();
+        let id_b_w = id_b.clone();
+        let worker = std::thread::spawn(move || {
+            let resp = claim_call(&dir_w, &id_b_w, "pc-b");
+            done_w.store(true, std::sync::atomic::Ordering::Release);
+            resp
         });
-        let resp = claim_call(&id_b, "pc-b");
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let lock_hits = reader.join().unwrap();
-        assert!(lock_hits > 0, "Ledger mutex must remain acquirable during merge-tree probe");
-        assert_eq!(resp.status, 409);
-        let body: Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(body["error"], "file_scope_conflict");
-        assert_eq!(body["conflict_source"], "merge_tree");
-        assert_eq!(body["conflicting_paths"], json!(["shared.txt"]));
+
+        let mut observed_mid_probe = false;
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(guard) = shared.try_lock() {
+                let exp_st: String = guard
+                    .0
+                    .query_row("SELECT status FROM backlog_items WHERE id=?", [&id_expired], |r| r.get(0))
+                    .unwrap();
+                let b_st: String = guard
+                    .0
+                    .query_row("SELECT status FROM backlog_items WHERE id=?", [&id_b], |r| r.get(0))
+                    .unwrap();
+                if exp_st == "todo" && b_st == "todo" {
+                    observed_mid_probe = true;
+                    drop(guard);
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
+        let resp = worker.join().unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(
+            observed_mid_probe,
+            "Mutex<Ledger> must be acquirable after Phase 1 sweep and before Phase 3 grant"
+        );
     }
 }

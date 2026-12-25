@@ -536,26 +536,26 @@ fn merge_tree_claim_ignores_candidate_policy_tampering_and_fails_closed_on_expli
 
     // Exercises &Mutex<Ledger> lock-releasing access path (mutex dropped during git probe).
     assert_eq!(
-        execute_with_access(&shared, Op::Claim, Some(&item_gen_a), by("pc-a"), Caller::Local, &|| at(0))
+        execute(&shared, Op::Claim, Some(&item_gen_a), by("pc-a"), Caller::Local, &|| at(0))
             .unwrap()
             .0,
         200
     );
     assert_eq!(
-        execute_with_access(&shared, Op::Claim, Some(&item_gen_b), by("pc-b"), Caller::Local, &|| at(1))
+        execute(&shared, Op::Claim, Some(&item_gen_b), by("pc-b"), Caller::Local, &|| at(1))
             .unwrap()
             .0,
         200
     );
     assert_eq!(
-        execute_with_access(&shared, Op::Claim, Some(&item_hard_a), by("pc-c"), Caller::Local, &|| at(2))
+        execute(&shared, Op::Claim, Some(&item_hard_a), by("pc-c"), Caller::Local, &|| at(2))
             .unwrap()
             .0,
         200
     );
 
     // Tampered candidate policy must NOT downgrade shared.txt from hard_source.
-    let rejected = execute_with_access(
+    let rejected = execute(
         &shared,
         Op::Claim,
         Some(&item_hard_b),
@@ -579,7 +579,7 @@ fn merge_tree_claim_ignores_candidate_policy_tampering_and_fails_closed_on_expli
         "project_id": "orbis",
         "slice_id": "w0",
     });
-    let next_rej = execute_with_access(
+    let next_rej = execute(
         &shared,
         Op::ClaimNext,
         None,
@@ -719,7 +719,7 @@ fn claim_retries_on_toctou_holder_change_and_validates_dot_git_pointer_files() {
             self.calls += 1;
             if self.calls == 2 {
                 let mut db = self.shared.lock().unwrap();
-                let res = execute(&mut db, Op::Claim, Some(&self.inject_id), by("pc-racer"), Caller::Local, &|| at(0)).unwrap();
+                let res = execute(&mut *db, Op::Claim, Some(&self.inject_id), by("pc-racer"), Caller::Local, &|| at(0)).unwrap();
                 assert_eq!(res.0, 200);
             }
             let mut db = self.shared.lock().unwrap();
@@ -734,4 +734,37 @@ fn claim_retries_on_toctou_holder_change_and_validates_dot_git_pointer_files() {
     assert_eq!(reply.1["id"], item_a);
     assert_eq!(reply.1["conflict_source"], "merge_tree");
     assert!(access.calls >= 3, "expected Phase 3 retry after concurrent holder change");
+}
+
+#[test]
+fn claim_next_non_git_fast_path_avoids_thundering_herd_retries() {
+    let dir = TempDir::new("claim-next-fast-path");
+    let shared = std::sync::Arc::new(Mutex::new(Ledger::open(dir.path()).unwrap()));
+    {
+        let mut db = shared.lock().unwrap();
+        for idx in 0..8 {
+            add_scoped_git_entry(&mut db, &format!("t{idx}"), &[&format!("src/f{idx}.rs")], None, None, None);
+        }
+    }
+    // 8 concurrent claim-next callers (> MAX_CLAIM_PROBE_RETRIES=4) must all claim distinct items.
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let shared = std::sync::Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            let body = json!({
+                "host_id": format!("pc-{idx}"),
+                "worker_id": format!("w-{idx}"),
+                "project_id": "orbis",
+                "slice_id": "w0",
+            });
+            execute(&*shared, Op::ClaimNext, None, body, Caller::Local, &|| at(0)).unwrap()
+        }));
+    }
+    let mut claimed = std::collections::BTreeSet::new();
+    for h in handles {
+        let (status, body) = h.join().unwrap();
+        assert_eq!(status, 200, "unexpected non-200 claim-next reply: {body}");
+        claimed.insert(body["item"]["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(claimed.len(), 8);
 }

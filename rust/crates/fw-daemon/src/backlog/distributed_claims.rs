@@ -163,27 +163,23 @@ fn load_conn(conn: &Connection, id: &str, caller: &Caller) -> Result<Row> {
              claim_owner_host,claim_worker_id,claim_expires_at,file_scope,parent_id IS NOT NULL,
              worktree,head_sha,branch FROM backlog_items WHERE id=?",
             [id],
-            |r| {
-                Ok((
-                    Row {
-                        repo: r.get(0)?, status: r.get(1)?, priority: r.get(2)?,
-                        child: r.get(10)?, terminal: r.get(3)?, slice: r.get(4)?,
-                        scope: Vec::new(),
-                        git: GitLoc { worktree: r.get(11)?, head_sha: r.get(12)?, branch: r.get(13)? },
-                        lease: r.get(5)?, host: r.get(6)?, worker: r.get(7)?, expires: r.get(8)?,
-                    },
-                    r.get(9)?,
-                ))
-            },
+            |r| Ok((
+                Row {
+                    repo: r.get(0)?, status: r.get(1)?, priority: r.get(2)?,
+                    child: r.get(10)?, terminal: r.get(3)?, slice: r.get(4)?,
+                    scope: Vec::new(),
+                    git: GitLoc { worktree: r.get(11)?, head_sha: r.get(12)?, branch: r.get(13)? },
+                    lease: r.get(5)?, host: r.get(6)?, worker: r.get(7)?, expires: r.get(8)?,
+                },
+                r.get(9)?,
+            )),
         )
         .optional()?
         .filter(|(row, _): &(Row, _)| caller.sees(&row.repo))
         .ok_or(Error::Missing)?;
     Ok(Row { scope: file_scope::parse(scope)?, ..row })
 }
-fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> {
-    load_conn(tx, id, caller)
-}
+fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> { load_conn(tx, id, caller) }
 
 type Reply = (u16, Value);
 
@@ -471,11 +467,27 @@ fn claim_with_probe_access<A: LedgerAccess>(
     Err(Error::Conflict)
 }
 
-struct OpenCandidate {
-    id: String,
-    repo: String,
-    scope: Vec<String>,
-    git: GitLoc,
+struct OpenCandidate { id: String, repo: String, scope: Vec<String>, git: GitLoc }
+enum ClaimNextSnapshot {
+    Done(Reply),
+    Probe { candidates: Vec<OpenCandidate>, busy: HashMap<String, Vec<Holder>> },
+}
+
+fn find_leased_or_empty(
+    tx: &Transaction, repo_filter: &Option<String>, slice: &Option<String>, caller: &Caller,
+) -> Result<Reply> {
+    let mut leased = tx.prepare(
+        "SELECT id,repo,claim_owner_host,claim_worker_id,claim_expires_at FROM backlog_items
+         WHERE claim_lease_id IS NOT NULL AND (?1 IS NULL OR repo=?1) AND (?2 IS NULL OR slice_id=?2)
+         ORDER BY claim_expires_at,seq",
+    )?;
+    let mut rows = leased.query(params![repo_filter, slice])?;
+    while let Some(r) = rows.next()? {
+        if caller.sees(&r.get::<_, String>(1)?) {
+            return held_by("already_claimed", &r.get::<_, String>(0)?, &r.get(2)?, &r.get(3)?, r.get(4)?);
+        }
+    }
+    Ok((404, json!({"error": "no_open_task"})))
 }
 
 fn claim_next_access<A: LedgerAccess>(
@@ -484,56 +496,72 @@ fn claim_next_access<A: LedgerAccess>(
 ) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(file_scope::TOTAL_PROBE_BUDGET_SECS);
     for _ in 0..MAX_CLAIM_PROBE_RETRIES {
-        let (candidates, busy) = access.with_ledger(|db| {
-            let now = clock();
-            sweep_expired(db, now)?;
-            let mut stmt = db.0.prepare(&format!(
-                "SELECT id,repo,file_scope,worktree,head_sha,branch FROM backlog_items AS q WHERE {OPEN}
-                 AND (?2 IS NULL OR repo=?2) AND (?3 IS NULL OR slice_id=?3) ORDER BY priority,seq"
-            ))?;
-            let mut rows = stmt.query(params![now.timestamp_millis(), repo_filter, slice])?;
-            let mut list = Vec::new();
-            let mut busy: HashMap<String, Vec<Holder>> = HashMap::new();
-            while let Some(r) = rows.next()? {
-                let repo: String = r.get(1)?;
-                if !caller.sees(&repo) { continue; }
-                if !busy.contains_key(&repo) {
-                    busy.insert(repo.clone(), holders_conn(&db.0, &repo)?);
+        let step = access.with_ledger(|db| {
+            db.write(|tx| {
+                let now = clock();
+                sweep(tx, now)?;
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT id,repo,file_scope,worktree,head_sha,branch FROM backlog_items AS q WHERE {OPEN}
+                     AND (?2 IS NULL OR repo=?2) AND (?3 IS NULL OR slice_id=?3) ORDER BY priority,seq"
+                ))?;
+                let mut rows = stmt.query(params![now.timestamp_millis(), repo_filter, slice])?;
+                let mut probe_list = Vec::new();
+                let mut busy: HashMap<String, Vec<Holder>> = HashMap::new();
+                let mut overlapped: Option<Reply> = None;
+                while let Some(r) = rows.next()? {
+                    let repo: String = r.get(1)?;
+                    if !caller.sees(&repo) { continue; }
+                    if !busy.contains_key(&repo) {
+                        busy.insert(repo.clone(), holders_conn(tx, &repo)?);
+                    }
+                    let cand = OpenCandidate {
+                        id: r.get(0)?, repo: repo.clone(), scope: file_scope::parse(r.get(2)?)?,
+                        git: GitLoc { worktree: r.get(3)?, head_sha: r.get(4)?, branch: r.get(5)? },
+                    };
+                    let active = &busy[&repo];
+                    if let Some((holder, conflicts)) = find_static_conflict(active, &cand.id, &cand.scope) {
+                        if overlapped.is_none() {
+                            overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "file_scope")?);
+                        }
+                        continue;
+                    }
+                    let needs_git = cand.git.git_ref().is_some()
+                        && active.iter().any(|h| h.id != cand.id && h.git.git_ref().is_some());
+                    if !needs_git && probe_list.is_empty() {
+                        if let Some(reply) = grant(tx, &cand.id, by, now, caller)? {
+                            return Ok(ClaimNextSnapshot::Done(reply));
+                        }
+                        continue;
+                    }
+                    probe_list.push(cand);
                 }
-                list.push(OpenCandidate {
-                    id: r.get(0)?, repo, scope: file_scope::parse(r.get(2)?)?,
-                    git: GitLoc { worktree: r.get(3)?, head_sha: r.get(4)?, branch: r.get(5)? },
-                });
-            }
-            Ok((list, busy))
+                if !probe_list.is_empty() {
+                    return Ok(ClaimNextSnapshot::Probe { candidates: probe_list, busy });
+                }
+                Ok(ClaimNextSnapshot::Done(match overlapped {
+                    Some(conflict) => conflict,
+                    None => find_leased_or_empty(tx, &repo_filter, &slice, caller)?,
+                }))
+            })
         })?;
+        let ClaimNextSnapshot::Probe { candidates, busy } = step else {
+            let ClaimNextSnapshot::Done(reply) = step else { unreachable!() };
+            return Ok(reply);
+        };
 
-        let mut selected: Option<(String, String, GitLoc, HolderSig)> = None;
-        let mut overlapped: Option<Reply> = None;
-        let mut probe_failed = false;
+        let (mut selected, mut overlapped, mut probe_failed) = (None, None, false);
         for cand in &candidates {
             let active = &busy[&cand.repo];
-            if let Some((holder, conflicts)) = find_static_conflict(active, &cand.id, &cand.scope) {
-                if overlapped.is_none() {
-                    overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "file_scope")?);
-                }
-                continue;
-            }
             match probe_git_conflict(active, &cand.id, &cand.git, None, deadline) {
-                Ok(Some((holder, conflicts))) => {
-                    if overlapped.is_none() {
-                        overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "merge_tree")?);
-                    }
-                    continue;
+                Ok(Some((holder, conflicts))) if overlapped.is_none() => {
+                    overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "merge_tree")?);
                 }
+                Ok(Some(_)) => {}
                 Ok(None) => {
                     selected = Some((cand.id.clone(), cand.repo.clone(), cand.git.clone(), holder_signature(active)));
                     break;
                 }
-                Err(_) => {
-                    probe_failed = true;
-                    continue;
-                }
+                Err(_) => probe_failed = true,
             }
         }
 
@@ -545,8 +573,7 @@ fn claim_next_access<A: LedgerAccess>(
                     let row = load(tx, id, caller)?;
                     let live = holders_conn(tx, repo)?;
                     if find_static_conflict(&live, id, &row.scope).is_some()
-                        || (row.git.git_ref().is_some()
-                            && (row.git != *snap_git || holder_signature(&live) != *sig))
+                        || (row.git.git_ref().is_some() && (row.git != *snap_git || holder_signature(&live) != *sig))
                     {
                         return Ok(CommitOutcome::Retry);
                     }
@@ -555,26 +582,9 @@ fn claim_next_access<A: LedgerAccess>(
                         None => CommitOutcome::Retry,
                     });
                 }
-                if let Some(ref conflict) = overlapped {
-                    return Ok(CommitOutcome::Done(conflict.clone()));
-                }
-                if probe_failed {
-                    return Err(Error::Unavailable);
-                }
-                let mut leased = tx.prepare(
-                    "SELECT id,repo,claim_owner_host,claim_worker_id,claim_expires_at FROM backlog_items
-                     WHERE claim_lease_id IS NOT NULL AND (?1 IS NULL OR repo=?1) AND (?2 IS NULL OR slice_id=?2)
-                     ORDER BY claim_expires_at,seq",
-                )?;
-                let mut rows = leased.query(params![repo_filter, slice])?;
-                while let Some(r) = rows.next()? {
-                    if caller.sees(&r.get::<_, String>(1)?) {
-                        return Ok(CommitOutcome::Done(held_by(
-                            "already_claimed", &r.get::<_, String>(0)?, &r.get(2)?, &r.get(3)?, r.get(4)?,
-                        )?));
-                    }
-                }
-                Ok(CommitOutcome::Done((404, json!({"error": "no_open_task"}))))
+                if let Some(ref conflict) = overlapped { return Ok(CommitOutcome::Done(conflict.clone())); }
+                if probe_failed { return Err(Error::Unavailable); }
+                Ok(CommitOutcome::Done(find_leased_or_empty(tx, &repo_filter, &slice, caller)?))
             })
         })?;
         if let CommitOutcome::Done(reply) = outcome {
@@ -740,9 +750,9 @@ fn split(tx: &Transaction, r: SplitSliceRequest, now: DateTime<Utc>, caller: &Ca
     Ok((200, json!({"ok": true, "slice_id": slice, "parent_id": r.parent_id, "items": items})))
 }
 
-/// Runs claim operations via any `LedgerAccess` (`&mut Ledger` or `&Mutex<Ledger>`), ensuring git
+/// Runs lease operations via any `LedgerAccess` (`&mut Ledger` or `&Mutex<Ledger>`), ensuring git
 /// probes run outside both SQLite `BEGIN IMMEDIATE` and `Mutex<Ledger>` when given a mutex.
-pub(super) fn execute_with_access<A: LedgerAccess>(
+pub(super) fn execute<A: LedgerAccess>(
     mut access: A, op: Op, id: Option<&str>, request: Value, caller: Caller,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<Reply> {
@@ -776,19 +786,6 @@ pub(super) fn execute_with_access<A: LedgerAccess>(
             })
         }),
     }
-}
-
-/// Test helper running via `&mut Ledger`; production callers use `execute_with_access(&*shared, ...)`.
-#[cfg(test)]
-pub(super) fn execute(
-    db: &mut Ledger,
-    op: Op,
-    id: Option<&str>,
-    request: Value,
-    caller: Caller,
-    clock: &dyn Fn() -> DateTime<Utc>,
-) -> Result<Reply> {
-    execute_with_access(db, op, id, request, caller, clock)
 }
 
 #[cfg(test)]
