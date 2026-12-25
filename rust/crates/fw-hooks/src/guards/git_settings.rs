@@ -69,6 +69,7 @@ const MAX_VALUES: usize = 8;
 /// Cap accumulated length from `+=` appends.
 const MAX_VAR_LEN: usize = 4096;
 const EXT: &str = "ext::";
+const UNKNOWN_CMD: &str = "bash <(eval)";
 
 /// The commands that the settings in the text name.
 pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
@@ -83,8 +84,11 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
     let mut out = Vec::new();
     for (name, value) in &variables {
         match name.as_str() {
+            "TAR_OPTIONS" if value == "$unknown" => out.push(UNKNOWN_CMD.to_owned()),
             "TAR_OPTIONS" => out.push(format!("tar {value}")),
+            "VIMINIT" | "EXINIT" if value == "$unknown" => out.push(UNKNOWN_CMD.to_owned()),
             "VIMINIT" | "EXINIT" => out.push(format!("vim -c {}", quote_word(value))),
+            "GIT_CONFIG_PARAMETERS" if value == "$unknown" => out.push(UNKNOWN_CMD.to_owned()),
             "GIT_CONFIG_PARAMETERS" => {
                 // Git writes `'key'='value'` or `'key=value'`.
                 for (at, _) in value.match_indices('=') {
@@ -97,12 +101,25 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
             name if COMMANDS.contains(&name) => {
                 out.push(value.trim_start_matches(['|', '-', ' ']).to_owned());
             }
+            name if name.starts_with("GIT_CONFIG_VALUE_") => {
+                if value == "$unknown" {
+                    out.push(UNKNOWN_CMD.to_owned());
+                }
+            }
             name => {
                 if let Some(number) = name.strip_prefix("GIT_CONFIG_KEY_") {
-                    let name = format!("GIT_CONFIG_VALUE_{number}");
-                    let values = variables.iter().filter(|x| x.0 == name);
-                    for (_, new) in values {
-                        setting(value, new, &statements, &mut out);
+                    if value == "$unknown" {
+                        out.push(UNKNOWN_CMD.to_owned());
+                    } else {
+                        let name = format!("GIT_CONFIG_VALUE_{number}");
+                        let values = variables.iter().filter(|x| x.0 == name);
+                        for (_, new) in values {
+                            if new == "$unknown" {
+                                out.push(UNKNOWN_CMD.to_owned());
+                            } else {
+                                setting(value, new, &statements, &mut out);
+                            }
+                        }
                     }
                 }
             }
@@ -268,13 +285,58 @@ fn env_colon(word: &str) -> Option<usize> {
     })
 }
 
-/// Parse `-Name`, `-Value`, and the first positional argument after `path_at` for a PowerShell
-/// drive-item statement, skipping common parameters and their arguments so they do not shadow
-/// `-Value` or positional operands.
+/// Parse `-Name`, `-Value`, and the positional operand for a PowerShell drive-item statement,
+/// skipping common parameters and their arguments so they do not shadow `-Value` or positional
+/// operands.
 fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&str>, Option<&str>) {
+    const SWITCHES: [&str; 11] = [
+        "force",
+        "passthru",
+        "confirm",
+        "whatif",
+        "verbose",
+        "debug",
+        "vb",
+        "db",
+        "cf",
+        "wi",
+        "usetransaction",
+    ];
+    const VALUED: [&str; 28] = [
+        "erroraction",
+        "ea",
+        "warningaction",
+        "wa",
+        "informationaction",
+        "infa",
+        "progressaction",
+        "errorvariable",
+        "ev",
+        "warningvariable",
+        "wv",
+        "informationvariable",
+        "iv",
+        "outvariable",
+        "ov",
+        "outbuffer",
+        "ob",
+        "pipelinevariable",
+        "pv",
+        "credential",
+        "filter",
+        "include",
+        "exclude",
+        "itemtype",
+        "type",
+        "encoding",
+        "delimiter",
+        "stream",
+    ];
     let mut name = None;
     let mut value = None;
+    let mut positional_before = None;
     let mut positional_after = None;
+    let mut opts_done = false;
     let mut i = 1;
     let is_dash = |s: &str| s.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2015}']);
     while i < words.len() {
@@ -283,43 +345,41 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
             i += 1;
             continue;
         }
-        if let Some(option) = w.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']) {
-            let (opt, glued) = match option.split_once(':') {
-                Some((opt, val)) => (opt, Some(val).filter(|v| !v.is_empty())),
-                None => (option, None),
+        if !opts_done && w == "--" {
+            opts_done = true;
+            i += 1;
+            continue;
+        }
+        let opt_word = (!opts_done)
+            .then(|| w.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']))
+            .flatten();
+        if let Some(option) = opt_word {
+            let (opt, glued, has_colon) = match option.split_once(':') {
+                Some((opt, val)) => (opt, Some(val).filter(|v| !v.is_empty()), true),
+                None => (option, None, false),
             };
             let opt_low = opt.to_ascii_lowercase();
             let is = |full: &str| !opt_low.is_empty() && full.starts_with(&opt_low);
             let is_name = is("name");
             let is_value = is("value");
             if !is_name && !is_value {
-                let is_switch = [
-                    "force",
-                    "passthru",
-                    "confirm",
-                    "whatif",
-                    "verbose",
-                    "debug",
-                    "vb",
-                    "db",
-                    "cf",
-                    "wi",
-                    "usetransaction",
-                ]
-                .into_iter()
-                .any(is)
-                    || (opt_low.len() >= 2 && is("nonewline"));
+                let is_switch =
+                    SWITCHES.into_iter().any(is) || (opt_low.len() >= 2 && is("nonewline"));
                 if is_switch {
+                    if has_colon && glued.is_none() && i + 1 < words.len() && i + 1 != path_at {
+                        i += 1;
+                    }
                     i += 1;
                     continue;
                 }
             }
+            let is_valued = VALUED.into_iter().any(is);
             let arg = match glued {
                 Some(v) => Some(v),
                 None => {
                     if i + 1 < words.len()
                         && i + 1 != path_at
-                        && (is_name || is_value || !is_dash(&words[i + 1]))
+                        && (is_name || is_value || is_valued || !is_dash(&words[i + 1]))
                     {
                         i += 1;
                         Some(words[i].as_str())
@@ -336,12 +396,18 @@ fn parse_drive_args(words: &[String], path_at: usize) -> (Option<&str>, Option<&
             i += 1;
             continue;
         }
-        if i > path_at && positional_after.is_none() && !w.is_empty() {
-            positional_after = Some(w.as_str());
+        if !w.is_empty() {
+            if i > path_at && positional_after.is_none() {
+                positional_after = Some(w.as_str());
+            } else if i < path_at && positional_before.is_none() {
+                positional_before = Some(w.as_str());
+            }
         }
         i += 1;
     }
-    (name, value, positional_after)
+    let path_named = is_dash(&words[path_at]) || (path_at > 1 && is_dash(&words[path_at - 1]));
+    let positional = positional_after.or(if path_named { positional_before } else { None });
+    (name, value, positional)
 }
 
 fn flush_live(found: &mut Vec<(String, String)>, live: &HashMap<String, (Vec<String>, bool)>) {
@@ -384,7 +450,7 @@ fn record_var(
         return;
     }
     let unknown_val = if COMMANDS.contains(&name.as_str()) {
-        "bash <(eval)".to_owned()
+        UNKNOWN_CMD.to_owned()
     } else {
         "$unknown".to_owned()
     };
