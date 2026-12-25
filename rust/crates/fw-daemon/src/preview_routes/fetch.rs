@@ -37,6 +37,8 @@ pub const MAX_FETCH_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_FETCH_HEADER_BYTES: usize = 32 * 1024;
 /// Maximum HTTP response headers accepted by `httparse`.
 const MAX_FETCH_HEADER_COUNT: usize = 128;
+/// Maximum `1xx` interim responses skipped before failing closed.
+const MAX_INTERIM_RESPONSES: usize = 8;
 /// Maximum byte length of a single chunk-size line in `Transfer-Encoding: chunked`.
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 /// Maximum per-address TCP connect attempt duration so multi-homed hosts fail over cleanly.
@@ -388,7 +390,67 @@ pub(crate) fn read_http_response<R: Read>(
 ) -> Result<RawHttpResponse, FetchError> {
     let mut head_buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
+    let mut total_header_bytes = 0usize;
+    let mut interim_count = 0usize;
     let (status, header_end, content_type, location, is_chunked, is_gzip, content_length) = loop {
+        if !head_buf.is_empty() {
+            let mut headers = [httparse::EMPTY_HEADER; MAX_FETCH_HEADER_COUNT];
+            let mut resp = httparse::Response::new(&mut headers);
+            match resp.parse(&head_buf) {
+                Ok(httparse::Status::Complete(end)) => {
+                    let status = resp.code.ok_or(FetchError::InvalidResponse)?;
+                    if (100..200).contains(&status) && status != 101 {
+                        interim_count += 1;
+                        total_header_bytes = total_header_bytes.saturating_add(end);
+                        if interim_count > MAX_INTERIM_RESPONSES
+                            || total_header_bytes > MAX_FETCH_HEADER_BYTES
+                        {
+                            return Err(FetchError::InvalidResponse);
+                        }
+                        head_buf.drain(..end);
+                        continue;
+                    }
+                    let mut content_type = None;
+                    let mut location = None;
+                    let mut is_chunked = false;
+                    let mut is_gzip = false;
+                    let mut content_length = None;
+                    for h in resp.headers {
+                        let val = std::str::from_utf8(h.value).unwrap_or("");
+                        if h.name.eq_ignore_ascii_case("content-type") {
+                            content_type = sanitize_header_value(val);
+                        } else if h.name.eq_ignore_ascii_case("location") {
+                            location = sanitize_header_value(val);
+                        } else if h.name.eq_ignore_ascii_case("transfer-encoding")
+                            && val.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        } else if h.name.eq_ignore_ascii_case("content-encoding")
+                            && val.to_ascii_lowercase().contains("gzip")
+                        {
+                            is_gzip = true;
+                        } else if h.name.eq_ignore_ascii_case("content-length") {
+                            content_length = val.trim().parse::<usize>().ok();
+                        }
+                    }
+                    break (
+                        status,
+                        end,
+                        content_type,
+                        location,
+                        is_chunked,
+                        is_gzip,
+                        content_length,
+                    );
+                }
+                Ok(httparse::Status::Partial) => {
+                    if total_header_bytes.saturating_add(head_buf.len()) > MAX_FETCH_HEADER_BYTES {
+                        return Err(FetchError::InvalidResponse);
+                    }
+                }
+                Err(_) => return Err(FetchError::InvalidResponse),
+            }
+        }
         remaining_time(deadline)?;
         let n = match stream.read(&mut chunk) {
             Ok(0) => return Err(FetchError::InvalidResponse),
@@ -397,51 +459,6 @@ pub(crate) fn read_http_response<R: Read>(
             Err(e) => return Err(map_io_err(e)),
         };
         head_buf.extend_from_slice(&chunk[..n]);
-        let mut headers = [httparse::EMPTY_HEADER; MAX_FETCH_HEADER_COUNT];
-        let mut resp = httparse::Response::new(&mut headers);
-        match resp.parse(&head_buf) {
-            Ok(httparse::Status::Complete(end)) => {
-                let status = resp.code.ok_or(FetchError::InvalidResponse)?;
-                let mut content_type = None;
-                let mut location = None;
-                let mut is_chunked = false;
-                let mut is_gzip = false;
-                let mut content_length = None;
-                for h in resp.headers {
-                    let val = std::str::from_utf8(h.value).unwrap_or("");
-                    if h.name.eq_ignore_ascii_case("content-type") {
-                        content_type = sanitize_header_value(val);
-                    } else if h.name.eq_ignore_ascii_case("location") {
-                        location = sanitize_header_value(val);
-                    } else if h.name.eq_ignore_ascii_case("transfer-encoding")
-                        && val.to_ascii_lowercase().contains("chunked")
-                    {
-                        is_chunked = true;
-                    } else if h.name.eq_ignore_ascii_case("content-encoding")
-                        && val.to_ascii_lowercase().contains("gzip")
-                    {
-                        is_gzip = true;
-                    } else if h.name.eq_ignore_ascii_case("content-length") {
-                        content_length = val.trim().parse::<usize>().ok();
-                    }
-                }
-                break (
-                    status,
-                    end,
-                    content_type,
-                    location,
-                    is_chunked,
-                    is_gzip,
-                    content_length,
-                );
-            }
-            Ok(httparse::Status::Partial) => {
-                if head_buf.len() > MAX_FETCH_HEADER_BYTES {
-                    return Err(FetchError::InvalidResponse);
-                }
-            }
-            Err(_) => return Err(FetchError::InvalidResponse),
-        }
     };
 
     if !read_body || matches!(status, 301 | 302 | 303 | 307 | 308 | 204 | 304) {
@@ -491,7 +508,10 @@ pub(crate) fn read_http_response<R: Read>(
                     raw_body.extend_from_slice(&chunk[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    raw_truncated = true;
+                    break;
+                }
                 Err(e) => return Err(map_io_err(e)),
             }
         }

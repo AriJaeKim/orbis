@@ -16,9 +16,13 @@
 pub mod fetch;
 pub mod html_extract;
 pub mod snapshot;
+pub mod snapshot_cdp;
 pub mod snapshot_proxy;
+pub mod snapshot_ws;
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(test)]
+mod snapshot_cdp_tests;
 #[cfg(test)]
 mod tests;
 

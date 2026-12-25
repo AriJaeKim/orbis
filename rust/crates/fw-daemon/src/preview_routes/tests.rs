@@ -328,7 +328,6 @@ fn builds_headless_screenshot_and_snapshot_args_cleanly() {
 
     let snap_chrome = build_headless_snapshot_args(
         "chrome",
-        "https://example.com/",
         1280,
         800,
         Path::new("/tmp/snap-profile"),
@@ -336,7 +335,7 @@ fn builds_headless_screenshot_and_snapshot_args_cleanly() {
     );
     assert!(snap_chrome.iter().any(|a| a == "--headless=new"));
     assert!(snap_chrome.iter().any(|a| a == "--incognito"));
-    assert!(snap_chrome.iter().any(|a| a == "--dump-dom"));
+    assert!(snap_chrome.iter().any(|a| a == "--disable-background-networking"));
     assert!(snap_chrome.iter().any(|a| a == "--proxy-server=http://127.0.0.1:41234"));
     assert!(snap_chrome.iter().any(|a| a == "--proxy-bypass-list=<-loopback>"));
     assert!(
@@ -348,16 +347,20 @@ fn builds_headless_screenshot_and_snapshot_args_cleanly() {
     assert!(
         snap_chrome
             .iter()
+            .any(|a| a == "--webrtc-ip-handling-policy=disable_non_proxied_udp")
+    );
+    assert!(
+        snap_chrome
+            .iter()
             .any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     );
-    assert_eq!(
-        snap_chrome.last().map(String::as_str),
-        Some("https://example.com/")
-    );
+    assert!(snap_chrome.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
+    assert!(snap_chrome.iter().any(|a| a == "--remote-debugging-port=0"));
+    assert!(!snap_chrome.iter().any(|a| a == "--dump-dom"));
+    assert_eq!(snap_chrome.last().map(String::as_str), Some("about:blank"));
 
     let snap_shell = build_headless_snapshot_args(
         "chrome-headless-shell",
-        "https://example.com/",
         1280,
         800,
         Path::new("/tmp/snap-profile"),
@@ -365,7 +368,13 @@ fn builds_headless_screenshot_and_snapshot_args_cleanly() {
     );
     assert!(!snap_shell.iter().any(|a| a == "--headless=new"));
     assert!(snap_shell.iter().any(|a| a == "--incognito"));
-    assert!(snap_shell.iter().any(|a| a == "--dump-dom"));
+    assert!(snap_shell.iter().any(|a| a == "--disable-background-networking"));
+    assert!(
+        snap_shell
+            .iter()
+            .any(|a| a == "--webrtc-ip-handling-policy=disable_non_proxied_udp")
+    );
+    assert!(snap_shell.iter().any(|a| a == "--remote-debugging-port=0"));
     assert!(snap_shell.iter().any(|a| a == "--proxy-server=http://127.0.0.1:41234"));
 }
 

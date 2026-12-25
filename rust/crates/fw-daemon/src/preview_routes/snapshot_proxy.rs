@@ -3,14 +3,21 @@
 //! Binds strictly to `127.0.0.1:0` for one `preview_snapshot` capture. Every HTTP
 //! request, redirect `Location`, and `CONNECT host:port` tunnel is validated via
 //! [`parse_public_url`] + [`resolve_public_addrs_with_deadline`] and dialed to the
-//! pinned public IP under a wall-clock deadline. Blocked targets return `403 Forbidden`
-//! and set `blocked_navigation` so the snapshot fails closed.
+//! pinned public IP under a wall-clock deadline. Blocked subresources or background
+//! requests return `403 Forbidden` without poisoning unrelated main-frame captures;
+//! synthetic proxy errors carry a per-session `X-Orbis-Proxy-Error` nonce header and
+//! failed `CONNECT` authorities are indexed for exact CDP main-frame attribution.
 #![forbid(unsafe_code)]
 
-use crate::browser_url_policy::{
-    UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs_with_deadline,
+use crate::{
+    browser_url_policy::{
+        UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs_with_deadline,
+    },
+    preview_routes::{snapshot::SnapshotError, snapshot_cdp::ProxyErrorLookup},
+    storage::nonce,
 };
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -22,21 +29,67 @@ use std::{
 };
 use url::Url;
 
+/// Per-session header marking synthetic proxy error responses (nonce-authenticated).
+pub const PROXY_ERROR_HEADER: &str = "X-Orbis-Proxy-Error";
+
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
 const MAX_PROXY_HEADER_COUNT: usize = 128;
 const MAX_PROXY_REQ_BODY_BYTES: usize = 256 * 1024;
 const MAX_PROXY_CONNS: usize = 64;
+const MAX_RECORDED_CONNECT_ERRORS: usize = 128;
 const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(5);
 const IO_POLL_SLICE: Duration = Duration::from_millis(150);
 const ACCEPT_POLL_SLICE: Duration = Duration::from_millis(15);
 
-/// Summary captured by [`SnapshotProxy`] over one browser session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProxySummary {
-    /// First SSRF block observed on a top-level navigation, redirect, or `CONNECT`.
-    pub blocked_navigation: Option<UrlBlock>,
-    /// Last validated public HTTP URL observed on a top-level navigation or redirect.
-    pub last_public_url: Option<String>,
+/// Categorized synthetic proxy error for exact main-frame attribution over CDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyErrorKind {
+    Blocked(UrlBlock),
+    DnsFailed,
+    Timeout,
+    ConnectFailed,
+}
+
+impl ProxyErrorKind {
+    pub(crate) const fn header_tag(self) -> &'static str {
+        match self {
+            Self::Blocked(UrlBlock::Metadata) => "blocked_metadata",
+            Self::Blocked(UrlBlock::LinkLocal) => "blocked_link_local",
+            Self::Blocked(UrlBlock::PrivateAddress) => "blocked_private",
+            Self::Blocked(UrlBlock::SecretInUrl) => "blocked_secret",
+            Self::Blocked(UrlBlock::Unparseable) => "blocked_unparseable",
+            Self::DnsFailed => "dns_failed",
+            Self::Timeout => "timeout",
+            Self::ConnectFailed => "connect_failed",
+        }
+    }
+
+    pub(crate) fn parse_header(raw: &str, expected_nonce: &str) -> Option<Self> {
+        let (hdr_nonce, tag) = raw.trim().split_once(':')?;
+        if hdr_nonce != expected_nonce {
+            return None;
+        }
+        match tag {
+            "blocked_metadata" => Some(Self::Blocked(UrlBlock::Metadata)),
+            "blocked_link_local" => Some(Self::Blocked(UrlBlock::LinkLocal)),
+            "blocked_private" => Some(Self::Blocked(UrlBlock::PrivateAddress)),
+            "blocked_secret" => Some(Self::Blocked(UrlBlock::SecretInUrl)),
+            "blocked_unparseable" => Some(Self::Blocked(UrlBlock::Unparseable)),
+            "dns_failed" => Some(Self::DnsFailed),
+            "timeout" => Some(Self::Timeout),
+            "connect_failed" => Some(Self::ConnectFailed),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn into_snapshot_error(self) -> SnapshotError {
+        match self {
+            Self::Blocked(block) => SnapshotError::Blocked(block),
+            Self::DnsFailed => SnapshotError::DnsFailed,
+            Self::Timeout => SnapshotError::Timeout,
+            Self::ConnectFailed => SnapshotError::CaptureFailed,
+        }
+    }
 }
 
 /// Resolution failure inside [`ProxyTargetResolver`].
@@ -80,29 +133,55 @@ struct ProxyState {
     stop: AtomicBool,
     deadline: Instant,
     active_conns: AtomicUsize,
+    error_nonce: String,
     resolver: Arc<dyn ProxyTargetResolver>,
-    summary: Mutex<ProxySummary>,
+    connect_errors: Mutex<HashMap<String, ProxyErrorKind>>,
 }
 
 impl ProxyState {
-    fn record_blocked(&self, block: UrlBlock, is_navigation: bool) {
-        if !is_navigation {
+    fn record_connect_error(&self, authority: &str, kind: ProxyErrorKind) {
+        let mut guard = self.connect_errors.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_RECORDED_CONNECT_ERRORS {
             return;
         }
-        let mut guard = self.summary.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.blocked_navigation.is_none() {
-            guard.blocked_navigation = Some(block);
+        let raw_key = authority.trim().to_ascii_lowercase();
+        guard.entry(raw_key).or_insert(kind);
+        if let Ok(parsed) = Url::parse(&format!("https://{}/", authority.trim()))
+            && let Some(canon) = canonical_authority(&parsed)
+            && guard.len() < MAX_RECORDED_CONNECT_ERRORS
+        {
+            guard.entry(canon).or_insert(kind);
         }
     }
 
-    fn record_public_url(&self, url: String) {
-        let mut guard = self.summary.lock().unwrap_or_else(|e| e.into_inner());
-        guard.last_public_url = Some(url);
+    fn connect_error_for_url(&self, raw_url: &str) -> Option<ProxyErrorKind> {
+        let guard = self.connect_errors.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(parsed) = Url::parse(raw_url)
+            && let Some(canon) = canonical_authority(&parsed)
+            && let Some(&kind) = guard.get(&canon)
+        {
+            return Some(kind);
+        }
+        if let Some((_, rest)) = raw_url.split_once("://") {
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            if let Some(&kind) = guard.get(&auth) {
+                return Some(kind);
+            }
+            if !auth.is_empty() && !auth.contains(':') {
+                let with_443 = format!("{auth}:443");
+                if let Some(&kind) = guard.get(&with_443) {
+                    return Some(kind);
+                }
+            }
+        }
+        None
     }
+}
 
-    fn snapshot_summary(&self) -> ProxySummary {
-        self.summary.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
+fn canonical_authority(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some(format!("{host}:{port}"))
 }
 
 struct ActiveConnGuard(Arc<ProxyState>);
@@ -134,12 +213,14 @@ impl SnapshotProxy {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
+        let error_nonce = nonce().map_err(|_| io::Error::other("proxy nonce generation failed"))?;
         let state = Arc::new(ProxyState {
             stop: AtomicBool::new(false),
             deadline,
             active_conns: AtomicUsize::new(0),
+            error_nonce,
             resolver,
-            summary: Mutex::new(ProxySummary::default()),
+            connect_errors: Mutex::new(HashMap::new()),
         });
         let worker_state = Arc::clone(&state);
         let accept_thread = thread::spawn(move || accept_loop(listener, worker_state));
@@ -155,10 +236,19 @@ impl SnapshotProxy {
         self.port
     }
 
-    /// Stop accepting new connections, signal active relays to close, and return the summary.
-    pub fn shutdown(mut self) -> ProxySummary {
+    /// Per-session nonce authenticating `X-Orbis-Proxy-Error` headers.
+    pub fn error_nonce(&self) -> &str {
+        &self.state.error_nonce
+    }
+
+    /// Look up a recorded `CONNECT` error for `raw_url` (if any).
+    pub fn connect_error_for_url(&self, raw_url: &str) -> Option<ProxyErrorKind> {
+        self.state.connect_error_for_url(raw_url)
+    }
+
+    /// Stop accepting new connections and signal active relays to close.
+    pub fn shutdown(mut self) {
         self.stop_inner();
-        self.state.snapshot_summary()
     }
 
     fn stop_inner(&mut self) {
@@ -166,6 +256,16 @@ impl SnapshotProxy {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+impl ProxyErrorLookup for SnapshotProxy {
+    fn error_nonce(&self) -> &str {
+        SnapshotProxy::error_nonce(self)
+    }
+
+    fn connect_error_for_url(&self, raw_url: &str) -> Option<ProxyErrorKind> {
+        SnapshotProxy::connect_error_for_url(self, raw_url)
     }
 }
 
@@ -181,7 +281,14 @@ fn accept_loop(listener: TcpListener, state: Arc<ProxyState>) {
             Ok((mut stream, _)) => {
                 if state.active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_PROXY_CONNS {
                     state.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    send_proxy_error(&mut stream, 503, "Service Unavailable", "proxy_overloaded");
+                    send_proxy_error(
+                        &mut stream,
+                        &state,
+                        503,
+                        "Service Unavailable",
+                        "proxy_overloaded",
+                        Some(ProxyErrorKind::ConnectFailed),
+                    );
                     continue;
                 }
                 let conn_state = Arc::clone(&state);
@@ -245,43 +352,86 @@ fn read_until_header_end(
     Err(io::Error::new(io::ErrorKind::TimedOut, "proxy deadline"))
 }
 
-fn send_proxy_error(stream: &mut TcpStream, status: u16, reason: &str, code: &str) {
+fn send_proxy_error(
+    stream: &mut TcpStream,
+    state: &ProxyState,
+    status: u16,
+    reason: &str,
+    code: &str,
+    kind: Option<ProxyErrorKind>,
+) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let marker = match kind {
+        Some(k) => format!("{PROXY_ERROR_HEADER}: {}:{}\r\n", state.error_nonce, k.header_tag()),
+        None => String::new(),
+    };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{code}",
+        "HTTP/1.1 {status} {reason}\r\n{marker}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{code}",
         code.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
+fn fail_proxy_connect(
+    client: &mut TcpStream,
+    state: &ProxyState,
+    connect_authority: Option<&str>,
+    status: u16,
+    reason: &str,
+    code: &str,
+    kind: ProxyErrorKind,
+) {
+    if let Some(auth) = connect_authority {
+        state.record_connect_error(auth, kind);
+    }
+    send_proxy_error(client, state, status, reason, code, Some(kind));
+}
+
 fn resolve_and_connect(
     client: &mut TcpStream,
     raw_url: &str,
     state: &ProxyState,
-    is_navigation: bool,
+    connect_authority: Option<&str>,
 ) -> Option<(Url, TcpStream)> {
+    if state.stop.load(Ordering::Acquire) {
+        return None;
+    }
     let (url, addrs) = match state.resolver.resolve_url(raw_url, state.deadline) {
         Ok(v) => v,
         Err(ProxyResolveError::Blocked(block)) => {
-            state.record_blocked(block, is_navigation);
-            send_proxy_error(client, 403, "Forbidden", block.code());
+            fail_proxy_connect(
+                client, state, connect_authority, 403, "Forbidden", block.code(),
+                ProxyErrorKind::Blocked(block),
+            );
             return None;
         }
         Err(ProxyResolveError::DnsFailed) => {
-            send_proxy_error(client, 502, "Bad Gateway", "proxy_dns_failed");
+            fail_proxy_connect(
+                client, state, connect_authority, 502, "Bad Gateway", "proxy_dns_failed",
+                ProxyErrorKind::DnsFailed,
+            );
             return None;
         }
         Err(ProxyResolveError::Timeout) => {
-            send_proxy_error(client, 504, "Gateway Timeout", "proxy_timeout");
+            fail_proxy_connect(
+                client, state, connect_authority, 504, "Gateway Timeout", "proxy_timeout",
+                ProxyErrorKind::Timeout,
+            );
             return None;
         }
     };
     let mut last_err = io::Error::new(io::ErrorKind::ConnectionRefused, "no addresses");
     for addr in &addrs {
+        if state.stop.load(Ordering::Acquire) {
+            return None;
+        }
         let now = Instant::now();
         if now >= state.deadline {
-            send_proxy_error(client, 504, "Gateway Timeout", "proxy_timeout");
+            fail_proxy_connect(
+                client, state, connect_authority, 504, "Gateway Timeout", "proxy_timeout",
+                ProxyErrorKind::Timeout,
+            );
             return None;
         }
         let budget = state.deadline.saturating_duration_since(now).min(MAX_CONNECT_ATTEMPT);
@@ -291,9 +441,15 @@ fn resolve_and_connect(
         }
     }
     if last_err.kind() == io::ErrorKind::TimedOut {
-        send_proxy_error(client, 504, "Gateway Timeout", "proxy_timeout");
+        fail_proxy_connect(
+            client, state, connect_authority, 504, "Gateway Timeout", "proxy_timeout",
+            ProxyErrorKind::Timeout,
+        );
     } else {
-        send_proxy_error(client, 502, "Bad Gateway", "proxy_connect_failed");
+        fail_proxy_connect(
+            client, state, connect_authority, 502, "Bad Gateway", "proxy_connect_failed",
+            ProxyErrorKind::ConnectFailed,
+        );
     }
     None
 }
@@ -332,7 +488,14 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
             .flatten(),
         req.path,
     ) else {
-        send_proxy_error(&mut client, 400, "Bad Request", "invalid_proxy_request");
+        send_proxy_error(
+            &mut client,
+            &state,
+            400,
+            "Bad Request",
+            "invalid_proxy_request",
+            Some(ProxyErrorKind::ConnectFailed),
+        );
         return;
     };
 
@@ -340,12 +503,14 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         let target_url = match connect_target_url(path) {
             Ok(u) => u,
             Err(block) => {
-                state.record_blocked(block, true);
-                send_proxy_error(&mut client, 403, "Forbidden", block.code());
+                let kind = ProxyErrorKind::Blocked(block);
+                state.record_connect_error(path, kind);
+                send_proxy_error(&mut client, &state, 403, "Forbidden", block.code(), Some(kind));
                 return;
             }
         };
-        let Some((_url, upstream)) = resolve_and_connect(&mut client, &target_url, &state, true)
+        let Some((_url, upstream)) =
+            resolve_and_connect(&mut client, &target_url, &state, Some(path))
         else {
             return;
         };
@@ -359,8 +524,6 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     let mut host_header: Option<String> = None;
     let mut content_length: usize = 0;
     let mut has_chunked_req = false;
-    let mut sec_fetch_mode: Option<String> = None;
-    let mut sec_fetch_dest: Option<String> = None;
     let mut forward_headers: Vec<(String, String)> = Vec::new();
 
     for h in req.headers {
@@ -371,12 +534,6 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
             content_length = val.parse::<usize>().unwrap_or(0);
         } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
             has_chunked_req = true;
-        } else if h.name.eq_ignore_ascii_case("sec-fetch-mode") {
-            sec_fetch_mode = Some(val.to_ascii_lowercase());
-            forward_headers.push((h.name.to_owned(), val));
-        } else if h.name.eq_ignore_ascii_case("sec-fetch-dest") {
-            sec_fetch_dest = Some(val.to_ascii_lowercase());
-            forward_headers.push((h.name.to_owned(), val));
         } else if !matches!(
             h.name.to_ascii_lowercase().as_str(),
             "proxy-connection" | "proxy-authorization" | "connection" | "keep-alive" | "upgrade"
@@ -385,10 +542,6 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         }
     }
 
-    let is_navigation = matches!(
-        (sec_fetch_mode.as_deref(), sec_fetch_dest.as_deref()),
-        (Some("navigate"), _) | (_, Some("document")) | (None, None)
-    );
     let target_raw = if path.starts_with("http://") || path.starts_with("https://") {
         path.to_owned()
     } else if path.starts_with('/')
@@ -396,21 +549,41 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     {
         format!("http://{host}{path}")
     } else {
-        state.record_blocked(UrlBlock::Unparseable, is_navigation);
-        send_proxy_error(&mut client, 403, "Forbidden", UrlBlock::Unparseable.code());
+        let kind = ProxyErrorKind::Blocked(UrlBlock::Unparseable);
+        send_proxy_error(
+            &mut client,
+            &state,
+            403,
+            "Forbidden",
+            UrlBlock::Unparseable.code(),
+            Some(kind),
+        );
         return;
     };
 
     if has_chunked_req {
-        send_proxy_error(&mut client, 411, "Length Required", "proxy_chunked_req_unsupported");
+        send_proxy_error(
+            &mut client,
+            &state,
+            411,
+            "Length Required",
+            "proxy_chunked_req_unsupported",
+            Some(ProxyErrorKind::ConnectFailed),
+        );
         return;
     }
     if content_length > MAX_PROXY_REQ_BODY_BYTES {
-        send_proxy_error(&mut client, 413, "Payload Too Large", "proxy_body_too_large");
+        send_proxy_error(
+            &mut client,
+            &state,
+            413,
+            "Payload Too Large",
+            "proxy_body_too_large",
+            Some(ProxyErrorKind::ConnectFailed),
+        );
         return;
     }
-    let Some((url, mut upstream)) =
-        resolve_and_connect(&mut client, &target_raw, &state, is_navigation)
+    let Some((url, mut upstream)) = resolve_and_connect(&mut client, &target_raw, &state, None)
     else {
         return;
     };
@@ -419,7 +592,14 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     req_body.truncate(content_length);
     while req_body.len() < content_length {
         let Some(slice) = remaining_slice(&state, None) else {
-            send_proxy_error(&mut client, 504, "Gateway Timeout", "proxy_timeout");
+            send_proxy_error(
+                &mut client,
+                &state,
+                504,
+                "Gateway Timeout",
+                "proxy_timeout",
+                Some(ProxyErrorKind::Timeout),
+            );
             return;
         };
         let _ = client.set_read_timeout(Some(slice));
@@ -441,7 +621,6 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         &url,
         &forward_headers,
         &req_body,
-        is_navigation,
     );
 }
 
@@ -454,7 +633,6 @@ fn forward_http_exchange(
     url: &Url,
     headers: &[(String, String)],
     req_body: &[u8],
-    is_navigation: bool,
 ) {
     let path = if url.path().is_empty() { "/" } else { url.path() };
     let target = match url.query() {
@@ -479,17 +657,38 @@ fn forward_http_exchange(
     if write_with_deadline(upstream, wire.as_bytes(), state, None).is_err()
         || (!req_body.is_empty() && write_with_deadline(upstream, req_body, state, None).is_err())
     {
-        send_proxy_error(client, 502, "Bad Gateway", "proxy_upstream_write_failed");
+        send_proxy_error(
+            client,
+            state,
+            502,
+            "Bad Gateway",
+            "proxy_upstream_write_failed",
+            Some(ProxyErrorKind::ConnectFailed),
+        );
         return;
     }
     let Ok(Some((resp_raw, resp_head_end))) = read_until_header_end(upstream, state) else {
-        send_proxy_error(client, 502, "Bad Gateway", "proxy_upstream_read_failed");
+        send_proxy_error(
+            client,
+            state,
+            502,
+            "Bad Gateway",
+            "proxy_upstream_read_failed",
+            Some(ProxyErrorKind::ConnectFailed),
+        );
         return;
     };
     let mut resp_headers = [httparse::EMPTY_HEADER; MAX_PROXY_HEADER_COUNT];
     let mut parsed = httparse::Response::new(&mut resp_headers);
     if !matches!(parsed.parse(&resp_raw[..resp_head_end]), Ok(httparse::Status::Complete(_))) {
-        send_proxy_error(client, 502, "Bad Gateway", "proxy_invalid_response");
+        send_proxy_error(
+            client,
+            state,
+            502,
+            "Bad Gateway",
+            "proxy_invalid_response",
+            Some(ProxyErrorKind::ConnectFailed),
+        );
         return;
     }
     let status = parsed.code.unwrap_or(502);
@@ -502,22 +701,14 @@ fn forward_http_exchange(
 
     if matches!(status, 301 | 302 | 303 | 307 | 308)
         && let Some(ref loc) = location
-    {
-        match url
+        && let Err(block) = url
             .join(loc)
             .map_err(|_| UrlBlock::Unparseable)
             .and_then(|u| parse_public_url(u.as_str()))
-        {
-            Ok(next_url) if is_navigation => state.record_public_url(next_url.to_string()),
-            Ok(_) => {}
-            Err(block) => {
-                state.record_blocked(block, is_navigation);
-                send_proxy_error(client, 403, "Forbidden", block.code());
-                return;
-            }
-        }
-    } else if is_navigation && (200..400).contains(&status) {
-        state.record_public_url(url.to_string());
+    {
+        let kind = ProxyErrorKind::Blocked(block);
+        send_proxy_error(client, state, 403, "Forbidden", block.code(), Some(kind));
+        return;
     }
 
     if write_with_deadline(client, &resp_raw, state, None).is_ok() {

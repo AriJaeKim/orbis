@@ -96,6 +96,18 @@ fn validates_preview_urls_and_viewport() {
         validate_preview_url("HTTPS://example.com/view").as_deref(),
         Ok("https://example.com/view")
     );
+    assert_eq!(
+        validate_preview_url("https://example.com./").as_deref(),
+        Ok("https://example.com./")
+    );
+    assert_eq!(
+        validate_preview_url("https://example.com.:443/path").as_deref(),
+        Ok("https://example.com.:443/path")
+    );
+    assert_eq!(
+        validate_preview_url("http://cdn.example.com/it's.js").as_deref(),
+        Ok("http://cdn.example.com/it's.js")
+    );
     for bad in [
         "",
         "file:///etc/passwd",
@@ -103,6 +115,9 @@ fn validates_preview_urls_and_viewport() {
         "data:text/html,hi",
         "https://user:pass@example.com/",
         "http://example.com:0/",
+        "https://example.com../",
+        "https://./",
+        "http://[::1.]:80/",
     ] {
         assert!(validate_preview_url(bad).is_err(), "{bad:?}");
     }

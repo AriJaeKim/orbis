@@ -6,11 +6,14 @@ use crate::{
     preview_routes::{
         fetch::{DeadlineTcpStream, FetchError, read_http_response},
         html_extract::{extract_html_title_and_text, extract_readable_content, redact_extracted_text},
-        snapshot_proxy::{ProxyResolveError, ProxyTargetResolver, SnapshotProxy},
+        snapshot_proxy::{
+            PROXY_ERROR_HEADER, ProxyErrorKind, ProxyResolveError, ProxyTargetResolver,
+            SnapshotProxy,
+        },
     },
 };
 use std::{
-    io::{Cursor, Read, Write},
+    io::{self, Cursor, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     thread,
@@ -92,8 +95,12 @@ fn snapshot_proxy_blocks_loopback_mapped_v6_metadata_cgnat_and_connect() {
 
     for (req, expected_code, expected_block) in &cases {
         let proxy = SnapshotProxy::start(Instant::now() + Duration::from_secs(5)).unwrap();
+        let expected_hdr = format!(
+            "{PROXY_ERROR_HEADER}: {}:{}",
+            proxy.error_nonce(),
+            ProxyErrorKind::Blocked(*expected_block).header_tag()
+        );
         let resp = send_raw_proxy_request(proxy.port(), req);
-        let summary = proxy.shutdown();
         assert!(
             resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
             "expected 403 for {req:?}, got {resp:?}"
@@ -102,7 +109,17 @@ fn snapshot_proxy_blocks_loopback_mapped_v6_metadata_cgnat_and_connect() {
             resp.contains(expected_code),
             "expected {expected_code} for {req:?}, got {resp:?}"
         );
-        assert_eq!(summary.blocked_navigation, Some(*expected_block), "{req:?}");
+        assert!(
+            resp.contains(&expected_hdr),
+            "expected {expected_hdr} for {req:?}, got {resp:?}"
+        );
+        if req.starts_with("CONNECT 127.0.0.1:39180") {
+            assert_eq!(
+                proxy.connect_error_for_url("https://127.0.0.1:39180/v1/health"),
+                Some(ProxyErrorKind::Blocked(*expected_block))
+            );
+        }
+        proxy.shutdown();
     }
 }
 
@@ -125,20 +142,25 @@ fn snapshot_proxy_blocks_http_302_redirect_to_loopback() {
     let proxy =
         SnapshotProxy::start_with_resolver(Instant::now() + Duration::from_secs(5), resolver)
             .unwrap();
+    let expected_hdr = format!(
+        "{PROXY_ERROR_HEADER}: {}:{}",
+        proxy.error_nonce(),
+        ProxyErrorKind::Blocked(UrlBlock::PrivateAddress).header_tag()
+    );
     let resp = send_raw_proxy_request(
         proxy.port(),
         "GET http://evil-redirect.example/go HTTP/1.1\r\nHost: evil-redirect.example\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\r\n",
     );
-    let summary = proxy.shutdown();
+    proxy.shutdown();
     server.join().unwrap();
 
     assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{resp:?}");
     assert!(resp.contains("preview_url_private_blocked"), "{resp:?}");
-    assert_eq!(summary.blocked_navigation, Some(UrlBlock::PrivateAddress));
+    assert!(resp.contains(&expected_hdr), "{resp:?}");
 }
 
 #[test]
-fn snapshot_proxy_tracks_public_final_url_and_blocks_subresource_without_failing_navigation() {
+fn snapshot_proxy_blocks_subresource_and_background_connect_without_affecting_public_page() {
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     let server = thread::spawn(move || {
@@ -162,30 +184,33 @@ fn snapshot_proxy_tracks_public_final_url_and_blocks_subresource_without_failing
         SnapshotProxy::start_with_resolver(Instant::now() + Duration::from_secs(5), resolver)
             .unwrap();
 
-    // Legitimate top-level navigation succeeds and updates last_public_url.
-    let ok_resp = send_raw_proxy_request(
-        proxy.port(),
-        "GET http://docs.example/guide HTTP/1.1\r\nHost: docs.example\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\r\n",
-    );
-    assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp:?}");
-
-    // Blocked image subresource still returns 403 but does not poison blocked_navigation.
+    // Blocked subresource and background CONNECT return 403 without affecting docs.example.
     let sub_resp = send_raw_proxy_request(
         proxy.port(),
-        "GET http://127.0.0.1:39180/pixel.png HTTP/1.1\r\nHost: 127.0.0.1:39180\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n\r\n",
+        "GET http://127.0.0.1:39180/pixel.png HTTP/1.1\r\nHost: 127.0.0.1:39180\r\n\r\n",
     );
-    assert!(
-        sub_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
-        "{sub_resp:?}"
+    assert!(sub_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{sub_resp:?}");
+
+    let bg_connect = send_raw_proxy_request(
+        proxy.port(),
+        "CONNECT 127.0.0.1:39180 HTTP/1.1\r\nHost: 127.0.0.1:39180\r\n\r\n",
+    );
+    assert!(bg_connect.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{bg_connect:?}");
+
+    // Legitimate public navigation still succeeds cleanly and has no recorded error for docs.example.
+    let ok_resp = send_raw_proxy_request(
+        proxy.port(),
+        "GET http://docs.example/guide HTTP/1.1\r\nHost: docs.example\r\n\r\n",
+    );
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp:?}");
+    assert_eq!(proxy.connect_error_for_url("https://docs.example/guide"), None);
+    assert_eq!(
+        proxy.connect_error_for_url("https://127.0.0.1:39180/pixel"),
+        Some(ProxyErrorKind::Blocked(UrlBlock::PrivateAddress))
     );
 
-    let summary = proxy.shutdown();
+    proxy.shutdown();
     server.join().unwrap();
-    assert_eq!(summary.blocked_navigation, None);
-    assert_eq!(
-        summary.last_public_url.as_deref(),
-        Some("http://docs.example/guide")
-    );
 }
 
 #[test]
@@ -279,4 +304,67 @@ fn fetch_incremental_chunked_stops_at_zero_chunk_rejects_malformed_and_handles_1
         read_http_response(&mut short_cl, Instant::now() + Duration::from_secs(2), true).unwrap();
     assert_eq!(short_resp.body, b"short");
     assert!(short_resp.body_truncated);
+}
+
+struct UnexpectedEofReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for UnexpectedEofReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "tls peer closed without close_notify",
+            ));
+        }
+        let n = (self.data.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn fetch_skips_1xx_interim_responses_and_marks_unexpected_eof_as_truncated() {
+    // 1. 103 Early Hints coalesced before 200 OK is skipped cleanly.
+    let early_hints = b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+    let mut cursor = Cursor::new(early_hints.as_slice());
+    let resp =
+        read_http_response(&mut cursor, Instant::now() + Duration::from_secs(2), true).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"hello");
+    assert!(!resp.body_truncated);
+
+    // 2. 101 Switching Protocols is NOT skipped.
+    let switching = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+    let mut cursor_101 = Cursor::new(switching.as_slice());
+    let resp_101 =
+        read_http_response(&mut cursor_101, Instant::now() + Duration::from_secs(2), false)
+            .unwrap();
+    assert_eq!(resp_101.status, 101);
+
+    // 3. Too many 1xx interim responses fail closed.
+    let mut spam_1xx = Vec::new();
+    for _ in 0..10 {
+        spam_1xx.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n");
+    }
+    spam_1xx.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhi");
+    let mut cursor_spam = Cursor::new(spam_1xx);
+    assert_eq!(
+        read_http_response(&mut cursor_spam, Instant::now() + Duration::from_secs(2), true)
+            .unwrap_err(),
+        FetchError::InvalidResponse
+    );
+
+    // 4. TLS UnexpectedEof on close-delimited body marks body_truncated = true.
+    let mut eof_reader = UnexpectedEofReader {
+        data: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial-tls-body".to_vec(),
+        pos: 0,
+    };
+    let eof_resp =
+        read_http_response(&mut eof_reader, Instant::now() + Duration::from_secs(2), true).unwrap();
+    assert_eq!(eof_resp.body, b"partial-tls-body");
+    assert!(eof_resp.body_truncated);
 }

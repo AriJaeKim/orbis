@@ -280,9 +280,15 @@ fn public_policy_ipv6_global_unicast_allowlist_and_domain_dot_syntax() {
         "https://[3fff:1000::1]/",
         "https://[64:ff9b::93.184.216.34]/",
         "https://example.com./",
+        "http://cdn.example.com/it's.js",
+        "https://example.com/search?q=it's",
     ] {
         assert!(parse_public_url(allowed).is_ok(), "{allowed}");
     }
+    assert_eq!(
+        parse_public_url("http://it's.example.com/"),
+        Err(UrlBlock::Unparseable)
+    );
 
     // Multiple trailing dots fail syntax validation instead of being silently stripped.
     for host in [

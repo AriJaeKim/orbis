@@ -104,7 +104,7 @@ fn parse_base_url(raw: &str) -> Result<Url, UrlBlock> {
     }
     if trimmed
         .bytes()
-        .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`'))
+        .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'"' | b'<' | b'>' | b'`'))
     {
         return Err(UrlBlock::Unparseable);
     }

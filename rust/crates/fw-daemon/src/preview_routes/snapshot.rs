@@ -1,10 +1,11 @@
 //! Headless DOM readable text extraction (`POST /v1/preview/snapshot`).
 //!
 //! Launches an unauthenticated, isolated headless Chromium / Edge / Chrome /
-//! `chrome-headless-shell` instance with a fresh temporary `--user-data-dir`
-//! and `--incognito` (zero user cookies or tokens), bounded wall-clock timeout,
-//! full process-tree teardown, pre-flight SSRF/redirect verification, secret
-//! redaction, and explicit untrusted-content tagging.
+//! `chrome-headless-shell` instance with a fresh temporary `--user-data-dir`,
+//! `--incognito` (zero user cookies or tokens), loopback SSRF-filtering proxy,
+//! disabled non-proxied WebRTC UDP / QUIC / background networking, and loopback
+//! CDP (`--remote-debugging-port=0`) to capture the exact committed main-frame
+//! `final_url`, navigation status, and bounded DOM (`<= 2 MiB`).
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
         BROWSER_POLL_INTERVAL, BrowserBinary, PreviewSessionStore, find_headless_browser,
         html_extract::{UNTRUSTED_CONTENT_NOTICE, extract_readable_content},
         parse_optional_json_body,
+        snapshot_cdp::{capture_via_cdp, parse_devtools_port},
         snapshot_proxy::SnapshotProxy,
         validate_max_chars, validate_timeout_ms, validate_viewport_dim,
     },
@@ -33,14 +35,12 @@ use std::{
 };
 use url::Url;
 
-/// Maximum captured DOM bytes read from headless browser stdout (2 MiB).
+/// Maximum captured DOM bytes retained per snapshot (2 MiB).
 pub const MAX_SNAPSHOT_DOM_BYTES: usize = 2 * 1024 * 1024;
 /// Default wall-clock timeout for `POST /v1/preview/snapshot` (20 seconds).
 pub const DEFAULT_SNAPSHOT_TIMEOUT_MS: u64 = 20_000;
-/// Virtual time budget passed to Chromium so JS-heavy SPAs hydrate cleanly.
-const VIRTUAL_TIME_BUDGET_MS: u32 = 5_000;
-/// Maximum time to wait for the stdout reader thread after browser teardown.
-const STDOUT_RECV_GRACE: Duration = Duration::from_secs(2);
+/// Maximum line bytes buffered while scanning Chromium stderr for the DevTools URL.
+const MAX_STDERR_LINE_BYTES: usize = 8 * 1024;
 
 /// Chromium `--host-resolver-rules` forcing all DNS resolution through the local proxy.
 pub const PROXY_HOST_RESOLVER_RULES: &str = "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1";
@@ -104,20 +104,19 @@ pub trait PreviewSnapshotBackend: Send + Sync {
     ) -> Result<SnapshotCapture, SnapshotError>;
 }
 
-/// Production backend using an isolated, incognito headless Chromium-family browser.
+/// Production backend using an isolated, incognito headless Chromium-family browser over CDP.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HeadlessSnapshotBackend;
 
-/// Construct the argv list for unauthenticated, isolated, proxy-enforced headless DOM extraction.
+/// Construct the argv list for unauthenticated, isolated, proxy-enforced headless CDP extraction.
 pub fn build_headless_snapshot_args(
     browser_name: &str,
-    url: &str,
     width: u32,
     height: u32,
     user_data_dir: &Path,
     proxy_port: u16,
 ) -> Vec<String> {
-    let mut args = Vec::with_capacity(20);
+    let mut args = Vec::with_capacity(22);
     if browser_name != "chrome-headless-shell" {
         args.push("--headless=new".to_owned());
     }
@@ -132,15 +131,16 @@ pub fn build_headless_snapshot_args(
         "--disable-default-apps".to_owned(),
         "--mute-audio".to_owned(),
         "--disable-quic".to_owned(),
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned(),
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned(),
         format!("--proxy-server=http://127.0.0.1:{proxy_port}"),
         "--proxy-bypass-list=<-loopback>".to_owned(),
         format!("--host-resolver-rules={PROXY_HOST_RESOLVER_RULES}"),
-        format!("--virtual-time-budget={VIRTUAL_TIME_BUDGET_MS}"),
+        "--remote-debugging-address=127.0.0.1".to_owned(),
+        "--remote-debugging-port=0".to_owned(),
         format!("--window-size={width},{height}"),
         format!("--user-data-dir={}", user_data_dir.to_string_lossy()),
-        "--dump-dom".to_owned(),
-        url.to_owned(),
+        "about:blank".to_owned(),
     ]);
     args
 }
@@ -172,22 +172,21 @@ impl PreviewSnapshotBackend for HeadlessSnapshotBackend {
         let proxy = SnapshotProxy::start(deadline).map_err(|_| SnapshotError::CaptureFailed)?;
         let proxy_port = proxy.port();
 
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or(SnapshotError::Timeout)?;
+        if Instant::now() >= deadline {
+            proxy.shutdown();
+            return Err(SnapshotError::Timeout);
+        }
 
         let tag = nonce().map_err(|_| SnapshotError::CaptureFailed)?;
         let run_dir = std::env::temp_dir().join(format!("fw-preview-snap-{}", &tag[..16]));
         let profile_dir = run_dir.join("profile");
         if std::fs::create_dir_all(&profile_dir).is_err() {
-            let _ = proxy.shutdown();
+            proxy.shutdown();
             return Err(SnapshotError::CaptureFailed);
         }
 
         let args = build_headless_snapshot_args(
             browser.name,
-            initial_url.as_str(),
             width,
             height,
             &profile_dir,
@@ -198,28 +197,13 @@ impl PreviewSnapshotBackend for HeadlessSnapshotBackend {
         command
             .args(&args)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
 
-        let browser_result = run_dom_browser_tree(&mut command, remaining);
-        let proxy_summary = proxy.shutdown();
+        let result = run_cdp_browser_tree(&mut command, &initial_url, &proxy, deadline);
+        proxy.shutdown();
         remove_temp_dir_with_retry(&run_dir);
-
-        if let Some(block) = proxy_summary.blocked_navigation {
-            return Err(SnapshotError::Blocked(block));
-        }
-
-        let (dom_html, truncated) = browser_result?;
-        let final_url = proxy_summary
-            .last_public_url
-            .unwrap_or_else(|| initial_url.to_string());
-        parse_public_url(&final_url).map_err(SnapshotError::Blocked)?;
-
-        Ok(SnapshotCapture {
-            final_url,
-            dom_html,
-            truncated,
-        })
+        result
     }
 }
 
@@ -238,68 +222,92 @@ fn remove_temp_dir_with_retry(dir: &Path) {
     }
 }
 
-fn run_dom_browser_tree(
+fn spawn_stderr_port_reader(
+    mut stderr: std::process::ChildStderr,
+) -> mpsc::Receiver<Option<u16>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut line = Vec::with_capacity(256);
+        let mut chunk = [0u8; 4096];
+        let mut sent = false;
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) if sent => {
+                    // Drain stderr continuously so Chromium never blocks on a full pipe.
+                    let _ = n;
+                }
+                Ok(n) => {
+                    for &b in &chunk[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            if !line.is_empty() {
+                                let text = String::from_utf8_lossy(&line);
+                                if let Some(port) = parse_devtools_port(&text) {
+                                    let _ = tx.send(Some(port));
+                                    sent = true;
+                                    break;
+                                }
+                                line.clear();
+                            }
+                        } else if line.len() < MAX_STDERR_LINE_BYTES {
+                            line.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        if !sent {
+            if !line.is_empty() {
+                let text = String::from_utf8_lossy(&line);
+                let _ = tx.send(parse_devtools_port(&text));
+            } else {
+                let _ = tx.send(None);
+            }
+        }
+    });
+    rx
+}
+
+fn run_cdp_browser_tree(
     command: &mut std::process::Command,
-    timeout: Duration,
-) -> Result<(Vec<u8>, bool), SnapshotError> {
+    target_url: &Url,
+    proxy: &SnapshotProxy,
+    deadline: Instant,
+) -> Result<SnapshotCapture, SnapshotError> {
     let Ok(mut guard) = ChildGuard::spawn_in_tree(command) else {
         return Err(SnapshotError::CaptureFailed);
     };
-    let (tx, rx) = mpsc::sync_channel(1);
-    if let Some(mut stdout) = guard.child_mut().stdout.take() {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut truncated = false;
-            let mut chunk = [0u8; 8192];
-            loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let room = MAX_SNAPSHOT_DOM_BYTES.saturating_sub(out.len());
-                        if room == 0 {
-                            // Drain and discard excess bytes so the browser does not fail with EPIPE.
-                            truncated = true;
-                        } else if n > room {
-                            out.extend_from_slice(&chunk[..room]);
-                            truncated = true;
-                        } else {
-                            out.extend_from_slice(&chunk[..n]);
-                        }
-                    }
-                    Err(_) => break,
+    let Some(stderr) = guard.child_mut().stderr.take() else {
+        let _ = guard.kill_and_report();
+        return Err(SnapshotError::CaptureFailed);
+    };
+    let port_rx = spawn_stderr_port_reader(stderr);
+
+    let cdp_port = loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break Err(SnapshotError::Timeout);
+        }
+        let slice = deadline.saturating_duration_since(now).min(BROWSER_POLL_INTERVAL);
+        match port_rx.recv_timeout(slice) {
+            Ok(Some(port)) => break Ok(port),
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(SnapshotError::CaptureFailed);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = guard.try_wait_exited() {
+                    break Err(SnapshotError::CaptureFailed);
                 }
             }
-            let _ = tx.send((out, truncated));
-        });
-    } else {
-        let _ = tx.send((Vec::new(), false));
-    }
-
-    let start = Instant::now();
-    let outcome = loop {
-        match guard.try_wait_exited() {
-            Ok(Some(status)) if status.success() => break Ok(()),
-            Ok(Some(_)) => break Err(SnapshotError::CaptureFailed),
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(BROWSER_POLL_INTERVAL),
-            _ => break Err(SnapshotError::Timeout),
         }
     };
+
+    let outcome = cdp_port.and_then(|port| capture_via_cdp(port, target_url, proxy, deadline));
     let survivors = guard.kill_and_report();
     if let Some(note) = survivors.note() {
         eprintln!("preview snapshot browser cleanup: {note}");
     }
-    let (dom_html, truncated) = rx
-        .recv_timeout(STDOUT_RECV_GRACE)
-        .unwrap_or_else(|_| (Vec::new(), false));
-    match outcome {
-        Ok(()) => {}
-        Err(SnapshotError::CaptureFailed) if truncated && !dom_html.is_empty() => {}
-        Err(err) => return Err(err),
-    }
-    if dom_html.is_empty() {
-        return Err(SnapshotError::CaptureFailed);
-    }
-    Ok((dom_html, truncated))
+    outcome
 }
 
 /// Handle `POST /v1/preview/snapshot` using the production headless browser backend.

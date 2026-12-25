@@ -73,7 +73,7 @@ pub fn validate_preview_url(raw: &str) -> Result<String, BadArguments> {
     }
     if trimmed
         .bytes()
-        .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`'))
+        .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'"' | b'<' | b'>' | b'`'))
     {
         return Err(BadArguments(
             "url must be a valid http or https URL".to_owned(),
@@ -96,7 +96,7 @@ pub fn validate_preview_url(raw: &str) -> Result<String, BadArguments> {
             "url must have a valid host without credentials".to_owned(),
         ));
     }
-    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+    let (host, port_opt, is_ipv6) = if let Some(after_bracket) = authority.strip_prefix('[') {
         let Some((h, tail)) = after_bracket.split_once(']') else {
             return Err(BadArguments("url has malformed IPv6 host".to_owned()));
         };
@@ -111,17 +111,22 @@ pub fn validate_preview_url(raw: &str) -> Result<String, BadArguments> {
                     .ok_or_else(|| BadArguments("url has malformed port".to_owned()))?,
             )
         };
-        (h, port)
+        (h, port, true)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, Some(p))
+        (h, Some(p), false)
     } else {
-        (authority, None)
+        (authority, None, false)
     };
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host
+    let host_check = if is_ipv6 {
+        host
+    } else {
+        host.strip_suffix('.').unwrap_or(host)
+    };
+    if host_check.is_empty()
+        || host_check.starts_with('.')
+        || host_check.ends_with('.')
+        || host_check.contains("..")
+        || !host_check
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
     {
