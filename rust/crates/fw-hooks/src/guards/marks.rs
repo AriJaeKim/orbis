@@ -172,10 +172,10 @@ impl Marker {
                 self.out.extend([" ", RETURNS, " "]);
             }
         }
-        let ends = |c: char| c.is_whitespace() || ";|&()<>`}".contains(c);
-        let continues = next.is_some_and(|c| !ends(c));
-        self.assigned = assignment && continues;
-        if continues {
+        let word_ends = |c: char| c.is_whitespace() || ";|&()<>".contains(c);
+        self.assigned = assignment && next.is_some_and(|c| !word_ends(c));
+        let ends = |c: char| word_ends(c) || "`}".contains(c);
+        if next.is_some_and(|c| !ends(c)) {
             self.out.push_str(UNKNOWN);
         }
     }
@@ -290,4 +290,18 @@ fn unquote(word: &str) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignment_prefix_survives_brace_and_backtick_boundaries() {
+        assert!(mark("(a=${x:-$(echo 1)} cd ../other && git switch topic)").contains(LEAVES));
+        assert!(mark("(a=${x:-`echo 1`} cd ../other && git switch topic)").contains(LEAVES));
+        assert!(mark("(a=${x:-$(echo 1)}y cd ../other && git switch topic)").contains(LEAVES));
+        assert!(!mark("(a=$(echo 1)`echo 2` git switch topic)").contains(LEAVES));
+        assert!(!mark("(a=$(echo 1)`echo 2` git switch topic)").contains(RETURNS));
+    }
 }

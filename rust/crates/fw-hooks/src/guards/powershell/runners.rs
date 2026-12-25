@@ -4,6 +4,7 @@ use super::{is_dash, is_double, is_quote, keyword, native, Numbers, Read, Reader
 use super::{NESTING, UNKNOWN};
 use crate::guards::git_names::{adds_git, is_git, names_git};
 use crate::guards::protected_branches::{shell_command, skip_options};
+use fw_core::threat_patterns::shell::PARAM_PREFIX;
 use fw_core::threat_patterns::shell_args::{
     is_posix_shell, is_powershell, powershell_args, shell_args, PowerShellSource, ShellSource,
 };
@@ -40,19 +41,30 @@ pub(super) enum Runner {
 fn member_segments(name: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
+    let mut has_close = true;
     let mut chars = name.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         match c {
-            '$' if chars.peek().is_some_and(|&(_, next)| next == '{') => {
-                chars.next();
-                while let Some((_, inner)) = chars.next() {
+            '$' if has_close && chars.peek().is_some_and(|&(_, next)| next == '{') => {
+                let mut scan = chars.clone();
+                scan.next();
+                let mut closed = false;
+                while let Some((_, inner)) = scan.next() {
                     match inner {
                         '`' => {
-                            chars.next();
+                            scan.next();
                         }
-                        '}' => break,
+                        '}' => {
+                            closed = true;
+                            break;
+                        }
                         _ => {}
                     }
+                }
+                if closed {
+                    chars = scan;
+                } else {
+                    has_close = false;
                 }
             }
             '.' => {
@@ -293,7 +305,8 @@ impl Reader<'_> {
                 // These run what a pipe gives them.
                 if reads_input(program, args) {
                     self.run_piped(program);
-                } else if shell_command(program, args)
+                }
+                if shell_command(program, args)
                     .is_ok_and(|text| text.trim_start().starts_with(UNKNOWN))
                     && self.may_act()
                 {
@@ -330,6 +343,12 @@ impl Reader<'_> {
 
     /// Writes what `program` runs if it gets the text before a `|`, as in `('a' + 'b') | iex`.
     fn run_piped(&mut self, program: &str) {
+        if !self.text[self.from..self.at]
+            .trim_end_matches('|')
+            .contains('|')
+        {
+            return;
+        }
         let option = match program {
             "cmd" => "/c",
             _ if is_posix_shell(program) => "-c",
@@ -343,12 +362,15 @@ impl Reader<'_> {
         let text = self
             .text_at(self.from, &['|'])
             .filter(|text| !text.contains(UNKNOWN));
-        if let Some(text) = text.as_deref().filter(|text| !text.contains('\0')) {
+        if let Some(text) = text.as_deref().filter(|text| !text.is_empty()) {
             let words = [shell, option, text].map(str::to_owned);
             native::write(&words, self.out);
         }
-        if !text.is_some_and(|text| !text.contains(['$', '`', '\0'])) {
-            if self.may_act() {
+        if !text
+            .as_deref()
+            .is_some_and(|text| !text.contains(['$', '`', '\0']))
+        {
+            if text.as_deref().is_some_and(acts) || self.may_act() {
                 self.numbers.asks.set(true);
             } else {
                 self.numbers.broken.set(true);
@@ -370,6 +392,21 @@ impl Reader<'_> {
     }
 }
 
+/// Whether `arg` is a PowerShell `-NoExit` flag (prefix length >= 3 of `"noexit"`).
+fn is_noexit(arg: &str) -> bool {
+    let arg = arg.trim();
+    let Some(rest) = arg.strip_prefix(PARAM_PREFIX) else {
+        return false;
+    };
+    let name = if arg.starts_with('/') {
+        rest
+    } else {
+        rest.strip_prefix(is_dash).unwrap_or(rest)
+    }
+    .to_ascii_lowercase();
+    name.len() >= 3 && "noexit".starts_with(&name)
+}
+
 /// Whether `program` with `args` reads commands from stdin.
 fn reads_input(program: &str, args: &[String]) -> bool {
     if args.last().is_none_or(|arg| arg == "-" || arg == "-s") {
@@ -377,15 +414,30 @@ fn reads_input(program: &str, args: &[String]) -> bool {
     }
     if is_powershell(program) {
         let parsed = powershell_args(program, args);
-        parsed.source == PowerShellSource::Input || parsed.later == Some(PowerShellSource::Input)
+        let reads_source = |source: PowerShellSource<'_>| match source {
+            PowerShellSource::Input => true,
+            PowerShellSource::File(rest) | PowerShellSource::Command(rest) => {
+                rest.first().is_some_and(|a| a.trim() == "-")
+            }
+            PowerShellSource::Encoded => false,
+        };
+        let prefix = match parsed.later.unwrap_or(parsed.source) {
+            PowerShellSource::File(rest) | PowerShellSource::Command(rest) => {
+                &args[..args.len() - rest.len()]
+            }
+            PowerShellSource::Input | PowerShellSource::Encoded => args,
+        };
+        reads_source(parsed.source)
+            || parsed.later.is_some_and(reads_source)
+            || prefix.iter().any(|arg| is_noexit(arg))
     } else if is_posix_shell(program) {
         shell_args(program, args).source == ShellSource::Input
     } else {
-        // `cmd` reads stdin unless a `/c`, `/k`, or `/r` switch runs a command.
-        !args.iter().any(|arg| {
-            arg.split('/')
-                .skip(1)
-                .any(|switch| switch.starts_with(['c', 'C', 'k', 'K', 'r', 'R']))
-        })
+        // `cmd` reads stdin unless its first `/c`, `/k`, or `/r` switch is `/c` or `/r`.
+        !args
+            .iter()
+            .flat_map(|arg| arg.split('/').skip(1))
+            .find(|switch| switch.starts_with(['c', 'C', 'k', 'K', 'r', 'R']))
+            .is_some_and(|switch| switch.starts_with(['c', 'C', 'r', 'R']))
     }
 }
