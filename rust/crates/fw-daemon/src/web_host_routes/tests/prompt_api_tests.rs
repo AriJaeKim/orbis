@@ -165,7 +165,10 @@ fn post_api_prompt_happy_path_and_denylist_rejection() {
     );
 }
 
-const RATE_LIMIT_ALLOWED_LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1790000000,"rateLimitType":"five_hour","overageStatus":"rejected"},"uuid":"u-1","session_id":"s-1"}"#;
+const RATE_LIMIT_ALLOWED_LINE: &str = concat!(
+    r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1790000000,"rateLimitType":"five_hour","overageStatus":"rejected"},"#,
+    r#""uuid":"u-1","session_id":"s-1"}"#,
+);
 
 const RATE_LIMIT_WARNING_LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1790000000,"rateLimitType":"seven_day"},"session_id":"s-1"}"#;
 

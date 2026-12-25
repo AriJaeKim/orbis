@@ -79,7 +79,8 @@ fn prompt_trace_ring_buffer_redacts_bounds_and_streams_from_cli_and_sse() {
             concat!(
                 "@echo off\r\n",
                 "echo {\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-4-5\"}\r\n",
-                "echo {\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"Checking\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"echo hi\"}}]}}\r\n",
+                "echo {\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"Checking\"},{\"type\":\"tool_use\",\"name\":\"Bash\",",
+                "\"input\":{\"command\":\"echo hi\"}}]}}\r\n",
                 "echo {\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"hi\",\"is_error\":false}]}}\r\n",
                 "echo {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Streamed OK\",\"duration_ms\":42}\r\n",
             ),
@@ -210,7 +211,10 @@ fn agy_stream_json_extracts_clean_reply_and_trace_events() {
     assert_eq!(nested_init.len(), 1);
     assert_eq!(nested_init[0].title, "Session · gemini-4-neon");
     let nested_tool_active = parse_cli_stream_line(
-        r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"C:/work/README.md"}}}}"#,
+        concat!(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","#,
+            r#""parameters":{"Path":"C:/work/README.md"}}}}"#,
+        ),
     );
     assert_eq!(nested_tool_active.len(), 1);
     assert_eq!(nested_tool_active[0].kind, "tool_call");

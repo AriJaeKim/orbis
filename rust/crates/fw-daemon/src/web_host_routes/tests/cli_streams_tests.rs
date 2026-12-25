@@ -293,7 +293,10 @@ fn parse_cli_stream_line_parses_claude_codex_agy_and_plain_text_fallback() {
     assert!(init[0].title.contains("claude-sonnet-4-5"));
 
     let assistant = parse_cli_stream_line(
-        r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting crates"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test -p fw-daemon"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"src/http.rs"}}]}}"#,
+        concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting crates"},{"type":"tool_use","id":"t1","name":"Bash","#,
+            r#""input":{"command":"cargo test -p fw-daemon"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"src/http.rs"}}]}}"#,
+        ),
     );
     assert_eq!(assistant.len(), 3);
     assert_eq!(assistant[0].kind, "thinking");
