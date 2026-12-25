@@ -144,17 +144,6 @@
       "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
-        "RAG Engine Type"
-      ],
-      "source": "rust/crates/fw-daemon/src/rag_backend_select.rs",
-      "route": "/v1/rag/engine",
-      "source_token": "RagEngineType::HybridBgeSmall",
-      "note": "fts5_keyword_only, tree_index, hybrid and off select live backends; hybrid_bge_small, binary_compact_1bit and external_http save to rag-engine.json but return unsupported on queries."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Quick Connect"
       ],
       "source": "web/assets/bundles/ux5/02-init-providers.js",

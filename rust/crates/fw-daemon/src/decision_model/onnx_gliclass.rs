@@ -6,7 +6,7 @@ use ort::{session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 use tokenizers::Tokenizer;
 
@@ -92,7 +92,28 @@ const DRIVE_FIXED: u32 = 3;
 #[cfg(windows)]
 const DRIVE_RAMDISK: u32 = 6;
 
-static ORT_INIT_GUARD: Mutex<Option<PathBuf>> = Mutex::new(None);
+static ORT_INIT_RESULT: OnceLock<Result<PathBuf, ()>> = OnceLock::new();
+
+/// Initialize the process-wide ONNX Runtime dynamic library at most once.
+///
+/// Subsequent calls succeed only when `runtime` canonicalizes to the same library
+/// path that initialized ORT. Shared by both `OnnxGliClassClassifier` and `OrtBgeModel`.
+pub(crate) fn init_ort_runtime(runtime: &Path) -> Option<()> {
+    let canonical = runtime.canonicalize().ok()?;
+    let res = ORT_INIT_RESULT.get_or_init(|| {
+        let ok = std::panic::catch_unwind(|| {
+            ort::init_from(runtime)
+                .ok()
+                .is_some_and(|builder| builder.commit())
+        })
+        .unwrap_or(false);
+        if ok { Ok(canonical.clone()) } else { Err(()) }
+    });
+    match res {
+        Ok(loaded) if loaded == &canonical => Some(()),
+        _ => None,
+    }
+}
 
 #[cfg(windows)]
 fn local_drive_type(kind: u32) -> bool {
@@ -197,19 +218,7 @@ impl Model {
         tokenizer.with_truncation(None).ok()?.with_padding(None);
         let bytes = artifact(&root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
         let runtime = verified_file(&runtime)?;
-        let canonical_runtime = runtime.canonicalize().ok()?;
-        let mut init_guard = ORT_INIT_GUARD.lock().ok()?;
-        match init_guard.as_ref() {
-            Some(loaded) if loaded != &canonical_runtime => return None,
-            Some(_) => {}
-            None => {
-                if !ort::init_from(runtime).ok()?.commit() {
-                    return None;
-                }
-                *init_guard = Some(canonical_runtime);
-            }
-        }
-        drop(init_guard);
+        init_ort_runtime(runtime)?;
         let session = Session::builder()
             .ok()?
             .with_intra_threads(INTRA_OP_NUM_THREADS)

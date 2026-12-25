@@ -233,16 +233,25 @@ impl DynamicRagStage {
         };
 
         let router = DynamicRagRouter::new(config);
-        let selection = match &self.policy {
-            PolicySource::Static(_) => None,
+        let (selection, active_engine_cfg) = match &self.policy {
+            PolicySource::Static(_) => (None, None),
             PolicySource::Store(store) => {
                 use crate::modular_choices::{ModularChoicesStore, RagEngineType};
                 let choices = ModularChoicesStore::new(store.state_dir());
-                match choices.load_rag_engine().map(|cfg| cfg.engine) {
-                    Ok(RagEngineType::Off) | Err(_) => Some(RagEngineKind::None),
-                    Ok(RagEngineType::TreeIndex) => Some(RagEngineKind::TreeIndex),
-                    Ok(RagEngineType::Hybrid) => Some(RagEngineKind::Hybrid),
-                    _ => None,
+                match choices.load_rag_engine() {
+                    Ok(cfg) => {
+                        let sel = match cfg.engine {
+                            RagEngineType::Off => Some(RagEngineKind::None),
+                            RagEngineType::TreeIndex => Some(RagEngineKind::TreeIndex),
+                            RagEngineType::Hybrid
+                            | RagEngineType::HybridBgeSmall
+                            | RagEngineType::BinaryCompact1Bit
+                            | RagEngineType::ExternalHttp => Some(RagEngineKind::Hybrid),
+                            RagEngineType::Fts5KeywordOnly => None,
+                        };
+                        (sel, Some(cfg))
+                    }
+                    Err(_) => (Some(RagEngineKind::None), None),
                 }
             }
         };
@@ -284,7 +293,13 @@ impl DynamicRagStage {
                 decision.engine,
                 RagEngineKind::Federated | RagEngineKind::TreeIndex
             );
-        if retriever.is_none() && !personal_enabled {
+        let external_engine_active = active_engine_cfg
+            .as_ref()
+            .is_some_and(|c| c.engine == crate::modular_choices::RagEngineType::ExternalHttp);
+        let binary_engine_active = active_engine_cfg
+            .as_ref()
+            .is_some_and(|c| c.engine == crate::modular_choices::RagEngineType::BinaryCompact1Bit);
+        if retriever.is_none() && !personal_enabled && !external_engine_active && !binary_engine_active {
             return RagStageResult {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
@@ -315,7 +330,21 @@ impl DynamicRagStage {
         };
         let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, interrupted, move |times| {
             let retrieval_started = Instant::now();
-            let existing =
+            if let (Some(cfg), Some(state_dir)) = (active_engine_cfg.as_ref(), policy_dir.as_deref())
+                && cfg.engine == crate::modular_choices::RagEngineType::ExternalHttp
+            {
+                return crate::rag_admin::stage_retrieve_engine(
+                    cfg,
+                    state_dir,
+                    None,
+                    &query,
+                    project.as_deref(),
+                    max_hits,
+                    metadata_only,
+                    RagRetrievalOutcome::Unavailable,
+                );
+            }
+            let mut existing =
                 retriever
                     .as_ref()
                     .map_or(RagRetrievalOutcome::Unavailable, |retriever| {
@@ -330,6 +359,24 @@ impl DynamicRagStage {
                         *times = measured;
                         result
                     });
+            if let (Some(cfg), Some(state_dir)) = (active_engine_cfg.as_ref(), policy_dir.as_deref())
+                && matches!(
+                    cfg.engine,
+                    crate::modular_choices::RagEngineType::BinaryCompact1Bit
+                        | crate::modular_choices::RagEngineType::HybridBgeSmall
+                )
+            {
+                existing = crate::rag_admin::stage_retrieve_engine(
+                    cfg,
+                    state_dir,
+                    retriever.as_ref().and_then(|r| r.index_path()),
+                    &query,
+                    project.as_deref(),
+                    max_hits,
+                    metadata_only,
+                    existing,
+                );
+            }
             if super::cancel::cancelled() {
                 return RagRetrievalOutcome::Timeout;
             }

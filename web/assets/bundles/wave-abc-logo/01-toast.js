@@ -402,10 +402,10 @@
   // WAVE B: RAG Engine Type Selector + Improvement & Autopilot Loops
   // ═══════════════════════════════════════════════════════════════
   const RAG_ENGINE_LABELS = {
-    hybrid_bge_small: "Hybrid FTS5 + BGE-Small (Unavailable)",
-    binary_compact_1bit: "1-Bit Binary Compact (Unavailable)",
+    hybrid_bge_small: "Hybrid FTS5 + Local BGE-Small",
+    binary_compact_1bit: "1-Bit Binary Compact",
     fts5_keyword_only: "FTS5 Keyword-Only",
-    external_http: "Custom HTTP / External (Unavailable)",
+    external_http: "Custom HTTP / External",
     tree_index: "Markdown Tree Index",
     hybrid: "Hybrid Tree + Keyword",
     off: "Off"
@@ -417,6 +417,7 @@
   const ragActiveTag = document.getElementById("fwRagEngineActiveTag");
   const ragEngineLed = document.getElementById("fwRagEngineLed");
   const ragEngineGrid = document.getElementById("fwRagEngineGrid");
+  const ragBgeBadge = document.getElementById("fwRagBgeBadge");
   const ragCustomRow = document.getElementById("fwRagEngineCustomRow");
   const ragCustomUrl = document.getElementById("fwRagEngineCustomUrl");
   const ragApplyBtn = document.getElementById("fwRagEngineApplyBtn");

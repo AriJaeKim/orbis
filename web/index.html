@@ -2853,21 +2853,21 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <button class="fw-min-btn" type="button" data-min-target="fleet-rag-engine" aria-expanded="true" aria-label="Minimize RAG Engine Type" title="Minimize / Expand">&minus;</button>
               </div>
             </div>
-            <p class="section-sub" style="margin:0 0 10px;">Choose how Fleet Watch indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
+            <p class="section-sub" style="margin:0 0 10px;">Choose how Orbis indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
             <div class="fw-rag-engine-grid" id="fwRagEngineGrid" role="radiogroup" aria-label="RAG Engine Type">
               <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="hybrid_bge_small" disabled>
+                aria-checked="false" data-rag-engine="hybrid_bge_small">
                 <span class="fw-rag-opt-title">
                   <span>Hybrid FTS5 + Local BGE-Small</span>
-                  <span class="tag">Unavailable</span>
+                  <span class="tag" id="fwRagBgeBadge">Local ONNX</span>
                 </span>
                 <span class="fw-rag-opt-desc">Full semantic + keyword recall on local CPU/GPU (~180 MB RAM)</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="binary_compact_1bit" disabled>
+                aria-checked="false" data-rag-engine="binary_compact_1bit">
                 <span class="fw-rag-opt-title">
                   <span>1-Bit Binary Compact</span>
-                  <span class="tag">Unavailable</span>
+                  <span class="tag ok">32× Compact</span>
                 </span>
                 <span class="fw-rag-opt-desc">32× smaller quantized vectors built for constrained &amp; wearable devices</span>
               </button>
@@ -2879,10 +2879,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <span class="fw-rag-opt-desc">Pure SQLite FTS5 lexical search · zero embedding model · instant startup</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="external_http" disabled>
+                aria-checked="false" data-rag-engine="external_http">
                 <span class="fw-rag-opt-title">
                   <span>Custom HTTP / External</span>
-                  <span class="tag">Unavailable</span>
+                  <span class="tag">External</span>
                 </span>
                 <span class="fw-rag-opt-desc">Delegate retrieval to an external Qdrant, Chroma, or custom HTTP RAG service</span>
               </button>
@@ -5121,10 +5121,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="setting-desc">Synced with Fleet → RAG &amp; Stores via <code class="mono">/v1/rag/engine</code>.</div>
             <div class="settings-prompt-row" style="margin-top:6px;">
               <select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
-                <option value="hybrid_bge_small" disabled>Hybrid FTS5 + Local BGE-Small (Unavailable)</option>
-                <option value="binary_compact_1bit" disabled>1-Bit Binary Compact (Unavailable)</option>
+                <option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small</option>
+                <option value="binary_compact_1bit">1-Bit Binary Compact</option>
                 <option value="fts5_keyword_only" selected>FTS5 Keyword-Only (Default)</option>
-                <option value="external_http" disabled>Custom HTTP / External (Unavailable)</option>
+                <option value="external_http">Custom HTTP / External</option>
                 <option value="tree_index">Markdown Tree Index</option>
                 <option value="hybrid">Hybrid Tree + Keyword</option>
                 <option value="off">Off</option>

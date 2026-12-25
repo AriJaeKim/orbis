@@ -314,5 +314,13 @@ fn run(
             &active,
         )?;
     }
+    let binary_store = crate::rag_binary_compact::BinaryCompactStore::for_state_dir(store.state_dir());
+    let binary_active = crate::modular_choices::ModularChoicesStore::new(store.state_dir())
+        .load_rag_engine()
+        .is_ok_and(|cfg| cfg.engine == crate::modular_choices::RagEngineType::BinaryCompact1Bit);
+    if binary_active || binary_store.db_path().exists() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let _ = binary_store.sync_from_symbols_db(path, now_ms);
+    }
     failure.map_or(Ok(progress), Err)
 }

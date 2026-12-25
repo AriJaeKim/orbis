@@ -126,10 +126,11 @@ import type {
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
-  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
-  CloseBacklogRequest, CloseStatus, OverridePatch, PromptRequest, PromptResponse,
-  PromptThreadCreate, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
-  RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt, ThreadBindings, ThreadClearEvent,
+  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse,
+  BgeModelAvailability, BindingPatch, CloseBacklogRequest, CloseStatus, ExternalRagAdapter,
+  ExternalRagProbeResult, OverridePatch, PromptRequest, PromptResponse, PromptThreadCreate,
+  RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate,
+  RagEngineUpdated, ReceiptKind, TerminalReceipt, ThreadBindings, ThreadClearEvent,
   ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadMessage, ThreadMetadata,
   ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch, ThreadProfileResponse,
   ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,

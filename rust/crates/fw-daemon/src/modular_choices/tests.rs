@@ -272,6 +272,7 @@ fn atomic_persistence_roundtrips_rag_engine_and_loops_config() {
             &RagEngineUpdate {
                 engine: "external_http".into(),
                 external_url: Some("https://rag.example.com:8443/v1/query".into()),
+                ..Default::default()
             },
             1_765_200_000_000,
         )
@@ -289,7 +290,7 @@ fn atomic_persistence_roundtrips_rag_engine_and_loops_config() {
         .set_rag_engine(
             &RagEngineUpdate {
                 engine: "binary_compact_1bit".into(),
-                external_url: None,
+                ..Default::default()
             },
             1_765_200_005_000,
         )
@@ -369,7 +370,7 @@ fn corrupt_and_redirected_stores_fail_closed_without_overwriting() {
         store.set_rag_engine(
             &RagEngineUpdate {
                 engine: "off".into(),
-                external_url: None,
+                ..Default::default()
             },
             100,
         ),
@@ -414,7 +415,7 @@ fn corrupt_and_redirected_stores_fail_closed_without_overwriting() {
         rstore.set_rag_engine(
             &RagEngineUpdate {
                 engine: "fts5_keyword_only".into(),
-                external_url: None,
+                ..Default::default()
             },
             100,
         ),
@@ -626,5 +627,120 @@ fn http_rag_engine_routes_enforce_auth_validation_and_persistence() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn http_rag_engine_switching_all_engines_and_config_validation() {
+    let dir = temp_root("fw-modular-choices-rag-switch-all");
+    let store = ModularChoicesStore::new(&dir);
+    let (status, providers) = snap_values();
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let tok = bearer();
+    let post = |payload: Value| {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        route_with_modular_choices(
+            &req_bytes("POST", RAG_ENGINE_PATH, &post_hdr(bytes.len()), &bytes),
+            &snap,
+            Some(&store),
+            Some(&tok),
+            at_now(),
+        )
+    };
+    let get = |path: &str| {
+        route_with_modular_choices(
+            &req_bytes("GET", path, &auth_hdr(), b""),
+            &snap,
+            Some(&store),
+            Some(&tok),
+            at_now(),
+        )
+    };
+
+    // 1. Switch to hybrid_bge_small with optional bge_model_dir and verify live bge_status.
+    let bge = post(json!({
+        "engine": "hybrid_bge_small",
+        "bge_model_dir": "/opt/models/bge-small"
+    }));
+    assert_eq!(bge.status, 200);
+    let bge_body = parsed_body(&bge);
+    assert_eq!(bge_body["engine"], "hybrid_bge_small");
+    assert_eq!(bge_body["bge_model_dir"], "/opt/models/bge-small");
+    assert!(bge_body["bge_status"].is_object());
+
+    // 2. Switch to binary_compact_1bit and confirm persistence on GET.
+    let bin = post(json!({ "engine": "binary_compact_1bit" }));
+    assert_eq!(bin.status, 200);
+    assert_eq!(parsed_body(&get(RAG_ENGINE_PATH))["engine"], "binary_compact_1bit");
+
+    // 3. Reject cloud metadata URL, ambient API key env var, and out-of-range timeout.
+    let imds_url = concat!("http://", "169.254.169.254", "/latest/meta-data");
+    let gcp_meta_url = concat!("http://metadata.google.", "internal/v1");
+    for (payload, expected_code) in [
+        (
+            json!({"engine": "external_http", "external_url": imds_url}),
+            "invalid_external_url",
+        ),
+        (
+            json!({"engine": "external_http", "external_url": gcp_meta_url}),
+            "invalid_external_url",
+        ),
+        (
+            json!({"engine": "external_http", "external_url": "http://127.0.0.1:6333", "external_api_key_env": "OPENAI_API_KEY"}),
+            "invalid_external_api_key_env",
+        ),
+        (
+            json!({"engine": "external_http", "external_url": "http://127.0.0.1:6333", "external_timeout_ms": 50}),
+            "invalid_external_timeout_ms",
+        ),
+        (
+            json!({"engine": "hybrid_bge_small", "bge_model_dir": "\\\\fileserver\\share\\bge"}),
+            "invalid_bge_model_dir",
+        ),
+        (
+            json!({"engine": "hybrid_bge_small", "bge_model_dir": "//fileserver/share/bge"}),
+            "invalid_bge_model_dir",
+        ),
+        (
+            json!({"engine": "hybrid_bge_small", "bge_model_dir": "\\/fileserver\\share\\bge"}),
+            "invalid_bge_model_dir",
+        ),
+        (
+            json!({"engine": "hybrid_bge_small", "bge_model_dir": "/\\fileserver\\share\\bge"}),
+            "invalid_bge_model_dir",
+        ),
+    ] {
+        let resp = post(payload);
+        assert_eq!(resp.status, 400, "{expected_code}");
+        assert_eq!(parsed_body(&resp)["error"]["code"], expected_code);
+    }
+
+    // 4. Save valid external_http with Qdrant adapter + dedicated ORBIS_RAG_KEY_ prefix.
+    let ext = post(json!({
+        "engine": "external_http",
+        "external_url": "http://127.0.0.1:6333",
+        "external_adapter": "qdrant",
+        "external_collection": "orbis_main",
+        "external_api_key_env": "ORBIS_RAG_KEY_QDRANT",
+        "external_timeout_ms": 2500
+    }));
+    assert_eq!(ext.status, 200);
+    let ext_get = parsed_body(&get(RAG_ENGINE_PATH));
+    assert_eq!(ext_get["engine"], "external_http");
+    assert_eq!(ext_get["external_adapter"], "qdrant");
+    assert_eq!(ext_get["external_collection"], "orbis_main");
+    assert_eq!(ext_get["external_api_key_env"], "ORBIS_RAG_KEY_QDRANT");
+    assert_eq!(ext_get["external_timeout_ms"], 2500);
+
+    // 5. Switch through remaining engines cleanly.
+    for eng in ["fts5_keyword_only", "tree_index", "hybrid", "off"] {
+        let r = post(json!({ "engine": eng }));
+        assert_eq!(r.status, 200, "{eng}");
+        assert_eq!(parsed_body(&get(RAG_ENGINE_PATH))["engine"], eng);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 mod loops;

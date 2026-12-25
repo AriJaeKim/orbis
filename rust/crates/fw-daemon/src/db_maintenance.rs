@@ -124,6 +124,7 @@ fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> 
         "provider_outages" => Some(crate::provider_outage::maintain_store(state_dir)),
         "schedule_state" => Some(crate::schedules::state_db::maintain_store(state_dir)),
         "delivery_obligations" => Some(crate::delivery_ledger::maintain_store(state_dir)),
+        "rag_binary_compact" => Some(crate::rag_binary_compact::maintain_store(state_dir)),
         _ => None,
     }
 }

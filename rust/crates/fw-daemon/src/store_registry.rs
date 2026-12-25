@@ -132,6 +132,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::permission_ceiling", None),
     store!("team_collab", "team_collab.json", CanonicalJson, "team_collab", None),
     store!("rag_engine", "rag-engine.json", CanonicalJson, "modular_choices::store", None),
+    store!("rag_binary_compact", "index/binary_compact.sqlite3", CanonicalSqlite, "rag_binary_compact", None),
     store!("loops_config", "loops-config.json", CanonicalJson, "modular_choices::store", None),
     store!("custom_hooks", "custom-hooks.json", CanonicalJson, "web_host_routes::hooks_custom", None),
     store!("pack_removals", "pack-removals.json", CanonicalJson, "packs::removals", None),

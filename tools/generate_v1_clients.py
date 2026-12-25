@@ -166,7 +166,8 @@ def contract_types(spec, routes):
             schedules += definition
             module = "v1-schedules"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or name in {
-            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
+            "ActionsMode", "BgeModelAvailability", "CloseBacklogRequest", "CloseStatus", "ExternalRagAdapter", "ExternalRagProbeResult",
+            "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
         }:
             work += definition
             module = "v1-work"

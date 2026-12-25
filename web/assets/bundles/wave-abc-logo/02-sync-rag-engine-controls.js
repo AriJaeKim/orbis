@@ -1,3 +1,75 @@
+  function ensureRagConfigInputs(host, prefix) {
+    if (!host || typeof document.createElement !== "function") return {};
+    const mk = (tag, id, attrs) => {
+      let el = document.getElementById(id);
+      if (el) return el;
+      el = document.createElement(tag);
+      el.id = id;
+      Object.entries(attrs || {}).forEach(([k, v]) => el.setAttribute(k, v));
+      return el;
+    };
+    const bgeRow = mk("div", prefix + "BgeConfigRow", { class: "fw-rag-custom-row" });
+    bgeRow.hidden = true;
+    bgeRow.style.cssText = "display:grid;gap:6px;margin-top:8px;";
+    const bgeDir = mk("input", prefix + "BgeModelDir", {
+      class: "settings-input mono", type: "text",
+      placeholder: "Optional BGE-Small model dir (model.onnx + tokenizer.json)",
+      "aria-label": "Local BGE-Small model directory"
+    });
+    const bgeHint = mk("div", prefix + "BgeStatusHint", { class: "fw-wave-status mono", role: "status" });
+    if (!bgeDir.parentNode) bgeRow.append(bgeDir, bgeHint);
+    if (!bgeRow.parentNode && host.parentNode) host.parentNode.insertBefore(bgeRow, host);
+
+    const grid = mk("div", prefix + "ExternalExtraRow", {});
+    grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:6px;margin-top:6px;";
+    const adapter = mk("select", prefix + "ExternalAdapter", { class: "tool-select", "aria-label": "External RAG adapter" });
+    if (!adapter.options.length) {
+      [["generic", "Generic JSON HTTP"], ["qdrant", "Qdrant"], ["chroma", "Chroma"]].forEach(([val, txt]) => {
+        const opt = document.createElement("option");
+        opt.value = val; opt.textContent = txt; adapter.append(opt);
+      });
+    }
+    const collection = mk("input", prefix + "ExternalCollection", {
+      class: "settings-input mono", type: "text", placeholder: "Collection (default: orbis)",
+      "aria-label": "External RAG collection"
+    });
+    const apiKeyEnv = mk("input", prefix + "ExternalApiKeyEnv", {
+      class: "settings-input mono", type: "text", placeholder: "API key env (ORBIS_RAG_KEY_*)",
+      "aria-label": "External RAG API key env"
+    });
+    const timeoutMs = mk("input", prefix + "ExternalTimeoutMs", {
+      class: "settings-input mono", type: "number", min: "100", max: "15000", step: "100",
+      placeholder: "Timeout ms (3000)", "aria-label": "External RAG timeout ms"
+    });
+    if (!adapter.parentNode) grid.append(adapter, collection, apiKeyEnv, timeoutMs);
+    if (!grid.parentNode) {
+      if (host.tagName === "INPUT" && host.parentNode) {
+        grid.hidden = true;
+        host.parentNode.insertBefore(grid, host.nextSibling);
+      } else {
+        host.append(grid);
+      }
+    }
+    return { bgeRow, bgeDir, bgeHint, extraRow: grid, adapter, collection, apiKeyEnv, timeoutMs };
+  }
+
+  const ragExtra = ensureRagConfigInputs(ragCustomRow, "fwRag");
+  const ragBgeConfigRow = ragExtra.bgeRow || document.getElementById("fwRagBgeConfigRow");
+  const ragBgeModelDir = ragExtra.bgeDir || document.getElementById("fwRagBgeModelDir");
+  const ragBgeStatusHint = ragExtra.bgeHint || document.getElementById("fwRagBgeStatusHint");
+  const ragExternalAdapter = ragExtra.adapter || document.getElementById("fwRagExternalAdapter");
+  const ragExternalCollection = ragExtra.collection || document.getElementById("fwRagExternalCollection");
+  const ragExternalApiKeyEnv = ragExtra.apiKeyEnv || document.getElementById("fwRagExternalApiKeyEnv");
+  const ragExternalTimeoutMs = ragExtra.timeoutMs || document.getElementById("fwRagExternalTimeoutMs");
+  const engExtra = ensureRagConfigInputs(engRagCustomUrl, "fwEngineRag");
+  const engRagBgeModelDir = engExtra.bgeDir || document.getElementById("fwEngineRagBgeModelDir");
+  const engRagBgeRow = engExtra.bgeRow || engRagBgeModelDir;
+  const engRagCustomFields = engExtra.extraRow || document.getElementById("fwEngineRagCustomFields");
+  const engRagExternalAdapter = engExtra.adapter || document.getElementById("fwEngineRagExternalAdapter");
+  const engRagExternalCollection = engExtra.collection || document.getElementById("fwEngineRagExternalCollection");
+  const engRagExternalApiKeyEnv = engExtra.apiKeyEnv || document.getElementById("fwEngineRagExternalApiKeyEnv");
+  const engRagExternalTimeoutMs = engExtra.timeoutMs || document.getElementById("fwEngineRagExternalTimeoutMs");
+
   function syncRagEngineControls() {
     const warn = activeRagEngine === "off" || ragEngineUnavailable(activeRagEngine);
     const cannotApply = ragSaving || ragEngineUnavailable(selectedRagEngine);
@@ -26,9 +98,40 @@
     if (engRagSelect && selectedRagEngine && RAG_ENGINE_LABELS[selectedRagEngine]) {
       engRagSelect.value = selectedRagEngine;
     }
+    const showBge = selectedRagEngine === "hybrid_bge_small";
+    if (ragBgeConfigRow) ragBgeConfigRow.hidden = !showBge;
+    if (typeof engRagBgeRow !== "undefined" && engRagBgeRow) engRagBgeRow.hidden = !showBge;
     const showCustom = selectedRagEngine === "external_http";
     if (ragCustomRow) ragCustomRow.hidden = !showCustom;
     if (engRagCustomUrl) engRagCustomUrl.hidden = !showCustom;
+    if (engRagCustomFields) engRagCustomFields.hidden = !showCustom;
+  }
+
+  function hydrateRagEngineFields(data) {
+    const setBoth = (a, b, val) => {
+      if (val == null) return;
+      if (a) a.value = String(val);
+      if (b) b.value = String(val);
+    };
+    if (data.external_url) setBoth(ragCustomUrl, engRagCustomUrl, data.external_url);
+    if (data.external_adapter) setBoth(ragExternalAdapter, engRagExternalAdapter, data.external_adapter);
+    if (data.external_collection) setBoth(ragExternalCollection, engRagExternalCollection, data.external_collection);
+    if (data.external_api_key_env) setBoth(ragExternalApiKeyEnv, engRagExternalApiKeyEnv, data.external_api_key_env);
+    if (data.external_timeout_ms != null) setBoth(ragExternalTimeoutMs, engRagExternalTimeoutMs, data.external_timeout_ms);
+    if (data.bge_model_dir) setBoth(ragBgeModelDir, engRagBgeModelDir, data.bge_model_dir);
+    if (data.bge_status && typeof data.bge_status === "object") {
+      const ready = !!data.bge_status.ready;
+      if (ragBgeBadge) {
+        ragBgeBadge.textContent = ready ? (data.bge_status.mode === "loopback_http" ? "Loopback Ready" : "ONNX Ready") : "FTS5 Fallback";
+        ragBgeBadge.className = "tag" + (ready ? " ok" : " amber");
+      }
+      if (ragBgeStatusHint) {
+        const hint = ready
+          ? ("Local BGE-Small ready (" + data.bge_status.mode + ")")
+          : (data.bge_status.setup_hint || "Model files missing — FTS5 lexical fallback active.");
+        setStatus(ragBgeStatusHint, hint, ready ? "is-ok" : "is-warn");
+      }
+    }
   }
 
   var ragEngineLive = false;
@@ -46,11 +149,7 @@
       const eng = res.data.engine || res.data.active_engine || res.data.type || null;
       activeRagEngine = eng ? String(eng) : null;
       selectedRagEngine = activeRagEngine || selectedRagEngine;
-      const customUrl = res.data.external_url || "";
-      if (customUrl) {
-        if (ragCustomUrl) ragCustomUrl.value = customUrl;
-        if (engRagCustomUrl) engRagCustomUrl.value = customUrl;
-      }
+      hydrateRagEngineFields(res.data);
       const label = RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine || "—";
       const unavailable = ragEngineUnavailable(activeRagEngine);
       const msg = unavailable
@@ -70,7 +169,7 @@
     syncRagEngineControls();
   }
 
-  async function applyRagEngine(engineChoice, customEndpoint) {
+  async function applyRagEngine(engineChoice, fromSettings) {
     const engine = engineChoice || selectedRagEngine ||
       (engRagSelect && engRagSelect.value) || "fts5_keyword_only";
     if (ragSaving || ragEngineUnavailable(engine)) return;
@@ -79,14 +178,38 @@
     syncRagEngineControls();
     setStatus(ragStatus, "Applying RAG engine via POST /v1/rag/engine…", "");
     setStatus(engRagStatus, "Applying RAG engine…", "");
+    const payload = { engine };
+    if (engine === "external_http") {
+      const urlEl = fromSettings ? engRagCustomUrl : ragCustomUrl;
+      const adapterEl = fromSettings ? engRagExternalAdapter : ragExternalAdapter;
+      const colEl = fromSettings ? engRagExternalCollection : ragExternalCollection;
+      const keyEl = fromSettings ? engRagExternalApiKeyEnv : ragExternalApiKeyEnv;
+      const toEl = fromSettings ? engRagExternalTimeoutMs : ragExternalTimeoutMs;
+      payload.external_url = String((urlEl && urlEl.value) || "").trim();
+      if (adapterEl && adapterEl.value) payload.external_adapter = adapterEl.value;
+      const col = String((colEl && colEl.value) || "").trim();
+      if (col) payload.external_collection = col;
+      const keyEnv = String((keyEl && keyEl.value) || "").trim();
+      if (keyEnv) payload.external_api_key_env = keyEnv;
+      const rawTimeoutStr = String((toEl && toEl.value) || "").trim();
+      if (rawTimeoutStr !== "") {
+        const parsedTimeout = Number(rawTimeoutStr);
+        payload.external_timeout_ms = Number.isFinite(parsedTimeout) ? Math.trunc(parsedTimeout) : rawTimeoutStr;
+      }
+    } else if (engine === "hybrid_bge_small") {
+      const dirEl = fromSettings ? engRagBgeModelDir : ragBgeModelDir;
+      const bgeDir = String((dirEl && dirEl.value) || "").trim();
+      if (bgeDir) payload.bge_model_dir = bgeDir;
+    }
     try {
       const res = await apiJson("/v1/rag/engine", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(engine === "external_http" ? { engine, external_url: String(customEndpoint || "").trim() } : { engine })
+        body: JSON.stringify(payload)
       });
       if (res.ok && res.data && res.data.ok === true && res.data.engine === engine) {
         activeRagEngine = res.data.engine;
+        hydrateRagEngineFields(res.data);
         const okMsg = "Active RAG engine updated: " + (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine);
         setStatus(ragStatus, okMsg, "is-ok");
         setStatus(engRagStatus, okMsg, "is-ok");
@@ -122,10 +245,10 @@
     });
   }
   if (ragApplyBtn) {
-    ragApplyBtn.addEventListener("click", () => applyRagEngine(selectedRagEngine, ragCustomUrl && ragCustomUrl.value));
+    ragApplyBtn.addEventListener("click", () => applyRagEngine(selectedRagEngine, false));
   }
   if (engRagApplyBtn) {
-    engRagApplyBtn.addEventListener("click", () => applyRagEngine(engRagSelect && engRagSelect.value, engRagCustomUrl && engRagCustomUrl.value));
+    engRagApplyBtn.addEventListener("click", () => applyRagEngine(engRagSelect && engRagSelect.value, true));
   }
   if (ragRefreshBtn) ragRefreshBtn.addEventListener("click", loadRagEngine);
 
