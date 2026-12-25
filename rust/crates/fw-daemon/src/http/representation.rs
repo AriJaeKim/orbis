@@ -190,6 +190,7 @@ pub(super) fn representation_for(
         | Resource::PrUnlink(_)
         | Resource::PrCiLogs(_)
         | Resource::PrCiRerun(_)
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::SchedulePreview
         | Resource::Schedules
         | Resource::Schedule(_)

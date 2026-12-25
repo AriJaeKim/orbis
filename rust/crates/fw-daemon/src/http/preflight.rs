@@ -337,6 +337,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PrUnlink(_)
                 | Resource::PrCiLogs(_)
                 | Resource::PrCiRerun(_)
+                | Resource::MergeTrainPlan | Resource::MergeTrainBuild
                 | Resource::Approvals
                 | Resource::ApprovalDecide(_)
                 | Resource::RuntimeRequests

@@ -3,19 +3,26 @@
 //! # Safety invariants
 //! - Uses `git merge-tree --write-tree` and `git commit-tree` exclusively so no working
 //!   checkout, index, or branch ref is ever mutated during planning or rollup verification.
-//! - **Merge prohibition**: NO code path in `ci_heal` or `merge_train` may EVER invoke
+//! - **Merge prohibition**: NO code path in the daemon or the CLI may EVER invoke
 //!   `gh pr merge` or `neon_merge.py` without `--dry-run`. Enforced by an automated test
-//!   scanning all source files in both modules.
+//!   scanning the production source of both crates.
 #![forbid(unsafe_code)]
 
+mod bisect;
 pub mod build;
+mod generated;
 pub mod plan;
+mod probe;
+pub(crate) mod routes;
 
-pub use build::{MAX_BISECT_ROUNDS, build_rollup};
-pub use plan::plan_train;
+pub use build::{CheckFailure, MAX_BISECT_ROUNDS, TrainBuildReport, build_rollup};
+pub use generated::RegenerationStep;
+pub use plan::{TrainPlanReport, plan_train};
+pub use probe::{TouchKind, TouchedPath};
 
 use fw_meters::ChildGuard;
 use std::{
+    collections::BTreeSet,
     fmt,
     io::{self, Read},
     path::Path,
@@ -33,11 +40,20 @@ const GIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const MAX_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_CONFLICT_DETAIL_CHARS: usize = 240;
+/// Exit code of `git diff-tree --check` when it found a problem.
+const DIFF_CHECK_FOUND_EXIT: i32 = 2;
+/// `--check` also reports whitespace, which would drop PRs over CRLF or trailing spaces.
+const WHITESPACE_RULES_OFF: &str = "core.whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof";
+/// Git's own wording, stable because the child runs with `LC_ALL=C`.
+const MARKER_FOUND: &str = "leftover conflict marker";
 
 /// Outcome of a non-mutating `git merge-tree --write-tree` probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeTreeOutcome {
     Clean { tree_oid: String },
+    /// Only files a generator rebuilds collided. `tree_oid` is a complete tree without
+    /// conflict markers whose `generated_paths` hold stale text until they are regenerated.
+    GeneratedOnly { tree_oid: String, generated_paths: BTreeSet<String> },
     Conflict { detail: String },
 }
 
@@ -85,6 +101,22 @@ pub trait GitMergeTreeOps: Send + Sync {
         parents: &[&str],
         message: &str,
     ) -> Result<String, MergeTrainError>;
+
+    /// Paths that differ between `base` and `commit`. `None` when the list is too long to
+    /// read in full, which callers must treat as "could touch anything".
+    fn touched_paths(
+        &self,
+        repo_path: &Path,
+        base: &str,
+        commit: &str,
+    ) -> Result<Option<Vec<TouchedPath>>, MergeTrainError>;
+}
+
+struct GitOutput {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    stdout_truncated: bool,
 }
 
 /// Validate a 40-character hexadecimal Git object ID and normalize to lowercase.
@@ -121,6 +153,7 @@ impl SystemGitMergeTree {
         }
         let mut cmd = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
         cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
@@ -139,7 +172,7 @@ impl SystemGitMergeTree {
         Ok(cmd)
     }
 
-    fn run_git(&self, mut cmd: Command) -> Result<(Option<i32>, String, String), MergeTrainError> {
+    fn run_git(&self, mut cmd: Command) -> Result<GitOutput, MergeTrainError> {
         let mut child = ChildGuard::spawn_in_tree(&mut cmd).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 MergeTrainError::GitUnavailable
@@ -197,21 +230,65 @@ impl SystemGitMergeTree {
         drop(child);
         let _ = h_out.join();
         let _ = h_err.join();
-        let out_bytes = rx_out
+        let (out_bytes, stdout_truncated) = rx_out
             .try_recv()
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        let err_bytes = rx_err
+        let (err_bytes, _) = rx_err
             .try_recv()
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        Ok((
-            status.code(),
-            String::from_utf8_lossy(&out_bytes).into_owned(),
-            String::from_utf8_lossy(&err_bytes).into_owned(),
-        ))
+        Ok(GitOutput {
+            code: status.code(),
+            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+            stdout_truncated,
+        })
+    }
+
+    /// The first conflict marker `commit` adds on top of `base`, as `path:line: ...`.
+    /// Whitespace problems, which `git diff-tree --check` also lists, are not reported.
+    pub(crate) fn conflict_markers(
+        &self,
+        repo_path: &Path,
+        base: &str,
+        commit: &str,
+    ) -> Result<Option<String>, MergeTrainError> {
+        let (base, commit) = (normalize_oid(base)?, normalize_oid(commit)?);
+        let mut cmd = Self::base_command(repo_path)?;
+        cmd.args(["-c", WHITESPACE_RULES_OFF])
+            .args(["diff-tree", "-r", "--check", "--no-ext-diff", "--no-textconv"])
+            .args([&base, &commit])
+            .arg("--");
+        let out = self.run_git(cmd)?;
+        match out.code {
+            Some(0) => Ok(None),
+            Some(DIFF_CHECK_FOUND_EXIT) => {
+                Ok(out.stdout.lines().find(|line| line.contains(MARKER_FOUND)).map(str::to_owned))
+            }
+            other => Err(unexpected_exit("diff_tree", other, &out.stdout, &out.stderr)),
+        }
+    }
+
+    fn merge_tree_command(
+        repo_path: &Path,
+        left: &str,
+        right: &str,
+        merge_base: Option<&str>,
+        option: Option<&str>,
+    ) -> Result<Command, MergeTrainError> {
+        let mut cmd = Self::base_command(repo_path)?;
+        cmd.args(["merge-tree", "--write-tree", "--name-only"]);
+        if let Some(option) = option {
+            cmd.args(["-X", option]);
+        }
+        if let Some(base) = merge_base {
+            cmd.arg(format!("--merge-base={}", normalize_oid(base)?));
+        }
+        cmd.arg("--").args([left, right]);
+        Ok(cmd)
     }
 }
 
@@ -225,46 +302,57 @@ impl GitMergeTreeOps for SystemGitMergeTree {
     ) -> Result<MergeTreeOutcome, MergeTrainError> {
         let left = normalize_oid(left)?;
         let right = normalize_oid(right)?;
-        let mut cmd = Self::base_command(repo_path)?;
-        cmd.arg("merge-tree").arg("--write-tree");
-        if let Some(base) = merge_base {
-            let base = normalize_oid(base)?;
-            cmd.arg(format!("--merge-base={base}"));
-        }
-        cmd.arg("--").arg(&left).arg(&right);
-
-        let (code, stdout, stderr) = self.run_git(cmd)?;
-        match code {
-            Some(0) => {
-                let first_line = stdout.lines().next().unwrap_or_default();
-                let tree_oid = normalize_oid(first_line)
-                    .map_err(|_| MergeTrainError::GitFailed("invalid_tree_oid".into()))?;
-                Ok(MergeTreeOutcome::Clean { tree_oid })
-            }
+        let out = self
+            .run_git(Self::merge_tree_command(repo_path, &left, &right, merge_base, None)?)?;
+        let (stdout, stderr) = (&out.stdout, &out.stderr);
+        match out.code {
+            Some(0) => Ok(MergeTreeOutcome::Clean { tree_oid: first_oid(stdout)? }),
             Some(1) => {
-                if let Some(missing) = detect_missing_object(&stdout, &stderr) {
+                if let Some(missing) = detect_missing_object(stdout, stderr) {
                     return Err(MergeTrainError::MissingObject(missing));
                 }
                 let first_line = stdout.lines().next().unwrap_or_default();
                 if normalize_oid(first_line).is_err() {
-                    return Err(MergeTrainError::GitFailed(summarize_conflict(
-                        &stdout, &stderr,
-                    )));
+                    return Err(MergeTrainError::GitFailed(summarize_conflict(stdout, stderr)));
                 }
-                Ok(MergeTreeOutcome::Conflict {
-                    detail: summarize_conflict(&stdout, &stderr),
-                })
-            }
-            other => {
-                if let Some(missing) = detect_missing_object(&stdout, &stderr) {
-                    return Err(MergeTrainError::MissingObject(missing));
+                if let Some(generated_paths) = generated_only_conflict(&out) {
+                    // Keep the left text for colliding hunks: the files are rebuilt anyway.
+                    let cmd = Self::merge_tree_command(
+                        repo_path,
+                        &left,
+                        &right,
+                        merge_base,
+                        Some("ours"),
+                    )?;
+                    let resolved = self.run_git(cmd)?;
+                    // Anything else (delete against edit, a `git` without `-X`) stays real.
+                    if resolved.code == Some(0) {
+                        let tree_oid = first_oid(&resolved.stdout)?;
+                        return Ok(MergeTreeOutcome::GeneratedOnly { tree_oid, generated_paths });
+                    }
                 }
-                Err(MergeTrainError::GitFailed(format!(
-                    "merge_tree_exit_{}",
-                    other.map_or_else(|| "signal".to_owned(), |c| c.to_string())
-                )))
+                Ok(MergeTreeOutcome::Conflict { detail: summarize_conflict(stdout, stderr) })
             }
+            other => Err(unexpected_exit("merge_tree", other, stdout, stderr)),
         }
+    }
+
+    fn touched_paths(
+        &self,
+        repo_path: &Path,
+        base: &str,
+        commit: &str,
+    ) -> Result<Option<Vec<TouchedPath>>, MergeTrainError> {
+        let (base, commit) = (normalize_oid(base)?, normalize_oid(commit)?);
+        let mut cmd = Self::base_command(repo_path)?;
+        cmd.args(["diff-tree", "-r", "--name-status", "--no-renames", "-z"])
+            .args([&base, &commit])
+            .arg("--");
+        let out = self.run_git(cmd)?;
+        if out.code != Some(0) {
+            return Err(unexpected_exit("diff_tree", out.code, &out.stdout, &out.stderr));
+        }
+        Ok(if out.stdout_truncated { None } else { probe::parse_name_status(&out.stdout) })
     }
 
     fn commit_tree(
@@ -286,33 +374,64 @@ impl GitMergeTreeOps for SystemGitMergeTree {
         }
         cmd.arg("-m").arg(message);
 
-        let (code, stdout, _stderr) = self.run_git(cmd)?;
-        if code != Some(0) {
+        let out = self.run_git(cmd)?;
+        if out.code != Some(0) {
             return Err(MergeTrainError::GitFailed("commit_tree_failed".into()));
         }
-        let commit_oid = stdout.lines().next().unwrap_or_default();
+        let commit_oid = out.stdout.lines().next().unwrap_or_default();
         normalize_oid(commit_oid)
             .map_err(|_| MergeTrainError::GitFailed("invalid_commit_oid".into()))
     }
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+/// The tree object ID `git merge-tree` prints on its first line.
+fn first_oid(stdout: &str) -> Result<String, MergeTrainError> {
+    normalize_oid(stdout.lines().next().unwrap_or_default())
+        .map_err(|_| MergeTrainError::GitFailed("invalid_tree_oid".into()))
+}
+
+fn unexpected_exit(
+    command: &str,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> MergeTrainError {
+    if let Some(missing) = detect_missing_object(stdout, stderr) {
+        return MergeTrainError::MissingObject(missing);
+    }
+    let code = code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
+    MergeTrainError::GitFailed(format!("{command}_exit_{code}"))
+}
+
+/// The conflicted paths when every one of them is a generated file, otherwise `None`.
+/// `--name-only` prints the paths between the tree ID and the first blank line.
+fn generated_only_conflict(out: &GitOutput) -> Option<BTreeSet<String>> {
+    let (listing, _) = out.stdout.split_once("\n\n")?;
+    let paths: BTreeSet<String> = listing.lines().skip(1).map(str::to_owned).collect();
+    (!out.stdout_truncated
+        && !paths.is_empty()
+        && paths.iter().all(|path| generated::is_generated(path)))
+    .then_some(paths)
+}
+
+/// Read to the end but keep at most `max_bytes`. The flag says whether bytes were discarded.
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 let remaining = max_bytes.saturating_sub(out.len());
-                if remaining > 0 {
-                    out.extend_from_slice(&chunk[..n.min(remaining)]);
-                }
+                truncated |= n > remaining;
+                out.extend_from_slice(&chunk[..n.min(remaining)]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 fn detect_missing_object(stdout: &str, stderr: &str) -> Option<String> {
@@ -443,6 +562,9 @@ pub(crate) mod test_repo {
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 mod safety_invariant_tests {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -504,57 +626,103 @@ mod safety_invariant_tests {
         out
     }
 
+    fn is_test_file(path: &Path) -> bool {
+        path.components().any(|part| part.as_os_str() == "tests")
+            || path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem == "tests" || stem.ends_with("_tests"))
+    }
+
+    /// Why this production source could merge a PR, if it could. Whitespace is ignored so a
+    /// wrapped argument list still matches.
+    fn merge_invocation(source: &str) -> Option<&'static str> {
+        let code: String = production_lines(source)
+            .into_iter()
+            .flat_map(|(_, line)| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let helper = concat!("neon_", "merge.py");
+        let unguarded_helper = code
+            .match_indices(helper)
+            .any(|(at, _)| !code[at + helper.len()..].starts_with("--dry-run"));
+        [
+            (code.contains(concat!("ghpr", "merge")), "shell-style gh merge"),
+            (code.contains(concat!("\"pr\",", "\"merge\"")), "argv-style gh merge"),
+            (code.contains(concat!("merge", "pullrequest")), "GraphQL merge"),
+            (code.contains(concat!("enablepullrequest", "automerge")), "GraphQL auto-merge"),
+            (unguarded_helper, "merge helper without --dry-run"),
+        ]
+        .into_iter()
+        .find_map(|(found, why)| found.then_some(why))
+    }
+
+    #[test]
+    fn merge_invocation_scan_catches_every_form() {
+        let gh = ["gh pr ", "merge 5"].concat();
+        let helper = ["neon_", "merge.py"].concat();
+        for bad in [
+            format!("sh(\"{gh}\");"),
+            ["run(&[\"pr\",\n    \"mer", "ge\", &url]);"].concat(),
+            ["query(\"mutation { mergePull", "Request }\");"].concat(),
+            format!("python(\"{helper} 5 --base dev\");"),
+            format!("python(\"{helper} --dry-run\"); python(\"{helper} 5\");"),
+        ] {
+            assert!(merge_invocation(&bad).is_some(), "{bad}");
+        }
+        for fine in [
+            format!("// {gh}\nrun(&[\"pr\", \"view\"]);"),
+            format!("python(\"{helper} --dry-run 5\");"),
+        ] {
+            assert_eq!(merge_invocation(&fine), None, "{fine}");
+        }
+    }
+
     #[test]
     fn hard_safety_invariant_no_merge_invocation_in_ci_heal_or_merge_train() {
         let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = vec![src_root.join("ci_heal.rs"), src_root.join("merge_train.rs")];
-        collect_rs_files(&src_root.join("ci_heal"), &mut files);
-        collect_rs_files(&src_root.join("merge_train"), &mut files);
-        assert!(
-            files.len() >= 6,
-            "expected ci_heal and merge_train source files, found {}",
-            files.len()
-        );
+        let cli_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-cli/src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_root, &mut files);
+        collect_rs_files(&cli_root, &mut files);
+        files.retain(|path| !is_test_file(path));
+        for required in [
+            "ci_heal.rs",
+            "merge_train.rs",
+            "merge_train/build.rs",
+            "merge_train/routes.rs",
+            "pr_watch.rs",
+            "pr_watch/gh.rs",
+            "pr_watch/heal.rs",
+            "http/preflighted_dispatch.rs",
+        ] {
+            assert!(files.contains(&src_root.join(required)), "{required} was not scanned");
+        }
+        assert!(files.contains(&cli_root.join("ops.rs")), "the CLI was not scanned");
 
-        let gh_merge = concat!("gh pr ", "merge");
-        let neon_merge = concat!("neon_", "merge.py");
-
+        // `ci_heal` and `merge_train` may not start `gh` or Python at all.
+        let sealed = [src_root.join("ci_heal"), src_root.join("merge_train")];
         for path in files {
             let content = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let is_classify = path.ends_with("classify.rs");
+            // classify.rs holds the forbidden phrases as prompt-injection denylist literals.
+            if !path.ends_with("ci_heal/classify.rs") {
+                assert_eq!(merge_invocation(&content), None, "{}", path.display());
+            }
+            if !sealed.iter().any(|root| path.starts_with(root) || path == root.with_extension("rs"))
+            {
+                continue;
+            }
             for (line_no, line) in production_lines(&content) {
                 let lower = line.to_ascii_lowercase();
-                // No production code in ci_heal or merge_train may ever spawn `gh` or `neon_merge`.
                 assert!(
                     !lower.contains("command::new(\"gh")
                         && !lower.contains("command::new(\"python")
                         && !lower.contains("child_env::command(\"gh"),
-                    "forbidden subprocess spawn in {}:{}: {}",
+                    "forbidden subprocess spawn in {}:{line_no}: {line}",
                     path.display(),
-                    line_no,
-                    line
                 );
-                // classify.rs holds prompt-injection denylist literals; no other production
-                // file may contain raw `gh pr merge` or `neon_merge.py` without `--dry-run`.
-                if !is_classify {
-                    assert!(
-                        !lower.contains(gh_merge),
-                        "forbidden `{gh_merge}` reference in {}:{}: {}",
-                        path.display(),
-                        line_no,
-                        line
-                    );
-                    if lower.contains(neon_merge) {
-                        assert!(
-                            lower.contains("--dry-run"),
-                            "forbidden `{neon_merge}` without --dry-run in {}:{}: {}",
-                            path.display(),
-                            line_no,
-                            line
-                        );
-                    }
-                }
             }
         }
     }

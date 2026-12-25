@@ -35,7 +35,7 @@ static ISO_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PathClass {
+pub(crate) enum PathClass {
     GeneratedArtifact,
     ImplicitHubLock,
     HardSource,
@@ -54,18 +54,20 @@ pub(super) struct ConflictEntry {
 }
 
 /// Trusted classification policy compiled from `tools/conflict_policy.json`.
-/// Extra metadata keys (such as `regenerators`) are tolerated for forward compatibility.
+/// Extra metadata keys are tolerated for forward compatibility.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub(super) struct ConflictPolicy {
+pub(crate) struct ConflictPolicy {
     pub(super) version: u32,
     #[serde(default)]
     pub(super) default_class: String,
     #[serde(default)]
-    pub(super) generated_artifacts: Vec<String>,
+    pub(crate) generated_artifacts: Vec<String>,
     #[serde(default)]
     pub(super) implicit_hub_locks: Vec<String>,
     #[serde(default)]
     pub(super) hard_source: Vec<String>,
+    #[serde(default)]
+    pub(crate) regenerators: BTreeMap<String, String>,
 }
 
 impl ConflictPolicy {
@@ -81,7 +83,7 @@ impl ConflictPolicy {
     }
 
     /// Always returns the compiled-in trusted policy; never reads untrusted worktrees or CWD.
-    pub(super) fn trusted_policy() -> &'static Self {
+    pub(crate) fn trusted_policy() -> &'static Self {
         static POLICY: OnceLock<ConflictPolicy> = OnceLock::new();
         POLICY.get_or_init(|| {
             Self::from_json_str(TRUSTED_CONFLICT_POLICY_JSON)
@@ -89,7 +91,7 @@ impl ConflictPolicy {
         })
     }
 
-    pub(super) fn classify(&self, path: &str) -> PathClass {
+    pub(crate) fn classify(&self, path: &str) -> PathClass {
         let Some(norm) = normalize_match_path(path) else {
             return PathClass::HardSource;
         };
@@ -136,7 +138,7 @@ pub(super) fn normalize(paths: &[String]) -> Result<Vec<String>> {
 
 /// Normalizes a path for policy matching. Rejects `..` segments or control characters so
 /// traversal spellings fail closed to `PathClass::HardSource`.
-fn normalize_match_path(path: &str) -> Option<String> {
+pub(crate) fn normalize_match_path(path: &str) -> Option<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
@@ -185,7 +187,7 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
     wildcard_dp(&p, &t, |&c| c == '*', |&pc, &tc| pc == '?' || pc == tc)
 }
 
-fn glob_matches(pattern: &str, normalized_path: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, normalized_path: &str) -> bool {
     let Some(pat_norm) = normalize_match_path(pattern) else {
         return false;
     };

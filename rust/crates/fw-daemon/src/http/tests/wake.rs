@@ -184,7 +184,7 @@ fn pr_routes_watch_list_logs_rerun_and_unwatch() {
         "conclusion": "FAILURE",
         "detailsUrl": "https://github.com/acme/widgets/actions/runs/555/job/1",
     })];
-    gh.push_view(URL, Ok(view("OPEN", "abc", failing, "")));
+    gh.push_view(URL, Ok(view("OPEN", &"a".repeat(40), failing, "")));
     gh.logs.lock().unwrap().insert(
         555,
         Ok(GhText {
@@ -265,10 +265,18 @@ fn pr_routes_watch_list_logs_rerun_and_unwatch() {
         ),
     );
     assert_eq!(r.status, 400);
-    *gh.rerun_error.lock().unwrap() = Some(GhError::Unavailable);
+    // The run's one rerun is spent, so the answer carries the repair decision instead.
     let r = send_session(
         Some(&svc),
         &post(&format!("/v1/prs/{id}/ci-rerun"), &hdr, b""),
+    );
+    assert_eq!((r.status, code(&r)), (429, "ci_rerun_budget_exhausted".to_owned()));
+    assert_eq!(body(&r)["repair"]["run_id"], 555, "{}", body(&r));
+    assert_eq!(*gh.reruns.lock().unwrap(), vec![555]);
+    *gh.rerun_error.lock().unwrap() = Some(GhError::Unavailable);
+    let r = send_session(
+        Some(&svc),
+        &post(&format!("/v1/prs/{id}/ci-rerun"), &hdr, br#"{"run_id":556}"#),
     );
     assert_eq!((r.status, code(&r)), (503, "gh_unavailable".to_owned()));
     let r = send_session(Some(&svc), &get(&format!("/v1/prs/{id}/ci-rerun"), &hdr));

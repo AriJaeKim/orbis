@@ -125,6 +125,7 @@ const AUTH_LOGOUT: &str = "/v1/auth/logout";
 const AUTH_RESET: &str = "/v1/auth/reset";
 
 use crate::{
+    merge_train::routes::TrainRoute,
     ad_hoc::{
         ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore,
         MAX_ADHOC_BODY_BYTES, respond_adhoc_collection,

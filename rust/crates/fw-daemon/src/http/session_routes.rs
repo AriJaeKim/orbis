@@ -478,10 +478,18 @@ pub(super) fn respond_session(
             | Resource::PrUnwatch(_)
             | Resource::PrLinkCreate
             | Resource::PrUnlink(_)
-            | Resource::PrCiLogs(_)
-            | Resource::PrCiRerun(_),
+            | Resource::PrCiLogs(_),
             _,
         ) => respond_pr_watch(res, head, svc, now),
+        (Resource::PrCiRerun(id), _) => {
+            let response = respond_pr_watch(res, head, svc, now);
+            let (429, Some(watcher)) = (response.status, svc.pr_watcher()) else {
+                return response;
+            };
+            let run_id = parse_json_body::<CiRerunBody>(head.body).ok().and_then(|body| body.run_id);
+            let open_prs = live.and_then(|live| delegate_guards::open_count(live, now)).map(|n| n as usize);
+            crate::pr_watch::repair_route::rerun_exhausted(watcher, id, run_id, snap.status, toggles, open_prs, now)
+        }
         (Resource::Delegate(id), "GET" | "HEAD") => {
             if id.contains(':') && let Some(b) = balancer {
                 return peers::remote_result(b, id);

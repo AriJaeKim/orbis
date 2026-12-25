@@ -35,6 +35,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::LocalLlmStart | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot | Resource::PreviewFetch
         | Resource::ModelRefresh | Resource::PrCiRerun(_) | Resource::PreviewOpen
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
         | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe
         | Resource::T3Send(_) | Resource::T3Threads | Resource::Transcribe
@@ -202,6 +203,7 @@ mod tests {
             (Resource::T3Send("t"), WorkKind::Job),
             (Resource::T3Threads, WorkKind::Job),
             (Resource::PrCiRerun("p"), WorkKind::Job),
+            (Resource::MergeTrainBuild, WorkKind::Job),
             (Resource::DeviceAction("d"), WorkKind::Job),
             (Resource::DeviceScreenshot("d"), WorkKind::Job),
             (Resource::PreviewScreenshot, WorkKind::Job),

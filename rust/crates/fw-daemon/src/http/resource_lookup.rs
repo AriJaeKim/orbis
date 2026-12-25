@@ -243,6 +243,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
         "/v1/prs/links" => Some(Resource::PrLinkCreate),
+        "/v1/merge-train/plan" => Some(Resource::MergeTrainPlan),
+        "/v1/merge-train/build" => Some(Resource::MergeTrainBuild),
         SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),

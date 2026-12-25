@@ -288,6 +288,10 @@ pub(super) enum Resource<'a> {
     PrCiLogs(&'a str),
     /// `POST /v1/prs/{id}/ci-rerun`.
     PrCiRerun(&'a str),
+    /// `POST /v1/merge-train/plan`.
+    MergeTrainPlan,
+    /// `POST /v1/merge-train/build`.
+    MergeTrainBuild,
 }
 
 /// Keep the socket path, in-process router and status readback on one sentinel.
@@ -385,6 +389,7 @@ impl Resource<'_> {
                 | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
+                | Self::MergeTrainPlan | Self::MergeTrainBuild
         ) || (self == Self::PromptSteer && !steer_ack(head.body)));
         if self != Self::Estop && !admission {
             return None;
@@ -674,6 +679,7 @@ mod estop_tests {
             "/v1/models/refresh", "/v1/models/probe", "/v1/models/registry/probe",
             "/v1/local-llm/start", "/v1/verify", "/v1/cores/verify",
             "/v1/providers/script", "/v1/providers/test", "/v1/prs/one/ci-rerun",
+            "/v1/merge-train/plan", "/v1/merge-train/build",
             "/v1/devices/demo/action", "/v1/devices/demo/screenshot", "/v1/preview/screenshot",
             "/v1/preview/snapshot", "/v1/preview/fetch",
             "/v1/rag/sync", "/v1/rag/rebuild",

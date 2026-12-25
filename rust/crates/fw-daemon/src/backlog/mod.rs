@@ -5,7 +5,7 @@ mod authority;
 pub(crate) use authority::{forward, forwards, receive};
 mod distributed_claims;
 pub(crate) use distributed_claims::is_lease_path;
-mod file_scope;
+pub(crate) mod file_scope;
 mod queue;
 pub(crate) use queue::QueueSync;
 mod routes;

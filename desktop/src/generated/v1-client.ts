@@ -99,6 +99,8 @@ export const V1_ROUTES = Object.freeze({
   patchMcpServersId: "/v1/mcp/servers/{id}",
   getMediaLocal: "/v1/media/local",
   getMemoryFiles: "/v1/memory-files",
+  postMergeTrainBuild: "/v1/merge-train/build",
+  postMergeTrainPlan: "/v1/merge-train/plan",
   getMessages: "/v1/messages",
   postMessages: "/v1/messages",
   getMessagesDeadTargets: "/v1/messages/dead-targets",
@@ -364,6 +366,10 @@ export const V1_CLIENT = Object.freeze({
     return request("DELETE", bind(V1_ROUTES.deleteMcpServersId, id)); },
   async patchMcpServersId<T>(request: Request<"PATCH", string, T>, id: string) {
     return request("PATCH", bind(V1_ROUTES.patchMcpServersId, id)); },
+  async postMergeTrainBuild<T>(request: Request<"POST", typeof V1_ROUTES.postMergeTrainBuild, T>) {
+    return request("POST", V1_ROUTES.postMergeTrainBuild); },
+  async postMergeTrainPlan<T>(request: Request<"POST", typeof V1_ROUTES.postMergeTrainPlan, T>) {
+    return request("POST", V1_ROUTES.postMergeTrainPlan); },
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {
     return request("GET", V1_ROUTES.getModelsCatalog); },
   async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {
