@@ -270,23 +270,19 @@ export interface OnboardingModalProps {
   onStartProject?: (workspace: string) => Promise<string | null>;
 }
 
-export function OnboardingModal(props: OnboardingModalProps) {
-  const {
-    open,
-    isReopen = false,
-    initialMode,
-    initialEnvelope,
-    initialStep = 1,
-    returnFocusRef,
-    onComplete,
-    onSkip,
-    onCancel,
-    onStartProject,
-  } = props;
+export function OnboardingModal({
+  open, isReopen = false, initialMode, initialEnvelope, initialStep = 1,
+  returnFocusRef, onComplete, onSkip, onCancel, onStartProject,
+}: OnboardingModalProps) {
   const [selectedMode, setSelectedMode] = useState<ExperienceMode>(initialMode);
   const [step, setStep] = useState<1 | 2>(initialStep);
-  const [gateState, dispatch] = useReducer(gateEditorReducer, initialEnvelope, createGateEditorState);
+  const [gateState, rawDispatch] = useReducer(gateEditorReducer, initialEnvelope, createGateEditorState);
   const { envelope, drafts } = gateState;
+  const dirtyRef = useRef(false);
+  const dispatch = (action: GateEditorAction) => {
+    dirtyRef.current = action.type !== "reset";
+    rawDispatch(action);
+  };
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<FocusableElementLike | null>(null);
@@ -296,16 +292,19 @@ export function OnboardingModal(props: OnboardingModalProps) {
   const cancelRef = useRef(handleCancel);
   cancelRef.current = handleCancel;
 
-  // Sync draft state when opening, move focus into the modal, and restore focus on close.
+  // Sync draft state when opening (or when daemon hydration lands before editing), and manage focus.
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setSelectedMode(initialMode);
       setStep(initialStep);
-      dispatch({ type: "reset", envelope: initialEnvelope });
+      dirtyRef.current = false;
+      rawDispatch({ type: "reset", envelope: initialEnvelope });
       if (typeof document !== "undefined") {
         previousFocusRef.current = document.activeElement as FocusableElementLike | null;
       }
       focusModalOnOpen(modalRef.current);
+    } else if (open && wasOpenRef.current && !dirtyRef.current) {
+      rawDispatch({ type: "reset", envelope: initialEnvelope });
     } else if (!open && wasOpenRef.current) {
       restoreModalFocus(returnFocusRef?.current ?? null, previousFocusRef.current);
       previousFocusRef.current = null;

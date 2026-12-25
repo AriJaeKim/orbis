@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "./generated/v1-client";
-import { createDefaultAgentBrainState, loadHostAgentBrainState, type McpServerEntry } from "./components/agent-brain/agentBrainState";
+import { agentBrainReducer, createDefaultAgentBrainState, loadHostAgentBrainState, type McpServerEntry } from "./components/agent-brain/agentBrainState";
+import { mcpApplyCaveat } from "./components/agent-brain/mcpServerKey";
 import { isValidHostSweeperPreview } from "./components/pro-power/proPowerState";
 import type { ByokProviderConfig } from "./components/commercial-ops/types";
 import { ChatSubmissionRejectedError, type ChatSendRequest, type ChatStreamEvent } from "./components/live-chat/types";
@@ -68,6 +69,50 @@ describe("applyAgentBrainDraft", () => {
     const posts = calls.filter(([method]) => method === "POST");
     expect(posts).toHaveLength(1);
     expect(posts[0][2]).toMatchObject({ name: "new", env: {} });
+  });
+
+  it("derives MCP server keys from server.name instead of synthetic mcp-N IDs and surfaces unsupported fields", async () => {
+    const base = createDefaultAgentBrainState();
+    const added = agentBrainReducer(base, {
+      type: "add_mcp_server",
+      server: {
+        name: "Staging Diagnostics MCP",
+        category: "custom",
+        transport: "stdio",
+        endpoint: "npx",
+        args: ["-y", "staging-diag"],
+        credentialRef: "staging/mcp",
+        tools: ["diag_status"],
+        enabled: true,
+      },
+    });
+    const created = added.mcpServers[added.mcpServers.length - 1];
+    expect(created.id).toBe("staging-diagnostics-mcp");
+
+    const duplicate = agentBrainReducer(added, {
+      type: "add_mcp_server",
+      server: { ...created, name: "Staging Diagnostics MCP" },
+    });
+    expect(duplicate.mcpServers[duplicate.mcpServers.length - 1].id).toBe("staging-diagnostics-mcp-2");
+
+    // Legacy drafts with synthetic mcp-N IDs also resolve to their validated name on Apply.
+    const legacy = server("mcp-5", { name: "Legacy Probe MCP" });
+    const { read, calls } = fakeDaemon({
+      [S4_ROUTES.mcp]: [inventory(), inventory("staging-diagnostics-mcp", "legacy-probe-mcp")],
+      [S4_ROUTES.mcpServers]: (body) => ({ ok: true, name: body?.name }),
+    });
+    const result = await applyAgentBrainDraft({ section: "mcp", servers: [created, legacy] }, read);
+    expect(result).toEqual({ ok: true, mcpStatuses: { "staging-diagnostics-mcp": "standby", "mcp-5": "standby" } });
+    const postNames = calls.filter(([method]) => method === "POST").map(([, , body]) => body?.name);
+    expect(postNames).toEqual(["staging-diagnostics-mcp", "legacy-probe-mcp"]);
+
+    const caveat = mcpApplyCaveat(
+      [created, server("web", { transport: "http" }), server("existing", { enabled: false })],
+      { "staging-diagnostics-mcp": "standby" },
+    );
+    expect(caveat).toContain("HTTP MCP servers stay local drafts");
+    expect(caveat).toContain("Disabling previously registered MCP servers");
+    expect(caveat).toContain("Credential references and tool lists stay local");
   });
 
   it("fails closed when the daemon does not confirm the add or is unreachable", async () => {

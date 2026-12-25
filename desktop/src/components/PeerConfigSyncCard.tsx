@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CollapsibleCard } from "../CollapsibleCard";
+import { useViewActive } from "../KeepAlive";
 import {
   changePeerConfigSync,
   fetchPeerConfigSync,
@@ -95,12 +96,15 @@ export function PeerConfigSyncCard({
   const [data, setData] = useState<PeerConfigSync | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const active = useViewActive();
   // A read that started before a change, or after unmount, must not replace newer state.
   const version = useRef(0);
   const busy = useRef(false);
+  const refreshInFlight = useRef(false);
 
   const refresh = useCallback(async () => {
-    if (busy.current) return;
+    if (busy.current || refreshInFlight.current) return;
+    refreshInFlight.current = true;
     const current = ++version.current;
     try {
       const next = await load();
@@ -111,21 +115,49 @@ export function PeerConfigSyncCard({
       if (current !== version.current) return;
       setData(null);
       setError("Config sync status is unavailable.");
+    } finally {
+      refreshInFlight.current = false;
     }
   }, [load]);
 
-  // eslint-disable-next-line no-restricted-syntax -- polls the daemon while the card is open
+  // eslint-disable-next-line no-restricted-syntax -- polls the daemon while the card is open and active
   useEffect(() => {
-    if (minimized) return;
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh();
-    }, REFRESH_MS);
+    if (minimized || !active) return;
+    let disposed = false;
+    let timer: number | undefined;
+
+    const scheduleNext = () => {
+      if (disposed || document.hidden) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void poll();
+      }, REFRESH_MS);
+    };
+
+    const poll = async () => {
+      if (disposed || document.hidden) return;
+      await refresh();
+      scheduleNext();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      } else {
+        void poll();
+      }
+    };
+
+    if (!document.hidden) void poll();
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      window.clearInterval(timer);
+      disposed = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       version.current += 1;
     };
-  }, [minimized, refresh]);
+  }, [active, minimized, refresh]);
 
   const change = async (payload: PeerConfigSyncAction) => {
     if (busy.current) return;
