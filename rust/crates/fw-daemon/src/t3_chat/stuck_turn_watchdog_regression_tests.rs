@@ -629,3 +629,98 @@ fn mid_pass_estop_stops_remaining_candidates() {
     assert_eq!(sent.len(), 1, "mid-pass ESTOP must stop processing remaining candidates");
     assert_eq!(report.restarted + report.steered, 1);
 }
+
+fn bind_claude_thread(fix: &Fixture) {
+    let claude_payload =
+        "{\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\"}}";
+    fix.db()
+        .execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ?1 WHERE thread_id = ?2",
+            rusqlite::params![claude_payload, THREAD_ID],
+        )
+        .unwrap();
+    fix.db()
+        .execute(
+            "UPDATE orchestration_v2_projection_runs
+             SET provider = 'claudeAgent', provider_instance_id = 'claudeAgent'
+             WHERE thread_id = ?1",
+            [THREAD_ID],
+        )
+        .unwrap();
+}
+
+#[test]
+fn claude_excluded_profile_with_missing_or_stale_bookmark_blocks_steer() {
+    let fix = Fixture::new("ml-excluded-steer-block");
+    let now_secs = BASE_NOW_SECS;
+    setup_stuck_pair(&fix, now_secs, 40 * 60);
+    bind_claude_thread(&fix);
+    fix.threads
+        .lock()
+        .unwrap()
+        .reconcile_takeover(THREAD_ID, None, true)
+        .unwrap();
+
+    // Missing bookmark would normally steer; profile exclusion must fail closed.
+    let missing_report = run_pass_with(
+        &fix.live,
+        &fix.threads,
+        WatchdogConfig::default(),
+        now_secs * MS_PER_SEC,
+        |_, _, _, _| panic!("Claude-bound ml_claude_excluded thread must not steer on missing bookmark"),
+    );
+    assert_eq!(missing_report.scanned, 1);
+    assert_eq!(missing_report.skipped, 1);
+    assert_eq!(missing_report.steered, 0);
+
+    // Stale bookmark would also normally steer; profile exclusion must still fail closed.
+    fix.save_bookmark("Old clean summary", now_secs - 60 * 60);
+    let stale_report = run_pass_with(
+        &fix.live,
+        &fix.threads,
+        WatchdogConfig::default(),
+        now_secs * MS_PER_SEC,
+        |_, _, _, _| panic!("Claude-bound ml_claude_excluded thread must not steer on stale bookmark"),
+    );
+    assert_eq!(stale_report.scanned, 1);
+    assert_eq!(stale_report.skipped, 1);
+    assert_eq!(stale_report.steered, 0);
+}
+
+#[test]
+fn concurrent_ml_claude_excluded_flip_before_recheck_blocks_clean_restart() {
+    let fix = Fixture::new("ml-flip-recheck-clean");
+    let now_secs = BASE_NOW_SECS;
+    setup_stuck_pair(&fix, now_secs, 40 * 60);
+    bind_claude_thread(&fix);
+    fix.save_bookmark("Clean routine checkpoint summary", now_secs - 120);
+
+    let report = run_pass_with(
+        &fix.live,
+        &fix.threads,
+        WatchdogConfig::default(),
+        now_secs * MS_PER_SEC,
+        |_, _, plan, recheck| {
+            assert_eq!(plan.action, EscalationAction::RestartFresh);
+            assert!(!plan.ml_tainted);
+            assert!(recheck(false), "clean bookmark should pass recheck before exclusion flip");
+            fix.threads
+                .lock()
+                .unwrap()
+                .reconcile_takeover(THREAD_ID, None, true)
+                .unwrap();
+            assert!(
+                !recheck(false),
+                "concurrent ml_claude_excluded flip must fail recheck(false)"
+            );
+            assert!(
+                !recheck(true),
+                "concurrent ml_claude_excluded flip must fail recheck(true)"
+            );
+            Err(DeliveryError::NotSendable)
+        },
+    );
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.restarted, 0);
+    assert_eq!(report.failed, 1);
+}

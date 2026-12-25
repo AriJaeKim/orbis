@@ -337,15 +337,15 @@ pub(crate) fn decide_escalation(
     if idle_secs < config.stuck_turn_idle_secs {
         return EscalationDecision::Skip(SkipReason::RecentActivity);
     }
+    if !ml_target_allowed {
+        return EscalationDecision::Skip(SkipReason::MlIsolationBlocked);
+    }
     match bookmark {
         BookmarkStatus::Fresh {
             sha256,
             prompt_context,
             ml_tainted,
         } => {
-            if *ml_tainted && !ml_target_allowed {
-                return EscalationDecision::Skip(SkipReason::MlIsolationBlocked);
-            }
             let checkpoint_id = candidate
                 .queued_checkpoint_id
                 .clone()
@@ -484,7 +484,12 @@ where
             now_ms,
             config,
         );
-        let ml_target_allowed = if matches!(bookmark, BookmarkStatus::Fresh { ml_tainted: true, .. })
+        let profile_ml_excluded = crate::wake_inbox::delivery_adapter::profile_excluded(
+            threads,
+            &format!("t3:{}", candidate.thread_id),
+        );
+        let ml_target_allowed = if (matches!(bookmark, BookmarkStatus::Fresh { ml_tainted: true, .. })
+            || profile_ml_excluded)
             && ml_isolation
         {
             thread_binding(userdata, &candidate.thread_id, DeliveryMode::Auto).is_some()
@@ -551,19 +556,24 @@ where
                 return false;
             }
             drop(db);
-            if ml_tainted_restart {
-                if crate::toggles::ml_isolation_enabled(daemon_dir)
-                    && thread_binding(userdata, &thread_id, DeliveryMode::Auto).is_none()
-                {
-                    return false;
-                }
-                if persist
-                    && !threads
-                        .lock()
-                        .is_ok_and(|s| s.reconcile_takeover(&thread_id, None, true).is_ok())
-                {
-                    return false;
-                }
+            let restricted = ml_tainted_restart
+                || crate::wake_inbox::delivery_adapter::profile_excluded(
+                    threads,
+                    &format!("t3:{thread_id}"),
+                );
+            if restricted
+                && crate::toggles::ml_isolation_enabled(daemon_dir)
+                && thread_binding(userdata, &thread_id, DeliveryMode::Auto).is_none()
+            {
+                return false;
+            }
+            if ml_tainted_restart
+                && persist
+                && !threads
+                    .lock()
+                    .is_ok_and(|s| s.reconcile_takeover(&thread_id, None, true).is_ok())
+            {
+                return false;
             }
             true
         };
