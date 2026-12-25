@@ -64,6 +64,72 @@ pub(super) fn send_fixture(
     sent
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WatchdogMode {
+    RestartFresh,
+    Steer,
+}
+
+pub(super) fn send_watchdog(
+    dir: &Path,
+    port: u16,
+    thread: &str,
+    message: &str,
+    mode: WatchdogMode,
+    request_id: &str,
+    recheck: Option<&dyn Fn(bool) -> bool>,
+) -> Result<Value, Failure> {
+    send_watchdog_with(
+        &pool::SHARED,
+        dir,
+        port,
+        thread,
+        message,
+        mode,
+        request_id,
+        recheck,
+        || client::LocalClient::open(dir),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_watchdog_with(
+    pool: &'static pool::Pool,
+    dir: &Path,
+    port: u16,
+    thread: &str,
+    message: &str,
+    mode: WatchdogMode,
+    request_id: &str,
+    recheck: Option<&dyn Fn(bool) -> bool>,
+    open: impl FnOnce() -> Option<client::LocalClient>,
+) -> Result<Value, Failure> {
+    let args = match mode {
+        WatchdogMode::RestartFresh => json!({
+            "threadId": thread,
+            "message": message,
+            "mode": "restart",
+            "freshContext": true,
+            "clientRequestId": request_id,
+        }),
+        WatchdogMode::Steer => json!({
+            "threadId": thread,
+            "message": message,
+            "mode": "steer",
+            "clientRequestId": request_id,
+        }),
+    };
+    let call = pool::Call {
+        port,
+        name: "t3_thread_send",
+        args,
+        recheck,
+        during_estop: false,
+    };
+    let tool = pool.call(dir, call, open)?;
+    watchdog_receipt(&tool, thread, mode).ok_or_else(|| refusal(&tool))
+}
+
 /// Without `recheck` the call must only stop work, because ESTOP then does not refuse it.
 pub(super) fn handoff(
     dir: &Path, port: u16, name: &str, args: Value, recheck: Option<&dyn Fn(bool) -> bool>,
@@ -114,6 +180,28 @@ pub(super) fn cli_receipt(bytes: &[u8], thread: &str, waiting: bool) -> Option<V
 }
 
 fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
+    parse_send_receipt(tool, thread, |delivery| {
+        matches!(
+            (mode, delivery),
+            // T3 may queue or start a requested steer. The message was accepted, so report
+            // what happened. A queue request must never be reported as a steer.
+            (DeliveryMode::Steer | DeliveryMode::Auto, "steered") | (_, "queued" | "started")
+        )
+    })
+}
+
+fn watchdog_receipt(tool: &Value, thread: &str, mode: WatchdogMode) -> Option<Value> {
+    parse_send_receipt(tool, thread, |delivery| match mode {
+        WatchdogMode::RestartFresh => matches!(delivery, "restarted" | "started" | "queued"),
+        WatchdogMode::Steer => matches!(delivery, "steered" | "queued" | "started"),
+    })
+}
+
+fn parse_send_receipt(
+    tool: &Value,
+    thread: &str,
+    delivery_allowed: impl FnOnce(&str) -> bool,
+) -> Option<Value> {
     if tool.get("isError").is_some_and(|e| e != false) {
         return None;
     }
@@ -134,11 +222,8 @@ fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
         return None;
     }
     let delivery = data["delivery"].as_str()?;
-    match (mode, delivery) {
-        // T3 may queue or start a requested steer. The message was accepted, so report
-        // what happened. A queue request must never be reported as a steer.
-        (DeliveryMode::Steer | DeliveryMode::Auto, "steered") | (_, "queued" | "started") => {}
-        _ => return None,
+    if !delivery_allowed(delivery) {
+        return None;
     }
     let status = data["status"].as_str()?;
     if !matches!(

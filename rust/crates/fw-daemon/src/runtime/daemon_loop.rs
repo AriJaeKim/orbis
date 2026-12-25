@@ -649,6 +649,7 @@ where
     let mut next_refill = next;
     let mut next_cancel_poll = Instant::now();
     let db_maintenance = crate::db_maintenance::DbMaintenanceTicker::new(dir.to_path_buf());
+    let stuck_turn_watchdog = crate::t3_chat::StuckTurnWatchdog::from_env();
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
     let mut restarting = false;
@@ -773,11 +774,12 @@ where
             }
             if let Some(svc) = sessions.as_ref() {
                 x_watcher.spawn_tick_if_due(&svc.wake_inbox(), permit.clone());
+                if let Some(live) = &mailbox_live {
+                    stuck_turn_watchdog.spawn_tick_if_due(live, svc.thread_store(), permit.clone());
+                }
                 if let Some(server) = &http {
                     let snap = Snapshot { status: &status, providers: &options.providers };
-                    let dir = Some(x_watcher.fw_dir());
-                    let now = Utc::now();
-                    server.tick_account_watch_drain(&account_watch_drainer, &snap, svc, dir, now);
+                    server.tick_account_watch_drain(&account_watch_drainer, &snap, svc, Some(x_watcher.fw_dir()), Utc::now());
                 }
             }
         }

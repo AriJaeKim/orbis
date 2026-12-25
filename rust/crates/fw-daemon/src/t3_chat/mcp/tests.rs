@@ -266,3 +266,106 @@ fn lost_reply_or_wrong_mode_never_retries_the_send() {
         Err(Failure::Unconfirmed)
     );
 }
+
+#[test]
+fn watchdog_send_encodes_restart_fresh_context_and_steer_payloads() {
+    for (mode, expected_args, delivery) in [
+        (
+            WatchdogMode::RestartFresh,
+            json!({
+                "threadId": THREAD,
+                "message": "watchdog restart",
+                "mode": "restart",
+                "freshContext": true,
+                "clientRequestId": "fw-watchdog-restart-abc123",
+            }),
+            "restarted",
+        ),
+        (
+            WatchdogMode::Steer,
+            json!({
+                "threadId": THREAD,
+                "message": "watchdog steer",
+                "mode": "steer",
+                "clientRequestId": "fw-watchdog-steer-abc123",
+            }),
+            "steered",
+        ),
+    ] {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let expected = expected_args.clone();
+        let handler = thread::spawn(move || {
+            {
+                let mut s = accept(&server);
+                let _ = read(&s, "POST", false).unwrap();
+                let body = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":PROTOCOL}})
+                    .to_string();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nMCP-SESSION-ID: example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            {
+                let mut s = accept(&server);
+                let _ = read(&s, "POST", true).unwrap();
+                write!(s, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+            {
+                let mut s = accept(&server);
+                let call = read(&s, "POST", true).unwrap();
+                assert_eq!(
+                    call,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "t3_thread_send",
+                            "arguments": expected,
+                        }
+                    })
+                );
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": {"structuredContent": fixture(delivery)}
+                });
+                let body = format!("event: message\ndata: {reply}\n\n");
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+            }
+            let mut s = accept(&server);
+            assert_eq!(read(&s, "DELETE", true), None);
+            write!(s, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let dir = runtime(port);
+        let pool: &'static pool::Pool = Box::leak(Box::new(pool::Pool::new()));
+        let msg = expected_args["message"].as_str().unwrap();
+        let req_id = expected_args["clientRequestId"].as_str().unwrap();
+        let sent = send_watchdog_with(
+            pool,
+            dir.path(),
+            port,
+            THREAD,
+            msg,
+            mode,
+            req_id,
+            None,
+            || Some(client::LocalClient::fixture("fixture-only")),
+        )
+        .unwrap();
+        pool.close();
+        handler.join().unwrap();
+        assert_eq!(sent["delivery"], delivery);
+        assert_eq!(sent["thread_id"], THREAD);
+    }
+}
