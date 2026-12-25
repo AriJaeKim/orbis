@@ -7,7 +7,14 @@
 
 //! Dangerous-code rules for the write security scan.
 use crate::guards::{Checked, Failure};
+use fw_core::privacy_bloom::{
+    KeyedBloomFilter, PrivacyFilterKey, DEFAULT_FIXTURE_REL_PATH, DEFAULT_KEY_REL_PATH,
+    ENV_PRIVACY_BLOOM_FILE, ENV_PRIVACY_FILTER_KEY, ENV_PRIVACY_FILTER_KEY_FILE,
+    ENV_PRIVACY_REQUIRE_BLOOM,
+};
 use regex::Regex;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 /// Longest argument list or line tail read after a match when a rule depends on its arguments.
 const MAX_CALL_BYTES: usize = 2048;
@@ -391,3 +398,147 @@ pub const RULES: [Rule; RULE_COUNT] = [
         ],
     },
 ];
+
+/// Rule identifier and non-leaking advice for keyed-MAC Bloom privacy checks.
+///
+/// Kept separate from `RULES` (`RULE_COUNT = 24`) so the 24 static SAST rules exposed by
+/// `/v1/hooks/write-scan` remain stable while providing keyed-Bloom pre-write DLP scanning
+/// inside `write_security_scan/rules.rs` (ready for `write_security_scan.rs::scan()` hookup).
+#[allow(dead_code)]
+pub const PRIVACY_BLOOM_RULE_ID: &str = "keyed_privacy_bloom";
+#[allow(dead_code)]
+pub const PRIVACY_BLOOM_ADVICE: &str =
+    "Text matches a keyed local privacy filter entry. Remove private identifiers before writing.";
+
+const MAX_FIXTURE_ANCESTOR_HOPS: usize = 8;
+
+#[allow(dead_code)]
+pub(super) fn privacy_bloom_lines_with_filter(
+    path: &str,
+    text: &str,
+    bloom: &KeyedBloomFilter,
+    key: &PrivacyFilterKey,
+) -> Vec<usize> {
+    bloom.matching_lines(key, text, Some(path))
+}
+
+#[allow(dead_code)]
+pub(super) fn scan_write_tool_privacy_bloom(
+    tool: &str,
+    input: &Value,
+    bloom: &KeyedBloomFilter,
+    key: &PrivacyFilterKey,
+) -> Checked<Vec<(String, Vec<usize>)>> {
+    match super::content::extract(tool, input) {
+        super::content::Extracted::NotAWrite => Ok(Vec::new()),
+        super::content::Extracted::Unknown => Err(Failure::Invalid),
+        super::content::Extracted::Targets(targets) => {
+            let mut hits = Vec::new();
+            for target in targets {
+                let lines = privacy_bloom_lines_with_filter(&target.path, &target.text, bloom, key);
+                if !lines.is_empty() {
+                    hits.push((target.path, lines));
+                }
+            }
+            Ok(hits)
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn resolve_bloom_fixture_path(
+    cwd: Option<&str>,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_get(ENV_PRIVACY_BLOOM_FILE) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let mut cursor = cwd.map(Path::new);
+    for _ in 0..=MAX_FIXTURE_ANCESTOR_HOPS {
+        let Some(dir) = cursor else {
+            break;
+        };
+        let candidate = dir.join(DEFAULT_FIXTURE_REL_PATH);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn load_key_with_env(
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<PrivacyFilterKey>, Failure> {
+    if let Some(raw) = env_get(ENV_PRIVACY_FILTER_KEY) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PrivacyFilterKey::parse(trimmed)
+                .map(Some)
+                .map_err(|_| Failure::Invalid);
+        }
+    }
+    if let Some(path_str) = env_get(ENV_PRIVACY_FILTER_KEY_FILE) {
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            return PrivacyFilterKey::from_file(Path::new(trimmed))
+                .map(Some)
+                .map_err(|_| Failure::Invalid);
+        }
+    }
+    if let Some(home) = env_get("HOME").or_else(|| env_get("USERPROFILE")) {
+        let default_path = PathBuf::from(home).join(DEFAULT_KEY_REL_PATH);
+        if default_path.is_file() {
+            return PrivacyFilterKey::from_file(&default_path)
+                .map(Some)
+                .map_err(|_| Failure::Invalid);
+        }
+    }
+    Ok(None)
+}
+
+/// Scan a write target against the configured keyed-MAC Bloom fixture using an injected
+/// environment lookup (fail-closed when `FW_PRIVACY_REQUIRE_BLOOM` is enabled).
+#[allow(dead_code)]
+pub(super) fn scan_target_privacy_bloom_with_env(
+    path: &str,
+    text: &str,
+    cwd: Option<&str>,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> Checked<Vec<usize>> {
+    let required = env_get(ENV_PRIVACY_REQUIRE_BLOOM).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    let key = load_key_with_env(env_get)?;
+    let fixture = resolve_bloom_fixture_path(cwd, env_get);
+    let Some(key) = key else {
+        if required {
+            return Err(Failure::Invalid);
+        }
+        return Ok(Vec::new());
+    };
+    let Some(fixture_path) = fixture else {
+        if required {
+            return Err(Failure::Invalid);
+        }
+        return Ok(Vec::new());
+    };
+    let bloom = KeyedBloomFilter::from_file(&fixture_path).map_err(|_| Failure::Invalid)?;
+    Ok(privacy_bloom_lines_with_filter(path, text, &bloom, &key))
+}
+
+#[allow(dead_code)]
+pub(super) fn scan_target_privacy_bloom(
+    path: &str,
+    text: &str,
+    cwd: Option<&str>,
+) -> Checked<Vec<usize>> {
+    scan_target_privacy_bloom_with_env(path, text, cwd, &|k| std::env::var(k).ok())
+}

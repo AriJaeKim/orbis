@@ -8,6 +8,7 @@ pub use fw_contract::thread_profile::{
     ThreadBindings, ThreadOverrides, ThreadProfilePatch, TokenSource,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io,
     path::{Component, Path, PathBuf},
@@ -167,6 +168,48 @@ pub fn effective_policy(
     }
 }
 
+// Lowercase ASCII SHA-256 digests of blocked private path components so runtime
+// blocking is preserved without keeping plaintext folder names in OSS source.
+const BLOCKED_COMPONENT_SHA256: [[u8; 32]; 4] = [
+    [
+        0xbe, 0x06, 0x06, 0xd0, 0x50, 0x71, 0x8e, 0x22, 0xda, 0x60, 0x0d, 0x5e, 0xbd, 0x66,
+        0x7f, 0x76, 0x3d, 0xfa, 0xda, 0x02, 0xdb, 0x28, 0x7c, 0xd2, 0x63, 0xea, 0x2c, 0x87,
+        0xee, 0x94, 0xfd, 0x89,
+    ],
+    [
+        0x17, 0xd2, 0x20, 0x7f, 0x77, 0xce, 0x8b, 0x88, 0x24, 0xce, 0xff, 0xe5, 0x68, 0xe3,
+        0x49, 0x48, 0xd6, 0xfc, 0xc0, 0xf0, 0x8d, 0xcc, 0x73, 0xa7, 0x9b, 0x29, 0xa4, 0x08,
+        0x28, 0xad, 0xbf, 0xdd,
+    ],
+    [
+        0xf0, 0xe4, 0xc2, 0xf7, 0x6c, 0x58, 0x91, 0x6e, 0xc2, 0x58, 0xf2, 0x46, 0x85, 0x1b,
+        0xea, 0x09, 0x1d, 0x14, 0xd4, 0x24, 0x7a, 0x2f, 0xc3, 0xe1, 0x86, 0x94, 0x46, 0x1b,
+        0x18, 0x16, 0xe1, 0x3b,
+    ],
+    [
+        0xd9, 0x29, 0x8a, 0x10, 0xd1, 0xb0, 0x73, 0x58, 0x37, 0xdc, 0x4b, 0xd8, 0x5d, 0xac,
+        0x64, 0x1b, 0x0f, 0x3c, 0xef, 0x27, 0xa4, 0x7e, 0x5d, 0x53, 0xa5, 0x4f, 0x2f, 0x3f,
+        0x5b, 0x2f, 0xcf, 0xfa,
+    ],
+];
+
+fn is_blocked_path_component(name: &str) -> bool {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64];
+    let bytes = name.as_bytes();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let chunk_len = (bytes.len() - offset).min(buf.len());
+        for i in 0..chunk_len {
+            buf[i] = bytes[offset + i].to_ascii_lowercase();
+        }
+        hasher.update(&buf[..chunk_len]);
+        offset += chunk_len;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    BLOCKED_COMPONENT_SHA256.contains(&digest)
+}
+
 // Check the full spelling before any filesystem probe. Reject device namespaces,
 // alternate streams, DOS short-name aliases and ambiguous trailing separators.
 pub(super) fn validate_local_path(raw: &str) -> Result<(), &'static str> {
@@ -188,9 +231,7 @@ pub(super) fn validate_local_path(raw: &str) -> Result<(), &'static str> {
                 let base = name.split('.').next().unwrap_or_default().trim_end();
                 if name.ends_with([' ', '.'])
                     || name.contains([':', '~'])
-                    || ["ariex", "heavyplaytoys", "asdf", "other"]
-                        .iter()
-                        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+                    || is_blocked_path_component(name)
                     || super::model::WINDOWS_RESERVED_NAMES
                         .iter()
                         .any(|reserved| base.eq_ignore_ascii_case(reserved))

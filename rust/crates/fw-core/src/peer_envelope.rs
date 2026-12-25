@@ -379,15 +379,15 @@ mod tests {
         };
         let env = PeerEnvelope::sign(
             req,
-            "ariels-pc",
-            "desktop-5pr6m9a",
+            "peer-alpha",
+            "peer-beta",
             &key_id,
             1_760_000_000,
             [0x42; NONCE_BYTES],
             &sk,
         )
         .expect("sign envelope");
-        assert_eq!(env.verify(req, "desktop-5pr6m9a", &pk), Ok(()));
+        assert_eq!(env.verify(req, "peer-beta", &pk), Ok(()));
     }
 
     #[test]
@@ -401,8 +401,8 @@ mod tests {
         };
         let env = PeerEnvelope::sign(
             req,
-            "ariels-pc",
-            "desktop-5pr6m9a",
+            "peer-alpha",
+            "peer-beta",
             &key_id,
             1_760_000_000,
             [0x11; NONCE_BYTES],
@@ -417,7 +417,7 @@ mod tests {
             raw_body: br#"{"a":1,"b":2}"#,
         };
         assert_eq!(
-            env.verify(compact, "desktop-5pr6m9a", &pk),
+            env.verify(compact, "peer-beta", &pk),
             Err(PeerEnvelopeError::BodyHashMismatch)
         );
 
@@ -425,7 +425,7 @@ mod tests {
         let mut tampered = env.clone();
         tampered.body_sha256 = sha256_raw(compact.raw_body);
         assert_eq!(
-            tampered.verify(compact, "desktop-5pr6m9a", &pk),
+            tampered.verify(compact, "peer-beta", &pk),
             Err(PeerEnvelopeError::BadSignature)
         );
     }
@@ -440,8 +440,8 @@ mod tests {
         };
         let env = PeerEnvelope::sign(
             req,
-            "ariels-pc",
-            "desktop-5pr6m9a",
+            "peer-alpha",
+            "peer-beta",
             &key_id,
             1_760_000_000,
             [0x22; NONCE_BYTES],
@@ -460,7 +460,7 @@ mod tests {
                     path: "/v1/peers",
                     raw_body: b"payload",
                 },
-                "desktop-5pr6m9a",
+                "peer-beta",
                 &pk
             ),
             Err(PeerEnvelopeError::WrongPath)
@@ -472,7 +472,7 @@ mod tests {
                     path: "/v1/delegates",
                     raw_body: b"payload",
                 },
-                "desktop-5pr6m9a",
+                "peer-beta",
                 &pk
             ),
             Err(PeerEnvelopeError::WrongMethod)
@@ -481,14 +481,14 @@ mod tests {
         let mut bad_sig = env.clone();
         bad_sig.signature[0] ^= 0x01;
         assert_eq!(
-            bad_sig.verify(req, "desktop-5pr6m9a", &pk),
+            bad_sig.verify(req, "peer-beta", &pk),
             Err(PeerEnvelopeError::BadSignature)
         );
 
         let mut bad_ts = env.clone();
         bad_ts.timestamp_secs += 1;
         assert_eq!(
-            bad_ts.verify(req, "desktop-5pr6m9a", &pk),
+            bad_ts.verify(req, "peer-beta", &pk),
             Err(PeerEnvelopeError::BadSignature)
         );
     }
@@ -511,8 +511,8 @@ mod tests {
         assert_eq!(
             PeerEnvelope::sign(
                 req,
-                "ariels-pc",
-                "ariels-pc",
+                "peer-alpha",
+                "peer-alpha",
                 &key_id,
                 1_760_000_000,
                 [0x33; NONCE_BYTES],

@@ -693,11 +693,11 @@ fn peer_identity_get_peers_view_is_public_only_and_handles_absent_and_present() 
     assert!(!dir.join("peer_identity").join("host_key.json").exists());
 
     // After creating a host key, the cached public view updates immediately and never leaks seeds.
-    let created = crate::peer_identity::keys::HostKeyStore::load_or_create(&dir, "ariels-pc", 1_760_000_000)
+    let created = crate::peer_identity::keys::HostKeyStore::load_or_create(&dir, "host-a", 1_760_000_000)
         .expect("create host key");
     let present = crate::peer_identity::keys::HostKeyStore::load_public_view_cached(&dir)
         .expect("cached view present");
-    assert_eq!(present.peer_id, "ariels-pc");
+    assert_eq!(present.peer_id, "host-a");
     assert_eq!(present.active_key_id, created.key_id());
     let payload = json!({"schema_version": SCHEMA_VERSION, "peer_identity": present}).to_string();
     assert!(payload.contains(&present.public_key_hex));

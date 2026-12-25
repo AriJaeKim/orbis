@@ -35,6 +35,7 @@ pub mod pacing_concurrency;
 #[cfg(feature = "signing")]
 pub mod peer_envelope;
 pub mod policy_eval;
+pub mod privacy_bloom;
 pub mod project_config;
 pub mod project_trust;
 pub mod prompt_compiler;

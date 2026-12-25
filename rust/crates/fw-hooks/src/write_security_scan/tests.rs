@@ -267,3 +267,122 @@ fn a_waiver_covers_one_rule_path_line_and_text() {
     cfg.waivers = Waivers { entries: Vec::new(), unavailable: true };
     assert!(context(&write("a.py", "eval(x)", &cfg)).contains("waivers could not be read"));
 }
+
+#[test]
+fn privacy_bloom_write_scan_catches_synthetic_pii_and_enforces_require_mode() {
+    use fw_core::privacy_bloom::{
+        KeyedBloomFilter, PrivacyFilterKey, ENV_PRIVACY_BLOOM_FILE, ENV_PRIVACY_FILTER_KEY,
+        ENV_PRIVACY_REQUIRE_BLOOM, KEY_BYTES,
+    };
+    use std::collections::HashMap;
+
+    let key = PrivacyFilterKey::from_bytes([0x42; KEY_BYTES]);
+    let wrong_key = PrivacyFilterKey::from_bytes([0x99; KEY_BYTES]);
+    let mut bloom = KeyedBloomFilter::with_defaults();
+    for tok in [
+        "synth_user_91",
+        "DESKTOP-9X4K2M1",
+        "PrivateVaultDir",
+        "jane.synth@corp-priv.example",
+    ] {
+        bloom.insert_token(&key, tok).unwrap();
+    }
+    bloom
+        .insert_allowlist(&key, "docs/allowed.md", "PrivateVaultDir")
+        .unwrap();
+
+    // Write, Edit, and apply_patch payloads all catch private tokens with exact 1-based lines.
+    let write_hits = rules::scan_write_tool_privacy_bloom(
+        "Write",
+        &json!({
+            "file_path": "src/config.rs",
+            "content": concat!("let ok = 1;\nlet host = \"DESKTOP-9X4K2M1\";\nlet path = \"/home/", "synth_user_91", "/app\";")
+        }),
+        &bloom,
+        &key,
+    )
+    .unwrap();
+    assert_eq!(write_hits, vec![("src/config.rs".to_owned(), vec![2, 3])]);
+
+    let patch_hits = rules::scan_write_tool_privacy_bloom(
+        "apply_patch",
+        &json!({
+            "command": "*** Begin Patch\n*** Add File: src/mail.rs\n+let x = 1;\n+let m = \"jane.synth@corp-priv.example\";\n*** End Patch"
+        }),
+        &bloom,
+        &key,
+    )
+    .unwrap();
+    assert_eq!(patch_hits, vec![("src/mail.rs".to_owned(), vec![2])]);
+
+    // Allowlisted (path, token) is suppressed; other paths still trigger.
+    assert!(rules::privacy_bloom_lines_with_filter(
+        "docs/allowed.md",
+        "folder = PrivateVaultDir",
+        &bloom,
+        &key,
+    )
+    .is_empty());
+    assert_eq!(
+        rules::privacy_bloom_lines_with_filter(
+            "docs/other.md",
+            "folder = PrivateVaultDir",
+            &bloom,
+            &key,
+        ),
+        vec![1]
+    );
+    assert!(rules::privacy_bloom_lines_with_filter(
+        "docs/other.md",
+        "folder = PrivateVaultDir",
+        &bloom,
+        &wrong_key,
+    )
+    .is_empty());
+
+    // Env-driven scan: writes fixture to temp file, checks active, skip-no-key, and require fail-closed.
+    let tmp = std::env::temp_dir().join(format!(
+        "orbis-hooks-bloom-test-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, bloom.to_json_bytes().unwrap()).unwrap();
+    let key_hex = "42".repeat(KEY_BYTES);
+    let mut env_active = HashMap::new();
+    env_active.insert(ENV_PRIVACY_FILTER_KEY.to_owned(), key_hex);
+    env_active.insert(
+        ENV_PRIVACY_BLOOM_FILE.to_owned(),
+        tmp.to_string_lossy().into_owned(),
+    );
+    let hits = rules::scan_target_privacy_bloom_with_env(
+        "src/app.rs",
+        "ok\nDESKTOP-9X4K2M1\nok",
+        None,
+        &|k| env_active.get(k).cloned(),
+    )
+    .unwrap();
+    assert_eq!(hits, vec![2]);
+
+    // Without key and without require flag: skips cleanly.
+    let env_empty: HashMap<String, String> = HashMap::new();
+    let skipped = rules::scan_target_privacy_bloom_with_env(
+        "src/app.rs",
+        "DESKTOP-9X4K2M1",
+        None,
+        &|k| env_empty.get(k).cloned(),
+    )
+    .unwrap();
+    assert!(skipped.is_empty());
+
+    // With FW_PRIVACY_REQUIRE_BLOOM=1 and missing key: fails closed.
+    let mut env_require = HashMap::new();
+    env_require.insert(ENV_PRIVACY_REQUIRE_BLOOM.to_owned(), "1".to_owned());
+    assert!(rules::scan_target_privacy_bloom_with_env(
+        "src/app.rs",
+        "ok",
+        None,
+        &|k| env_require.get(k).cloned(),
+    )
+    .is_err());
+
+    let _ = std::fs::remove_file(&tmp);
+}
