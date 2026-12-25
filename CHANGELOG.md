@@ -2,7 +2,7 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-25
 
 - **Android loads packed dashboard files:** The APK contains the dashboard page, scripts and styles. On each page load the app runs `HEAD /`, which keeps the session cookie current, and reads `GET /assets/manifest.json` from the saved server. It loads a packed file only when the server reports the same content hash. Everything else, including files changed by an upgrade or overlay, comes from the server.
 - **Custom providers in the web chat:** Prompts to a saved custom provider, such as Unsloth, or to a Core that uses one, now carry the private daemon bearer connected in Settings, so the daemon uses that provider. If no bearer is connected, Orbis does not send the prompt and says how to connect one.
@@ -32,6 +32,16 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 - **Task claims across computers:** One Main computer grants a timed lease for each backlog task, so two computers cannot start the same task. Agents claim, renew, release and complete tasks through HTTP, MCP (`backlog_claim` and four related tools) or `fleet-watch backlog`. A computer that cannot reach Main gets no lease. Linked computers must choose Main first (`fleet-watch backlog main`).
 - **Slice splitting:** `POST /v1/backlog/split-slice` and `fleet-watch backlog split-slice` divide a slice into child tasks with optional file scopes. Tasks with overlapping file scopes in one project are not leased together. Repeating the split of a parent with unfinished children is refused.
 - **Claims in the Backlog views:** Web and Desktop show the computer and remaining lease time, with a **Force Release** button.
+
+- **Global emergency stop:** Adds `/v1/estop` and Web emergency-stop controls (Desktop reports when a steer is refused) so new prompts, steers, scheduled runs, and dispatch are blocked and idle warm processes are retired until cleared; already-running turns finish unless stopped separately.
+- **Saved reasoning effort per thread:** Thread settings now persist reasoning effort per thread across sessions.
+- **Web XSS escaping fixes:** Escapes untrusted dynamic strings rendered into dashboard HTML views.
+- **Custom provider API key prefix enforcement:** Custom provider upserts and secret lookups require `ORBIS_CUSTOM_PROVIDER_KEY_*` or `FW_CUSTOM_KEY_*` environment variable prefixes across the daemon and Desktop so ambient system or built-in provider credentials cannot be probed or forwarded. Legacy entries remain listable and deletable with `api_key_status: missing`; to restore them, rename the environment variable to use one of those prefixes and re-save the provider.
+- **T3 fresh-context watchdog and schedule admission hardening:** Adds a watchdog for T3 threads with a queued fresh-context restore (default: after the turn has run 15 minutes and been idle for 5 minutes), aligns scheduled admission with saved pacing holds, burn overrides, and pre-reset burn windows (failing closed on unreadable pacing state for non-lead runs), lets non-lead scheduled workers fail over across healthy providers when only a lead preference is set, and fixes `PATCH /v1/projects` workspace validation for existing canonical paths.
+- **Live status policy enforcement and TLS socket options:** Enforces file and RAG disclosure policies on `GET /v1/live` with immediate cache invalidation on policy changes, filters peer local model lists by fleet sharing settings, and routes write timeout, nonblocking, nodelay, and read deadlines to active native TLS sockets.
+- **Android and mobile security hardening:** In-app Android APK updates now require an `https://` server URL (`http://` over an active VPN is no longer accepted). Also tightens Android WebView/session handling, moves mobile secrets to device-only keychain storage (with v1-to-v2 key migration), disables Android backup, and replaces iOS arbitrary network loads with local networking only.
+- **T3 chat, core, and release workflow hardening:** Fixes T3 chat cache/thread handling, provider ML calibration isolation, and `release.yml` `!cancelled()` job guards.
+- **Documentation, catalog, and receipt retention parity:** Syncs README counts, `docs/FEATURE_CATALOG.md`, `docs/ARCHITECTURE_MAP.md`, and `tools/storage_retention.py` receipt retention bounds with live daemon stores.
 
 ## [0.5.1] - 2026-12-22
 
