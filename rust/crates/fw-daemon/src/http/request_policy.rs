@@ -16,6 +16,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HooksRepair
             | Resource::EfficiencyApply | Resource::EfficiencyRollback => "POST",
         Resource::Peers => "GET, POST",
+        Resource::PeerIdentity => "GET",
+        Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => "POST",
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -244,6 +246,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::UiTheme => crate::ui_theme::MAX_BODY_BYTES,
         Resource::TracePolicy => trace_history_routes::MAX_POLICY_BODY_BYTES,
         Resource::Peers => MAX_BODY_BYTES,
+        Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => 4096,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,

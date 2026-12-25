@@ -116,6 +116,38 @@ The state is in `config-sync.json` in the daemon state directory. Do not copy it
 computer. `GET /v1/peers` returns the status under `config_sync`. `POST /v1/peers` accepts the
 actions `set_role` and `sync_config`. Peer sessions use `/v1/peers?scope=config_sync`.
 
+## Signed peer requests
+
+Signatures are optional and have no web or desktop screen yet. Use the local API bearer. Peer sessions
+cannot call these routes.
+
+The CLI calls the same routes: `fleet-watch ops peer-identity`, and `peer-host`, `peer-pin`,
+`peer-rotate` or `peer-revoke` with `--body` JSON. For example:
+`fleet-watch ops peer-host --body '{"action":"init","peer_id":"desk.example.ts.net"}'`.
+
+1. On each computer, create a key. `peer_id` must be the private DNS name that the other computer uses
+   to reach it: `POST /v1/peers/identity/host` with `{"action":"init","peer_id":"desk.example.ts.net"}`.
+2. Copy `public_key_hex` from `GET /v1/peers/identity` and pin it on the other computer:
+   `POST /v1/peers/identity/pin` with `{"peer_id":"desk.example.ts.net","public_key_hex":"..."}`.
+   Do this in both directions. Compare the keys over a channel you trust.
+3. Watch `recent_failures` in `GET /v1/peers/identity`. When it stays empty, send
+   `PATCH /v1/toggles` with `{"peer_verify_mode":"require"}` on each computer.
+
+`observe` (default) serves a request that fails the check and records why. `require` refuses it with
+HTTP 403 and an `error.code` such as `peer_signature_missing`, `peer_request_replayed` or
+`peer_key_revoked`. Private keys stay on the computer that made them.
+
+The check covers peer sessions and requests with `x-orbis-peer-*` headers. A peer that uses a
+configured delegation bearer token and sends no signature looks like a local API client and is not
+refused.
+
+To replace a key: `stage` it on its computer, give the new public key to the other computer with
+`POST /v1/peers/identity/rotate`, then `activate`. The old key keeps working for 900 seconds unless
+you set `overlap_secs`. `POST /v1/peers/identity/revoke` removes a key, or the whole computer when
+`key_id` is omitted. A revoked computer cannot be pinned again through the API.
+
+A signed config snapshot still cannot replace a newer revision.
+
 ## Schedule and backlog failover
 
 Link each computer to every other member in both directions. Allow service sharing

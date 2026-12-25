@@ -54,7 +54,9 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::T3Quota | Resource::IntegrationStatus | Resource::T3Read(_) | Resource::ColabPacing
         | Resource::ColabStatus | Resource::ColabStop | Resource::ColabClearLock | Resource::ColabSettings
         | Resource::RegressionSummary | Resource::TokenEconomics | Resource::TelemetryResources
-        | Resource::Peers | Resource::DelegationBalance | Resource::DelegationBalancePolicy
+        | Resource::Peers | Resource::PeerIdentity | Resource::PeerIdentityHost
+        | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
+        | Resource::DelegationBalance | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus | Resource::Doctor | Resource::StandaloneCutover
         | Resource::CoachLessons | Resource::CoachLessonsPropose | Resource::License
         | Resource::LicenseImport | Resource::Toggles | Resource::McpConfigs | Resource::McpServers

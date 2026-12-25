@@ -580,6 +580,9 @@ pub(super) fn respond_preflighted(
     ) {
         return response;
     }
+    if matches!(res, Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke) {
+        return peer_identity_routes::respond(head, toggles, now);
+    }
     if res == Resource::Peers {
         return peers::respond(head, token, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, now);
     }

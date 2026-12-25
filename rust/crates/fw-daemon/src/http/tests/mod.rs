@@ -38,6 +38,7 @@ include!("../desktop_settings_tests.rs");
 include!("../rag_sync_tests.rs");
 include!("../balance_tests.rs");
 include!("../peer_config_sync_tests.rs");
+include!("../peer_verify_tests.rs");
 include!("../route_pipeline_tests.rs");
 include!("../../http_prune_test.rs");
 include!("../../schedule_tests.rs");

@@ -62,6 +62,7 @@ pub(super) fn route_full(
         .web_host
         .and_then(|cfg| cfg.ui_dir.as_ref())
         .is_some();
+    let mut verified = None;
     let mut response = match preflight_head(
         &head,
         token,
@@ -77,6 +78,10 @@ pub(super) fn route_full(
                 && head.body.len() as u64 != n
             {
                 error(400, "malformed_request")
+            } else if let Err(response) =
+                peer_verify::guard(services.toggles, &head, raw).map(|peer| verified = peer)
+            {
+                response
             } else if let Some(response) = res.estop_response(
                 &head,
                 estop_store,
@@ -146,6 +151,7 @@ pub(super) fn route_full(
         Err(r) => preflight::browser_rejection(r, &head, token, web_host_cookie_auth),
     };
     encode_api_json(&head, &mut response);
+    peer_verify::seal_reply(services.toggles, verified.as_ref(), &head, &mut response);
     api_sunset::annotate(&mut response, head.path);
     // HEAD never carries a body, errors included; Content-Length still describes GET.
     if head.method == "HEAD" {

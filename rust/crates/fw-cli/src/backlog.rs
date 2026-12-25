@@ -189,7 +189,7 @@ fn main_of(reply: &Value) -> &Value {
     &toggles["fleet_sharing"]["backlog_main"]
 }
 
-fn refusal(status: u16, reply: Value, as_json: bool) -> CliOutput {
+pub(crate) fn refusal(status: u16, reply: Value, as_json: bool) -> CliOutput {
     let error = &reply["error"];
     let code = error.as_str().or_else(|| error["code"].as_str()).unwrap_or("daemon_http_error");
     if as_json {

@@ -120,6 +120,7 @@ impl LoopbackServer {
                 self.web_host.ui_dir.is_some(),
             ) {
                 Ok(res) => {
+                    if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, &mut stream) { return; }
                     if res == Resource::HarnessPrompt
                         && (self.harness.is_none() || self.token.is_none())
                     {
@@ -226,9 +227,7 @@ impl LoopbackServer {
                     }
                     let need = if method_carries_body(head.method) {
                         head.content_length.map(|n| n as usize)
-                    } else {
-                        None
-                    };
+                    } else { None };
                     (need, head.body_start, head.method == "HEAD")
                 }
                 Err(rejection) => {
@@ -283,6 +282,10 @@ impl LoopbackServer {
                     return;
                 }
             }
+            let verified = match peer_verify::guard(self.toggles.as_ref(), &head, &raw) {
+                Ok(verified) => verified,
+                Err(response) => return write_response(&mut stream, response),
+            };
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -712,9 +715,7 @@ impl LoopbackServer {
                         return;
                     }
                 }
-            } else {
-                None
-            };
+            } else { None };
             let mut response = if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
                 rw_options_response(res, &head, self.rw_options.as_ref(), self.toggles.as_ref())
             } else if matches!(
@@ -786,6 +787,7 @@ impl LoopbackServer {
             };
             drop(removal);
             encode_api_json(&head, &mut response);
+            peer_verify::seal_reply(self.toggles.as_ref(), verified.as_ref(), &head, &mut response);
             if is_head {
                 response.body.clear();
             } else if matches!(head.method, "POST" | "PUT" | "PATCH" | "DELETE")

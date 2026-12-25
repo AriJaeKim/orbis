@@ -107,6 +107,21 @@ def notes(wiring_status):
         "Use POST /v1/peers with `set_role` or `sync_config`. GET /v1/peers reports the revision and sync status. "
         "See [Main and backup configuration](PEER_NODES.md)."
     )
+    signing_status = wiring_status((
+        ("rust/crates/fw-daemon/src/http/route_pipeline.rs", "peer_verify::guard("),
+        ("rust/crates/fw-daemon/src/http/connection.rs", "peer_verify::guard("),
+        ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peer_identity_routes::respond("),
+        ("rust/crates/fw-daemon/src/tailnet_dispatch.rs", "headers::sign("),
+        ("rust/crates/fw-daemon/src/tailnet_dispatch.rs", "config::verify_reply("),
+        ("rust/crates/fw-daemon/src/http/peer_verify.rs", "config::sign_reply("),
+        ("rust/crates/fw-cli/src/ops.rs", '"/v1/peers/identity/pin"'),
+    ))
+    yield (
+        f"**Signed peer requests** \u00b7 {signing_status}. Each computer can hold an Ed25519 key and pin the public keys of "
+        "linked computers. It signs outgoing peer requests and config sync replies. The `peer_verify_mode` toggle is `observe` "
+        "(default, logs failures) or `require` (refuses peer sessions with HTTP 403 and a reason). Set up with "
+        "`fleet-watch ops peer-host`, `peer-pin`, `peer-rotate` and `peer-revoke`. There is no web or desktop screen for it yet. See [Signed peer requests](PEER_NODES.md)."
+    )
     host_status = wiring_status((
         ("web/index.html", "/assets/host_labels.js"),
         ("web/assets/bundles/console-polish/09-render-main-console-live-feed.js", "window.fwHost?.node(it)"),

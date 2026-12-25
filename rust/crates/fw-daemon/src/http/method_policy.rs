@@ -16,6 +16,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::HooksRepair
             | Resource::EfficiencyApply | Resource::EfficiencyRollback => method == "POST",
         Resource::Peers => matches!(method, "GET" | "POST"),
+        Resource::PeerIdentity => method == "GET",
+        Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => method == "POST",
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
         | Resource::Capabilities

@@ -32,7 +32,8 @@ pub(super) fn preflight_head<'a>(
     // Hook repair rewrites this machine's client configs: a peer session gets an
     // explicit 403 before any other auth rule, never a generic 401.
     if matches!(res, Resource::Estop | Resource::HooksRepair | Resource::EfficiencyStatus
-        | Resource::EfficiencyApply | Resource::EfficiencyRollback)
+        | Resource::EfficiencyApply | Resource::EfficiencyRollback
+        | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke)
         && (auth::peer_id(head).is_some()
             || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
     {
@@ -55,7 +56,8 @@ pub(super) fn preflight_head<'a>(
             | Resource::McpServers
             | Resource::McpServer(_)
     ) || (head.method != "GET"
-        && matches!(res, Resource::CustomHarnesses | Resource::WakeStatus | Resource::Experiments(_)));
+        && matches!(res, Resource::PeerIdentityHost | Resource::PeerIdentityPin
+            | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke | Resource::CustomHarnesses | Resource::WakeStatus | Resource::Experiments(_)));
     // Only signed-in, non-worker console sessions can use cookie auth here.
     // The general cookie and mutation Origin checks below still apply.
     let mailbox_bearer = mailbox && !(web_host_cookie_auth && prompt_routes::user_input(head, token));
@@ -111,6 +113,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources
                 | Resource::Peers
+                | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
                 | Resource::DelegationBalance
                 | Resource::SlotRefillPools
                 | Resource::DelegationBalancePolicy

@@ -361,6 +361,18 @@ fn exchange<T: serde::Serialize>(
             body.len()
         ));
     }
+    // Signed with this computer's key when it has one. Sign-in carries no authorization.
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    if authorization.is_some() {
+        let signed = fw_core::peer_envelope::CanonicalRequest { method, path, raw_body: &body };
+        let envelope =
+            crate::peer_identity::headers::sign(store.state_dir(), &endpoint.name, signed, now);
+        if let Some(envelope) = envelope {
+            for (name, value) in crate::peer_identity::headers::encode(&envelope) {
+                request.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+    }
     request.push_str("\r\n");
     // Finish TLS before binding a claim. No application data has been submitted yet.
     while stream.conn.is_handshaking() {
@@ -370,7 +382,32 @@ fn exchange<T: serde::Serialize>(
     stream.write_all(request.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()?;
-    read_response(stream)
+    let (status, reply_body, head) = read_response(stream)?;
+    if path == crate::peer_identity::config::TARGET && status == 200 {
+        check_config_reply(store, &endpoint.name, &head, &reply_body)?;
+    }
+    Ok((status, reply_body))
+}
+
+/// A config snapshot is applied to this computer, so `require` refuses an unsigned one.
+fn check_config_reply(
+    store: &crate::toggles::ToggleStore, sender: &str, head: &[u8], body: &[u8],
+) -> Result<(), Failure> {
+    let root = store.state_dir();
+    let require = store.load().map_err(|_| Failure::Refused)?.peer_verify_mode
+        == fw_contract::peer_identity::PeerVerifyMode::Require;
+    // Without an identity nothing can be verified. Skip the noise unless it is required.
+    if !require && crate::peer_identity::keys::HostKeyStore::load_public_view_cached(root).is_none() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    match crate::peer_identity::config::verify_reply(root, sender, head, body, now) {
+        Ok(_) => Ok(()),
+        Err(reason) => {
+            eprintln!("peer config reply from {sender} failed verification: {reason}");
+            if require { Err(Failure::Refused) } else { Ok(()) }
+        }
+    }
 }
 
 struct Deadline {
@@ -395,7 +432,8 @@ impl Write for Deadline {
     }
 }
 
-fn read_response(stream: impl Read) -> Result<(u16, Vec<u8>), Failure> {
+/// Status, body, and the raw status line with headers.
+fn read_response(stream: impl Read) -> Result<(u16, Vec<u8>, Vec<u8>), Failure> {
     let mut bytes = Vec::new();
     stream
         .take((MAX_HEAD + MAX_PEER_RESPONSE_BYTES + 1) as u64)
@@ -403,7 +441,9 @@ fn read_response(stream: impl Read) -> Result<(u16, Vec<u8>), Failure> {
     if bytes.is_empty() {
         return Err(Failure::Unreachable);
     }
-    parse_response(&bytes).ok_or(Failure::Refused)
+    let (status, body) = parse_response(&bytes).ok_or(Failure::Refused)?;
+    let head = bytes[..bytes.len() - body.len()].to_vec();
+    Ok((status, body, head))
 }
 
 fn parse_response(bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
@@ -470,7 +510,7 @@ mod tests {
 
     #[test]
     fn response_framing_and_bounds() {
-        let read = |bytes: &[u8]| read_response(bytes);
+        let read = |bytes: &[u8]| read_response(bytes).map(|(status, body, _)| (status, body));
         assert_eq!(
             read(b"HTTP/1.0 201 Created\r\nContent-Length: 2\r\n\r\n{}"),
             Ok((201, b"{}".to_vec()))
@@ -489,6 +529,18 @@ mod tests {
         ] {
             assert_eq!(read(invalid), Err(Failure::Refused));
         }
+    }
+
+    #[test]
+    fn peer_config_reply_without_a_signature_is_refused_only_in_require_mode() {
+        let root = crate::storage::tests::temp_root("fw-peer-reply");
+        let store = crate::toggles::ToggleStore::new(&root);
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        let check = || check_config_reply(&store, "main.example.org", head, b"{}");
+        assert_eq!(check(), Ok(()));
+        let patch = serde_json::from_value(serde_json::json!({"peer_verify_mode":"require"})).unwrap();
+        store.apply_patch(&patch, chrono::Utc::now().timestamp_millis()).unwrap();
+        assert_eq!(check(), Err(Failure::Refused));
     }
 
     #[test]
