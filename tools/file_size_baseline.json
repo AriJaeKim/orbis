@@ -522,12 +522,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/html_render_safety.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/http.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 17292,
-      "lineage_id": "rust/crates/fw-daemon/src/http.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/local_llm.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1142,
@@ -790,6 +784,7 @@
     "rust/crates/fw-daemon/src/harness_api.rs": "rust/crates/fw-daemon/src/harness_api.rs",
     "rust/crates/fw-daemon/src/harness_api/tests.rs": "rust/crates/fw-daemon/src/harness_api/tests.rs",
     "rust/crates/fw-daemon/src/hook_timers.rs": "rust/crates/fw-daemon/src/hook_timers.rs",
+    "rust/crates/fw-daemon/src/http.rs": "rust/crates/fw-daemon/src/http.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/modular_choices.rs": "rust/crates/fw-daemon/src/modular_choices.rs",
