@@ -282,8 +282,8 @@ fn custom_md_rejects_malformed_markers_and_unsafe_paths() {
     };
     for bad_rel in [
         "../escape.md",
-        "Ariex/bookmark.md",
-        "HeavyPlayToys/bookmark.md",
+        "short~1/bookmark.md",
+        "COM1/bookmark.md",
         "asdf/bookmark.md",
         "Other/bookmark.md",
         "not_markdown.txt",
