@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DaemonEventStreamClosed, parseDaemonSseFrame, parseSseWireChunk, startDaemonEventStream,
   type ParsedSseEvent, type PollDaemonEventsOptions, type SsePollResult,
@@ -58,7 +58,9 @@ function start(...results: SsePollResult[]) {
   return { handle, onEvent, onError, cursors: () => poll.mock.calls.map(([o]) => o.lastEventId) };
 }
 
-afterEach(() => { vi.useRealTimers(); });
+// Pin the jitter to its ceiling so the delays below are exact.
+beforeEach(() => { vi.spyOn(Math, "random").mockReturnValue(1); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("desktop SSE recovery", () => {
   it.each([false, true])("keeps the post-reset start and cursor with EOF=%s", async (eof) => {
@@ -179,6 +181,16 @@ describe("desktop SSE recovery", () => {
     expect(onEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "new-0", eventName: "lagged" }));
     expect(poll).toHaveBeenCalledOnce();
     handle.stop();
+  });
+
+  it("jitters a retry down to half the backoff cap", async () => {
+    vi.mocked(Math.random).mockReturnValue(0);
+    const stream = start(batch("", "old-42", true));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(stream.cursors()).toEqual(["old-42"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stream.cursors()).toEqual(["old-42", "old-42"]);
+    stream.handle.stop();
   });
 
   it("reports lagged EOF once through fallback and backs off repeated terminal polls up to 60s", async () => {

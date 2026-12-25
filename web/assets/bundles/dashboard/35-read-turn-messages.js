@@ -195,7 +195,7 @@
                     latency_ms: item.rag_latency_ms
                   };
                 }
-                acceptTrace(item, ev.type === "trace" ? Number(ev.lastEventId) : 0);
+                acceptTrace(item, ev.type === "trace" ? Number(String(ev.lastEventId).split("-").pop()) : 0);
               }
             });
             if (ev.type === "done" || payload.done === true) {

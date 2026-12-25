@@ -253,10 +253,10 @@ fn delta_keys_cannot_reconstruct_missing_message_chunks() {
     }
     let total = (BURST_ROUNDS * 3) as u64;
     assert_eq!(bus.latest_id(), total);
-    assert_eq!(bus.replay_len(), 32);
+    assert_eq!(bus.replay_len(), 33); // 32 ring events plus the held reading.
     assert_eq!(bus.delta_key_len(), 3);
 
-    // Client last saw seq 5, well behind the 32-event replay ring (29..=60).
+    // Client last saw seq 5, well behind the 32-event replay ring (ids 13..=59).
     // The index knows the newest keys but cannot recover incremental text.
     let changed = bus.delta_keys_since(5).expect("within 50-key delta window");
     let changed_names: Vec<String> = changed.iter().map(|(k, _)| k.as_key_string()).collect();
@@ -289,7 +289,7 @@ fn delta_keys_cannot_reconstruct_missing_message_chunks() {
     assert_eq!(exit, StreamExit::BusClosed);
     let text = String::from_utf8(out).unwrap();
     let recovery = recovery_data(&text);
-    assert_eq!(recovery["oldest_available_cursor"], format!("{epoch}-29"));
+    assert_eq!(recovery["oldest_available_cursor"], format!("{epoch}-13"));
     assert_eq!(recovery["current_cursor"], format!("{epoch}-{total}"));
     assert_eq!(recovery["reason"], "replay_evicted");
 }

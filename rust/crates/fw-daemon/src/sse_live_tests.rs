@@ -47,8 +47,8 @@ fn live_coalescing_preserves_barriers_and_fresher_readings() {
         assert_eq!(sub.try_recv(), Some(RecvOutcome::Event(Box::new(event))));
     }
     assert_eq!(sub.try_recv(), None);
-    // The ring replaces reading 1 with the adjacent, newer reading 2.
-    assert_eq!(bus.replay_since(0).len(), 4);
+    // Only the newest reading (4) is held; the stale reading 3 stays in the ring.
+    assert_eq!(bus.replay_since(0).len(), 3);
 }
 
 #[test]

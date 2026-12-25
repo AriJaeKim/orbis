@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { backoffCapMs } from "./connectionRuntime";
+import { backoffDelayMs } from "./connectionRuntime";
 import { finite, isObj, text } from "./daemonValues";
 
 export interface SseWireFrame {
@@ -358,7 +358,7 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
       } catch (err) {
         if (active && streamId) await close();
         if (!active) break;
-        retryTimer = setTimeout(() => void pump(), backoffCapMs(attempt++));
+        retryTimer = setTimeout(() => void pump(), backoffDelayMs(attempt++));
         options.onError?.(err);
         break;
       } finally {

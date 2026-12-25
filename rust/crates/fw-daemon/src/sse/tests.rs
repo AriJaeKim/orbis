@@ -216,7 +216,7 @@ fn reconnect_stream_reset_frames_and_lagged_terminal_frame() {
     assert_eq!(exit, StreamExit::BusClosed);
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("\r\n\r\nevent: stream_reset\ndata: {\"reason\":\"epoch_mismatch\"}\n\n"),
+        text.contains("\r\n\r\nretry: 3000\n\nevent: stream_reset\ndata: {\"reason\":\"epoch_mismatch\"}\n\n"),
         "{text:?}"
     );
 
@@ -245,7 +245,7 @@ fn reconnect_stream_reset_frames_and_lagged_terminal_frame() {
     );
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("\r\n\r\nevent: stream_reset\ndata: {\"reason\":\"sequence_ahead\"}\n\n"),
+        text.contains("\r\n\r\nretry: 3000\n\nevent: stream_reset\ndata: {\"reason\":\"sequence_ahead\"}\n\n"),
         "{text:?}"
     );
 
@@ -285,7 +285,7 @@ fn reconnect_stream_reset_frames_and_lagged_terminal_frame() {
     );
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("\r\n\r\nevent: stream_reset\ndata: {\"reason\":\"replay_evicted\"}\n\n"),
+        text.contains("\r\n\r\nretry: 3000\n\nevent: stream_reset\ndata: {\"reason\":\"replay_evicted\"}\n\n"),
         "{text:?}"
     );
 
@@ -324,7 +324,7 @@ fn reconnect_stream_reset_frames_and_lagged_terminal_frame() {
     assert_eq!(metadata["reason"], "subscriber_lagged");
     assert_eq!(metadata["current_cursor"], format_event_id(bus_lag.epoch(), 2));
     assert!(
-        text.contains("\r\n\r\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
+        text.contains("\r\n\r\nretry: 3000\n\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
         "{text:?}"
     );
 }
@@ -595,7 +595,7 @@ fn stream_to_writer_writes_sse_headers_replays_and_exits_on_bus_close() {
     assert!(text.contains("Cache-Control: no-cache\r\n"));
     assert!(text.contains("X-Accel-Buffering: no\r\n"));
     assert!(text.contains(&format!(
-        "\r\n\r\nid: {epoch}-2\nevent: delegate_state_changed\ndata: "
+        "\r\n\r\nretry: 3000\n\nid: {epoch}-2\nevent: delegate_state_changed\ndata: "
     )));
     assert!(text.contains("\"result_available\""));
     assert!(!text.contains(&format!("id: {epoch}-1\n")));

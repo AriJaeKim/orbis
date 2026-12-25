@@ -155,17 +155,12 @@ impl LoopbackServer {
                                     self.token.is_some().then(|| self.open_request_feed());
                                 let config = self.sse_config;
                                 let shutdown = Arc::clone(&self.shutdown);
-                                let _ = std::thread::Builder::new()
-                                    .name("fw-sse-client".into())
-                                    .spawn(move || {
+                                dispatch_sse(stream, move |stream| {
+                                    std::thread::Builder::new().name("fw-sse-client".into()).spawn(move || {
                                         let _conn_slot = conn_slot;
-                                        crate::sse::serve_sse_stream(
-                                            stream,
-                                            subscription,
-                                            config,
-                                            Some(&shutdown),
-                                        );
-                                    });
+                                        crate::sse::serve_sse_stream(stream, subscription, config, Some(&shutdown));
+                                    })
+                                });
                             }
                             Err(err) => {
                                 let code = match err {
@@ -194,23 +189,14 @@ impl LoopbackServer {
                                     let after = parsed.after;
                                     let store = Arc::clone(&self.web_host.prompt_trace_store);
                                     let shutdown = Arc::clone(&self.shutdown);
-                                    if std::thread::Builder::new()
-                                        .name("fw-prompt-trace-sse".into())
-                                        .spawn(move || {
+                                    let resume = head.last_event_id.map(str::to_owned);
+                                    dispatch_sse(stream, move |stream| {
+                                        std::thread::Builder::new().name("fw-prompt-trace-sse".into()).spawn(move || {
                                             let _conn_slot = conn_slot;
                                             let _slot = slot;
-                                            store.serve_sse(
-                                                stream,
-                                                &prompt_id,
-                                                after,
-                                                session,
-                                                Some(&shutdown),
-                                            );
+                                            store.serve_sse(stream, &prompt_id, after, resume, session, Some(&shutdown));
                                         })
-                                        .is_err()
-                                    {
-                                        // Guards drop if spawn failed.
-                                    }
+                                    });
                                 } else {
                                     reject_from_head(&mut stream, &error(503, "too_many_subscribers"));
                                 }
@@ -779,5 +765,32 @@ impl LoopbackServer {
             }
             write_response(&mut stream, response);
         }
+    }
+}
+
+/// Start an SSE writer on its own thread, answering `503` when none can start.
+fn dispatch_sse(
+    mut stream: crate::tls::HttpStream,
+    spawn: impl FnOnce(crate::tls::HttpStream) -> io::Result<std::thread::JoinHandle<()>>,
+) {
+    // Keep the original stream until the worker owns the reply.
+    if stream.try_clone().and_then(spawn).is_err() {
+        let mut response = error(503, "sse_unavailable");
+        response.headers.push(("Retry-After", "1".into()));
+        reject_from_head(&mut stream, &response);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failed_sse_spawn_answers_503_with_retry_after() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        super::dispatch_sse(server.into(), |_| Err(std::io::ErrorKind::WouldBlock.into()));
+        let mut reply = String::new();
+        std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503") && reply.contains("Retry-After: 1\r\n"), "{reply}");
     }
 }

@@ -125,6 +125,27 @@ test("failed decision and reordered refresh keep raw drafts bound to their own r
   assert.deepEqual(list.querySelectorAll("textarea").map(f => f.value), ["", "", ""]);
 });
 
+test("a retried decision keeps its attempt ID until the daemon confirms it", async t => {
+  let fail = true;
+  const { refresh, list, calls } = setup(t, (_, init) => {
+    if (init.method === "POST" && fail) throw Error("offline");
+    return Response.json({ ok: true, requests: [item] });
+  });
+  await refresh.click();
+  const decide = async (text) => {
+    list.querySelectorAll("textarea")[0].value = text;
+    await list.querySelectorAll("button").find(b => b.textContent === "Approve").click();
+    return JSON.parse(calls.filter(([, init]) => init.method === "POST").at(-1)[1].body).attemptId;
+  };
+  const first = await decide("go");
+  assert.equal(await decide("go"), first);
+  const changed = await decide("go now");
+  assert.notEqual(changed, first);
+  fail = false;
+  assert.equal(await decide("go"), first);
+  assert.notEqual(await decide("go"), first, "a confirmed attempt is not reused");
+});
+
 test("failed reload keeps drafts editable and blocks stale actions until refresh", async t => {
   let requests = [item];
   const { refresh, list, calls, status } = setup(t, n => {

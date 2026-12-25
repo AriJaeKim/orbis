@@ -1,5 +1,60 @@
 use super::*;
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long all open streams share one validation snapshot.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+
+/// Identifies the published store file without reading it.
+type StoreStamp = (SystemTime, u64);
+
+struct Snapshot {
+    state: Arc<State>,
+    stamp: StoreStamp,
+    loaded_at: Instant,
+}
+
+/// Shares one decrypted session table across streams, so their checks cost one
+/// disk read per [`SNAPSHOT_TTL`] per root. A rewrite or removal of the store is
+/// seen on the next check; failures are never cached.
+struct SessionValidationHub {
+    snapshots: Mutex<BTreeMap<PathBuf, Snapshot>>,
+    #[cfg(test)]
+    loads: Mutex<BTreeMap<PathBuf, usize>>,
+}
+
+static HUB: SessionValidationHub = SessionValidationHub {
+    snapshots: Mutex::new(BTreeMap::new()),
+    #[cfg(test)]
+    loads: Mutex::new(BTreeMap::new()),
+};
+
+impl SessionValidationHub {
+    fn state(&self, root: &Path) -> io::Result<Arc<State>> {
+        // Held across the load so concurrent streams wait for it instead of repeating it.
+        let mut snapshots = self.snapshots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stamp = fs::metadata(directory(root).join(STORE))
+            .and_then(|meta| Ok((meta.modified()?, meta.len())));
+        if let (Ok(stamp), Some(held)) = (&stamp, snapshots.get(root))
+            && held.stamp == *stamp
+            && held.loaded_at.elapsed() < SNAPSHOT_TTL
+        {
+            return Ok(Arc::clone(&held.state));
+        }
+        snapshots.remove(root);
+        // Stamped before loading: a write that lands during the load forces another.
+        let stamp = stamp?;
+        #[cfg(test)]
+        {
+            *self.loads.lock().unwrap().entry(root.to_owned()).or_default() += 1;
+        }
+        let loaded_at = Instant::now();
+        let state = Arc::new(Transaction::load(root)?.state);
+        snapshots.insert(root.to_owned(), Snapshot { state: Arc::clone(&state), stamp, loaded_at });
+        Ok(state)
+    }
+}
 
 /// A passive stream must never refresh the session's idle deadline. Keep only
 /// the already authenticated digest, and fail closed if the store cannot be read.
@@ -30,12 +85,12 @@ impl StreamSession {
         if !self.remaining().is_zero() {
             return false;
         }
-        let Ok(tx) = Transaction::load(&self.root) else {
+        let Ok(state) = HUB.state(&self.root) else {
             return true;
         };
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         self.next_check = Instant::now() + Self::CHECK_INTERVAL;
-        tx.state
+        state
             .session_index(self.environment, &self.hash, Some(now), false)
             .is_none()
     }
@@ -94,5 +149,42 @@ mod tests {
         }
         stream.next_check = Instant::now();
         assert!(stream.revoked());
+    }
+
+    fn loads(root: &Path) -> usize {
+        HUB.loads.lock().unwrap().get(root).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn open_streams_share_one_load_and_see_revocation_on_write() {
+        let root = storage::tests::temp_root("stream-hub");
+        init(&root, "owner", "test").unwrap();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let AuthResult::Granted(id) =
+            login(&root, Production, "a", now, "owner", "test", false).unwrap()
+        else {
+            panic!("login failed");
+        };
+        let mut streams: Vec<_> =
+            (0..64).map(|_| StreamSession::new(&root, Production, digest(&id))).collect();
+        std::thread::scope(|scope| {
+            for stream in &mut streams {
+                scope.spawn(|| assert!(!stream.revoked()));
+            }
+        });
+        assert_eq!(loads(&root), 1);
+        {
+            let mut tx = Transaction::load(&root).unwrap();
+            tx.state.sessions.clear();
+            tx.save().unwrap();
+        }
+        for stream in &mut streams {
+            stream.next_check = Instant::now();
+            assert!(stream.revoked());
+        }
+        assert_eq!(loads(&root), 2);
+        disable(&root).unwrap();
+        streams[0].next_check = Instant::now();
+        assert!(streams[0].revoked());
     }
 }

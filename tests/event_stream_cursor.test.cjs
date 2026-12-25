@@ -37,6 +37,7 @@ function client(options = {}, ctx = load()) {
   const stream = ctx.fwDelegateEvents.connect({
     url: "/v1/events/stream", EventSource: FakeSource, storage,
     onChange: changes => batches.push(plain(changes)), onOpenRequests: p => opened.push(plain(p)),
+    random: () => 1,
     setTimeout: (fn, ms) => { const timer = { fn, ms }; timers.push(timer); return timer; },
     clearTimeout: timer => { const i = timers.indexOf(timer); if (i >= 0) timers.splice(i, 1); },
     ...options,

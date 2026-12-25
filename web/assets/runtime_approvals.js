@@ -68,6 +68,9 @@ function bindInbox(panel, refresh, status, list, count) {
   let busy = false;
   let current = false;
   let answers = new Map();
+  // One attempt ID per distinct decision, kept until the daemon confirms it, so
+  // retrying an unconfirmed send is recognized as the same attempt.
+  const attempts = new Map();
   function lock(value) {
     busy = value;
     refresh.disabled = value;
@@ -111,9 +114,11 @@ function bindInbox(panel, refresh, status, list, count) {
             await request(V1_ROUTES.postRuntimeRequestsIdCancel.replace("{id}", id),
               JSON.stringify({ reason: "Cancelled by operator in web inbox" }));
           } else {
+            const attempt = JSON.stringify([item.id, item.revision, item.action_sha256, action, answer]);
+            if (!attempts.has(attempt)) attempts.set(attempt, crypto.randomUUID());
             const body = JSON.stringify({
               decision: action.toLowerCase(), revision: item.revision,
-              actor: "web-operator", attemptId: crypto.randomUUID(),
+              actor: "web-operator", attemptId: attempts.get(attempt),
               action_sha256: item.action_sha256, response: answer || undefined
             });
             const bytes = new TextEncoder().encode(body).byteLength;
@@ -123,6 +128,7 @@ function bindInbox(panel, refresh, status, list, count) {
               return;
             }
             await request(V1_ROUTES.postApprovalsIdDecide.replace("{id}", id), body);
+            attempts.delete(attempt);
           }
           message = "Request updated. ";
         } catch {

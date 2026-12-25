@@ -45,6 +45,9 @@
     const EventSource = options.EventSource ?? root.EventSource;
     const setTimer = options.setTimeout ?? root.setTimeout;
     const clearTimer = options.clearTimeout ?? root.clearTimeout;
+    const random = options.random ?? Math.random;
+    // Full jitter, so many tabs do not reconnect in the same instant.
+    const jitter = (cap) => Math.round(random() * cap);
     if (typeof EventSource !== "function" || typeof options.onChange !== "function" || !options.url) return null;
     let source = null, flushTimer = null, retryTimer = null, retryMs = RETRY_MIN_MS, closed = false;
     let pending = new Map();
@@ -95,7 +98,7 @@
       if (closed) return;
       if (resyncAgain) return scheduleResync(COALESCE_MS);
       if (!done) {
-        scheduleResync(resyncMs);
+        scheduleResync(jitter(resyncMs));
         resyncMs = Math.min(resyncMs * 2, RETRY_MAX_MS);
         return;
       }
@@ -168,14 +171,23 @@
         // failure, subscriber cap) needs a new connection, with backoff.
         if (closed || source.readyState !== EventSource.CLOSED) return;
         source.close();
-        retryTimer = setTimer(open, retryMs);
+        retryTimer = setTimer(open, jitter(retryMs));
         retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
       };
     };
+    // A tab that wakes or regains the network retries now, not after its backoff.
+    const wake = () => {
+      if (closed || retryTimer == null || root.document?.visibilityState === "hidden") return;
+      clearTimer(retryTimer);
+      open();
+    };
+    const wakeOn = [[root, "online"], [root, "pageshow"], [root.document, "visibilitychange"]];
+    for (const [target, name] of wakeOn) target?.addEventListener?.(name, wake);
     open();
     return {
       close() {
         closed = true;
+        for (const [target, name] of wakeOn) target?.removeEventListener?.(name, wake);
         if (flushTimer != null) clearTimer(flushTimer);
         if (retryTimer != null) clearTimer(retryTimer);
         if (resyncTimer != null) clearTimer(resyncTimer);
