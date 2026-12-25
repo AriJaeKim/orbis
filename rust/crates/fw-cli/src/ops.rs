@@ -1,7 +1,7 @@
 //! Loopback daemon operations CLI (`fleet-watch ops <action>`).
 //!
 //! Covers cutover readiness, dispatch evaluation/ledger, T3 bridge inspection,
-//! local LLM lifecycle, and bounded thread output/tail reads over `daemon/local-api.json`.
+//! local LLM lifecycle, stored trace history, and bounded thread output/tail reads over `daemon/local-api.json`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -37,9 +37,15 @@ Actions:
   local-llm-config     PUT  /v1/local-llm/config (--body JSON)
   thread-output        GET  /v1/thread-output?id=<id> (--id ID)
   thread-tail          GET  /v1/threads/<id>/tail (--id ID)
+  traces               GET  /v1/traces (--id THREAD_ID filters)
+  trace                GET  /v1/traces/<id> (--id RUN_ID)
+  traces-delete        DELETE /v1/traces?thread_id=<id> (--id THREAD_ID)
+  traces-clear         DELETE /v1/traces (every stored trace)
+  traces-policy        GET  /v1/traces/policy
+  traces-policy-set    PUT  /v1/traces/policy (--body JSON)
 
 Options:
-  --id ID              Resource identifier (for t3-thread, thread-output, thread-tail)
+  --id ID              Resource identifier (thread or trace run, as listed above)
   --body JSON          JSON request payload (for POST/PUT actions)
   --skill-dir DIR      Fleet Watch data directory
   --endpoint URL       Loopback daemon URL override
@@ -121,11 +127,18 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         Err(()) => return invalid_args("--endpoint must be an HTTP loopback origin", as_json),
     };
     let validated_id = match action {
-        "t3-thread" | "thread-output" | "thread-tail" => match id.filter(|s| valid_segment(s)) {
+        "t3-thread" | "thread-output" | "thread-tail" | "trace" | "traces-delete" => match id.filter(|s| valid_segment(s)) {
             Some(tid) => Some(tid),
             None => return invalid_args(&format!("{action} requires a valid --id"), as_json),
         },
+        "traces" if id.is_some_and(|s| !valid_segment(s)) => {
+            return invalid_args("traces requires a valid --id", as_json)
+        }
+        "traces" => id,
         "cutover-readiness"
+        | "traces-clear"
+        | "traces-policy"
+        | "traces-policy-set"
         | "safe-console-check"
         | "standalone-cutover"
         | "dispatch-evaluate"
@@ -178,6 +191,26 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
             let tail_route = format!("/v1/threads/{tid}/tail");
             daemon_request("GET", tail_route, port, &token, "", timeout)
         }
+        "traces" => {
+            let list_route = match validated_id {
+                Some(tid) => format!("/v1/traces?thread_id={tid}"),
+                None => "/v1/traces".to_owned(),
+            };
+            daemon_request("GET", list_route, port, &token, "", timeout)
+        }
+        "trace" => {
+            let run_id = validated_id.unwrap_or_default();
+            let detail_route = format!("/v1/traces/{run_id}");
+            daemon_request("GET", detail_route, port, &token, "", timeout)
+        }
+        "traces-delete" => {
+            let tid = validated_id.unwrap_or_default();
+            let delete_route = format!("/v1/traces?thread_id={tid}");
+            daemon_request("DELETE", delete_route, port, &token, "", timeout)
+        }
+        "traces-clear" => daemon_request("DELETE", "/v1/traces", port, &token, "", timeout),
+        "traces-policy" => daemon_request("GET", "/v1/traces/policy", port, &token, "", timeout),
+        "traces-policy-set" => daemon_request("PUT", "/v1/traces/policy", port, &token, &body, timeout),
         _ => unreachable!("validated above"),
     };
 
@@ -202,6 +235,13 @@ mod tests {
 
         let bad_id = run(&["thread-output".into(), "--id".into(), "../etc".into()]);
         assert_eq!(bad_id.exit_code, crate::EXIT_INVALID_ARGS);
+
+        // A bare delete must never widen to every stored trace.
+        let bare_delete = run(&["traces-delete".into()]);
+        assert_eq!(bare_delete.exit_code, crate::EXIT_INVALID_ARGS);
+
+        let bad_thread = run(&["traces".into(), "--id".into(), "a&b".into()]);
+        assert_eq!(bad_thread.exit_code, crate::EXIT_INVALID_ARGS);
 
         let bad_json = run(&["dispatch-evaluate".into(), "--body".into(), "{bad".into()]);
         assert_eq!(bad_json.exit_code, crate::EXIT_INVALID_ARGS);
