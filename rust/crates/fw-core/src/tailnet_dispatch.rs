@@ -7,8 +7,10 @@
 
 use crate::signing::verify_ed25519;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
+
+const TAILSCALE_ULA_PREFIX: [u16; 3] = [0xfd7a, 0x115c, 0xa1e0];
 
 const DOMAIN: &[u8] = b"fw-daemon/tailnet-dispatch/v1\0";
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -40,17 +42,32 @@ pub enum Error {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct TailnetHost(String);
 
-fn tailnet_ip(ip: Ipv4Addr) -> bool {
+fn tailnet_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     a == 100 && (64..=127).contains(&b)
+}
+
+fn tailnet_ipv6(ip: Ipv6Addr) -> bool {
+    let [a, b, c, ..] = ip.segments();
+    [a, b, c] == TAILSCALE_ULA_PREFIX
+}
+
+/// Return `true` when `ip` is a Tailscale CGNAT IPv4 (`100.64.0.0/10`)
+/// or Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) address.
+#[must_use]
+pub fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => tailnet_ipv4(v4),
+        IpAddr::V6(v6) => tailnet_ipv6(v6),
+    }
 }
 
 impl FromStr for TailnetHost {
     type Err = Error;
 
     fn from_str(host: &str) -> Result<Self, Error> {
-        if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            return tailnet_ip(ip)
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return is_tailnet_ip(ip)
                 .then(|| Self(ip.to_string()))
                 .ok_or(Error::InvalidHost);
         }
@@ -74,6 +91,9 @@ impl FromStr for TailnetHost {
 impl TailnetHost {
     /// Connect using one of these exact socket addresses, without a second DNS lookup.
     pub fn resolve(&self, port: u16) -> Result<Vec<SocketAddr>, Error> {
+        if let Ok(ip) = self.0.parse::<IpAddr>() {
+            return checked_addresses(std::iter::once(SocketAddr::new(ip, port)));
+        }
         let addresses = (self.0.as_str(), port)
             .to_socket_addrs()
             .map_err(|_| Error::Resolution)?;
@@ -86,7 +106,7 @@ fn checked_addresses(
 ) -> Result<Vec<SocketAddr>, Error> {
     let mut checked = Vec::new();
     for addr in addresses {
-        if !matches!(addr.ip(), IpAddr::V4(ip) if tailnet_ip(ip)) {
+        if !is_tailnet_ip(addr.ip()) {
             return Err(Error::InvalidHost);
         }
         checked.push(addr);
@@ -96,6 +116,48 @@ fn checked_addresses(
     } else {
         Ok(checked)
     }
+}
+
+/// Open a Windows Tailscale LocalAPI named pipe (`\\.\pipe\...`) for read/write HTTP IPC.
+#[cfg(windows)]
+pub fn open_tailscale_localapi_pipe(path: &str) -> std::io::Result<std::fs::File> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+    };
+
+    if !path.starts_with(r"\\.\pipe\") || path.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tailscale localapi path must be a Windows named pipe",
+        ));
+    }
+    let wide: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated for the duration of `CreateFileW`, and
+    // non-INVALID_HANDLE_VALUE results are immediately wrapped in `OwnedHandle`.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is a valid, freshly opened OS handle owned exclusively here.
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Ok(std::fs::File::from(owned))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +357,7 @@ impl Receiver {
         frame: &[u8],
         now: u64,
     ) -> Result<Accepted, Error> {
-        if !matches!(remote_ip, IpAddr::V4(ip) if tailnet_ip(ip)) {
+        if !is_tailnet_ip(remote_ip) {
             return Err(Error::InvalidHost);
         }
         if self
@@ -429,7 +491,14 @@ mod tests {
 
     #[test]
     fn hosts_and_resolved_addresses_are_tailnet_only() {
-        for host in ["100.64.0.0", "100.127.255.255", "Node.Example.TS.NET"] {
+        for host in [
+            "100.64.0.0",
+            "100.127.255.255",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12::34",
+            "fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff",
+            "Node.Example.TS.NET",
+        ] {
             assert!(host.parse::<TailnetHost>().is_ok(), "{host}");
         }
         for host in [
@@ -438,6 +507,11 @@ mod tests {
             "127.0.0.1",
             "10.0.0.1",
             "::ffff:100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "fd7a:115c:a1df::1",
+            "fd7a:115c:a1e1::1",
             "ts.net",
             ".ts.net",
             "bad..ts.net",
@@ -461,7 +535,19 @@ mod tests {
             "100.64.0.1".parse::<TailnetHost>().unwrap().resolve(443),
             Ok(vec![addr])
         );
-        for other in ["8.8.8.8:443", "[::1]:443"] {
+        let v6_addr: SocketAddr = "[fd7a:115c:a1e0::42]:8444".parse().unwrap();
+        assert_eq!(
+            "fd7a:115c:a1e0::42"
+                .parse::<TailnetHost>()
+                .unwrap()
+                .resolve(8444),
+            Ok(vec![v6_addr])
+        );
+        assert_eq!(
+            checked_addresses([addr, v6_addr].into_iter()),
+            Ok(vec![addr, v6_addr])
+        );
+        for other in ["8.8.8.8:443", "[::1]:443", "[fd7a:115c:a1e1::1]:443"] {
             assert_eq!(
                 checked_addresses([addr, other.parse().unwrap()].into_iter()),
                 Err(Error::InvalidHost)
@@ -471,6 +557,41 @@ mod tests {
             checked_addresses(std::iter::empty()),
             Err(Error::Resolution)
         );
+    }
+
+    #[test]
+    fn ipv6_ula_peer_can_deliver_and_enforce_literal_ip() {
+        let sender_ip: IpAddr = "fd7a:115c:a1e0::10".parse().unwrap();
+        let other_ula: IpAddr = "fd7a:115c:a1e0::11".parse().unwrap();
+        let mut msg = message(Kind::Dispatch, 0, 9);
+        msg.sender = "fd7a:115c:a1e0::10".parse().unwrap();
+        msg.recipient = "fd7a:115c:a1e0::20".parse().unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let mut rx = Receiver::new(msg.recipient.clone(), msg.sender.clone(), key).unwrap();
+        let frame = sign(&msg, 7);
+        assert_eq!(
+            rx.receive("fe80::1".parse().unwrap(), &frame, 500),
+            Err(Error::InvalidHost)
+        );
+        assert_eq!(rx.receive(other_ula, &frame, 500), Err(Error::WrongPeer));
+        assert_eq!(
+            rx.receive(sender_ip, &frame, 500),
+            Ok(Accepted::NewTask(msg))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn localapi_pipe_rejects_non_pipe_paths() {
+        for bad in [
+            r"C:\Windows\System32\cmd.exe",
+            r"\\server\share\pipe",
+            "relative/path",
+            "\\\\.\\pipe\\bad\0name",
+        ] {
+            let err = open_tailscale_localapi_pipe(bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
     }
 
     #[test]

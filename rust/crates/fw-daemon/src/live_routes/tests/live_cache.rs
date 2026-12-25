@@ -378,6 +378,7 @@ fn live_filters_fleet_nodes_local_llms_by_effective_peer_policy() {
             endpoint: format!("http://{ip}:11434"),
             reachable: true,
         }],
+        ..Default::default()
     };
     let live = LiveServices::new()
         .with_service_prober(Arc::new(StubServiceProber))

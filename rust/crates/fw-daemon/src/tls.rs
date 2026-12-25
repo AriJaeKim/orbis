@@ -15,11 +15,17 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+const CLIENT_SESSION_CACHE_CAPACITY: usize = 64;
+const TLS_MODE_COUNT: usize = 3;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
@@ -29,6 +35,14 @@ pub enum Mode {
 }
 
 impl Mode {
+    const fn cache_index(self) -> usize {
+        match self {
+            Self::HybridPreferred => 0,
+            Self::HybridRequired => 1,
+            Self::Standard => 2,
+        }
+    }
+
     fn provider(self) -> Arc<CryptoProvider> {
         let mut provider = default_provider();
         provider.kx_groups = match self {
@@ -39,11 +53,29 @@ impl Mode {
         Arc::new(provider)
     }
 
-    pub fn client(self, roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
-        Ok(ClientConfig::builder_with_provider(self.provider())
+    fn client_with_roots(
+        self,
+        roots: impl Into<Arc<RootCertStore>>,
+    ) -> Result<ClientConfig, rustls::Error> {
+        let mut config = ClientConfig::builder_with_provider(self.provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
-            .with_no_client_auth())
+            .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::store(Arc::new(
+            rustls::client::ClientSessionMemoryCache::new(CLIENT_SESSION_CACHE_CAPACITY),
+        ));
+        Ok(config)
+    }
+
+    pub fn client(self, roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
+        self.client_with_roots(roots)
+    }
+
+    /// Process-wide cached `Arc<ClientConfig>` per `Mode` using `webpki_roots`
+    /// and a shared `ClientSessionMemoryCache` without weakening cert checks.
+    pub(crate) fn cached_client(self) -> Result<Arc<ClientConfig>, rustls::Error> {
+        static CACHE: OnceLock<ClientConfigCache> = OnceLock::new();
+        CACHE.get_or_init(ClientConfigCache::new).get(self)
     }
 
     pub fn server(
@@ -55,6 +87,61 @@ impl Mode {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(certs, key)
+    }
+}
+
+/// Caches one `RootCertStore` and one `Arc<ClientConfig>` per [`Mode`].
+pub(crate) struct ClientConfigCache {
+    roots: OnceLock<Arc<RootCertStore>>,
+    configs: [OnceLock<Arc<ClientConfig>>; TLS_MODE_COUNT],
+    init_lock: Mutex<()>,
+    root_allocations: AtomicUsize,
+    config_allocations: AtomicUsize,
+}
+
+impl ClientConfigCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            roots: OnceLock::new(),
+            configs: std::array::from_fn(|_| OnceLock::new()),
+            init_lock: Mutex::new(()),
+            root_allocations: AtomicUsize::new(0),
+            config_allocations: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn get(&self, mode: Mode) -> Result<Arc<ClientConfig>, rustls::Error> {
+        let slot = &self.configs[mode.cache_index()];
+        if let Some(config) = slot.get() {
+            return Ok(Arc::clone(config));
+        }
+        let _guard = self
+            .init_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(config) = slot.get() {
+            return Ok(Arc::clone(config));
+        }
+        let roots = self.roots.get_or_init(|| {
+            self.root_allocations.fetch_add(1, Ordering::Relaxed);
+            Arc::new(RootCertStore::from_iter(
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+            ))
+        });
+        let config = Arc::new(mode.client_with_roots(Arc::clone(roots))?);
+        self.config_allocations.fetch_add(1, Ordering::Relaxed);
+        let _ = slot.set(Arc::clone(&config));
+        Ok(config)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_allocations(&self) -> usize {
+        self.root_allocations.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_allocations(&self) -> usize {
+        self.config_allocations.load(Ordering::Relaxed)
     }
 }
 
@@ -491,5 +578,30 @@ mod tests {
         let mut pong = [0u8; 4];
         server.read_exact(&mut pong).unwrap();
         assert_eq!(&pong, b"pong");
+    }
+
+    #[test]
+    fn client_config_cache_reuses_arc_across_1000_rpcs_with_bounded_allocations() {
+        let cache = ClientConfigCache::new();
+        let modes = [Mode::HybridPreferred, Mode::HybridRequired, Mode::Standard];
+        let first: Vec<Arc<ClientConfig>> = modes
+            .iter()
+            .map(|&mode| cache.get(mode).expect("build cached client config"))
+            .collect();
+        for i in 0..1_000 {
+            let idx = i % modes.len();
+            let got = cache.get(modes[idx]).expect("cached client config");
+            assert!(Arc::ptr_eq(&first[idx], &got));
+        }
+        assert_eq!(cache.root_allocations(), 1);
+        assert_eq!(cache.config_allocations(), 3);
+        assert!(cache.root_allocations() <= 3);
+        assert!(cache.config_allocations() <= 3);
+        // Process-wide helper also returns identical Arc pointers per Mode.
+        for mode in modes {
+            let a = mode.cached_client().unwrap();
+            let b = mode.cached_client().unwrap();
+            assert!(Arc::ptr_eq(&a, &b));
+        }
     }
 }

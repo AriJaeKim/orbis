@@ -102,6 +102,7 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         last_seen: None,
         is_self: true,
         local_llms: Vec::new(),
+        ..Default::default()
     };
     let services = LiveServices::new()
         .with_daemon_dir(&daemon_dir)
