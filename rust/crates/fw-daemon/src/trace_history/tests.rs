@@ -8,7 +8,7 @@ use crate::{
     runner::{CompletionEvent, CompletionSink},
     sse::EventBus,
     storage::tests::TempDir,
-    threads::DelegateState,
+    threads::{DelegateState, NewThread, ThreadStore},
     web_host_routes::{PromptTraceEvent, PromptTraceStore},
 };
 
@@ -372,4 +372,113 @@ fn delegate_completions_are_persisted() {
             .output_chunk,
         "the full reply"
     );
+}
+
+#[test]
+fn deleting_a_thread_removes_its_history() {
+    let dir = TempDir::new("trace-thread-delete");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let thread = store
+        .create_thread(
+            NewThread {
+                id: Some("thr_traced".into()),
+                title: "Traced".into(),
+                provider: "codex".into(),
+                model: "m".into(),
+                project_id: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let history = TraceHistory::shared(dir.path());
+    for (thread_id, call) in [(thread.id.as_str(), "mine"), ("thread-other", "theirs")] {
+        history.record(&TraceRecord {
+            thread_id: Some(thread_id),
+            ..result("run-1", call, "output")
+        });
+    }
+    store.delete_thread(&thread.id).unwrap();
+    assert!(history.list(Some(&thread.id), None, 10).unwrap().is_empty());
+    assert_eq!(history.list(None, None, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn newest_bindings_survive_past_the_limit_and_terminal_events_release_them() {
+    let store = PromptTraceStore::default();
+    for index in 0..256 {
+        store.bind_thread(&format!("sched-{index}"), Some("thread-old"));
+    }
+    // These sort before every `sched-` id, so lexical eviction would drop them.
+    store.bind_thread("p_first", Some("thread-a"));
+    store.bind_thread("p_second", Some("thread-b"));
+    assert_eq!(store.bound_thread("p_first").as_deref(), Some("thread-a"));
+    assert_eq!(store.bound_thread("sched-0"), None);
+    assert_eq!(store.bound_thread("sched-1"), None);
+    assert!(store.bound_thread("sched-2").is_some());
+
+    store.push_event(
+        "p_first",
+        PromptTraceEvent::new("done", "Done", "", "ok", 1),
+    );
+    assert_eq!(store.bound_thread("p_first"), None);
+    store.push_event(
+        "p_second",
+        PromptTraceEvent::new("error", "Failed", "", "error", 1),
+    );
+    assert_eq!(store.bound_thread("p_second"), None);
+}
+
+#[test]
+fn a_late_starting_record_does_not_reopen_a_finished_subagent() {
+    let dir = TempDir::new("trace-late-start");
+    let history = history(&dir);
+    let subagent = |state, finished| TraceRecord {
+        call_id: "subagent",
+        state,
+        finished,
+        output: None,
+        timing: Timing::Wall,
+        ..result("run-1", "subagent", "")
+    };
+    history.record(&subagent("completed", true));
+    history.record(&subagent("starting", false));
+    history.record(&subagent("working", false));
+    let rows = history.list(None, None, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "completed");
+}
+
+#[test]
+fn a_new_row_larger_than_a_small_limit_is_cut_and_kept() {
+    let dir = TempDir::new("trace-self-evict");
+    let policy = TraceRetentionPolicy {
+        max_bytes: 2048,
+        ..TraceRetentionPolicy::default()
+    };
+    let history = TraceHistory::new(dir.path(), policy);
+    // Long fields push the fixed part of the row well past the flat allowance.
+    let long = "f".repeat(256);
+    history.record(&TraceRecord {
+        thread_id: Some(&long),
+        tool_name: Some(&long),
+        ..result(&long, "call", &"o".repeat(10_000))
+    });
+    let row = history.list(None, None, 10).unwrap().remove(0);
+    assert!(row.output_bytes.unwrap() > 0);
+}
+
+#[test]
+fn an_offset_past_the_end_returns_an_empty_last_page() {
+    let dir = TempDir::new("trace-offset");
+    let history = history(&dir);
+    history.record(&result("run-1", "call", "h\u{e9}llo"));
+    let id = history.list(None, None, 1).unwrap()[0].id;
+    for offset in [6, 7, 1 << 40, u64::MAX] {
+        let page = history.detail(id, offset, 10).unwrap().unwrap();
+        assert_eq!(
+            (page.output_chunk.as_str(), page.offset, page.has_more),
+            ("", 6, false),
+            "offset {offset}"
+        );
+    }
 }

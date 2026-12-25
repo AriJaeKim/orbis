@@ -7,7 +7,7 @@ use fw_contract::{
     backlog_claims::*, delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
-    token_efficiency::*, work::*,
+    token_efficiency::*, trace_history::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -41,6 +41,14 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/traces") => read(content::<TraceListResponse>(schemas)),
+        ("DELETE", "/v1/traces") => read(content::<TraceDeletedResponse>(schemas)),
+        ("GET", "/v1/traces/{id}") => read(content::<TraceDetailResponse>(schemas)),
+        ("GET", "/v1/traces/policy") => read(content::<TracePolicyResponse>(schemas)),
+        ("PUT", "/v1/traces/policy") => write(
+            content::<TraceRetentionPolicy>(schemas),
+            content::<TracePolicyResponse>(schemas),
+        ),
         ("GET", "/v1/token-efficiency/status") => read(content::<EfficiencyStatus>(schemas)),
         ("POST", "/v1/token-efficiency/apply") => write(
             content::<EfficiencyApply>(schemas), content::<EfficiencyReport>(schemas),
@@ -451,10 +459,14 @@ fn main() {
             }));
         }
         let removes_note = route.method == "DELETE" && route.path == schedule_state::NOTEPAD;
-        if route.method == "GET" || removes_note {
+        let removes_traces = route.method == "DELETE" && route.path == "/v1/traces";
+        if route.method == "GET" || removes_note || removes_traces {
             let query: &[(&str, &str)] = match route.path {
                 schedule_state::NOTEPAD if removes_note => &[("key", "string"), ("all", "boolean")],
                 EVENT_STREAM => &[("since", "string")],
+                "/v1/traces" if removes_traces => &[("thread_id", "string")],
+                "/v1/traces" => &[("thread_id", "string"), ("before_id", "integer"), ("limit", "integer")],
+                "/v1/traces/{id}" => &[("offset", "integer"), ("limit", "integer")],
                 "/v1/live" => &[("view", "string"), ("refresh", "integer")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],

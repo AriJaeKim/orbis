@@ -64,6 +64,9 @@ impl CompletionSink for DelegateEventSink {
     }
 
     fn emit_with_reply(&self, event: CompletionEvent, reply: Option<&str>) {
+        // Clients hear about it before the disk write.
+        self.bus
+            .publish(state_changed(&event.run_id, event.state.as_str()));
         keep(
             &self.history,
             Some(&event.parent_thread_id),
@@ -71,22 +74,18 @@ impl CompletionSink for DelegateEventSink {
             event.state.as_str(),
             reply.or(event.summary.as_deref()),
         );
-        self.bus
-            .publish(state_changed(&event.run_id, event.state.as_str()));
     }
 }
 
-fn created(response: &Response, history: Option<&Arc<TraceHistory>>) -> Option<LiveEvent> {
+/// The event for an accepted delegate, and its record.
+fn created(response: &Response) -> Option<(LiveEvent, Value)> {
     if !(200..300).contains(&response.status) {
         return None;
     }
-    let body = serde_json::from_slice::<Value>(&response.body).ok()?;
-    let delegate = &body["delegate"];
-    let (id, state) = (delegate["id"].as_str()?, delegate["state"].as_str()?);
-    if let Some(history) = history {
-        keep(history, delegate["parent_thread_id"].as_str(), id, state, None);
-    }
-    Some(state_changed(id, state))
+    let mut body = serde_json::from_slice::<Value>(&response.body).ok()?;
+    let delegate = body["delegate"].take();
+    let event = state_changed(delegate["id"].as_str()?, delegate["state"].as_str()?);
+    Some((event, delegate))
 }
 
 /// Announce a delegate accepted by `POST /v1/delegates`. Rejections and
@@ -96,8 +95,14 @@ pub(crate) fn publish_created(
     history: Option<&Arc<TraceHistory>>,
     response: &Response,
 ) {
-    if let Some(event) = created(response, history) {
-        bus.publish(event);
+    let Some((event, delegate)) = created(response) else {
+        return;
+    };
+    bus.publish(event);
+    if let (Some(history), Some(id), Some(state)) =
+        (history, delegate["id"].as_str(), delegate["state"].as_str())
+    {
+        keep(history, delegate["parent_thread_id"].as_str(), id, state, None);
     }
 }
 
@@ -115,7 +120,7 @@ mod tests {
     fn accepted_delegates_and_terminal_states_reach_the_bus_without_summaries() {
         let bus = EventBus::default();
         let accepted = response(201, json!({"delegate": {"id": "run-1", "state": "starting"}}));
-        assert_eq!(created(&accepted, None), Some(state_changed("run-1", "starting")));
+        assert_eq!(created(&accepted).map(|(event, _)| event), Some(state_changed("run-1", "starting")));
         publish_created(&bus, None, &accepted);
         assert_eq!(bus.replay_len(), 1);
         let state = crate::storage::tests::TempDir::new("delegate-events");

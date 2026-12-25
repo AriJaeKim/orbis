@@ -72,12 +72,17 @@ fn now_ms() -> i64 {
 impl TraceHistory {
     #[must_use]
     pub fn new(state_dir: &Path, policy: TraceRetentionPolicy) -> Self {
-        Self {
+        let history = Self {
             path: state_dir.join(store::FILE_NAME),
             policy: Mutex::new(policy),
             db: Mutex::new(None),
             warned: AtomicBool::new(false),
+        };
+        // A policy saved earlier outlives the process.
+        if let Ok(Some(Some(saved))) = history.with_db(false, |db| store::load_policy(db)) {
+            history.set_policy(saved);
         }
+        history
     }
 
     /// The one handle this process uses for `state_dir`.
@@ -87,21 +92,30 @@ impl TraceHistory {
         if let Some(history) = open.get(state_dir).and_then(Weak::upgrade) {
             return history;
         }
-        let policy = TraceRetentionPolicy {
-            enabled: std::env::var_os("ORBIS_TRACE_HISTORY").is_none_or(|v| v != "0"),
-            ..TraceRetentionPolicy::default()
-        };
-        let history = Arc::new(Self::new(state_dir, policy));
+        let history = Arc::new(Self::new(state_dir, TraceRetentionPolicy::default()));
         open.insert(state_dir.to_path_buf(), Arc::downgrade(&history));
         history
     }
 
+    /// The policy in force. `ORBIS_TRACE_HISTORY=0` overrides a saved one.
     pub fn policy(&self) -> TraceRetentionPolicy {
-        *lock(&self.policy)
+        let mut policy = *lock(&self.policy);
+        policy.enabled &= std::env::var_os("ORBIS_TRACE_HISTORY").is_none_or(|v| v != "0");
+        policy
     }
 
     pub fn set_policy(&self, policy: TraceRetentionPolicy) {
         *lock(&self.policy) = policy;
+    }
+
+    /// Save new bounds and apply them now. Returns the number of rows removed.
+    pub fn update_policy(&self, policy: TraceRetentionPolicy) -> rusqlite::Result<usize> {
+        let removed = self.with_db(true, |db| {
+            store::save_policy(db, &policy)?;
+            retention::enforce(db, &policy, now_ms())
+        })?;
+        self.set_policy(policy);
+        Ok(removed.unwrap_or_default())
     }
 
     /// Record one observation. History is best effort: a failure is reported

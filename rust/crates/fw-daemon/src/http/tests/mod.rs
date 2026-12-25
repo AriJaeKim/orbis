@@ -32,6 +32,7 @@ use std::net::TcpStream;
 
 include!("../retrieval_tests.rs");
 include!("../panel_tests.rs");
+include!("../trace_history_route_tests.rs");
 include!("../preview_url_policy_tests.rs");
 include!("../desktop_settings_tests.rs");
 include!("../rag_sync_tests.rs");

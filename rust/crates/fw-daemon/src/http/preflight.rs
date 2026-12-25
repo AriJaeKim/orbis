@@ -249,6 +249,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::RuntimeRequestCancel(_)
                 | Resource::RuntimeRequestConsume(_)
                 | Resource::Bookmarks | Resource::Skills | Resource::UiTheme
+                | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
                 | Resource::RagTelemetry
                 | Resource::TeamRoster
                 | Resource::TeamInvite

@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE INDEX IF NOT EXISTS entries_call ON entries(run_id, call_id);
 CREATE INDEX IF NOT EXISTS entries_thread ON entries(thread_id, id);
 CREATE INDEX IF NOT EXISTS entries_age ON entries(updated_at, id);
+CREATE TABLE IF NOT EXISTS policy (id INTEGER PRIMARY KEY CHECK(id=1),
+ enabled INTEGER NOT NULL, retention_days INTEGER NOT NULL, max_bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY CHECK(id=1), bytes INTEGER NOT NULL);
 INSERT OR IGNORE INTO usage VALUES (1, 0);
 CREATE TRIGGER IF NOT EXISTS entries_added AFTER INSERT ON entries BEGIN
@@ -76,8 +78,35 @@ pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+pub(super) fn load_policy(db: &Connection) -> rusqlite::Result<Option<TraceRetentionPolicy>> {
+    db.query_row(
+        "SELECT enabled, retention_days, max_bytes FROM policy",
+        [],
+        |row| {
+            Ok(TraceRetentionPolicy {
+                enabled: row.get(0)?,
+                retention_days: row.get(1)?,
+                max_bytes: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+            })
+        },
+    )
+    .optional()
+}
+
+pub(super) fn save_policy(db: &Connection, policy: &TraceRetentionPolicy) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO policy VALUES (1, ?1, ?2, ?3)",
+        params![
+            policy.enabled,
+            policy.retention_days,
+            i64::try_from(policy.max_bytes).unwrap_or(i64::MAX)
+        ],
+    )?;
+    Ok(())
+}
+
 /// Redact, then bound. Redaction runs on the whole text so a cut cannot split a secret.
-fn field(raw: &str) -> String {
+pub(super) fn field(raw: &str) -> String {
     let clean: String = redact_multiline(raw)
         .chars()
         .take(MAX_FIELD_CHARS)
@@ -109,9 +138,15 @@ pub(super) fn record(
     let tool_name = record.tool_name.map_or_else(|| UNKNOWN.to_owned(), field);
     let state = field(record.state);
     let host = crate::host_label::local().map_or_else(|| UNKNOWN.to_owned(), field);
+    let fixed = [&thread_id, &run_id, &call_id, &tool_name, &state, &host]
+        .iter()
+        .map(|text| text.len())
+        .sum::<usize>() as u64
+        + ROW_OVERHEAD;
+    // The row must fit the limit on its own, or retention would drop it at once.
     let output = record.output.map(|raw| {
         let mut clean = redact_multiline(raw);
-        let room = policy.max_bytes.saturating_sub(ROW_OVERHEAD * 2);
+        let room = policy.max_bytes.saturating_sub(fixed);
         clean.truncate(char_floor(
             &clean,
             usize::try_from(room).unwrap_or(usize::MAX),
@@ -122,11 +157,6 @@ pub(super) fn record(
         Timing::Turn(value) => value.filter(|v| *v > 0).and_then(|v| i64::try_from(v).ok()),
         Timing::Wall => None,
     };
-    let fixed = [&thread_id, &run_id, &call_id, &tool_name, &state, &host]
-        .iter()
-        .map(|text| text.len())
-        .sum::<usize>() as u64
-        + ROW_OVERHEAD;
     let bytes =
         i64::try_from(fixed + output.as_ref().map_or(0, |o| o.len() as u64)).unwrap_or(i64::MAX);
 
@@ -149,6 +179,8 @@ pub(super) fn record(
     match (record.finished, latest) {
         // Producers repeat a call while its input streams.
         (false, Some((_, false, _, _))) => {}
+        // A subagent runs once, so a late "starting" after its result is stale.
+        (false, Some((_, true, _, _))) if call_id == "subagent" => {}
         // The first result stands.
         (true, Some((_, true, _, _))) => {}
         (true, Some((id, false, started_at, start_elapsed))) => {

@@ -140,15 +140,19 @@ impl PromptTraceStore {
         let persisted = self.history.wants(&event).then(|| event.clone());
         entry.events.push_back(event);
         entry.updated_seq = seq;
-        if is_terminal && !entry.defer_terminal {
+        let ended = is_terminal && !entry.defer_terminal;
+        if ended {
             entry.done = true;
         }
         drop(inner);
-        // Disk writes happen outside the buffer lock.
+        // Wake readers first; the disk write happens outside the buffer lock.
+        self.changed.notify_all();
         if let Some(event) = persisted {
             self.history.persist(prompt_id, &event);
         }
-        self.changed.notify_all();
+        if ended {
+            self.bind_thread(prompt_id, None);
+        }
     }
 
     /// The newest tool calls of a prompt, however many events followed them.
