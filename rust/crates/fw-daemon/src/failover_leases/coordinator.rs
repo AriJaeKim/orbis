@@ -187,53 +187,6 @@ impl Fence {
         state.proposal_with(now, missing, self.witness_id())
     }
 
-    /// Asks the witness to let `next` replace whatever it holds. A vote this node
-    /// cannot confirm is no vote. The caller has started its own window already.
-    fn vote(&self, state: &State, mut next: Lease) -> Option<Lease> {
-        let store = self.witness.as_ref().filter(|w| Some(w.id()) == next.witness.as_deref())?;
-        let old = state.local.lease.as_ref()?;
-        let me = &state.local.node_id;
-        let failed = |e| eprintln!("fw-daemon: failover witness unavailable: {e:?}");
-        let cluster = witness::cluster(&next.members);
-        let record = store.read(&cluster).map_err(failed).ok()?;
-        let read_ms = self.boot_ms()?;
-        let mut newest = old.epoch;
-        let mut current = false;
-        if let Some(record) = &record {
-            let Some(held) = witness::lease(record, &next) else {
-                eprintln!("fw-daemon: failover witness holds an unusable record");
-                return None;
-            };
-            current = held.epoch >= old.epoch;
-            // Another owner may be live. It writes at least once per window, so
-            // a tag that stays the same for a full wait means it stopped.
-            if current && &held.owner_node != me && !self.witness_expired(&record.tag, read_ms)? {
-                return None;
-            }
-            newest = newest.max(held.epoch);
-            next.absorb(&held.claims);
-        }
-        // An excluded node lacks the newest reservations unless the record has them.
-        if old.excluded.as_ref() == Some(me) && !current {
-            return None;
-        }
-        // The previous owner can pass its last record by two epochs alone: one to
-        // let a peer rejoin and one to drain. Skip both so the new lease covers them.
-        next.epoch = newest.checked_add(2)?;
-        let body = serde_json::to_vec(&next).ok().filter(|b| b.len() <= MAX_BYTES)?;
-        let expected = record.as_ref().map(|r| r.tag.as_str());
-        store.swap(&cluster, expected, &body).map_err(failed).ok()?.then_some(next)
-    }
-
-    fn witness_expired(&self, tag: &str, now_ms: u64) -> Option<bool> {
-        let mut seen = self.witness_seen.lock().ok()?;
-        let since = match seen.as_ref() {
-            Some((known, since)) if known == tag => *since,
-            _ => seen.insert((tag.to_owned(), now_ms)).1,
-        };
-        Some(now_ms.checked_sub(since)? >= TTL_SECS * MS_PER_SEC)
-    }
-
     fn replicate(&self, group: &Group, state: &State, next: Lease) -> Option<()> {
         // Before the first request, so a slow vote shortens this node's window.
         let started_ms = self.boot_ms()?;
@@ -542,8 +495,12 @@ mod boot_clock_tests {
         (a, b, wa, wb)
     }
 
-    /// Cuts the link for 120 s and checks every millisecond. Returns how long each node was active.
     fn partition(a: &Node, b: &Node, phase: [u64; 2], b_first: bool) -> [u64; 2] {
+        partition_with(a, b, phase, b_first, |_, _| {})
+    }
+
+    /// Cuts the link for 120 s and checks every ms. `polled` runs after each poll. Returns each node's active ms.
+    fn partition_with(a: &Node, b: &Node, phase: [u64; 2], b_first: bool, mut polled: impl FnMut(u64, usize)) -> [u64; 2] {
         link(a, b, false);
         let mut leases = [a.lease(), b.lease()];
         let mut active_ms = [0; 2];
@@ -551,6 +508,7 @@ mod boot_clock_tests {
             for i in if b_first { [1, 0] } else { [0, 1] } {
                 if ms % POLL_MS == phase[i] {
                     [a, b][i].poll();
+                    polled(ms, i);
                     leases = [a.lease(), b.lease()];
                 }
             }
@@ -591,8 +549,47 @@ mod boot_clock_tests {
             wa.set_up(false);
             let [old, new] = partition(&a, &b, phase, b_first);
             assert_eq!(old, OWNER_WINDOW_MS);
-            assert!(new >= 120_000 - TTL_SECS * MS_PER_SEC - 2 * POLL_MS, "takeover after {new} ms");
+            // One wait for the lease and one for the missing record.
+            assert!(new >= 120_000 - 2 * (TTL_SECS * MS_PER_SEC + POLL_MS), "active for {new} ms");
         }
+    }
+
+    #[test]
+    fn deleting_the_witness_record_never_makes_two_owners() {
+        // Before and after the standby starts to read the record.
+        let deletions = [10_000, 30_000, 40_000].map(|ms| [(ms, true), (ms, false)]).concat();
+        for (phase, b_first) in ORDERS {
+            for (delete_from_ms, owner_stays_connected) in deletions.clone() {
+                let (a, b, wa, _) = witnessed();
+                let mut deleted = false;
+                let [old, new] = partition_with(&a, &b, phase, b_first, |ms, node| {
+                    if node == 0 && ms >= delete_from_ms && !deleted {
+                        assert!(a.b.can_dispatch(), "the owner has just renewed");
+                        wa.delete();
+                        wa.set_up(owner_stays_connected);
+                        deleted = true;
+                    }
+                });
+                let as_expected = if owner_stays_connected { [old, new] == [120_000, 0] } else { old < 120_000 && new > 0 };
+                assert!(deleted && as_expected, "owner {old} ms, standby {new} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn a_replaced_owner_does_not_return_through_a_deleted_record() {
+        let (a, b, wa, _) = witnessed();
+        link(&a, &b, false);
+        advance(&a, &b, TTL_SECS * MS_PER_SEC);
+        assert!(!b.poll());
+        advance(&a, &b, TTL_SECS * MS_PER_SEC);
+        assert!(b.poll() && b.b.can_dispatch());
+        // A slept through this and still has its own old lease.
+        wa.delete();
+        assert!(!a.poll() && !a.b.can_dispatch());
+        advance(&a, &b, POLL_MS);
+        assert!(b.poll() && b.b.can_dispatch(), "the live owner writes the record again");
+        assert!(!a.poll() && !a.b.can_dispatch());
     }
 
     #[test]
@@ -621,6 +618,9 @@ mod boot_clock_tests {
             let (a, b, wa, wb) = witnessed();
             link(&a, &b, false);
             advance(&a, &b, 40_000);
+            // Neither is active and there is no record, so both wait first.
+            assert!(!a.poll() && !b.poll());
+            advance(&a, &b, TTL_SECS * MS_PER_SEC);
             let (a, b) = (Arc::new(a), Arc::new(b));
             // The second node votes completely between the first one's read and swap.
             let (slow, fast, witness) = if a_swaps_first { (&b, &a, &wb) } else { (&a, &b, &wa) };
@@ -762,6 +762,8 @@ mod boot_clock_tests {
         let (a, b, wa, wb) = witnessed();
         link(&a, &b, false);
         advance(&a, &b, 40_000);
+        assert!(!a.poll() && !b.poll());
+        advance(&a, &b, TTL_SECS * MS_PER_SEC);
         wa.lose_next_reply();
         assert!(!a.poll() && !a.b.can_dispatch());
         assert!(!b.poll(), "the write may have counted");

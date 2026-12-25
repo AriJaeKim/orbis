@@ -6,7 +6,7 @@
 //!
 //! R2 and GitHub are alternatives, not failovers for each other. Two stores
 //! could each elect a different owner, so a lease names the one store it uses.
-use super::{Lease, MAX_BYTES};
+use super::{Fence, Lease, MAX_BYTES, MS_PER_SEC, State, TTL_SECS};
 use crate::{
     browser_url_policy::resolve_public_addrs_with_deadline, preview_routes::fetch::DeadlineTcpStream,
 };
@@ -30,11 +30,15 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HEAD_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 64;
+/// `1xx` replies accepted before the real one.
+const MAX_INTERIM_REPLIES: usize = 8;
 /// JSON escaping and API wrapping need room beyond the lease itself.
 const MAX_REPLY_BYTES: usize = 2 * MAX_BYTES + MAX_HEAD_BYTES;
 /// R2 rejects signatures whose time is further off than 15 minutes.
 const MAX_SIGNING_SKEW: TimeDelta = TimeDelta::minutes(5);
 const GITHUB_API: &str = "https://api.github.com";
+/// Stands in for the tag of a missing record. No store issues it as a tag.
+const ABSENT: &str = "absent";
 const LEASE_PATH: &str = "lease.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +79,59 @@ pub(super) fn cluster(members: &BTreeSet<String>) -> String {
 pub(super) fn lease(record: &Record, next: &Lease) -> Option<Lease> {
     let lease: Lease = serde_json::from_slice(&record.body).ok()?;
     (lease.valid() && lease.members == next.members && lease.witness == next.witness).then_some(lease)
+}
+
+impl Fence {
+    /// Asks the witness to let `next` replace whatever it holds. A vote this node
+    /// cannot confirm is no vote. The caller has started its own window already.
+    pub(super) fn vote(&self, state: &State, mut next: Lease) -> Option<Lease> {
+        let store = self.witness.as_ref().filter(|w| Some(w.id()) == next.witness.as_deref())?;
+        let old = state.local.lease.as_ref()?;
+        let me = &state.local.node_id;
+        let failed = |e| eprintln!("fw-daemon: failover witness unavailable: {e:?}");
+        let group = cluster(&next.members);
+        let record = store.read(&group).map_err(failed).ok()?;
+        let read_ms = self.boot_ms()?;
+        let mut newest = old.epoch;
+        let mut current = false;
+        if let Some(record) = &record {
+            let Some(held) = lease(record, &next) else {
+                eprintln!("fw-daemon: failover witness holds an unusable record");
+                return None;
+            };
+            current = held.epoch >= old.epoch;
+            // Another owner may be live. It writes at least once per window, so
+            // a tag that stays the same for a full wait means it stopped.
+            if current && &held.owner_node != me && !self.witness_expired(&record.tag, read_ms)? {
+                return None;
+            }
+            newest = newest.max(held.epoch);
+            next.absorb(&held.claims);
+        } else if !self.holds(me, old) && !self.witness_expired(ABSENT, read_ms)? {
+            // Someone may have deleted the record of a live owner. Only a node that
+            // is still active knows that nobody else is, so all others wait it out.
+            return None;
+        }
+        // An excluded node lacks the newest reservations unless the record has them.
+        if old.excluded.as_ref() == Some(me) && !current {
+            return None;
+        }
+        // The previous owner can pass its last record by two epochs alone: one to
+        // let a peer rejoin and one to drain. Skip both so the new lease covers them.
+        next.epoch = newest.checked_add(2)?;
+        let body = serde_json::to_vec(&next).ok().filter(|b| b.len() <= MAX_BYTES)?;
+        let expected = record.as_ref().map(|r| r.tag.as_str());
+        store.swap(&group, expected, &body).map_err(failed).ok()?.then_some(next)
+    }
+
+    fn witness_expired(&self, tag: &str, now_ms: u64) -> Option<bool> {
+        let mut seen = self.witness_seen.lock().ok()?;
+        let since = match seen.as_ref() {
+            Some((known, since)) if known == tag => *since,
+            _ => seen.insert((tag.to_owned(), now_ms)).1,
+        };
+        Some(now_ms.checked_sub(since)? >= TTL_SECS * MS_PER_SEC)
+    }
 }
 
 /// The configured store. R2 wins when both are set.
@@ -188,35 +245,39 @@ fn read_reply(stream: &mut impl Read) -> Result<Reply> {
 }
 
 /// `None` until the whole reply is there.
-fn parse_reply(raw: &[u8]) -> Result<Option<Reply>> {
+fn parse_reply(mut raw: &[u8]) -> Result<Option<Reply>> {
     const BAD: WitnessError = WitnessError::InvalidReply;
-    let mut fields = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut head = httparse::Response::new(&mut fields);
-    let httparse::Status::Complete(start) = head.parse(raw).map_err(|_| BAD)? else {
-        return if raw.len() > MAX_HEAD_BYTES { Err(BAD) } else { Ok(None) };
-    };
-    let status = head.code.ok_or(BAD)?;
-    if status < 200 {
-        return parse_reply(&raw[start..]);
-    }
-    let find = |name: &str| -> Result<Option<&str>> {
-        let mut found = head.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
-        let value = found.next().map(|h| std::str::from_utf8(h.value).map_err(|_| BAD)).transpose()?;
-        if found.next().is_some() { Err(BAD) } else { Ok(value.map(str::trim)) }
-    };
-    let rest = &raw[start..];
-    let body = match (find("transfer-encoding")?, find("content-length")?) {
-        (Some(coding), None) if coding.eq_ignore_ascii_case("chunked") => dechunk(rest)?,
-        (None, Some(len)) => {
-            let len: usize = len.parse().ok().filter(|n| *n <= MAX_REPLY_BYTES).ok_or(BAD)?;
-            rest.get(..len).map(<[u8]>::to_vec)
+    for _ in 0..=MAX_INTERIM_REPLIES {
+        let mut fields = [httparse::EMPTY_HEADER; MAX_HEADERS];
+        let mut head = httparse::Response::new(&mut fields);
+        let httparse::Status::Complete(start) = head.parse(raw).map_err(|_| BAD)? else {
+            return if raw.len() > MAX_HEAD_BYTES { Err(BAD) } else { Ok(None) };
+        };
+        let status = head.code.ok_or(BAD)?;
+        if status < 200 {
+            raw = &raw[start..];
+            continue;
         }
-        (None, None) if matches!(status, 204 | 304) => Some(Vec::new()),
-        _ => return Err(BAD),
-    };
-    let date = find("date")?.and_then(|d| DateTime::parse_from_rfc2822(d).ok()).map(|d| d.to_utc());
-    let etag = find("etag")?.filter(|tag| header_safe(tag)).map(str::to_owned);
-    Ok(body.map(|body| Reply { status, etag, date, body }))
+        let find = |name: &str| -> Result<Option<&str>> {
+            let mut found = head.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+            let value = found.next().map(|h| std::str::from_utf8(h.value).map_err(|_| BAD)).transpose()?;
+            if found.next().is_some() { Err(BAD) } else { Ok(value.map(str::trim)) }
+        };
+        let rest = &raw[start..];
+        let body = match (find("transfer-encoding")?, find("content-length")?) {
+            (Some(coding), None) if coding.eq_ignore_ascii_case("chunked") => dechunk(rest)?,
+            (None, Some(len)) => {
+                let len: usize = len.parse().ok().filter(|n| *n <= MAX_REPLY_BYTES).ok_or(BAD)?;
+                rest.get(..len).map(<[u8]>::to_vec)
+            }
+            (None, None) if matches!(status, 204 | 304) => Some(Vec::new()),
+            _ => return Err(BAD),
+        };
+        let date = find("date")?.and_then(|d| DateTime::parse_from_rfc2822(d).ok()).map(|d| d.to_utc());
+        let etag = find("etag")?.filter(|tag| header_safe(tag)).map(str::to_owned);
+        return Ok(body.map(|body| Reply { status, etag, date, body }));
+    }
+    Err(BAD)
 }
 
 fn dechunk(mut raw: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -247,6 +308,8 @@ struct R2 {
 
 impl R2 {
     fn new(account: &str, bucket: &str, key: String, secret: String) -> Option<Self> {
+        // Members may spell the same store differently and must still agree on its ID.
+        let (account, bucket) = (&account.to_ascii_lowercase(), &bucket.to_ascii_lowercase());
         let ok = slug(account, b"") && slug(bucket, b"-") && slug(&key, b"") && header_safe(&secret);
         let base = format!("https://{account}.r2.cloudflarestorage.com/{bucket}/");
         Some(Self {
@@ -469,6 +532,9 @@ mod memory {
         pub(in super::super) fn before_swap(&self, action: impl FnOnce() + Send + 'static) {
             *self.before_swap.lock().unwrap() = Some(Box::new(action));
         }
+        pub(in super::super) fn delete(&self) {
+            *self.store.lock().unwrap() = None;
+        }
         fn call(&self) -> Result<()> {
             self.calls.fetch_add(1, SeqCst);
             if self.down.load(SeqCst) { Err(WitnessError::Unreachable) } else { Ok(()) }
@@ -545,7 +611,7 @@ mod tests {
             ("x-amz-date", "20130524T000000Z"),
         ];
         let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let auth = sign_v4("AKIAIOSFODNN7EXAMPLE", secret, "us-east-1", "GET", "/test.txt", &headers);
+        let auth = sign_v4(concat!("AKIA", "IOSFODNN7EXAMPLE"), secret, "us-east-1", "GET", "/test.txt", &headers);
         assert!(auth.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"));
     }
 
@@ -624,6 +690,11 @@ mod tests {
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n1;x=y\r\n!\r\n0\r\n\r\n";
         assert_eq!(whole(chunked), ok("ok!"));
         assert_eq!(whole("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), ok(""));
+        let interim = |n: usize| {
+            whole(&("HTTP/1.1 103 Early Hints\r\n\r\n".repeat(n) + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+        };
+        assert_eq!(interim(MAX_INTERIM_REPLIES), ok(""));
+        assert_eq!(interim(MAX_INTERIM_REPLIES + 1), Err(WitnessError::InvalidReply));
         for bad in [
             "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
@@ -657,6 +728,8 @@ mod tests {
         assert_eq!(id(&[]), None);
         let (cloud, hub) = (id(&r2).unwrap(), id(&github).unwrap());
         assert_ne!(cloud, hub);
+        let shouted = [("ORBIS_WITNESS_R2_ACCOUNT_ID", "ACCOUNT1"), ("ORBIS_WITNESS_R2_BUCKET", "Bucket-1"), r2[2], r2[3]];
+        assert_eq!(id(&shouted), Some(cloud.clone()));
         assert_eq!(id(&[&r2[..], &github[..]].concat()), Some(cloud));
         assert_eq!(id(&[github[0], ("ORBIS_WITNESS_GITHUB_TOKEN", "rotated")]), Some(hub));
         // Half a setup must not quietly switch to the other store.

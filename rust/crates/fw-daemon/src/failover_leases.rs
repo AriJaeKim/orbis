@@ -216,7 +216,7 @@ pub(crate) struct Fence {
     clock_steps: Mutex<ClockStepDetector>,
     seen: Mutex<Option<Seen>>,
     witness: Option<Arc<dyn witness::WitnessClient>>,
-    /// The last witness tag and when this process first read it.
+    /// The last witness tag, or `witness::ABSENT`, and when this process first read it.
     witness_seen: Mutex<Option<(String, u64)>>,
 }
 

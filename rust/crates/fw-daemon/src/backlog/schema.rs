@@ -1,4 +1,4 @@
-use fw_core::boot_clock::{BootClock, ClockReading, SystemBootClock};
+use fw_core::boot_clock::{BootClock, ClockReading, SystemBootClock, boot_session};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS backlog_sync (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_reconciled_at TEXT NOT NULL, degraded TEXT
 );
 CREATE TABLE IF NOT EXISTS backlog_lease_clock (
- singleton INTEGER PRIMARY KEY CHECK(singleton=1), process TEXT NOT NULL,
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), boot_session TEXT NOT NULL,
  boot_ms INTEGER NOT NULL, wall_ms INTEGER NOT NULL
 );
 ";
@@ -146,9 +146,12 @@ pub(super) fn stale_fence(tx: &Transaction, id: &str, token: i64) -> super::Resu
 /// Often enough that normal clock correction never adds up to a step.
 const CLOCK_ANCHOR_MAX_AGE_MS: u64 = 60_000;
 
-/// Boot time only compares within one process, because a restart of the computer resets it.
-static PROCESS: LazyLock<String> =
-    LazyLock::new(|| format!("{}-{}", std::process::id(), SystemBootClock.boot_ms()));
+/// Boot time only compares until the computer restarts. Daemons that share this database
+/// must also share the reading, or each would replace it and hide a jump from the other.
+/// Without an ID from the OS, only this process can use its readings.
+static BOOT_SESSION: LazyLock<String> = LazyLock::new(|| {
+    boot_session().unwrap_or_else(|| format!("{}-{}", std::process::id(), SystemBootClock.boot_ms()))
+});
 
 #[cfg(test)]
 thread_local! {
@@ -169,7 +172,7 @@ enum ClockChange {
     None,
     /// The stored reading is old but still agrees.
     Aged,
-    /// No reading from this process yet.
+    /// No reading since the computer started.
     Unknown,
     Stepped(i64),
 }
@@ -180,7 +183,7 @@ fn clock_change(conn: &Connection, now: ClockReading) -> rusqlite::Result<ClockC
         return Ok(ClockChange::None);
     }
     let anchor = conn
-        .query_row("SELECT boot_ms,wall_ms FROM backlog_lease_clock WHERE process=?", [&*PROCESS], |r| {
+        .query_row("SELECT boot_ms,wall_ms FROM backlog_lease_clock WHERE boot_session=?", [&*BOOT_SESSION], |r| {
             Ok(ClockReading { boot_ms: r.get::<_, i64>(0)?.unsigned_abs(), wall_ms: r.get(1)? })
         })
         .optional()?;
@@ -201,7 +204,7 @@ pub(super) fn clock_due(conn: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Moves lease expiries along with a wall-clock jump, so each lease keeps the time it had left.
-/// Sleep is not a jump: both clocks count it. A jump while the daemon is not running goes unseen.
+/// Sleep is not a jump: both clocks count it. A jump while the computer restarts goes unseen.
 pub(super) fn follow_clock(tx: &Transaction) -> rusqlite::Result<()> {
     let now = clock_reading();
     let change = clock_change(tx, now)?;
@@ -214,8 +217,8 @@ pub(super) fn follow_clock(tx: &Transaction) -> rusqlite::Result<()> {
     }
     if change != ClockChange::None {
         tx.execute(
-            "INSERT OR REPLACE INTO backlog_lease_clock(singleton,process,boot_ms,wall_ms) VALUES(1,?,?,?)",
-            params![&*PROCESS, i64::try_from(now.boot_ms).unwrap_or(i64::MAX), now.wall_ms],
+            "INSERT OR REPLACE INTO backlog_lease_clock(singleton,boot_session,boot_ms,wall_ms) VALUES(1,?,?,?)",
+            params![&*BOOT_SESSION, i64::try_from(now.boot_ms).unwrap_or(i64::MAX), now.wall_ms],
         )?;
     }
     Ok(())
@@ -256,4 +259,87 @@ pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     }
     tx.commit()?;
     conn.pragma_update(None, "foreign_keys", true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        backlog::{Entry, Ledger, distributed_claims},
+        storage::tests::TempDir,
+    };
+    use chrono::DateTime;
+    use fw_core::boot_clock::FakeBootClock;
+    use std::{path::Path, process::Command, sync::Arc};
+
+    const OTHER_DAEMON: &str = "FW_TEST_LEASE_CLOCK_DAEMON";
+    const TEST: &str = "backlog::schema::tests::two_daemons_on_one_database_follow_a_jump_once";
+
+    /// One sweep at the given time, as each daemon does before it reads leases.
+    fn sweep(dir: &Path, boot_ms: u64, wall_ms: i64) {
+        TEST_CLOCK.set(Some(Arc::new(FakeBootClock::new(boot_ms, wall_ms))));
+        let shared = Ledger::shared(dir).unwrap();
+        distributed_claims::sweep_expired(&mut shared.lock().unwrap(), DateTime::from_timestamp_millis(wall_ms).unwrap())
+            .unwrap();
+        TEST_CLOCK.set(None);
+    }
+
+    /// The same sweep in another process.
+    fn sweep_elsewhere(dir: &Path, boot_ms: u64, wall_ms: i64) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("FW_TEST_LEASE_CLOCK_DAEMON", format!("{boot_ms} {wall_ms} {}", dir.display()))
+            .status();
+        assert!(status.unwrap().success());
+    }
+
+    #[test]
+    fn two_daemons_on_one_database_follow_a_jump_once() {
+        const BOOT_MS: u64 = 9_000_000;
+        const WALL_MS: i64 = 1_780_000_000_000;
+        const TTL_MS: i64 = 600_000;
+        const PASSED_MS: u32 = 1_000;
+        if let Ok(args) = std::env::var(OTHER_DAEMON) {
+            let mut args = args.splitn(3, ' ');
+            let mut next = || args.next().unwrap();
+            let (boot_ms, wall_ms) = (next().parse().unwrap(), next().parse().unwrap());
+            return sweep(Path::new(next()), boot_ms, wall_ms);
+        }
+        for step in [3_600_000, -3_600_000] {
+            for other_sees_it_first in [true, false] {
+                let dir = TempDir::new("lease-clock-shared");
+                let shared = Ledger::shared(dir.path()).unwrap();
+                let entry = Entry { repo: "orbis".into(), title: "a".into(), ..Default::default() };
+                let id = shared.lock().unwrap().upsert(&entry).unwrap();
+                shared
+                    .lock()
+                    .unwrap()
+                    .0
+                    .execute(
+                        "UPDATE backlog_items SET claim_lease_id='l',claim_owner_host='h',claim_worker_id='w',
+                         claim_expires_at=? WHERE id=?",
+                        params![WALL_MS + TTL_MS, id],
+                    )
+                    .unwrap();
+                sweep(dir.path(), BOOT_MS, WALL_MS);
+                sweep_elsewhere(dir.path(), BOOT_MS, WALL_MS);
+
+                let (boot_ms, wall_ms) = (BOOT_MS + u64::from(PASSED_MS), WALL_MS + i64::from(PASSED_MS) + step);
+                if other_sees_it_first {
+                    sweep_elsewhere(dir.path(), boot_ms, wall_ms);
+                    sweep(dir.path(), boot_ms, wall_ms);
+                } else {
+                    sweep(dir.path(), boot_ms, wall_ms);
+                    sweep_elsewhere(dir.path(), boot_ms, wall_ms);
+                }
+                let expires: Option<i64> = shared
+                    .lock()
+                    .unwrap()
+                    .0
+                    .query_row("SELECT claim_expires_at FROM backlog_items WHERE id=?", [&id], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(expires, Some(WALL_MS + TTL_MS + step), "{step} {other_sees_it_first}");
+            }
+        }
+    }
 }

@@ -65,8 +65,52 @@ fn os_boot_ms() -> u64 {
     if unsafe { libc::clock_gettime(CLOCK, &mut time) } != 0 {
         return 0;
     }
-    let part = |v: i64| u64::try_from(v).unwrap_or(0);
-    part(time.tv_sec) * MS_PER_SEC + part(time.tv_nsec) / NS_PER_MS
+    // The field widths differ between targets.
+    u64::try_from(time.tv_sec)
+        .unwrap_or(0)
+        .saturating_mul(MS_PER_SEC)
+        .saturating_add(u64::try_from(time.tv_nsec).unwrap_or(0) / NS_PER_MS)
+}
+
+/// Same for every process until the computer restarts, and unaffected by wall-clock
+/// changes. Boot times compare only within one session. `None` when the OS does not say.
+#[must_use]
+pub fn boot_session() -> Option<String> {
+    os_boot_session().filter(|id| !id.is_empty())
+}
+
+#[cfg(windows)]
+fn os_boot_session() -> Option<String> {
+    /// `KUSER_SHARED_DATA.BootId` in ntddk.h. The kernel counts it up at each start.
+    const BOOT_ID_ADDRESS: usize = 0x7FFE_0000 + 0x2C4;
+    // SAFETY: Windows maps this page readable at this address in every process.
+    let id = unsafe { std::ptr::with_exposed_provenance::<u32>(BOOT_ID_ADDRESS).read_volatile() };
+    (id != 0).then(|| id.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn os_boot_session() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
+}
+
+/// Not `kern.boottime`, which moves when the wall clock is set.
+#[cfg(target_vendor = "apple")]
+fn os_boot_session() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut len = id.len();
+    // SAFETY: the call writes at most `len` bytes into a buffer of that size.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            id.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let text = std::ffi::CStr::from_bytes_until_nul(&id).ok()?.to_str().ok()?;
+    (status == 0).then(|| text.to_owned())
 }
 
 /// A clock that moves only when told to.
@@ -133,6 +177,10 @@ impl ClockStepDetector {
     /// The step since the previous call. Slow NTP slew stays below the
     /// threshold because every call moves the reference point.
     pub fn observe(&mut self, now: ClockReading) -> Option<i64> {
+        // The OS clock failed. Keep the last good reading to compare with.
+        if now.boot_ms == 0 {
+            return None;
+        }
         self.last.replace(now).and_then(|last| now.step_since(&last))
     }
 }
@@ -154,6 +202,13 @@ mod tests {
             last = next;
         }
         assert!(SystemBootClock.wall_ms() > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn boot_session_is_known_and_stable() {
+        let session = boot_session();
+        assert!(session.is_some());
+        assert_eq!(session, boot_session());
     }
 
     /// Both count sleep, so a clock that stops during sleep fails this on any
@@ -194,7 +249,11 @@ mod tests {
             clock.step_wall(2_000);
             assert_eq!(detector.observe(clock.reading()), None, "at the threshold");
         }
+        clock.step_wall(HOUR_MS);
+        assert_eq!(detector.observe(ClockReading { boot_ms: 0, ..clock.reading() }), None);
+        assert_eq!(detector.observe(clock.reading()), Some(HOUR_MS), "a failed reading hides no step");
         clock.reboot();
+        clock.advance(1);
         clock.step_wall(HOUR_MS);
         assert_eq!(detector.observe(clock.reading()), None, "boot clocks do not compare");
     }
