@@ -47,9 +47,11 @@
     s.setProperty("--ok-soft", rgbaFromHex(themeObj.ok, 0.13));
     s.setProperty("--ok-line", rgbaFromHex(themeObj.ok, 0.35));
     s.setProperty("--amber", themeObj.amber);
+    s.setProperty("--warn", themeObj.amber);
     s.setProperty("--amber-soft", rgbaFromHex(themeObj.amber, 0.13));
     s.setProperty("--amber-line", rgbaFromHex(themeObj.amber, 0.35));
     s.setProperty("--danger", themeObj.danger);
+    s.setProperty("--bad", themeObj.danger);
     s.setProperty("--danger-soft", rgbaFromHex(themeObj.danger, 0.13));
     s.setProperty("--danger-line", rgbaFromHex(themeObj.danger, 0.38));
     s.setProperty("--violet", themeObj.violet);
@@ -154,6 +156,9 @@
       themeUndoSnapshot = captureThemeSnapshot();
     }
     let tid = normalizePrefThemeId(nextTheme);
+    if (!tid && nextTheme && CURATED_THEMES[String(nextTheme).trim().toLowerCase()]) {
+      tid = String(nextTheme).trim().toLowerCase();
+    }
     if (!tid) tid = "obsidian";
 
     let resolved;
@@ -177,7 +182,24 @@
     } else {
       if (tid === "custom") tid = "obsidian";
       const preset = CURATED_THEMES[tid] || CURATED_THEMES.obsidian;
-      resolved = buildDerivedThemeFromCore(preset);
+      const merged = o.daemonTokens && typeof o.daemonTokens === "object"
+        ? Object.assign({}, preset, {
+            bg: o.daemonTokens.bg || preset.bg,
+            shell: o.daemonTokens.shell || preset.shell,
+            card: o.daemonTokens.card || preset.card,
+            raised: o.daemonTokens.raised || preset.raised,
+            hover: o.daemonTokens.hover || preset.hover,
+            ink: o.daemonTokens.ink || preset.ink,
+            ink2: o.daemonTokens.ink2 || preset.ink2,
+            ink3: o.daemonTokens.ink3 || preset.ink3,
+            accent: o.daemonTokens.accent || preset.accent,
+            ok: o.daemonTokens.ok || preset.ok,
+            amber: o.daemonTokens.warn || preset.amber,
+            danger: o.daemonTokens.bad || preset.danger,
+            violet: o.daemonTokens.violet || preset.violet
+          })
+        : preset;
+      resolved = buildDerivedThemeFromCore(merged);
       state.themeId = preset.id;
       if (!o.keepCustom) state.customTheme = null;
     }
@@ -233,8 +255,8 @@
     function palette(values) {
       const [baseMode, primary, secondary, contrast, saturation] = values;
       const light = baseMode === "light";
-      const neutral = light ? "#ffffff" : "#090b10";
-      const tint = light ? "#e0deda" : "#303441";
+      const neutral = light ? "#FDFCF9" : "#080A0E";
+      const tint = light ? "#EBEAE2" : "#1E2228";
       const bg = mixHex(tint, neutral, contrast / 100);
       const saturate = color => {
         const {r, g, b} = hexToRgb(color);

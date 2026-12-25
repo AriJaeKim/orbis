@@ -572,6 +572,10 @@ describe("cloud-hud.css — mobile-first, #000000 lens, and forced-colors safety
     expect(css).toContain("@media (forced-colors: active)");
     expect(css).toContain("border: 2px solid Highlight;");
     expect(css).toContain("outline: 2px solid CanvasText;");
+    expect(css).toContain("font-size: 13px;");
+    expect(css).toContain("font-weight: 600;");
+    expect(css).toContain("border: 2px solid #57F4EF;");
+    expect(css).toContain("color: #F6FBFC;");
   });
 });
 

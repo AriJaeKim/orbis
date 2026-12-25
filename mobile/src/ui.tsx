@@ -5,10 +5,22 @@ import {
 } from 'react-native';
 
 const palettes = {
-  dark: { bg: '#0d0f14', card: '#171b25', text: '#f1f3fa', muted: '#aeb8ce', line: '#343c4f',
-    accent: '#b9c7ff', onAccent: '#111a36', error: '#ffb6ba' },
-  light: { bg: '#f6f3ed', card: '#fffcf7', text: '#222539', muted: '#4d566b', line: '#c9cbd2',
-    accent: '#334b9b', onAccent: '#ffffff', error: '#94232d' },
+  dark: {
+    bg: '#080A0E', card: '#12151A', text: '#EDF0F6', muted: '#C9D0D9', line: '#1E2228',
+    accent: '#7DC9FC', onAccent: '#080A0E', error: '#F9A19E',
+  },
+  light: {
+    bg: '#F2F0EA', card: '#FDFCF9', text: '#10151D', muted: '#3F4550', line: '#EBEAE2',
+    accent: '#1159B8', onAccent: '#FDFCF9', error: '#B02429',
+  },
+  'high-contrast': {
+    bg: '#000000', card: '#07090C', text: '#FFFFFF', muted: '#E2E7ED', line: '#171B20',
+    accent: '#94DFFD', onAccent: '#000000', error: '#FBAFAE',
+  },
+  'xreal-hud': {
+    bg: '#000000', card: '#040406', text: '#F6FBFC', muted: '#DAE5E7', line: '#57F4EF',
+    accent: '#57F4EF', onAccent: '#000000', error: '#FBAFA9',
+  },
 };
 export type ThemeName = keyof typeof palettes;
 export const Theme = createContext(palettes.dark);

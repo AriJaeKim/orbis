@@ -25,7 +25,8 @@
     "forest-calm",
     "amber-terminal",
     "sakura-anime",
-    "high-contrast"
+    "high-contrast",
+    "xreal-hud"
   ]);
   const INTERFACE_STYLES = Object.freeze(["gallery", "instrument", "glass"]);
   const SIDEBAR_DENSITIES = Object.freeze(["compact", "comfortable", "spacious"]);
@@ -134,11 +135,15 @@
     ensureSidebarStyle(doc);
 
     if (win && typeof win.__fwApplyTheme === "function") {
-      win.__fwApplyTheme(state.theme_preset, { skipUndo: true, skipSave: false });
+      const applyOpts = { skipUndo: true, skipSave: false };
+      if (raw && typeof raw === "object" && raw.tokens && typeof raw.tokens === "object") {
+        applyOpts.daemonTokens = raw.tokens;
+      }
+      win.__fwApplyTheme(state.theme_preset, applyOpts);
     } else if (doc && doc.documentElement) {
       const baseMode = state.theme_preset === "alabaster"
         ? "light"
-        : state.theme_preset === "high-contrast"
+        : (state.theme_preset === "high-contrast" || state.theme_preset === "xreal-hud")
           ? "high-contrast"
           : "dark";
       doc.documentElement.setAttribute("data-theme", baseMode);
