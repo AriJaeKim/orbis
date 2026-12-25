@@ -216,7 +216,8 @@
             String(n.label).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]) + "</text>";
         }
 
-        nodeSvg += '<g data-node-id="' + n.id + '" data-muted-offline="' + (mutedOff ? 'true' : 'false') + '" style="cursor:pointer;' + (mutedOff ? 'opacity:0.28;filter:saturate(0.15);' : '') + '">' +
+        nodeSvg += '<g data-node-id="' + escapeHtml(n.id) + '" data-muted-offline="' + (mutedOff ? 'true' : 'false') +
+          '" style="cursor:pointer;' + (mutedOff ? 'opacity:0.28;filter:saturate(0.15);' : '') + '">' +
           pulseSvg +
           '<circle cx="' + x + '" cy="' + y + '" r="' + r + '" fill="' + col +
           '" fill-opacity="' + (mutedOff ? 0.28 : (rd.isOff ? 0.18 : (moving ? 0.96 : 0.34))) + '" stroke="' +

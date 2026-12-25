@@ -177,6 +177,8 @@
       win?.fwPanelReadsInvalidate?.(livePath);
       active = true;
       if (doc.documentElement) doc.documentElement.dataset.fwDemoMode = "true";
+      try { win?.__fwDelegateEventStream?.close?.(); } catch (_) {}
+      if (win) win.__fwDelegateEventStream = null;
       const banner = ensureBanner();
       banner.hidden = false;
       banner.style.display = "flex";
@@ -235,6 +237,7 @@
         banner.style.display = "none";
       }
       updateBrandBadge(false);
+      win?.__fwConnectDelegateEventStream?.();
       return { active: false };
     }
 

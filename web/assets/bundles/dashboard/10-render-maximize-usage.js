@@ -235,6 +235,33 @@
     return wt.total == null ? "?" : wt.total + (wt.partial ? "+" : "");
   }
 
+  function fwNormalizeCollab(rawOrData) {
+    const raw = (rawOrData && typeof rawOrData === "object" && !Array.isArray(rawOrData) &&
+      ("collab" in rawOrData || "recent_activity" in rawOrData))
+      ? (rawOrData.collab != null ? rawOrData.collab : rawOrData.recent_activity)
+      : rawOrData;
+    if (Array.isArray(raw)) {
+      return { available: true, items: raw, count: raw.length };
+    }
+    if (raw && typeof raw === "object") {
+      const hasContainer = "available" in raw || Array.isArray(raw.items) || Array.isArray(raw.entries) ||
+        typeof raw.count === "number" || typeof raw.total_count === "number";
+      if (!hasContainer) {
+        return { available: false, items: [], count: null };
+      }
+      const items = Array.isArray(raw.items)
+        ? raw.items
+        : (Array.isArray(raw.entries) ? raw.entries : []);
+      const available = raw.available !== false || items.length > 0;
+      const count = (typeof raw.total_count === "number" && isFinite(raw.total_count))
+        ? raw.total_count
+        : ((typeof raw.count === "number" && isFinite(raw.count)) ? raw.count : items.length);
+      return { available, items, count: available ? count : null };
+    }
+    return { available: false, items: [], count: null };
+  }
+  window.fwNormalizeCollab = fwNormalizeCollab;
+
   function saveInbox() {
     try {
       const acks = Object.assign({}, state.inboxAcks || {});

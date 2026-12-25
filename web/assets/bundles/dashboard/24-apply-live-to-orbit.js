@@ -17,7 +17,9 @@
       const fleetNodes = (data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : [];
       const wtInfo = fwNormalizeWorktrees(data.worktrees);
       const skills = Array.isArray(data.skills) ? data.skills : [];
-      const collab = Array.isArray(data.recent_activity) ? data.recent_activity : [];
+      const collabInfo = fwNormalizeCollab(data);
+      const collab = collabInfo.items;
+      const collabCount = collabInfo.count;
       const heldPools = (tg.pools || []).filter((pl) => pl.state === "hold").length;
 
       const setN = (id, patch) => { liveNodeState[id] = patch; };
@@ -182,13 +184,15 @@
 
       setN("memory-sync", {
         label: "Collab Log",
-        desc: "Append-only collab.md · " + collab.length + " recent entries loaded.",
-        loadText: collab.length + " lines",
-        latText: "LIVE",
-        status: collab.length > 0 ? "ACTIVE" : "EMPTY",
-        tone: "ok",
-        colorKey: "ok",
-        isUnknown: false,
+        desc: collabInfo.available
+          ? ("Append-only collab.md · " + collabCount + " recent entries loaded.")
+          : "Collab log unavailable from live snapshot.",
+        loadText: collabInfo.available ? (collabCount + " entries") : "UNKNOWN",
+        latText: collabInfo.available ? "LIVE" : "—",
+        status: !collabInfo.available ? "UNKNOWN" : (collabCount > 0 ? "ACTIVE" : "EMPTY"),
+        tone: collabInfo.available ? "ok" : "unknown",
+        colorKey: collabInfo.available ? "ok" : "unknown",
+        isUnknown: !collabInfo.available,
         isOff: false
       });
 
@@ -295,15 +299,19 @@
         isUnknown: false,
         isOff: false
       });
+      const hasAuditLog = Array.isArray(data.audit_log);
+      const auditArr = hasAuditLog ? data.audit_log : [];
       setN("plugins", {
         label: "Audit Log",
-        desc: (data.audit_log || []).length + " recent gate/breaker events from run-log.jsonl.",
-        loadText: (data.audit_log || []).length + " ev",
-        latText: "jsonl",
-        status: "LIVE",
-        tone: "ok",
-        colorKey: "violet",
-        isUnknown: false,
+        desc: hasAuditLog
+          ? (auditArr.length + " recent gate/breaker events from run-log.jsonl.")
+          : "Audit log telemetry unavailable from live snapshot.",
+        loadText: hasAuditLog ? (auditArr.length + " ev") : "UNKNOWN",
+        latText: hasAuditLog ? "jsonl" : "—",
+        status: hasAuditLog ? "LIVE" : "UNKNOWN",
+        tone: hasAuditLog ? "ok" : "unknown",
+        colorKey: hasAuditLog ? "violet" : "unknown",
+        isUnknown: !hasAuditLog,
         isOff: false
       });
       setN("notify-bus", {
@@ -368,9 +376,11 @@
       noteLiveChange("claude", claude.ok ? (claude.session_pct + "|" + claude.weekly_pct) : null, "Claude quota reading updated");
       noteLiveChange("codex", codex.ok ? String(codex.weekly_pct) : null, "Codex quota reading updated");
       noteLiveChange("gate-queue", gq.available ? (runLen + "|" + qLen + "|" + ((gq.running && gq.running[0] && gq.running[0].pr) || "")) : null, "CORE Gate queue changed");
-      noteLiveChange("memory-sync", collab.length + "|" + (collab[0] || "") + "|" + (collab[collab.length - 1] || ""), "Collab log updated");
-      const auditArr = data.audit_log || [];
-      noteLiveChange("plugins", auditArr.length + "|" + ((auditArr[0] && auditArr[0].ts) || ""), "Audit log event");
+      const collabKey = (entry) => (entry && typeof entry === "object")
+        ? [entry.timestamp, entry.agent, entry.type, entry.summary || entry.line || entry.message].filter(Boolean).join("|")
+        : String(entry || "");
+      noteLiveChange("memory-sync", collabInfo.available ? (collabCount + "|" + collabKey(collab[0]) + "|" + collabKey(collab[collab.length - 1])) : null, "Collab log updated");
+      noteLiveChange("plugins", hasAuditLog ? (auditArr.length + "|" + ((auditArr[0] && auditArr[0].ts) || "")) : null, "Audit log event");
       noteLiveChange("rag", prOk ? prs.map((x) => x.number + ":" + x.mergeable).join(",") : null, "Open PR state updated");
       noteLiveChange("ledger", tg.available ? String(heldPools) : null, "Team gate state updated");
       for (let i = 0; i < 8; i++) {

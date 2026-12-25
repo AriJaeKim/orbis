@@ -4,7 +4,7 @@
   const topActions = page && page.querySelector(".orch-top-actions");
   if (!page || !topActions || document.getElementById("orchToggleFilesBtn")) return;
 
-  const isDemo = !!window.FW_DEMO;
+  const isDemoMode = () => Boolean(window.fwDemoActive?.() || window.FW_DEMO);
 
   // 1. Add Files & Git/PRs toggle buttons in Main Chat header
   const filesBtn = document.createElement("button");
@@ -122,7 +122,7 @@
       fList.textContent = "Loading workspace tree…";
     }
     let data;
-    if (isDemo) {
+    if (isDemoMode()) {
       data = {
         ok: true,
         root: root || "fleet-watch-demo",
@@ -222,7 +222,7 @@
     fPrev.hidden = false;
     fPrevPath.textContent = relPath;
     fCode.textContent = "Loading…";
-    if (isDemo) {
+    if (isDemoMode()) {
       fCode.textContent = "# Demo preview for " + relPath + "\n# Read-only workspace viewer (<= 64 KiB)\n";
       return;
     }
@@ -284,7 +284,7 @@
     let gitInfo = { ok: false, root: null, branch: null, dirty: null, ahead: null, behind: null };
     let liveSnap = null;
     try { liveSnap = (typeof liveData !== "undefined" && liveData) ? liveData : null; } catch (_) {}
-    if (!isDemo) {
+    if (!isDemoMode()) {
       const [gr, lr] = await Promise.allSettled([
         fwPanelRead("/v1/workspace/git?root=" + encodeURIComponent(root || "")),
         liveSnap ? { data: liveSnap } : fwPanelRead("/v1/live")

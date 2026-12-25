@@ -34,7 +34,7 @@ if (window.location?.search && new URLSearchParams(window.location.search).getAl
 window.fwLivePath = "/v1/live";
 window.fwCustomProvidersPath = "/v1/providers/custom";
 function fwDemoActive() {
-  return document.documentElement?.dataset?.fwDemoMode === "true";
+  return document.documentElement?.dataset?.fwDemoMode === "true" || window.FW_DEMO === true;
 }
 function fwSyntheticSnapshot(data) {
   return data?.demo_mode === true || data?.status?.demo_mode === true || data?.synthetic === true;
@@ -4785,7 +4785,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   </div>
                   <div class="customize-field is-full">
                     <label for="settingsAddProvApiKey">API Key or Env Var</label>
-                    <input class="settings-input mono" id="settingsAddProvApiKey" type="password" autocomplete="off" maxlength="160" placeholder="ENV:OPENAI_API_KEY or paste key">
+                    <input class="settings-input mono" id="settingsAddProvApiKey" type="password" autocomplete="off" maxlength="160" placeholder="ORBIS_CUSTOM_PROVIDER_KEY_* / FW_CUSTOM_KEY_*">
                   </div>
                   <div class="customize-field">
                     <label for="settingsAddProvModel">Default Model</label>
@@ -7295,7 +7295,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
   // The string renderer cannot attach private thumbnail handlers until the

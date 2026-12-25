@@ -71,14 +71,25 @@
     else form.appendChild(details);
 
     form.addEventListener("submit", () => {
-      const rawName = (document.getElementById(pfx + "Name")?.value || "").trim();
+      if (form.__fwSubmitAborted) {
+        form.__fwSubmitAborted = false;
+        return;
+      }
+      const snap = form.__fwLastSubmittedProvider || null;
+      form.__fwLastSubmittedProvider = null;
+      const rawName = (document.getElementById(pfx + "Name")?.value || snap?.name || "").trim();
       if (!rawName) return;
-      const slug = rawName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "custom-provider";
-      const runEval = !!cb.checked;
+      if (window.fwDemoActive?.() || window.FW_DEMO) return;
+      const slug = snap?.slug ||
+        rawName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "").slice(0, 40) ||
+        "custom-provider";
+      const modelName = (document.getElementById(pfx + "Model")?.value || "").trim() ||
+        (snap?.model || "").trim() || slug;
+      const runEval = snap ? !!snap.runEval : !!cb.checked;
       apiJson("/v1/providers/eval", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: slug, model: rawName, skip_eval: !runEval })
+        body: JSON.stringify({ provider: slug, model: modelName, skip: !runEval })
       }).then((res) => {
         if (!runEval) toast("Saved " + rawName + " (capability eval skipped by opt-out)");
         else if (res && res.profile && typeof res.profile.overall_score === "number") {

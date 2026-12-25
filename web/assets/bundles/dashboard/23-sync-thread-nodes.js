@@ -83,7 +83,6 @@
       }
 
       // Remote machine active tasks & traces -> orbiting satellites around their respective peer node
-      const remoteTasksList = Array.isArray(data.remote_tasks) ? data.remote_tasks : [];
       const peerOuterIds = ["tauri", "cli", "mobile", "laptop", "workstation", "schedules", "agent-loops", "worktrees"];
       const fleetPeers = (data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes.filter((fn) => !fn.is_self) : [];
       const hostToOuter = Object.create(null);
@@ -92,6 +91,18 @@
           hostToOuter[String(fleetPeers[pi].host).toLowerCase()] = peerOuterIds[pi];
         }
       }
+      const remoteTasksList = Array.isArray(data.remote_tasks)
+        ? data.remote_tasks
+        : running
+          .filter((r) => r && r.runner_host && hostToOuter[String(r.runner_host).toLowerCase()])
+          .map((r, idx) => ({
+            id: r.id || r.pr || idx,
+            host: r.runner_host,
+            title: "CORE #" + (r.pr != null ? r.pr : (idx + 1)),
+            provider: "gate",
+            status: "running",
+            is_remote: true
+          }));
       remoteTasksList.forEach((rt, ridx) => {
         if (!rt || !rt.is_remote) return;
         const oid = hostToOuter[String(rt.host || "").toLowerCase()];

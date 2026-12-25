@@ -95,7 +95,7 @@
     saveProjects();
     renderOverviewPinned();
     const submitted = p.goal;
-    if (!connected) window.showToast?.("Project goal saved locally");
+    if (!isConnected()) window.showToast?.("Project goal saved locally");
     else {
       window.showToast?.("Project goal pending");
       pending.then(() => {

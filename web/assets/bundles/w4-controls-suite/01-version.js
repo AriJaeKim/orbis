@@ -29,7 +29,7 @@
 
   function isDemo() {
     if (typeof cfg.demo === "boolean") return cfg.demo;
-    return root.FWX_DEMO === true || root.FW_DEMO === true;
+    return Boolean(root.fwDemoActive?.() || root.FWX_DEMO === true || root.FW_DEMO === true);
   }
 
   function configure(next) {

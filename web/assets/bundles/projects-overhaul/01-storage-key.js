@@ -31,9 +31,11 @@
     return DEFAULT_PROJECTS.slice();
   }
 
+  const isDemoMode = () => Boolean(window.fwDemoActive?.() || window.FW_DEMO);
+  const isConnected = () => Boolean(window.location?.protocol?.startsWith("http") && !isDemoMode());
   let projectsHydrationInFlight = false;
   async function hydrateProjectsFromDaemonWorkspaces() {
-    if (projects.length > 0 || projectsHydrationInFlight) return;
+    if (isDemoMode() || projects.length > 0 || projectsHydrationInFlight) return;
     projectsHydrationInFlight = true;
     const fetchInit = { credentials: "same-origin", cache: "no-store" };
     const fetchWorkspaceJson = async (url) => {
@@ -102,11 +104,14 @@
       projectsHydrationInFlight = false;
     }
   }
-  if (!window.location?.protocol?.startsWith("http") || window.FW_DEMO) setTimeout(hydrateProjectsFromDaemonWorkspaces, 300);
+  if (!window.location?.protocol?.startsWith("http") && !isDemoMode()) setTimeout(hydrateProjectsFromDaemonWorkspaces, 300);
   window.addEventListener("fw-tab-change", (ev) => {
     const tab = ev && ev.detail && ev.detail.tab;
     if (tab === "project" || tab === "projects" || tab === "overview") {
-      fwAfterPaint(() => connected ? syncProjects() : hydrateProjectsFromDaemonWorkspaces());
+      fwAfterPaint(() => {
+        if (isDemoMode()) return;
+        return isConnected() ? syncProjects() : hydrateProjectsFromDaemonWorkspaces();
+      });
     }
   });
 
@@ -251,7 +256,7 @@
   let activeSort = "pinned_prio";
   let activeDetailSection = "all";
 
-  const connected = window.location?.protocol?.startsWith("http") && !window.FW_DEMO;
+  const connected = isConnected();
   let pending = Promise.resolve();
   let roots = [];
   const dirty = new Set(cachedProjects.filter(p => p.pendingSync).map(p => p.id));
@@ -298,7 +303,7 @@
   }
 
   function saveProjects() {
-    for (const p of connected ? projects : []) {
+    for (const p of isConnected() ? projects : []) {
       const value = JSON.stringify(p);
       if (snapshots.get(p.id) === value) continue;
       snapshots.set(p.id, value);

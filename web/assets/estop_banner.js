@@ -470,7 +470,7 @@
   root.fwEstopBanner = api;
 
   async function autoInit() {
-    if (root.FW_DEMO || typeof document === "undefined" || typeof fetch !== "function") return;
+    if (root.fwDemoActive?.() || root.FW_DEMO || typeof document === "undefined" || typeof fetch !== "function") return;
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const mounted = mount({ routes: V1_ROUTES });

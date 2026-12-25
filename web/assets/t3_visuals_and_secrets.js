@@ -254,7 +254,7 @@
   // `force` means the event stream reported a change. It skips the poll gap, and waits
   // for a read in flight or a hidden page instead of being dropped.
   async function pollPendingSecrets({ force = false } = {}) {
-    if (window.FW_DEMO) return;
+    if (window.fwDemoActive?.() || window.FW_DEMO) return;
     if (document.hidden || pollInFlight) {
       forcedPollWaiting ||= force;
       return;

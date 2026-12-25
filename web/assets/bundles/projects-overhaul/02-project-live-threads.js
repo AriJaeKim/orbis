@@ -115,7 +115,7 @@
   }
 
   function syncProjects() {
-    if (!connected) return Promise.resolve();
+    if (!isConnected()) return Promise.resolve();
     if (projectSync) return projectSync;
     projectSync = serialize(async () => {
       // A remote 401 already has one interactive explanation and retry path.
@@ -187,7 +187,7 @@
   async function addProject(raw) {
     const p = projectRecord(raw);
     return serialize(async () => {
-      if (connected) await persist(p);
+      if (isConnected()) await persist(p);
       projects.unshift(p);
       cacheProjects();
       renderAll();
@@ -244,7 +244,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function byId(id) { return document.getElementById(id); }

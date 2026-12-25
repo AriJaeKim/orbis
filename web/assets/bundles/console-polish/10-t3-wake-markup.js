@@ -350,17 +350,29 @@
     window.fwEstopBanner?.handleHeartbeat?.();
   }
   if (!window.FW_DEMO && window.fwDelegateEvents) {
-    (async () => {
-      const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
-      window.__fwDelegateEventStream = window.fwDelegateEvents.connect({
-        url: V1_ROUTES.getEventsStream,
-        onChange: onDelegateEvents,
-        onResync: () => onStreamResync(V1_ROUTES.getDelegates),
-        onOpenRequests,
-        onLocalReading,
-        onHeartbeat: onStreamHeartbeat,
-      });
-    })().catch(() => {});
+    let delegateStreamConnecting = false;
+    window.__fwConnectDelegateEventStream = () => {
+      if (window.FW_DEMO || window.fwDemoActive?.() || !window.fwDelegateEvents) return;
+      if (window.__fwDelegateEventStream || delegateStreamConnecting) return;
+      delegateStreamConnecting = true;
+      (async () => {
+        try {
+          const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
+          if (window.fwDemoActive?.() || window.FW_DEMO || window.__fwDelegateEventStream) return;
+          window.__fwDelegateEventStream = window.fwDelegateEvents.connect({
+            url: V1_ROUTES.getEventsStream,
+            onChange: onDelegateEvents,
+            onResync: () => onStreamResync(V1_ROUTES.getDelegates),
+            onOpenRequests,
+            onLocalReading,
+            onHeartbeat: onStreamHeartbeat,
+          });
+        } finally {
+          delegateStreamConnecting = false;
+        }
+      })().catch(() => {});
+    };
+    window.__fwConnectDelegateEventStream();
   }
   if (typeof fwVisibleInterval === "function") {
     fwVisibleInterval(() => window.fwThreadTranscript.tickElapsed(activeChatStream()), SUBAGENT_CLOCK_TICK_MS);

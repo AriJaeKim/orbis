@@ -197,19 +197,51 @@
           form.reset();
         });
       }
+      const RAW_SECRET_RE = /^(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{16,}|xoxb-[A-Za-z0-9-]{12,}|Bearer\s+\S+)/i;
+      const inferCustomKind = (cat, nm, url) => {
+        const probe = (nm + " " + url).toLowerCase();
+        if (!url || cat === "Harness") return "custom_cli";
+        if (/ollama|:11434/.test(probe)) return "ollama";
+        if (/llama\.?cpp|:8080/.test(probe)) return "llamacpp";
+        if (/openrouter/.test(probe)) return "openrouter";
+        if (/groq/.test(probe)) return "groq";
+        if (/deepseek/.test(probe)) return "deepseek";
+        if (/anthropic/.test(probe)) return "anthropic_compatible";
+        return "openai_compatible";
+      };
       form.addEventListener("submit", (e) => {
         e.preventDefault();
-        const name = ($(pfx + "Name").value || "").trim().slice(0, 40);
+        form.__fwSubmitAborted = false;
+        const name = ($(pfx + "Name")?.value || "").trim().slice(0, 40);
         if (!name) return;
-        const category = $(pfx + "Type").value || "Cloud";
-        const color = $(pfx + "Color").value || "ok";
-        const short = ($(pfx + "Short").value || "").trim().slice(0, 28) || (category === "Local" ? "Local GPU" : category === "Compute" ? "Remote Compute" : category ===
+        const category = $(pfx + "Type")?.value || "Cloud";
+        const color = $(pfx + "Color")?.value || "ok";
+        const hosts = ($(pfx + "Hosts")?.value || "").trim().slice(0, 200);
+        const rawApiKey = ($(pfx + "ApiKey")?.value || "").trim().slice(0, 160);
+        const envCandidate = rawApiKey.replace(/^ENV:\s*/i, "").trim();
+        if (envCandidate) {
+          if (RAW_SECRET_RE.test(rawApiKey) || RAW_SECRET_RE.test(envCandidate)) {
+            form.__fwSubmitAborted = true;
+            showToast("Use an env var name (ORBIS_CUSTOM_PROVIDER_KEY_* or FW_CUSTOM_KEY_*) — raw API keys are never saved");
+            return;
+          }
+          if (!(envCandidate.length <= 128 && /^(?:ORBIS_CUSTOM_PROVIDER_KEY_|FW_CUSTOM_KEY_)[A-Z0-9_]+$/.test(envCandidate))) {
+            form.__fwSubmitAborted = true;
+            showToast("API Key env var must start with ORBIS_CUSTOM_PROVIDER_KEY_ or FW_CUSTOM_KEY_ (e.g. ORBIS_CUSTOM_PROVIDER_KEY_DEEPSEEK)");
+            return;
+          }
+        }
+        const defaultModel = ($(pfx + "Model")?.value || "").trim().slice(0, 80);
+        const slotsRaw = parseInt($(pfx + "Slots")?.value, 10);
+        const maxSlots = Number.isFinite(slotsRaw) ? Math.max(1, Math.min(32, slotsRaw)) : 1;
+        const short = ($(pfx + "Short")?.value || "").trim().slice(0, 28) || (category === "Local" ? "Local GPU" : category === "Compute" ? "Remote Compute" : category ===
           "Harness" ? "Agent Harness" : "Rolling cap");
-        const pct = Math.max(0, Math.min(100, parseInt($(pfx + "Pct").value, 10) || 25));
-        const remaining = ($(pfx + "Remaining").value || "").trim().slice(0, 36) || "Ready";
-        const slug = "custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
-
-        state.providers.push({
+        const pct = Math.max(0, Math.min(100, parseInt($(pfx + "Pct")?.value, 10) || 25));
+        const remaining = ($(pfx + "Remaining")?.value || "").trim().slice(0, 36) || "Ready";
+        const slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "").slice(0, 40) ||
+          ("custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6));
+        const customKind = inferCustomKind(category, name, hosts);
+        const entry = {
           id: slug,
           name: name,
           category: category,
@@ -225,14 +257,53 @@
           color: color,
           proOnly: false,
           custom: true,
-          enabledOnOverview: true
-        });
+          enabledOnOverview: true,
+          hosts: hosts || undefined,
+          apiKeyEnv: envCandidate || undefined,
+          defaultModel: defaultModel || undefined,
+          maxSlots: maxSlots
+        };
+        const existingIdx = state.providers.findIndex((p) => p && p.id === slug && p.custom);
+        if (existingIdx >= 0) state.providers[existingIdx] = entry;
+        else state.providers.push(entry);
         state.overviewBlocks.providerBlocks = true;
         saveCustomization();
         applyOverviewBlockVisibility();
         renderOverviewStatus();
         renderQuotas();
         renderCustomizeModal();
+        const runEvalEl = $(pfx + "RunEvalCb");
+        form.__fwLastSubmittedProvider = {
+          name,
+          slug,
+          model: defaultModel || slug,
+          runEval: runEvalEl ? !!runEvalEl.checked : true
+        };
+        const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
+        const customPath = window.fwCustomProvidersPath;
+        if (!isDemo && customPath && typeof fetch === "function") {
+          fetch(customPath, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id: slug,
+              display_name: name,
+              kind: customKind,
+              base_url: hosts,
+              api_key_env: envCandidate || null,
+              default_model: defaultModel || null
+            })
+          }).then(async (res) => {
+            if (res && res.ok) window.__fwReloadModelCatalog?.();
+            else if (res) {
+              const errBody = await res.json?.().catch(() => null);
+              const errCode = (errBody && errBody.error && errBody.error.code) || (typeof errBody?.error === "string" ? errBody.error : "");
+              const detail = errCode ? ("HTTP " + res.status + " " + errCode) : ("HTTP " + res.status);
+              showToast("Added " + name + " locally (daemon sync " + detail + ")");
+            }
+          }).catch(() => {});
+        }
         form.reset();
         form.classList.remove("is-open");
         showToast("Added " + name + " to Overview");

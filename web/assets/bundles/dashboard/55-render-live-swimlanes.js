@@ -18,9 +18,14 @@
     const codex = provs.codex || {};
     const gemini = provs.gemini || {};
     const gq = data.gate_queue || {};
+    const gqRunList = Array.isArray(gq.running) ? gq.running : [];
+    const gqQList = Array.isArray(gq.queued) ? gq.queued : [];
     const te = data.timeline_estimates || {};
     const teRunList = Array.isArray(te.running) ? te.running : [];
     const teQList = Array.isArray(te.queued) ? te.queued : [];
+    const effRunList = teRunList.length > 0 ? teRunList : gqRunList;
+    const effQList = teQList.length > 0 ? teQList : gqQList;
+    const gqAvailable = gq.available !== false || effRunList.length > 0 || effQList.length > 0;
     const teDrain = te.queue_drain || {};
     const teRunByPr = {};
     const teQByPr = {};
@@ -30,7 +35,9 @@
     // Update Timeline header summary chip (Queue drain ETA + Calibrated/Est.)
     const summaryChip = $("swimlaneEtaSummaryChip");
     if (summaryChip) {
-      const hasWork = (teDrain.running_count || 0) > 0 || (teDrain.queued_count || 0) > 0;
+      const runCnt = teDrain.running_count != null ? teDrain.running_count : effRunList.length;
+      const qCnt = teDrain.queued_count != null ? teDrain.queued_count : effQList.length;
+      const hasWork = runCnt > 0 || qCnt > 0;
       const drainConf = teDrain.calibrated && teDrain.n > 0
         ? ('<span class="eta-conf-pill is-cal">Calibrated (n=' + escapeHtml(teDrain.n) + ')</span>')
         : '<span class="eta-conf-pill is-est">Est.</span>';
@@ -42,6 +49,14 @@
         summaryChip.innerHTML =
           '<span>Queue drain: <strong>' + escapeHtml(drainRange) + '</strong>' + escapeHtml(drainClock) + '</span>' +
           drainConf;
+      } else if (hasWork) {
+        summaryChip.innerHTML =
+          '<span>Queue drain: <strong>' + escapeHtml(runCnt + " running · " + qCnt + " queued") + '</strong></span>' +
+          '<span class="eta-conf-pill is-est">Live</span>';
+      } else if (!gqAvailable) {
+        summaryChip.innerHTML =
+          '<span>Queue drain: <strong>Unknown</strong></span>' +
+          '<span class="eta-conf-pill is-est">Unavailable</span>';
       } else {
         const fc = (te.classes && (te.classes.full_core || te.classes.all_core)) || null;
         const typ = fc ? fmtEtaRange(fc.p50_s, fc.p80_s) : "~6–10m";
@@ -56,61 +71,76 @@
     const etaBody = $("liveSwimlaneEtaBody");
     if (etaStrip && etaBody) {
       const rows = [];
-      teRunList.forEach((rEst) => {
-        const elTxt = fmtEtaMins(rEst.elapsed_s) + " elapsed";
-        const remTxt = fmtEtaRange(rEst.rem_p50_s, rEst.rem_p80_s) + " left (P50–P80)";
-        const clkTxt = (rEst.eta_p50_ts && rEst.eta_p80_ts) ? (" · ETA " + fmtEtaClockRange(rEst.eta_p50_ts, rEst.eta_p80_ts)) : "";
+      effRunList.forEach((rEst) => {
+        const hasRem = rEst.rem_p50_s != null && rEst.rem_p80_s != null;
+        const elTxt = rEst.elapsed_s != null ? (fmtEtaMins(rEst.elapsed_s) + " elapsed") : "running";
+        const detailTxt = hasRem
+          ? (elTxt + " · " + fmtEtaRange(rEst.rem_p50_s, rEst.rem_p80_s) + " left (P50–P80)" +
+            ((rEst.eta_p50_ts && rEst.eta_p80_ts) ? (" · ETA " + fmtEtaClockRange(rEst.eta_p50_ts, rEst.eta_p80_ts)) : ""))
+          : [elTxt, rEst.head_short ? ("HEAD " + rEst.head_short) : "", rEst.runner_host || ""].filter(Boolean).join(" · ");
         rows.push(
           '<div class="swimlane-eta-row is-running">' +
             '<div class="swimlane-eta-row-main">' +
               '<span class="led accent"></span>' +
               '<span class="swimlane-eta-pr mono">PR #' + escapeHtml(rEst.pr) + '</span>' +
-              '<span class="swimlane-eta-detail mono">' + escapeHtml(elTxt + " · " + remTxt + clkTxt) + '</span>' +
+              '<span class="swimlane-eta-detail mono">' + escapeHtml(detailTxt) + '</span>' +
             '</div>' +
-            fmtEtaConfPill(rEst) +
+            (hasRem ? fmtEtaConfPill(rEst) : '<span class="eta-conf-pill is-est">LIVE</span>') +
           '</div>'
         );
       });
-      teQList.slice(0, 5).forEach((qEst) => {
-        const durTxt = fmtEtaRange(qEst.dur_p50_s, qEst.dur_p80_s);
-        const clkTxt = fmtEtaClockRange(qEst.finish_p50_ts, qEst.finish_p80_ts);
+      effQList.slice(0, 5).forEach((qEst, idx) => {
+        const hasDur = qEst.dur_p50_s != null && qEst.dur_p80_s != null;
+        const pos = qEst.position != null ? qEst.position : (idx + 1);
+        const detailTxt = hasDur
+          ? (fmtEtaRange(qEst.dur_p50_s, qEst.dur_p80_s) + " · ETA " + fmtEtaClockRange(qEst.finish_p50_ts, qEst.finish_p80_ts))
+          : [qEst.head_short ? ("HEAD " + qEst.head_short) : "", qEst.slot ? ("slot:" + qEst.slot) : "waiting"].filter(Boolean).join(" · ");
         rows.push(
           '<div class="swimlane-eta-row">' +
             '<div class="swimlane-eta-row-main">' +
-              '<span class="swimlane-eta-pr mono">Q#' + escapeHtml(qEst.position) + ' · PR #' + escapeHtml(qEst.pr) + '</span>' +
-              '<span class="swimlane-eta-detail mono">' + escapeHtml(durTxt + " · ETA " + clkTxt) + '</span>' +
+              '<span class="swimlane-eta-pr mono">Q#' + escapeHtml(pos) + ' · PR #' + escapeHtml(qEst.pr) + '</span>' +
+              '<span class="swimlane-eta-detail mono">' + escapeHtml(detailTxt) + '</span>' +
             '</div>' +
-            fmtEtaConfPill(qEst) +
+            (hasDur ? fmtEtaConfPill(qEst) : '<span class="eta-conf-pill is-est">QUEUED</span>') +
           '</div>'
         );
       });
-      if (teQList.length > 5) {
-        const lastQ = teQList[teQList.length - 1];
+      if (effQList.length > 5) {
+        const lastQ = effQList[effQList.length - 1];
+        const finalEta = (lastQ.finish_p50_ts && lastQ.finish_p80_ts)
+          ? (" ETA " + fmtEtaClockRange(lastQ.finish_p50_ts, lastQ.finish_p80_ts))
+          : "";
         rows.push(
-          '<div class="swimlane-eta-more mono">+' + escapeHtml(teQList.length - 5) + ' more queued · Final PR #' + escapeHtml(lastQ.pr) + ' ETA ' + escapeHtml(fmtEtaClockRange(
-            lastQ.finish_p50_ts, lastQ.finish_p80_ts)) + '</div>'
+          '<div class="swimlane-eta-more mono">+' + escapeHtml(effQList.length - 5) + ' more queued · Final PR #' + escapeHtml(lastQ.pr) + escapeHtml(finalEta) + '</div>'
         );
       }
       etaBody.innerHTML = rows.length > 0
         ? rows.join("")
-        : '<div class="live-empty-note" style="padding:6px 8px;">CORE gate queue is idle (0 running, 0 queued).</div>';
+        : ('<div class="live-empty-note" style="padding:6px 8px;">' +
+          (gqAvailable ? 'CORE gate queue is idle (0 running, 0 queued).' : 'CORE gate queue status unavailable.') + '</div>');
 
-      const rCnt = teRunList.length;
-      const qCnt = teQList.length;
+      const rCnt = effRunList.length;
+      const qCnt = effQList.length;
       if ($("liveSwimlaneEtaLed")) {
-        $("liveSwimlaneEtaLed").className = "led " + (rCnt > 0 ? "accent" : "ok");
+        $("liveSwimlaneEtaLed").className = "led " + (!gqAvailable ? "" : (rCnt > 0 ? "accent" : "ok"));
       }
       if ($("liveSwimlaneEtaPill")) {
-        $("liveSwimlaneEtaPill").textContent = rCnt > 0 ? (rCnt + " RUN · " + qCnt + " Q") : ("IDLE · " + qCnt + " Q");
-        $("liveSwimlaneEtaPill").className = "tag mono " + (rCnt > 0 ? "accent" : "ok");
+        $("liveSwimlaneEtaPill").textContent = !gqAvailable
+          ? "UNKNOWN"
+          : (rCnt > 0 ? (rCnt + " RUN · " + qCnt + " Q") : ("IDLE · " + qCnt + " Q"));
+        $("liveSwimlaneEtaPill").className = "tag mono " + (!gqAvailable ? "" : (rCnt > 0 ? "accent" : "ok"));
       }
       if ($("liveSwimlaneEtaSummary")) {
-        if (rCnt > 0) {
-          const r0 = teRunList[0];
-          const rem0 = fmtEtaRange(r0.rem_p50_s, r0.rem_p80_s) + " left";
+        if (!gqAvailable) {
+          $("liveSwimlaneEtaSummary").textContent = "CORE gate queue unknown";
+        } else if (rCnt > 0) {
+          const r0 = effRunList[0];
+          const rem0 = (r0.rem_p50_s != null && r0.rem_p80_s != null)
+            ? (fmtEtaRange(r0.rem_p50_s, r0.rem_p80_s) + " left")
+            : (r0.elapsed_s != null ? (fmtEtaMins(r0.elapsed_s) + " elapsed") : "running");
           $("liveSwimlaneEtaSummary").textContent = "PR #" + r0.pr + " · " + rem0 + (qCnt > 0 ? (" · " + qCnt + " queued") : "");
         } else if (qCnt > 0) {
-          const q0 = teQList[0];
+          const q0 = effQList[0];
           $("liveSwimlaneEtaSummary").textContent = qCnt + " queued · Next PR #" + q0.pr;
         } else {
           $("liveSwimlaneEtaSummary").textContent = "Idle · 0 running · 0 queued";
@@ -224,7 +254,7 @@
       const prs = (data.open_prs && Array.isArray(data.open_prs.items)) ? data.open_prs.items : [];
       const wtInfo = fwNormalizeWorktrees(data.worktrees);
       const worktrees = wtInfo.items || [];
-      const activity = Array.isArray(data.recent_activity) ? data.recent_activity : [];
+      const activity = fwNormalizeCollab(data).items;
       const runPrSet = {};
       const qPrSet = {};
       runList.forEach((r) => { runPrSet[String(r.pr)] = r; });
@@ -280,8 +310,10 @@
         });
       });
 
-      activity.forEach((line) => {
-        const s = String(line || "");
+      activity.forEach((entry) => {
+        const s = (entry && typeof entry === "object")
+          ? String(entry.summary || entry.line || entry.message || [entry.agent, entry.type].filter(Boolean).join(" ") || "")
+          : String(entry || "");
         if (/\b(web-app|api-service|integration|plugin|worker)\b/i.test(s) && buckets["Apps & Services"].length < 4) {
           const clean = s.replace(/^#+\s*/, "").slice(0, 48);
           buckets["Apps & Services"].push({

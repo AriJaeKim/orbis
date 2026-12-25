@@ -158,7 +158,7 @@
         return { ok: false, error: "Lost connection to the running turn. Check the thread before retrying." };
       };
 
-      if (promptId && !window.FW_DEMO && typeof window.EventSource === "function") {
+      if (promptId && !window.FW_DEMO && !window.fwDemoActive?.() && typeof window.EventSource === "function") {
         try {
           const traceUrl = tracePath + "&stream=1";
           const es = new window.EventSource(traceUrl);

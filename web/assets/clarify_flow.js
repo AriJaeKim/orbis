@@ -284,7 +284,7 @@
     try {
       let data;
       const activeMode = (document.documentElement.getAttribute("data-mode") || "default").toLowerCase();
-      if (window.FW_DEMO) {
+      if (window.fwDemoActive?.() || window.FW_DEMO) {
         const byMode = {
           default: [
             "What does 'done' look like for you in plain English?",
