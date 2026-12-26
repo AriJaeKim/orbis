@@ -201,10 +201,17 @@ def _suite_scope(row):
     if not isinstance(lane, str) or lane not in (FULL_CORE, *FAST_CORE_COMMANDS):
         raise InputError("invalid_receipt_scope")
     fast_commands = {name: (cwd, argv) for name, cwd, argv in FAST_CORE_COMMANDS.get(lane, ())}
+    # Only full CORE can reconcile guardrail evidence with the suite totals.
+    if row["status"] == "passed" and (fast_commands or "core" not in selected):
+        checks = row.get("checks", [])
+        if ("safety_guardrails" in row or not isinstance(checks, list)
+                or any(not isinstance(check, dict) or not isinstance(check.get("name"), str)
+                       or check["name"] in GUARDRAILS for check in checks)):
+            raise InputError("invalid_receipt_scope")
+
     if fast_commands:
         count = row.get("changed_path_count")
         if (selected != ["core"] or type(count) is not int or count <= 0
-                or (row["status"] == "passed" and "safety_guardrails" in row)
                 or any(not isinstance(row.get(key), str) or not FULL_SHA.fullmatch(row[key])
                        for key in ("core_pr_base", "core_pr_head"))):
             raise InputError("invalid_receipt_scope")

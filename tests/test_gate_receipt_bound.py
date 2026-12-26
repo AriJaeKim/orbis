@@ -72,6 +72,26 @@ class BoundReceiptTests(unittest.TestCase):
                 self.assertEqual(result["identity"]["tested_merge"], HEAD)
                 self.assertEqual(result["suite_totals"], {"core": {"ran": 1, "failed": 0, "skipped": 0}})
 
+    def test_guardrails_require_a_scope_that_validates_them(self):
+        commands = gate.FAST_CORE_COMMANDS["fast_docs"]
+        fast_docs = dict(core_lane="fast_docs", changed_path_count=1, core_pr_base=BASE, core_pr_head=PR_HEAD,
+                         modules=[dict(module("core", cwd=cwd, argv=argv), name=name) for name, cwd, argv in commands],
+                         core_commands=[dict(cwd=cwd, argv=argv) for _, cwd, argv in commands])
+        mutation = dict(name="mutation_spot_check", status="passed", returncode=0, ran=1, skipped=0, failed=0,
+                        report=dict(ok=False, enabled=True, status="MUTANT_SURVIVED", exit_code=1))
+        for suite in ("core", "gui", "integration"):
+            receipt = self.write_receipt(selected=(suite,), **(fast_docs if suite == "core" else {}))
+            sidecar = self.write_sidecar(suite=suite, slot=suite)
+            self.assertTrue(self.check(**self.expect(expect_slot=suite))["ok"], suite)
+            for extra in (dict(checks=[mutation]), dict(safety_guardrails={"mutation_and_drift_canaries": True})):
+                with self.subTest(suite=suite, fields=list(extra)):
+                    data = json.dumps(dict(receipt, **extra)).encode()
+                    self.receipt.write_bytes(data)
+                    bound = dict(sidecar, receipt_sha256=gate.receipt_digest(data))
+                    self.sidecar.write_text(json.dumps(bound), encoding="utf-8")
+                    result = self.check(**self.expect(expect_slot=suite))
+                    self.assertEqual((result["ok"], result["reason"]), (False, "invalid_receipt_scope"))
+
     def test_moved_head_or_base_and_other_identities_are_refused(self):
         self.write_receipt()
         self.write_sidecar()
