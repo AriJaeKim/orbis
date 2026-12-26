@@ -39,6 +39,7 @@ pub fn codex_five_hour(entry: &Map<String, Value>) -> CodexFiveHour {
         })
     })
         || entry.get("five_hour").is_some_and(|v| !v.is_null())
+        || entry.get("session_pct").is_some_and(|v| !v.is_null())
         || ["primary", "secondary"].iter().any(|key| {
             entry.get(*key).is_some_and(|w| w["window_min"].as_f64() == Some(FIVE_HOUR_WINDOW_MINUTES))
         })
@@ -80,4 +81,24 @@ pub fn has_valid_plan_windows(candidate: &Map<String, Value>, provider: &str) ->
                     && m["window_minutes"].as_f64() == Some(minutes)
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn weekly_only_codex_rejects_any_non_null_session_reading() {
+        let mut entry = json!({
+            "five_hour_applicable": false, "plan_type": "pro", "advertised_min": [10080],
+            "five_hour": null, "session_pct": null
+        });
+        let entry = entry.as_object_mut().unwrap();
+        assert_eq!(codex_five_hour(entry), CodexFiveHour::NotApplicable);
+        for pct in [json!(100), json!(0), json!("invalid")] {
+            entry.insert("session_pct".into(), pct);
+            assert_eq!(codex_five_hour(entry), CodexFiveHour::Conflicting);
+        }
+    }
 }

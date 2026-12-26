@@ -299,7 +299,8 @@ fn evaluate_candidate_row(
     };
 
     let scope_complete = cand.get("scope_complete").and_then(Value::as_bool) == Some(true);
-    let plan_valid = if live {
+    // Older live meters can omit the plan. A supplied plan must match the windows.
+    let plan_valid = if live && !cand.contains_key("plan") {
         cand.get("provider").and_then(Value::as_str) == Some(provider)
     } else {
         has_valid_plan_windows(cand, provider)
@@ -555,8 +556,11 @@ fn live_candidates(doc: &Map<String, Value>, now: f64) -> Vec<Value> {
             let mut candidate = json!({
                 "provider": provider, "scope_complete": complete, "meters": readings
             });
-            if weekly_only {
-                candidate["five_hour_applicable"] = json!(false);
+            if let Some(plan) = entry.get("plan_type") {
+                candidate["plan"] = json!(plan.as_str().map(|p| p.trim().to_ascii_lowercase()));
+            }
+            if let Some(flag) = entry.get("five_hour_applicable").filter(|_| source == "codex") {
+                candidate["five_hour_applicable"] = json!(flag.as_bool());
             }
             candidates.push(candidate);
         }

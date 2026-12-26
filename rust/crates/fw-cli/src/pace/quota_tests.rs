@@ -71,31 +71,72 @@ fn weekly_only_balance_requires_consistent_plan_evidence() {
     assert_eq!(balance_row(&candidate)["known"], false);
 }
 
-#[test]
-fn live_weekly_only_needs_a_fresh_uncontradicted_boolean() {
-    let mut doc = json!({"updated_at": NOW, "meters": {"codex": {
+fn live_codex() -> Value {
+    json!({"updated_at": NOW, "meters": {"codex": {
         "ok": true, "stale": false, "as_of": NOW, "checked_at": NOW,
         "primary": {"window_min": 10080, "pct": 37, "resets_at_epoch": NOW + 86400.0}
-    }}});
-    let read = |doc: &Value| {
-        let candidates = live_candidates(doc.as_object().unwrap(), NOW);
-        let candidate = candidates.first().and_then(Value::as_object);
-        evaluate_candidate_row("openai", candidate, NOW, 1800., false, true).0
-    };
-    assert_eq!(read(&doc)["known"], false);
+    }}})
+}
+
+fn live_row(doc: &Value) -> Value {
+    let candidates = live_candidates(doc.as_object().unwrap(), NOW);
+    let candidate = candidates.first().and_then(Value::as_object);
+    evaluate_candidate_row("openai", candidate, NOW, 1800., false, true).0
+}
+
+#[test]
+fn live_weekly_only_needs_a_fresh_uncontradicted_boolean() {
+    let mut doc = live_codex();
+    assert_eq!(live_row(&doc)["known"], false);
     for flag in [json!(true), json!("false"), Value::Null] {
         doc["meters"]["codex"]["five_hour_applicable"] = flag;
-        assert_eq!(read(&doc)["known"], false);
+        assert_eq!(live_row(&doc)["known"], false);
     }
     doc["meters"]["codex"]["five_hour_applicable"] = json!(false);
-    let row = read(&doc);
+    let row = live_row(&doc);
     assert_eq!(row["used_pct"], 37.0);
     assert_eq!(row["five_hour_applicable"], false);
     assert!(crate::compact::pace_text(&json!({"ok": true, "providers": [row]})).contains("5h=n/a"));
     doc["meters"]["codex"]["stale"] = json!(true);
-    assert_eq!(read(&doc)["known"], false);
+    assert_eq!(live_row(&doc)["known"], false);
     doc["meters"]["codex"]["stale"] = json!(false);
+    doc["meters"]["codex"]["session_pct"] = json!(100);
+    let row = live_row(&doc);
+    assert_eq!(row["known"], false);
+    assert!(row.get("five_hour_applicable").is_none());
+    doc["meters"]["codex"]["session_pct"] = Value::Null;
+    assert_eq!(live_row(&doc)["known"], true);
     doc["meters"]["codex"]["secondary"] =
         json!({"window_min": 300, "pct": 1, "resets_at_epoch": NOW + 600.0});
-    assert_eq!(read(&doc)["known"], false);
+    assert_eq!(live_row(&doc)["known"], false);
+}
+
+#[test]
+fn live_codex_checks_plan_metadata_against_observed_windows() {
+    let mut doc = live_codex();
+    doc["meters"]["codex"]["plan_type"] = json!("prolite");
+    assert_eq!(live_row(&doc)["known"], false);
+    doc["meters"]["codex"]["five_hour_applicable"] = json!(false);
+    assert_eq!(live_row(&doc)["known"], true);
+
+    doc["meters"]["codex"]
+        .as_object_mut()
+        .unwrap()
+        .remove("five_hour_applicable");
+    doc["meters"]["codex"]["secondary"] =
+        json!({"window_min": 300, "pct": 1, "resets_at_epoch": NOW + 600.0});
+    assert_eq!(live_row(&doc)["known"], false);
+    doc["meters"]["codex"]["five_hour_applicable"] = json!(true);
+    for plan in [json!("prolite"), json!("unknown"), Value::Null] {
+        doc["meters"]["codex"]["plan_type"] = plan;
+        let row = live_row(&doc);
+        assert_eq!(row["reason"], "incomplete_data", "{doc}");
+        assert!(row["used_pct"].is_null());
+    }
+    for plan in ["plus", "pro"] {
+        doc["meters"]["codex"]["plan_type"] = json!(plan);
+        assert_eq!(live_row(&doc)["known"], true);
+    }
+    doc["meters"]["codex"]["five_hour_applicable"] = json!("true");
+    assert_eq!(live_row(&doc)["known"], false);
 }
