@@ -12,7 +12,6 @@ use crate::{
         DEFAULT_EMBED_MODEL, EMBED_MODEL_ENV, EMBED_URL_ENV, EmbedError, LoopbackHttpQueryEmbedder,
         QueryEmbedder, QueryEmbedding,
     },
-    storage::regular_exists_no_follow,
 };
 use serde::Serialize;
 use std::{
@@ -28,7 +27,7 @@ pub const BGE_MODEL_DIR_ENV: &str = "FW_RAG_BGE_MODEL_DIR";
 pub const DEFAULT_BGE_MODEL_SUBDIR: &str = "models/bge-small-en-v1.5";
 /// Reciprocal Rank Fusion smoothing constant (`k = 60`).
 const RRF_K: f64 = 60.0;
-use fw_ml_onnx::bge::is_safe_model_path;
+use fw_ml_onnx::bge::verified_model_file as regular_file_present;
 #[cfg(feature = "onnx-decision")]
 use fw_ml_onnx::bge::onnx_impl;
 pub use fw_ml_onnx::bge::{cls_pool_and_normalize, l2_normalize};
@@ -61,10 +60,6 @@ pub fn resolve_bge_model_dir(state_dir: &Path, configured_dir: Option<&str>) -> 
         return PathBuf::from(env_dir);
     }
     state_dir.join(DEFAULT_BGE_MODEL_SUBDIR)
-}
-
-fn regular_file_present(path: &Path) -> bool {
-    is_safe_model_path(path) && regular_exists_no_follow(path).unwrap_or(false)
 }
 
 /// Inspect whether local BGE-Small ONNX artifacts (or a loopback embedder) are ready.
@@ -133,7 +128,7 @@ pub fn inspect_bge_availability(
     }
 }
 
-/// Process-wide cache of loaded BGE-Small embedders keyed by canonical model directory
+/// Process-wide cache of loaded BGE-Small embedders keyed by configured model directory
 /// so queries never reload the ONNX session and tokenizer per request.
 static BGE_EMBEDDER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<LocalBgeEmbedder>>>> =
     OnceLock::new();
@@ -178,9 +173,8 @@ impl LocalBgeEmbedder {
     /// so adding model files later is picked up automatically).
     #[must_use]
     pub fn cached(model_dir: &Path) -> Arc<Self> {
-        let key = model_dir
-            .canonicalize()
-            .unwrap_or_else(|_| model_dir.to_path_buf());
+        // Never canonicalize untrusted paths before the runtime verifies the drive and ancestors.
+        let key = model_dir.to_path_buf();
         let cache = BGE_EMBEDDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
             && let Some(hit) = guard.get(&key)
@@ -370,9 +364,19 @@ mod tests {
         std::fs::write(custom.join("model.onnx"), b"stub").unwrap();
         std::fs::write(custom.join("tokenizer.json"), b"{}").unwrap();
         let status = inspect_bge_availability(dir.path(), Some(&custom.to_string_lossy()));
-        assert!(status.model_file_present);
-        assert!(status.tokenizer_file_present);
+        assert_eq!(status.model_file_present, cfg!(feature = "onnx-decision"));
+        assert_eq!(status.tokenizer_file_present, cfg!(feature = "onnx-decision"));
         assert!(status.model_dir.as_deref().unwrap().contains("custom-bge"));
+    }
+
+    #[test]
+    fn redirected_model_directory_is_not_available() {
+        let f = crate::storage::tests::RedirectFixture::new("fw-bge-redirect");
+        for file in ["model.onnx", "tokenizer.json"] {
+            std::fs::write(f.target.join(file), b"stub").unwrap();
+        }
+        let status = inspect_bge_availability(&f.root, Some(&f.link.to_string_lossy()));
+        assert!(!status.model_file_present && !status.tokenizer_file_present);
     }
 
     #[test]

@@ -293,6 +293,12 @@ impl DynamicRagStage {
                 decision.engine,
                 RagEngineKind::Federated | RagEngineKind::TreeIndex
             );
+        // A selected backend belongs only to the global route. Even a forced Hybrid
+        // project must not be silently redirected to a global external endpoint.
+        let active_engine_cfg = active_engine_cfg.filter(|_| {
+            decision.engine != RagEngineKind::Federated
+                && !router.project_override(input).is_some_and(|o| o.forced_engine.is_some())
+        });
         let external_engine_active = active_engine_cfg
             .as_ref()
             .is_some_and(|c| c.engine == crate::modular_choices::RagEngineType::ExternalHttp);

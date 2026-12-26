@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::runtime::{init_ort_runtime, local_path, verified_file};
 use fw_core::daemon_fs as storage;
 use ort::{session::Session, value::Tensor};

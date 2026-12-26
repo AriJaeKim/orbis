@@ -139,20 +139,20 @@ fn query_bge_semantic_hits(
         .collect()
 }
 
-fn resolve_vectors_fw_dir(state_dir: &Path) -> std::path::PathBuf {
-    if state_dir
+/// The stage owns only this state directory. Avoid even loading BGE without its index.
+fn resolve_vectors_fw_dir(state_dir: &Path) -> Option<&Path> {
+    state_dir
         .join(crate::rag_vector_provider::VECTORS_SUBDIR)
         .is_dir()
-    {
-        return state_dir.to_path_buf();
-    }
-    if let Some(fw) = default_home_dir()
-        .map(|h| h.join(".fleet-watch"))
-        .filter(|d| d.join(crate::rag_vector_provider::VECTORS_SUBDIR).is_dir())
-    {
-        return fw;
-    }
-    state_dir.to_path_buf()
+        .then_some(state_dir)
+}
+
+fn external_query(query: &str) -> String {
+    let home = default_home_dir();
+    fw_core::secrets::redact_rule(&scrub_rag_probe_field(
+        query,
+        home.as_deref().and_then(Path::to_str),
+    ))
 }
 
 fn fuse_stage_rrf(
@@ -218,6 +218,7 @@ pub(crate) fn stage_retrieve_engine(
     };
     match cfg.engine {
         RagEngineType::ExternalHttp => {
+            let safe_query = external_query(query);
             let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
                 state_dir,
                 cfg.bge_model_dir.as_deref(),
@@ -225,13 +226,13 @@ pub(crate) fn stage_retrieve_engine(
             let query_vec = crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir)
                 .as_ready_arc()
                 .and_then(|emb| {
-                    emb.embed(query, std::time::Duration::from_millis(500))
+                    emb.embed(&safe_query, std::time::Duration::from_millis(500))
                         .ok()
                         .map(|e| e.vector)
                 });
             match crate::rag_external_http::query_external_rag(
                 cfg,
-                query,
+                &safe_query,
                 project,
                 max_hits,
                 query_vec.as_deref(),
@@ -262,6 +263,9 @@ pub(crate) fn stage_retrieve_engine(
             }
         }
         RagEngineType::HybridBgeSmall => {
+            let Some(vectors_dir) = resolve_vectors_fw_dir(state_dir) else {
+                return existing;
+            };
             let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
                 state_dir,
                 cfg.bge_model_dir.as_deref(),
@@ -271,10 +275,9 @@ pub(crate) fn stage_retrieve_engine(
             else {
                 return existing;
             };
-            let vectors_dir = resolve_vectors_fw_dir(state_dir);
             let Some(provider) =
                 crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
-                    &vectors_dir,
+                    vectors_dir,
                     embedder,
                     symbols_db,
                 )
@@ -300,3 +303,31 @@ pub(crate) fn stage_retrieve_engine(
 }
 
 include!("rag_admin/query.rs");
+
+#[cfg(test)]
+mod stage_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn empty_state_has_no_vector_store_even_with_an_adjacent_index() {
+        let dir = crate::storage::tests::TempDir::new("rag-isolated-store");
+        let isolated = dir.path().join("dev");
+        let vectors = crate::rag_vector_provider::VECTORS_SUBDIR;
+        std::fs::create_dir_all(dir.path().join(".fleet-watch").join(vectors)).unwrap();
+        std::fs::create_dir(&isolated).unwrap();
+        assert_eq!(resolve_vectors_fw_dir(&isolated), None);
+        std::fs::create_dir_all(isolated.join(vectors)).unwrap();
+        assert_eq!(resolve_vectors_fw_dir(&isolated), Some(isolated.as_path()));
+    }
+
+    #[test]
+    fn external_stage_scrubs_home_paths_and_credentials() {
+        let query = external_query(r"find /home/probeuser/project and C:\Users\probeuser\notes");
+        assert!(query.contains("find"));
+        assert!(!query.contains("probeuser"));
+        let token = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let query = external_query(&format!("debug token {token}"));
+        assert!(!query.contains(token));
+        assert!(query.contains("<redacted>"));
+    }
+}

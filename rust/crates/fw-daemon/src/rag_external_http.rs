@@ -219,6 +219,30 @@ fn map_io_err(err: io::Error) -> ExternalRagError {
     }
 }
 
+/// Both RAG transports accept only a single decimal length or an EOF-delimited body.
+pub(crate) fn response_content_length(
+    headers: &[httparse::Header<'_>],
+) -> Result<Option<usize>, ExternalRagError> {
+    let mut length = None;
+    for header in headers {
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(ExternalRagError::InvalidResponse);
+        }
+        if header.name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !header.value.iter().all(u8::is_ascii_digit) {
+                return Err(ExternalRagError::InvalidResponse);
+            }
+            length = Some(
+                std::str::from_utf8(header.value)
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or(ExternalRagError::InvalidResponse)?,
+            );
+        }
+    }
+    Ok(length)
+}
+
 fn read_http_response<R: Read>(
     stream: &mut R,
     deadline: Instant,
@@ -237,17 +261,7 @@ fn read_http_response<R: Read>(
             match resp.parse(&buf) {
                 Ok(httparse::Status::Complete(header_len)) => {
                     let status = resp.code.ok_or(ExternalRagError::InvalidResponse)?;
-                    let mut content_length = None;
-                    for h in resp.headers.iter() {
-                        if h.name.eq_ignore_ascii_case("transfer-encoding") {
-                            return Err(ExternalRagError::InvalidResponse);
-                        }
-                        if h.name.eq_ignore_ascii_case("content-length") {
-                            content_length = std::str::from_utf8(h.value)
-                                .ok()
-                                .and_then(|s| s.trim().parse::<usize>().ok());
-                        }
-                    }
+                    let content_length = response_content_length(resp.headers)?;
                     parsed_head = Some((status, header_len, content_length));
                 }
                 Ok(httparse::Status::Partial) => {}
@@ -381,8 +395,10 @@ fn looks_like_uuid(value: &str) -> bool {
 }
 
 /// Chroma v2 API prefix (`default_tenant` / `default_database`), with automatic fallback to v1.
-const CHROMA_V2_COLLECTIONS: &str =
-    concat!("/", "api/v2/tenants/default_tenant/databases/default_database/collections");
+const CHROMA_V2_COLLECTIONS: &str = concat!(
+    "/",
+    "api/v2/tenants/default_tenant/databases/default_database/collections"
+);
 const CHROMA_V1_COLLECTIONS: &str = concat!("/", "api/v1/collections");
 
 fn chroma_cache_key(endpoint: &ParsedEndpoint, collection: &str) -> (String, String) {
@@ -460,6 +476,29 @@ fn resolve_chroma_collection(
         }
     }
     Err(ExternalRagError::HttpStatus(last_status))
+}
+
+#[test]
+fn external_reader_rejects_ambiguous_or_invalid_lengths() {
+    for value in [
+        "",
+        "+2",
+        "no",
+        "2, 2",
+        "18446744073709551616",
+        "2\r\ncontent-length: 2",
+        "3\r\nContent-Length: 2",
+    ] {
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {value}\r\n\r\nok");
+        assert_eq!(
+            read_http_response(
+                &mut response.as_bytes(),
+                Instant::now() + Duration::from_secs(1)
+            ),
+            Err(ExternalRagError::InvalidResponse),
+            "{value:?}"
+        );
+    }
 }
 
 #[path = "rag_external_http_parse.rs"]
