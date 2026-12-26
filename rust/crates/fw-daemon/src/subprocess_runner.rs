@@ -124,6 +124,18 @@ pub(crate) use redaction::redact_stream_line;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(test)]
+    mod capacity_and_cleanup;
+    #[cfg(test)]
+    mod env_and_idle_reap;
+    #[cfg(test)]
+    mod process_teardown;
+    #[cfg(test)]
+    mod redaction_and_utf8;
+    #[cfg(test)]
+    mod streaming_and_lifecycle;
+    use streaming_and_lifecycle::{StreamEvent, StreamingSink};
+
     include!("subprocess_runner/tests.rs");
 
     // Intentionally spawns an unwaited grandchild to verify process-tree kill and bounded pipe drain.

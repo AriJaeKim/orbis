@@ -415,7 +415,7 @@ def main(argv=None):
     desktop = ROOT / "desktop"
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm") or "npm"
     commands = {
-        "rust": ["cargo", "--config", "rust/.cargo/config.toml", "test", "--manifest-path", "rust/Cargo.toml", "--workspace", "--locked"],
+        "rust": [*PYTHON, "tools/verify_rust.py"],
         "desktop_rust": ["cargo", "test", "--manifest-path", "desktop/src-tauri/Cargo.toml"],
         "desktop_frontend": [npm, "test"],
         "docs": [*PYTHON, "tools/check_docs_links.py"],
@@ -425,11 +425,6 @@ def main(argv=None):
     def launch(name, emit, abort):
         if name == "web_node":
             return run_web_node(ROOT, env=core_env, emit=emit, deadline=deadline, abort=abort)
-        if name == "rust":
-            check = run("scc_ratchet", [*PYTHON, "tools/scc_ratchet.py", "--check"], ROOT,
-                        env=core_env, emit=emit, deadline=deadline, abort=abort)
-            if check["returncode"]:
-                return dict(check, name=name)
         cwd = desktop if name == "desktop_frontend" else ROOT
         return run(name, commands[name], cwd, env=core_env, emit=emit, deadline=deadline, abort=abort)
 

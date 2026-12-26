@@ -1,5 +1,4 @@
 use super::RagEngineKind;
-use serde::Deserialize;
 use std::path::Path;
 use std::{sync::Arc, time::Duration};
 

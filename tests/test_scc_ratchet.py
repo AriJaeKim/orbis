@@ -6,10 +6,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import verify_rust
 from scc_ratchet import main, scan, report, tarjan
 
 
@@ -24,6 +26,13 @@ class Ratchet(unittest.TestCase):
             (root / "lib.rs").write_text(lib, encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(main(["--check"], root), status)
+
+    def test_current_daemon_stays_within_budget(self):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", "tools/scc_ratchet.py", "--check"],
+            cwd=ROOT, capture_output=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_dag(self):
         for source, size in [("", 0), ("mod a {} mod b {}", 1),
@@ -75,6 +84,21 @@ class Ratchet(unittest.TestCase):
             self.check(lib, 2)
         with self.assertRaises(ValueError):
             self.graph('mod a; #[path="a.rs"] mod b;', **{"a.rs": ""})
+
+    def test_core_stops_before_cargo_on_invalid_or_oversized_graph(self):
+        for code in (1, 2):
+            with patch.object(verify_rust.subprocess, "run") as run:
+                run.return_value.returncode = code
+                self.assertEqual(verify_rust.main(), code)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0][-2:], ["tools/scc_ratchet.py", "--check"])
+
+    def test_core_propagates_cargo_result(self):
+        with patch.object(verify_rust.subprocess, "run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], code) for code in (0, 7)]
+            self.assertEqual(verify_rust.main(), 7)
+            self.assertEqual(run.call_args.args[0], ["cargo", "test", "--workspace", "--locked"])
+            self.assertEqual(run.call_args.kwargs["cwd"], ROOT / "rust")
 
     def test_historical_graph(self):
         rev = "e517d0098755f2be0e2fe757a023c7cd6ef446a7"
