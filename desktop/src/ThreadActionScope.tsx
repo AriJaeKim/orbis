@@ -75,7 +75,17 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
     const sheet = dialog.current;
     if (!hasThread || !sheet) return;
     sheet.showModal();
+    // A disabled or removed control can send keys to the body. Keep native Escape cancellation.
+    const guardShortcuts = (event: KeyboardEvent) => {
+      if (event.key === "Escape") event.stopPropagation();
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+        event.stopPropagation();
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", guardShortcuts, true);
     return () => {
+      window.removeEventListener("keydown", guardShortcuts, true);
       sheet.close();
       if (restoreFocus.current?.isConnected) restoreFocus.current.focus();
     };
@@ -178,14 +188,6 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
           ref={dialog}
           className="thread-actions-dialog"
           aria-label="Thread actions"
-          onKeyDown={(event) => {
-            // Let Escape trigger native cancel without closing the prompter underneath.
-            if (event.key === "Escape") event.stopPropagation();
-            if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
-              event.stopPropagation();
-              event.preventDefault();
-            }
-          }}
           onCancel={(event) => {
             event.preventDefault();
             if (!busy) setTarget(null);
@@ -199,7 +201,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
             {step === "actions" && (
               <div className="thread-action-buttons">
                 {thread.persisted && <>
-                  <button disabled={busy} onClick={() => { setTitle(thread.title); setStep("rename"); }}>Rename</button>
+                  <button autoFocus disabled={busy} onClick={() => { setTitle(thread.title); setStep("rename"); }}>Rename</button>
                   <button disabled={busy} onClick={() => void run({ type: "update", patch: { pinned: !thread.pinned } })}>{thread.pinned ? "Unpin" : "Pin"}</button>
                   <button disabled={busy} onClick={() => void run({ type: "update", patch: { starred: !thread.starred } })}>{thread.starred ? "Unstar" : "Star"}</button>
                   <button disabled={busy} onClick={() => void run({ type: "update", patch: { archived: !thread.archived } })}>{thread.archived ? "Unarchive" : "Archive"}</button>

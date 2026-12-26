@@ -49,16 +49,20 @@ it("retains Full Fleet and the separate agent count with sparse delegation edits
   expect(patches).toEqual(["64", "unlimited"].map(max_streams => ({ auto_delegation: { max_streams } })));
 });
 
-it("waits for a pending delegation save before reading the reconnected daemon", async () => {
+it.each(["confirmed", "refused"])("waits for a %s delegation save before reading the reconnected daemon", async outcome => {
   const reply = (streams: number, always = false) => Response.json({
     schema_version: 1, ok: true,
     toggles: { auto_delegation: { enabled: true, mode: "smart", max_streams: String(streams), always_delegate: always } },
   });
-  let confirm!: () => void;
+  const refused = outcome === "refused";
+  let finish!: () => void;
   const request = vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(reply(3))
-    .mockImplementationOnce(() => new Promise<Response>(resolve => { confirm = () => resolve(reply(9)); }))
-    .mockResolvedValueOnce(reply(9, true));
+    .mockImplementationOnce(() => new Promise<Response>(resolve => {
+      finish = () => resolve(refused ? new Response(null, { status: 409 }) : reply(9));
+    }))
+    .mockResolvedValueOnce(reply(refused ? 5 : 9, true))
+    .mockResolvedValueOnce(reply(7));
   const { result, rerender } = renderHook(useDelegateSettings, { initialProps: true });
   await waitFor(() => expect(result.current.streams).toBe(3));
   await act(async () => { result.current.pick({ streams: 9 }); });
@@ -66,10 +70,16 @@ it("waits for a pending delegation save before reading the reconnected daemon", 
   rerender(false);
   await act(async () => { rerender(true); });
   expect(request).toHaveBeenCalledTimes(2);
-  await act(async () => { confirm(); });
+  await act(async () => { finish(); });
   await waitFor(() => expect(result.current.always).toBe(true));
   expect(request.mock.calls[2][1]?.method).toBe("GET");
-  expect(result.current.streams).toBe(9);
+  expect(result.current.streams).toBe(refused ? 5 : 9);
+  if (refused) {
+    expect(result.current.syncError).toContain("Could not save");
+    await act(async () => { result.current.pick({ streams: 7 }); });
+    expect(result.current.streams).toBe(7);
+  }
+  expect(result.current.syncError).toBeUndefined();
 });
 
 it("keeps focus and the newer draft when an older stream save is acknowledged", () => {

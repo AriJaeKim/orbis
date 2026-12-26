@@ -279,7 +279,10 @@ describe("App browser hosted daemon mode", () => {
     expect(host.probes).toBe(2);
   });
 
-  it.each(["write", "registry read", "status read"])("reports a pacing %s failure and refreshes without replaying the write", async (failure) => {
+  it.each([
+    "write", "registry read", "status read", "lost reply", "malformed reply", "missing modes",
+    "stale status", "missing provider", "missing status mode",
+  ])("reports a pacing %s failure and refreshes without replaying the write", async (failure) => {
     vi.useFakeTimers();
     serveDaemon();
     const serve = fetchMock.getMockImplementation()!;
@@ -290,12 +293,21 @@ describe("App browser hosted daemon mode", () => {
         if (failure === "write") return jsonResponse({ error: { code: "config_write_failed" } }, 500);
         saved = true;
         failRead = true;
+        if (failure === "lost reply") throw new TypeError("Network unavailable");
+        if (failure === "malformed reply") return new Response("invalid JSON");
+        if (failure === "missing modes") return jsonResponse({});
         return jsonResponse({ provider_pacing_modes: { anthropic: "hold" } });
       }
-      if (failRead && input === (failure === "registry read" ? ROUTE_PROVIDERS : ROUTE_STATUS)) {
-        return jsonResponse({ error: { code: "unavailable" } }, 503);
+      if (failRead && input === ROUTE_PROVIDERS) {
+        if (failure === "registry read") return jsonResponse({ error: { code: "unavailable" } }, 503);
+        if (failure === "missing provider") return jsonResponse({ schema_version: 1, providers: {} });
       }
       if (input === ROUTE_STATUS) {
+        if (failRead && failure === "status read") return jsonResponse({ error: { code: "unavailable" } }, 503);
+        if (failRead && failure === "stale status") {
+          return jsonResponse({ schema_version: 1, status: { provider_pacing_modes: { anthropic: "normal" } } });
+        }
+        if (failRead && failure === "missing status mode") return jsonResponse({ schema_version: 1, status: {} });
         return jsonResponse({ schema_version: 1, status: { provider_pacing_modes: saved ? { anthropic: "hold" } : {} } });
       }
       return serve(input, init);
@@ -311,7 +323,8 @@ describe("App browser hosted daemon mode", () => {
       expect(screen.getByText(/config_write_failed/).closest('[role="alert"]')?.textContent).toContain("Pacing not changed.");
     } else {
       expect(screen.queryByText(/Pacing not changed/)).toBeNull();
-      expect(screen.getByText(/unconfirmed/i).closest('[role="alert"]')?.textContent).toMatch(/refresh/i);
+      expect(screen.getByText(/unconfirmed/i).closest('[role="alert"]')?.textContent)
+        .toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
     }
     failRead = false;
     fireEvent.click(within(group.closest("section")!).getByRole("button", { name: "Refresh" }));

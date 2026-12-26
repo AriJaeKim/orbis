@@ -131,7 +131,7 @@ describe("Desktop saves through the Tauri host (native daemon commands)", () => 
   });
 
   it("writes pacing through the native command and reads the daemon-persisted view back", async () => {
-    const view = { registry: DEMO_PROVIDERS_PACING.registry, pacing: DEMO_PROVIDERS_PACING.pacing, overrides_persisted: true };
+    const view = withPersistedModes(DEMO_PROVIDERS_PACING, { anthropic: "hold" });
     tauriMocks.invoke.mockResolvedValueOnce(view);
     const result = await api.setPacingMode("anthropic", "hold");
     expect(tauriMocks.invoke).toHaveBeenCalledWith("set_provider_pacing_mode", { providerId: "anthropic", mode: "hold" });
@@ -239,6 +239,25 @@ describe("Desktop saves through a daemon-hosted page", () => {
     expect(view.overrides_persisted).toBe(true);
     expect(view.pacing[0]).toMatchObject({ provider_id: "anthropic", configured_mode: "normal", mode: "hold", session_override: true });
     expect(fetchMock.mock.calls[2][0]).toBe("/v1/status");
+  });
+
+  it("confirms an effective alias hold and never infers a saved mode from a registry default", async () => {
+    await activate();
+    const provider = DEMO_PROVIDERS_PACING.registry.providers.anthropic;
+    const registry = { schema_version: 1, providers: { anthropic: provider } };
+    const writeThenRead = (mode: string, modes: Record<string, string>) => {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ provider_pacing_modes: { anthropic: mode } }))
+        .mockResolvedValueOnce(jsonResponse(registry))
+        .mockResolvedValueOnce(jsonResponse({ schema_version: 1, status: { provider_pacing_modes: modes } }));
+    };
+    writeThenRead("hold", { claude: "hold" });
+    const view = await api.setPacingMode("anthropic", "hold");
+    expect(view.pacing[0]).toMatchObject({ provider_id: "anthropic", mode: "hold" });
+    writeThenRead("normal", { anthropic: "normal", claude: "hold" });
+    await expect(api.setPacingMode("anthropic", "normal")).rejects.toMatchObject({ code: "pacing_unconfirmed" });
+    writeThenRead("normal", {});
+    await expect(api.setPacingMode("anthropic", "normal")).rejects.toMatchObject({ code: "pacing_unconfirmed" });
   });
 
   it("does not pretend a pacing change stuck when the daemon refuses it", async () => {

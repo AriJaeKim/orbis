@@ -95,7 +95,8 @@ export function PeerConfigSyncCard({
   const minimized = controlledMinimized ?? ownMinimized;
   const [data, setData] = useState<PeerConfigSync | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const active = useViewActive();
   // Hiding the card retires polls, but a role change belongs to the mounted card.
   const pollVersion = useRef(0);
@@ -110,11 +111,11 @@ export function PeerConfigSyncCard({
       const next = await load();
       if (current !== pollVersion.current) return;
       setData(next);
-      setError(null);
+      setPollError(null);
     } catch {
       if (current !== pollVersion.current) return;
       setData(null);
-      setError("Config sync status is unavailable.");
+      setPollError("Config sync status is unavailable.");
     } finally {
       refreshInFlight.current = false;
     }
@@ -168,13 +169,13 @@ export function PeerConfigSyncCard({
     pendingSave.current = current;
     pollVersion.current += 1;
     setSaving(true);
-    setError(null);
+    setSaveError(null);
     try {
       const next = await save(payload);
       if (current === pendingSave.current) setData(next);
     } catch {
       if (current === pendingSave.current) {
-        setError("Could not update config sync. Check that the computers are linked and online.");
+        setSaveError("Could not update config sync. Check that the computers are linked and online.");
       }
     } finally {
       if (current === pendingSave.current) {
@@ -185,6 +186,7 @@ export function PeerConfigSyncCard({
   };
 
   const config = data?.config;
+  const error = [saveError, pollError].filter(Boolean).join(" ");
   const summary = config ? `${ROLE_LABELS[config.local_role]} · ${statusLabel(config.status)}` : "Status unavailable";
 
   return (

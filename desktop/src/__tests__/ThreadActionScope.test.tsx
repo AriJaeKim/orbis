@@ -23,8 +23,7 @@ function pointer(target: Window | Element, name: string, x = 0, y = 0) {
   fireEvent(target, event);
 }
 
-function setup() {
-  const change = vi.fn();
+function setup(change = vi.fn()) {
   const select = vi.fn();
   function TestDrawer() {
     const [records, setRecords] = useState([newer, older]);
@@ -33,7 +32,7 @@ function setup() {
       threads={fromDaemonThreads(records)} selectedThreadId={null} nowEpochS={1_799_000_000}
       onSelectThread={select} onCreateThread={() => undefined} filter={filter} onFilterChange={setFilter}
       onChangeThread={async (id: string, action: ThreadChange) => {
-        change(id, action);
+        await change(id, action);
         setRecords((previous) => action.type === "delete"
           ? previous.filter((item) => item.id !== id)
           : previous.map((item) => item.id === id ? { ...item, ...action.patch } : item));
@@ -47,6 +46,16 @@ function setup() {
     order: () => Array.from(view.container.querySelectorAll<HTMLElement>("[data-thread-id]"), (el) => el.dataset.threadId),
     open: () => fireEvent.contextMenu(row(), { button: 2 }),
   };
+}
+
+function setupWithShortcuts(change = vi.fn()) {
+  const back = vi.fn();
+  const toggle = vi.fn();
+  render(<OrchestratorPage state={{ status: "running", model: "auto" }} entries={[]} onBack={back} />);
+  renderHook(() => useCommandPaletteShortcut(toggle));
+  const { open, row } = setup(change);
+  open();
+  return { back, toggle, row, dialog: screen.getByRole("dialog", { name: "Thread actions" }) };
 }
 
 describe("thread context actions", () => {
@@ -93,14 +102,8 @@ describe("thread context actions", () => {
   });
 
   it("leaves Escape to native dialog cancellation and keeps global shortcuts out of Rename", () => {
-    const back = vi.fn();
-    const toggle = vi.fn();
-    render(<OrchestratorPage state={{ status: "running", model: "auto" }} entries={[]} onBack={back} />);
-    renderHook(() => useCommandPaletteShortcut(toggle));
-    const { open, row } = setup();
+    const { back, toggle, row, dialog } = setupWithShortcuts();
     const opener = row();
-    open();
-    const dialog = screen.getByRole("dialog", { name: "Thread actions" });
     fireEvent.click(within(dialog).getByText("Rename"));
     const input = within(dialog).getByLabelText("Thread title");
     fireEvent.keyDown(input, { key: "k", ctrlKey: true });
@@ -114,6 +117,43 @@ describe("thread context actions", () => {
     expect(document.activeElement).toBe(opener);
     fireEvent.keyDown(opener, { key: "Escape" });
     fireEvent.keyDown(opener, { key: "k", ctrlKey: true });
+    expect(back).toHaveBeenCalledOnce();
+    expect(toggle).toHaveBeenCalledOnce();
+  });
+
+  it("returns focus to Rename on cancel and keeps shortcuts inside the actions dialog", () => {
+    const { back, toggle, dialog } = setupWithShortcuts();
+    fireEvent.click(within(dialog).getByText("Rename"));
+    fireEvent.click(within(dialog).getByText("Cancel"));
+    const rename = within(dialog).getByText("Rename");
+    expect(document.activeElement).toBe(rename);
+    fireEvent.keyDown(rename, { key: "k", ctrlKey: true });
+    expect(fireEvent.keyDown(rename, { key: "Escape" })).toBe(true);
+    expect(toggle).not.toHaveBeenCalled();
+    expect(back).not.toHaveBeenCalled();
+  });
+
+  it("guards body key events while the focused action is disabled and releases them after save", async () => {
+    let finish!: () => void;
+    const save = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const { back, toggle, row, dialog } = setupWithShortcuts(save);
+    const pin = within(dialog).getByRole("button", { name: "Pin" }) as HTMLButtonElement;
+    pin.focus();
+    fireEvent.click(pin);
+    expect(pin.disabled).toBe(true);
+    // JSDOM leaves focus on the disabled button. Dispatch at the browser's fallback target.
+    expect(fireEvent.keyDown(document.body, { key: "Escape" })).toBe(true);
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    expect(dialog.isConnected).toBe(true);
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(document.body, { key: "K", metaKey: true });
+    expect.soft(back).not.toHaveBeenCalled();
+    expect(toggle).not.toHaveBeenCalled();
+    await act(async () => { finish(); });
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(row());
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
     expect(back).toHaveBeenCalledOnce();
     expect(toggle).toHaveBeenCalledOnce();
   });

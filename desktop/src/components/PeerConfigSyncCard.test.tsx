@@ -88,6 +88,27 @@ describe("PeerConfigSyncCard", () => {
     }
   });
 
+  it("keeps a refusal received while minimized through the expansion poll until the next change", async () => {
+    const load = vi.fn().mockResolvedValueOnce(parsePeerConfigSync(reply()))
+      .mockResolvedValue(parsePeerConfigSync(reply({ config_revision: 9 })));
+    let refuse!: () => void;
+    const save = vi.fn().mockImplementationOnce(() => new Promise((_, reject) => {
+      refuse = () => reject(new Error("HTTP 409"));
+    })).mockResolvedValue(parsePeerConfigSync(reply({ config_revision: 10 })));
+    render(<PeerConfigSyncCard load={load} save={save} />);
+    const label = "Config role for This computer";
+    fireEvent.change(await screen.findByLabelText(label), { target: { value: "worker" } });
+    fireEvent.click(screen.getByRole("button", { name: /Minimize/ }));
+    await act(async () => { refuse(); });
+    fireEvent.click(screen.getByRole("button", { name: /Expand/ }));
+    await screen.findByText(/Revision 9/);
+    expect(screen.getByRole("alert").textContent).toContain("Could not update config sync");
+    expect((screen.getByLabelText(label) as HTMLSelectElement).value).toBe("main");
+    fireEvent.click(screen.getByRole("button", { name: "Sync Now" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await screen.findByText(/Revision 10/);
+  });
+
   it("ignores a pre-save poll that resolves after returning to the view and saving", async () => {
     vi.useFakeTimers();
     const original = parsePeerConfigSync(reply());

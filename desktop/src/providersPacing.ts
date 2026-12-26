@@ -1,7 +1,9 @@
 // Provider pacing rules and readouts for the Providers & Pacing panel, unit-tested in providersPacing.test.ts.
 
-import { api, PACING_READBACK_FAILED } from "./api";
+import { api } from "./api";
 import type { LoadState } from "./App";
+import type { DaemonClientError } from "./daemonErrors";
+import { PACING_UNCONFIRMED } from "./pacingPersistence";
 import { PACING_MODE_CATALOG } from "./generated/pacing-modes";
 import { BURN_LABEL, UNKNOWN, pct, saveErrorText } from "./format";
 import { PACING_MODES } from "./registry";
@@ -105,9 +107,12 @@ export async function changePacing(
     const data = await api.setPacingMode(providerId, mode);
     return { state: { data, offline: null, error: null, errorCode: null }, actionError: null };
   } catch (e) {
-    const actionError = e === PACING_READBACK_FAILED
-      ? PACING_READBACK_FAILED.message
-      : `Pacing not changed. ${saveErrorText(e)}`;
+    // Losing the reply (including a timeout) can follow a successful commit.
+    const error = e as Partial<DaemonClientError> | null;
+    const code = error?.daemon_code ?? error?.code;
+    const refused = code === "unknown_provider" || code === "invalid_pacing_mode" || code === "config_write_failed"
+      || code === "invalid_input" || code === "unauthorized" || code === "daemon_rejected";
+    const actionError = refused ? `Pacing not changed. ${saveErrorText(e)}` : PACING_UNCONFIRMED.message;
     return { state: prev, actionError };
   }
 }

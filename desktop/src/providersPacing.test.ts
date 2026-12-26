@@ -189,6 +189,7 @@ describe("changePacing", () => {
   it("calls set_provider_pacing_mode with camelCase providerId when live", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     const reply = rawView();
+    reply.overrides_persisted = true;
     const row = reply.pacing.find((r: { provider_id: string }) => r.provider_id === "anthropic");
     row.mode = "hold";
     tauriMocks.invoke.mockResolvedValue(reply);
@@ -208,15 +209,31 @@ describe("changePacing", () => {
     expect(result.actionError).toBe(`Pacing not changed. ${UNKNOWN_PROVIDER.message}`);
   });
 
-  it("rejects a malformed live reply instead of keeping it", async () => {
+  it.each(["timeout", "unreachable", "malformed_response", "unconfigured"])(
+    "leaves a native pacing change unconfirmed on %s", async (code) => {
+      tauriMocks.isTauri.mockReturnValue(true);
+      tauriMocks.invoke.mockRejectedValue({ code, message: "Unable to confirm the result" });
+      const prev = liveState();
+      const result = await changePacing(prev, "anthropic", "hold", false);
+      expect(result.state).toBe(prev);
+      expect(result.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+    },
+  );
+
+  it.each(["malformed", "unverified", "stale", "missing provider"])("does not confirm a %s native readback", async (kind) => {
     tauriMocks.isTauri.mockReturnValue(true);
     const reply = rawView();
-    reply.registry.schema_version = 2;
+    reply.overrides_persisted = true;
+    const row = reply.pacing.find((r: { provider_id: string }) => r.provider_id === "anthropic");
+    row.mode = kind === "stale" ? "normal" : "hold";
+    if (kind === "malformed") reply.registry.schema_version = 2;
+    if (kind === "unverified") reply.effective_verified = false;
+    if (kind === "missing provider") reply.pacing = [];
     tauriMocks.invoke.mockResolvedValue(reply);
     const prev = liveState();
     const result = await changePacing(prev, "anthropic", "hold", false);
     expect(result.state).toBe(prev);
-    expect(result.actionError).toBe(`Pacing not changed. ${SCHEMA_MISMATCH.message}`);
+    expect(result.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
   });
 
   it("loads the live view through get_providers_pacing and sanitizes it", async () => {
