@@ -43,7 +43,7 @@ Actions:
   traces               GET  /v1/traces (--id THREAD_ID filters)
   trace                GET  /v1/traces/<id> (--id TRACE_ID)
   traces-delete        DELETE /v1/traces?thread_id=<id> (--id THREAD_ID)
-  traces-clear         DELETE /v1/traces (every stored trace)
+  traces-clear         DELETE /v1/traces (every stored trace unless --id THREAD_ID is given)
   traces-policy        GET  /v1/traces/policy
   traces-policy-set    PUT  /v1/traces/policy (--body JSON)
   peer-identity        GET  /v1/peers/identity (public keys, mode, recent refusals)
@@ -142,6 +142,9 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     if action.starts_with("analytics-") && (id.is_some() || body_raw.is_some()) {
         return invalid_args("analytics reads take neither --id nor --body", as_json);
     }
+    if matches!(action, "traces-clear" | "traces-delete") && body_raw.is_some() {
+        return invalid_args("unsupported --body for trace deletion. Filter with --id THREAD_ID", as_json);
+    }
     let body = match body_raw {
         Some(raw) => {
             if raw.len() > MAX_BODY {
@@ -175,12 +178,11 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
                 );
             }
         },
-        "traces" if id.is_some_and(|s| !valid_segment(s)) => {
-            return invalid_args("traces requires a valid --id", as_json)
+        "traces" | "traces-clear" if id.is_some_and(|s| !valid_segment(s)) => {
+            return invalid_args(&format!("{action} requires a valid --id"), as_json)
         }
-        "traces" => id,
+        "traces" | "traces-clear" => id,
         "cutover-readiness"
-        | "traces-clear"
         | "traces-policy"
         | "traces-policy-set"
         | "safe-console-check"
@@ -258,12 +260,14 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
             let detail_route = format!("/v1/traces/{trace_id}");
             daemon_request("GET", detail_route, port, &token, "", timeout)
         }
-        "traces-delete" => {
-            let tid = validated_id.unwrap_or_default();
+        "traces-clear" if id.is_none() => daemon_request("DELETE", "/v1/traces", port, &token, "", timeout),
+        "traces-delete" | "traces-clear" => {
+            let Some(tid) = validated_id else {
+                return invalid_args("expected a thread ID for trace deletion", as_json);
+            };
             let delete_route = format!("/v1/traces?thread_id={tid}");
             daemon_request("DELETE", delete_route, port, &token, "", timeout)
         }
-        "traces-clear" => daemon_request("DELETE", "/v1/traces", port, &token, "", timeout),
         "traces-policy" => daemon_request("GET", "/v1/traces/policy", port, &token, "", timeout),
         "traces-policy-set" => daemon_request("PUT", "/v1/traces/policy", port, &token, &body, timeout),
         _ => unreachable!("validated above"),

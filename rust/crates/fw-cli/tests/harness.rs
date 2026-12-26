@@ -33,12 +33,13 @@ impl SkillDir {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
-            .args(["harness"])
-            .args(args)
-            .env("FW_SKILL_DIR", &self.0)
-            .output()
-            .unwrap()
+        self.command("harness").args(args).output().unwrap()
+    }
+
+    fn command(&self, name: &str) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.arg(name).env("FW_SKILL_DIR", &self.0);
+        cmd
     }
 }
 
@@ -86,6 +87,15 @@ fn mock(
     extra_headers: &str,
     body: Value,
 ) -> (u16, JoinHandle<Request>) {
+    mock_with(skill, status, extra_headers, move |_| body)
+}
+
+fn mock_with(
+    skill: &SkillDir,
+    status: u16,
+    extra_headers: &str,
+    reply: impl FnOnce(&Request) -> Value + Send + 'static,
+) -> (u16, JoinHandle<Request>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let extra_headers = extra_headers.to_owned();
@@ -131,17 +141,18 @@ fn mock(
         }
         let mut request_body = vec![0; length];
         reader.read_exact(&mut request_body).unwrap();
-        let response = body.to_string();
+        let request = Request {
+            line: line.trim_end().into(),
+            headers,
+            body: request_body,
+        };
+        let response = reply(&request).to_string();
         write!(
             socket,
             "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{response}",
             response.len(),
         ).unwrap();
-        Request {
-            line: line.trim_end().into(),
-            headers,
-            body: request_body,
-        }
+        request
     });
     (port, server)
 }
@@ -162,6 +173,242 @@ fn document(output: &Output, code: i32) -> Value {
     assert!(output.stderr.is_empty());
     assert!(output.stdout.is_ascii());
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn traces_clear_with_id_only_removes_the_requested_threads_history() {
+    let skill = SkillDir::new();
+    for action in ["traces-clear", "traces-delete"] {
+        let (_, server) = mock_with(&skill, 200, "", |request| {
+            let mut history = vec![
+                ("thread-A", 1),
+                ("thread-AB", 2),
+                ("thread-A", 3),
+                ("thread-B", 4),
+            ];
+            let route = request.line.split_whitespace().nth(1).unwrap();
+            // The daemon clears every row when the query is absent.
+            let thread = route.strip_prefix("/v1/traces?thread_id=");
+            history.retain(|(id, _)| thread.is_some_and(|selected| selected != *id));
+            assert_eq!(history, [("thread-AB", 2), ("thread-B", 4)]);
+            json!({"schema_version": 1, "deleted": 4 - history.len()})
+        });
+        let output = skill
+            .command("ops")
+            .args([action, "--id", "thread-A", "--json"])
+            .output()
+            .unwrap();
+        let request = server.join().unwrap();
+        assert_authenticated(&request);
+        assert_eq!(
+            request.line,
+            "DELETE /v1/traces?thread_id=thread-A HTTP/1.1"
+        );
+        assert_eq!(document(&output, 0)["deleted"], 2);
+    }
+}
+
+#[test]
+fn invalid_trace_filters_fail_before_daemon_lookup() {
+    let skill = SkillDir::new();
+    for flags in [
+        &["--id"][..],
+        &["--id", ""],
+        &["--id", "   "],
+        &["--id", "a&thread_id=b"],
+        &["--id", "../bad"],
+        &["--id", "a", "--id", "b"],
+        &["--body", r#"{"thread_id":"a"}"#],
+        &["--id", "a", "--body", "{}"],
+    ] {
+        let output = skill
+            .command("ops")
+            .args(["traces-clear", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(document(&output, 2)["error"]["code"], "invalid_arguments");
+    }
+}
+
+#[test]
+fn bare_traces_clear_keeps_the_explicit_clear_all_operation() {
+    let skill = SkillDir::new();
+    let (_, server) = mock(&skill, 200, "", json!({"schema_version": 1, "deleted": 4}));
+    let output = skill.command("ops").arg("traces-clear").output().unwrap();
+    assert_eq!(server.join().unwrap().line, "DELETE /v1/traces HTTP/1.1");
+    assert_eq!(document(&output, 0)["deleted"], 4);
+}
+
+#[test]
+fn explicit_profile_wins_and_missing_credentials_never_fall_back_to_primary() {
+    let primary = SkillDir::new();
+    let isolated = SkillDir::new();
+    let guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    guard.set_nonblocking(true).unwrap();
+    primary.endpoint(guard.local_addr().unwrap().port(), &"b".repeat(32));
+    for (command, args, report) in [
+        (
+            "ops",
+            &["traces-clear", "--id", "thread-A", "--json"][..],
+            json!({"schema_version": 1, "deleted": 2}),
+        ),
+        (
+            "token-efficiency",
+            &["apply", "--dry-run"],
+            json!({"dry_run": true, "changes": []}),
+        ),
+    ] {
+        let mut cmd = primary.command(command);
+        cmd.current_dir(&primary.0)
+            .args(args)
+            .arg("--skill-dir")
+            .arg(&isolated.0);
+        let missing = cmd.output().unwrap();
+        assert_eq!(
+            document(&missing, 1)["error"]["code"],
+            "daemon_unconfigured"
+        );
+
+        let (_, server) = mock(&isolated, 200, "", report.clone());
+        let output = cmd.output().unwrap();
+        assert_authenticated(&server.join().unwrap());
+        assert_eq!(document(&output, 0), report);
+        fs::remove_file(isolated.0.join("daemon/local-api.json")).unwrap();
+
+        // --staging belongs to fw-daemon. Never ignore it and contact primary.
+        for extra in [
+            &["--staging"][..],
+            &["--skill-dir", primary.0.to_str().unwrap()],
+        ] {
+            let ambiguous = primary
+                .command(command)
+                .args(args)
+                .arg("--skill-dir")
+                .arg(&isolated.0)
+                .args(extra)
+                .output()
+                .unwrap();
+            assert_eq!(ambiguous.status.code(), Some(2));
+        }
+    }
+    assert!(matches!(guard.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn token_efficiency_accepts_daemon_reports_and_keeps_diffs_and_backup_ids() {
+    let skill = SkillDir::new();
+    let diff = json!([{"field": "tool_output_token_limit", "before": 12000, "after": 10000}]);
+    for (args, line, report) in [
+        (
+            &["status"][..],
+            "GET /v1/token-efficiency/status HTTP/1.1",
+            json!({"rtk_available": false, "providers": [{
+                "provider": "codex", "current": {}, "recommended": {}, "drift": "missing_file",
+                "backups": [], "error": null
+            }]}),
+        ),
+        (
+            &["apply", "--provider", "codex", "--dry-run"],
+            "POST /v1/token-efficiency/apply HTTP/1.1",
+            json!({"dry_run": true, "changes": [{"provider": "codex", "diff": diff, "backup_id": null}]}),
+        ),
+        (
+            &["apply", "--provider", "codex"],
+            "POST /v1/token-efficiency/apply HTTP/1.1",
+            json!({"dry_run": false, "changes": [{"provider": "codex", "diff": diff, "backup_id": "codex-1"}]}),
+        ),
+        (
+            &["apply", "--provider", "codex"],
+            "POST /v1/token-efficiency/apply HTTP/1.1",
+            json!({"dry_run": false, "changes": [{"provider": "codex", "diff": [], "backup_id": null}]}),
+        ),
+        (
+            &["rollback", "--provider", "codex"],
+            "POST /v1/token-efficiency/rollback HTTP/1.1",
+            json!({"provider": "codex", "backup_id": "codex-1", "pre_rollback_backup_id": "codex-2"}),
+        ),
+    ] {
+        let (_, server) = mock(&skill, 200, "", report.clone());
+        let output = skill
+            .command("token-efficiency")
+            .args(args)
+            .output()
+            .unwrap();
+        let request = server.join().unwrap();
+        assert_authenticated(&request);
+        assert_eq!(request.line, line);
+        assert_eq!(document(&output, 0), report);
+    }
+}
+
+#[test]
+fn unversioned_reports_are_only_accepted_for_token_efficiency() {
+    let skill = SkillDir::new();
+    let (_, server) = mock(&skill, 200, "", json!({"traces": []}));
+    let output = skill
+        .command("ops")
+        .args(["traces", "--json"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        document(&output, 1)["error"]["code"],
+        "invalid_daemon_response"
+    );
+}
+
+#[test]
+fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
+    let skill = SkillDir::new();
+    for (status, report, error) in [
+        (
+            409,
+            json!({"error": {"code": "conflict"}}),
+            "daemon_http_error",
+        ),
+        (
+            200,
+            json!({"schema_version": 2, "dry_run": true, "changes": []}),
+            "invalid_daemon_response",
+        ),
+        (
+            200,
+            json!({"schema_version": 1, "error": {"code": "failed"}}),
+            "invalid_daemon_response",
+        ),
+        (
+            200,
+            json!({"dry_run": true, "changes": [{}]}),
+            "invalid_daemon_response",
+        ),
+        (
+            200,
+            json!({"providers": [], "rtk_available": true}),
+            "invalid_daemon_response",
+        ),
+    ] {
+        let (_, server) = mock(&skill, status, "", report);
+        let output = skill
+            .command("token-efficiency")
+            .args(["apply", "--dry-run"])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(document(&output, 1)["error"]["code"], error);
+    }
+    let report = json!({"rtk_available": false, "providers": [{
+        "provider": "claude", "current": {}, "recommended": {}, "drift": "drifted",
+        "backups": [], "error": "config_unavailable"
+    }]});
+    let (_, server) = mock(&skill, 200, "", report.clone());
+    let output = skill
+        .command("token-efficiency")
+        .arg("status")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(document(&output, 1), report);
 }
 
 #[test]

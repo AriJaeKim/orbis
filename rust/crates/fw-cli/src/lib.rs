@@ -134,6 +134,10 @@ pub(crate) fn resolve_now(raw: Option<&str>) -> Result<DateTime<FixedOffset>, St
 }
 
 pub(crate) fn take_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    // A wrapper's trailing default must never silently replace an explicit profile.
+    if flag == "--skill-dir" && args[..*idx].iter().any(|arg| arg == flag) {
+        return Err("duplicate --skill-dir".into());
+    }
     if args.get(*idx + 1)
         .is_none_or(|v| v.trim().is_empty() || v.starts_with("--") || v == "-h")
     {
