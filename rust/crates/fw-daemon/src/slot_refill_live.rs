@@ -418,8 +418,8 @@ pub(crate) struct SlotRefillRuntime {
 impl SlotRefillRuntime {
     #[cfg(test)]
     pub(crate) fn new(store: crate::auto_policy::AutoPolicyStore) -> Self {
-        // Cargo and concurrent host builds must not occupy fixture slots.
-        Self { sample_heavy: || Some(0), sample_cpu: || Some(20.0), ..Self::with_providers(store, Value::Null) }
+        // Use known CPU in the steady band so the fixture keeps its base slot count.
+        Self { sample_heavy: || Some(0), sample_cpu: || Some(72.0), ..Self::with_providers(store, Value::Null) }
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
