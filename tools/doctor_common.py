@@ -58,10 +58,14 @@ _URL = (
 # A lowercase continuation can be prose ("failed reading"). A following
 # capitalized name can also complete a surname such as "van Dyke".
 _PLAIN_WORDS = r"[\w.'-]+ +[a-z.][a-z0-9_.' -]*"
-_COMMAND_BREAK = r"&&|;\s|\s-"
+_COMMAND_BREAK = r"&&|\s-"
+# An apostrophe can close and reopen a shell quote, even in a JSON excerpt.
+_SHELL_APOSTROPHE = r"""'(?:\\?"'\\?"|\\{1,2}')'"""
+_JSON_ESCAPE = r"(?<!\\)\\u[0-9a-fA-F]{4}"
 _QUOTED_NAME = (
-    rf"(?![\w.'-]+ +{_PLAIN_WORDS}(?=[/\\]|(?P=quote)))"
-    rf"(?:(?!(?P=quote)(?!\w)|{_COMMAND_BREAK})[^/\\\r\n:<>|?*=])+(?<![\s;&])"
+    rf"(?!{_PLAIN_WORDS}(?=[/\\]|(?P=quote)))"
+    rf"(?:(?=(?P=quote)){_SHELL_APOSTROPHE}|{_JSON_ESCAPE}"
+    rf"|(?!(?P=quote)(?!\w)|{_COMMAND_BREAK})[^/\\\r\n:<>|?*;=])+(?<![\s&])"
 )
 _FULL_NAME = (
     rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_QUOTED_NAME}(?=[/\\]|(?P=quote)(?!\w))"""
@@ -158,7 +162,7 @@ def _is_sensitive_key(key: str) -> bool:
 
 
 def _home_literal(home: PurePath, path: str) -> str:
-    """Match mixed literal and percent-encoded characters without decoding the report."""
+    """Match literal, shell, URL and JSON spellings without decoding the report."""
     windows = isinstance(home, PureWindowsPath)
     insensitive = windows or re.match(r"(?i)/(?:mnt/[a-z]/)?users/", path) is not None
     parts = []
@@ -169,17 +173,15 @@ def _home_literal(home: PurePath, path: str) -> str:
         elif not windows and not char.isalnum() and char != "/":
             # JSON doubles shell escapes and also escapes quotes and backslashes.
             raw = (r"\\{0,3}" if char in {'"', "\\"} else r"\\{0,2}") + raw
-            if char == "'":
-                # shlex.join quotes a literal apostrophe between single-quoted spans.
-                raw = r"""'\\?"'\\?"'|""" + raw
+        if char == "'":
+            raw = _SHELL_APOSTROPHE + "|" + raw
         variants = (char, char.swapcase()) if insensitive and char.isalpha() else (char,)
         encoded = []
         for variant in variants:
             encoded.append("".join(f"%{byte:02X}" for byte in variant.encode("utf-8", "surrogateescape")))
-            if not variant.isascii():
-                # Let JSON spell supplementary characters as surrogate pairs.
-                escaped = json.dumps(variant, ensure_ascii=True)[1:-1]
-                encoded.append(re.escape(escaped).replace(r"\\", r"\\{1,2}"))
+            # JSON can escape ASCII too. Let json.dumps handle surrogate pairs.
+            escaped = "".join(rf"\u{ord(c):04x}" if c.isascii() else json.dumps(c)[1:-1] for c in variant)
+            encoded.append(re.escape(escaped).replace(r"\\", r"\\{1,2}"))
         # Hex digits ignore case even when the literal path is case sensitive.
         parts.append(rf"(?:{raw}|(?i:{'|'.join(encoded)}))")
     literal = "".join(parts)
@@ -214,11 +216,13 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
         # A single relative name like "pass" can also be a check status.
         configured += r"(?=[/\\])"
     # Resolve a known home before punctuation can absorb a command or error.
-    # An ambiguous space or single ampersand can still extend a quoted name.
+    # A shell quote or JSON escape can extend a shorter configured name.
+    # Keep a fallback for a real Windows separator before a name like ubeef.
     return re.compile(
-        rf"{_URL}|{configured}(?=$|[/\\:=|<>?#*]|&&|;\s|\s+-|(?i:%2f|%5c))"
+        rf"{_URL}|{configured}(?!{_SHELL_APOSTROPHE}|{_JSON_ESCAPE})"
+        r"""(?=$|[/\\":;=|<>?#*]|'(?!\w)|&&|\s+-|(?i:%2f|%5c))"""
         rf"|{_FULL_NAME}|{_BARE_PATH}"
-        rf"""|{configured}(?=[\s",;&)\]}}]|'(?!\w))|{_UNQUOTED_HOME}"""
+        rf"|{configured}(?=[\s,&)\]}}]|{_JSON_ESCAPE})|{_UNQUOTED_HOME}"
     )
 
 
