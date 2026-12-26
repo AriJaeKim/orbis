@@ -11,6 +11,16 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    fn valid(&self, config: &Config) -> bool {
+        valid_handle(&self.handle)
+            && config.accounts.iter().any(|a| a.handle == self.handle)
+            && matches!(
+                self.kind.as_str(),
+                KIND_X | KIND_GITHUB_ATOM | KIND_GITHUB_STARRED
+            )
+            && self.item.valid()
+    }
+
     /// A batch saved by an older version can hold links that are no longer accepted, so the
     /// links are filtered here too. Rejecting the batch would block every later alert.
     pub(super) fn payload(&self) -> Value {
@@ -51,22 +61,83 @@ impl PendingWakes {
         )
     }
 
-    fn valid(&self, config: &Config) -> bool {
+    /// Without these, no part of the batch can be delivered or acknowledged.
+    fn envelope_valid(&self) -> bool {
         self.id.len() == 32
             && self.id.bytes().all(|b| b.is_ascii_hexdigit())
             && crate::threads::validate_id(&self.thread_id).is_ok()
             && parse_time(Some(&self.emitted_at)).is_some()
             && !self.items.is_empty()
             && self.items.len() <= MAX_ACCOUNTS * 3 * feed::MAX_ITEMS_PER_FETCH
-            && self.items.iter().all(|d| {
-                valid_handle(&d.handle)
-                    && config.accounts.iter().any(|a| a.handle == d.handle)
-                    && matches!(
-                        d.kind.as_str(),
-                        KIND_X | KIND_GITHUB_ATOM | KIND_GITHUB_STARRED
-                    )
-                    && d.item.valid()
+    }
+}
+
+/// The batch as it is on disk. One that cannot be read must not make the whole config unreadable.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum SavedWakes {
+    Batch(PendingWakes),
+    Unreadable(Value),
+}
+
+impl SavedWakes {
+    /// The part that can be delivered, and the part that never can.
+    fn split(self, config: &Config) -> (Option<PendingWakes>, Option<Self>) {
+        let mut batch = match self {
+            Self::Batch(batch) if batch.envelope_valid() => batch,
+            bad => return (None, Some(bad)),
+        };
+        let (good, bad): (Vec<_>, Vec<_>) = batch.items.into_iter().partition(|d| d.valid(config));
+        let bad = (!bad.is_empty()).then(|| {
+            Self::Batch(PendingWakes {
+                id: batch.id.clone(),
+                thread_id: batch.thread_id.clone(),
+                emitted_at: batch.emitted_at.clone(),
+                items: bad,
             })
+        });
+        batch.items = good;
+        ((!batch.items.is_empty()).then_some(batch), bad)
+    }
+
+    /// An unreadable batch counts as one alert, because its real size is unknown.
+    fn count(&self) -> usize {
+        match self {
+            Self::Batch(batch) => batch.items.len().max(1),
+            Self::Unreadable(_) => 1,
+        }
+    }
+}
+
+/// Keep `bad` for the operator. The oldest batches drop first.
+fn quarantine(fw_dir: &Path, bad: &SavedWakes, now: DateTime<Utc>) -> Result<(), &'static str> {
+    const FAILED: &str = "x_watch_quarantine_unavailable";
+    let path = fw_dir.join(QUARANTINE_FILE);
+    let mut batches = Vec::new();
+    if regular_exists_no_follow(&path).map_err(|_| FAILED)? {
+        // A damaged file holds nothing that can be kept, and must not stop later alerts.
+        let old = read(&path, MAX_CONFIG_BYTES).ok();
+        let old = old.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if let Some(Value::Array(old)) = old.map(|mut v| v["batches"].take()) {
+            batches = old;
+        }
+    }
+    let bad = json!(bad);
+    // A failed config save repeats this step with the same batch.
+    if batches.last().is_some_and(|last| last["batch"] == bad) {
+        return Ok(());
+    }
+    batches.push(json!({"quarantined_at": now.to_rfc3339(), "batch": bad}));
+    loop {
+        batches.drain(..batches.len().saturating_sub(MAX_QUARANTINED_BATCHES));
+        let bytes = json!({"schema_version": SCHEMA_VERSION, "batches": batches}).to_string();
+        if bytes.len() <= MAX_CONFIG_BYTES {
+            return save_quarantine(fw_dir, bytes.as_bytes()).map_err(|()| FAILED);
+        }
+        if batches.len() == 1 {
+            return Err(FAILED);
+        }
+        batches.remove(0);
     }
 }
 
@@ -91,15 +162,15 @@ pub(super) fn commit(
                 report.failed = items.len();
                 return;
             };
-            config.pending_wakes = Some(PendingWakes {
+            config.pending_wakes = Some(SavedWakes::Batch(PendingWakes {
                 id,
                 thread_id: target_thread(&config),
                 emitted_at: now.to_rfc3339(),
                 items,
-            });
+            }));
         }
         let mut saved = save(fw_dir, &config);
-        if saved == Err(CONFIG_TOO_LARGE) && let Some(batch) = config.pending_wakes.as_mut() {
+        if saved == Err(CONFIG_TOO_LARGE) && let Some(SavedWakes::Batch(batch)) = config.pending_wakes.as_mut() {
             // A full backlog may not fit with post bodies. The alerts matter more.
             for delivery in &mut batch.items {
                 delivery.item.summary = None;
@@ -109,15 +180,30 @@ pub(super) fn commit(
         }
         if let Err(code) = saved {
             eprintln!("account watch commit failed: {code}");
-            report.failed = config.pending_wakes.as_ref().map_or(0, |p| p.items.len());
+            report.failed = config.pending_wakes.as_ref().map_or(0, SavedWakes::count);
             return;
         }
     }
-    let Some(batch) = config.pending_wakes.take() else {
+    let Some(pending) = config.pending_wakes.take() else {
         return;
     };
-    if !batch.valid(&config) || !deliver(&batch) {
-        report.failed = batch.items.len();
+    let (batch, bad) = pending.split(&config);
+    if let Some(bad) = bad {
+        // Polling waits for the pending batch, so alerts that can never be sent must leave it.
+        report.failed = bad.count();
+        config.pending_wakes = batch.clone().map(SavedWakes::Batch);
+        if let Err(code) = quarantine(fw_dir, &bad, now).and_then(|()| save(fw_dir, &config)) {
+            eprintln!("account watch could not set aside {} invalid alerts: {code}", report.failed);
+            return;
+        }
+        eprintln!("account watch moved {} invalid alerts to {QUARANTINE_FILE}", report.failed);
+        config.pending_wakes = None;
+    }
+    let Some(batch) = batch else {
+        return;
+    };
+    if !deliver(&batch) {
+        report.failed += batch.items.len();
         return;
     }
     report.delivered = batch.items.len();

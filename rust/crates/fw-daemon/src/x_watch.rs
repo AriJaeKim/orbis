@@ -15,7 +15,7 @@ mod triage;
 #[cfg(test)]
 pub(crate) use drain::DrainOutcome;
 pub(crate) use drain::{AccountWatchDrainer, DrainContext};
-use outbox::{Delivery, PendingWakes};
+use outbox::{Delivery, PendingWakes, SavedWakes};
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +48,9 @@ pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024;
 pub(crate) const TICK_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const DEFAULT_TARGET_THREAD: &str = "link-investigation-triage";
 const CONFIG_FILE: &str = "x-watch-config.json";
+/// Alerts that were saved but can never be sent. Nothing reads it; it is kept for the operator.
+const QUARANTINE_FILE: &str = "x-watch-quarantine.json";
+const MAX_QUARANTINED_BATCHES: usize = 20;
 const CONFIG_TOO_LARGE: &str = "x_watch_config_too_large";
 const LOCK_FILE: &str = "x-watch-config.json.lock";
 // Up to 20 accounts with 1,000 feed keys and 1,000 status IDs each, plus
@@ -99,7 +102,7 @@ struct Config {
     #[serde(default)]
     accounts: Vec<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_wakes: Option<PendingWakes>,
+    pending_wakes: Option<SavedWakes>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -308,6 +311,10 @@ fn save(fw_dir: &Path, config: &Config) -> Result<(), &'static str> {
         return Err(CONFIG_TOO_LARGE);
     }
     atomic(&path, &bytes, None).map_err(|_| "x_watch_unavailable")
+}
+
+fn save_quarantine(fw_dir: &Path, bytes: &[u8]) -> Result<(), ()> {
+    atomic(&fw_dir.join(QUARANTINE_FILE), bytes, None).map_err(|_| ())
 }
 
 fn status_of(config: Option<&Config>, env: &EnvLookup) -> &'static str {

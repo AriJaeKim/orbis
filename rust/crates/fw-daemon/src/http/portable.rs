@@ -127,6 +127,7 @@ pub(crate) fn start_refill(
     telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     prs: Option<std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
     target: &str,
+    reserve: crate::runner::LaunchReservation<'_>,
 ) -> Result<(), Response> {
     let store = ToggleStore::new(policy.state_dir());
     let mut live = crate::live_routes::LiveServices::default()
@@ -137,6 +138,8 @@ pub(crate) fn start_refill(
     if !balancer.can_dispatch() || svc.check_estop().is_err() {
         return Err(error(503, "peer_unavailable"));
     }
+    // Permanent, so it follows every check that can still refuse this launch.
+    reserve().map_err(|_| error(503, "lease_fenced"))?;
     crate::backlog::begin_refill_launch(policy.state_dir(), &job.id)
         .map_err(|_| error(503, "claim_lost"))?;
     let response = job.dispatch(balancer, &store, false, |_, _| {

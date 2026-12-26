@@ -132,23 +132,74 @@ fn assign_re() -> &'static Regex {
     })
 }
 
-fn is_placeholder_secret(v: &str) -> bool {
-    let low = v.to_ascii_lowercase();
-    v.chars().any(|c| "()[]{}$<>*%…".contains(c))
-        || v.contains("...")
-        || [
-            "your",
-            "xxx",
-            "redacted",
-            "example",
-            "placeholder",
-            "changeme",
-            "dummy",
-            "fake",
+/// Whole values that stand in for a secret. A real password can contain any of these symbols
+/// (`%21` in a URL, `$` or `(` in a generated one), so a part that looks like a template is not
+/// enough. This is stricter than `collab.py`, which exempts any value with such a symbol.
+fn placeholder_res() -> &'static [Regex; 3] {
+    static RES: OnceLock<[Regex; 3]> = OnceLock::new();
+    RES.get_or_init(|| {
+        [
+            // <key>, [key], {key}, {{ key }}, ${{ key }}, $(command), ${KEY}, $KEY, $env:KEY,
+            // %KEY% and %(key)s.
+            Regex::new(concat!(
+                r"\A(?:<.*>|\[.*\]|\$?\{\{.*\}\}|\{.*\}|\$\(.*\)|\$\{[A-Za-z_][\w.:]*\}",
+                r"|\$(?:env:)?(?:[A-Z_][A-Z0-9_]*|[A-Za-z_]+)|%[A-Za-z_]\w*%|%\(\w+\)s)\z"
+            ))
+            .unwrap(),
+            // your_api_key, example-token-1, changeme123; then abcd...wxyz and ab****yz.
+            Regex::new(concat!(
+                r"(?i)\A(?:(?:your|xxx|redacted|example|placeholder|changeme|dummy|fake)",
+                r"[a-z]*(?:[_.-](?:[a-z]+|\d{1,4}))*\d{0,4}",
+                r"|[\w-]{0,12}(?:\.{3,}|…|\*{3,})[\w-]{0,8})\z"
+            ))
+            .unwrap(),
+            // Code that reads the secret: os.getenv(NAME), env::var( and config[key].
+            Regex::new(r"\A[A-Za-z_][\w.:]*(?:[(\[]|\([A-Za-z_][\w.]*\)|\[[A-Za-z_][\w.]*\])\z")
+                .unwrap(),
         ]
-        .iter()
-        .any(|p| low.starts_with(p))
-        || v.chars().all(|c| "x*.-_#".contains(c))
+    })
+}
+
+fn is_placeholder_secret(v: &str) -> bool {
+    // ${KEY:-default} is only as safe as its default.
+    if let Some((name, default)) = v
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .and_then(|rest| rest.split_once('-'))
+    {
+        let name = name.strip_suffix(':').unwrap_or(name);
+        return name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && (default.is_empty()
+                || DEFAULT_PASSWORDS.contains(&default.to_ascii_lowercase().as_str())
+                || is_placeholder_secret(default));
+    }
+    v.chars().all(|c| "xX*.-_#…•".contains(c)) || placeholder_res().iter().any(|re| re.is_match(v))
+}
+
+/// The assignment regex ends an unquoted value at a closing bracket. Add the rest of a template
+/// or call, so that `<my key>` and `getenv(NAME)` are judged whole.
+fn whole_unquoted<'a>(line: &'a str, value: &regex::Match<'_>) -> &'a str {
+    let (text, rest) = (value.as_str(), &line[value.start()..]);
+    let close = match text.trim_start_matches(['$', '%']).chars().next() {
+        Some('<') => '>',
+        Some('{') => '}',
+        Some('[') => ']',
+        Some('(') => ')',
+        _ => {
+            let end = value.end() - value.start();
+            let next = rest[end..].chars().next().filter(|c| match c {
+                ')' => text.contains('('),
+                ']' => text.contains('['),
+                _ => false,
+            });
+            return &rest[..end + next.map_or(0, char::len_utf8)];
+        }
+    };
+    let Some(end) = rest.find(close) else {
+        return &rest[..text.len()];
+    };
+    let run = rest[end..].chars().take_while(|c| *c == close).count();
+    &rest[..end + run]
 }
 
 fn is_literal_secret(key: &str, sep: &str, value: &str, quoted: bool) -> bool {
@@ -228,7 +279,7 @@ pub(super) fn secret_findings(text: &str) -> Vec<(&'static str, usize)> {
             let val = if quoted {
                 caps.name("qv").map(|m| m.as_str())
             } else {
-                caps.name("uv").map(|m| m.as_str())
+                caps.name("uv").map(|m| whole_unquoted(line, &m))
             };
             if let Some(val) = val {
                 if is_literal_secret(&caps["key"], &caps["sep"], val, quoted) {
@@ -239,4 +290,44 @@ pub(super) fn secret_findings(text: &str) -> Vec<(&'static str, usize)> {
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secret_findings;
+
+    #[test]
+    fn symbols_in_a_real_password_do_not_hide_it() {
+        for text in [
+            "postgres://app:s3cr%40t%21Zq9@db.example.com/x",
+            "postgres://app:9f$kQ(2m@db.example.com/x",
+            "postgres://app:${PW:-9fkQ2mZx71}@db.example.com/x",
+            "DB_PASSWORD=9f%24kQ2mZx",
+            "DB_PASSWORD=$9fkQ2mZx71",
+            "password: \"9fkQ{2m}Zx71\"",
+            "password: \"9fkQ*2m<Zx71\"",
+            "password: \"fakeX9kQz71\"",
+            "API_KEY=ab(9fkQ2mZx71",
+        ] {
+            assert!(!secret_findings(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn whole_value_placeholders_stay_allowed() {
+        for value in [
+            "<your-api-key>", "<insert the key here>", "[redacted-by-owner]", "{db.password}",
+            "{{ secrets.API_KEY }}", "${{ secrets.API_KEY }}", "${API_KEY}", "${API_KEY:-}",
+            "${API_KEY:-changeme}", "$API_KEY_2", "$env:API_KEY", "$(cat /run/key)", "%API_KEY%",
+            "********", "sk-ab...wxyz", "sk-ab…", "your_api_key_here", "example-token-123",
+            "changeme123", "os.getenv(API_KEY)", "env::var(\"API_KEY\")", "config[api_key]",
+        ] {
+            let text = format!("API_KEY={value}");
+            assert!(secret_findings(&text).is_empty(), "{text}");
+        }
+        for value in ["<password>", "{password}", "${PW}", "$PW", "%(pw)s", "***", "postgres"] {
+            let text = format!("postgres://app:{value}@db.example.com/x");
+            assert!(secret_findings(&text).is_empty(), "{text}");
+        }
+    }
 }

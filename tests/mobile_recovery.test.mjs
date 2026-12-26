@@ -235,6 +235,8 @@ for (const failure of ["hang", "503"]) {
         delegateSignal = init.signal;
         return failure === "hang" ? hang() : response(503);
       }
+      // The remote-work summary is a second read of the same route, not another list poll.
+      if (url.includes("view=summary")) return response(200, []);
       count++;
       return new Promise(resolve => { release = resolve; });
     });
@@ -260,6 +262,7 @@ for (const failure of ["503", "body timeout", "network", "malformed"]) {
     let attempts = 0;
     const ctx = chats(t, async url => {
       if (url.startsWith("/v1/delegates")) return response(200, { delegates: [] });
+      if (url.includes("view=summary")) return response(200, []);
       if (attempts++) return response(200, [{ id: "back", title: "Recovered" }]);
       if (failure === "malformed") return response(200, { threads: [null] });
       if (failure === "network") throw new Error("offline");

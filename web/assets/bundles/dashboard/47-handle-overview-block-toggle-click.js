@@ -158,18 +158,20 @@
         return;
       }
 
+      const syncBtn = e.target.closest("[data-cfw-prov-sync]");
+      if (syncBtn) {
+        const prov = state.providers.find((x) => x.id === syncBtn.getAttribute("data-cfw-prov-sync") && x.custom);
+        if (prov) {
+          syncBtn.disabled = true;
+          syncCustomProvider(prov).then((ok) => { if (ok) showToast("Saved " + prov.name + " to the daemon"); });
+        }
+        return;
+      }
+
       const delBtn = e.target.closest("[data-cfw-prov-del]");
       if (delBtn) {
-        const pid = delBtn.getAttribute("data-cfw-prov-del");
-        const idx = state.providers.findIndex((x) => x.id === pid && x.custom);
-        if (idx >= 0) {
-          const removed = state.providers.splice(idx, 1)[0];
-          saveCustomization();
-          renderOverviewStatus();
-          renderQuotas();
-          renderCustomizeModal();
-          showToast("Removed " + removed.name);
-        }
+        delBtn.disabled = true;
+        removeCustomProvider(delBtn.getAttribute("data-cfw-prov-del"));
       }
     };
     if ($("customizeProvidersList")) {
@@ -177,6 +179,80 @@
     }
     if ($("settingsOverviewProvidersList")) {
       $("settingsOverviewProvidersList").addEventListener("click", handleCustomizeProviderListClick);
+    }
+
+    // Custom providers live in the daemon. The Overview row is this browser's copy.
+    function customProvidersPath() {
+      const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
+      return !isDemo && typeof fetch === "function" ? window.fwCustomProvidersPath || "" : "";
+    }
+    function saveAndRenderProviders() {
+      saveCustomization();
+      renderOverviewStatus();
+      renderQuotas();
+      renderCustomizeModal();
+    }
+    async function daemonRefusal(res) {
+      const body = await res.json?.().catch(() => null);
+      const code = body?.error?.code || (typeof body?.error === "string" ? body.error : "");
+      return "HTTP " + res.status + (code ? " " + code : "");
+    }
+    // Save one custom provider to the daemon. A failure marks the row unsynced so it offers Retry.
+    async function syncCustomProvider(entry) {
+      const path = customProvidersPath();
+      if (!path) return true;
+      let failure = "";
+      try {
+        const res = await fetch(path, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: entry.id,
+            display_name: entry.name,
+            kind: entry.kind,
+            base_url: entry.hosts || "",
+            api_key_env: entry.apiKeyEnv || null,
+            default_model: entry.defaultModel || null
+          })
+        });
+        if (!res.ok) failure = await daemonRefusal(res);
+      } catch (_) {
+        failure = "daemon unreachable";
+      }
+      // A live refresh rebuilds the rows, so look the row up again.
+      const current = state.providers.find((p) => p && p.id === entry.id && p.custom);
+      if (current && (failure || current.unsynced)) {
+        current.unsynced = !!failure;
+        saveAndRenderProviders();
+      }
+      if (failure) showToast(entry.name + " is saved in this browser only (daemon sync " + failure + "). Use Retry in the provider list.");
+      else window.__fwReloadModelCatalog?.();
+      return !failure;
+    }
+    // Remove the daemon record first. 404 means it was only ever in this browser.
+    async function removeCustomProvider(id) {
+      const target = state.providers.find((p) => p && p.id === id && p.custom);
+      if (!target) return;
+      const path = customProvidersPath();
+      if (path) {
+        let failure = "";
+        try {
+          const res = await fetch(path + "/" + encodeURIComponent(id), { method: "DELETE", credentials: "same-origin" });
+          if (!res.ok && res.status !== 404) failure = await daemonRefusal(res);
+        } catch (_) {
+          failure = "daemon unreachable";
+        }
+        if (failure) {
+          renderCustomizeModal();
+          showToast("Could not remove " + target.name + " (" + failure + ")");
+          return;
+        }
+        window.__fwReloadModelCatalog?.();
+      }
+      state.providers = state.providers.filter((p) => !(p && p.id === id && p.custom));
+      saveAndRenderProviders();
+      showToast("Removed " + target.name);
     }
 
     // "+ Add Provider" form (synced 2-way between Customize FW & Settings)
@@ -236,8 +312,10 @@
         const maxSlots = Number.isFinite(slotsRaw) ? Math.max(1, Math.min(32, slotsRaw)) : 1;
         const short = ($(pfx + "Short")?.value || "").trim().slice(0, 28) || (category === "Local" ? "Local GPU" : category === "Compute" ? "Remote Compute" : category ===
           "Harness" ? "Agent Harness" : "Rolling cap");
-        const pct = Math.max(0, Math.min(100, parseInt($(pfx + "Pct")?.value, 10) || 25));
-        const remaining = ($(pfx + "Remaining")?.value || "").trim().slice(0, 36) || "Ready";
+        // One typed reading for the entry's own window. Blank means unknown, 0 means 0.
+        const pctRaw = parseInt($(pfx + "Pct")?.value, 10);
+        const pct = Number.isFinite(pctRaw) ? Math.max(0, Math.min(100, pctRaw)) : null;
+        const remaining = ($(pfx + "Remaining")?.value || "").trim().slice(0, 36) || PROVIDER_STATUS_UNKNOWN;
         const slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "").slice(0, 40) ||
           ("custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6));
         const customKind = inferCustomKind(category, name, hosts);
@@ -248,9 +326,9 @@
           short: short,
           pace: "Auto",
           win5h: pct,
-          expected5h: 40,
-          win7d: pct,
-          expected7d: 40,
+          expected5h: null,
+          win7d: null,
+          expected7d: null,
           remainingText: remaining,
           simpleNote: category + " source added via Customize FW",
           resetText: remaining,
@@ -258,6 +336,7 @@
           proOnly: false,
           custom: true,
           enabledOnOverview: true,
+          kind: customKind,
           hosts: hosts || undefined,
           apiKeyEnv: envCandidate || undefined,
           defaultModel: defaultModel || undefined,
@@ -279,31 +358,7 @@
           model: defaultModel || slug,
           runEval: runEvalEl ? !!runEvalEl.checked : true
         };
-        const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
-        const customPath = window.fwCustomProvidersPath;
-        if (!isDemo && customPath && typeof fetch === "function") {
-          fetch(customPath, {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              id: slug,
-              display_name: name,
-              kind: customKind,
-              base_url: hosts,
-              api_key_env: envCandidate || null,
-              default_model: defaultModel || null
-            })
-          }).then(async (res) => {
-            if (res && res.ok) window.__fwReloadModelCatalog?.();
-            else if (res) {
-              const errBody = await res.json?.().catch(() => null);
-              const errCode = (errBody && errBody.error && errBody.error.code) || (typeof errBody?.error === "string" ? errBody.error : "");
-              const detail = errCode ? ("HTTP " + res.status + " " + errCode) : ("HTTP " + res.status);
-              showToast("Added " + name + " locally (daemon sync " + detail + ")");
-            }
-          }).catch(() => {});
-        }
+        syncCustomProvider(entry);
         form.reset();
         form.classList.remove("is-open");
         showToast("Added " + name + " to Overview");

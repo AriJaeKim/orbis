@@ -37,7 +37,7 @@ test("composer Claude permission mode persists in localStorage and is sent only 
   // Never chosen: nothing is sent (daemon default / safe CLI default applies), UI shows Default.
   assert.deepEqual(J(api.promptFields()), {});
   assert.equal(selects[0].value, "default");
-  assert.match(selects[0].hint.textContent, /non-interactive/);
+  assert.match(selects[0].hint.textContent, /With neither set, every tool runs without asking/);
 
   selects[0].value = "dontAsk";
   selects[0].listeners.change();

@@ -333,7 +333,7 @@ test("applyLiveToOrbit normalizes data.collab and reports missing audit_log as U
 
 test("Add Provider form validates prefixed env vars, uses skip + slug model fallback, and surfaces daemon errors", async () => {
   const dashSrc = read("web/assets/bundles/dashboard/47-handle-overview-block-toggle-click.js");
-  const wireFormSrc = between(dashSrc, "    function wireAddProviderForm(", '\n    wireAddProviderForm("addProviderToggleBtn"');
+  const wireFormSrc = between(dashSrc, "    // Custom providers live in the daemon.", '\n    wireAddProviderForm("addProviderToggleBtn"');
   const pr4Src = read("web/assets/bundles/auto-mode-pr4-ui.js");
   const wireEvalSrc = between(pr4Src, "  function wireAddProviderEval(", "\n  // 2. Engineer / Complex Auto Mode Policy Panel");
 
@@ -376,6 +376,7 @@ test("Add Provider form validates prefixed env vars, uses skip + slug model fall
 
   const ctx = vm.createContext({
     window: { fwCustomProvidersPath: "/v1/providers/custom", fwDemoActive: () => false },
+    PROVIDER_STATUS_UNKNOWN: "Status not reported",
     document: doc,
     $: (id) => fields[id] || null,
     state,

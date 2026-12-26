@@ -569,7 +569,7 @@ Dynamic ES module imports: `assets/token_efficiency.js`.
 | Turn Events |
 | Context Lifecycle & Clear/Restore |
 | Thread Mailbox |
-| Default Text-Gen / Local Model |
+| Saved Model Preference |
 | Universal Providers (+ Add Any Provider) |
 | Overview Compute & Provider Cards |
 | Orbis Display & Nodes |
@@ -669,7 +669,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (108 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (109 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -771,6 +771,7 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (108
 | `<fw>/SHARED_AGENT_RULES.md` | external | ExternalText | `agent_rules` |
 | `<fw>/agent-rules.lock` | external | LockOrLog | `agent_rules` |
 | `<fw>/x-watch-config.json` | external | ExternalJson | `x_watch` |
+| `<fw>/x-watch-quarantine.json` | external | ExternalJson | `x_watch` |
 | `<fw>/x-watch-config.json.lock` | external | LockOrLog | `x_watch` |
 | `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `analytics.sqlite3` | state_dir | CanonicalSqlite | `analytics_sqlite` |

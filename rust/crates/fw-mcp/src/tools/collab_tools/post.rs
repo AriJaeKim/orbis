@@ -20,9 +20,10 @@ use crate::tools::{BadArguments, ToolOutput};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, hash_map::RandomState};
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::hash::BuildHasher as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -84,12 +85,43 @@ fn now_stamp() -> String {
     )
 }
 
-/// Exclusive `<channel>.lock` guard matching `collab.py`'s `file_lock`.
+/// Exclusive `<channel>.lock` guard matching `collab.py`'s `file_lock`. Another writer may
+/// retire the lock after [`LOCK_STALE_SECS`], so ownership is the file's exact content and not
+/// its existence.
 struct ChannelLock {
     path: PathBuf,
+    marker: String,
+}
+
+/// Enough for any marker. A longer file is compared by its start only.
+const LOCK_MARKER_MAX_BYTES: u64 = 256;
+
+fn lock_marker(path: &Path) -> Option<Vec<u8>> {
+    let mut found = Vec::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(LOCK_MARKER_MAX_BYTES).read_to_end(&mut found).ok()?;
+    Some(found)
+}
+
+/// Tells apart two locks taken by one process in the same minute.
+fn lock_token() -> String {
+    let random = RandomState::new().hash_one(Timestamp::now().as_nanosecond());
+    format!("{random:016x}")
+}
+
+/// Remove the lock only if it still holds `marker`, so a newer writer's lock stays. Checking and
+/// removing are two steps; only a lock replaced between them could still be removed by mistake.
+fn retire_lock(path: &Path, marker: &[u8]) {
+    if lock_marker(path).as_deref() == Some(marker) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 impl ChannelLock {
+    fn owned(&self) -> bool {
+        lock_marker(&self.path).as_deref() == Some(self.marker.as_bytes())
+    }
+
     fn acquire(channel: &Path) -> Result<Self, String> {
         let name = channel
             .file_name()
@@ -108,21 +140,33 @@ impl ChannelLock {
                 .open(&lock_path)
             {
                 Ok(mut f) => {
-                    let _ = writeln!(f, "{} {}", std::process::id(), now_stamp());
-                    return Ok(Self { path: lock_path });
+                    let marker =
+                        format!("{} {} {}\n", std::process::id(), now_stamp(), lock_token());
+                    if let Err(err) = f.write_all(marker.as_bytes()) {
+                        drop(f);
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(format!("could not write channel lock: {err}"));
+                    }
+                    return Ok(Self {
+                        path: lock_path,
+                        marker,
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     if !is_safe_path(&lock_path, None) {
                         return Err("refusing unsafe existing channel lock".to_owned());
                     }
+                    // Read before the age, so a lock replaced in between is not retired.
+                    let marker = lock_marker(&lock_path);
                     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
                         if let Ok(modified) = meta.modified() {
                             if modified
                                 .elapsed()
                                 .is_ok_and(|age| age > Duration::from_secs(LOCK_STALE_SECS))
                             {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
+                                if let Some(marker) = marker {
+                                    retire_lock(&lock_path, &marker);
+                                }
                             }
                         }
                     } else {
@@ -148,7 +192,7 @@ impl ChannelLock {
 
 impl Drop for ChannelLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        retire_lock(&self.path, self.marker.as_bytes());
     }
 }
 
@@ -366,7 +410,7 @@ pub(super) fn collab_post(
         ));
     }
 
-    let _lock = match ChannelLock::acquire(channel) {
+    let lock = match ChannelLock::acquire(channel) {
         Ok(guard) => guard,
         Err(msg) => return Ok(post_error(CODE_LOCK, msg, warnings)),
     };
@@ -421,6 +465,13 @@ pub(super) fn collab_post(
         ));
     }
 
+    if !lock.owned() {
+        return Ok(post_error(
+            CODE_LOCK,
+            "another writer took over the channel lock; nothing was posted. Re-read the end of the channel, then post again",
+            warnings,
+        ));
+    }
     if let Err(err) = append_regular_file(channel, payload.as_bytes()) {
         let msg = match err {
             AppendFileError::Missing => "channel disappeared before append".to_owned(),
@@ -468,4 +519,36 @@ pub(super) fn collab_post(
         }),
         is_error: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn age(path: &Path) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(LOCK_STALE_SECS + 5);
+        fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    }
+
+    #[test]
+    fn a_delayed_owner_never_removes_the_next_writers_lock() {
+        let dir = std::env::temp_dir().join(format!("fw-mcp-lock-{}", lock_token()));
+        fs::create_dir(&dir).unwrap();
+        let channel = dir.join("collab.md");
+        let path = dir.join("collab.md.lock");
+        let first = ChannelLock::acquire(&channel).unwrap();
+        assert!(first.owned());
+        age(&path);
+        let second = ChannelLock::acquire(&channel).unwrap();
+        assert!(!first.owned(), "the retired owner must not append");
+        assert!(second.owned());
+        drop(first);
+        assert!(second.owned(), "a late unlock keeps the new lock");
+        // A writer that read the old marker as stale cannot retire the new lock either.
+        retire_lock(&path, b"1 old marker\n");
+        assert!(second.owned());
+        drop(second);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "nothing is left behind");
+        fs::remove_dir(&dir).unwrap();
+    }
 }

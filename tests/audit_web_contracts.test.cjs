@@ -19,8 +19,8 @@ const httpRs = [
   rust("http/web_delivery.rs"),
   rust("http/workspace_routes.rs"),
 ].join("\n");
-// modular_choices.rs re-exports its submodules; the RAG enum and API body live in modular_choices/.
-const ragRs = rust("modular_choices/rag.rs");
+// modular_choices.rs re-exports its submodules; the RAG enum lives in rag_config.rs.
+const ragRs = rust("rag_config.rs");
 const modular = [rust("modular_choices.rs"), ragRs, rust("modular_choices/api.rs")].join("\n");
 
 function between(start, end, from = 0) {
@@ -806,39 +806,40 @@ function coreHarness(fetchImpl) {
   return { verify, state, toasts, statusEl, input };
 }
 
-test("custom core: syntactically valid http endpoint is NOT verified until /healthz confirms", async () => {
+test("custom core: syntactically valid http endpoint is NOT verified until /v1/health confirms", async () => {
   const calls = [];
-  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, engine: "fw-daemon" }); });
+  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, service: "fw-daemon" }); });
   h.input.value = "http://127.0.0.1:7842/";
   await h.verify("customCoreEndpoint");
-  assert.deepEqual(calls, ["http://127.0.0.1:7842/healthz"]);
+  assert.deepEqual(calls, ["http://127.0.0.1:7842/v1/health"]);
   assert.equal(h.state.coreConfig.verified, true);
   assert.equal(h.state.coreConfig.note, "");
-  assert.match(h.toasts.at(-1), /^Connected to http:\/\/127\.0\.0\.1:7842\/$/);
+  assert.equal(h.toasts.at(-1), "Verified http://127.0.0.1:7842/. This page still uses its own daemon.");
 });
 
-test("custom core: ws endpoints probe the matching http(s) /healthz", async () => {
+test("custom core: ws endpoints probe the matching http(s) /v1/health", async () => {
   const calls = [];
-  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, engine: "fw" }); });
+  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, service: "fw-daemon" }); });
   h.input.value = "wss://core.example.com:9000";
   await h.verify("customCoreEndpoint");
-  assert.deepEqual(calls, ["https://core.example.com:9000/healthz"]);
+  assert.deepEqual(calls, ["https://core.example.com:9000/v1/health"]);
 });
 
 test("custom core: unreachable, HTTP error, wrong body and CORS block all stay unverified with a reason", async () => {
   for (const [impl, reason] of [
     [async () => { throw new TypeError("Failed to fetch"); }, /unreachable or blocked/],
     [async () => jsonRes(503, { error: "x" }), /HTTP 503/],
-    [async () => jsonRes(200, { ok: true }), /unexpected \/healthz response/],
-    [async () => jsonRes(200, { ok: false, engine: "x" }), /unexpected \/healthz response/],
-    [async () => jsonRes(200, "not-an-object"), /unexpected \/healthz response/]
+    [async () => jsonRes(200, { ok: true }), /unexpected health response/],
+    [async () => jsonRes(200, { ok: true, service: "other" }), /unexpected health response/],
+    [async () => jsonRes(200, { ok: false, service: "fw-daemon" }), /unexpected health response/],
+    [async () => jsonRes(200, "not-an-object"), /unexpected health response/]
   ]) {
     const h = coreHarness(impl);
     h.input.value = "http://unreachable.test:7842";
     await h.verify("customCoreEndpoint");
     assert.equal(h.state.coreConfig.verified, false);
     assert.match(h.state.coreConfig.note, reason);
-    assert.doesNotMatch(h.toasts.at(-1), /^Connected|demo/i);
+    assert.doesNotMatch(h.toasts.at(-1), /^Verified|^Connected|demo/i);
   }
 });
 
@@ -865,7 +866,7 @@ test("custom core: binary paths and unix sockets are checked by the daemon, neve
   bin.input.value = "/usr/local/bin/fw-core";
   await bin.verify("customCoreEndpoint");
   assert.match(bin.state.coreConfig.note, /not launched/);
-  assert.equal(bin.toasts.at(-1), "Daemon verified /usr/local/bin/fw-core");
+  assert.equal(bin.toasts.at(-1), "Verified /usr/local/bin/fw-core. This page still uses its own daemon.");
   for (const fail of [async () => { throw new Error("offline"); }, async () => jsonRes(400, { error: { code: "invalid_endpoint" } }),
     async () => jsonRes(200, { ok: true, checks: [] })]) {
     const h = coreHarness(fail);
@@ -874,6 +875,29 @@ test("custom core: binary paths and unix sockets are checked by the daemon, neve
     assert.equal(h.state.coreConfig.verified, false);
     assert.match(h.state.coreConfig.note, /^Unverified: /);
   }
+});
+
+test("custom core: the probe path is one the page's own CSP allows", () => {
+  const csp = rust("web_host_routes/web_ui.rs");
+  assert.match(csp, /http:\/\/127\.0\.0\.1:\*\/v1\/health;/);
+  assert.match(html, /\+ V1_ROUTES\.getHealth, \{ cache: "no-store"/);
+});
+
+test("custom core: a verified core reads as reachable, never as the core in use", () => {
+  const src = between("  function renderCoreConnect(", "  function setEncryptionMode(");
+  const els = {};
+  const el = () => ({ classList: { toggle() {} }, setAttribute() {}, style: {}, className: "", textContent: "" });
+  for (const id of ["coreModeStatusTag", "uthCoreBadge", "coreCustomStatus"]) els[id] = el();
+  const state = { coreConfig: { mode: "custom", endpoint: "http://127.0.0.1:7842", verified: true } };
+  const render = vm.runInNewContext(src + "\nrenderCoreConnect", { state, document: {}, $: (id) => els[id] || null });
+  render();
+  assert.equal(els.coreModeStatusTag.textContent, "Custom · Verified, not active");
+  assert.doesNotMatch(els.coreModeStatusTag.className, /\bok\b/);
+  assert.match(els.coreCustomStatus.textContent, /^Verified, not active · .*This page still uses its own daemon\.$/);
+  assert.doesNotMatch(html, /Custom · Connected|Verify (&amp;|&) Connect/);
+  state.coreConfig.mode = "bundled";
+  render();
+  assert.match(els.coreModeStatusTag.className, /\bok\b/);
 });
 
 test("custom core: invalid endpoints fail closed and a saved 'verified' flag is never restored", () => {
@@ -955,15 +979,17 @@ test("license tag reflects daemon status or an explicit unknown, never a static 
     assert.deepEqual([h.els.settingsLicenseTag.textContent, h.els.settingsLicenseTag.className], ["License status unknown", "tag amber"]);
   }
   assert.match(httpRs, /"\/v1\/license" => Some\(Resource::License\)/);
-  assert.match(httpRs, /LICENSE_IMPORT_PATH: &str = "\/v1\/license\/import"/);
+  assert.match(httpRs, /LICENSE_IMPORT_PATH/);
+  assert.match(fs.readFileSync("rust/crates/fw-http-proto/src/lib.rs", "utf8"),
+    /LICENSE_IMPORT_PATH: &str = "\/v1\/license\/import"/);
   assert.doesNotMatch(html, /FW4-HONOR-9274-UNLOCK|clean\.length < 4/);
   await flush();
 });
 
-test("custom core: a stale /healthz success cannot mark a newer endpoint verified", async () => {
+test("custom core: a stale /v1/health success cannot mark a newer endpoint verified", async () => {
   let releaseA;
   const fetchImpl = async (url) => {
-    if (url.startsWith("http://a.test")) { await new Promise((r) => { releaseA = r; }); return jsonRes(200, { ok: true, engine: "fw" }); }
+    if (url.startsWith("http://a.test")) { await new Promise((r) => { releaseA = r; }); return jsonRes(200, { ok: true, service: "fw-daemon" }); }
     return jsonRes(503, { error: "x" });
   };
   const h = coreHarness(fetchImpl);

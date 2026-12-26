@@ -23,6 +23,7 @@ mod cancel_intent;
 mod checkpoint;
 mod delivery;
 mod dispatch;
+pub(crate) use dispatch::LaunchReservation;
 mod launch;
 mod packet;
 
