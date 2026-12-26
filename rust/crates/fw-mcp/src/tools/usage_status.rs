@@ -7,12 +7,12 @@ use crate::pacing::{
 use crate::sources::{snapshot_daemon_sources, SourceState};
 use crate::tools::team_gate::{burn_providers, load_config};
 use crate::tools::{parse_fields, project_payload, read_only_annotations, BadArguments, ToolOutput};
+use fw_core::pacing::quota::{codex_five_hour, quota_window, CodexFiveHour, NOT_APPLICABLE};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::Path;
 
 const LABEL_SCOPE: &str = "local-scope";
-const NOT_APPLICABLE: &str = "not_applicable";
 const BRIEF_FIELDS: [&str; 1] = ["windows"];
 const ALLOWED_GEMINI_REASONS: [&str; 13] = [
     "ok",
@@ -197,16 +197,7 @@ fn quota_rows(
     WINDOWS
         .into_iter()
         .map(|(window, duration)| {
-            let candidates: Vec<&Map<String, Value>> = ["primary", "secondary"]
-                .into_iter()
-                .filter_map(|k| entry.and_then(|e| e.get(k)).and_then(Value::as_object))
-                .filter(|obj| json_finite(obj.get("window_min")) == Some(duration))
-                .collect();
-            let raw = if candidates.len() == 1 {
-                Some(candidates[0])
-            } else {
-                None
-            };
+            let raw = entry.and_then(|e| quota_window(e, duration));
             let pct = json_num_in(raw.and_then(|r| r.get("pct")), Some(0.0), Some(100.0));
             let reset_val = raw.and_then(|r| {
                 r.get("resets_at_epoch")
@@ -230,14 +221,11 @@ fn quota_rows(
                         _ => true,
                     };
             }
-            // An absent window alone is never evidence of a weekly-only plan.
-            let says_not_applicable = provider == "openai"
-                && window == "five_hour"
-                && entry.is_some_and(|e| e.get("five_hour_applicable") == Some(&Value::Bool(false)));
-            let contradictory_not_applicable = says_not_applicable
-                && (!candidates.is_empty()
-                    || entry.is_some_and(|e| !e.get("five_hour").is_none_or(Value::is_null)));
-            let weekly_only = current && says_not_applicable && !contradictory_not_applicable;
+            let five_hour = entry
+                .filter(|_| provider == "openai" && window == "five_hour")
+                .map(codex_five_hour);
+            let contradictory_not_applicable = five_hour == Some(CodexFiveHour::Conflicting);
+            let weekly_only = current && five_hour == Some(CodexFiveHour::NotApplicable);
             let (pct, observed, reset) = if contradictory_not_applicable {
                 (None, None, None)
             } else {

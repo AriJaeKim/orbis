@@ -109,7 +109,12 @@ pub fn status_text(doc: &Value) -> String {
             parts.push(format!("{name} off({})", note.unwrap_or(UNKNOWN)));
             continue;
         }
-        let mut cell = format!("{name} 5h={} wk={}", pct(&m["five_hour"]), pct(&m["week"]));
+        let five = if m["five_hour_applicable"] == false {
+            "n/a".to_owned()
+        } else {
+            pct(&m["five_hour"])
+        };
+        let mut cell = format!("{name} 5h={five} wk={}", pct(&m["week"]));
         if let Some(reset) = m["resets_at"].as_str() {
             cell.push_str(&format!(" r={reset}"));
         }
@@ -167,6 +172,9 @@ fn pace_row(row: &Value) -> String {
         }
         c
     };
+    if row["five_hour_applicable"] == false {
+        cell.push_str(" 5h=n/a");
+    }
     if row["level"].as_str() == Some("hold") {
         cell.push_str(" HOLD");
     }

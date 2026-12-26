@@ -294,6 +294,41 @@ fn status_check_health_exit_codes_and_redaction() {
 }
 
 #[test]
+fn status_distinguishes_weekly_only_codex_from_a_missing_reading() {
+    let tmp = TempDir::new("status-weekly-only");
+    let daemon = tmp.path().join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    let mut status = json!({"updated_at": NOW_ISO, "meters": {"codex": {
+        "ok": true, "stale": false, "as_of": NOW_ISO, "checked_at": NOW_ISO,
+        "five_hour_applicable": false,
+        "primary": {"window_min": 10080, "pct": 37, "resets_at": "2026-12-08T05:00:00Z"}
+    }}});
+    let run = |doc: &Value, mode: &str| {
+        fs::write(daemon.join("status.json"), doc.to_string()).unwrap();
+        let out = run_fw(
+            &["status", mode, "--skill-dir", tmp.path().to_str().unwrap(), "--now", NOW_ISO],
+            &[],
+        );
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let read = |doc: &Value| {
+        serde_json::from_str::<Value>(&run(doc, "--json")).unwrap()["meters"][0].clone()
+    };
+    let row = read(&status);
+    assert_eq!(row["five_hour_applicable"], false);
+    assert!(row["five_hour"].is_null());
+    assert_eq!(row["week"], 37.0);
+    assert!(row["resets_at"].is_string());
+    assert!(run(&status, "--compact").contains("Codex 5h=n/a wk=37%"));
+    status["meters"]["codex"]["stale"] = json!(true);
+    assert!(read(&status).get("five_hour_applicable").is_none());
+    status["meters"]["codex"]["stale"] = json!(false);
+    status["meters"]["codex"]["five_hour_applicable"] = Value::Null;
+    assert!(read(&status).get("five_hour_applicable").is_none());
+}
+
+#[test]
 fn pace_falls_back_to_fresh_daemon_windows_only_when_balance_is_missing() {
     let tmp = TempDir::new("pace-live");
     let daemon = tmp.path().join("daemon");
@@ -318,9 +353,14 @@ fn pace_falls_back_to_fresh_daemon_windows_only_when_balance_is_missing() {
     }}});
     let path = daemon.join("status.json");
     fs::write(&path, status.to_string()).unwrap();
+    assert_eq!(run()["error"], "pace_no_usable_meters");
+    status["meters"]["gemini"]["secondary"] = json!({
+        "pct": 23, "window_min": 10080, "resets_at": "2026-12-08T05:00:00Z"
+    });
+    fs::write(&path, status.to_string()).unwrap();
     let doc = run();
     assert_eq!(doc["available"], true, "{doc}");
-    assert_eq!(doc["providers"][1]["used_pct"], 12.0);
+    assert_eq!(doc["providers"][1]["used_pct"], 23.0);
     assert_eq!(doc["providers"][1]["even_pct"], 49.5);
     assert_eq!(doc["providers"][0]["known"], false);
     status["meters"]["gemini"]["stale"] = json!(true);
@@ -330,6 +370,7 @@ fn pace_falls_back_to_fresh_daemon_windows_only_when_balance_is_missing() {
     status["meters"]["codex"] = status["meters"]["gemini"].clone();
     status["meters"]["claude"] = status["meters"]["gemini"].clone();
     status["meters"]["claude"]["five_hour"] = status["meters"]["gemini"]["primary"].clone();
+    status["meters"]["claude"]["seven_day"] = status["meters"]["gemini"]["secondary"].clone();
     fs::write(path, status.to_string()).unwrap();
     assert!(run()["providers"]
         .as_array()

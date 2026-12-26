@@ -1,14 +1,13 @@
 //! Pacing math, Unicode case folding, and epoch/ISO timestamp parsing matching `fw-core::pacing`.
 
-use crate::core_compat::json::{finite_number, parse_number_lenient, round_ties_even};
+use crate::core_compat::json::{finite_number, parse_number_lenient};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const MIN_EPOCH_S: f64 = -62_135_596_800.0;
 pub const MAX_EPOCH_S: f64 = 253_402_300_799.0;
-pub const PACE_UNDER_BY: f64 = 10.0;
-pub const PACE_START_SLACK_S: f64 = 60.0;
+pub use fw_core::pacing::{elapsed_percent, PACE_START_SLACK_S, PACE_UNDER_BY};
 
 /// Full Unicode case folding (matches Python `str.casefold()`).
 pub fn casefold(s: &str) -> String {
@@ -257,31 +256,7 @@ pub fn pacing(
     }
 }
 
-/// Exact parity with `usage_mcp.elapsed_percent()`.
-pub fn elapsed_percent(
-    used: Option<f64>,
-    observed_at: Option<f64>,
-    reset_at: Option<f64>,
-    window_minutes: Option<f64>,
-    now: f64,
-) -> Option<f64> {
-    let used = used.filter(|x| x.is_finite())?;
-    let seen = observed_at.filter(|x| x.is_finite())?;
-    let reset = reset_at.filter(|x| x.is_finite())?;
-    let minutes = window_minutes.filter(|x| x.is_finite())?;
-    if !now.is_finite() || !(0.0..=100.0).contains(&used) || minutes <= 0.0 {
-        return None;
-    }
-    let length = minutes * 60.0;
-    let opened = reset - length;
-    if seen > now || reset <= seen || reset <= now || seen < opened - PACE_START_SLACK_S {
-        return None;
-    }
-    let pct = (100.0 * (seen - opened) / length).clamp(0.0, 100.0);
-    pct.is_finite().then_some(pct)
-}
-
-/// Exact parity with `usage_mcp.pace()` / `fw-core::pacing::meter_pace()`.
+/// Adapt the shared projection to the hook's owned pace label.
 pub fn meter_pace(
     used: Option<f64>,
     observed_at: Option<f64>,
@@ -289,27 +264,11 @@ pub fn meter_pace(
     window_minutes: Option<f64>,
     now: f64,
 ) -> MeterPace {
-    let Some(elapsed) = elapsed_percent(used, observed_at, reset_at, window_minutes, now) else {
-        return MeterPace {
-            elapsed_pct: None,
-            gap_pts: None,
-            level: "unknown".to_owned(),
-        };
-    };
-    let used = used.unwrap();
-    let elapsed = round_ties_even(elapsed, 1);
-    let gap = round_ties_even(used - elapsed, 1);
-    let level = if gap > 0.0 {
-        "over"
-    } else if gap < -PACE_UNDER_BY {
-        "under"
-    } else {
-        "on"
-    };
+    let pace = fw_core::pacing::projected_meter_pace(used, observed_at, reset_at, window_minutes, now);
     MeterPace {
-        elapsed_pct: Some(elapsed),
-        gap_pts: Some(gap),
-        level: level.to_owned(),
+        elapsed_pct: pace.elapsed_pct,
+        gap_pts: pace.gap_pts,
+        level: pace.level.to_owned(),
     }
 }
 

@@ -36,9 +36,9 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 | Crate | Targets | Module files | Entry points |
 | --- | --- | --- | --- |
 | fw-auth | `lib fw_auth` | 9 | `lib.rs` |
-| fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs`, `main.rs` |
+| fw-cli | `lib fw_cli`, `bin fleet-watch` | 27 | `lib.rs`, `main.rs` |
 | fw-contract | `lib fw_contract` | 32 | `lib.rs` |
-| fw-core | `lib fw_core` | 128 | `lib.rs` |
+| fw-core | `lib fw_core` | 130 | `lib.rs` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1354 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
 | fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |

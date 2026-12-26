@@ -6,6 +6,9 @@ use crate::sources::{read_json_object, resolve_skill_root, SourceState};
 use crate::strict_json::casefold;
 use crate::tools::usage_status::evaluate_usage_status;
 use crate::tools::{read_only_annotations, BadArguments, ToolOutput};
+use fw_core::pacing::team_gate::{
+    evaluate_meter, MeterDecision, RateLimits, DEFAULT_HOLD_AT_PCT, MAX_THROTTLE_EVENTS,
+};
 use jiff::Timestamp;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -16,7 +19,6 @@ use std::sync::OnceLock;
 const SCHEMA: &str = "fw.team_gate/1";
 const THROTTLE_SCHEMA: &str = "fw.throttle/1";
 const GATE_FILE: &str = "team_gate.json";
-const DEFAULT_HOLD_AT_PCT: f64 = 99.0;
 const THROTTLE_FILE: &str = "throttle.json";
 const CONFIG_FILE: &str = "config.json";
 const CONFIG_KEY: &str = "dispatch_gate";
@@ -31,9 +33,7 @@ const MAX_LABELS: usize = 24;
 const MAX_METERS: usize = 8;
 const MAX_NOTE_CHARS: usize = 200;
 const MAX_NAME_CHARS: usize = 40;
-const MAX_THROTTLE_EVENTS: usize = 512;
 const MAX_PROVIDERS: usize = 32;
-const MAX_RATE_LIMIT: u64 = 1_000_000_000;
 
 const MINUTE_S: f64 = 60.0;
 const HOUR_S: f64 = 3600.0;
@@ -406,7 +406,7 @@ struct PoolSpec {
     dispatchers: Vec<String>,
     meters: Vec<String>,
     enabled: bool,
-    rate_limits: Option<(Option<u64>, Option<u64>)>, // (requests, tokens)
+    rate_limits: RateLimits,
     failover: Option<String>,
     invalid: Option<&'static str>,
 }
@@ -556,36 +556,7 @@ fn parse_pool(name: &str, raw: &Value) -> Result<PoolSpec, &'static str> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("pool_enabled_invalid"),
     };
-    let rate_limits = match obj.get("rate_limits") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(rl)) => {
-            if rl.is_empty() || rl.keys().any(|k| k != "requests" && k != "tokens") {
-                return Err("pool_rate_limits_invalid");
-            }
-            let req = match rl.get("requests") {
-                None => None,
-                Some(v) => {
-                    let n = v.as_u64().ok_or("pool_rate_limits_invalid")?;
-                    if n == 0 || n > MAX_THROTTLE_EVENTS as u64 {
-                        return Err("pool_rate_limits_invalid");
-                    }
-                    Some(n)
-                }
-            };
-            let tok = match rl.get("tokens") {
-                None => None,
-                Some(v) => {
-                    let n = v.as_u64().ok_or("pool_rate_limits_invalid")?;
-                    if n == 0 || n > MAX_RATE_LIMIT {
-                        return Err("pool_rate_limits_invalid");
-                    }
-                    Some(n)
-                }
-            };
-            Some((req, tok))
-        }
-        Some(_) => return Err("pool_rate_limits_invalid"),
-    };
+    let rate_limits = RateLimits::parse(obj.get("rate_limits"))?;
     let failover = match obj.get("failover") {
         None | Some(Value::Null) => None,
         Some(Value::String(target)) if pool_re().is_match(target) && target != name => {
@@ -670,7 +641,7 @@ fn load_pools(config: &Value) -> (BTreeMap<String, PoolSpec>, Vec<String>) {
                             ),
                             meters: Vec::new(),
                             enabled: true,
-                            rate_limits: None,
+                            rate_limits: RateLimits::default(),
                             failover: None,
                             invalid: Some(err),
                         },
@@ -681,68 +652,6 @@ fn load_pools(config: &Value) -> (BTreeMap<String, PoolSpec>, Vec<String>) {
     }
 
     (pools, errors)
-}
-
-#[derive(Debug, Clone)]
-struct MeterDecision {
-    state: &'static str,
-    reason: &'static str,
-    gap_pts: Option<f64>,
-    usage_percent: Option<f64>,
-    burn_mode: bool,
-}
-
-fn evaluate_meter(row: Option<&Value>, hold_at: f64, burn_mode: bool) -> MeterDecision {
-    let unknown = MeterDecision {
-        state: HOLD,
-        reason: "unknown",
-        gap_pts: None,
-        usage_percent: None,
-        burn_mode,
-    };
-    let Some(obj) = row.and_then(Value::as_object) else {
-        return unknown;
-    };
-    if obj.get("freshness").and_then(Value::as_str) != Some("fresh") {
-        return unknown;
-    }
-    let pace = obj.get("pace").and_then(Value::as_object);
-    let used = json_finite(obj.get("usage_percent"));
-    let gap = pace.and_then(|p| json_finite(p.get("gap_pts")));
-    let elapsed = pace.and_then(|p| json_finite(p.get("elapsed_pct")));
-    let level = pace.and_then(|p| p.get("level")).and_then(Value::as_str);
-
-    let (Some(used), Some(gap), Some(elapsed)) = (used, gap, elapsed) else {
-        return unknown;
-    };
-    if level == Some("unknown") || used < 0.0 || !(0.0..=100.0).contains(&elapsed) {
-        return unknown;
-    }
-    if used >= hold_at {
-        MeterDecision {
-            state: HOLD,
-            reason: "at_cap",
-            gap_pts: Some(gap),
-            usage_percent: Some(used),
-            burn_mode,
-        }
-    } else if !burn_mode && gap > 0.0 {
-        MeterDecision {
-            state: HOLD,
-            reason: "over_pace",
-            gap_pts: Some(gap),
-            usage_percent: Some(used),
-            burn_mode,
-        }
-    } else {
-        MeterDecision {
-            state: OPEN,
-            reason: "at_or_under_pace",
-            gap_pts: Some(gap),
-            usage_percent: Some(used),
-            burn_mode,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -905,7 +814,10 @@ fn check_throttled(
         return Some(("cooldown", prov, until));
     }
 
-    let (req_lim, tok_lim) = pool.rate_limits?;
+    if pool.rate_limits.is_empty() {
+        return None;
+    }
+    let (req_lim, tok_lim) = (pool.rate_limits.requests, pool.rate_limits.tokens);
     let since = now - settings.rate_window_s;
     if tok_lim.is_some() {
         for &p in &provs {
@@ -1425,12 +1337,19 @@ pub fn handle_call(
                         Some((row["usage_percent"].as_f64()?, row["reset_at"].as_f64()?))
                     }, now)
                 });
-                let cap = if auto_burn && settings.hold_at_pct == DEFAULT_HOLD_AT_PCT {
-                    fw_core::pacing::QUOTA_EXHAUSTED_PCT
-                } else {
-                    settings.hold_at_pct
-                };
-                meter_decisions.insert(m.clone(), evaluate_meter(row, cap, burn || auto_burn));
+                let row = row.filter(|r| {
+                    r["freshness"] == "fresh"
+                        && r["pace"]["level"].as_str().is_some_and(|level| level != "unknown")
+                });
+                let decision = evaluate_meter(
+                    json_finite(row.map(|r| &r["usage_percent"])),
+                    json_finite(row.map(|r| &r["pace"]["gap_pts"])),
+                    json_finite(row.map(|r| &r["pace"]["elapsed_pct"])),
+                    settings.hold_at_pct,
+                    burn,
+                    auto_burn,
+                );
+                meter_decisions.insert(m.clone(), decision);
             }
         }
     }

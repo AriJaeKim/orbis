@@ -162,7 +162,12 @@ fn write_skill(root: &Path) -> PathBuf {
         json!({
             "agent": format!("slot_{provider}"),
             "provider": provider,
-            "plan": "standard",
+            "plan": match provider {
+                "anthropic" => "pro",
+                "gemini" => "antigravity",
+                "openai" => "prolite",
+                _ => unreachable!(),
+            },
             "task_fits": true,
             "model_fits": true,
             "scope_complete": true,
