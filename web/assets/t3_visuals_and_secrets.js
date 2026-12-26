@@ -37,6 +37,7 @@
   let forcedPollWaiting = false;
   let lastPollAtMs = 0;
   let activeRequest = null;
+  let opener = null;
   let submitting = false;
   let modalRefs = null;
 
@@ -117,24 +118,29 @@
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
 
+    function setSubmitting(busy) {
+      if (busy && (document.activeElement === cancelBtn || document.activeElement === submitBtn)) {
+        input.focus();
+      }
+      submitting = submitBtn.disabled = cancelBtn.disabled = busy;
+    }
+
     function clearAndClose() {
       input.value = "";
       input.type = "password";
       revealBtn.textContent = "Show";
       errEl.textContent = "";
-      submitting = false;
-      submitBtn.disabled = false;
-      cancelBtn.disabled = false;
+      setSubmitting(false);
       activeRequest = null;
       backdrop.classList.remove("is-open");
+      if (opener?.isConnected) opener.focus?.();
+      opener = null;
     }
 
     async function handleCancel() {
       if (!activeRequest || submitting) return;
       const reqId = activeRequest.request_id;
-      submitting = true;
-      submitBtn.disabled = true;
-      cancelBtn.disabled = true;
+      setSubmitting(true);
       input.value = "";
       try {
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
@@ -153,17 +159,27 @@
         clearAndClose();
       } catch (_) {
         errEl.textContent = "Cancellation unconfirmed. Retry Cancel.";
-        submitting = submitBtn.disabled = cancelBtn.disabled = false;
+        setSubmitting(false);
       }
     }
 
     cancelBtn.addEventListener("click", handleCancel);
-    backdrop.addEventListener("keydown", (ev) => {
+    document.addEventListener("keydown", (ev) => {
+      if (!activeRequest || ev.defaultPrevented || ev.isComposing ||
+          (ev.key !== "Tab" && ev.key !== "Escape") || window.__fwLayerOccluded?.(backdrop)) return;
+      ev.stopPropagation();
       if (ev.key === "Escape") {
         ev.preventDefault();
         handleCancel();
+        return;
       }
-    });
+      const controls = [input, revealBtn, cancelBtn, submitBtn].filter(el => !el.disabled);
+      const index = controls.indexOf(document.activeElement);
+      if (index < 0 || index === (ev.shiftKey ? 0 : controls.length - 1)) {
+        ev.preventDefault();
+        controls[ev.shiftKey ? controls.length - 1 : 0].focus();
+      }
+    }, true);
 
     modal.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -175,9 +191,7 @@
         return;
       }
       const reqId = activeRequest.request_id;
-      submitting = true;
-      submitBtn.disabled = true;
-      cancelBtn.disabled = true;
+      setSubmitting(true);
       errEl.textContent = "";
       input.value = "";
       input.type = "password";
@@ -193,18 +207,14 @@
         });
         if (!resp || !resp.ok) {
           errEl.textContent = "Could not deliver secret (HTTP " + (resp ? resp.status : "error") + ").";
-          submitting = false;
-          submitBtn.disabled = false;
-          cancelBtn.disabled = false;
+          setSubmitting(false);
           input.focus();
           return;
         }
         clearAndClose();
       } catch (_) {
         errEl.textContent = "Network error submitting secret.";
-        submitting = false;
-        submitBtn.disabled = false;
-        cancelBtn.disabled = false;
+        setSubmitting(false);
       }
     });
 
@@ -214,6 +224,7 @@
 
   function showSecretPrompt(req) {
     const refs = ensureSecretModal();
+    opener = document.activeElement;
     activeRequest = req;
     refs.title.textContent = String(req.label || "Secret Required");
     refs.pill.textContent = req.delivery === "token" ? "One-shot token" : "Private 0600 file";
@@ -225,10 +236,11 @@
     refs.revealBtn.textContent = "Show";
     refs.errEl.textContent = "";
     refs.backdrop.classList.add("is-open");
-    window.setTimeout(() => { try { refs.input.focus(); } catch (_) {} }, 30);
+    refs.input.focus();
   }
 
   async function readPendingSecrets() {
+    const requestAtStart = activeRequest;
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const resp = await fetch(V1_ROUTES.getSecretsPending, {
@@ -237,6 +249,8 @@
       }).catch(() => null);
       if (!resp || !resp.ok) return;
       const data = await resp.json().catch(() => null);
+      // A successful POST may have closed this prompt while the GET was in flight.
+      if (activeRequest !== requestAtStart) return;
       if (data?.ok === false || !Array.isArray(data?.pending) || data.pending.some(p => !p?.request_id)) return;
       const pending = data.pending;
       if (activeRequest) {
