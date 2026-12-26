@@ -98,6 +98,7 @@ pub(crate) fn respond_query(
             let semantic = query_bge_semantic_hits(
                 choices,
                 engine_cfg.as_ref(),
+                services.and_then(|s| s.rag_root.as_deref()),
                 index.sync_path(),
                 query,
                 project_id,

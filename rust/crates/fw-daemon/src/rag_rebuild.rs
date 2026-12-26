@@ -79,7 +79,7 @@ pub(crate) fn respond(
             return error(503, "symbol_index_unavailable");
         };
         let policy = policy.cloned();
-        let fw_dir = live.fw_dir.clone();
+        let fw_dir = live.rag_root().map(Path::to_owned);
         let state = Arc::clone(&live.rebuild);
         let worker = std::thread::Builder::new()
             .name("rag-rebuild".into())

@@ -169,7 +169,7 @@ pub(crate) fn respond_rag_contents(
         None => RagContentsReport::unavailable(),
     };
     if report.available {
-        populate_vector_stats(&mut report, live.and_then(|s| s.fw_dir.as_deref()));
+        populate_vector_stats(&mut report, live.and_then(LiveServices::rag_root));
     }
     let db = live
         .and_then(|s| s.rag.as_deref())

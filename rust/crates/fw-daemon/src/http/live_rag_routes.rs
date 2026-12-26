@@ -55,7 +55,7 @@ pub(super) fn respond(
         Resource::RagRebuild => crate::rag_rebuild::respond(head, live_services, rag_policy),
         Resource::RagCollections => crate::rag_collections::respond(
             head,
-            live_services.and_then(|s| s.fw_dir.as_deref()),
+            live_services.and_then(|s| s.rag_root()),
             rag_policy,
         ),
         Resource::RagContents => {
@@ -82,4 +82,134 @@ pub(super) fn respond(
         }
         _ => return None,
     })
+}
+
+#[test]
+fn isolated_rag_writes_and_pending_purges_never_touch_home_shards() {
+    use crate::live_routes::{LiveServices, LocalRagBackend};
+    use crate::rag_admin::profile_rag_index;
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        path::Path,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let temp = crate::storage::tests::TempDir::new("rag-profile-writes");
+    let home = temp.path().join(".fleet-watch");
+    let profile = temp.path().join("dev");
+    let state = profile.join("daemon");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(profile.join("index")).unwrap();
+    let repo = crate::rag_indexer::Fixture::new();
+    fs::write(repo.0.join("lib.rs"), "pub fn retained() {}").unwrap();
+    let db = Connection::open(profile.join("index/symbols.sqlite3")).unwrap();
+    db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
+        .unwrap();
+    db.execute(
+        "INSERT INTO repos VALUES('demo',?)",
+        [repo.0.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "CREATE TABLE rag_pending_vector_purge(
+        project TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project,digest))",
+    )
+    .unwrap();
+
+    let shard = |root: &Path| root.join("index/vectors/symbols.vectors.sqlite3");
+    crate::rag_collections::put_for_test(
+        &home.join("index/vectors"),
+        None,
+        "symbols",
+        "model",
+        "obsolete",
+        &[1., 0.],
+    );
+    let original = fs::read(shard(&home)).unwrap();
+    let (path, root) = profile_rag_index(&state, &profile, &home);
+    let mut live = LiveServices::new()
+        .with_fw_dir(&home)
+        .with_daemon_dir(&state)
+        .with_rag(Arc::new(LocalRagBackend::new(path.unwrap())));
+    live.rag_root = Some(root);
+    assert_eq!(live.rag_root(), Some(profile.as_path()));
+    let policy = RagPolicyStore::new(&state);
+    let empty = json!({});
+    let snap = Snapshot {
+        status: &empty,
+        providers: &empty,
+    };
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let token = BearerToken::new(TOKEN).unwrap();
+    let request = |method: &str, op: &str, body: &str| -> Value {
+        let raw = format!(
+            "{method} /v1/rag/{op} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let reply = route_full(
+            raw.as_bytes(),
+            &snap,
+            RouteServices {
+                live_services: Some(&live),
+                rag_policy: Some(&policy),
+                ..Default::default()
+            },
+            Some(&token),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        );
+        let result = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.status, 200, "{op}: {result}");
+        result
+    };
+    let count = || {
+        Connection::open(shard(&profile))
+            .unwrap()
+            .query_row("SELECT count(*) FROM vectors", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    for op in ["sync", "rebuild", "projects"] {
+        let write = json!({"action":"upsert","key":{"domain":"symbols"},
+            "scope":"model","model":"synthetic/golden","digest":"obsolete","vector":[0,1]});
+        assert_eq!(
+            request("POST", "collections", &write.to_string())["ok"],
+            true
+        );
+        assert_eq!(count(), 1);
+        db.execute(
+            "INSERT INTO rag_pending_vector_purge VALUES('demo','obsolete')",
+            [],
+        )
+        .unwrap();
+        let status = if op == "projects" {
+            crate::rag_indexer::projects_changed(Some(&live), Some(&policy));
+            "sync"
+        } else {
+            let body = if op == "rebuild" {
+                r#"{"reindex":true}"#
+            } else {
+                "{}"
+            };
+            assert_eq!(request("POST", op, body)["state"], "running");
+            op
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let job = request("GET", status, "");
+            if job["state"] != "running" {
+                assert_eq!(job["state"], "complete", "{op}: {job}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{op}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count(), 0, "{op}");
+        assert_eq!(fs::read(shard(&home)).unwrap(), original, "{op}");
+    }
 }

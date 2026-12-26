@@ -1,7 +1,10 @@
 //! Authenticated local RAG search and source policy editing.
 #![forbid(unsafe_code)]
 
-use std::{path::Path, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -95,6 +98,7 @@ fn query_input(head: &Head<'_>) -> Result<QueryRequest, Response> {
 fn query_bge_semantic_hits(
     choices: Option<&crate::modular_choices::ModularChoicesStore>,
     cfg: Option<&crate::modular_choices::RagEngineConfig>,
+    rag_root: Option<&Path>,
     symbols_db: Option<&Path>,
     query: &str,
     project_id: Option<&str>,
@@ -105,7 +109,7 @@ fn query_bge_semantic_hits(
         return Vec::new();
     };
     let configured_dir = cfg.and_then(|c| c.bge_model_dir.as_deref());
-    let Some(provider) = bge_provider(state_dir, configured_dir, symbols_db) else {
+    let Some(provider) = bge_provider(state_dir, configured_dir, rag_root, symbols_db) else {
         return Vec::new();
     };
     let hits = match provider.search(query, project_id, false, limit) {
@@ -133,26 +137,34 @@ pub(crate) fn profile_rag_index(
     state_dir: &Path,
     skill_dir: &Path,
     home_fw_dir: &Path,
-) -> Option<std::path::PathBuf> {
+) -> (Option<PathBuf>, PathBuf) {
     use crate::runtime::paths::detect_local_rag_index;
     use fw_core::skill_dir::{DAEMON_STATE_SUBDIR, SKILL_SUBDIR};
 
-    if state_dir != skill_dir.join(DAEMON_STATE_SUBDIR) {
-        return detect_local_rag_index(None, state_dir, state_dir);
-    }
-    detect_local_rag_index(None, state_dir, skill_dir).or_else(|| {
-        let canonical = SKILL_SUBDIR
-            .iter()
-            .fold(home_fw_dir.parent()?.join(".claude"), |p, part| p.join(part));
-        if skill_dir != canonical {
-            return None;
-        }
-        detect_local_rag_index(Some(home_fw_dir), state_dir, skill_dir)
-    })
+    let index = if state_dir != skill_dir.join(DAEMON_STATE_SUBDIR) {
+        detect_local_rag_index(None, state_dir, state_dir)
+    } else {
+        detect_local_rag_index(None, state_dir, skill_dir).or_else(|| {
+            let canonical = SKILL_SUBDIR
+                .iter()
+                .fold(home_fw_dir.parent()?.join(".claude"), |p, part| {
+                    p.join(part)
+                });
+            if skill_dir != canonical {
+                return None;
+            }
+            detect_local_rag_index(Some(home_fw_dir), state_dir, skill_dir)
+        })
+    };
+    // Pin a single root even before the first collection is created.
+    let root = resolve_vectors_fw_dir(state_dir, index.as_deref())
+        .unwrap_or(state_dir)
+        .to_owned();
+    (index, root)
 }
 
 /// Use a profile-local collection first, then the selected index's sibling collection.
-pub(crate) fn resolve_vectors_fw_dir<'a>(
+fn resolve_vectors_fw_dir<'a>(
     state_dir: &'a Path,
     symbols_db: Option<&'a Path>,
 ) -> Option<&'a Path> {
@@ -176,11 +188,13 @@ pub(crate) fn resolve_vectors_fw_dir<'a>(
 fn bge_provider(
     state_dir: &Path,
     configured_dir: Option<&str>,
+    rag_root: Option<&Path>,
     symbols_db: Option<&Path>,
 ) -> Option<crate::rag_vector_provider::CompactCollectionVectorProvider> {
     use crate::rag_bge_embedder::{LocalBgeEmbedder, resolve_bge_model_dir};
     use crate::rag_vector_provider::{CompactCollectionVectorProvider, VECTORS_SUBDIR};
-    let root = resolve_vectors_fw_dir(state_dir, symbols_db)?;
+    let root = rag_root.or_else(|| resolve_vectors_fw_dir(state_dir, symbols_db))?;
+    crate::storage::verify_dir_no_reparse(&root.join(VECTORS_SUBDIR)).ok()?;
     if !root.join(VECTORS_SUBDIR).is_dir() {
         return None;
     }
@@ -232,6 +246,7 @@ fn fuse_stage_rrf(
 pub(crate) fn stage_retrieve_engine(
     cfg: &crate::modular_choices::RagEngineConfig,
     state_dir: &Path,
+    rag_root: Option<&Path>,
     symbols_db: Option<&Path>,
     query: &str,
     project: Option<&str>,
@@ -305,8 +320,12 @@ pub(crate) fn stage_retrieve_engine(
             }
         }
         RagEngineType::HybridBgeSmall => {
-            let Some(provider) = bge_provider(state_dir, cfg.bge_model_dir.as_deref(), symbols_db)
-            else {
+            let Some(provider) = bge_provider(
+                state_dir,
+                cfg.bge_model_dir.as_deref(),
+                rag_root,
+                symbols_db,
+            ) else {
                 return existing;
             };
             let vhits = match provider.search(query, project, metadata_only, max_hits) {
@@ -348,14 +367,15 @@ mod stage_boundary_tests {
         let skill = home.path().join("dev");
         let state = skill.join("daemon");
         std::fs::create_dir_all(&state).unwrap();
-        let db = profile_rag_index(&state, &skill, &prod);
+        let (db, root) = profile_rag_index(&state, &skill, &prod);
+        assert_eq!(root, state);
         assert_eq!(db, None);
         assert_eq!(resolve_vectors_fw_dir(&state, db.as_deref()), None);
-        assert!(bge_provider(&state, None, db.as_deref()).is_none());
+        assert!(bge_provider(&state, None, None, db.as_deref()).is_none());
         std::fs::create_dir_all(state.join("index/vectors")).unwrap();
         assert_eq!(resolve_vectors_fw_dir(&state, None), Some(state.as_path()));
         let staging = prod.join("daemon/staging");
-        assert_eq!(profile_rag_index(&staging, &prod, &prod), None);
+        assert_eq!(profile_rag_index(&staging, &prod, &prod), (None, staging));
     }
 
     #[test]
@@ -365,20 +385,29 @@ mod stage_boundary_tests {
         let skill = home.path().join(".claude/skills/usage-ledger");
         let state = skill.join("daemon");
         std::fs::create_dir_all(&state).unwrap();
-        let db = profile_rag_index(&state, &skill, &root).unwrap();
+        let (db, selected) = profile_rag_index(&state, &skill, &root);
+        assert_eq!(selected, root);
+        let db = db.unwrap();
         assert_eq!(db, root.join("index/symbols.sqlite3"));
-        assert_eq!(resolve_vectors_fw_dir(&state, Some(&db)), Some(root.as_path()));
+        assert_eq!(
+            resolve_vectors_fw_dir(&state, Some(&db)),
+            Some(root.as_path())
+        );
         assert_eq!(
             resolve_vectors_fw_dir(&state, Some(&root.join("symbols.sqlite3"))),
             None
         );
         std::fs::create_dir_all(state.join("index/vectors")).unwrap();
-        assert_eq!(resolve_vectors_fw_dir(&state, Some(&db)), Some(state.as_path()));
+        assert_eq!(
+            resolve_vectors_fw_dir(&state, Some(&db)),
+            Some(state.as_path())
+        );
     }
 
     #[test]
     fn external_stage_scrubs_home_paths_and_credentials() {
-        let query = external_query(r"find /home/example-user/project and C:\Users\example-user\notes");
+        let query =
+            external_query(r"find /home/example-user/project and C:\Users\example-user\notes");
         assert!(query.contains("find"));
         assert!(!query.contains("example-user"));
         let token = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");

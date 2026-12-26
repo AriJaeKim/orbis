@@ -120,7 +120,8 @@ pub(crate) fn respond(
         let Some(store) = policy.cloned() else {
             return error(503, "policy_unavailable");
         };
-        if let Err(reason) = launch(&mut job, &live.sync, path, live.fw_dir.clone(), store) {
+        let root = live.rag_root().map(Path::to_owned);
+        if let Err(reason) = launch(&mut job, &live.sync, path, root, store) {
             return error(503, reason);
         }
     }

@@ -691,7 +691,7 @@ mod override_tests {
     }
 
     #[test]
-    fn persisted_external_backend_cannot_replace_project_or_peer_retrieval() {
+    fn persisted_external_backend_cannot_replace_project_or_wearable_retrieval() {
         use crate::dynamic_rag::{
             DynamicRagStage, RagPolicyStore, RagRetrievalOutcome, RagRetriever,
         };
@@ -702,7 +702,7 @@ mod override_tests {
         };
 
         #[derive(Default)]
-        struct Recorder(Mutex<Vec<RagEngineKind>>);
+        struct Recorder(Mutex<Vec<(RagEngineKind, bool)>>);
         impl RagRetriever for Recorder {
             fn retrieve(
                 &self,
@@ -710,10 +710,10 @@ mod override_tests {
                 _: &str,
                 _: Option<&str>,
                 _: usize,
-                _: bool,
+                metadata_only: bool,
                 _: Duration,
             ) -> RagRetrievalOutcome {
-                self.0.lock().unwrap().push(engine);
+                self.0.lock().unwrap().push((engine, metadata_only));
                 RagRetrievalOutcome::Hits(vec![])
             }
         }
@@ -721,8 +721,7 @@ mod override_tests {
         let dir = crate::storage::tests::TempDir::new("rag-project-route");
         let store = RagPolicyStore::new(dir.path());
         let mut config = policy(Some(RagEngineKind::Hybrid));
-        config.federated_peer_available = true;
-        std::fs::write(store.policy_path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        let policy_path = store.policy_path();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         ModularChoicesStore::new(dir.path())
@@ -737,10 +736,13 @@ mod override_tests {
             .unwrap();
         let recorder = Arc::new(Recorder::default());
         let stage = DynamicRagStage::with_policy_store(store, Some(recorder.clone()));
-        for (project, tier) in [
-            (Some("demo"), DeviceTier::Desktop),
-            (None, DeviceTier::ThinWearable),
+        for (project, tier, peer) in [
+            (Some("demo"), DeviceTier::Desktop, true),
+            (None, DeviceTier::ThinWearable, true),
+            (None, DeviceTier::ThinWearable, false),
         ] {
+            config.federated_peer_available = peer;
+            std::fs::write(&policy_path, serde_json::to_vec(&config).unwrap()).unwrap();
             let input = RagRouteInput {
                 project,
                 device_tier_override: Some(tier),
@@ -750,7 +752,11 @@ mod override_tests {
         }
         assert_eq!(
             *recorder.0.lock().unwrap(),
-            [RagEngineKind::Hybrid, RagEngineKind::Federated]
+            [
+                (RagEngineKind::Hybrid, false),
+                (RagEngineKind::Federated, false),
+                (RagEngineKind::Hybrid, true),
+            ]
         );
         assert_eq!(
             listener.accept().unwrap_err().kind(),
