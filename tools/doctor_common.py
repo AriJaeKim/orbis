@@ -30,6 +30,13 @@ HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 REDACTED = "[REDACTED]"
 
+# Errors and commands can contain foreign paths and doubled backslashes.
+# Allow spaces and apostrophes in profile names, stopping before CLI options.
+_STANDARD_HOME = re.compile(
+    r"(?:(?i:[a-z]:[/\\]+users[/\\]+)|(?<![\w.%~/\\-])[/\\]+(?:home|Users)[/\\]+)"
+    r"""[^\s/\\'"]+(?:(?:'| +(?!-))[^\s/\\'"]+)*"""
+)
+
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "authorization",
     "api_key",
@@ -106,8 +113,18 @@ def _is_sensitive_key(key: str) -> bool:
     return any(tok in norm for tok in _SENSITIVE_KEY_TOKENS)
 
 
-def redact_obj(obj: Any) -> Any:
-    """Recursively redact sensitive keys and string values in a JSON-compatible object."""
+def home_pattern(home: Path) -> re.Pattern[str]:
+    """Prefer the full configured home, including nonstandard profile locations."""
+    if not home.is_absolute() or home == home.parent:
+        return _STANDARD_HOME
+    literal = re.escape(home.as_posix()).replace("/", r"[/\\]+")
+    if home.drive:
+        literal = f"(?i:{literal})"
+    return re.compile(rf"""(?<![\w.%~-]){literal}(?=$|[/\\\s'"])|{_STANDARD_HOME.pattern}""")
+
+
+def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> Any:
+    """Redact a report after checks have finished using the real paths."""
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
@@ -115,14 +132,13 @@ def redact_obj(obj: Any) -> Any:
             if _is_sensitive_key(key_str):
                 cleaned[key_str] = REDACTED
             else:
-                cleaned[key_str] = redact_obj(v)
+                cleaned[key_str] = redact_obj(v, homes=homes)
         return cleaned
-    if isinstance(obj, list):
-        return [redact_obj(item) for item in obj]
-    if isinstance(obj, tuple):
-        return [redact_obj(item) for item in obj]
+    if isinstance(obj, (list, tuple)):
+        return [redact_obj(item, homes=homes) for item in obj]
     if isinstance(obj, str):
-        return redact_text(obj)
+        text = redact_text(obj)
+        return homes.sub("~", text) if homes is not None else text
     return obj
 
 

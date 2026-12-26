@@ -577,6 +577,55 @@ class RustLiveDoctorTests(unittest.TestCase):
             )
             self.assertEqual(code, 2)
 
+    def test_home_paths_in_report_strings(self) -> None:
+        person = "Example O'Person"
+        for prefix, sep in (
+            (rf"C:\Users\{person}", "\\"),
+            ("d:/USERS/example-user", "/"),
+            ("/home/example-user", "/"),
+            (f"/Users/{person}", "/"),
+        ):
+            with self.subTest(prefix=prefix):
+                path = prefix + sep + "hook.py"
+                display = "~" + sep + "hook.py"
+                command = f'python "{path}" --home {prefix} --verbose'
+                report = {"path": prefix, "entries": [{"command": command, "reason": f"missing: {json.dumps(path)}"}]}
+                cleaned = doctor.redact_obj(report)
+                self.assertEqual(cleaned["path"], "~")
+                entry = cleaned["entries"][0]
+                self.assertEqual(entry["command"], f'python "{display}" --home ~ --verbose')
+                self.assertEqual(entry["reason"], f"missing: {json.dumps(display)}")
+        for value in ("/opt/bin/fw-mcp", "https://example.org/home/index", "src/Users/example"):
+            self.assertEqual(doctor.redact_obj(value), value)
+
+    def test_json_hides_configured_home_unless_local_paths_requested(self) -> None:
+        home = self.tmp / "custom profile"
+        install = home / ".fleet-watch" / "bin"
+        for name in doctor.REQUIRED_BINARIES:
+            _write_file(install / name, b"fixture").chmod(0o755)
+        hook = f'python "{home / "hook.py"}" api_key=fixture-secret'
+        _write_file(home / ".claude" / "settings.json", json.dumps({"hooks": {"Stop": [{"command": hook}]}}))
+        manifest = home / "rollback.json"
+        args = ["--json", "--home", str(home), "--manifest", str(manifest)]
+        for local in (False, True):
+            with self.subTest(local=local):
+                code, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                self.assertEqual((code, err), (1, ""))
+                self.assertNotIn("fixture-secret", out)
+                self.assertEqual("custom profile" in out, local)
+                root = home if local else Path("~")
+                checks = json.loads(out)["checks"]
+                bins = checks["binaries"]
+                expected_install = root / ".fleet-watch" / "bin"
+                self.assertEqual(bins["install_dir"], str(expected_install))
+                self.assertEqual(bins["binaries"]["fw-mcp"]["path"], str(expected_install / "fw-mcp"))
+                self.assertEqual(checks["claude_hooks"]["path"], str(root / ".claude" / "settings.json"))
+                command = checks["claude_hooks"]["legacy_python_hooks"][0]["command"]
+                self.assertIn(f'python "{root / "hook.py"}"', command)
+                self.assertIn(doctor.REDACTED, command)
+                self.assertEqual(checks["claude_mcp"]["path"], str(root / ".claude.json"))
+                self.assertEqual(checks["manifest"]["path"], str(root / manifest.name))
+
     def test_secret_redaction_never_leaks_tokens_or_authorization_or_api_key(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "redact")
         bearer_val = "tok_" + "A1b2C3d4E5f6G7h8"
