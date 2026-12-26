@@ -11,6 +11,45 @@ fn complete(inbox: &WakeInbox, id: &str) -> io::Result<()> {
 }
 
 #[test]
+fn repeated_refresh_errors_preserve_events_and_rearm_after_repair() {
+    let dir = crate::storage::tests::TempDir::new("inbox-refresh-log");
+    let inbox = WakeInbox::open(dir.path()).unwrap();
+    complete(&inbox, "first").unwrap();
+    let path = dir.path().join("completion-outbox.json");
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    for _ in 0..3 {
+        assert_eq!(inbox.poll(None, 0, 10).events.len(), 1);
+    }
+    assert_eq!(inbox.refresh_log.suppressed(), 2);
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(inbox.poll(None, 0, 10).events.len(), 1);
+    std::fs::write(&path, b"{").unwrap();
+    assert_eq!(inbox.poll(None, 0, 10).events.len(), 1);
+    assert_eq!(inbox.refresh_log.suppressed(), 0);
+}
+
+#[test]
+fn another_producer_flushing_an_expired_batch_ends_the_warning() {
+    let mut inbox = WakeInbox::new();
+    let group = DelegateBatch::from_fields(Some("group".into()), Some(2)).unwrap().unwrap();
+    inbox.register_batch_member("parent", &group, "one", || Ok::<_, ()>(())).unwrap();
+    complete(&inbox, "one").unwrap();
+    inbox.lock_state().batches.values_mut().next().unwrap().deadline = Some(Instant::now());
+    inbox.unavailable = true;
+    for _ in 0..3 {
+        assert!(inbox.poll(Some("parent"), 0, 10).events.is_empty());
+    }
+    assert_eq!(inbox.batch_log.suppressed(), 2);
+    inbox.unavailable = false;
+    inbox.push("other", KIND_PR_UPDATE, json!({}), "now");
+    let events = inbox.poll(Some("parent"), 0, 10).events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
+    assert_eq!(inbox.batch_log.suppressed(), 0);
+}
+
+#[test]
 fn corrupt_pr_sidecar_preserves_delegate_delivery_and_recovery_data() {
     let dir = temp_root("bad-pr-sidecar");
     let inbox = WakeInbox::open(&dir).unwrap();
