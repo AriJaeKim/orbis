@@ -207,15 +207,20 @@ using `local` or the peer's full Tailscale DNS name. A larger weight gives a hos
 
 ## Read-only MCP without a watcher
 
-Configure the client's stdio server to run the trusted local `fw-mcp` executable. Review the tools and client permissions before enabling the connection.
+Configure a standalone client's stdio server to run the trusted local `fw-mcp` executable with `--tool-profile research`.
+The default `implementation` profile includes tools that can make changes when permissions allow.
+The research profile limits the client to read-only tools plus `message_ack` to mark received messages as read.
+Keep this entry separate from [provider configs used by Orbis](#provider-tool-permissions).
+
 For clients using `mcpServers`, replace both example paths with your executable and the same skill directory used by the daemon.
+Review the tools and client permissions before enabling the connection.
 
 ```json
 {
   "mcpServers": {
     "fleet-watch": {
       "command": "C:/Tools/fw-mcp.exe",
-      "args": ["--skill-dir", "C:/FleetWatch/data"]
+      "args": ["--skill-dir", "C:/FleetWatch/data", "--tool-profile", "research"]
     }
   }
 }
@@ -434,6 +439,10 @@ has no host registration or invocation evidence.
   delegates up to Min Active Streams and the configured concurrency cap.
   It counts web prompts and shared delegate runs. Missing web occupancy,
   unknown RAM or RAM usage at or above 90% blocks automatic launches.
+  Implementation tasks run locally with `AutoAcceptEdits` when managed policy allows.
+  With Full Fleet, refill can send eligible tasks to linked computers if the title
+  starts with `[portable read-only]` followed by `review`, `audit` or `research`.
+  Peer runs are always read-only. Use `[read-only]` for local read-only work.
   Engine settings take precedence over legacy `slot_refill` configuration.
   Only advisory mode accepts a fresh `daemon/slot_refill_input.json` override.
   Automatic mode imports actionable `todo` items from
