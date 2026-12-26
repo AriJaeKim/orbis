@@ -12,9 +12,12 @@
 #![forbid(unsafe_code)]
 
 mod gh;
+mod heal;
 mod model;
 #[cfg(test)]
 pub(crate) mod tests;
+pub(crate) mod repair_route;
+mod train;
 
 pub use gh::{GhBackend, GhCli, GhError, GhText};
 pub use model::{
@@ -22,15 +25,11 @@ pub use model::{
     diff, parse_pr_url, run_id_from_url, snapshot_from_view,
 };
 
-use crate::ci_heal::{
-    self, BudgetStore, RepairDraftOutcome, RepairGateContext, RepairPolicyViolation, RepairRequest,
-};
-use crate::merge_train::{self, MergeTrainError, SystemGitMergeTree};
+use crate::ci_heal::{self, BudgetStore};
 use crate::pr_links::{self, PrLink};
 use crate::wake_inbox::{KIND_PR_UPDATE, WakeInbox};
 use chrono::{DateTime, Utc};
-use fw_contract::merge_train::{MergeTrainPlan, TrainBuildOutcome, TrainSlice};
-use fw_core::{slot_refill::ProviderGateDecision, storage::VerifiedDir};
+use fw_core::storage::VerifiedDir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -401,7 +400,8 @@ impl PrWatcher {
         Ok(body)
     }
 
-    /// `DELETE /v1/prs/watch/{id}`.
+    /// `DELETE /v1/prs/watch/{id}`. The CI-heal budget stays, so watching the PR again does
+    /// not grant new reruns or repairs. [`Self::tick`] drops it once the PR merges or closes.
     pub fn unwatch(&self, id: &str) -> Result<Value, PrWatchError> {
         let mut live = lock(&self.watches);
         let _guard = self.refresh(&mut live)?;
@@ -413,9 +413,6 @@ impl PrWatcher {
         let mut next = live.clone();
         let removed = next.watches.remove(index);
         self.commit(&mut live, next)?;
-        if !live.watches.iter().any(|w| w.pr == removed.pr) {
-            let _ = self.ci_heal_budget.remove_pr(&removed.pr.url());
-        }
         let mut body = removed.to_json();
         body["watching"] = json!(false);
         Ok(body)
@@ -494,161 +491,12 @@ impl PrWatcher {
         }))
     }
 
-    /// `POST /v1/prs/{id}/ci-rerun`: rerun failed jobs of one run, or of the PR's failing
-    /// runs (409 `no_failed_runs` when none).
-    pub fn ci_rerun(&self, id: &str, run_id: Option<u64>) -> Result<Value, PrWatchError> {
-        let pr = self.watched_pr(id)?;
-        let request_deadline = Instant::now() + MAX_REQUEST_GH_BUDGET;
-        let run_ids = match run_id {
-            Some(0) => return Err(PrWatchError::new(400, "invalid_run_id")),
-            Some(run) => vec![run],
-            None => self.current_failed_runs(&pr)?,
-        };
-        if run_ids.is_empty() {
-            return Err(PrWatchError::new(409, "no_failed_runs"));
-        }
-        let mut rerun = Vec::new();
-        let mut errors = Vec::new();
-        for run in run_ids.iter().take(MAX_RUNS_PER_REQUEST) {
-            if Instant::now() >= request_deadline {
-                errors.push(json!({ "run_id": run, "error": "gh_timeout" }));
-                break;
-            }
-            match self.gh.rerun_failed(&pr, *run) {
-                Ok(()) => rerun.push(*run),
-                Err(GhError::Unavailable) => return Err(GhError::Unavailable.into()),
-                Err(err) => errors.push(json!({ "run_id": run, "error": err.code() })),
-            }
-        }
-        if rerun.is_empty() {
-            return Err(PrWatchError::new(502, "gh_failed"));
-        }
-        Ok(json!({
-            "id": id,
-            "url": pr.url(),
-            "rerun": rerun,
-            "errors": errors,
-        }))
-    }
-
-    /// Advisory CI failure classification and current retry/repair budget state for a watched PR.
-    pub fn ci_heal_advise(&self, id: &str, raw_log: &str) -> Result<Value, PrWatchError> {
-        let pr = self.watched_pr(id)?;
-        let classification = ci_heal::classify_log(raw_log);
-        let budget = self
-            .ci_heal_budget
-            .state_for(&pr.url())
-            .map_err(|_| PrWatchError::new(503, "ci_heal_budget_unavailable"))?;
-        Ok(json!({
-            "id": id,
-            "url": pr.url(),
-            "classification": classification,
-            "budget": budget,
-            "limits": self.ci_heal_budget.limits(),
-        }))
-    }
-
-    /// Access the restart-safe CI heal budget store owned by this watcher.
-    pub fn ci_heal_budget(&self) -> &BudgetStore {
-        &self.ci_heal_budget
-    }
-
-    /// Draft a bounded, fixed-vocabulary CI repair task packet for a watched PR after
-    /// checking ESTOP, provider pacing, the 30-PR open cap, and the per-PR repair budget.
-    /// `open_pr_count` must be the repository's live open PR count (`None` fails closed).
-    pub fn ci_heal_draft_repair(
-        &self,
-        id: &str,
-        raw_log: &str,
-        job_name: &str,
-        pacing: ProviderGateDecision,
-        open_pr_count: Option<usize>,
-        now: DateTime<Utc>,
-    ) -> Result<RepairDraftOutcome, PrWatchError> {
-        let live = self.snapshot()?;
-        let watch = live
-            .watches
-            .iter()
-            .find(|w| w.id == id)
-            .ok_or(PrWatchError::new(404, "not_found"))?;
-        let head_sha = watch
-            .snapshot
-            .as_ref()
-            .map(|s| s.head_sha.as_str())
-            .filter(|sha| !sha.is_empty())
-            .ok_or(PrWatchError::new(409, "missing_head_sha"))?;
-        let toggle_state = match &self.toggles {
-            Some(store) => Some(
-                store
-                    .load()
-                    .map_err(|_| PrWatchError::new(503, "engine_settings_unavailable"))?,
-            ),
-            None => None,
-        };
-        let state_dir = self.lock_path.as_deref().and_then(Path::parent);
-        let gates = RepairGateContext::from_runtime(
-            state_dir,
-            pacing,
-            open_pr_count,
-            toggle_state.as_ref(),
-        );
-        let classification = ci_heal::classify_log(raw_log);
-        let pr_url = watch.pr.url();
-        let req = RepairRequest {
-            pr_url: &pr_url,
-            pr_number: watch.pr.number,
-            head_sha,
-            job_name,
-        };
-        Ok(ci_heal::draft_repair_packet(
-            &req,
-            &classification,
-            &gates,
-            &self.ci_heal_budget,
-            now,
-        ))
-    }
-
-    /// Validate proposed CI repair paths and unified diff against the repair safety policy.
-    pub fn ci_heal_validate_repair_diff(
-        &self,
-        changed_paths: &[&str],
-        unified_diff: &str,
-    ) -> Result<(), RepairPolicyViolation> {
-        ci_heal::repair::validate_repair_diff(changed_paths, unified_diff)
-    }
-
-    /// Plan a conflict-free ordered rollup merge train against `base_sha` without mutating
-    /// any working checkout.
-    pub fn plan_merge_train(
-        &self,
-        repo_path: &Path,
-        base_sha: &str,
-        candidates: &[TrainSlice],
-    ) -> Result<MergeTrainPlan, PrWatchError> {
-        let git = SystemGitMergeTree::default();
-        merge_train::plan_train(repo_path, base_sha, candidates, &git).map_err(map_train_err)
-    }
-
-    /// Build a candidate rollup commit/tree for `plan`, bisecting and dropping any slice
-    /// that fails `check` until the remaining slices pass or none remain.
-    pub fn build_merge_train<F>(
-        &self,
-        repo_path: &Path,
-        plan: &MergeTrainPlan,
-        check: F,
-    ) -> Result<TrainBuildOutcome, PrWatchError>
-    where
-        F: FnMut(&str, &[TrainSlice]) -> Result<(), String>,
-    {
-        let git = SystemGitMergeTree::default();
-        merge_train::build_rollup(repo_path, plan, &git, check).map_err(map_train_err)
-    }
-
     /// Poll up to [`MAX_POLLS_PER_TICK`] watches (least recently polled first), push one
     /// `pr_update` wake per transition, and drop merged or closed PRs. `gh` runs outside
     /// the watch lock so HTTP requests never wait on it.
     pub fn tick(&self, now: DateTime<Utc>) -> TickReport {
+        // A peer daemon on this state directory can die while this one keeps running.
+        let _ = self.ci_heal_budget.reconcile_orphans(now);
         let failed = || TickReport { errors: 1, ..TickReport::default() };
         let Ok(Live { watches: mut due, .. }) = self.snapshot() else {
             return failed();
@@ -755,16 +603,6 @@ impl PrWatcher {
                 drop(slot);
             })
             .is_ok()
-    }
-}
-
-fn map_train_err(err: MergeTrainError) -> PrWatchError {
-    match err {
-        MergeTrainError::InvalidInput(_) => PrWatchError::new(400, "invalid_merge_train_input"),
-        MergeTrainError::MissingObject(_) => PrWatchError::new(400, "missing_git_object"),
-        MergeTrainError::GitUnavailable => PrWatchError::new(503, "git_unavailable"),
-        MergeTrainError::GitTimedOut => PrWatchError::new(504, "git_timeout"),
-        MergeTrainError::GitFailed(_) => PrWatchError::new(502, "git_failed"),
     }
 }
 

@@ -93,6 +93,8 @@ export const V1_ROUTES = Object.freeze({
   patchMcpServersId: "/v1/mcp/servers/{id}",
   getMediaLocal: "/v1/media/local",
   getMemoryFiles: "/v1/memory-files",
+  postMergeTrainBuild: "/v1/merge-train/build",
+  postMergeTrainPlan: "/v1/merge-train/plan",
   getMessages: "/v1/messages",
   postMessages: "/v1/messages",
   getMessagesDeadTargets: "/v1/messages/dead-targets",

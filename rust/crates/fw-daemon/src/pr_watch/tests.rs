@@ -12,6 +12,8 @@ pub(crate) struct FakeGh {
     pub reruns: Mutex<Vec<u64>>,
     pub rerun_error: Mutex<Option<GhError>>,
     pub view_calls: Mutex<usize>,
+    /// Makes concurrent log reads wait for each other.
+    pub log_barrier: Option<std::sync::Barrier>,
 }
 
 impl FakeGh {
@@ -40,6 +42,9 @@ impl GhBackend for FakeGh {
         run_id: u64,
         _max_bytes: usize,
     ) -> Result<GhText, GhError> {
+        if let Some(barrier) = &self.log_barrier {
+            barrier.wait();
+        }
         lock(&self.logs)
             .get(&run_id)
             .cloned()
@@ -423,7 +428,8 @@ fn ci_logs_fall_back_to_pr_checks_without_failed_runs() {
 #[test]
 fn ci_rerun_targets_failed_runs_and_rejects_green_prs() {
     let gh = Arc::new(FakeGh::default());
-    gh.push_view(URL, Ok(view("OPEN", "a", failing(), "")));
+    let sha = "a".repeat(40);
+    gh.push_view(URL, Ok(view("OPEN", &sha, failing(), "")));
     let (watcher, _) = watcher(gh.clone());
     let id = watcher.watch(URL, None, now()).unwrap()["id"]
         .as_str()
@@ -434,14 +440,149 @@ fn ci_rerun_targets_failed_runs_and_rejects_green_prs() {
     assert_eq!(*lock(&gh.reruns), vec![100, 102]);
     assert_eq!(watcher.ci_rerun(&id, Some(7)).unwrap()["rerun"], json!([7]));
 
-    lock(&gh.views).insert(URL.into(), VecDeque::from([Ok(view("OPEN", "a", passing(), ""))]));
+    lock(&gh.views).insert(URL.into(), VecDeque::from([Ok(view("OPEN", &sha, passing(), ""))]));
     let err = watcher.ci_rerun(&id, None).unwrap_err();
     assert_eq!((err.status, err.code), (409, "no_failed_runs"));
 
+    // A rerun GitHub never accepted gives its slot back, so the same run can try again.
     *lock(&gh.rerun_error) = Some(GhError::Unavailable);
-    assert_eq!(watcher.ci_rerun(&id, Some(7)).unwrap_err().code, "gh_unavailable");
+    assert_eq!(watcher.ci_rerun(&id, Some(8)).unwrap_err().code, "gh_unavailable");
     *lock(&gh.rerun_error) = Some(GhError::Failed("x".into()));
-    assert_eq!(watcher.ci_rerun(&id, Some(7)).unwrap_err().code, "gh_failed");
+    assert_eq!(watcher.ci_rerun(&id, Some(8)).unwrap_err().code, "gh_failed");
+    *lock(&gh.rerun_error) = None;
+    assert_eq!(watcher.ci_rerun(&id, Some(8)).unwrap()["rerun"], json!([8]));
+    // A timed-out submission may have reached GitHub, so its slot stays spent.
+    *lock(&gh.rerun_error) = Some(GhError::TimedOut);
+    assert_eq!(watcher.ci_rerun(&id, Some(9)).unwrap_err().code, "gh_failed");
+    *lock(&gh.rerun_error) = None;
+    let err = watcher.ci_rerun(&id, Some(9)).unwrap_err();
+    assert_eq!((err.status, err.code), (429, "ci_rerun_budget_exhausted"));
+}
+
+#[test]
+fn ci_rerun_needs_a_known_head_sha() {
+    let gh = Arc::new(FakeGh::default());
+    gh.push_view(URL, Ok(view("OPEN", "abc", failing(), "")));
+    let (watcher, _) = watcher(gh.clone());
+    let id = watcher.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
+    let err = watcher.ci_rerun(&id, None).unwrap_err();
+    assert_eq!((err.status, err.code), (409, "missing_head_sha"));
+    assert!(lock(&gh.reruns).is_empty());
+}
+
+#[test]
+fn spent_reruns_survive_a_restart_and_draft_one_repair_per_run() {
+    use fw_core::slot_refill::ProviderGateDecision;
+
+    let state = temp_root("fw-pr-heal");
+    let gh = Arc::new(FakeGh::default());
+    let (old, new) = ("a".repeat(40), "b".repeat(40));
+    gh.push_view(URL, Ok(view("OPEN", &old, failing(), "")));
+    lock(&gh.logs).insert(
+        100,
+        Ok(GhText { text: "error: clippy::needless_return".into(), truncated: false }),
+    );
+    let open = || PrWatcher::new(gh.clone(), Arc::new(WakeInbox::new()), Some(&state)).unwrap();
+    let draft = |watcher: &PrWatcher, id: &str, run: Option<u64>, open_prs: Option<usize>| {
+        watcher.draft_exhausted_repair(id, run, ProviderGateDecision::Allow, open_prs, now())
+    };
+    let first = open();
+    let id = first.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
+    // Nothing was rerun yet, so there is nothing to repair.
+    assert_eq!(draft(&first, &id, None, Some(5)).unwrap_err().code, "no_exhausted_run");
+    assert_eq!(first.ci_rerun(&id, None).unwrap()["rerun"], json!([100, 102]));
+    drop(first);
+
+    let restarted = open();
+    let err = restarted.ci_rerun(&id, None).unwrap_err();
+    assert_eq!((err.status, err.code), (429, "ci_rerun_budget_exhausted"));
+    assert_eq!(*lock(&gh.reruns), vec![100, 102], "no rerun reached GitHub twice");
+
+    // An unknown open PR count fails closed without spending a repair attempt.
+    let repairs = |watcher: &PrWatcher| {
+        watcher.ci_heal_budget().state_for(URL).unwrap().unwrap().repair_attempts
+    };
+    let denied = draft(&restarted, &id, Some(100), None).unwrap();
+    assert_eq!(repairs(&restarted), 0, "{denied}");
+    let drafted = draft(&restarted, &id, Some(100), Some(5)).unwrap();
+    assert_eq!((repairs(&restarted), &drafted["run_id"]), (1, &json!(100)), "{drafted}");
+    assert_eq!(draft(&restarted, &id, Some(100), Some(5)).unwrap()["status"], "active");
+    assert_eq!(repairs(&restarted), 1, "a repeated request spends nothing");
+
+    // A new head gets a fresh rerun.
+    lock(&gh.views).insert(URL.into(), VecDeque::from([Ok(view("OPEN", &new, failing(), ""))]));
+    assert_eq!(restarted.ci_rerun(&id, Some(100)).unwrap()["rerun"], json!([100]));
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+fn clippy_log() -> Result<GhText, GhError> {
+    Ok(GhText { text: "error: clippy::needless_return".into(), truncated: false })
+}
+
+fn draft_run_100(watcher: &PrWatcher, id: &str) -> Value {
+    use fw_core::slot_refill::ProviderGateDecision::Allow;
+    watcher.draft_exhausted_repair(id, Some(100), Allow, Some(5), now()).unwrap()
+}
+
+#[test]
+fn concurrent_repair_requests_for_one_run_spend_one_slot() {
+    // Both requests pass the snapshot check before either reaches the budget.
+    let barrier = Some(std::sync::Barrier::new(2));
+    let gh = Arc::new(FakeGh { log_barrier: barrier, ..FakeGh::default() });
+    gh.push_view(URL, Ok(view("OPEN", &"a".repeat(40), failing(), "")));
+    lock(&gh.logs).insert(100, clippy_log());
+    let (watcher, _) = watcher(gh);
+    let id = watcher.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
+    watcher.ci_rerun(&id, Some(100)).unwrap();
+
+    let mut statuses = thread::scope(|scope| {
+        let handles = [(); 2].map(|()| scope.spawn(|| draft_run_100(&watcher, &id)));
+        handles.map(|handle| handle.join().unwrap()["status"].as_str().unwrap().to_owned())
+    });
+    statuses.sort();
+    assert_eq!(statuses, ["active", "drafted"]);
+    assert_eq!(watcher.ci_heal_budget().state_for(URL).unwrap().unwrap().repair_attempts, 1);
+}
+
+#[test]
+fn an_in_flight_rerun_blocks_the_repair_draft() {
+    let gh = Arc::new(FakeGh::default());
+    let sha = "a".repeat(40);
+    gh.push_view(URL, Ok(view("OPEN", &sha, failing(), "")));
+    lock(&gh.logs).insert(100, clippy_log());
+    let (watcher, _) = watcher(gh);
+    let id = watcher.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
+    let budget = watcher.ci_heal_budget();
+    assert!(budget.try_consume_rerun(URL, &sha, "run-100", now()).unwrap().is_allowed());
+
+    let blocked = draft_run_100(&watcher, &id);
+    assert_eq!((&blocked["status"], &blocked["kind"]), (&json!("active"), &json!("rerun")));
+    assert_eq!(budget.state_for(URL).unwrap().unwrap().repair_attempts, 0);
+
+    let kind = crate::ci_heal::AttemptKind::Rerun;
+    assert!(budget.complete_active(URL, &sha, "run-100", kind, now()).unwrap());
+    assert_eq!(draft_run_100(&watcher, &id)["status"], "drafted");
+}
+
+#[test]
+fn unwatch_and_rewatch_keep_the_ci_heal_budget() {
+    let gh = Arc::new(FakeGh::default());
+    gh.push_view(URL, Ok(view("OPEN", &"a".repeat(40), failing(), "")));
+    lock(&gh.logs).insert(100, clippy_log());
+    let (watcher, _) = watcher(gh.clone());
+    let watch = || watcher.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
+    let id = watch();
+    watcher.ci_rerun(&id, None).unwrap();
+    assert_eq!(draft_run_100(&watcher, &id)["status"], "drafted");
+    let before = watcher.ci_heal_budget().state_for(URL).unwrap().unwrap();
+    assert_eq!((before.job_reruns.len(), before.repair_attempts), (2, 1));
+
+    watcher.unwatch(&id).unwrap();
+    let id = watch();
+    assert_eq!(watcher.ci_heal_budget().state_for(URL).unwrap().unwrap(), before);
+    assert_eq!(watcher.ci_rerun(&id, None).unwrap_err().code, "ci_rerun_budget_exhausted");
+    assert_eq!(*lock(&gh.reruns), vec![100, 102]);
 }
 
 #[test]
@@ -532,7 +673,8 @@ fn pr_watcher_drafts_ci_repair_and_plans_builds_merge_train() {
     ];
     let plan = watcher
         .plan_merge_train(repo.path(), &base, &candidates)
-        .unwrap();
+        .unwrap()
+        .plan;
     assert_eq!(plan.ordered_slices.len(), 2);
     let outcome = watcher
         .build_merge_train(repo.path(), &plan, |_commit, slices| {
@@ -542,7 +684,8 @@ fn pr_watcher_drafts_ci_repair_and_plans_builds_merge_train() {
                 Ok(())
             }
         })
-        .unwrap();
+        .unwrap()
+        .outcome;
     assert_eq!(outcome.status, TrainBuildStatus::Passed);
     assert_eq!(outcome.included_slices.len(), 1);
     assert_eq!(outcome.included_slices[0].pr_number, 1);

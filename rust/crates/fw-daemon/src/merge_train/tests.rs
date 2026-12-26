@@ -1,0 +1,349 @@
+//! Whole-train behaviour over real Git repositories, up to the HTTP routes.
+
+use super::{
+    test_repo::{TempDir, commit_branch_change, init_base_repo, run_git},
+    *,
+};
+use crate::{
+    http::{BearerToken, Response, Snapshot, route_with_services},
+    pr_watch::{PrWatcher, tests::FakeGh},
+    runner::{SessionService, StubAgentRunner},
+    threads::ThreadStore,
+    worktrees::WorktreeService,
+};
+use fw_contract::merge_train::{TrainBuildStatus, TrainDropReason, TrainSlice};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const ARCHITECTURE_MAP: &str = "docs/ARCHITECTURE_MAP.md";
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const LEFTOVER_MARKERS: &str = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n";
+/// PRs 3 and 5 both rewrite the same generated line. PR 4 ships conflict markers.
+const TRAIN: std::ops::RangeInclusive<u64> = 1..=6;
+const GENERATED_PRS: [u64; 2] = [3, 5];
+const BAD_PR: u64 = 4;
+
+fn slice(pr_number: u64, head_sha: String) -> TrainSlice {
+    TrainSlice {
+        pr_number,
+        pr_url: format!("https://github.com/example/orbis/pull/{pr_number}"),
+        head_sha,
+        title: format!("PR #{pr_number}"),
+        priority: u32::try_from(pr_number).unwrap(),
+    }
+}
+
+fn numbers(slices: &[TrainSlice]) -> Vec<u64> {
+    slices.iter().map(|slice| slice.pr_number).collect()
+}
+
+/// Base commit and candidates of the six-PR train.
+fn six_pr_train(dir: &Path) -> (String, Vec<TrainSlice>) {
+    let root = init_base_repo(dir);
+    let base = commit_branch_change(dir, &root, "dev", ARCHITECTURE_MAP, "modules: 1\n");
+    let candidates = TRAIN
+        .map(|pr| {
+            let branch = format!("pr-{pr}");
+            let content = if pr == BAD_PR { LEFTOVER_MARKERS } else { "ok\n" };
+            let file = format!("slice_{pr}.txt");
+            let mut head = commit_branch_change(dir, &base, &branch, &file, content);
+            if GENERATED_PRS.contains(&pr) {
+                let map = format!("modules: {pr}0\n");
+                head = commit_branch_change(dir, &head, &branch, ARCHITECTURE_MAP, &map);
+            }
+            slice(pr, head)
+        })
+        .collect();
+    (base, candidates)
+}
+
+fn marker_check(repo: &Path, base: &str, commit: &str) -> Result<(), CheckFailure> {
+    match SystemGitMergeTree::default().conflict_markers(repo, base, commit) {
+        Ok(None) => Ok(()),
+        Ok(Some(found)) => Err(CheckFailure::Failed(found)),
+        Err(err) => Err(CheckFailure::Infrastructure(err)),
+    }
+}
+
+#[test]
+fn six_pr_train_drops_only_the_bad_slice_and_regenerates_the_shared_document_once() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let (base, candidates) = six_pr_train(repo);
+    let git = SystemGitMergeTree::default();
+
+    let report = plan_train(repo, &base, &candidates, &git).unwrap();
+    assert_eq!(numbers(&report.plan.ordered_slices), vec![1, 2, 3, 4, 5, 6]);
+    assert!(report.plan.dropped.is_empty(), "{:?}", report.plan.dropped);
+    assert!(report.plan.pairwise_conflicts.is_empty());
+    // The only shared path has a generator, so none of the 15 pairs costs a merge probe.
+    assert_eq!((report.pair_probes_run, report.pair_probes_skipped), (0, 15));
+
+    let build =
+        build_rollup(repo, &report.plan, &git, |commit, _| marker_check(repo, &base, commit))
+            .unwrap();
+    let outcome = &build.outcome;
+    assert_eq!(outcome.status, TrainBuildStatus::Passed);
+    assert_eq!(numbers(&outcome.included_slices), vec![1, 2, 3, 5, 6]);
+    assert_eq!(outcome.dropped_slices.len(), 1);
+    assert_eq!(outcome.dropped_slices[0].slice.pr_number, BAD_PR);
+    let TrainDropReason::CheckFailed { detail } = &outcome.dropped_slices[0].reason else {
+        panic!("unexpected reason: {:?}", outcome.dropped_slices[0].reason);
+    };
+    assert!(detail.starts_with("slice_4.txt:1:"), "{detail}");
+    assert_eq!(outcome.bisect_rounds, 1);
+
+    // One pass of one generator settles the shared document.
+    assert_eq!(build.regenerate, report.regenerate);
+    assert_eq!(build.regenerate.len(), 1);
+    assert_eq!(build.regenerate[0].paths, vec![ARCHITECTURE_MAP]);
+    assert!(build.regenerate[0].command.contains("generate_architecture_map.py"));
+
+    // The combined tree holds every kept slice and no marker, and nothing local moved.
+    let commit = outcome.rollup_commit_sha.as_deref().unwrap();
+    let files = run_git(repo, &["ls-tree", "-r", "--name-only", commit]);
+    for pr in TRAIN {
+        assert_eq!(files.contains(&format!("slice_{pr}.txt")), pr != BAD_PR, "{pr}");
+    }
+    let map = run_git(repo, &["show", &format!("{commit}:{ARCHITECTURE_MAP}")]);
+    assert_eq!(map, "modules: 30");
+    assert_eq!(run_git(repo, &["rev-parse", "HEAD"]), base);
+    assert!(run_git(repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn a_slice_that_only_fails_next_to_another_is_dropped_with_its_partner_named() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let base = init_base_repo(repo);
+    let candidates: Vec<TrainSlice> = (1..=6)
+        .map(|pr| {
+            let file = format!("slice_{pr}.txt");
+            slice(pr, commit_branch_change(repo, &base, &format!("pr-{pr}"), &file, "ok\n"))
+        })
+        .collect();
+    let git = SystemGitMergeTree::default();
+    let plan = plan_train(repo, &base, &candidates, &git).unwrap().plan;
+
+    let outcome = build_rollup(repo, &plan, &git, |_, slices| {
+        let has = |pr| slices.iter().any(|slice| slice.pr_number == pr);
+        if has(2) && has(5) { Err("two schemas".into()) } else { Ok(()) }
+    })
+    .unwrap()
+    .outcome;
+
+    assert_eq!(outcome.status, TrainBuildStatus::Passed);
+    assert_eq!(numbers(&outcome.included_slices), vec![1, 2, 3, 4, 6]);
+    assert_eq!(outcome.dropped_slices.len(), 1);
+    assert_eq!(outcome.dropped_slices[0].slice.pr_number, 5);
+    assert_eq!(
+        outcome.dropped_slices[0].reason,
+        TrainDropReason::CheckFailed {
+            detail: "passes alone, fails together with #2: two schemas".into()
+        }
+    );
+}
+
+#[test]
+fn a_check_that_cannot_run_stops_the_build_without_blaming_a_slice() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let (base, candidates) = six_pr_train(repo);
+    let git = SystemGitMergeTree::default();
+    let plan = plan_train(repo, &base, &candidates, &git).unwrap().plan;
+    let result = build_rollup(repo, &plan, &git, |_, _| {
+        Err(CheckFailure::Infrastructure(MergeTrainError::GitTimedOut))
+    });
+    assert_eq!(result.unwrap_err(), MergeTrainError::GitTimedOut);
+}
+
+#[test]
+fn a_conflict_outside_generated_files_still_drops_the_slice() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let base = commit_branch_change(repo, &root, "dev", ARCHITECTURE_MAP, "modules: 1\n");
+    let git = SystemGitMergeTree::default();
+    let both = |pr: u64| {
+        let branch = format!("pr-{pr}");
+        let text = format!("pr{pr}\nline2\nline3\n");
+        let head = commit_branch_change(repo, &base, &branch, "shared.txt", &text);
+        let map = format!("modules: {pr}0\n");
+        slice(pr, commit_branch_change(repo, &head, &branch, ARCHITECTURE_MAP, &map))
+    };
+    let mixed = plan_train(repo, &base, &[both(1), both(2)], &git).unwrap();
+    assert_eq!(numbers(&mixed.plan.ordered_slices), vec![1]);
+    assert_eq!((mixed.pair_probes_run, mixed.pair_probes_skipped), (1, 0));
+    assert!(matches!(
+        mixed.plan.dropped[0].reason,
+        TrainDropReason::PairwiseConflict { conflicts_with_pr: 1, .. }
+    ));
+    assert!(mixed.regenerate.is_empty(), "the dropped slice needs no regeneration");
+
+    // Deleting a generated file against an edit has no text to keep, so it stays a conflict.
+    // The delete clashes with both edits and goes last, although it has the best priority.
+    run_git(repo, &["checkout", "-B", "pr-3", &base]);
+    run_git(repo, &["rm", ARCHITECTURE_MAP]);
+    run_git(repo, &["commit", "-m", "drop the map"]);
+    let deleted = slice(3, run_git(repo, &["rev-parse", "HEAD"]));
+    run_git(repo, &["checkout", "dev"]);
+    let edited = |pr: u64| {
+        let map = format!("modules: {pr}\n");
+        slice(pr, commit_branch_change(repo, &base, &format!("pr-{pr}"), ARCHITECTURE_MAP, &map))
+    };
+    let report = plan_train(repo, &base, &[deleted, edited(4), edited(5)], &git).unwrap();
+    assert_eq!(numbers(&report.plan.ordered_slices), vec![4, 5]);
+    assert_eq!((report.pair_probes_run, report.pair_probes_skipped), (2, 1));
+    assert_eq!(report.plan.dropped[0].slice.pr_number, 3);
+    assert!(matches!(
+        report.plan.dropped[0].reason,
+        TrainDropReason::PairwiseConflict { conflicts_with_pr: 4, .. }
+    ));
+}
+
+#[test]
+fn conflict_marker_check_ignores_whitespace_and_finds_markers() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let base = init_base_repo(repo);
+    let git = SystemGitMergeTree::default();
+    let untidy = "trailing  \r\n \tindent\r\n\r\n\r\n";
+    let spaces = commit_branch_change(repo, &base, "pr-1", "a.txt", untidy);
+    assert_eq!(git.conflict_markers(repo, &base, &spaces), Ok(None));
+    let marked = commit_branch_change(repo, &base, "pr-2", "b.txt", LEFTOVER_MARKERS);
+    let found = git.conflict_markers(repo, &base, &marked).unwrap().unwrap();
+    assert_eq!(found, "b.txt:1: leftover conflict marker");
+    // Markers the base already had are not the slice's fault.
+    let later = commit_branch_change(repo, &marked, "pr-3", "c.txt", "ok\n");
+    assert_eq!(git.conflict_markers(repo, &marked, &later), Ok(None));
+    assert!(matches!(
+        git.conflict_markers(repo, &base, &"f".repeat(40)),
+        Err(MergeTrainError::MissingObject(_))
+    ));
+}
+
+#[test]
+fn conflict_marker_check_fails_closed_when_whitespace_fills_the_output() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let git = SystemGitMergeTree::default();
+    // More than MAX_STDOUT_BYTES of whitespace reports, with a marker after them.
+    let flood = "trailing  \n".repeat(MAX_STDOUT_BYTES / 16);
+    let content = format!("{flood}{LEFTOVER_MARKERS}");
+
+    // Personal and repository config cannot turn the reports on.
+    run_git(repo, &["config", "core.whitespace", "trailing-space,tab-in-indent"]);
+    let commit = commit_branch_change(repo, &root, "pr-1", "a.txt", &content);
+    let found = git.conflict_markers(repo, &root, &commit).unwrap().unwrap();
+    assert!(found.contains(MARKER_FOUND), "{found}");
+
+    // A `whitespace` attribute outranks config, so the marker falls past the read limit.
+    let rule = "*.txt whitespace=trailing-space\n";
+    let base = commit_branch_change(repo, &root, "dev", ".gitattributes", rule);
+    let commit = commit_branch_change(repo, &base, "pr-2", "a.txt", &content);
+    assert_eq!(
+        git.conflict_markers(repo, &base, &commit),
+        Err(MergeTrainError::GitFailed("diff_tree_output_truncated".into()))
+    );
+}
+
+struct Server {
+    sessions: SessionService,
+    worktrees: WorktreeService,
+    bearer: BearerToken,
+}
+
+impl Server {
+    fn send(&self, method: &str, path: &str, authorized: bool, body: &Value) -> (u16, Value) {
+        let body = body.to_string();
+        let auth = if authorized {
+            format!("Authorization: Bearer {TOKEN}\r\n")
+        } else {
+            String::new()
+        };
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{auth}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let empty = json!({});
+        let response: Response = route_with_services(
+            raw.as_bytes(),
+            &Snapshot { status: &empty, providers: &empty },
+            Some(&self.sessions),
+            Some(&self.worktrees),
+            Some(&self.bearer),
+            chrono::Utc::now(),
+        );
+        (response.status, serde_json::from_slice(&response.body).unwrap())
+    }
+
+    fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+        self.send("POST", path, true, body)
+    }
+}
+
+#[test]
+fn routes_plan_and_build_a_train_and_refuse_bad_requests() {
+    let dir = TempDir::new().unwrap();
+    let (repo, trees, state) =
+        (dir.path().join("repo"), dir.path().join("trees"), dir.path().join("state"));
+    for path in [&repo, &trees, &state] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let (base, candidates) = six_pr_train(&repo);
+    let mut sessions =
+        SessionService::new(ThreadStore::open(&state).unwrap(), Arc::new(StubAgentRunner::new()));
+    let watcher = PrWatcher::new(Arc::new(FakeGh::default()), sessions.wake_inbox(), None).unwrap();
+    sessions.set_pr_watcher(Some(Arc::new(watcher)));
+    let server = Server {
+        sessions,
+        worktrees: WorktreeService::new(&trees, &repo).unwrap(),
+        bearer: BearerToken::new(TOKEN).unwrap(),
+    };
+    let (plan_path, build_path) = ("/v1/merge-train/plan", "/v1/merge-train/build");
+    let request = json!({"base_sha": base, "candidates": candidates});
+
+    let (status, planned) = server.post(plan_path, &request);
+    assert_eq!(status, 200, "{planned}");
+    assert_eq!(planned["schema_version"], 1);
+    assert_eq!(planned["plan"]["ordered_slices"].as_array().unwrap().len(), 6);
+    assert_eq!(planned["pair_probes_run"], 0);
+    assert_eq!(planned["pair_probes_skipped"], 15);
+    assert_eq!(planned["regenerate"][0]["paths"], json!([ARCHITECTURE_MAP]));
+
+    // The plan answer is the build request.
+    let (status, built) = server.post(build_path, &json!({"plan": planned["plan"]}));
+    assert_eq!(status, 200, "{built}");
+    assert_eq!(built["outcome"]["status"], "passed");
+    assert_eq!(built["outcome"]["included_slices"].as_array().unwrap().len(), 5);
+    assert_eq!(built["outcome"]["dropped_slices"][0]["slice"]["pr_number"], BAD_PR);
+    assert_eq!(built["check"]["scope"], "conflict_markers");
+    assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), base);
+
+    let refused = |(status, body): (u16, Value)| {
+        (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
+    };
+    for path in [plan_path, build_path] {
+        assert_eq!(server.send("POST", path, false, &request).0, 401, "{path}");
+        assert_eq!(server.send("GET", path, true, &json!({})).0, 405, "{path}");
+        assert_eq!(server.post(path, &json!({"command": "make"})).0, 400, "{path}");
+        assert_eq!(
+            refused(server.post(&format!("{path}?force=1"), &request)),
+            (400, "unknown_query_parameter".into())
+        );
+    }
+    let mut elsewhere = request.clone();
+    elsewhere["repo_path"] = json!(dir.path().join("state"));
+    assert_eq!(server.post(plan_path, &elsewhere).0, 403);
+    let mut missing = request.clone();
+    missing["candidates"][0]["head_sha"] = json!("f".repeat(40));
+    assert_eq!(refused(server.post(plan_path, &missing)), (400, "missing_git_object".into()));
+    let mut bad_base = request;
+    bad_base["base_sha"] = json!("dev");
+    assert_eq!(
+        refused(server.post(plan_path, &bad_base)),
+        (400, "invalid_merge_train_input".into())
+    );
+}

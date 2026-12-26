@@ -2,11 +2,16 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    GitMergeTreeOps, MAX_TRAIN_SLICES, MergeTrainError, MergeTreeOutcome, normalize_oid,
+    GitMergeTreeOps, MAX_TRAIN_SLICES, MergeTrainError, MergeTreeOutcome, RegenerationStep,
+    TouchedPath,
+    generated::regeneration_steps,
+    normalize_oid,
+    probe::{needs_probe, par_map},
 };
 use fw_contract::merge_train::{
     DroppedTrainSlice, MergeTrainPlan, PairwiseConflict, TrainDropReason, TrainSlice,
 };
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -22,6 +27,54 @@ fn validate_slice(slice: &TrainSlice) -> Result<String, &'static str> {
     normalize_oid(&slice.head_sha).map_err(|_| "invalid_head_sha")
 }
 
+/// A plan plus what the merge probes learned while making it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrainPlanReport {
+    pub plan: MergeTrainPlan,
+    /// Generators to run once over the finished rollup, because kept slices collide only in
+    /// files those generators write.
+    pub regenerate: Vec<RegenerationStep>,
+    pub pair_probes_run: usize,
+    /// Pairs whose changed paths cannot collide, so no merge probe was spent on them.
+    pub pair_probes_skipped: usize,
+}
+
+/// Keep valid, distinct slices up to the train capacity with normalized SHAs. The rest go to
+/// `dropped` with a reason.
+pub(super) fn admit_slices(
+    candidates: &[TrainSlice],
+    dropped: &mut Vec<DroppedTrainSlice>,
+) -> Vec<TrainSlice> {
+    let mut admitted = Vec::new();
+    let mut seen_prs = BTreeSet::new();
+    for slice in candidates {
+        let invalid = |detail: &str| TrainDropReason::InvalidSlice { detail: detail.to_owned() };
+        let verdict = if admitted.len() >= MAX_TRAIN_SLICES {
+            Err(TrainDropReason::CapacityExceeded)
+        } else {
+            validate_slice(slice).map_err(invalid).and_then(|sha| {
+                if seen_prs.insert(slice.pr_number) {
+                    Ok(sha)
+                } else {
+                    Err(invalid("duplicate_pr_number"))
+                }
+            })
+        };
+        match verdict {
+            Ok(head_sha) => admitted.push(TrainSlice { head_sha, ..slice.clone() }),
+            Err(reason) => dropped.push(DroppedTrainSlice { slice: slice.clone(), reason }),
+        }
+    }
+    admitted
+}
+
+/// A slice merged alone onto the train base.
+struct BaseMerged {
+    slice: TrainSlice,
+    commit: String,
+    touched: Option<Vec<TouchedPath>>,
+}
+
 /// Plan a conflict-free ordered merge train against `base_sha` without mutating any
 /// working checkout, index, or branch ref.
 pub fn plan_train(
@@ -29,109 +82,66 @@ pub fn plan_train(
     base_sha: &str,
     candidates: &[TrainSlice],
     git: &dyn GitMergeTreeOps,
-) -> Result<MergeTrainPlan, MergeTrainError> {
+) -> Result<TrainPlanReport, MergeTrainError> {
     let base_sha = normalize_oid(base_sha)?;
     let mut dropped = Vec::new();
-    let mut valid_slices = Vec::new();
-    let mut seen_prs = BTreeSet::new();
-
-    for slice in candidates {
-        if valid_slices.len() >= MAX_TRAIN_SLICES {
-            dropped.push(DroppedTrainSlice {
-                slice: slice.clone(),
-                reason: TrainDropReason::CapacityExceeded,
-            });
-            continue;
-        }
-        let normalized_sha = match validate_slice(slice) {
-            Ok(sha) => sha,
-            Err(detail) => {
-                dropped.push(DroppedTrainSlice {
-                    slice: slice.clone(),
-                    reason: TrainDropReason::InvalidSlice {
-                        detail: detail.to_owned(),
-                    },
-                });
-                continue;
-            }
-        };
-        if !seen_prs.insert(slice.pr_number) {
-            dropped.push(DroppedTrainSlice {
-                slice: slice.clone(),
-                reason: TrainDropReason::InvalidSlice {
-                    detail: "duplicate_pr_number".to_owned(),
-                },
-            });
-            continue;
-        }
-        let mut normalized = slice.clone();
-        normalized.head_sha = normalized_sha;
-        valid_slices.push(normalized);
-    }
+    let valid_slices = admit_slices(candidates, &mut dropped);
 
     // Phase 1: Merge each candidate against `base_sha` into a virtual base-merged commit so
     // Phase 2 compares only each PR's delta on top of `base_sha` (preventing false conflicts
     // for branches behind `base_sha`).
-    let mut base_clean: Vec<(TrainSlice, String)> = Vec::new();
-    for slice in valid_slices {
-        match git.merge_tree(repo_path, &base_sha, &slice.head_sha, None)? {
-            MergeTreeOutcome::Clean { tree_oid } => {
-                let msg = format!("rollup plan base-merge #{}", slice.pr_number);
-                let rebased = git.commit_tree(
-                    repo_path,
-                    &tree_oid,
-                    &[&base_sha, &slice.head_sha],
-                    &msg,
-                )?;
-                base_clean.push((slice, rebased));
-            }
+    let merged = par_map(&valid_slices, |slice| {
+        let tree_oid = match git.merge_tree(repo_path, &base_sha, &slice.head_sha, None)? {
+            MergeTreeOutcome::Clean { tree_oid }
+            | MergeTreeOutcome::GeneratedOnly { tree_oid, .. } => tree_oid,
             MergeTreeOutcome::Conflict { detail } => {
-                dropped.push(DroppedTrainSlice {
-                    slice,
-                    reason: TrainDropReason::BaseConflict { detail },
-                });
+                let reason = TrainDropReason::BaseConflict { detail };
+                return Ok(Err(DroppedTrainSlice { slice: slice.clone(), reason }));
             }
+        };
+        let msg = format!("rollup plan base-merge #{}", slice.pr_number);
+        let commit =
+            git.commit_tree(repo_path, &tree_oid, &[&base_sha, &slice.head_sha], &msg)?;
+        let touched = git.touched_paths(repo_path, &base_sha, &commit)?;
+        Ok(Ok(BaseMerged { slice: slice.clone(), commit, touched }))
+    })?;
+    let mut base_clean: Vec<BaseMerged> = Vec::new();
+    for result in merged {
+        match result {
+            Ok(merged) => base_clean.push(merged),
+            Err(drop) => dropped.push(drop),
         }
     }
 
     // Phase 2: Pairwise non-mutating `merge-tree --write-tree` probes using the Phase-1
-    // base-merged virtual commits. Passing `None` lets Git use real commit ancestry so
-    // stacked PRs merge cleanly without false conflicts, while behind-base PRs are already
-    // normalized onto `base_sha` by Phase 1.
+    // base-merged virtual commits, only for pairs whose changed paths could collide. Passing
+    // `None` lets Git use real commit ancestry so stacked PRs merge cleanly without false
+    // conflicts, while behind-base PRs are already normalized onto `base_sha` by Phase 1.
+    let all_pairs = || {
+        base_clean.iter().enumerate().flat_map(|(i, a)| base_clean[i + 1..].iter().map(move |b| (a, b)))
+    };
+    let pairs: Vec<(&BaseMerged, &BaseMerged)> = all_pairs()
+        .filter(|(a, b)| needs_probe(a.touched.as_deref(), b.touched.as_deref()))
+        .collect();
+    let pair_probes_run = pairs.len();
+    let pair_probes_skipped = all_pairs().count() - pair_probes_run;
+    let probes = par_map(&pairs, |(a, b)| git.merge_tree(repo_path, &a.commit, &b.commit, None))?;
+
     let mut pairwise_conflicts = Vec::new();
     let mut conflict_map: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
-    for i in 0..base_clean.len() {
-        for j in (i + 1)..base_clean.len() {
-            let (a, a_merged) = &base_clean[i];
-            let (b, b_merged) = &base_clean[j];
-            if let MergeTreeOutcome::Conflict { detail } =
-                git.merge_tree(repo_path, a_merged, b_merged, None)?
-            {
-                let (pr_a, pr_b) = if a.pr_number <= b.pr_number {
-                    (a.pr_number, b.pr_number)
-                } else {
-                    (b.pr_number, a.pr_number)
-                };
-                pairwise_conflicts.push(PairwiseConflict {
-                    pr_a,
-                    pr_b,
-                    detail: detail.clone(),
-                });
-                conflict_map
-                    .entry(a.pr_number)
-                    .or_default()
-                    .insert(b.pr_number, detail.clone());
-                conflict_map
-                    .entry(b.pr_number)
-                    .or_default()
-                    .insert(a.pr_number, detail);
-            }
-        }
+    for ((a, b), outcome) in pairs.into_iter().zip(probes) {
+        let MergeTreeOutcome::Conflict { detail } = outcome else {
+            continue;
+        };
+        let (a, b) = (a.slice.pr_number, b.slice.pr_number);
+        conflict_map.entry(a).or_default().insert(b, detail.clone());
+        conflict_map.entry(b).or_default().insert(a, detail.clone());
+        pairwise_conflicts.push(PairwiseConflict { pr_a: a.min(b), pr_b: a.max(b), detail });
     }
 
     // Phase 3: Deterministic ordering — prefer fewer conflicts first so one noisy PR does
     // not displace multiple clean PRs, then by priority ASC, then pr_number ASC.
-    base_clean.sort_by_key(|(s, _)| {
+    base_clean.sort_by_key(|BaseMerged { slice: s, .. }| {
         let degree = conflict_map.get(&s.pr_number).map_or(0, BTreeMap::len);
         (degree, s.priority, s.pr_number)
     });
@@ -140,8 +150,9 @@ pub fn plan_train(
     let mut ordered_slices: Vec<TrainSlice> = Vec::new();
     let mut current_commit = base_sha.clone();
     let mut rollup_tree_oid: Option<String> = None;
+    let mut stale_generated: BTreeSet<String> = BTreeSet::new();
 
-    for (slice, _) in base_clean {
+    for BaseMerged { slice, .. } in base_clean {
         if let Some((&blocking_pr, detail)) = conflict_map
             .get(&slice.pr_number)
             .and_then(|neighbors| {
@@ -164,34 +175,36 @@ pub fn plan_train(
             continue;
         }
 
-        match git.merge_tree(repo_path, &current_commit, &slice.head_sha, None)? {
-            MergeTreeOutcome::Clean { tree_oid } => {
-                let msg = format!("rollup plan slice #{}", slice.pr_number);
-                let next_commit = git.commit_tree(
-                    repo_path,
-                    &tree_oid,
-                    &[&current_commit, &slice.head_sha],
-                    &msg,
-                )?;
-                current_commit = next_commit;
-                rollup_tree_oid = Some(tree_oid);
-                ordered_slices.push(slice);
+        let tree_oid = match git.merge_tree(repo_path, &current_commit, &slice.head_sha, None)? {
+            MergeTreeOutcome::Clean { tree_oid } => tree_oid,
+            MergeTreeOutcome::GeneratedOnly { tree_oid, generated_paths } => {
+                stale_generated.extend(generated_paths);
+                tree_oid
             }
             MergeTreeOutcome::Conflict { detail } => {
-                dropped.push(DroppedTrainSlice {
-                    slice,
-                    reason: TrainDropReason::RollupMergeConflict { detail },
-                });
+                let reason = TrainDropReason::RollupMergeConflict { detail };
+                dropped.push(DroppedTrainSlice { slice, reason });
+                continue;
             }
-        }
+        };
+        let msg = format!("rollup plan slice #{}", slice.pr_number);
+        current_commit =
+            git.commit_tree(repo_path, &tree_oid, &[&current_commit, &slice.head_sha], &msg)?;
+        rollup_tree_oid = Some(tree_oid);
+        ordered_slices.push(slice);
     }
 
-    Ok(MergeTrainPlan {
-        base_sha,
-        ordered_slices,
-        dropped,
-        pairwise_conflicts,
-        rollup_tree_oid,
+    Ok(TrainPlanReport {
+        plan: MergeTrainPlan {
+            base_sha,
+            ordered_slices,
+            dropped,
+            pairwise_conflicts,
+            rollup_tree_oid,
+        },
+        regenerate: regeneration_steps(&stale_generated),
+        pair_probes_run,
+        pair_probes_skipped,
     })
 }
 
@@ -227,7 +240,7 @@ mod tests {
             make_slice(102, sha2, 1),
         ];
         let git = SystemGitMergeTree::default();
-        let plan = plan_train(dir.path(), &base_sha, &candidates, &git).unwrap();
+        let plan = plan_train(dir.path(), &base_sha, &candidates, &git).unwrap().plan;
 
         assert_eq!(plan.base_sha, base_sha);
         let ordered_prs: Vec<u64> = plan.ordered_slices.iter().map(|s| s.pr_number).collect();
@@ -269,7 +282,7 @@ mod tests {
             make_slice(12, sha12, 3),
         ];
         let git = SystemGitMergeTree::default();
-        let plan = plan_train(dir.path(), &base_sha, &candidates, &git).unwrap();
+        let plan = plan_train(dir.path(), &base_sha, &candidates, &git).unwrap().plan;
 
         assert_eq!(plan.pairwise_conflicts.len(), 1);
         assert_eq!(plan.pairwise_conflicts[0].pr_a, 10);
@@ -314,7 +327,7 @@ mod tests {
             make_slice(22, "not-a-sha".into(), 2),
         ];
         let git = SystemGitMergeTree::default();
-        let plan = plan_train(dir.path(), &new_base, &candidates, &git).unwrap();
+        let plan = plan_train(dir.path(), &new_base, &candidates, &git).unwrap().plan;
 
         let ordered_prs: Vec<u64> = plan.ordered_slices.iter().map(|s| s.pr_number).collect();
         assert_eq!(ordered_prs, vec![21]);
@@ -353,7 +366,7 @@ mod tests {
 
         let candidates = vec![make_slice(30, pr_s, 0), make_slice(31, pr_a, 1)];
         let git = SystemGitMergeTree::default();
-        let plan = plan_train(dir.path(), &new_base, &candidates, &git).unwrap();
+        let plan = plan_train(dir.path(), &new_base, &candidates, &git).unwrap().plan;
 
         assert!(plan.pairwise_conflicts.is_empty());
         assert!(plan.dropped.is_empty());
@@ -384,7 +397,7 @@ mod tests {
 
         let candidates = vec![make_slice(40, pr_a, 0), make_slice(41, pr_c, 1)];
         let git = SystemGitMergeTree::default();
-        let plan = plan_train(dir.path(), &base_sha, &candidates, &git).unwrap();
+        let plan = plan_train(dir.path(), &base_sha, &candidates, &git).unwrap().plan;
 
         assert!(plan.pairwise_conflicts.is_empty());
         assert!(plan.dropped.is_empty());

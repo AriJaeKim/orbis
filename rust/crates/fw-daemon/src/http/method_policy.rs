@@ -233,7 +233,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Deliveries(route) => route.accepts(method),
         Resource::PrWatchSettings => method == "PUT",
         Resource::XWatch => matches!(method, "GET" | "HEAD" | "PATCH"),
-        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => {
+        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_)
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild => {
             method == "POST"
         }
         Resource::PrUnwatch(_) | Resource::PrUnlink(_) => method == "DELETE",

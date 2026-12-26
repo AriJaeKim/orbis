@@ -226,7 +226,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Deliveries(route) => route.allow(),
         Resource::PrWatchSettings => "PUT",
         Resource::XWatch => "GET, HEAD, PATCH",
-        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => "POST",
+        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_)
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild => "POST",
         Resource::PrUnwatch(_) | Resource::PrUnlink(_) => "DELETE",
     }
 }

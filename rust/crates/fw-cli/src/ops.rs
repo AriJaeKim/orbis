@@ -15,6 +15,9 @@ use crate::{
 
 const T3_THREADS_BASE: &str = "/v1/integrations/t3/threads";
 const MAX_BODY: usize = 256 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// A full train runs hundreds of short Git probes.
+const MERGE_TRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 const HELP: &str = "\
 Usage:
@@ -48,6 +51,8 @@ Actions:
   peer-pin             POST /v1/peers/identity/pin (--body JSON)
   peer-rotate          POST /v1/peers/identity/rotate (--body JSON)
   peer-revoke          POST /v1/peers/identity/revoke (--body JSON)
+  merge-train-plan     POST /v1/merge-train/plan (--body JSON)
+  merge-train-build    POST /v1/merge-train/build (--body JSON; builds a check commit, never merges)
 
 Options:
   --id ID              Resource identifier (thread or numeric trace ID, as listed above)
@@ -56,14 +61,16 @@ Options:
   --endpoint URL       Loopback daemon URL override
   --json               Emit pretty-printed JSON";
 
-/// Signed peer setup. A refused change prints the daemon's reason code.
-fn peer_route(action: &str) -> Option<(&'static str, &'static str)> {
+/// Actions whose refusal prints the daemon's reason code.
+fn coded_route(action: &str) -> Option<(&'static str, &'static str)> {
     Some(match action {
         "peer-identity" => ("GET", "/v1/peers/identity"),
         "peer-host" => ("POST", "/v1/peers/identity/host"),
         "peer-pin" => ("POST", "/v1/peers/identity/pin"),
         "peer-rotate" => ("POST", "/v1/peers/identity/rotate"),
         "peer-revoke" => ("POST", "/v1/peers/identity/revoke"),
+        "merge-train-plan" => ("POST", "/v1/merge-train/plan"),
+        "merge-train-build" => ("POST", "/v1/merge-train/build"),
         _ => return None,
     })
 }
@@ -179,19 +186,19 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         | "local-llm-start"
         | "local-llm-stop"
         | "local-llm-config" => None,
-        other if peer_route(other).is_some() => None,
+        other if coded_route(other).is_some() => None,
         _ => return invalid_args(&format!("unknown ops action '{action}'"), as_json),
     };
 
     let dir = skill_dir.map(PathBuf::from).unwrap_or_else(default_skill_dir);
-    let timeout = Duration::from_secs(15);
+    let timeout = if action.starts_with("merge-train-") { MERGE_TRAIN_TIMEOUT } else { REQUEST_TIMEOUT };
 
     let (port, token) = match credentials(&dir, port_override) {
         Ok(creds) => creds,
         Err(err) => return err.output(as_json),
     };
 
-    if let Some((method, route)) = peer_route(action) {
+    if let Some((method, route)) = coded_route(action) {
         return match exchange(port, &token, method, route, &body, timeout, true) {
             Ok((200, value)) => ok_out(render(&value)),
             Ok((status, value)) => crate::backlog::refusal(status, value, as_json),
@@ -268,6 +275,8 @@ mod tests {
         assert!(help.stdout.contains("cutover-readiness"));
         assert!(help.stdout.contains("--id TRACE_ID"));
         assert!(!help.stdout.contains("--id RUN_ID"));
+        assert!(help.stdout.contains("POST /v1/merge-train/plan"));
+        assert!(help.stdout.contains("POST /v1/merge-train/build"));
 
         let missing = run(&[]);
         assert_eq!(missing.exit_code, crate::EXIT_INVALID_ARGS);
@@ -294,10 +303,13 @@ mod tests {
     }
 
     #[test]
-    fn peer_actions_send_their_route_and_keep_the_refusal_reason() {
+    fn coded_actions_send_their_route_and_keep_the_refusal_reason() {
         use std::io::{Read, Write};
-        for action in ["peer-identity", "peer-host", "peer-pin", "peer-rotate", "peer-revoke"] {
-            let (method, route) = peer_route(action).expect("peer action");
+        for action in [
+            "peer-identity", "peer-host", "peer-pin", "peer-rotate", "peer-revoke",
+            "merge-train-plan", "merge-train-build",
+        ] {
+            let (method, route) = coded_route(action).expect("coded action");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let port = listener.local_addr().expect("address").port();
             let dir = std::env::temp_dir().join(format!("fw-cli-{action}-{}", std::process::id()));

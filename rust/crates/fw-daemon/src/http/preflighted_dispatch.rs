@@ -438,6 +438,14 @@ pub(super) fn respond_preflighted(
     if matches!(res, Resource::Reviews | Resource::Review(_)) {
         return respond_review(res, head, worktrees, token, web_host.is_some_and(WebHostConfig::has_web_ui), now);
     }
+    let train_route = match res {
+        Resource::MergeTrainPlan => Some(TrainRoute::Plan),
+        Resource::MergeTrainBuild => Some(TrainRoute::Build),
+        _ => None,
+    };
+    if let Some(route) = train_route {
+        return crate::merge_train::routes::respond(route, head, sessions, worktrees, map_worktree_error);
+    }
     if let Resource::ModelDrift(route) = res {
         let drift = provider_eval.map(ProviderEvalStore::drift);
         return crate::model_drift::routes::respond(route, head, drift, now);

@@ -1,0 +1,112 @@
+//! Which paths a generator can rebuild, and the single batch of commands that rebuilds them.
+//! Both come from the compiled `tools/conflict_policy.json`.
+#![forbid(unsafe_code)]
+
+use crate::backlog::file_scope::{ConflictPolicy, PathClass, glob_matches, normalize_match_path};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+/// One generator to run once over the finished rollup tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegenerationStep {
+    pub command: String,
+    /// Generated paths this command rebuilds. The rollup tree holds stale text for them.
+    pub paths: Vec<String>,
+}
+
+/// The generated pattern covering `path` and its command. `None` for hand-written files and
+/// for generated files no command rebuilds, whose conflicts stay real.
+fn rebuildable(path: &str) -> Option<(&'static str, &'static str)> {
+    let policy = ConflictPolicy::trusted_policy();
+    if policy.classify(path) != PathClass::GeneratedArtifact {
+        return None;
+    }
+    let normalized = normalize_match_path(path)?;
+    let pattern =
+        policy.generated_artifacts.iter().find(|pattern| glob_matches(pattern, &normalized))?;
+    Some((pattern, policy.regenerators.get(pattern)?))
+}
+
+/// Whether a conflict in `path` can be settled by running its generator.
+pub(super) fn is_generated(path: &str) -> bool {
+    rebuildable(path).is_some()
+}
+
+/// Group conflicted generated paths into one pass, each command listed once in policy order.
+pub(super) fn regeneration_steps(paths: &BTreeSet<String>) -> Vec<RegenerationStep> {
+    let mut steps: Vec<RegenerationStep> = Vec::new();
+    for artifact in &ConflictPolicy::trusted_policy().generated_artifacts {
+        for path in paths {
+            let Some((_, command)) = rebuildable(path).filter(|(pattern, _)| pattern == artifact)
+            else {
+                continue;
+            };
+            match steps.iter_mut().find(|step| step.command == command) {
+                Some(step) => step.paths.push(path.clone()),
+                None => steps.push(RegenerationStep {
+                    command: command.to_owned(),
+                    paths: vec![path.clone()],
+                }),
+            }
+        }
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rebuildable_policy_paths_count_as_generated() {
+        for path in [
+            "docs/ARCHITECTURE_MAP.md",
+            "docs/FEATURE_CATALOG.md",
+            "docs/openapi.v1.json",
+            "web/assets/generated/v1-routes.js",
+        ] {
+            assert!(is_generated(path), "{path}");
+        }
+        for path in [
+            "docs/README.md",
+            "docs/ARCHITECTURE_MAP.md.bak",
+            "web/assets/generated2/x.js",
+            "rust/Cargo.lock",
+            // `git` quotes unusual names. A quoted name is never trusted as generated.
+            "\"docs/ARCHITECTURE_MAP.md\"",
+            "",
+        ] {
+            assert!(!is_generated(path), "{path}");
+        }
+        // Every shipped generated pattern has a command, so none silently stays a conflict.
+        for pattern in &ConflictPolicy::trusted_policy().generated_artifacts {
+            assert!(is_generated(&pattern.replace("/**", "/sample.ts")), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn regeneration_runs_each_command_once_in_policy_order() {
+        let paths = [
+            "web/assets/generated/v1-routes.js",
+            "docs/openapi.v1.json",
+            "desktop/src/generated/v1-client.ts",
+            "docs/ARCHITECTURE_MAP.md",
+            "src/not_generated.rs",
+        ]
+        .map(str::to_owned)
+        .into();
+        let steps = regeneration_steps(&paths);
+        let listed: Vec<Vec<&str>> =
+            steps.iter().map(|s| s.paths.iter().map(String::as_str).collect()).collect();
+        assert_eq!(
+            listed,
+            vec![
+                vec!["docs/ARCHITECTURE_MAP.md"],
+                vec!["docs/openapi.v1.json"],
+                vec!["desktop/src/generated/v1-client.ts", "web/assets/generated/v1-routes.js"],
+            ]
+        );
+        assert!(steps[0].command.contains("generate_architecture_map.py"));
+        assert!(steps[2].command.contains("generate_v1_clients.py"));
+    }
+}

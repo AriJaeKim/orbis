@@ -236,6 +236,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("DELETE", "/v1/prs/links/{id}", Operator, "Remove a thread pull request link", true),
     route("GET", "/v1/prs/{id}/ci-logs", Operator, "Read failed check logs", true),
     route("POST", "/v1/prs/{id}/ci-rerun", Operator, "Rerun failed jobs", true),
+    route("POST", "/v1/merge-train/plan", Operator, "Plan a conflict-free merge train", true),
+    route("POST", "/v1/merge-train/build", Operator, "Build and check a merge train without merging it", true),
     route("GET", "/v1/license", Ui, "Read daemon license status", true),
     route("POST", "/v1/license/import", Operator, "Import a signed license file", true),
     route("GET", "/v1/updater/status", Ui, "Read updater status", true),
