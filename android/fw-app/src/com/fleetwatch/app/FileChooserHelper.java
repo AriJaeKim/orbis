@@ -57,8 +57,8 @@ final class FileChooserHelper {
             try {
                 activity.startActivityForResult(photoPicker, requestCode);
                 return true;
-            } catch (ActivityNotFoundException ignored) {
-                // Fall back to system gallery picker on older Android builds without Photo Picker.
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+                // The Photo Picker may be missing or blocked by profile policy.
             }
 
             Intent galleryPicker = new Intent(
@@ -71,7 +71,7 @@ final class FileChooserHelper {
             try {
                 activity.startActivityForResult(galleryPicker, requestCode);
                 return true;
-            } catch (ActivityNotFoundException ignored) {
+            } catch (ActivityNotFoundException | SecurityException ignored) {
                 // Fall back to ACTION_OPEN_DOCUMENT below.
             }
         }
@@ -80,7 +80,7 @@ final class FileChooserHelper {
         try {
             activity.startActivityForResult(docIntent, requestCode);
             return true;
-        } catch (ActivityNotFoundException ignored) {
+        } catch (ActivityNotFoundException | SecurityException ignored) {
             return false;
         }
     }

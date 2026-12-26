@@ -190,6 +190,22 @@ class FwAndroidVerifierTests(unittest.TestCase):
         subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.MessageBubblesTest"],
                        check=True, timeout=30, creationflags=NO_WINDOW)
 
+    def test_file_chooser_denial(self) -> None:
+        # Compile the actual WebChromeClient override and helper against small JVM-only Android doubles.
+        main = VERIFIER.with_name("MainActivity.java").read_text(encoding="utf-8")
+        method = re.search(r"(?ms)^([ \t]*)public boolean onShowFileChooser\(.*?^\1}", main)
+        self.assertIsNotNone(method)
+        helper = VERIFIER.with_name("FileChooserHelper.java").read_text(encoding="utf-8")
+        fixture = CLI.with_name("FileChooserTest.java").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="fw-picker-") as tmp:
+            source = Path(tmp) / "FileChooserTest.java"
+            source.write_text(fixture.replace("// WEBVIEW_OVERRIDE", "@Override\n" + method.group())
+                              + helper[helper.index("final class FileChooserHelper"):], encoding="utf-8")
+            for command in ([JDK[0], "--release", "11", "-encoding", "UTF-8", "-d", tmp, str(source)],
+                            [self.java, "-cp", tmp, "FileChooserTest"]):
+                run = subprocess.run(command, capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_connection_and_update_rules(self) -> None:
         for runner in ("ConnectionStateDeciderTest", "ApkUpdateVerifierTest"):
             subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app." + runner],

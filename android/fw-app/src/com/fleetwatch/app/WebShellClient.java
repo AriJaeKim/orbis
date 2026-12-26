@@ -1,6 +1,6 @@
 package com.fleetwatch.app;
 
-import android.content.Context;
+import android.app.Activity;
 import android.content.res.AssetManager;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
@@ -14,8 +14,8 @@ final class WebShellClient {
 
     private final WebShell shell;
 
-    WebShellClient(Context context) {
-        AssetManager assets = context.getApplicationContext().getAssets();
+    WebShellClient(Activity owner) {
+        AssetManager assets = owner.getApplicationContext().getAssets();
         shell = new WebShell(name -> assets.open(ASSET_ROOT + name), new WebShell.Cookies() {
             @Override
             public String get(String url) {
@@ -27,6 +27,7 @@ final class WebShellClient {
                 CookieManager.getInstance().setCookie(url, cookie);
             }
         }, WebShell::http, WebShell.SYNC_TIMEOUT_MS);
+        WebViewLifecycle.bind(owner, shell);
     }
 
     /** Null means WebView must use the network. */

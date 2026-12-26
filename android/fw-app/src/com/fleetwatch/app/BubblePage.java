@@ -1,6 +1,7 @@
 package com.fleetwatch.app;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 
 /** The hosted navigation orb uses tab IDs. The bundled web UI labels its mobile buttons. */
 enum BubblePage {
@@ -35,6 +36,15 @@ enum BubblePage {
     static String entryUrl(String server) {
         if (!ApkUpdateVerifier.isValidServerUrl(server)) return null;
         return URI.create(server.trim()).resolve("/").toString();
+    }
+
+    /** Keep shortcut IDs stable, but bind the launch intent to the server that issued it. */
+    String intentIdentifier(String entry) {
+        return id + "_" + ApkUpdateVerifier.sha256Hex(entry.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static boolean isCurrent(String server, String saved, String threadId, boolean pages, boolean messages) {
+        return server.equals(saved) && (threadId == null ? pages : messages);
     }
 
     static boolean isDocument(String server, String candidate) {

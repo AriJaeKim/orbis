@@ -19,7 +19,12 @@ public final class MessageBubblesTest {
         expect(!BubbleMessage.validTarget(BubblePage.CHATS, ENTRY, THREAD, null));
         expect(!BubbleMessage.validTarget(BubblePage.CHATS, ENTRY, null, key));
         expect(!BubbleMessage.validTarget(BubblePage.CHATS, "https://other.example/", THREAD, key));
-        expect(BubbleMessage.validTarget(BubblePage.PROJECT, ENTRY, null, "fleet_watch_page_project"));
+        String page = BubblePage.PROJECT.intentIdentifier(ENTRY);
+        expect(BubbleMessage.validTarget(BubblePage.PROJECT, ENTRY, null, page));
+        expect(!BubbleMessage.validTarget(BubblePage.PROJECT, "https://other.example/", null, page));
+        expect(!BubbleMessage.validTarget(BubblePage.CHATS, ENTRY, null, page));
+        expect(!BubbleMessage.validTarget(BubblePage.PROJECT, ENTRY, null, null));
+        expect(!BubbleMessage.validTarget(BubblePage.PROJECT, ENTRY, null, "fleet_watch_page_project"));
         expect(!BubbleMessage.validTarget(BubblePage.CHATS, ENTRY, "other", key));
         for (String id : new String[]{"", "../other", "a b", "t\\n", "x');alert(1)", longId + "xx"}) {
             expect(BubbleMessage.parse(PAYLOAD.replace(THREAD, id)) == null);
