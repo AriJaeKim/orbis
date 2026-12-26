@@ -283,7 +283,7 @@ mod tests {
         let canonical = dir.path().canonicalize().unwrap();
         assert!(verify_local_path(&canonical, false).is_err());
         verify_local_path(&canonical, true).unwrap();
-        for raw in [r"\\server\share\a", r"UNC\server\share\a", r"\\.\C:\a"] {
+        for raw in [r"\\server\share\a", r"\\?\UNC\server\share\a", r"\\.\C:\a"] {
             assert!(verify_local_path(Path::new(raw), true).is_err());
         }
     }

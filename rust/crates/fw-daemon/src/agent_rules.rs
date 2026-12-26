@@ -43,7 +43,7 @@ fn read_local(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     // canonicalizing here could bless a junction swapped in after policy checks.
     #[cfg(windows)]
     let verbatim = {
-        let mut name = std::ffi::OsString::from(r"");
+        let mut name = std::ffi::OsString::from(r"\\?\");
         name.push(std::path::absolute(path)?);
         name
     };

@@ -76,9 +76,9 @@ fn verify_refuses_network_device_and_redirected_paths() {
     let fixture = crate::storage::tests::RedirectFixture::new("core-redirect");
     for endpoint in [
         r"\\host\share\core.exe",
-        r"UNC\host\share\core.exe",
+        r"\\?\UNC\host\share\core.exe",
         r"\\.\pipe\core",
-        r"GLOBALROOT\Device\core",
+        r"\\?\GLOBALROOT\Device\core",
         "//host/share/core",
         "unix:////host/share/socket",
         fixture.link.to_str().unwrap(),

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::path::{Component, Path};
 #[cfg(feature = "inference")]
 use std::{

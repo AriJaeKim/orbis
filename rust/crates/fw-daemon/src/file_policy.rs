@@ -37,7 +37,7 @@ fn absolute(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let raw = if cfg!(windows) {
-        raw.strip_prefix(r"").unwrap_or(raw)
+        raw.strip_prefix(r"\\?\").unwrap_or(raw)
     } else {
         raw
     };

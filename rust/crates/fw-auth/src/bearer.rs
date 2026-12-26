@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::browser as auth;
 use aws_lc_rs::{constant_time::verify_slices_are_equal, hmac};
 use ed25519_dalek::{SIGNATURE_LENGTH, Signature, Signer, SigningKey};

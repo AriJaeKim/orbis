@@ -52,8 +52,8 @@ fn scheduled_task_is_user_scoped_headless_and_has_no_runtime_limit() {
 #[test]
 fn scheduled_task_doubles_trailing_backslashes_validates_sid_and_uses_force() {
     let root_xml = task_xml(
-        Path::new(r"C:\Fleet Watch\fw-daemon.exe"),
-        Path::new(r"C:\"),
+        Path::new(r"\\?\C:\Fleet Watch\fw-daemon.exe"),
+        Path::new(r"\\?\C:\"),
         "S-1-5-18",
         false,
     )
@@ -71,8 +71,8 @@ fn scheduled_task_doubles_trailing_backslashes_validates_sid_and_uses_force() {
     assert!(double_bs_xml.contains(r#"--state-dir "C:\Fleet &amp; Watch\data\\\\""#));
 
     let unc_xml = task_xml(
-        Path::new(r"UNC\srv\share\fw-daemon.exe"),
-        Path::new(r"UNC\srv\share\"),
+        Path::new(r"\\?\UNC\srv\share\fw-daemon.exe"),
+        Path::new(r"\\?\UNC\srv\share\"),
         "S-1-5-21-1",
         false,
     )

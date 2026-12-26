@@ -221,7 +221,7 @@ fn verify_endpoint(body: &[u8]) -> Response {
         return error(400, "digest_needs_binary");
     }
     if raw.starts_with("//")
-        || (raw.starts_with(r"\\") && !raw.starts_with(r""))
+        || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
         || raw.ends_with(['/', '\\'])
     {
         return bad();

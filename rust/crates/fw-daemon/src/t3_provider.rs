@@ -22,7 +22,7 @@ pub(crate) fn open_source(path: &Path) -> io::Result<fs::File> {
     storage::verify_file_no_reparse(path)?;
     #[cfg(windows)]
     let verbatim = {
-        let mut prefix = std::ffi::OsString::from(r"");
+        let mut prefix = std::ffi::OsString::from(r"\\?\");
         prefix.push(path.components().collect::<PathBuf>());
         PathBuf::from(prefix)
     };

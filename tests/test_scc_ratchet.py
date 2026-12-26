@@ -53,6 +53,24 @@ class Ratchet(unittest.TestCase):
         graph = self.graph("mod a {pub use crate::{b::{c as x, d}, c as y};} mod b {} mod c {}")
         self.assertEqual(set(graph.edges), {("a", "b"), ("a", "c")})
 
+    def test_crate_aliases_and_root_reexports(self):
+        graph = self.graph('''
+            mod a { use crate as root; use root::{next, call}; }
+            mod b { fn run() { alias::a::go(); } use crate::{self as alias}; }
+            mod c { #[cfg(test)] use crate as root; use root::a; }
+            pub use crate::b::{self as other, run as call};
+            pub use self::other as next;
+        ''')
+        self.assertEqual(set(graph.edges), {("a", "b"), ("b", "a")})
+
+    def test_alias_ring_cannot_bypass_budget(self):
+        lib = "".join(
+            f"mod m{i} {{use crate as root; use root::next{i};}}"
+            f"pub use crate::m{(i+1)%89} as next{i};" for i in range(89)
+        )
+        self.assertEqual(report(self.graph(lib))["largest"], 89)
+        self.check(lib, 1)
+
     def test_path_and_include(self):
         lib = 'mod a; mod b {} mod c {}'
         files = {"a.rs": '#[path="nested/part.rs"] mod child;',

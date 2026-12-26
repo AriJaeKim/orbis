@@ -44,13 +44,13 @@ fn canonical_drive_must_also_be_local() {
     };
     for target in [
         r"Z:\model.onnx",
-        r"Z:\model.onnx",
-        r"UNC\host\share\model.onnx",
+        r"\\?\Z:\model.onnx",
+        r"\\?\UNC\host\share\model.onnx",
     ] {
         assert!(windows_local_file(path, resolve, |_| Some(target.into())).is_none());
     }
     assert_eq!(
-        windows_local_file(path, resolve, |_| Some(r"C:\models\model.onnx".into())),
+        windows_local_file(path, resolve, |_| Some(r"\\?\C:\models\model.onnx".into())),
         Some(path)
     );
 }
@@ -73,9 +73,9 @@ fn rejects_network_and_device_paths_before_io() {
         for prefix in [
             r"\\server\share\",
             "//server/share/",
-            r"UNC\server\share\",
+            r"\\?\UNC\server\share\",
             r"\\.\C:\",
-            r"C:\",
+            r"\\?\C:\",
             r"/\server\share\",
             r"\/server/share/",
         ] {

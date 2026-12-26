@@ -32,7 +32,7 @@ pub fn create_dir_redirect(link: &Path, target: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let status = std::process::Command::new("cmd")
+        let status = crate::child_env::command("cmd", crate::child_env::Child::Tool)
             .creation_flags(0x08000000)
             .args(["/C", "mklink", "/J"])
             .arg(link)

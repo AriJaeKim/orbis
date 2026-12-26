@@ -29,7 +29,7 @@ mod config_hub;
 mod providers;
 mod routes;
 mod safety_guardrails;
-mod sharing;
+mod sharing_patch;
 mod state;
 mod store;
 #[cfg(test)]
@@ -48,7 +48,7 @@ pub use providers::{
 };
 pub(crate) use routes::{map_toggle_error, pace_models, respond_toggles};
 pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
-pub use sharing::{
+pub use sharing_patch::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
     PeerSharingOverridesPatch, LOCAL_MAIN,
 };
@@ -191,12 +191,5 @@ fn normalize_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
-pub(crate) fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Some(Option::<T>::deserialize(deserializer)?))
-}
-
+pub(crate) use crate::ports::sharing::deserialize_double_option;
 use crate::ports::sharing::default_true;

@@ -201,7 +201,7 @@ fn trust_keys(dir: &Path) -> Vec<String> {
     let fold = |path: &Path| {
         let text = path.to_string_lossy();
         if cfg!(windows) {
-            let text = text.strip_prefix(r"").unwrap_or(&text);
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
             text.replace('/', "\\").to_ascii_lowercase()
         } else {
             text.into_owned()
@@ -220,7 +220,7 @@ fn saved_trust(user: &DocumentMut, dir: &Path) -> Option<bool> {
     let projects = user.get("projects")?.as_table_like()?;
     trust_keys(dir).iter().find_map(|wanted| {
         projects.iter().find_map(|(key, project)| {
-            // Codex does not match a saved key that starts with ``.
+            // Codex does not match a saved key that starts with `\\?\`.
             let matches = if cfg!(windows) {
                 key.to_ascii_lowercase() == *wanted
             } else {

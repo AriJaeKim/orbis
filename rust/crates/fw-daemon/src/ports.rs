@@ -18,6 +18,8 @@ pub(crate) mod review;
 pub(crate) mod review_diff;
 pub(crate) mod schedules;
 pub(crate) mod scorecard;
+// Keep the persisted wire types at their audited source location.
+#[path = "toggles/sharing.rs"]
 pub(crate) mod sharing;
 pub(crate) mod shutdown;
 pub(crate) mod stream;

@@ -311,130 +311,130 @@ include!("gemini/command.rs");
 mod tests {
     include!("gemini/tests.rs");
 
-#[cfg(any(unix, windows))]
-#[test]
-fn command_output_rejects_oversized_stalling_cli_promptly() {
-    use std::io::{self, Write};
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn command_output_rejects_oversized_stalling_cli_promptly() {
+        use std::io::{self, Write};
 
-    const MODE_ENV: &str = "FW_TEST_GEMINI_OUTPUT_MODE";
-    if let Ok(mode) = env::var(MODE_ENV) {
-        if mode == "stdout" {
-            io::stdout().write_all(&[b'x'; 2048]).unwrap();
-        } else if mode == "stderr" {
-            io::stderr().write_all(&[b'x'; 2048]).unwrap();
-        } else {
-            io::stdout().write_all(&[b'x'; 768]).unwrap();
-            io::stderr().write_all(&[b'x'; 768]).unwrap();
-        }
-        io::stdout().flush().unwrap();
-        io::stderr().flush().unwrap();
-        thread::sleep(Duration::from_secs(12));
-        return;
-    }
-
-    for (mode, merge_stderr) in [
-        ("stdout", false),
-        ("stderr", true),
-        ("combined", true),
-        ("stderr", false),
-        ("combined", false),
-    ] {
-        let mut command = Command::new(env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "gemini::tests::command_output_rejects_oversized_stalling_cli_promptly",
-                "--nocapture",
-            ])
-            .env(MODE_ENV, mode);
-        let start = Instant::now();
-        let result = command_output(
-            command,
-            Duration::from_secs(6),
-            merge_stderr,
-            1024,
-            &StderrTail::default(),
-        );
-        assert_eq!(
-            result,
-            Err("cli_output_overflow"),
-            "{mode}, merge_stderr={merge_stderr}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(3),
-            "{mode}, merge_stderr={merge_stderr}"
-        );
-    }
-}
-
-#[cfg(any(unix, windows))]
-#[test]
-fn command_output_timeout_reaps_the_process_tree() {
-    use std::fs::TryLockError;
-
-    const DIR_ENV: &str = "FW_TEST_GEMINI_PROCESS_TREE_DIR";
-    const GRANDCHILD_ENV: &str = "FW_TEST_GEMINI_GRANDCHILD";
-    let test_command = || {
-        let mut cmd = Command::new(env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "gemini::tests::command_output_timeout_reaps_the_process_tree",
-        ]);
-        cmd
-    };
-    if let Some(dir) = env::var_os(DIR_ENV).map(PathBuf::from) {
-        if env::var_os(GRANDCHILD_ENV).is_some() {
-            let lock = fs::File::options()
-                .read(true)
-                .write(true)
-                .open(dir.join("lock"))
-                .unwrap();
-            lock.lock().unwrap();
-            fs::write(dir.join("ready"), []).unwrap();
+        const MODE_ENV: &str = "FW_TEST_GEMINI_OUTPUT_MODE";
+        if let Ok(mode) = env::var(MODE_ENV) {
+            if mode == "stdout" {
+                io::stdout().write_all(&[b'x'; 2048]).unwrap();
+            } else if mode == "stderr" {
+                io::stderr().write_all(&[b'x'; 2048]).unwrap();
+            } else {
+                io::stdout().write_all(&[b'x'; 768]).unwrap();
+                io::stderr().write_all(&[b'x'; 768]).unwrap();
+            }
+            io::stdout().flush().unwrap();
+            io::stderr().flush().unwrap();
             thread::sleep(Duration::from_secs(12));
             return;
         }
-        let mut child = test_command().env(GRANDCHILD_ENV, "1").spawn().unwrap();
-        let _ = child.wait();
-        return;
-    }
 
-    let dir = temp_root("fw-gemini-tree");
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(dir.join("lock"))
-        .unwrap();
-    let mut command = test_command();
-    command.env(DIR_ENV, &dir);
-    let result = command_output(
-        command,
-        Duration::from_secs(3),
-        false,
-        HELP_MAX_BYTES,
-        &StderrTail::default(),
-    );
-    assert!(
-        dir.join("ready").is_file(),
-        "grandchild did not acquire its lock"
-    );
-    assert_eq!(result, Err("cli_timeout"));
-
-    // The OS releases the lock when the grandchild exits, even if its PID is still a zombie.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => panic!("grandchild lock was not released after timeout: {err}"),
+        for (mode, merge_stderr) in [
+            ("stdout", false),
+            ("stderr", true),
+            ("combined", true),
+            ("stderr", false),
+            ("combined", false),
+        ] {
+            let mut command = Command::new(env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "gemini::tests::command_output_rejects_oversized_stalling_cli_promptly",
+                    "--nocapture",
+                ])
+                .env(MODE_ENV, mode);
+            let start = Instant::now();
+            let result = command_output(
+                command,
+                Duration::from_secs(6),
+                merge_stderr,
+                1024,
+                &StderrTail::default(),
+            );
+            assert_eq!(
+                result,
+                Err("cli_output_overflow"),
+                "{mode}, merge_stderr={merge_stderr}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "{mode}, merge_stderr={merge_stderr}"
+            );
         }
     }
-    drop(lock);
-    let _ = fs::remove_dir_all(&dir);
-}
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn command_output_timeout_reaps_the_process_tree() {
+        use std::fs::TryLockError;
+
+        const DIR_ENV: &str = "FW_TEST_GEMINI_PROCESS_TREE_DIR";
+        const GRANDCHILD_ENV: &str = "FW_TEST_GEMINI_GRANDCHILD";
+        let test_command = || {
+            let mut cmd = Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "gemini::tests::command_output_timeout_reaps_the_process_tree",
+            ]);
+            cmd
+        };
+        if let Some(dir) = env::var_os(DIR_ENV).map(PathBuf::from) {
+            if env::var_os(GRANDCHILD_ENV).is_some() {
+                let lock = fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(dir.join("lock"))
+                    .unwrap();
+                lock.lock().unwrap();
+                fs::write(dir.join("ready"), []).unwrap();
+                thread::sleep(Duration::from_secs(12));
+                return;
+            }
+            let mut child = test_command().env(GRANDCHILD_ENV, "1").spawn().unwrap();
+            let _ = child.wait();
+            return;
+        }
+
+        let dir = temp_root("fw-gemini-tree");
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join("lock"))
+            .unwrap();
+        let mut command = test_command();
+        command.env(DIR_ENV, &dir);
+        let result = command_output(
+            command,
+            Duration::from_secs(3),
+            false,
+            HELP_MAX_BYTES,
+            &StderrTail::default(),
+        );
+        assert!(
+            dir.join("ready").is_file(),
+            "grandchild did not acquire its lock"
+        );
+        assert_eq!(result, Err("cli_timeout"));
+
+        // The OS releases the lock when the grandchild exits, even if its PID is still a zombie.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("grandchild lock was not released after timeout: {err}"),
+            }
+        }
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

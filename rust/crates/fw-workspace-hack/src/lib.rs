@@ -1,5 +1,7 @@
 //! Cargo feature unification only. The generated manifest selects the shared
 //! features. Explicit imports keep these intentional dependencies visible.
+#![forbid(unsafe_code)]
+
 use chrono as _;
 use memchr as _;
 use num_traits as _;

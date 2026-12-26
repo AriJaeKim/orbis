@@ -1,5 +1,7 @@
 """Collect direct production dependencies between a Rust library's root modules."""
 
+from bisect import bisect_right
+from collections import defaultdict
 import hashlib
 import re
 from pathlib import Path
@@ -95,18 +97,35 @@ def after_item(ts, ends, i, limit):
     return i
 
 
-def roots(ts, ends, i):
-    """First component(s) after a root path, including grouped use trees."""
-    if ts[i] != "{":
-        yield ts[i]
-        return
-    end = ends[i]
-    i += 1
-    while i < end:
-        yield from roots(ts, ends, i)
-        while i < end and ts[i] != ",":
-            i = ends.get(i, i) + 1
+def use_paths(ts, ends, i, prefix=()):
+    """Expand a use tree into (path, local binding), including grouped self."""
+    while ts[i] not in ("{", "", ";", "}", ","):
+        word = ts[i]
+        if word != "self" or not prefix:
+            prefix = (*prefix, word)
+        if ts[i + 1] != "::":
+            yield prefix, ts[i + 2] if ts[i + 1] == "as" else prefix[-1]
+            return
+        i += 2
+    if ts[i] == "{":
+        end = ends[i]
         i += 1
+        while i < end:
+            yield from use_paths(ts, ends, i, prefix)
+            while i < end and ts[i] != ",":
+                i = ends.get(i, i) + 1
+            i += 1
+
+
+def resolve(parts, exports, vertices, seen=frozenset()):
+    """Follow crate-root re-exports, preserving alternatives under platform cfgs."""
+    if not parts or parts[0] in seen:
+        return
+    name, *tail = parts
+    if name in vertices:
+        yield name
+    for target in exports.get(name, ()):
+        yield from resolve((*target, *tail), exports, vertices, seen | {name})
 
 
 class Graph:
@@ -124,6 +143,9 @@ class Graph:
 def scan(root, read=None):
     """Resolve physical files separately from logical module nesting."""
     graph = Graph()
+    aliases = defaultdict(set)
+    exports = defaultdict(set)
+    references = {}
     if read is None:
         def read(file):
             return (root / file).read_text(encoding="utf-8") if (root / file).is_file() else None
@@ -140,6 +162,7 @@ def scan(root, read=None):
         tokens = list(lex(source))
         ts = [word for word, _ in tokens]
         ends = pairs(ts)
+        newlines = [m.start() for m in re.finditer("\\n", source)]
         ts.extend([""] * 5)
 
         def walk(i, end, path, base, physical):
@@ -189,18 +212,34 @@ def scan(root, read=None):
                     if ts[i + 4] != ")" or not ts[i + 3].startswith('"'):
                         raise ValueError(f"nonliteral include in {file}")
                     visit(file.parent / ts[i + 3][1:-1], path, base)
-                if path and word in ("crate", "super") and ts[i + 1] == "::":
+                if word == "use":
+                    for parts, binding in use_paths(ts, ends, i + 1):
+                        if binding in ("*", "_"):
+                            continue
+                        if parts == ("crate",):
+                            aliases[path].add(binding)
+                        if not path:
+                            if parts[0] in ("crate", "self"):
+                                parts = parts[1:]
+                            exports[binding].add(parts)
+                if word == "extern" and ts[i + 1:i + 4] == ["crate", "self", "as"]:
+                    aliases[path].add(ts[i + 4])
+                if path and ts[i + 1] == "::" and ts[i - 1] != "::":
                     j = i + 2
                     if word == "super":
                         while ts[j] == "super" and ts[j + 1] == "::":
                             j += 2
-                    if word == "crate" or (j - i) // 2 == len(path):
-                        for target in roots(ts, ends, j):
-                            if path[0] != target:
-                                edge = path[0], target
-                                if edge not in graph.edges:
-                                    line = source.count("\n", 0, tokens[i][1]) + 1
-                                    graph.edges[edge] = f"{file.as_posix()}:{line}"
+                        if (j - i) // 2 != len(path):
+                            i = j
+                            continue
+                    # Record unresolved names until every include and use is known.
+                    # Only the first component owns the dependency, unless that
+                    # component itself re-exports the root.
+                    for parts, _ in use_paths(ts, ends, j):
+                        key = path, word, parts
+                        if key not in references:
+                            line = bisect_right(newlines, tokens[i][1]) + 1
+                            references[key] = f"{file.as_posix()}:{line}"
                     i = j
                     continue
                 i += 1
@@ -208,5 +247,10 @@ def scan(root, read=None):
         walk(0, len(tokens), module, directory, file.parent)
 
     visit(Path("lib.rs"), (), Path())
-    graph.edges = {edge: loc for edge, loc in graph.edges.items() if edge[1] in graph.vertices}
+    for (path, word, parts), location in references.items():
+        if word not in ("crate", "super") and word not in aliases.get(path, ()):
+            continue
+        for target in resolve(parts, exports, graph.vertices):
+            if path[0] != target:
+                graph.edges.setdefault((path[0], target), location)
     return graph

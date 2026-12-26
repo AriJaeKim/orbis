@@ -1,11 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-/// Execution permission boundary for a delegated agent run.
-///
-/// Ordered strictly from least to most permissive:
-/// `ReadOnly < Supervised < AutoAcceptEdits < Auto < FullAccess`.
-/// Defaults to [`PermissionMode::Supervised`] (fail-closed, least privilege).
 #[derive(
     Debug,
     Clone,
@@ -29,6 +24,11 @@ pub enum PermissionMode {
     Auto,
     FullAccess,
 }
+/// Execution permission boundary for a delegated agent run.
+///
+/// Ordered strictly from least to most permissive:
+/// `ReadOnly < Supervised < AutoAcceptEdits < Auto < FullAccess`.
+/// Defaults to [`PermissionMode::Supervised`] (fail-closed, least privilege).
 impl PermissionMode {
     /// All permission modes ordered from least to most permissive.
     pub const ALL: [Self; 5] = [

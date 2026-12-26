@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::auth_store;
 #[derive(Clone, PartialEq, Eq)]
 pub enum Browser {

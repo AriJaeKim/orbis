@@ -152,10 +152,10 @@ fn task_xml(exe: &Path, dir: &Path, user_sid: &str, staging: bool) -> io::Result
         if s.chars().any(|c| c.is_control() || c == '"') {
             return Err(invalid("invalid task path"));
         }
-        Ok(if let Some(rest) = s.strip_prefix(r"UNC\") {
+        Ok(if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{rest}")
         } else {
-            s.strip_prefix(r"").unwrap_or(s).to_owned()
+            s.strip_prefix(r"\\?\").unwrap_or(s).to_owned()
         })
     }
     fn xml_escape(s: &str) -> String {
