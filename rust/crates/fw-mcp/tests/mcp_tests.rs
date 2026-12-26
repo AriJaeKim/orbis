@@ -925,6 +925,35 @@ fn test_team_gate_estop_holds_all_pools_until_clear() {
 }
 
 #[test]
+fn gate_checks_decimal_gap_and_rejects_explicit_empty_limits() {
+    let tmp = TempDir::new("decimal_gate");
+    let args = json!({"pool": "test-workers"});
+    let mut config = json!({"dispatch_gate": {"enabled": true, "step_down": false, "pools": {
+        "test-workers": {"agents": ["Worker"], "meters": ["openai/five_hour"]}
+    }}});
+    let run = |config: &Value, pct| {
+        tmp.write("config.json", &config.to_string());
+        let status = json!({"updated_at": FIXED_NOW, "meters": {"codex": {
+            "ok": true, "stale": false, "as_of": FIXED_NOW, "checked_at": FIXED_NOW,
+            "primary": {"window_min": 300, "pct": pct, "resets_at_epoch": FIXED_NOW + 17541.0}
+        }}});
+        tmp.write("daemon/status.json", &status.to_string());
+        fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap().payload
+    };
+    assert_eq!(run(&config, 2.55)["state"], "open");
+    let held = run(&config, 2.56);
+    assert_eq!(held["reason"], "over_pace");
+    assert_eq!(held["pools"][0]["gap_pts"], 0.1);
+    for limits in [Value::Null, json!({})] {
+        config["dispatch_gate"]["pools"]["test-workers"]["rate_limits"] = limits;
+        let invalid = run(&config, 2.55);
+        assert_eq!(invalid["state"], "hold");
+        assert_eq!(invalid["errors"], json!(["pool_rate_limits_invalid:test-workers"]));
+    }
+}
+
+#[test]
 fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
     let tmp = TempDir::new("team_gate");
     // claude weekly at 80% with 3 days left (elapsed ~57.1%) -> over_pace (+22.9) -> step_down

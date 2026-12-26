@@ -9,14 +9,14 @@ use std::path::Path;
 
 use caseless::default_case_fold_str;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
+use fw_core::pacing::quota::{
+    codex_five_hour, has_valid_plan_windows, quota_window, CodexFiveHour, WINDOWS,
+};
 use serde_json::{json, Map, Value};
 
 use crate::json_strict::{self, finite_f64};
 use crate::path_safety::{self, ReadErrorKind};
 use crate::status::{self, neutral_provider_display_name};
-
-const FIVE_HOUR_MIN: f64 = 300.0;
-const WEEK_MIN: f64 = 10_080.0;
 
 pub const PACE_SCHEMA_VERSION: u32 = 1;
 const MAX_BALANCE_BYTES: usize = 64 * 1024;
@@ -248,7 +248,13 @@ fn evaluate_candidate_row(
     let display = neutral_provider_display_name(provider);
     let burn_suffix = if burning { " | BURN" } else { "" };
 
-    let Some(cand) = candidate else {
+    let meters_arr = candidate
+        .and_then(|cand| cand.get("meters"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let Some(cand) = candidate.filter(|_| !meters_arr.is_empty()) else {
         let line = format!("{display}: unknown (no data){burn_suffix}");
         let row = json!({
             "provider": provider,
@@ -270,35 +276,6 @@ fn evaluate_candidate_row(
         });
         return (row, line, false);
     };
-
-    let meters_arr = cand
-        .get("meters")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    if meters_arr.is_empty() {
-        let line = format!("{display}: unknown (no data){burn_suffix}");
-        let row = json!({
-            "provider": provider,
-            "display_name": display,
-            "known": false,
-            "state": "unknown",
-            "level": "unknown",
-            "used_pct": Value::Null,
-            "upper_pct": Value::Null,
-            "even_pct": Value::Null,
-            "gap_pts": Value::Null,
-            "band_pts": Value::Null,
-            "reset_at": Value::Null,
-            "reset_in_s": Value::Null,
-            "age_s": Value::Null,
-            "burn_mode": burning,
-            "reason": "no_data",
-            "line": line,
-        });
-        return (row, line, false);
-    }
 
     // Compute observed age for provider-matching meters.
     let mut ages = Vec::new();
@@ -322,9 +299,13 @@ fn evaluate_candidate_row(
     };
 
     let scope_complete = cand.get("scope_complete").and_then(Value::as_bool) == Some(true);
-    let provider_match = cand.get("provider").and_then(Value::as_str) == Some(provider);
+    let plan_valid = if live {
+        cand.get("provider").and_then(Value::as_str) == Some(provider)
+    } else {
+        has_valid_plan_windows(cand, provider)
+    };
 
-    let (agg_level, evaluated) = if scope_complete && provider_match {
+    let (agg_level, evaluated) = if scope_complete && plan_valid {
         evaluate_pacing(meters_arr, now, max_age)
     } else {
         ("unknown", Vec::new())
@@ -413,7 +394,7 @@ fn evaluate_candidate_row(
             main = *w;
         }
     }
-    let (used, upper, mins, even, reset_at, reset_in) = main;
+    let (used, upper, _, even, reset_at, reset_in) = main;
     let reset_dt = match Utc.timestamp_opt(reset_at.trunc() as i64, 0).single() {
         Some(dt) => dt,
         None => {
@@ -461,16 +442,22 @@ fn evaluate_candidate_row(
         format!("{used_fmt}%")
     };
     let age_val = age_s.unwrap_or(0.0);
-    let label = if mins == FIVE_HOUR_MIN { "5h" } else { "wk" };
+    let weekly_only =
+        provider == "openai" && cand.get("five_hour_applicable") == Some(&Value::Bool(false));
+    let applicability = if weekly_only {
+        " | five_hour=not_applicable"
+    } else {
+        ""
+    };
     let line = format!(
-        "{display}: {label} {used_text} | even {}% | gap {:+.1} | {state}, band {} | reset {reset_text} ({}) | age {}{burn_suffix}",
+        "{display}: wk {used_text} | even {}% | gap {:+.1} | {state}, band {} | reset {reset_text} ({}) | age {}{applicability}{burn_suffix}",
         fmt_one_decimal_trimmed(even),
         gap,
         fmt_one_decimal_trimmed(threshold),
         fmt_span(reset_in),
         fmt_age_short(age_val),
     );
-    let row = json!({
+    let mut row = json!({
         "provider": provider,
         "display_name": display,
         "known": true,
@@ -488,6 +475,9 @@ fn evaluate_candidate_row(
         "reason": Value::Null,
         "line": line,
     });
+    if weekly_only {
+        row["five_hour_applicable"] = json!(false);
+    }
     (row, line, true)
 }
 
@@ -530,12 +520,17 @@ fn live_candidates(doc: &Map<String, Value>, now: f64) -> Vec<Value> {
         else {
             continue;
         };
+        let five_hour = (source == "codex").then(|| codex_five_hour(entry));
+        let weekly_only = five_hour == Some(CodexFiveHour::NotApplicable);
+        let expected = if weekly_only { &WINDOWS[1..] } else { &WINDOWS[..] };
         let mut readings = Vec::new();
-        for (slot, minutes) in [("five_hour", FIVE_HOUR_MIN), ("seven_day", WEEK_MIN)] {
+        for &(slot, minutes) in expected {
             let window = if source == "claude" {
-                entry.get(slot).and_then(Value::as_object)
+                let key = if slot == "weekly" { "seven_day" } else { slot };
+                entry.get(key).and_then(Value::as_object)
+                    .filter(|w| w.get("window_min").is_none_or(|v| finite_f64(v) == Some(minutes)))
             } else {
-                status::codex_window(entry, minutes)
+                quota_window(entry, minutes)
             };
             let Some(window) = window else { continue };
             let (Some(used), Some(reset)) = (
@@ -555,8 +550,15 @@ fn live_candidates(doc: &Map<String, Value>, now: f64) -> Vec<Value> {
             }));
         }
         if !readings.is_empty() {
-            candidates
-                .push(json!({"provider": provider, "scope_complete": true, "meters": readings}));
+            let complete = readings.len() == expected.len()
+                && five_hour != Some(CodexFiveHour::Conflicting);
+            let mut candidate = json!({
+                "provider": provider, "scope_complete": complete, "meters": readings
+            });
+            if weekly_only {
+                candidate["five_hour_applicable"] = json!(false);
+            }
+            candidates.push(candidate);
         }
     }
     candidates
@@ -694,6 +696,9 @@ pub fn run_pace(skill_dir: &Path, now_fixed: DateTime<FixedOffset>) -> PaceOutco
         text_output,
     }
 }
+
+#[cfg(test)]
+mod quota_tests;
 
 #[cfg(test)]
 mod tests {

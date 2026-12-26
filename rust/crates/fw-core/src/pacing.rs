@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod burn_plan;
+pub mod quota;
+pub mod team_gate;
 
 use caseless::Caseless;
 use serde::{Deserialize, Serialize};
@@ -230,7 +232,7 @@ pub fn pacing(
     }
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MeterPace {
     pub elapsed_pct: Option<f64>,
     pub gap_pts: Option<f64>,
@@ -244,15 +246,19 @@ pub(crate) fn round_decimal(x: f64, places: usize) -> f64 {
         .parse()
         .expect("formatted finite float")
 }
-/// Display pace is measured at observation time and expires at reset.
-pub fn meter_pace(
-    used: f64,
-    observed_at: f64,
-    reset_at: f64,
-    window_minutes: f64,
+pub const PACE_START_SLACK_S: f64 = 60.0;
+pub const PACE_UNDER_BY: f64 = 10.0;
+
+/// Unrounded progress at observation time. The reading expires at reset.
+pub fn elapsed_percent(
+    used: Option<f64>,
+    observed_at: Option<f64>,
+    reset_at: Option<f64>,
+    window_minutes: Option<f64>,
     now: f64,
-) -> MeterPace {
-    let length = window_minutes * 60.;
+) -> Option<f64> {
+    let (used, observed_at, reset_at) = (used?, observed_at?, reset_at?);
+    let length = window_minutes? * 60.;
     let opened = reset_at - length;
     if ![used, observed_at, reset_at, length, opened, now]
         .iter()
@@ -261,27 +267,52 @@ pub fn meter_pace(
         || length <= 0.
         || observed_at > now
         || reset_at <= now
-        || observed_at < opened - 60.
+        || observed_at < opened - PACE_START_SLACK_S
     {
+        return None;
+    }
+    Some((100. * (observed_at - opened) / length).clamp(0., 100.))
+}
+
+/// Both gate readers round elapsed first, then the difference from actual usage.
+pub fn projected_meter_pace(
+    used: Option<f64>,
+    observed_at: Option<f64>,
+    reset_at: Option<f64>,
+    window_minutes: Option<f64>,
+    now: f64,
+) -> MeterPace {
+    let raw = elapsed_percent(used, observed_at, reset_at, window_minutes, now);
+    let (Some(used), Some(raw)) = (used, raw) else {
         return MeterPace {
             elapsed_pct: None,
             gap_pts: None,
             level: "unknown",
         };
-    }
-    let elapsed = round_decimal((100. * (observed_at - opened) / length).clamp(0., 100.), 1);
+    };
+    let elapsed = round_decimal(raw, 1);
     let gap = round_decimal(used - elapsed, 1);
     MeterPace {
         elapsed_pct: Some(elapsed),
         gap_pts: Some(gap),
         level: if gap > 0. {
             "over"
-        } else if gap < -10. {
+        } else if gap < -PACE_UNDER_BY {
             "under"
         } else {
             "on"
         },
     }
+}
+
+pub fn meter_pace(
+    used: f64,
+    observed_at: f64,
+    reset_at: f64,
+    window_minutes: f64,
+    now: f64,
+) -> MeterPace {
+    projected_meter_pace(Some(used), Some(observed_at), Some(reset_at), Some(window_minutes), now)
 }
 #[derive(Debug, Serialize, PartialEq)]
 pub struct SpendGap {

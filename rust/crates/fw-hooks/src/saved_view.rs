@@ -6,12 +6,13 @@ use crate::core_compat::pacing::{
     epoch_observations, meter_pace, pacing, saved_view_time, MeterPace, MeterReading,
 };
 use crate::core_compat::storage::{abspath, snapshot_sources};
+use fw_core::pacing::quota::{codex_five_hour, quota_window, CodexFiveHour, NOT_APPLICABLE};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
-pub const WINDOWS: [(&str, f64); 2] = [("five_hour", 300.0), ("weekly", 10080.0)];
+pub use fw_core::pacing::quota::WINDOWS;
 pub const LABEL: &str = "local-scope";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,19 +153,10 @@ fn quota_rows(
 ) -> Vec<MeterReading> {
     let mut rows = Vec::with_capacity(WINDOWS.len());
     for (window, duration) in WINDOWS {
-        let mut candidates: Vec<&Map<String, Value>> = Vec::new();
-        for key in ["primary", "secondary"] {
-            if let Some(w) = ent.get(key).and_then(Value::as_object) {
-                if w.get("window_min").and_then(finite_number) == Some(duration) {
-                    candidates.push(w);
-                }
-            }
-        }
-        let raw = if candidates.len() == 1 {
-            Some(candidates[0])
-        } else {
-            None
-        };
+        let five_hour = (provider == "openai" && window == "five_hour")
+            .then(|| codex_five_hour(ent));
+        let conflicting = five_hour == Some(CodexFiveHour::Conflicting);
+        let raw = quota_window(ent, duration).filter(|_| !conflicting);
         let pct = raw
             .and_then(|r| r.get("pct"))
             .and_then(finite_number)
@@ -190,7 +182,7 @@ fn quota_rows(
 
         let expired = reset_passed_true || reset.is_some_and(|r| r <= now);
         let mut malformed = !reset_passed_valid || (reset_val_non_null && reset.is_none());
-        let observed = ent.get("as_of").and_then(saved_view_time);
+        let observed = ent.get("as_of").and_then(saved_view_time).filter(|_| !conflicting);
         if provider == "gemini" || provider == "antigravity_claude" {
             malformed = malformed
                 || reset.is_none()
@@ -210,7 +202,9 @@ fn quota_rows(
             } else {
                 "unknown".to_owned()
             },
-            freshness: if current && !expired && !malformed {
+            freshness: if current && five_hour == Some(CodexFiveHour::NotApplicable) {
+                NOT_APPLICABLE.to_owned()
+            } else if current && !expired && !malformed && !conflicting {
                 "fresh".to_owned()
             } else {
                 "unknown".to_owned()
@@ -381,13 +375,16 @@ pub fn view(
             let valid = reading.freshness == "fresh"
                 && reading.usage_state == "known"
                 && pct.is_some_and(|p| (0.0..=100.0).contains(&p));
-            let level = res.level;
+            let inapplicable = reading.freshness == NOT_APPLICABLE;
+            let level = if inapplicable { NOT_APPLICABLE.to_owned() } else { res.level };
             let seen = reading.observed_at.filter(|x| x.is_finite());
             rows.push(SavedWindowRow {
                 provider: reading.provider,
                 source: source.to_owned(),
                 window: reading.window,
-                freshness: if valid {
+                freshness: if inapplicable {
+                    NOT_APPLICABLE.to_owned()
+                } else if valid {
                     "fresh".to_owned()
                 } else {
                     "unknown".to_owned()
@@ -396,7 +393,9 @@ pub fn view(
                 reading_at: seen.filter(|&s| s >= 0.0 && s <= now),
                 usage_percent: if valid { pct } else { None },
                 reset_at: if valid { reading.reset_at } else { None },
-                pacing_reason: if level != "unknown" {
+                pacing_reason: if inapplicable {
+                    NOT_APPLICABLE.to_owned()
+                } else if level != "unknown" {
                     "available".to_owned()
                 } else {
                     "unknown".to_owned()
@@ -425,11 +424,7 @@ pub fn project_saved_windows(
     let mut windows: Vec<ProjectedWindow> = raw_rows
         .into_iter()
         .map(|row| {
-            let freshness = if row.freshness == "fresh" {
-                "fresh".to_owned()
-            } else {
-                "unknown".to_owned()
-            };
+            let freshness = row.freshness;
             let usage_percent = row
                 .usage_percent
                 .filter(|x| x.is_finite() && (0.0..=100.0).contains(x));
@@ -443,13 +438,16 @@ pub fn project_saved_windows(
                 .find(|(w, _)| *w == row.window.as_str())
                 .map(|(_, m)| *m);
             let fresh_row = freshness == "fresh";
-            let pace = meter_pace(
+            let mut pace = meter_pace(
                 if fresh_row { usage_percent } else { None },
                 observed_at,
                 reset_at,
                 win_minutes,
                 now,
             );
+            if freshness == NOT_APPLICABLE {
+                pace.level = NOT_APPLICABLE.to_owned();
+            }
             ProjectedWindow {
                 provider: row.provider,
                 window: row.window,
@@ -500,4 +498,68 @@ pub fn usage_status_windows(skill: &Path, now: f64) -> io::Result<Vec<ProjectedW
     let claude_map = snap.claude.as_ref().and_then(Value::as_object);
     let status_map = snap.status.as_ref().and_then(Value::as_object);
     Ok(project_saved_windows(claude_map, status_map, now))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::team_gate::meter_state;
+    use serde_json::json;
+
+    const NOW: f64 = 1_800_000_000.0;
+
+    fn codex(entry: Value) -> Vec<ProjectedWindow> {
+        let status = json!({"updated_at": NOW, "meters": {"codex": entry}});
+        project_saved_windows(None, status.as_object(), NOW)
+            .into_iter()
+            .filter(|w| w.provider == "openai")
+            .collect()
+    }
+
+    #[test]
+    fn gate_uses_decimal_pace_at_the_observation_time() {
+        for (pct, expected) in [(2.55, "open"), (2.56, "hold")] {
+            let rows = codex(json!({
+                "ok": true, "stale": false, "as_of": NOW, "checked_at": NOW,
+                "primary": {"window_min": 300, "pct": pct, "resets_at_epoch": NOW + 17541.0}
+            }));
+            assert_eq!(rows[0].pace.elapsed_pct, Some(2.5));
+            assert_eq!(meter_state(Some(&rows[0]), 99.0, false).state, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_current_weekly_only_codex_preserves_the_weekly_reading() {
+        let mut entry = json!({
+            "ok": true, "stale": false, "as_of": NOW, "checked_at": NOW,
+            "five_hour_applicable": false,
+            "primary": {"window_min": 10080, "pct": 37, "resets_at_epoch": NOW + 86400.0}
+        });
+        let rows = codex(entry.clone());
+        assert_eq!(rows[0].freshness, NOT_APPLICABLE);
+        assert_eq!(rows[0].pacing, NOT_APPLICABLE);
+        assert_eq!(rows[0].pace.level, NOT_APPLICABLE);
+        assert_eq!(rows[0].usage_percent, None);
+        assert_eq!(rows[0].pace.gap_pts, None);
+        assert_eq!(meter_state(Some(&rows[0]), 99.0, false).state, "hold");
+        assert_eq!(rows[1].usage_percent, Some(37.0));
+        assert_eq!(meter_state(Some(&rows[1]), 99.0, false).state, "open");
+
+        for (key, value) in [
+            ("stale", json!(true)),
+            ("plan_type", json!("plus")),
+            ("five_hour_applicable", json!("false")),
+            ("five_hour", json!({"pct": 1})),
+            ("secondary", json!({"window_min": 300, "pct": 1})),
+            ("advertised_min", json!([300, 10080])),
+        ] {
+            let mut bad = entry.clone();
+            bad[key] = value;
+            let rows = codex(bad);
+            assert_eq!(rows[0].freshness, "unknown", "{key}");
+            assert_eq!(rows[0].usage_percent, None);
+        }
+        entry.as_object_mut().unwrap().remove("five_hour_applicable");
+        assert_eq!(codex(entry)[0].pace.level, "unknown");
+    }
 }

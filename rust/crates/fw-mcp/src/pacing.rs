@@ -9,11 +9,12 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 pub const PROVIDERS: [&str; 4] = ["anthropic", "openai", "gemini", "antigravity_claude"];
-pub const WINDOWS: [(&str, f64); 2] = [("five_hour", 300.0), ("weekly", 10080.0)];
+pub use fw_core::pacing::quota::WINDOWS;
 pub const MIN_EPOCH_S: f64 = -62_135_596_800.0;
 pub const MAX_EPOCH_S: f64 = 253_402_300_799.0;
-pub const PACE_UNDER_BY: f64 = 10.0;
-pub const PACE_START_SLACK_S: f64 = 60.0;
+pub use fw_core::pacing::{
+    elapsed_percent, projected_meter_pace as meter_pace, MeterPace, PACE_START_SLACK_S, PACE_UNDER_BY,
+};
 pub const RESERVE_CEILING: f64 = 99.0;
 pub const SPEND_SHARE: f64 = 0.10;
 pub const SPEND_FLOOR_PP: f64 = 1.0;
@@ -88,77 +89,7 @@ pub fn parse_epoch(value: Option<&Value>) -> Option<f64> {
 }
 
 pub fn window_minutes(window: &str) -> Option<f64> {
-    match window {
-        "five_hour" => Some(300.0),
-        "weekly" => Some(10080.0),
-        _ => None,
-    }
-}
-
-/// Unrounded elapsed percentage at `observed_at` for a valid window reading, or `None`.
-pub fn elapsed_percent(
-    used: Option<f64>,
-    observed_at: Option<f64>,
-    reset_at: Option<f64>,
-    window_min: Option<f64>,
-    now: f64,
-) -> Option<f64> {
-    let (used, seen, reset, minutes) = (used?, observed_at?, reset_at?, window_min?);
-    if !used.is_finite()
-        || !seen.is_finite()
-        || !reset.is_finite()
-        || !minutes.is_finite()
-        || !now.is_finite()
-        || !(0.0..=100.0).contains(&used)
-        || minutes <= 0.0
-    {
-        return None;
-    }
-    let length = minutes * 60.0;
-    let opened = reset - length;
-    if seen > now || reset <= seen || reset <= now || seen < opened - PACE_START_SLACK_S {
-        return None;
-    }
-    let pct = (100.0 * (seen - opened) / length).clamp(0.0, 100.0);
-    pct.is_finite().then_some(pct)
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MeterPace {
-    pub elapsed_pct: Option<f64>,
-    pub gap_pts: Option<f64>,
-    pub level: &'static str,
-}
-
-/// One-decimal MCP display of elapsed percentage, gap (`used - elapsed`), and pace level.
-pub fn meter_pace(
-    used: Option<f64>,
-    observed_at: Option<f64>,
-    reset_at: Option<f64>,
-    window_min: Option<f64>,
-    now: f64,
-) -> MeterPace {
-    let Some(raw_elapsed) = elapsed_percent(used, observed_at, reset_at, window_min, now) else {
-        return MeterPace {
-            elapsed_pct: None,
-            gap_pts: None,
-            level: "unknown",
-        };
-    };
-    let elapsed = round_ties_even(raw_elapsed, 1);
-    let gap = round_ties_even(used.unwrap() - elapsed, 1);
-    let level = if gap > 0.0 {
-        "over"
-    } else if gap < -PACE_UNDER_BY {
-        "under"
-    } else {
-        "on"
-    };
-    MeterPace {
-        elapsed_pct: Some(elapsed),
-        gap_pts: Some(gap),
-        level,
-    }
+    WINDOWS.iter().find(|(name, _)| *name == window).map(|(_, minutes)| *minutes)
 }
 
 #[derive(Debug, Clone)]
