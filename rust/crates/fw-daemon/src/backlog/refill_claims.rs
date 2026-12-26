@@ -53,23 +53,6 @@ pub(crate) fn begin_refill_launch(dir: &Path, id: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Undoes [`begin_refill_launch`] when the launch was refused before anything was submitted.
-/// If this fails the mark stays, and reconciliation blocks the item instead of retrying it.
-pub(crate) fn withdraw_refill_launch(dir: &Path, id: &str) -> io::Result<()> {
-    Ledger::open(dir)
-        .and_then(|mut ledger| {
-            ledger.write(|tx| {
-                Ok(tx.execute(
-                    "DELETE FROM refill_launching WHERE run_id IN (SELECT run_id FROM refill_claims
-                 WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL)",
-                    params![id, std::process::id()],
-                )?)
-            })
-        })
-        .map(drop)
-        .map_err(|_| io::Error::other("refill launch withdrawal failed"))
-}
-
 pub(crate) fn record_refill_worker(dir: &Path, id: &str, pid: u32) -> io::Result<()> {
     let mut ledger =
         Ledger::open(dir).map_err(|_| io::Error::other("refill ledger unavailable"))?;

@@ -130,6 +130,12 @@ pub(crate) fn start_refill(
     target: &str,
     reserve: crate::runner::LaunchReservation<'_>,
 ) -> Result<(), Response> {
+    // Reject a non-exportable task even if a temporary placement hold (such as
+    // missing PR telemetry) would otherwise hide the refusal. The final packet
+    // still goes through the full export filter before delivery.
+    if body["prompt"].as_str().is_some_and(|p| !peer_export::portable(p)) {
+        return Err(error(409, "peer_export_denied"));
+    }
     let store = ToggleStore::new(policy.state_dir());
     let mut live = crate::live_routes::LiveServices::default()
         .with_daemon_dir(policy.state_dir())

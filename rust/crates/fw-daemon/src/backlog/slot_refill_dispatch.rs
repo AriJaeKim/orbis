@@ -1,4 +1,5 @@
 use super::*;
+use crate::failover_leases::{Reservation, ReservationError};
 use crate::slot_refill_publisher::live::burn;
 use crate::runner::{PermissionMode, PermissionModeExt, ServiceError, SessionService, StartDelegateRequest};
 use crate::threads::{DelegateState, NewThread, ThreadPatch};
@@ -118,7 +119,18 @@ impl Ledger {
         if svc.check_estop().is_err() {
             return Ok(crate::estop::BLOCKED);
         }
-        if let Some(b) = failover && let Err(reason) = b.check_refill(id) {
+        // Only this ledger can attest that its previous reservation was never submitted.
+        // The next auto_refill_claimed event consumes that proof before any launch.
+        let retained = self.0.query_row(
+            "SELECT event_kind='auto_refill_reserved' FROM backlog_events WHERE item_id=?
+             AND event_kind IN ('auto_refill_reserved','auto_refill_claimed') ORDER BY event_id DESC LIMIT 1",
+            [id], |r| r.get::<_, bool>(0),
+        ).optional()?.unwrap_or(false);
+        if retained {
+            if !failover.is_some_and(|b| b.holds_reservation("backlog", id, 0)) {
+                return Ok("lease_fenced");
+            }
+        } else if let Some(b) = failover && let Err(reason) = b.check_refill(id) {
             return Ok(reason);
         }
         // The delegate rechecks policy at dispatch. Avoid durable claims and
@@ -248,25 +260,46 @@ impl Ledger {
             denied.set(Some(reason));
             ServiceError::Unavailable(reason)
         };
-        // Reservations are permanent and replicated, so both launch paths call this last, just
-        // before the worker starts or the peer is called. The launch mark is already saved then:
-        // a crash in between blocks the item. A refusal removes the mark, so the item can retry.
-        let state_dir = self.0.path().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
-        let reserving = std::cell::Cell::new(false);
+        // The peer and the subprocess runner both persist a launch mark before calling us.
+        // Keep it on a lost vote. A proven refusal is settled atomically with claim release.
+        #[derive(PartialEq)]
+        enum Launch {
+            Pending,
+            Refused,
+            Unknown,
+            Committed,
+        }
+        let mut launch = Launch::Pending;
+        let mut peer_rejected = false;
+        let mut replicated = retained;
         let mut reserve = || {
-            reserving.set(true);
-            let refused = if svc.check_estop().is_err() {
-                crate::estop::BLOCKED
-            } else if failover.is_some_and(|b| !b.reserve_launch("backlog", id, 0)) {
-                "lease_fenced"
-            } else {
-                return Ok(());
-            };
-            if let Some(dir) = &state_dir {
-                // On an error the mark stays and the item is blocked, never started twice.
-                let _ = super::withdraw_refill_launch(dir, &run_id);
+            launch = Launch::Refused;
+            if svc.check_estop().is_err() {
+                return Err(deny(crate::estop::BLOCKED));
             }
-            Err(deny(refused))
+            if let Some(b) = failover {
+                if retained {
+                    if !b.holds_reservation("backlog", id, 0) {
+                        return Err(deny("lease_fenced"));
+                    }
+                } else {
+                    match b.reserve_launch("backlog", id, 0) {
+                        Ok(reservation) => replicated = reservation == Reservation::Replicated,
+                        Err(error) => {
+                            if error == ReservationError::Unknown {
+                                launch = Launch::Unknown;
+                            }
+                            return Err(deny("lease_fenced"));
+                        }
+                    }
+                }
+            }
+            // Local subprocesses take a fresh launch guard at spawn. A peer has no such guard.
+            if peer.is_some() && svc.check_estop().is_err() {
+                return Err(deny(crate::estop::BLOCKED));
+            }
+            launch = Launch::Committed;
+            Ok(())
         };
         let result = plan.as_ref().map(|p| p.create()).transpose()
             .map_err(|_| ServiceError::Unavailable("provision_failed"))
@@ -304,9 +337,17 @@ impl Ledger {
                         "id":run_id,"parent_thread_id":parent.id,"target_node":"auto","prompt":prompt,
                         "task_kind":light.ok_or(ServiceError::Unavailable("not_portable"))?,
                         "provider":provider,"model":model,"permission_mode":"read_only","effort":effort,
-                    }),&mut reserve).map_err(|e| {
-                        // A guard refused before anything was sent, so this is not a failed attempt.
-                        if reserving.get() { e } else { deny("peer_refill_unavailable") }
+                    }),&mut reserve).map_err(|status| {
+                        // A connected peer returns 503 only for a known pre-launch refusal.
+                        // The transport reconciles ambiguous replies and maps unknowns to 502.
+                        peer_rejected = matches!(status, 400..=499 | 503);
+                        if let Some(reason) = denied.get() {
+                            ServiceError::Unavailable(reason)
+                        } else if status == 503 {
+                            deny("peer_refill_unavailable")
+                        } else {
+                            ServiceError::Unavailable("peer_refill_unavailable")
+                        }
                     });
                 }
                 svc.create_refill_delegate(
@@ -340,16 +381,23 @@ impl Ledger {
         if result.is_ok() {
             return Ok("launched");
         }
+        if peer_rejected && launch == Launch::Committed {
+            launch = Launch::Refused;
+        }
         // A post-start store failure must never make a possibly running job retryable.
         // A failed atomic write can still leave a record (e.g. directory sync).
         // Only confirmed absence before persistence permits cleanup on Internal.
-        let mut uncertain = match svc.get_delegate(&run_id) {
+        let mut uncertain = launch == Launch::Unknown || match svc.get_delegate(&run_id) {
             Ok(run) => !run.state.is_terminal() || matches!(result, Err(ServiceError::Internal(_))),
             Err(ServiceError::NotFound(_)) => persisted,
             Err(_) => true,
         };
         // Policy holds are not failed attempts. Leave the item retryable after a rules edit.
         match result {
+            Err(ServiceError::Runner(crate::runner::RunnerError::LaunchRefused(reason))) => {
+                launch = Launch::Refused;
+                denied.set(Some(reason));
+            }
             Err(ServiceError::Unavailable("refill_requires_approval")) => denied.set(Some("conflict")),
             Err(ServiceError::RuntimeModeCeiling) => denied.set(Some(crate::managed::MODE_DENIED)),
             Err(ServiceError::Unavailable(crate::managed::UNAVAILABLE)) => denied.set(Some(crate::managed::UNAVAILABLE)),
@@ -361,7 +409,9 @@ impl Ledger {
             result,
             Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))
         );
-        let status = if matches!(result, Err(ServiceError::Unavailable("provision_failed"))) {
+        let status = if matches!(result, Err(ServiceError::Unavailable("peer_refill_unavailable"))) {
+            "peer_refill_unavailable"
+        } else if matches!(result, Err(ServiceError::Unavailable("provision_failed"))) {
             "provision_failed"
         } else if at_capacity {
             denied.unwrap_or("stream_limit")
@@ -375,6 +425,13 @@ impl Ledger {
         };
         let mut released = false;
         let outcome = self.write(|tx|{
+            if launch == Launch::Refused && !uncertain {
+                tx.execute(
+                    "DELETE FROM refill_launching WHERE run_id IN (SELECT run_id FROM refill_claims
+                     WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL)",
+                    params![run_id, std::process::id()],
+                )?;
+            }
             // A worker may already have consumed argv before PID registration
             // failed. Let reconciliation quarantine ambiguous launches.
             uncertain = uncertain || tx.query_row(
@@ -388,6 +445,9 @@ impl Ledger {
                      WHERE id=? AND status='in_progress' AND updated_at=?",
                     params![at,path,old_branch,id,stamp],
                 )? == 1;
+            }
+            if released && replicated && launch != Launch::Committed {
+                event(tx, id, &at, "auto_refill_reserved")?;
             }
             if uncertain || !at_capacity {
                 event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;

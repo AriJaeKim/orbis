@@ -241,7 +241,7 @@ pub(crate) trait PeerLaunch {
         svc: &SessionService,
         body: Value,
         reserve: crate::runner::LaunchReservation<'_>,
-    ) -> Result<(), crate::runner::ServiceError>;
+    ) -> Result<(), u16>;
 }
 
 impl PeerLaunch for Launch<'_> {
@@ -251,15 +251,14 @@ impl PeerLaunch for Launch<'_> {
         svc: &SessionService,
         body: Value,
         reserve: crate::runner::LaunchReservation<'_>,
-    ) -> Result<(), crate::runner::ServiceError> {
+    ) -> Result<(), u16> {
         let snap = fw_http_proto::Snapshot {
             status: self.status,
             providers: &self.runtime.providers,
         };
-        let denied = || crate::runner::ServiceError::Unavailable("peer_refill_unavailable");
-        let id = body["id"].as_str().ok_or_else(denied)?;
-        let parent = body["parent_thread_id"].as_str().ok_or_else(denied)?;
-        let provider = body["provider"].as_str().ok_or_else(denied)?;
+        let id = body["id"].as_str().ok_or(400u16)?;
+        let parent = body["parent_thread_id"].as_str().ok_or(400u16)?;
+        let provider = body["provider"].as_str().ok_or(400u16)?;
         crate::http::portable::start_refill(
             &body,
             svc,
@@ -271,7 +270,7 @@ impl PeerLaunch for Launch<'_> {
             self.node,
             reserve,
         )
-        .map_err(|_| denied())?;
+        .map_err(|response| response.status)?;
         self.runtime.peers.0.borrow_mut().insert(
             id.into(),
             Running {

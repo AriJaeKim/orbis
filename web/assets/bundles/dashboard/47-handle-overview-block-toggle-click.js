@@ -249,6 +249,11 @@
         const remaining = ($(pfx + "Remaining")?.value || "").trim().slice(0, 36) || PROVIDER_STATUS_UNKNOWN;
         const slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "").slice(0, 40) ||
           ("custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6));
+        if (!validCustomProviderId(slug)) {
+          form.__fwSubmitAborted = true;
+          showToast("That provider ID is reserved. Choose a different name.");
+          return;
+        }
         const customKind = inferCustomKind(category, name, hosts);
         const entry = {
           id: slug,
@@ -268,6 +273,7 @@
           custom: true,
           enabledOnOverview: true,
           kind: customKind,
+          unsynced: !!customProvidersPath(),
           hosts: hosts || undefined,
           apiKeyEnv: envCandidate || undefined,
           defaultModel: defaultModel || undefined,

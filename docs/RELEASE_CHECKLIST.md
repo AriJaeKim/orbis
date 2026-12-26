@@ -102,14 +102,15 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
-2. **Native binaries and desktop app**
-   - Stop the daemon and desktop app. Preserve the state directory.
-   - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
-   - Restart the daemon and check `fw-daemon --status --json` and `fleet-watch doctor --json`.
-3. **From 0.7.0 to 0.6.0**
+2. **Prepare a downgrade from 0.7.0 to 0.6.0 before reinstalling**
    - Before stopping `0.7.0`, clear every provider's `burn_deadline_at`, and set `peer_verify_mode` and each project's `refill_mode` back to their defaults. `0.6.0` refuses settings that contain either of the first two. It ignores `refill_mode`, so a burn-only project would refill all the time.
    - Let running backlog tasks finish, or release them.
    - Roll back all linked computers together. With every daemon stopped, move `failover-leases.json` out of the state directory. `0.6.0` refuses the 32-second leases in it.
-   - A `peer_identity/host_key.json` or `peer-links/links.key` created by `0.6.0` still works. One first created by `0.7.0` is encrypted and `0.6.0` cannot read it. Linking again does not fix that, because `0.6.0` reads the old key first. With every daemon stopped, do one of these:
-     - Restore `peer_identity/host_key.json`, `peer-links/links.key` and `peer-links/links.enc` from one backup made before `0.7.0` first ran. The key and the links it locks must come from the same backup.
-     - Without such a backup, move those three files out of the state directory and keep them for a later upgrade. Start `0.6.0`, then link the computers again.
+   - Keep `peer_identity/host_key.json` in place. It is the `0.7.0` signing identity. `0.6.0` does not use it.
+   - A `peer-links/links.key` created by `0.6.0` still works. If `0.7.0` created the key, `0.6.0` cannot read its wrapped format, even when linking again. Restore `peer-links/links.key` and `peer-links/links.enc` together from one pre-upgrade backup, or move both aside securely and link again after restarting.
+   - **Browser login** also has a versioned key. If login was initialized or re-enabled in `0.7.0`, `0.6.0` cannot read the wrapped `auth/auth.key`. With all daemons stopped, securely preserve the `auth/` directory. Restore `auth.key`, `auth.enc` and `auth.generation` together from one trusted `0.6.0` backup, or move the directory aside and plan to initialize login again. An unrelated key or generation file will prevent sign-in.
+3. **Native binaries and desktop app**
+   - Stop the daemon and desktop app. Preserve the state directory.
+   - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
+   - Keep the daemon stopped while recovering browser login. If you moved `auth/` aside, use the installed `0.6.0` CLI to run `fleet-watch auth init` on the host. If restoring older login state, run `fleet-watch auth reset-password` to invalidate restored sessions. Save the new recovery codes privately and confirm `fleet-watch auth status` reports enabled before restarting.
+   - Restart the daemon and check `fw-daemon --status --json` and `fleet-watch doctor --json`. Verify browser sign-in if enabled.

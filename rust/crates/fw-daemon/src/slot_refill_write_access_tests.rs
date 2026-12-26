@@ -128,8 +128,8 @@ fn slot_refill_refusals_before_the_launch_never_use_up_the_reservation() {
     struct Refuses;
     impl peer::PeerLaunch for Refuses {
         fn start(&self, _: &WorkloadBalancer, _: &SessionService, _: Value,
-            _: crate::runner::LaunchReservation<'_>) -> Result<(), crate::runner::ServiceError> {
-            Err(crate::runner::ServiceError::Unavailable("peer_refill_unavailable"))
+            _: crate::runner::LaunchReservation<'_>) -> Result<(), u16> {
+            Err(503)
         }
     }
     const PORTABLE: &str = "[portable read-only] Review documentation";
@@ -178,9 +178,41 @@ fn slot_refill_refusals_before_the_launch_never_use_up_the_reservation() {
 struct Starts(std::path::PathBuf);
 impl peer::PeerLaunch for Starts {
     fn start(&self, _: &WorkloadBalancer, _: &SessionService, body: Value,
-        reserve: crate::runner::LaunchReservation<'_>) -> Result<(), crate::runner::ServiceError> {
+        reserve: crate::runner::LaunchReservation<'_>) -> Result<(), u16> {
         crate::backlog::begin_refill_launch(&self.0, body["id"].as_str().unwrap()).unwrap();
-        reserve()
+        reserve().map_err(|_| 503u16)
+    }
+}
+
+#[test]
+fn slot_refill_peer_rejections_after_reservation_are_distinct_from_lost_replies() {
+    struct Rejects(Starts, u16);
+    impl peer::PeerLaunch for Rejects {
+        fn start(&self, b: &WorkloadBalancer, svc: &SessionService, body: Value,
+            reserve: crate::runner::LaunchReservation<'_>) -> Result<(), u16> {
+            self.0.start(b, svc, body, reserve)?;
+            Err(self.1)
+        }
+    }
+    for code in [409, 503, 502] {
+        let mut f = managed("auto");
+        f.queue("[portable read-only] Review docs", "todo");
+        assert_eq!(f.run(99.)["launched"], 0);
+        let dir = f.git.base.join("daemon");
+        let (a, _b) = crate::failover_leases::tests::pair();
+        let attempt = |peer: &dyn peer::PeerLaunch| {
+            let (id, rev): (String, String) = f.db.query_row(
+                "SELECT id,updated_at FROM backlog_items", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            crate::backlog::Ledger::open(&dir).unwrap().refill_planned(
+                &mut RefillChecks::default(), &id, |_, _| Ok(()), &f.svc, "codex",
+                ("gpt-6.3-astra", None), &rev, Some(&a), Some(peer), |_, _| true,
+            ).unwrap()
+        };
+        let outcome = attempt(&Rejects(Starts(dir.clone()), code));
+        assert_eq!(outcome, if code == 502 { "launch_uncertain" } else { "peer_refill_unavailable" });
+        assert_eq!(f.count("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'"), i64::from(code == 409));
+        assert_eq!(f.count("SELECT count(*) FROM refill_launching"), i64::from(code == 502));
+        assert_eq!(attempt(&Starts(dir.clone())), if code == 503 { "launched" } else { "conflict" });
     }
 }
 
@@ -314,4 +346,112 @@ fn slot_refill_refused_preflight_can_retry_on_the_same_failover_lease() {
     assert_eq!(refill(&f, &mut checks, Some(&a), || {}), "launched");
     assert_eq!(a.check_refill(&id), Err("conflict"), "the launch is reserved");
     assert_eq!(f.runner.recorded_runs().len(), 1);
+}
+
+#[test]
+fn slot_refill_peer_stops_during_replication_and_quarantines_lost_votes() {
+    use crate::failover_leases::tests::{after_vote, has_claim, pair, poll};
+    for lost in [true, false] {
+        let mut f = managed("auto");
+        let dir = f.git.base.join("daemon");
+        f.queue("[portable read-only] Review documentation", "todo");
+        assert_eq!(f.run(99.)["launched"], 0);
+        let (a, b) = pair();
+        let root = dir.clone();
+        after_vote(&a, move || {
+            if !lost {
+                crate::estop::engage(&root, None, chrono::Utc::now()).unwrap();
+            }
+            !lost
+        });
+        let id: String = f.db.query_row("SELECT id FROM backlog_items", [], |r| r.get(0)).unwrap();
+        let attempt = || {
+            let rev: String = f.db.query_row("SELECT updated_at FROM backlog_items", [], |r| r.get(0)).unwrap();
+            crate::backlog::Ledger::open(&dir).unwrap().refill_planned(
+                &mut RefillChecks::default(), &id, |_, _| Ok(()), &f.svc, "codex",
+                ("gpt-6.3-astra", None), &rev, Some(&a), Some(&Starts(dir.clone())), |_, _| true,
+            ).unwrap()
+        };
+        assert_eq!(attempt(), if lost { "launch_uncertain" } else { crate::estop::BLOCKED });
+        assert!(has_claim(&b, "backlog", &id));
+        assert_eq!(f.count("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'"), 0);
+        assert_eq!(f.count("SELECT count(*) FROM refill_launching"), i64::from(lost));
+        poll(&a).unwrap();
+        if lost {
+            assert_eq!(f.count("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_uncertain'"), 1);
+            f.db.execute("UPDATE refill_claims SET heartbeat_ms=1", []).unwrap();
+            crate::backlog::reconcile_refills(&ThreadStore::open(&dir).unwrap()).unwrap();
+            assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='blocked'"), 1);
+            assert_eq!(attempt(), "conflict");
+        } else {
+            assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='todo'"), 1);
+            crate::estop::clear(&dir).unwrap();
+            assert_eq!(attempt(), "launched");
+            assert_eq!(attempt(), "conflict");
+        }
+    }
+}
+
+#[test]
+fn slot_refill_subprocess_guards_hold_estop_before_and_after_the_commit() {
+    use crate::failover_leases::tests::{after_vote, has_claim, pair};
+    use crate::runner::AgentRunner;
+    use crate::subprocess_runner::{SubprocessAgentRunner, SubprocessRunnerConfig, tests::helper_plan};
+
+    // Keep the real service, runner, guards and database. Substitute only the provider command.
+    struct Local {
+        before: Option<std::path::PathBuf>,
+        runner: SubprocessAgentRunner,
+    }
+    impl AgentRunner for Local {
+        fn active_delegate_count(&self) -> Option<usize> { self.runner.active_delegate_count() }
+        fn cancel(&self, id: &str) -> Result<CancelOutcome, RunnerError> { self.runner.cancel(id) }
+        fn start(&self, _: &RunRequest, _: &CommandPlan, _: Arc<dyn CompletionSink>) -> Result<RunHandle, RunnerError> {
+            unreachable!()
+        }
+        fn start_committed(&self, request: &RunRequest, _: &CommandPlan, sink: Arc<dyn CompletionSink>,
+            permit: RunnerPermit, commit: LaunchCommit<'_>) -> Result<RunHandle, RunnerError> {
+            if let Some(dir) = &self.before {
+                crate::estop::engage(dir, None, chrono::Utc::now()).unwrap();
+            }
+            let plan = helper_plan("success", &request.prompt);
+            self.runner.start_committed(request, &plan, sink, permit, commit)
+        }
+    }
+    for before in [true, false] {
+        let mut f = managed("auto");
+        let dir = f.git.base.join("daemon");
+        f.queue("[read-only] Review docs", "todo");
+        assert_eq!(f.run(99.)["launched"], 0);
+        let (a, b) = pair();
+        if !before {
+            let root = dir.clone();
+            after_vote(&a, move || {
+                crate::estop::engage(&root, None, chrono::Utc::now()).unwrap();
+                true
+            });
+        }
+        let local = Arc::new(Local {
+            before: before.then(|| dir.clone()),
+            runner: SubprocessAgentRunner::with_config(
+                SubprocessRunnerConfig::default().allow_program(helper_plan("success", "").program)),
+        });
+        let mut svc = SessionService::new(ThreadStore::open(&dir).unwrap(), local.clone());
+        svc.managed_policy_path = f.svc.managed_policy_path.clone();
+        let original = std::mem::replace(&mut f.svc, svc);
+        let mut checks = RefillChecks::default();
+        checks.repos = f.runtime.repos.clone();
+        assert_eq!(refill(&f, &mut checks, Some(&a), || {}), crate::estop::BLOCKED);
+        assert_eq!(local.runner.retained_count(), 0);
+        assert_eq!(local.active_delegate_count(), Some(0));
+        let id: String = f.db.query_row("SELECT id FROM backlog_items", [], |r| r.get(0)).unwrap();
+        assert_eq!(has_claim(&b, "backlog", &id), !before);
+        assert_eq!(f.count("SELECT count(*) FROM refill_claims"), 0);
+        assert_eq!(f.count("SELECT count(*) FROM backlog_events WHERE event_kind IN ('auto_refill_failed','auto_refill_uncertain')"), 0);
+        assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='todo'"), 1);
+        crate::estop::clear(&dir).unwrap();
+        f.svc = original;
+        assert_eq!(refill(&f, &mut checks, Some(&a), || {}), "launched");
+        assert_eq!(f.runner.recorded_runs().len(), 1);
+    }
 }

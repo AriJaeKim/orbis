@@ -217,7 +217,23 @@ struct Authority {
     started_ms: u64,
 }
 
+/// Only a replicated reservation grants ownership of a stamp on a later retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Reservation {
+    Standalone,
+    Replicated,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReservationError {
+    Refused,
+    /// A voter may already have persisted the claim. Never retry it blindly.
+    Unknown,
+}
+
 pub(crate) struct Fence {
+    #[cfg(test)]
+    after_vote: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>>,
     #[cfg(test)]
     remote: Mutex<Option<std::sync::Weak<WorkloadBalancer>>>,
     root: PathBuf,
@@ -237,6 +253,8 @@ impl Fence {
         Self {
             #[cfg(test)]
             remote: Mutex::new(None),
+            #[cfg(test)]
+            after_vote: Mutex::default(),
             root: root.into(),
             stopping: AtomicBool::new(false),
             polling: AtomicBool::new(false),
@@ -360,12 +378,32 @@ impl Fence {
 }
 
 impl WorkloadBalancer {
-    /// An earlier [`Self::reserve_launch`] for this exact occurrence still counts: the current
-    /// lease records it, or this computer runs alone and needs no record.
+    pub(crate) fn reserve_launch(
+        &self, scope: &str, id: &str, stamp: i64,
+    ) -> Result<Reservation, ReservationError> {
+        use ReservationError::{Refused, Unknown};
+        let f = &self.fence;
+        let _serial = f.outgoing.lock().map_err(|_| Refused)?;
+        let group = self.lease_links().ok_or(Refused)?;
+        let Some(state) = self.admission(&group).ok_or(Refused)? else {
+            return Ok(Reservation::Standalone);
+        };
+        let old = state.local.lease.as_ref().ok_or(Refused)?;
+        let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Refused)?;
+        next.reserve(scope, id, stamp).ok_or(Refused)?;
+        // Replication can write locally, to the witness or to a peer before failing.
+        let mut failure = Refused;
+        f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;
+        if self.lease_links().as_ref() != Some(&group) || !self.can_dispatch() {
+            return Err(Unknown);
+        }
+        Ok(Reservation::Replicated)
+    }
+
+    /// The caller must also have proof that it made this particular reservation.
     pub(crate) fn holds_reservation(&self, scope: &str, id: &str, stamp: i64) -> bool {
         match self.lease_links().and_then(|g| self.admission(&g)) {
-            None => false,
-            Some(None) => true,
+            None | Some(None) => false,
             Some(Some(state)) => state
                 .local
                 .lease

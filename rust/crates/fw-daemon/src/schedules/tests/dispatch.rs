@@ -568,7 +568,7 @@ fn schedule_busy_console_retry_keeps_its_failover_reservation() {
         assert_eq!((report.succeeded, report.failed), if restarted { (0, 1) } else { (1, 0) });
         let tries = dispatcher.0.lock().unwrap().clone();
         assert_eq!(tries.len(), if restarted { 1 } else { 2 });
-        assert!(!a.reserve_launch("schedules", &tries[0].0, tries[0].1), "the stamp stays used");
+        assert!(a.reserve_launch("schedules", &tries[0].0, tries[0].1).is_err(), "the stamp stays used");
         assert!(service.lock_retries().lease_reserved.is_empty());
     }
 }
@@ -583,18 +583,30 @@ fn schedule_busy_retry_replicates_its_claim_when_failover_was_enabled_in_between
             if *tries == 1 { Err(CONSOLE_BUSY.into()) } else { Ok("done".into()) }
         }
     }
-    let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(BusyOnce(Mutex::new(0))));
-    let a = crate::failover_leases::tests::alone();
-    assert!(service.failover.set(a.clone()).is_ok());
-    let mut req = interval_req("busy", 3600);
-    req.execution_mode = ExecutionMode::Console;
-    let record = service.store().create(req, 1).unwrap();
-    service.request_run(&record.id, 2).unwrap();
-    assert_eq!(service.tick(3).deferred_busy, 1);
-    assert_eq!(service.lock_retries().lease_reserved.len(), 1);
-    let b = crate::failover_leases::tests::join(&a);
-    let claimed = |b: &_| crate::failover_leases::tests::has_claim(b, "schedules", &record.id);
-    assert!(!claimed(&a) && !claimed(&b), "a computer on its own records no claim");
-    assert_eq!(service.tick(4).succeeded, 1);
-    assert!(claimed(&a) && claimed(&b), "the retry made a replicated claim");
+    use crate::failover_leases::tests::{alone, has_claim, join, transfer};
+    for transferred in [false, true] {
+        let dispatch = Arc::new(BusyOnce(Mutex::new(0)));
+        let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatch.clone()));
+        let a = alone();
+        assert!(service.failover.set(a.clone()).is_ok());
+        let mut req = interval_req("busy", 3600);
+        req.execution_mode = ExecutionMode::Console;
+        let record = service.store().create(req, 1).unwrap();
+        service.request_run(&record.id, 2).unwrap();
+        assert_eq!(service.tick(3).deferred_busy, 1);
+        assert!(service.lock_retries().lease_reserved.is_empty());
+        let b = join(&a);
+        let claimed = |b: &_| has_claim(b, "schedules", &record.id);
+        assert!(!claimed(&a) && !claimed(&b), "standalone admission records no claim");
+        if transferred {
+            transfer(&a, &b);
+            let stamp = service.lock_retries().waiting[0].run.scheduled_for_ms;
+            b.reserve_launch("schedules", &record.id, stamp).unwrap();
+            transfer(&b, &a);
+        }
+        let report = service.tick(4);
+        assert_eq!((report.succeeded, report.failed), if transferred { (0, 1) } else { (1, 0) });
+        assert_eq!(*dispatch.0.lock().unwrap(), if transferred { 1 } else { 2 });
+        assert!(claimed(&a) && claimed(&b));
+    }
 }

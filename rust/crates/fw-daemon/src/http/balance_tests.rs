@@ -495,7 +495,7 @@ fn failover_http_lease_requires_peer_scope_and_rejects_replay() {
     assert_eq!(submit(&lease).0, 200);
     assert_eq!(submit(&lease).0, 409);
     assert_eq!(send(&get(path, &peer)).1["lease"], lease);
-    assert!(!a.reserve_launch("backlog", "after-drain", 0));
+    assert!(a.reserve_launch("backlog", "after-drain", 0).is_err());
 }
 
 #[test]

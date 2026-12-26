@@ -181,6 +181,8 @@ pub enum RunnerError {
     NotFound(String),
     AlreadyTerminal(DelegateState),
     AtCapacity { limit: usize },
+    /// A policy guard stopped this attempt before the OS was asked to spawn.
+    LaunchRefused(&'static str),
     ExecutionFailed(String),
 }
 
@@ -194,6 +196,7 @@ impl fmt::Display for RunnerError {
                 write!(f, "delegate run is already terminal ({state})")
             }
             Self::AtCapacity { limit } => write!(f, "subprocess runner capacity reached ({limit})"),
+            Self::LaunchRefused(code) => f.write_str(code),
             Self::ExecutionFailed(msg) => write!(f, "runner execution failed: {msg}"),
         }
     }

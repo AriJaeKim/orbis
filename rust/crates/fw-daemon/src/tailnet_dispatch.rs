@@ -306,12 +306,16 @@ pub(crate) fn report(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoin
 
 pub(crate) fn lease(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::failover_leases::Lease>,
+    before_write: impl FnOnce(),
 ) -> Option<(u16, Vec<u8>)> {
     endpoint.session.as_ref()?;
     let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
     if !sharing.failover_peer(&endpoint.name, &endpoint.ip) { return Some((403, Vec::new())); }
     let scope = if payload.is_some() { "lease_handoff" } else { "lease" };
-    request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
+    request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || {
+        before_write();
+        Some(())
+    })
 }
 
 fn peer_verify_requires_signature(store: &crate::toggles::ToggleStore) -> Result<bool, Failure> {
@@ -444,9 +448,7 @@ fn exchange<T: serde::Serialize>(
         return Ok(reply);
     }
 
-    let until = Instant::now() + timeout;
-    let mut stream = keepalive::dial_tls(config, &endpoint.name, addr, timeout, until)?;
-    before_send().ok_or(Failure::Refused)?;
+    let mut stream = keepalive::dial_tls(config, &endpoint.name, addr, timeout, before_send)?;
     stream.write_all(request.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()?;

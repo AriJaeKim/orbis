@@ -192,3 +192,35 @@ fn slot_refill_alias_deadline_applies_through_locked_admission_and_expires_on_ro
     t.provider_pacing.remove("openai");
     assert_eq!(read(&t).burn_deadline_at, None);
 }
+
+#[test]
+fn slot_refill_peer_export_refusal_backs_off_and_starts_the_next_local_task() {
+    use crate::auto_policy::{AutoDelegateMode, AutoPolicy, PeerRole};
+    let (dir, svc, runner, mut rt) = setup_env(4, json!([]));
+    let mut policy = AutoPolicy { auto_delegate_mode: AutoDelegateMode::FullFleet, ..Default::default() };
+    policy.peer_roles.insert("linked.example.org".into(), PeerRole::FullWorker);
+    rt.store.replace(serde_json::from_value(json!(policy)).unwrap(), 1).unwrap();
+    let b = Arc::new(crate::workload_balancer::WorkloadBalancer::new(dir.clone()));
+    b.simulated_refused_link();
+    rt.failover = Some(b);
+    rt.telemetry = Some(Arc::new(ResourceTelemetry::with_host_sample_for_test(32., 17.)));
+    let first = Ledger::open(&dir).unwrap().upsert(&Entry {
+        repo: "orbis".into(), priority: Some("P0".into()), title: "[portable read-only] Review feature".into(),
+        notes: Some("Read https://example.org/review".into()), ..Default::default()
+    }).unwrap();
+    queue_item(&dir, "orbis", 2);
+    let now = Utc::now() - Duration::seconds(1);
+    let status = json!({"snapshot_at":now, "provider_pacing_modes":{"codex":"auto"},
+        "meters":{"codex":meter_at_weekly_pct(now,15.0,4,"weekly")}});
+    let result = run_tick(&mut rt, &dir, &status, &svc);
+    let db = rusqlite::Connection::open(dir.join("backlog.sqlite3")).unwrap();
+    let failures: i64 = db.query_row(
+        "SELECT count(*) FROM backlog_events WHERE item_id=? AND event_kind='auto_refill_failed'",
+        [&first], |r| r.get(0)).unwrap();
+    assert_eq!(failures, 1, "{result}");
+    assert_eq!(result["launched"], 1, "{result}");
+    assert_eq!(result["dispatch_status"], "launched");
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert!(!runs[0].run_id.starts_with(&format!("refill-{first}-")));
+}

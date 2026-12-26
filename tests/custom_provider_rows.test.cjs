@@ -139,6 +139,62 @@ const settle = () => {
 };
 const saved = [{ id: "mine", name: "Mine", custom: true, kind: "groq", unsynced: true }];
 
+test("reserved names never persist, and old invalid browser rows can be discarded offline", async () => {
+  const ids = ["schema_version", "custom", "ingest", "auth", "test", "script", "pacing-mode"];
+  const h = harness();
+  for (const id of ids) h.add({ Name: id.toUpperCase() });
+  await flush();
+  assert.equal(h.store.rows, undefined);
+  assert.equal(h.ctx.state.providers.length, 0);
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.toasts.filter((m) => /reserved/.test(m)).length, ids.length);
+  const old = harness({ saved: ids.map((id) => ({ ...saved[0], id })) });
+  old.reload();
+  for (const id of ids) {
+    assert.ok(old.row(id));
+    await old.ctx.deleteCustomProvider(id);
+  }
+  old.reload();
+  assert.equal(old.calls.length, 0);
+  assert.equal(old.ctx.state.providers.length, 0);
+});
+
+test("reloading during a pending save preserves Retry and the exact request", async () => {
+  const slow = settle();
+  const h = harness({ fetch: () => slow.promise });
+  h.add({ Name: "Mine", Hosts: "https://example.org", Model: "tiny" });
+  const persisted = JSON.parse(h.store.rows).providers;
+  assert.equal(persisted[0].unsynced, true, "saved synchronously before the request starts");
+  await flush();
+  const reload = harness({ saved: persisted, fetch: async () => reply(201) });
+  reload.reload();
+  assert.equal(reload.row("mine").unsynced, true);
+  assert.equal(await reload.ctx.syncCustomProvider(reload.row("mine")), true);
+  assert.deepEqual(reload.calls, h.calls);
+  reload.reload();
+  assert.equal(reload.row("mine").unsynced, false);
+  slow.done(reply(201));
+  await flush();
+});
+
+test("only the newest matching save can clear a pending edit", async () => {
+  const first = settle(), last = settle();
+  const h = harness({ fetch: (_, init) => JSON.parse(init.body).default_model === "first" ? first.promise : last.promise });
+  h.add({ Name: "Mine", Model: "first" });
+  await flush();
+  h.add({ Name: "Mine", Model: "second" });
+  first.done(reply(201));
+  await flush();
+  h.reload();
+  assert.equal(h.row("mine").defaultModel, "second");
+  assert.equal(h.row("mine").unsynced, true);
+  assert.equal(h.calls.length, 2);
+  last.done(reply(201));
+  await flush();
+  h.reload();
+  assert.equal(h.row("mine").unsynced, false);
+});
+
 test("a removal waits for a slow save of the same provider, so the daemon ends without it", async () => {
   const slow = settle(), daemon = new Set();
   const h = harness({ saved, fetch: async (url, init) => {

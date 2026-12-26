@@ -411,17 +411,15 @@ impl ScheduleService {
                     return Err("invalid_routing".into());
                 }
                 if let Some(b) = self.failover.get() {
-                    // A busy try was refused before submission and keeps its reservation. One made
-                    // before failover was turned on is not in the lease, so it is made again.
-                    let kept = reserved.get()
-                        && b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms);
-                    if !kept
-                        && !b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms)
-                    {
-                        attempt.fence();
-                        return Err("lease_fenced".into());
+                    // Only reuse a stamp this attempt actually replicated. A standalone busy
+                    // attempt has no claim on a stamp transferred from a later owner.
+                    if !reserved.get() || !b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms) {
+                        let Ok(claim) = b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms) else {
+                            attempt.fence();
+                            return Err("lease_fenced".into());
+                        };
+                        reserved.set(claim == crate::failover_leases::Reservation::Replicated);
                     }
-                    reserved.set(true);
                 }
                 let run = &*match self.store.prepare_dispatch(run, now_ms, &attempt)? {
                     prompt_context::Prepared::Dispatch(run) => run,

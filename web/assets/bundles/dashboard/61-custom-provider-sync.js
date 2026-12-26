@@ -1,4 +1,9 @@
   // Custom providers live in the daemon. The Overview row is this browser's copy.
+  // Keep in step with validate_custom_provider_id in provider_ingest/validation.rs.
+  function validCustomProviderId(id) {
+    return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id) &&
+      !["schema_version", "custom", "ingest", "auth", "test", "script", "pacing-mode"].includes(id);
+  }
   function customProvidersPath() {
     const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
     return !isDemo && typeof fetch === "function" ? window.fwCustomProvidersPath || "" : "";
@@ -26,11 +31,29 @@
     customProviderChanges.set(id, change);
     return change;
   }
-  // Save one custom provider to the daemon. A failure marks the row unsynced so it offers Retry.
-  function syncCustomProvider(entry) {
-    return changeCustomProvider(entry.id, (isNewest) => saveProviderToDaemon(entry, isNewest));
+  function customProviderBody(entry) {
+    return JSON.stringify({
+      id: entry.id,
+      display_name: entry.name,
+      kind: entry.kind,
+      base_url: entry.hosts || "",
+      api_key_env: entry.apiKeyEnv || null,
+      default_model: entry.defaultModel || null
+    });
   }
-  async function saveProviderToDaemon(entry, isNewest) {
+  function syncCustomProvider(entry) {
+    if (!validCustomProviderId(entry.id)) {
+      showToast("Remove this browser-only provider and add it with a different name.");
+      return Promise.resolve(false);
+    }
+    if (customProvidersPath() && !entry.unsynced) {
+      entry.unsynced = true;
+      saveAndRenderProviders();
+    }
+    const body = customProviderBody(entry);
+    return changeCustomProvider(entry.id, (isNewest) => saveProviderToDaemon(entry, body, isNewest));
+  }
+  async function saveProviderToDaemon(entry, body, isNewest) {
     const path = customProvidersPath();
     if (!path) return true;
     let failure = "";
@@ -39,14 +62,7 @@
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: entry.id,
-          display_name: entry.name,
-          kind: entry.kind,
-          base_url: entry.hosts || "",
-          api_key_env: entry.apiKeyEnv || null,
-          default_model: entry.defaultModel || null
-        })
+        body
       });
       if (!res.ok) failure = await daemonRefusal(res);
     } catch (_) {
@@ -54,16 +70,17 @@
     }
     // A live refresh rebuilds the rows, so look the row up again.
     const current = state.providers.find((p) => p && p.id === entry.id && p.custom);
-    if (current && (failure || current.unsynced)) {
-      current.unsynced = !!failure;
+    if (!isNewest() || !current || customProviderBody(current) !== body) return false;
+    if (!failure && current.unsynced) {
+      current.unsynced = false;
       saveAndRenderProviders();
     }
     if (!failure) window.__fwReloadModelCatalog?.();
-    else if (isNewest()) {
+    else {
       showToast(entry.name + " is saved in this browser only (daemon sync " + failure +
         "). Use Retry in the provider list.");
     }
-    return !failure && isNewest();
+    return !failure;
   }
   // Remove the daemon record first. 404 means it was only ever in this browser.
   function deleteCustomProvider(id) {
@@ -73,7 +90,8 @@
     const target = state.providers.find((p) => p && p.id === id && p.custom);
     if (!target) return;
     const path = customProvidersPath();
-    if (path) {
+    // Older browsers could save IDs the daemon never accepts, even for DELETE.
+    if (path && validCustomProviderId(id)) {
       let failure = "";
       try {
         const res = await fetch(path + "/" + encodeURIComponent(id), { method: "DELETE", credentials: "same-origin" });
@@ -94,4 +112,3 @@
     saveAndRenderProviders();
     showToast("Removed " + target.name);
   }
-

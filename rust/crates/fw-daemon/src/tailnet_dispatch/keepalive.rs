@@ -192,8 +192,9 @@ pub(super) fn dial_tls(
     host: &str,
     addr: SocketAddr,
     timeout: Duration,
-    until: Instant,
+    before_send: impl FnOnce() -> Option<()>,
 ) -> Result<PeerTlsStream, Failure> {
+    let until = Instant::now() + timeout;
     let name =
         rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| Failure::Refused)?;
     let conn = rustls::ClientConnection::new(config, name).map_err(|_| Failure::Refused)?;
@@ -202,6 +203,10 @@ pub(super) fn dial_tls(
     while stream.conn.is_handshaking() {
         stream.conn.complete_io(&mut stream.sock)?;
     }
+    // A connected dispatch can spend its entire connect budget replicating the lease.
+    // The reservation has its own time limits. Give the HTTP exchange a fresh deadline.
+    before_send().ok_or(Failure::Refused)?;
+    stream.sock.until = Instant::now() + timeout;
     Ok(stream)
 }
 
@@ -433,10 +438,12 @@ mod tests {
         };
         let req = b"GET /v1/peers?scope=local HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
 
-        // First RPC dials and parks the TLS stream in the pool.
-        let until = Instant::now() + Duration::from_secs(5);
-        let mut s1 = dial_tls(Arc::clone(&client_cfg), "localhost", addr, Duration::from_secs(5), until)
-            .unwrap();
+        // The reservation outlasts the original socket deadline on a real TLS connection.
+        let budget = Duration::from_secs(1);
+        let mut s1 = dial_tls(Arc::clone(&client_cfg), "localhost", addr, budget, || {
+            std::thread::sleep(budget + Duration::from_millis(10));
+            Some(())
+        }).unwrap();
         s1.write_all(req).unwrap();
         s1.flush().unwrap();
         let r1 = read_http_response(&mut s1, true).unwrap();

@@ -524,7 +524,8 @@ pub(crate) fn tick(
     let hosts = peer::hosts(runtime.failover.as_deref(), &t, &mut candidates, &runtime.store, &routes);
     let mut batch = burn::prepare(dir, &mut runtime.controller, &t, &config, &policy, status,
         &runtime.providers, &snapshot, &candidates, sessions, active, &hosts, &runtime.peers);
-    let candidates: Vec<_> = candidates.into_iter().filter(|c| batch.permits(c)).collect();
+    let all_candidates = candidates;
+    let candidates: Vec<_> = all_candidates.iter().filter(|c| batch.permits(c)).cloned().collect();
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
@@ -550,7 +551,7 @@ pub(crate) fn tick(
                 checks.repos = runtime.repos.clone();
                 let mut held = HeldCursor::default();
                 let mut stopped_early = false;
-                for candidate in &candidates {
+                for candidate in &all_candidates {
                     if checks.exhausted() || launched >= planned {
                         break;
                     }
@@ -657,6 +658,11 @@ pub(crate) fn tick(
                             },
                         )
                         .unwrap_or("ledger_error");
+                    if outcome == "peer_refill_unavailable"
+                        && let Some(local) = batch.local_alternatives.remove(&candidate.provider)
+                    {
+                        batch.plans.insert(candidate.provider.clone(), local);
+                    }
                     if approval_held {
                         held.record(&route.position);
                     }
@@ -669,7 +675,7 @@ pub(crate) fn tick(
                         current = current.map(|n| n.saturating_add(1));
                     } else if outcome == "stream_limit" && current.is_some_and(|n| n < cap) {
                         continue;
-                    } else if !matches!(outcome, "conflict" | "provider_held" | "provision_failed" | crate::managed::MODE_DENIED) {
+                    } else if !matches!(outcome, "conflict" | "peer_refill_unavailable" | "provider_held" | "provision_failed" | crate::managed::MODE_DENIED) {
                         stopped_early = true;
                         break;
                     }
@@ -681,7 +687,7 @@ pub(crate) fn tick(
                         launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
                     )
                 };
-                if launched > 0 && matches!(outcome, "conflict" | "stream_limit" | "provider_held" | "project_budget" | crate::managed::MODE_DENIED) {
+                if launched > 0 && matches!(outcome, "conflict" | "peer_refill_unavailable" | "stream_limit" | "provider_held" | "project_budget" | crate::managed::MODE_DENIED) {
                     "launched"
                 } else {
                     outcome
