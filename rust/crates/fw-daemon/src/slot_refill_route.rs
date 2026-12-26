@@ -7,6 +7,7 @@ use crate::{
 };
 
 pub(super) struct Selection {
+    pub category: String,
     pub model: String,
     pub effort: Option<crate::dispatch_eval::EffortLevel>,
     pub revision: String,
@@ -308,6 +309,7 @@ impl<'a> Routes<'a> {
         self.selected.insert(
             id.to_owned(),
             Selection {
+                category: policy.category,
                 model,
                 effort,
                 revision,

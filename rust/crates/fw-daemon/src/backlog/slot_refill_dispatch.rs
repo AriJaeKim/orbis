@@ -109,7 +109,7 @@ impl Ledger {
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
         failover: Option<&crate::workload_balancer::WorkloadBalancer>,
-        peer: Option<crate::slot_refill_publisher::live::peer::Launch<'_>>,
+        peer: Option<&dyn crate::slot_refill_publisher::live::peer::PeerLaunch>,
         mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
     ) -> Result<&'static str> {
         if svc.check_estop().is_err() {
@@ -142,6 +142,7 @@ impl Ledger {
             return Ok("conflict");
         }
         let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
+            _ if peer.is_some() => (None, None),
             Some(p) => {
                 let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
                 if imported && !checks.repos.matches_checkout(
@@ -149,11 +150,11 @@ impl Ledger {
                 ) {
                     return Ok("conflict");
                 }
-                (verified, None)
+                (Some(verified), None)
             }
             None => {
                 let Some(plan) = checks.repos.plan(&repo, id, old_branch.as_deref(), head.as_deref(), pr) else { return Ok("conflict") };
-                (plan.path.clone(), Some(plan))
+                (Some(plan.path.clone()), Some(plan))
             }
         };
         let stamp = now.to_rfc3339();
@@ -171,9 +172,9 @@ impl Ledger {
                 denied = Some("not_backlog_main");
                 return Ok(None);
             }
-            {
+            if let Some(worktree) = &worktree {
                 use crate::workspace_lease::{workspace_key, workspace_keys_overlap};
-                let key = workspace_key(Path::new(&worktree));
+                let key = workspace_key(Path::new(worktree));
                 let mut active = tx.prepare(
                     "SELECT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL"
                 )?;
@@ -277,7 +278,7 @@ impl Ledger {
                         model: model.into(),
                         prompt,
                         permission_mode: light.map(|_|crate::runner::PermissionMode::ReadOnly),
-                        worktree: Some(worktree),
+                        worktree,
                         ..Default::default()
                     },
                     effort,

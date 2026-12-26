@@ -257,6 +257,7 @@ pub(super) fn test_stream_output() -> StreamOutput {
     use crate::runner::DelegateLogTail;
 
     let entry = Arc::new(ActiveRun {
+        write: true,
         seq: 0,
         provider: AgentProvider::Freehand,
         has_session_id: false,

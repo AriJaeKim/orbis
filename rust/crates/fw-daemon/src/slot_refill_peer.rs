@@ -12,7 +12,7 @@ use std::{cell::RefCell, time::Instant};
 pub(super) fn hosts(
     b: Option<&WorkloadBalancer>,
     t: &ToggleState,
-    candidates: &[RefillCandidate],
+    candidates: &mut [RefillCandidate],
     store: &crate::auto_policy::AutoPolicyStore,
     routes: &Routes,
 ) -> BTreeMap<String, Vec<Host>> {
@@ -20,13 +20,20 @@ pub(super) fn hosts(
     let Some(b) = b.filter(|b| b.linked()) else {
         return hosts;
     };
-    if !store
-        .load()
-        .is_ok_and(|p| p.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::FullFleet)
-    {
+    let Ok(policy) = store.load() else {
+        return hosts;
+    };
+    if policy.auto_delegate_mode != crate::auto_policy::AutoDelegateMode::FullFleet {
         return hosts;
     }
-    for c in candidates.iter().filter(|c| c.remote_eligible) {
+    // Only the selected task has proven model and role support on this link.
+    let mut portable: Vec<_> = candidates
+        .iter_mut()
+        .filter(|c| c.remote_eligible)
+        .collect();
+    portable.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
+    for c in portable {
+        c.remote_eligible = false;
         if hosts.contains_key(&c.provider) {
             continue;
         }
@@ -44,7 +51,8 @@ pub(super) fn hosts(
             PlacementScope::Peers,
             &[format!("provider:{key}")],
             |name, r| {
-                r.results
+                crate::workload_balancer::linked::permitted(&policy, &route.category, name)
+                    && r.results
                     && r.supports(key, &route.model)
                     && t.fleet_sharing
                         .effective(&[name], FleetCapability::Services)
@@ -60,6 +68,7 @@ pub(super) fn hosts(
             continue;
         };
         let (_, cpu_limit_pct) = fleet.policy.limits(&node_id);
+        c.remote_eligible = true;
         hosts.insert(
             c.provider.clone(),
             vec![Host {
@@ -194,8 +203,19 @@ impl<'a> Launch<'a> {
             status,
         })
     }
+}
 
-    pub(crate) fn start(
+pub(crate) trait PeerLaunch {
+    fn start(
+        &self,
+        b: &WorkloadBalancer,
+        svc: &SessionService,
+        body: Value,
+    ) -> Result<(), crate::runner::ServiceError>;
+}
+
+impl PeerLaunch for Launch<'_> {
+    fn start(
         &self,
         b: &WorkloadBalancer,
         svc: &SessionService,
@@ -226,7 +246,7 @@ impl<'a> Launch<'a> {
                 node: self.node.into(),
                 parent: parent.into(),
                 started: Instant::now(),
-                provider: provider.into(),
+                provider: routing::canonical_burn_provider(provider).into(),
                 started_at: chrono::Utc::now(),
             },
         );

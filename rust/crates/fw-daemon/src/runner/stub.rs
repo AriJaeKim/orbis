@@ -34,6 +34,7 @@ pub struct RecordedRun {
 }
 
 struct StubEntry {
+    write: bool,
     record: RecordedRun,
     sink: Arc<dyn CompletionSink>,
 }
@@ -181,6 +182,11 @@ impl AgentRunner for StubAgentRunner {
         true // This runner only records plans.
     }
 
+    fn active_write_count(&self) -> Option<usize> {
+        Some(self.runs.lock().ok()?.values()
+            .filter(|entry| entry.write && !entry.record.state.is_terminal()).count())
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(
@@ -241,6 +247,7 @@ impl AgentRunner for StubAgentRunner {
             runs.insert(
                 request.run_id.clone(),
                 StubEntry {
+                    write: request.permission_mode != super::PermissionMode::ReadOnly,
                     record: record.clone(),
                     sink: sink.clone(),
                 },

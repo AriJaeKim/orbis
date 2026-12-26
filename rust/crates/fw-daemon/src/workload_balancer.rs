@@ -238,7 +238,7 @@ pub(crate) struct Capacity {
 impl Capacity {
     pub(crate) fn local(
         policy: &BalancePolicy,
-        _sessions: Option<&SessionService>,
+        sessions: Option<&SessionService>,
         telemetry: Option<&ResourceTelemetry>,
     ) -> Self {
         let (ram_pct, cpu_pct) = telemetry
@@ -252,7 +252,7 @@ impl Capacity {
         Self {
             ram_pct,
             cpu_pct,
-            active_heavy_jobs: crate::slot_refill_publisher::live::jobs::sample(),
+            active_heavy_jobs: host_limits::heavy_load(sessions),
             capabilities,
         }
     }

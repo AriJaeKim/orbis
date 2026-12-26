@@ -7,6 +7,37 @@ use fw_core::{
 };
 use std::{io, path::Path};
 
+/// A delegate may start compiling after placement. Until a reliable PID
+/// association exists, both the process and the write permit occupy capacity.
+pub(super) fn heavy_load(sessions: Option<&crate::runner::SessionService>) -> Option<usize> {
+    #[cfg(not(test))]
+    let jobs = crate::slot_refill_publisher::live::jobs::sample()?;
+    #[cfg(test)]
+    let jobs = 0usize; // Cargo running the test suite is outside the fixture.
+    jobs.checked_add(sessions.map_or(Some(0), |s| s.active_write_count())?)
+}
+
+impl super::WorkloadBalancer {
+    /// Ranked snapshots can predate another launch. Recount under the same
+    /// placement lock as refill, through registration with the runner.
+    pub(crate) fn reserve_write<'a>(
+        &self,
+        svc: &'a crate::runner::SessionService,
+        telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+    ) -> Result<std::sync::MutexGuard<'a, ()>, super::Response> {
+        let unavailable = || super::error(503, "balance_unavailable");
+        let guard = svc.write_placement.lock().map_err(|_| unavailable())?;
+        let policy = self.policy().map_err(|_| unavailable())?;
+        let sample = super::Capacity::local(&policy, Some(svc), telemetry);
+        let limit = policy.node_slots("local", sample.ram_pct, sample.cpu_pct, self.allow_scale_up(), false);
+        let slots = if sample.ram_pct.is_some() { limit.effective_slots } else { policy.max_heavy_jobs };
+        if sample.active_heavy_jobs.is_none_or(|n| n >= slots.min(DEFAULT_MAX_HEAVY_JOBS_PER_NODE)) {
+            return Err(super::error(503, "delegation_saturated"));
+        }
+        Ok(guard)
+    }
+}
+
 /// Unreadable settings fail, so a guard is never skipped silently.
 pub(super) fn saved(dir: &Path) -> io::Result<Vec<HostGuard>> {
     let state = crate::toggles::ToggleStore::new(dir)

@@ -1,6 +1,6 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
-use crate::slot_refill_concurrency::{burn_raises_quota_cap, burn_requests_parallel};
+use crate::slot_refill_concurrency::{burn_deadline, burn_raises_quota_cap, burn_requests_parallel};
 use fw_core::maximize_usage::GlidePathPosture;
 use std::collections::BTreeSet;
 
@@ -69,8 +69,7 @@ pub(crate) fn provider_burn_until_on_pace_eligible(
     let gate = pacing_gate_with_toggles(status, modes, toggles, provider);
     let explicit_burn = burn_requests_parallel(modes, toggles, provider);
     let pace = crate::dispatch_eval::usage::provider_pace(status, providers, toggles, provider, now);
-    let deadline = toggles.and_then(|t| t.provider_pacing.get(provider))
-        .and_then(|p| p.burn_deadline_at).is_some_and(|at| at > now);
+    let deadline = burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now);
     burn_until_on_pace_eligible(gate, explicit_burn || deadline, pace.weekly_posture)
 }
 
@@ -118,10 +117,10 @@ impl ProviderStreams {
         for (provider, &gate) in &gates {
             let explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
             let pace = crate::dispatch_eval::usage::provider_pace(status, providers, Some(t), provider, now);
-            let deadline = t.provider_pacing.get(provider).and_then(|p| p.burn_deadline_at)
+            let deadline = burn_deadline(status, Some(t), provider, now)
                 .is_some_and(|at| at > now);
             let adaptive = gate == ProviderGateDecision::Allow && !constrained
-                && !serial.contains(provider) && burn::auto(&modes, t, provider)
+                && !serial.contains(provider) && burn::auto(status, &modes, t, provider, now)
                 && (deadline || pace.weekly_posture == Some(GlidePathPosture::CatchUp)
                     || modes["provider_pacing_modes"][provider] == "catch_up");
             if adaptive {

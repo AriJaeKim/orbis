@@ -385,9 +385,9 @@ fn burn_plans(doc: &Value, now: f64) -> Value {
         .is_some_and(|at| (0.0..=MAX_TICK_AGE_S).contains(&(now - at)));
     let mut result = json!({});
     for key in ["codex", "claude", "antigravity"] {
-        let plan = current.then(|| &doc["summary"]["burn_plan"][key])
+        let plan = current.then_some(&doc["summary"]["burn_plan"][key])
             .and_then(|p| serde_json::from_value::<BurnPlan>(p.clone()).ok())
-            .filter(|p| p.fresh_epoch(now))
+            .filter(|p| p.state == fw_core::pacing::burn_plan::State::Hold || p.fresh_epoch(now))
             .unwrap_or_else(|| BurnPlan::hold("no_current_plan"));
         result[key] = json!(plan);
     }
@@ -537,4 +537,15 @@ fn pace_status_burn_plan_round_trip_requires_current_tick() {
     assert_eq!(serde_json::from_value::<BurnPlan>(plans["codex"].clone()).unwrap(), plan);
     assert_eq!(plans["claude"]["state"], "hold");
     assert_eq!(burn_plans(&tick, now + 61.0)["codex"]["state"], "hold");
+}
+
+#[test]
+fn pace_status_preserves_current_hold_reasons_without_meter_timestamps() {
+    use fw_core::pacing::burn_plan::BurnPlan;
+    for reason in ["weekly_cap", "five_hour_cap", "deadline_passed"] {
+        let plan = BurnPlan::hold(reason);
+        let tick = json!({"observed_at":100.,"summary":{"burn_plan":{"codex":plan}}});
+        assert_eq!(burn_plans(&tick, 101.)["codex"], json!(plan));
+        assert_eq!(burn_plans(&tick, 161.)["codex"], json!(BurnPlan::hold("no_current_plan")));
+    }
 }

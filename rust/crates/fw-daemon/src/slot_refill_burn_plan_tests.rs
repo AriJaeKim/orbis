@@ -24,6 +24,7 @@ fn slot_refill_auto_probe_is_read_only_and_consumes_one_sample() {
     let view = burn::published(&dir, &status, &rt.providers, &t, Utc::now());
     let p = serde_json::from_value::<BurnPlan>(view["codex"].clone()).unwrap();
     assert_eq!(p.new_admissions, 0);
+    assert_eq!(p.reserved_weekly_pct, None);
     assert_eq!(view["claude"]["state"], "hold");
     // Advance the meter independently of tick count. Very small, positive
     // deltas on the stub's actual run interval put one worker below target.
@@ -114,8 +115,7 @@ fn slot_refill_pacing_unattributed_usage_never_teaches_a_rate() {
     .unwrap();
     let input = fw_core::pacing::burn_plan::Demand {
         active: 0,
-        heavy_tasks: 1,
-        light_tasks: 0,
+        tasks: &[fw_core::pacing::burn_plan::Task::Heavy],
         stream_capacity: 2,
         hosts: &[],
         worker_hours: None,
@@ -128,8 +128,7 @@ fn slot_refill_pacing_unattributed_usage_never_teaches_a_rate() {
         reading,
         fw_core::pacing::burn_plan::Demand {
             active: 1,
-            heavy_tasks: 1,
-            light_tasks: 0,
+            tasks: &[fw_core::pacing::burn_plan::Task::Heavy],
             stream_capacity: 2,
             hosts: &[],
             worker_hours: None,
@@ -137,4 +136,59 @@ fn slot_refill_pacing_unattributed_usage_never_teaches_a_rate() {
     );
     assert_eq!(p.state, State::Calibrating);
     assert_eq!(p.observed_pct_per_worker_hr, None);
+}
+
+#[test]
+fn slot_refill_alias_deadline_applies_through_locked_admission_and_expires_on_rollover() {
+    use crate::slot_refill_concurrency::burn_deadline;
+    let now = Utc::now();
+    let status = json!({"meters":{"codex":meter_at_weekly_pct(now,70.,1,"weekly")}});
+    let mut t = ToggleState::default();
+    let future = now + Duration::hours(1);
+    t.provider_pacing
+        .entry("openai".into())
+        .or_default()
+        .burn_deadline_at = Some(future);
+    let modes = json!({"provider_pacing_modes":{"codex":"auto"}});
+    let read = |t: &ToggleState| {
+        burn::reading(&status, &Value::Null, &modes, t, ProviderKind::Codex, now).unwrap()
+    };
+    assert_eq!(read(&t).weekly.reserved_pct, None);
+    assert_eq!(read(&t).burn_deadline_at, Some(future));
+    assert!(pacing::provider_burn_until_on_pace_eligible(
+        &status,
+        &modes,
+        &Value::Null,
+        Some(&t),
+        "codex",
+        now
+    ));
+    assert_eq!(
+        stream_concurrency(&status, &modes, &Value::Null, Some(&t), "codex", false, now),
+        StreamConcurrency::Parallel
+    );
+    let streams = ProviderStreams::read(
+        &t,
+        None,
+        &Value::Null,
+        &status,
+        &Value::Null,
+        Some(40.),
+        Some(20.),
+    );
+    assert!(streams.parallel.contains("codex"));
+    assert!(!streams.serial.contains("codex"));
+    let past = now - Duration::hours(2);
+    t.provider_pacing
+        .entry("codex".into())
+        .or_default()
+        .burn_deadline_at = Some(past);
+    assert_eq!(read(&t).burn_deadline_at, Some(past));
+    t.provider_pacing.get_mut("codex").unwrap().burn_deadline_at = Some(now - Duration::days(2));
+    assert_eq!(
+        burn_deadline(&status, Some(&t), "openai", now),
+        Some(future)
+    );
+    t.provider_pacing.remove("openai");
+    assert_eq!(read(&t).burn_deadline_at, None);
 }

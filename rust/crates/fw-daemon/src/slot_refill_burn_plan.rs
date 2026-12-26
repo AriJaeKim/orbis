@@ -2,10 +2,11 @@
 use super::*;
 use crate::dispatch_eval::{self as eval, MeterReading, ProviderKind, QuotaWindow};
 use crate::runner::SessionService;
+use crate::slot_refill_concurrency::burn_deadline;
 use chrono::{DateTime, Utc};
 use fw_core::pacing::burn_plan::{
     BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow,
-    State, Window,
+    State, Task, Window, same_reset,
 };
 
 type Plans = BTreeMap<String, BurnPlan>;
@@ -17,13 +18,6 @@ const CLOUD: [ProviderKind; 3] = [
 
 fn date(seconds: f64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)
-}
-
-fn optional_pct(value: &Value, key: &str, default: f64) -> Option<f64> {
-    match value.get(key) {
-        None => Some(default),
-        Some(v) => v.as_f64().filter(|p| (0.0..=100.0).contains(p)),
-    }
 }
 
 pub(super) fn reading(
@@ -58,7 +52,7 @@ pub(super) fn reading(
     let settings = aliases
         .iter()
         .filter_map(|&name| t.provider_pacing.get(name));
-    let deadline = settings.clone().filter_map(|p| p.burn_deadline_at).min();
+    let deadline = burn_deadline(status, Some(t), key, now);
     let cap = settings
         .clone()
         .filter_map(|p| p.hard_cap_pct)
@@ -77,7 +71,10 @@ pub(super) fn reading(
         Some(Window {
             used_pct: q.pct,
             reset_at: date(now.timestamp_millis() as f64 / 1000.0 + q.reset_in_s?)?,
-            reserved_pct: optional_pct(meter, reserved, 0.0)?,
+            reserved_pct: match meter.get(reserved) {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_f64()?),
+            },
             configured_cap: configured.unwrap_or(100.0).min(cap),
         })
     };
@@ -129,7 +126,7 @@ pub(super) fn reading(
             if w.get("window_min")
                 .is_some_and(|v| v.as_u64() != Some(if short { 300 } else { 10_080 }))
                 || w["pct"].as_f64()? != expected.used_pct
-                || date(eval::window_reset_s(w)?)? != expected.reset_at
+                || !same_reset(date(eval::window_reset_s(w)?)?, expected.reset_at)
                 || w["stale"] == true
                 || w["reset_passed"] == true
                 || ["account", "account_id", "provider"]
@@ -242,14 +239,26 @@ fn workers(dir: &Path, svc: &SessionService) -> Option<(BTreeMap<String, Work>, 
     complete.then_some((work, builds))
 }
 
-pub(super) fn auto(modes: &Value, t: &ToggleState, key: &str) -> bool {
+pub(super) fn stop_overloaded(dir: &Path, sessions: Option<&SessionService>, ram: Option<f64>) {
+    if ram.is_some_and(|v| v > RAM_STOP_PCT)
+        && let Some(svc) = sessions
+        && let Some((_, builds)) = workers(dir, svc)
+    {
+        for id in builds {
+            let _ = svc.cancel_delegate(&id, Some("host RAM stop".into()), Utc::now());
+        }
+    }
+}
+
+pub(super) fn auto(
+    status: &Value,
+    modes: &Value,
+    t: &ToggleState,
+    key: &str,
+    now: DateTime<Utc>,
+) -> bool {
     let aliases = crate::web_host_routes::provider_name_aliases(key);
-    let deadline = aliases.iter().any(|&n| {
-        t.provider_pacing
-            .get(n)
-            .is_some_and(|p| p.burn_deadline_at.is_some())
-    });
-    deadline
+    burn_deadline(status, Some(t), key, now).is_some()
         || aliases.iter().all(|&n| {
             matches!(
                 modes["provider_pacing_modes"][n].as_str(),
@@ -263,7 +272,6 @@ pub(super) struct Batch {
     pub plans: Plans,
     pub controlled: std::collections::BTreeSet<String>,
     pub heavy: usize,
-    pub reserved: usize,
 }
 
 impl Batch {
@@ -328,7 +336,6 @@ impl Batch {
     pub fn consume(&mut self, c: &RefillCandidate, controller: &mut Controller) {
         if c.is_heavy_local {
             self.heavy += 1;
-            self.reserved += 1;
         }
         if let Some(p) = self.plans.get_mut(&c.provider) {
             if self.controlled.contains(&c.provider)
@@ -374,22 +381,17 @@ pub(super) fn prepare(
         }
     }
     let mut batch = Batch::default();
-    if sessions.is_some() && occupancy.is_none() {
-        batch.reserved = MAX_HEAVY;
-    }
-    if let Some((_, builds)) = &occupancy {
-        batch.reserved = builds.len();
-        if snapshot.current_ram_pct.is_some_and(|v| v > RAM_STOP_PCT)
-            && let Some(svc) = sessions
-        {
-            for id in builds {
-                let _ = svc.cancel_delegate(id, Some("host RAM stop".into()), now);
-            }
-        }
-    }
+    let reserved = match (&occupancy, sessions) {
+        (Some((_, builds)), Some(svc)) => svc
+            .active_write_count()
+            .unwrap_or(MAX_HEAVY)
+            .max(builds.len()),
+        (None, Some(_)) => MAX_HEAVY,
+        _ => 0,
+    };
     // Launch reservations can exist before the first compiler process.
     // Without a reliable PID association, never assume two jobs are the same.
-    batch.heavy = snapshot.active_heavy_local.saturating_add(batch.reserved);
+    batch.heavy = snapshot.active_heavy_local.saturating_add(reserved);
     let ram = snapshot.current_ram_pct;
     let cpu = snapshot.current_cpu_pct;
     let capacity = crate::engine_limits_gate::refill_capacity(t, policy, true, ram, cpu);
@@ -407,7 +409,7 @@ pub(super) fn prepare(
     };
     for kind in CLOUD {
         let key = kind.as_str();
-        let controlled = auto(&modes, t, key);
+        let controlled = auto(status, &modes, t, key, now);
         if controlled {
             batch.controlled.insert(key.into());
         }
@@ -432,12 +434,20 @@ pub(super) fn prepare(
             if all.values().map(|v| v.active).sum::<usize>() != active? {
                 worker_hours = None;
             }
-            let demand = |heavy| {
-                candidates
-                    .iter()
-                    .filter(|c| c.provider == key && c.is_heavy_local == heavy)
-                    .count()
-            };
+            let mut ordered: Vec<_> = candidates.iter().filter(|c| c.provider == key).collect();
+            ordered.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
+            let tasks: Vec<_> = ordered
+                .iter()
+                .map(|c| {
+                    if c.is_heavy_local {
+                        Task::Heavy
+                    } else if c.remote_eligible {
+                        Task::PortableLight
+                    } else {
+                        Task::LocalLight
+                    }
+                })
+                .collect();
             let mut streams = capacity.saturating_sub(active?.saturating_sub(work.active));
             for p in crate::web_host_routes::provider_name_aliases(key)
                 .iter()
@@ -457,8 +467,7 @@ pub(super) fn prepare(
             hosts.push(local.clone());
             let inputs = Demand {
                 active: work.active,
-                heavy_tasks: demand(true),
-                light_tasks: demand(false),
+                tasks: &tasks,
                 stream_capacity: streams,
                 hosts: &hosts,
                 worker_hours,
@@ -499,8 +508,7 @@ pub(crate) fn published(
             r,
             Demand {
                 active: 0,
-                heavy_tasks: 0,
-                light_tasks: 0,
+                tasks: &[],
                 stream_capacity: 0,
                 hosts: &[],
                 worker_hours: None,
@@ -560,7 +568,7 @@ impl Batch {
         locked: Option<&ToggleState>,
         ram: Option<f64>,
         cpu: Option<f64>,
-        jobs: fn() -> Option<usize>,
+        jobs: impl FnOnce() -> Option<usize>,
     ) -> Result<(), &'static str> {
         if locked.is_some_and(|s| {
             s.provider_pacing != old.provider_pacing || s.providers != old.providers
@@ -578,13 +586,12 @@ impl Batch {
         if ram.is_none_or(|v| c.is_heavy_local && v > RAM_START_PCT) {
             return Err("ram_guard");
         }
-        if cpu.is_some_and(|v| v > fw_core::pacing::burn_plan::CPU_MAX_PCT) {
+        if cpu.map_or(c.is_heavy_local, |v| {
+            !(0.0..=fw_core::pacing::burn_plan::CPU_MAX_PCT).contains(&v)
+        }) {
             return Err("cpu_guard");
         }
-        if c.is_heavy_local
-            && (self.heavy >= MAX_HEAVY
-                || jobs().is_none_or(|n| n.saturating_add(self.reserved) >= MAX_HEAVY))
-        {
+        if c.is_heavy_local && (self.heavy >= MAX_HEAVY || jobs().is_none_or(|n| n >= MAX_HEAVY)) {
             return Err("stream_limit");
         }
         Ok(())

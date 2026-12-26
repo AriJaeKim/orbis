@@ -191,6 +191,7 @@ pub struct SessionService {
     pub(crate) delegate_logs_enabled: bool,
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
+    pub(crate) write_placement: Mutex<()>,
     pub(crate) managed_policy_path: PathBuf,
     retries: Arc<Mutex<delivery::Retries>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
@@ -253,6 +254,7 @@ impl SessionService {
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
             runner,
+            write_placement: Mutex::new(()),
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
             retries: Arc::default(),
             wakeups: Arc::new(Mutex::new(Vec::new())),
@@ -585,7 +587,10 @@ impl SessionService {
         self.runner.as_ref()?.refill_occupancy(persisted, own_permit)
     }
 
-    /// Each live native delegate consumes one heavy job slot.
+    pub(crate) fn active_write_count(&self) -> Option<usize> {
+        self.runner.as_ref()?.active_write_count()
+    }
+
     pub(crate) fn active_delegate_count(&self) -> Option<usize> {
         self.runner.as_ref()?.active_delegate_count()
     }

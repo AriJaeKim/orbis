@@ -12,6 +12,12 @@ pub const CPU_MAX_PCT: f64 = 95.0;
 const SECONDS_PER_HOUR: f64 = 3600.0;
 const LOW: f64 = 0.90;
 const HIGH: f64 = 1.10;
+pub const RESET_ROUNDING_TOLERANCE_S: i64 = 2;
+
+pub fn same_reset(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
+    (a - b).abs() <= chrono::Duration::seconds(RESET_ROUNDING_TOLERANCE_S)
+}
+
 const READINGS: i8 = 2;
 
 #[derive(Clone, Copy, Debug)]
@@ -19,7 +25,7 @@ pub struct Window {
     pub used_pct: f64,
     pub reset_at: DateTime<Utc>,
     pub configured_cap: f64,
-    pub reserved_pct: f64,
+    pub reserved_pct: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,20 +140,28 @@ impl Window {
     fn valid(self, now: DateTime<Utc>, duration_minutes: f64) -> bool {
         pct(self.used_pct)
             && pct(self.configured_cap)
-            && pct(self.reserved_pct)
+            && self.reserved_pct.is_none_or(pct)
             && hours(now, self.reset_at) > 0.0
             && hours(now, self.reset_at) <= duration_minutes / 60.0
     }
 
     fn budget(self, cap: f64) -> f64 {
-        (self.configured_cap.min(cap) - self.used_pct - self.reserved_pct).max(0.0)
+        (self.configured_cap.min(cap) - self.used_pct - self.reserved_pct.unwrap_or_default())
+            .max(0.0)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    Heavy,
+    LocalLight,
+    PortableLight,
 }
 
 pub struct Demand<'a> {
     pub active: usize,
-    pub heavy_tasks: usize,
-    pub light_tasks: usize,
+    /// Highest priority first. Only portable light work may use a peer.
+    pub tasks: &'a [Task],
     pub stream_capacity: usize,
     pub hosts: &'a [Host],
     /// Active worker time attributable to this account between measurements.
@@ -158,6 +172,7 @@ pub struct Demand<'a> {
 #[derive(Default, Clone, Debug)]
 pub struct History {
     previous: Option<Reading>,
+    mismatch: Option<&'static str>,
     worker_hours: f64,
     weekly_delta: f64,
     paired_weekly: f64,
@@ -172,20 +187,29 @@ impl History {
         self.previous.map(|r| r.observed_at)
     }
 
+    fn rebase(&mut self, r: Reading, reason: &'static str) -> Result<bool, &'static str> {
+        *self = Self {
+            previous: Some(r),
+            mismatch: Some(reason),
+            ..Self::default()
+        };
+        Err(reason)
+    }
+
     fn observe(&mut self, r: Reading, worker_hours: Option<f64>) -> Result<bool, &'static str> {
         if let Some(old) = self.previous {
             if r.observed_at < old.observed_at {
                 return Err("out_of_order");
             }
-            if r.weekly.reset_at != old.weekly.reset_at {
+            if !same_reset(r.weekly.reset_at, old.weekly.reset_at) {
                 if r.observed_at < old.weekly.reset_at {
-                    return Err("weekly_reset_mismatch");
+                    return self.rebase(r, "weekly_reset_mismatch");
                 }
                 *self = Self::default();
             } else {
                 let delta = r.weekly.used_pct - old.weekly.used_pct;
                 if delta < 0.0 || (r.observed_at == old.observed_at && delta != 0.0) {
-                    return Err("weekly_usage_mismatch");
+                    return self.rebase(r, "weekly_usage_mismatch");
                 }
                 let pair = match (r.five_hour, old.five_hour) {
                     (ShortWindow::WeeklyOnly, ShortWindow::WeeklyOnly) => None,
@@ -193,22 +217,22 @@ impl History {
                         ShortWindow::Active { window: new, .. },
                         ShortWindow::Active { window: prev, .. },
                     ) => {
-                        if prev.reset_at == new.reset_at {
+                        if same_reset(prev.reset_at, new.reset_at) {
                             let change = new.used_pct - prev.used_pct;
                             if change < 0.0 || (change != 0.0 && r.observed_at == old.observed_at) {
-                                return Err("five_hour_usage_mismatch");
+                                return self.rebase(r, "five_hour_usage_mismatch");
                             }
                             Some(change)
                         } else if r.observed_at >= prev.reset_at {
                             None
                         } else {
-                            return Err("five_hour_reset_mismatch");
+                            return self.rebase(r, "five_hour_reset_mismatch");
                         }
                     }
-                    _ => return Err("window_mismatch"),
+                    _ => return self.rebase(r, "window_mismatch"),
                 };
                 if r.observed_at == old.observed_at {
-                    return Ok(false);
+                    return self.mismatch.map_or(Ok(false), Err);
                 }
                 if let Some(h) = worker_hours.filter(|h| h.is_finite() && *h > 0.0) {
                     self.worker_hours += h;
@@ -220,6 +244,7 @@ impl History {
                 }
             }
         }
+        self.mismatch = None;
         self.previous = Some(r);
         Ok(true)
     }
@@ -273,7 +298,7 @@ impl History {
         let allowed = available / remaining_hours;
         let mut out = BurnPlan {
             weekly_used_pct: Some(r.weekly.used_pct),
-            reserved_weekly_pct: Some(r.weekly.reserved_pct),
+            reserved_weekly_pct: r.weekly.reserved_pct,
             five_hour_used_pct: match r.five_hour {
                 ShortWindow::Active { window, .. } => Some(window.used_pct),
                 _ => None,
@@ -293,7 +318,7 @@ impl History {
             // Learn the conversion from simultaneous account deltas, never tokens.
             let conversion = k.or_else(|| {
                 (self.paired_short > 0.0 && self.paired_weekly > 0.0)
-                    .then(|| self.paired_short / self.paired_weekly)
+                    .then_some(self.paired_short / self.paired_weekly)
             });
             if let Some(k) = conversion {
                 let limit = budget / (k * hours(now, end));
@@ -319,10 +344,7 @@ impl History {
         } else {
             (rate / measured).ceil() as usize
         };
-        let eligible = d
-            .active
-            .saturating_add(d.heavy_tasks)
-            .saturating_add(d.light_tasks);
+        let eligible = d.active.saturating_add(d.tasks.len());
         out.target_concurrent_workers = desired.min(eligible).min(d.stream_capacity);
         if fresh {
             let actual = measured * d.active as f64;
@@ -355,30 +377,41 @@ impl History {
         let hard_down = d.active > d.stream_capacity || (calibrating && d.active > 1);
         let increase = calibrating || step > 0;
         let mut slots = usize::from(increase && out.target_concurrent_workers > d.active);
-        let mut builds = d.heavy_tasks;
-        let mut light = d.light_tasks;
-        for h in d.hosts {
-            let stop = h.ram_pct.is_some_and(|r| r > RAM_STOP_PCT);
-            let safe = h.ram_pct.is_some_and(|v| pct(v) && v <= RAM_START_PCT)
-                && pct(h.cpu_limit_pct)
-                && h.cpu_pct
-                    .is_some_and(|v| pct(v) && v <= h.cpu_limit_pct.min(CPU_MAX_PCT));
-            let free = if safe { slots.min(h.streams) } else { 0 };
-            let heavy = builds
-                .min(free)
-                .min(h.max_heavy.min(MAX_HEAVY).saturating_sub(h.active_heavy));
-            let reviews = light.min(free - heavy);
-            builds -= heavy;
-            light -= reviews;
-            slots -= heavy + reviews;
-            out.heavy_build_slots += heavy;
-            out.light_swarm_slots += reviews;
-            out.hosts.push(HostPlan {
+        out.hosts = d
+            .hosts
+            .iter()
+            .map(|h| HostPlan {
                 host_id: h.id.clone(),
-                heavy_build_slots: heavy,
-                light_swarm_slots: reviews,
-                stop_heavy: stop,
-            });
+                heavy_build_slots: 0,
+                light_swarm_slots: 0,
+                stop_heavy: h.ram_pct.is_some_and(|r| r > RAM_STOP_PCT),
+            })
+            .collect();
+        // One admission per step. Rank work before hosts, preserving host
+        // preference only among computers able to run that specific task.
+        if slots > 0 {
+            for &task in d.tasks {
+                let selected = d.hosts.iter().position(|h| {
+                    h.streams > 0
+                        && h.ram_pct.is_some_and(|v| pct(v) && v <= RAM_START_PCT)
+                        && pct(h.cpu_limit_pct)
+                        && h.cpu_pct
+                            .is_some_and(|v| pct(v) && v <= h.cpu_limit_pct.min(CPU_MAX_PCT))
+                        && (task == Task::PortableLight || h.id == crate::elastic_pools::LOCAL_HOST)
+                        && (task != Task::Heavy || h.active_heavy < h.max_heavy.min(MAX_HEAVY))
+                });
+                if let Some(i) = selected {
+                    if task == Task::Heavy {
+                        out.hosts[i].heavy_build_slots = 1;
+                        out.heavy_build_slots = 1;
+                    } else {
+                        out.hosts[i].light_swarm_slots = 1;
+                        out.light_swarm_slots = 1;
+                    }
+                    slots = 0;
+                    break;
+                }
+            }
         }
         out.new_admissions = out.heavy_build_slots + out.light_swarm_slots;
         let down = hard_down || (step < 0 && d.active > 0);
@@ -397,7 +430,7 @@ impl History {
         out.projected_remaining_at_reset_pct = observed.map(|v| {
             (100.0
                 - r.weekly.used_pct
-                - r.weekly.reserved_pct
+                - r.weekly.reserved_pct.unwrap_or_default()
                 - v * projected as f64 * remaining_hours)
                 .max(0.0)
         });
@@ -430,163 +463,4 @@ impl History {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Duration;
-    fn reading() -> Reading {
-        let observed_at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        Reading {
-            observed_at,
-            weekly: Window {
-                used_pct: 25.0,
-                reset_at: observed_at + Duration::hours(60),
-                configured_cap: 90.0,
-                reserved_pct: 6.0,
-            },
-            authorized_cap: 85.0,
-            five_hour: ShortWindow::WeeklyOnly,
-            burn_deadline_at: None,
-        }
-    }
-    fn host() -> Host {
-        Host {
-            id: "local".into(),
-            ram_pct: Some(85.0),
-            cpu_pct: Some(90.0),
-            cpu_limit_pct: 90.0,
-            streams: 7,
-            active_heavy: 0,
-            max_heavy: 7,
-        }
-    }
-    fn demand(hosts: &[Host], active: usize) -> Demand<'_> {
-        Demand {
-            active,
-            heavy_tasks: 3,
-            light_tasks: 4,
-            stream_capacity: 7,
-            hosts,
-            worker_hours: Some(1.0),
-        }
-    }
-
-    #[test]
-    fn pacing_budget_uses_live_reset_caps_reservations_and_optional_deadline() {
-        let mut r = reading();
-        let mut h = History::default();
-        let run = |h: &mut History, r: Reading| h.plan(r.observed_at, r, demand(&[host()], 0));
-        let p = run(&mut h, r);
-        assert_eq!(p.required_burn_rate_pct_per_hr, Some(1.25));
-        assert_eq!(p.allowed_rate_pct_per_hr, Some(0.9));
-        assert_eq!(p.five_hour_rate_limit, None);
-        assert_eq!((p.state, p.new_admissions), (State::Calibrating, 1));
-        r.burn_deadline_at = Some(r.observed_at + Duration::hours(20));
-        let p = run(&mut h, r);
-        assert_eq!(p.allowed_rate_pct_per_hr, Some(2.7));
-        assert_eq!(p.meter_reset_at, Some(r.weekly.reset_at));
-        r.burn_deadline_at = Some(r.weekly.reset_at + Duration::hours(10));
-        assert_eq!(run(&mut h, r).effective_reset_at, Some(r.weekly.reset_at));
-        r.burn_deadline_at = Some(r.observed_at);
-        assert_eq!(run(&mut h, r).state, State::Hold);
-        r.burn_deadline_at = None;
-        r.five_hour = ShortWindow::Active {
-            window: Window {
-                used_pct: 72.0,
-                reserved_pct: 4.0,
-                configured_cap: 81.0,
-                reset_at: r.observed_at + Duration::hours(4),
-            },
-            reserve_pct: 20.0,
-            k: Some(2.0),
-        };
-        let p = run(&mut History::default(), r);
-        assert_eq!(p.five_hour_budget_pct, Some(4.0));
-        assert_eq!(p.five_hour_rate_limit, Some(0.5));
-        assert!(p.reason_codes.contains(&"five_hour_binding".into()));
-        let json = serde_json::to_string(&p).unwrap();
-        assert_eq!(serde_json::from_str::<BurnPlan>(&json).unwrap(), p);
-    }
-
-    #[test]
-    fn pacing_invalid_stale_expired_or_mismatched_readings_hold() {
-        let mut r = reading();
-        let mut history = History::default();
-        let run = |h: &mut History, now, r| h.plan(now, r, demand(&[host()], 0));
-        let now = r.observed_at;
-        assert_eq!(
-            run(&mut history, now + Duration::hours(2), r).state,
-            State::Hold
-        );
-        assert_eq!(
-            run(
-                &mut history,
-                now,
-                Reading {
-                    five_hour: ShortWindow::Unknown,
-                    ..r
-                }
-            )
-            .state,
-            State::Hold
-        );
-        assert_eq!(run(&mut history, now, r).state, State::Calibrating);
-        r.weekly.reset_at += Duration::hours(1);
-        assert_eq!(run(&mut history, now, r).state, State::Hold);
-        r.weekly.reset_at = now;
-        assert_eq!(run(&mut history, now, r).state, State::Hold);
-        r.weekly.used_pct = f64::NAN;
-        assert_eq!(run(&mut history, now, r).state, State::Hold);
-    }
-
-    #[test]
-    fn pacing_hysteresis_counts_distinct_samples_and_uses_worker_hours() {
-        let mut r = reading();
-        let mut history = History::default();
-        let run = |h: &mut History, r: Reading, active| {
-            h.plan(r.observed_at, r, demand(&[host()], active))
-        };
-        assert_eq!(run(&mut history, r, 1).new_admissions, 0);
-        r.observed_at += Duration::hours(1);
-        r.weekly.used_pct += 0.25;
-        for _ in 0..3 {
-            let p = run(&mut history, r, 1);
-            assert_eq!(p.state, State::Maintain);
-            assert_eq!(p.observed_pct_per_worker_hr, Some(0.25));
-            assert_eq!(p.target_concurrent_workers, 4);
-        }
-        r.observed_at += Duration::hours(1);
-        r.weekly.used_pct += 0.25;
-        let p = run(&mut history, r, 1);
-        assert_eq!((p.state, p.new_admissions), (State::Burn, 1));
-        assert_eq!(run(&mut history, r, 2).new_admissions, 0);
-        for expected in [State::Maintain, State::StepDown] {
-            r.observed_at += Duration::hours(1);
-            r.weekly.used_pct += 2.0;
-            let p = run(&mut history, r, 2);
-            assert_eq!(p.state, expected);
-            assert_eq!(
-                p.next_concurrent_workers,
-                if expected == State::StepDown { 1 } else { 2 }
-            );
-            assert_eq!(p.new_admissions, 0);
-        }
-    }
-
-    #[test]
-    fn pacing_host_limits_leave_light_tasks_independent() {
-        let r = reading();
-        let mut h = host();
-        h.active_heavy = 2;
-        let plan = |h: Host| History::default().plan(r.observed_at, r, demand(&[h], 0));
-        let p = plan(h.clone());
-        assert_eq!((p.heavy_build_slots, p.light_swarm_slots), (0, 1));
-        h.cpu_pct = Some(94.0);
-        assert_eq!(plan(h.clone()).state, State::Hold);
-        h.cpu_limit_pct = 95.0;
-        assert_eq!(plan(h.clone()).new_admissions, 1);
-        h.ram_pct = Some(86.0);
-        assert_eq!(plan(h.clone()).new_admissions, 0);
-        h.ram_pct = Some(91.0);
-        assert!(plan(h).hosts[0].stop_heavy);
-    }
-}
+mod tests;

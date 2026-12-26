@@ -715,6 +715,9 @@ fn place_admitted_delegate(
     if input.prompt.len() > balance.scheduled_request_bytes.unwrap_or(packet_prompt.len()) + supplement_limit {
         return Err(error(413,"protected_context_too_large"));
     }
+    let _write_slot = balance.balancer
+        .filter(|_| mode != PermissionMode::ReadOnly)
+        .map(|b| b.reserve_write(svc, balance.telemetry)).transpose()?;
     match svc.create_prepared_delegate(
         StartDelegateRequest {
             id: input.id,

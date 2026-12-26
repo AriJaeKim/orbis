@@ -88,10 +88,15 @@ impl StreamOutput {
 }
 
 pub(super) fn count_in_flight(runs: &RunsState) -> usize {
+    count_matching(runs, false)
+}
+
+pub(super) fn count_matching(runs: &RunsState, write_only: bool) -> usize {
     // The monitor records the terminal state after process cleanup. Completion
     // delivery may still be running, but it no longer holds an execution slot.
     runs.entries
         .values()
+        .filter(|entry| !write_only || entry.write)
         .filter(|entry| {
             entry
                 .control

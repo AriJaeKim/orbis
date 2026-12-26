@@ -45,6 +45,43 @@ pub(crate) fn burn_requests_parallel(
         .any(|key| burn_raises_quota_cap(modes, toggles, key))
 }
 
+/// A deadline belongs to one weekly window. Keep an elapsed deadline
+/// binding until the meter proves that the next window has started.
+pub(crate) fn burn_deadline(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    use crate::dispatch_eval::{MeterReading, ProviderKind, read_cloud_meter};
+    let aliases = provider_name_aliases(provider);
+    let settings = &toggles?.provider_pacing;
+    let deadlines = aliases
+        .iter()
+        .filter_map(|&key| settings.get(key)?.burn_deadline_at);
+    let first = deadlines.clone().min()?;
+    if first > now {
+        return Some(first);
+    }
+    let kind = ProviderKind::ALL
+        .into_iter()
+        .find(|k| k.has_weekly_quota() && aliases.contains(&k.as_str()))?;
+    let MeterReading::Known {
+        weekly: Some(weekly),
+        ..
+    } = read_cloud_meter(status, kind, now)
+    else {
+        return Some(first);
+    };
+    let Some(left) = weekly.reset_in_s else {
+        return Some(first);
+    };
+    let elapsed = fw_core::maximize_usage::WEEKLY_WINDOW_MINUTES * 60.0 - left;
+    deadlines
+        .filter(|at| *at > now || (now - *at).num_milliseconds() as f64 / 1000.0 < elapsed)
+        .min()
+}
+
 /// Whether RAM or CPU is inside the step-down band below its gate. An unknown reading is not.
 pub(crate) fn host_constrained(
     policy: &SlotRefillPolicy,
@@ -70,6 +107,10 @@ pub(crate) fn stream_concurrency(
     host_constrained: bool,
     now: DateTime<Utc>,
 ) -> StreamConcurrency {
+    if !host_constrained && burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now)
+    {
+        return StreamConcurrency::Parallel;
+    }
     let in_effect = pacing_modes_in_effect(modes, toggles, provider);
     let any = |wanted| in_effect.iter().any(|mode| mode.concurrency() == wanted);
     if any(PacingConcurrency::Serial) {
