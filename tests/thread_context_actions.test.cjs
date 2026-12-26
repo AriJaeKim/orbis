@@ -88,3 +88,17 @@ test("a late response cannot change feedback for a newly selected thread", async
   ui.window["fw:active-thread-changed"]();
   assert.equal(ui.group.hidden, true);
 });
+
+test("delegated thread keys keep literal %3A through one layer of path encoding", async () => {
+  const child = "t3:thread:delegated-task:command%3A1";
+  const ui = await setup(child, body => ({ schema_version: 1, thread_key: child, run_id: "r", ...body }));
+  ui.window.confirm = () => true;
+  assert.equal(ui.group.hidden, false);
+  await ui.clear.click();
+  assert.deepEqual(ui.calls, [["POST", "/v1/threads/t3%3Athread%3Adelegated-task%3Acommand%253A1/context",
+    {action: "clear_context"}]]);
+  assert.match(ui.status.textContent, /Fresh turn started/);
+  ui.window.__fwActiveChatThreadId = child.replace("%3A", "%253A");
+  ui.window["fw:active-thread-changed"]();
+  assert.equal(ui.group.hidden, true);
+});

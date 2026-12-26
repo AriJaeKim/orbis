@@ -34,6 +34,13 @@ pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct PendingT3Context {
+    pub run_id: String,
+    pub bookmark_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadProfile {
     pub schema_version: u32,
     pub revision: u64,
@@ -42,6 +49,8 @@ pub struct ThreadProfile {
     pub overrides: ThreadOverrides,
     pub bindings: ThreadBindings,
     pub runtime: ThreadRuntime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_t3_context: Option<PendingT3Context>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) projection: Option<Projection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +67,7 @@ impl ThreadProfile {
             overrides: ThreadOverrides::default(),
             bindings: ThreadBindings::default(),
             runtime: ThreadRuntime::default(),
+            pending_t3_context: None,
             projection: None,
             projection_user: None,
         }

@@ -51,7 +51,8 @@ export function T3ThreadTranscript({ threadId, reader = sharedReader }: { thread
   return (
     <div className="fw-subagent-block" aria-label="T3 messages" aria-busy={current?.loading ?? true}>
       <h4 className="fw-subagent-section-label">Latest messages</h4>
-      <ThreadContextActions key={id} threadId={"t3:" + id} disabled={current?.loading} />
+      <ThreadContextActions key={id} threadId={"t3:" + id} disabled={current?.loading ?? true}
+        onSuccess={() => void reader.open(id, setView)} />
       {page?.next_before_id ? (
         <button type="button" className="fw-subagent-back" disabled={current?.loading}
           onClick={() => void reader.loadEarlier(id, setView)}>Load earlier</button>

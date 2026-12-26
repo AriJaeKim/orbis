@@ -50,8 +50,8 @@ export function parseThreadKey(raw: string): ParsedThreadKey {
       !inner
       || inner.length > 256
       || inner.includes("..")
-      || value.includes("%")
-      || !/^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/.test(inner)
+      || (inner.includes("%") && !inner.startsWith("thread:delegated-task:"))
+      || !/^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/.test(inner)
     ) {
       throw new Error("Invalid t3 thread key");
     }
@@ -68,7 +68,10 @@ export async function changeThreadContext(threadId: string, action: ThreadContex
   const { key, kind } = parseThreadKey(threadId);
   const result = useBrowser()
     ? await V1_CLIENT.postThreadsIdContext(
-      (method, path) => browserDaemonFetchJson({ method, path, body: { action }, requireSchemaVersion: true }),
+      (method, path) => browserDaemonFetchJson({
+        method, path, body: { action }, requireSchemaVersion: true,
+        timeoutMs: kind === "t3" ? 30_000 : undefined,
+      }),
       key,
     )
     : await invoke<unknown>("daemon_change_thread_context", { threadKey: key, action });

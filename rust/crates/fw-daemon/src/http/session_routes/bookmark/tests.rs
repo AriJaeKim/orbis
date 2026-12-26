@@ -68,6 +68,28 @@ fn context_actions_keep_transcript_and_commit_only_fresh_history() {
 }
 
 #[test]
+fn context_actions_require_auth_and_a_safe_handoff_source() {
+    let dir = TempDir::new("context-auth");
+    let root = dir.path();
+    let svc = SessionService::without_runner(ThreadStore::open(root).unwrap());
+    let empty = json!({});
+    let snap = Snapshot { status: &empty, providers: &empty };
+    let body = r#"{"action":"clear_and_restore"}"#;
+    for id in ["main-console", "t3%3Amcp%3A1"] {
+        let raw = format!("POST /v1/threads/{id}/context HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert_eq!(route_with_sessions(raw.as_bytes(), &snap, Some(&svc), None, Utc::now()).status, 401);
+    }
+    request(root, "POST", "main-console", "messages",
+        r#"{"role":"assistant","content":"PRIVATE KEY-----"}"#, 201);
+    assert_eq!(request(root, "POST", "main-console", "context", body, 409)["error"]["code"], "no_handoff_source");
+    assert!(svc.get_thread("main-console").unwrap().clear_events.is_empty());
+    let child = "t3%3Athread%3Adelegated-task%3Ax%253A1";
+    assert_eq!(request(root, "POST", child, "context", body, 503)["error"]["code"], "t3_offline");
+    let saved = request(root, "POST", child, "bookmark", r#"{"summary":"checkpoint"}"#, 200);
+    assert_eq!(saved["thread_key"], "t3:thread:delegated-task:x%3A1");
+}
+
+#[test]
 fn context_actions_reject_invalid_missing_archived_busy_and_offline_threads() {
     let dir = TempDir::new("context-rejections");
     let root = dir.path();

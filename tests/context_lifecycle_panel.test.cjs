@@ -738,8 +738,8 @@ test("default lifecycle evaluator submits supported codex/gpt-6.3-astra payload"
   assert.match(panel.status(), /Load a thread before modifying lifecycle state/);
 });
 
-test("preserves unsupported %3A T3 child key and disables mutations without falling back to main-console", async () => {
-  const unsupported = "t3:thread:delegated-task:command%3A1";
+test("preserves unsupported %2F T3 child key and disables mutations without falling back to main-console", async () => {
+  const unsupported = "t3:thread:delegated-task:command%2F1";
   const panel = await openPanel((path) => {
     if (path.includes("thr-valid/profile")) return baseProfile("orbis:thr-valid");
     if (path.includes("thr-valid/health")) return baseHealth("orbis:thr-valid", {pct: 25});
@@ -764,7 +764,7 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   panel.forms[0].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   assert.equal(panel.findAll(n => n.textContent === "Save profile")[0].disabled, false);
-  // Cached panel reopened after switching active thread to unsupported %3A child must not query previous thread
+  // Cached panel reopened after switching active thread to unsupported %2F child must not query previous thread
   let mainCalls = 0;
   const cached = await openPanel((path) => {
     if (path.includes("main-console")) {
@@ -784,7 +784,7 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(cached.findAll(n => n.name === "thread_key")[0].value, unsupported);
   assert.equal(resetBtn.disabled, true, "Reset overrides must be disabled after switching to unsupported child");
 
-  // Delayed in-flight main-console load must not enable Reset overrides after switching to unsupported %3A child
+  // Delayed in-flight main-console load must not enable Reset overrides after switching to unsupported %2F child
   let releaseDelayed = null;
   const raced = await openPanel((path) => {
     if (path.includes("main-console/profile")) {

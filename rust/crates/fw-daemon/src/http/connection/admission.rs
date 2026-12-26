@@ -40,7 +40,8 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
         | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe
-        | Resource::T3Send(_) | Resource::ApprovalRespond(_) | Resource::T3Threads | Resource::Transcribe
+        | Resource::T3Send(_) | Resource::ApprovalRespond(_) | Resource::T3Threads
+        | Resource::ThreadContext(_) | Resource::Transcribe
         | Resource::UpdaterCheck | Resource::Verify | Resource::WorktreePrune => WorkKind::Job,
         // These wait for a person or another agent, and the client repeats them.
         // The emergency stop must stay usable while a restart drains.
@@ -73,7 +74,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::CutoverReadiness | Resource::SafeConsoleCheck | Resource::Threads | Resource::Thread(_)
         | Resource::ThreadMessages(_) | Resource::ThreadClear(_) | Resource::ThreadProfile(_)
         | Resource::ThreadHealth(_) | Resource::ThreadBookmark(_) | Resource::ThreadLifecycle(_)
-        | Resource::ThreadRestore(_) | Resource::ThreadContext(_) | Resource::ThreadHandoff(_) | Resource::ImportHandoff
+        | Resource::ThreadRestore(_) | Resource::ThreadHandoff(_) | Resource::ImportHandoff
         | Resource::ThreadArchive(_) | Resource::ThreadInterrupt(_) | Resource::ContextPolicy
         | Resource::Delegate(_) | Resource::DelegateCancel(_) | Resource::DelegateLogs(_)
         | Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_) | Resource::Reviews
@@ -207,6 +208,7 @@ mod tests {
             (Resource::T3Send("t"), WorkKind::Job),
             (Resource::ApprovalRespond("t"), WorkKind::Job),
             (Resource::ApprovalCheck("t"), WorkKind::Callback),
+            (Resource::ThreadContext("t3%3At"), WorkKind::Job),
             (Resource::T3Threads, WorkKind::Job),
             (Resource::PrCiRerun("p"), WorkKind::Job),
             (Resource::MergeTrainBuild, WorkKind::Job),

@@ -11,8 +11,11 @@ impl ThreadKey {
     /// Bare IDs are native for compatibility with the existing session routes.
     pub fn parse(value: &str) -> Result<Self, StoreError> {
         if let Some(raw) = value.strip_prefix("t3:") {
-            // This boundary receives decoded IDs. Do not allow a second encoding.
-            if raw.contains('%') || !crate::t3_chat::valid(raw) {
+            // A delegated child's literal %3A is part of its opaque T3 ID.
+            // The HTTP boundary already decoded the path once.
+            if (raw.contains('%') && !raw.starts_with("thread:delegated-task:"))
+                || !crate::t3_chat::valid(raw)
+            {
                 return Err(StoreError::InvalidInput(
                     "invalid external thread id".into(),
                 ));

@@ -56,12 +56,35 @@ it("locks both buttons during restore, reports failure and can retry", async () 
 it("uses the canonical browser route and rejects an unrelated success response", async () => {
   vi.mocked(shouldUseBrowserDaemonTransport).mockReturnValueOnce(true);
   vi.mocked(browserDaemonFetchJson).mockResolvedValueOnce({ schema_version: 1, thread_key: "other", action: "clear_context" });
-  render(<ThreadContextActions threadId="t3:mcp:launch:1" />);
+  render(<ThreadContextActions threadId="t3:thread:delegated-task:x%3A1" />);
   fireEvent.click(button("Clear Context"));
   fireEvent.click(button("Confirm clear"));
   expect(browserDaemonFetchJson).toHaveBeenCalledWith({
-    method: "POST", path: V1_ROUTES.postThreadsIdContext.replace("{id}", "t3%3Amcp%3Alaunch%3A1"), body: { action: "clear_context" }, requireSchemaVersion: true,
+    method: "POST", path: V1_ROUTES.postThreadsIdContext.replace("{id}", "t3%3Athread%3Adelegated-task%3Ax%253A1"),
+    body: { action: "clear_context" }, requireSchemaVersion: true, timeoutMs: 30_000,
   });
   expect(await screen.findByText(/unconfirmed/)).toBeTruthy();
   expect(button("Clear & Restore").disabled).toBe(false);
+});
+
+it("keeps a request locked across remounts and refreshes only the current subscriber", async () => {
+  let finish!: (reply: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const original = vi.fn(), current = vi.fn();
+  const first = render(<ThreadContextActions threadId="a" onSuccess={original} />);
+  fireEvent.click(button("Clear & Restore"));
+  first.unmount();
+  const second = render(<ThreadContextActions threadId="b" />);
+  expect(button("Clear Context").disabled).toBe(false);
+  second.unmount();
+  render(<ThreadContextActions threadId="orbis:a" onSuccess={current} />);
+  expect(button("Clear & Restore").disabled).toBe(true);
+  expect(button("Clear Context").disabled).toBe(true);
+  fireEvent.click(button("Clear & Restore"));
+  expect(invoke).toHaveBeenCalledTimes(1);
+  finish({ schema_version: 1, thread_key: "orbis:a", action: "clear_and_restore", bookmark_sha256: "f".repeat(64) });
+  expect(await screen.findByText(/handoff restored/)).toBeTruthy();
+  expect(button("Clear Context").disabled).toBe(false);
+  expect(original).not.toHaveBeenCalled();
+  expect(current).toHaveBeenCalledTimes(1);
 });

@@ -22,7 +22,7 @@ fn unavailable(_: rusqlite::Error) -> Response {
 
 // Read availability and the exact source from one SQLite snapshot. A new turn
 // racing the MCP handshake must invalidate the plan, even if it already ended.
-fn source(dir: &Path, id: &str, restore: bool) -> Result<Option<(String, String)>, Response> {
+fn source(dir: &Path, id: &str, restore: bool) -> Result<(String, String), Response> {
     let db = open(dir).map_err(unavailable)?;
     match mailbox_send::read_target(&db, id).map_err(unavailable)? {
         TargetState::Active => {}
@@ -42,23 +42,75 @@ fn source(dir: &Path, id: &str, restore: bool) -> Result<Option<(String, String)
     if busy {
         return Err(error(409, "thread_busy"));
     }
+    // SQLite substr on a BLOB counts bytes. Trim only an incomplete last
+    // codepoint, leaving room for a long multibyte reply to seed the excerpt.
     let latest = db.query_row(
         "SELECT message_id, CASE WHEN ?2 AND role='assistant'
              AND coalesce(json_extract(payload_json,'$.streaming'),0)=0
-             THEN substr(json_extract(payload_json,'$.text'),1,?3) ELSE '' END
+             AND json_type(payload_json,'$.text')='text'
+             THEN substr(CAST(json_extract(payload_json,'$.text') AS BLOB),1,?3) END
          FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role IN ('user','assistant')
          ORDER BY created_at DESC, message_id DESC LIMIT 1",
-        params![id, restore, MAX_MESSAGE_CONTENT_BYTES as i64 + 1],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())),
+        params![id, restore, MAX_MESSAGE_CONTENT_BYTES as i64],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default())),
     ).optional().map_err(unavailable)?;
-    if restore
-        && latest.as_ref().is_none_or(|(_, text)| {
-            text.trim().is_empty() || text.len() > MAX_MESSAGE_CONTENT_BYTES
-        })
-    {
-        return Err(error(409, "no_handoff_source"));
+    let missing = || error(409, "no_handoff_source");
+    let Some((message_id, mut bytes)) = latest else {
+        return Err(if restore {
+            missing()
+        } else {
+            error(409, "context_already_empty")
+        });
+    };
+    if let Err(err) = std::str::from_utf8(&bytes) {
+        if err.error_len().is_some() || bytes.len() != MAX_MESSAGE_CONTENT_BYTES {
+            return Err(missing());
+        }
+        bytes.truncate(err.valid_up_to());
     }
-    Ok(latest)
+    let text = String::from_utf8(bytes).map_err(|_| missing())?;
+    if restore && text.trim().is_empty() {
+        return Err(missing());
+    }
+    Ok((message_id, text))
+}
+
+// Reconcile a queued receipt on the next operator action, including after a
+// daemon restart. Never infer a start from a missing projection.
+fn reconcile(
+    dir: &Path,
+    id: &str,
+    store: &ThreadStore,
+    key: &ThreadKey,
+    now: DateTime<Utc>,
+) -> Result<(), Response> {
+    let uncertain = || error(502, "t3_context_unconfirmed");
+    let Some(pending) = store
+        .thread_profile(key)
+        .map_err(|_| uncertain())?
+        .pending_t3_context
+    else {
+        return Ok(());
+    };
+    let status: Option<String> = open(dir)
+        .map_err(unavailable)?
+        .query_row(
+            "SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?2",
+            params![id, pending.run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(unavailable)?;
+    match status.as_deref() {
+        Some("running" | "completed" | "waiting") => {
+            store.confirm_t3_clear(key, pending.bookmark_sha256.as_deref(), now)
+        }
+        Some("failed" | "cancelled" | "interrupted" | "rolled_back") => {
+            store.retain_t3_submission(key, None, None, now)
+        }
+        _ => return Err(error(409, "t3_context_queued")),
+    }
+    .map_err(|_| uncertain())
 }
 
 pub(crate) fn start(
@@ -97,65 +149,63 @@ fn start_with(
         .strip_prefix("t3:")
         .ok_or_else(|| error(400, "invalid_id"))?;
     let restore = result.action == ThreadContextAction::ClearAndRestore;
+    let store = threads
+        .lock()
+        .map_err(|_| error(503, "sessions_unavailable"))?
+        .clone();
+    let root = store.state_dir();
+    let stopped = || error(503, crate::estop::BLOCKED);
+    let allowed = || !crate::estop::active(root) && sendable(root, id);
+    if crate::estop::active(root) {
+        return Err(stopped());
+    }
+    reconcile(dir, id, &store, key, now)?;
     let latest = source(dir, id, restore)?;
-    let store = || {
-        threads
-            .lock()
-            .map_err(|_| error(503, "sessions_unavailable"))
-    };
-    let root = store()?.state_dir().to_owned();
-    let allowed = || !crate::estop::active(&root) && sendable(&root, id);
-    if !allowed() {
+    if !sendable(root, id) {
         return Err(error(409, "t3_thread_not_sendable"));
     }
     let isolated = |marked: bool| {
-        !crate::toggles::ml_isolation_enabled(&root)
+        !crate::toggles::ml_isolation_enabled(root)
             || !(marked
                 || crate::wake_inbox::delivery_adapter::profile_excluded(threads, key.as_str()))
             || thread_binding(dir, id, DeliveryMode::Auto).is_some()
     };
-    let (message, marked) = if restore {
-        let (_, text) = latest
-            .as_ref()
-            .ok_or_else(|| error(409, "no_handoff_source"))?;
-        let summary = ThreadRecord::handoff_text(id, "t3", text, now)
+    let request_id = generate_id("context").map_err(|_| error(503, "sessions_unavailable"))?;
+    let excluded = || error(409, "claude_ml_context_excluded");
+    let save_failed = || error(503, "bookmark_save_failed");
+    let (tx, message, marked) = if restore {
+        let summary = ThreadRecord::handoff_text(id, "t3", &latest.1, now)
             .map_err(|_| error(409, "no_handoff_source"))?;
-        if !isolated(handoff_has_ml(&summary, true)) {
-            return Err(error(409, "claude_ml_context_excluded"));
-        }
-        let verified = store()?
-            .save_t3_snapshot(key, &summary, now)
-            .map_err(|_| error(503, "bookmark_save_failed"))?;
-        let message = format!(
-            "Restore this handoff as context only. Do not take actions or use tools. Acknowledge and wait for the next instruction.\n\n{}",
-            verified.prompt_context()
-        );
-        // Only the exact generated header is exempt. Check the saved excerpt,
-        // metadata and the rest of the outgoing packet as on native restores.
-        let saved = verified.bookmark.summary.as_str();
-        let marked = handoff_has_ml(saved, true) || packet_has_ml(&message, Some(saved));
-        result.bookmark_sha256 = Some(verified.bookmark.content_sha256);
-        (message, marked)
+        // Inspect the verified form under the writer lock. Resolve binding
+        // outside that lock, then recheck at every transport boundary.
+        let ordinary_allowed = isolated(false);
+        let marked_allowed = isolated(true);
+        let (tx, (message, marked)) = store.stage_t3_snapshot(key, &summary, now, |saved, prompt| {
+            let message = format!(
+                "Restore this handoff as context only. Do not take actions or use tools. Acknowledge and wait for the next instruction.\n\n{prompt}"
+            );
+            let marked = handoff_has_ml(saved, true) || packet_has_ml(&message, Some(saved));
+            (if marked { marked_allowed } else { ordinary_allowed }).then_some((message, marked))
+        }).map_err(|_| save_failed())?.ok_or_else(excluded)?;
+        (Some(tx), message, marked)
     } else {
+        if !isolated(false) {
+            return Err(excluded());
+        }
         (
+            None,
             String::from(
                 "Start with an empty context. Do not resume earlier tasks or use tools. Acknowledge and wait for the next instruction.",
             ),
             false,
         )
     };
-    if !isolated(marked) {
-        return Err(error(409, "claude_ml_context_excluded"));
-    }
     let recheck = |persist: bool| {
         allowed()
             && isolated(marked)
             && source(dir, id, restore).is_ok_and(|current| current == latest)
-            && (!persist
-                || !marked
-                || store().is_ok_and(|s| s.reconcile_takeover(id, None, true).is_ok()))
+            && (!persist || !marked || store.reconcile_takeover(id, None, true).is_ok())
     };
-    let request_id = generate_id("context").map_err(|_| error(503, "sessions_unavailable"))?;
     let submission = send(
         json!({
             "threadId": id, "message": message, "mode": "auto",
@@ -165,37 +215,84 @@ fn start_with(
     );
     cache::forget(dir);
     let uncertain = || error(502, "t3_context_unconfirmed");
-    let data = submission.map_err(|failure| match failure {
-        DeliveryError::NotSendable => error(409, "t3_thread_not_sendable"),
-        DeliveryError::Runtime | DeliveryError::Interaction => error(403, "t3_runtime_restricted"),
-        DeliveryError::Stopped => error(503, crate::estop::BLOCKED),
-        DeliveryError::Unconfirmed => uncertain(),
-        DeliveryError::Unavailable | DeliveryError::RuntimeChanged => {
-            error(503, "t3_send_unavailable")
+    let digest = tx
+        .as_ref()
+        .map(|t| t.verified.bookmark.content_sha256.as_str());
+    match receipt(submission, id) {
+        Ok(Submission::Started(run)) => {
+            store
+                .confirm_t3_clear(key, digest, now)
+                .map_err(|_| uncertain())?;
+            result.run_id = Some(run);
+            result.bookmark_sha256 = digest.map(str::to_owned);
+            Ok(())
         }
-    })?;
+        Ok(Submission::Queued(run)) => {
+            store
+                .retain_t3_submission(key, digest, Some(run), now)
+                .map_err(|_| uncertain())?;
+            Err(error(409, "t3_context_queued"))
+        }
+        Err(DeliveryError::Unconfirmed) => {
+            if digest.is_some() {
+                store
+                    .retain_t3_submission(key, digest, None, now)
+                    .map_err(|_| uncertain())?;
+            }
+            Err(uncertain())
+        }
+        Err(failure) => {
+            if let Some(tx) = tx {
+                store
+                    .rollback_t3_snapshot(key, tx)
+                    .map_err(|_| save_failed())?;
+            }
+            Err(match failure {
+                DeliveryError::NotSendable if crate::estop::active(root) => stopped(),
+                DeliveryError::NotSendable => error(409, "t3_thread_not_sendable"),
+                DeliveryError::Runtime | DeliveryError::Interaction => {
+                    error(403, "t3_runtime_restricted")
+                }
+                DeliveryError::Stopped => stopped(),
+                DeliveryError::Unavailable | DeliveryError::RuntimeChanged => {
+                    error(503, "t3_send_unavailable")
+                }
+                DeliveryError::Unconfirmed => unreachable!(),
+            })
+        }
+    }
+}
+
+enum Submission {
+    Started(String),
+    Queued(String),
+}
+
+fn receipt(
+    submission: Result<Value, DeliveryError>,
+    id: &str,
+) -> Result<Submission, DeliveryError> {
+    let data = submission?;
     let receipt = mcp::checked_receipt(&data, id, |d| matches!(d, "started" | "queued"))
-        .ok_or_else(uncertain)?;
+        .ok_or(DeliveryError::Unconfirmed)?;
     if data.get("accepted").is_some_and(|v| v != true)
         || data.get("ok").is_some_and(|v| v != true)
         || !data["error"].is_null()
         || data.get("freshContext").is_some_and(|v| v != true)
+        || !matches!(
+            receipt["status"].as_str(),
+            Some("preparing" | "starting" | "running" | "completed" | "queued")
+        )
     {
-        return Err(uncertain());
+        return Err(DeliveryError::Unconfirmed);
     }
-    if receipt["delivery"] == "queued" || receipt["status"] == "queued" {
-        return Err(error(409, "t3_context_queued"));
-    }
-    if !matches!(
-        receipt["status"].as_str(),
-        Some("preparing" | "starting" | "running" | "completed")
-    ) {
-        return Err(uncertain());
-    }
-    store()
-        .map_err(|_| uncertain())?
-        .confirm_t3_clear(key, result.bookmark_sha256.as_deref(), now)
-        .map_err(|_| uncertain())?;
-    result.run_id = receipt["run_id"].as_str().map(str::to_owned);
-    Ok(())
+    let queued = receipt["delivery"] == "queued" || receipt["status"] == "queued";
+    let run_id = receipt["run_id"]
+        .as_str()
+        .ok_or(DeliveryError::Unconfirmed)?;
+    Ok(if queued {
+        Submission::Queued(run_id.to_owned())
+    } else {
+        Submission::Started(run_id.to_owned())
+    })
 }

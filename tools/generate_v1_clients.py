@@ -7,7 +7,7 @@ import textwrap
 
 ROOT = Path(__file__).resolve().parents[1]
 V1_PREFIX = "/v1/"
-HEADER = """// GENERATED — DO NOT EDIT
+HEADER = """// GENERATED â€” DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 """
 

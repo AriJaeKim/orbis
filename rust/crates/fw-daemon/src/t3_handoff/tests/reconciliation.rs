@@ -272,6 +272,24 @@ fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
 }
 
 #[test]
+fn context_actions_checkpoint_checks_generated_excerpt_and_omits_snapshot_boilerplate() {
+    let dir = TempDir::new("t3-checkpoint");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    for (text, marked) in [("Check the release notes", false), ("Review embeddings", true)] {
+        let now = chrono::Utc::now();
+        let summary = crate::threads::ThreadRecord::handoff_text("mcp:launch:example", "t3", text, now).unwrap();
+        let (tx, _) = store.stage_t3_snapshot(&key, &summary, now, |_, _| Some(())).unwrap().unwrap();
+        store.confirm_t3_clear(&key, Some(&tx.verified.bookmark.content_sha256), now).unwrap();
+        let mut c = release().checkpoint;
+        prefer_bookmark(dir.path(), &mut c).unwrap();
+        c.sanitize().unwrap();
+        assert!(c.handoff_summary.contains(text));
+        assert_eq!(crate::t3_chat::transfer::excluded(&c), marked);
+    }
+}
+
+#[test]
 fn long_bookmark_keeps_full_digest_generation_and_taint_across_utf8_boundary() {
     let dir = TempDir::new("long-checkpoint");
     let root = dir.path();

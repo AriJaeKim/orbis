@@ -203,7 +203,8 @@ pub(super) fn preflight_head<'a>(
     } else if !is_auth_exempt(res)
         && (matches!(
             res,
-            Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus
+            Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::ThreadContext(_)
+                | Resource::IntegrationStatus
                 | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources

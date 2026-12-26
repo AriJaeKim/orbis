@@ -37,8 +37,8 @@
     if (!value) throw new Error("Thread key is required (orbis:<id> or t3:<id>)");
     if (value.startsWith("t3:")) {
       const inner = value.slice(3);
-      if (!inner || inner.length > 256 || inner.includes("..") || value.includes("%")
-          || !/^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/.test(inner)) {
+      if (!inner || inner.length > 256 || inner.includes("..") || (inner.includes("%") && !inner.startsWith("thread:delegated-task:"))
+          || !/^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/.test(inner)) {
         throw new Error("Invalid t3 thread key");
       }
       return {key: value, kind: "t3", nativeId: null};
@@ -48,7 +48,7 @@
     return {key: "orbis:" + bare, kind: "orbis", nativeId: bare};
   }
   const actions = host.document?.getElementById("threadContextActions");
-  if (actions) import("./thread_context_actions.js").then(m => m.mountContextActions(host, actions, parseThreadKey, request));
+  if (actions) import("./thread_context_actions.js").then(m => m.mountContextActions(host, actions, parseThreadKey, request)).catch(() => {});
   function initialThreadSelection() {
     const active = typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     if (!active) return {raw: "orbis:main-console", parsed: parseThreadKey("orbis:main-console"), error: ""};

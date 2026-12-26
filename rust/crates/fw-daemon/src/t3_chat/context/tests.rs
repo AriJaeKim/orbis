@@ -9,7 +9,7 @@ fn setup() -> (TempDir, Connection, Mutex<ThreadStore>) {
         INSERT INTO projection_projects VALUES('p',NULL,NULL);
         CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,archived_at,deleted_at);
         INSERT INTO orchestration_v2_projection_threads VALUES('mcp:1','p',NULL,NULL);
-        CREATE TABLE orchestration_v2_projection_runs(thread_id,status,completed_at);
+        CREATE TABLE orchestration_v2_projection_runs(thread_id,status,completed_at,run_id);
         CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
         INSERT INTO orchestration_v2_projection_messages VALUES
         ('m1','mcp:1','assistant',1,json_object('text','stale reply')),
@@ -100,6 +100,7 @@ fn context_actions_t3_validate_the_reply_before_publishing_a_bookmark() {
             json!({"text": "partial", "streaming": true}),
             "no_handoff_source",
         ),
+        (json!({"text": {"value":"nested"}}), "no_handoff_source"),
         (
             json!({"text": "Training embeddings"}),
             "claude_ml_context_excluded",
@@ -140,7 +141,7 @@ fn context_actions_t3_refuse_busy_archived_missing_and_races() {
     let (dir, db, threads) = setup();
     let key = ThreadKey::parse("t3:mcp:1").unwrap();
     let mut result = response(ThreadContextAction::ClearContext);
-    let busy = "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','waiting',NULL)";
+    let busy = "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','waiting',NULL,'r:2')";
     let race = start_with(
         dir.path(),
         &threads,
@@ -178,7 +179,6 @@ fn context_actions_t3_refuse_busy_archived_missing_and_races() {
 
 #[test]
 fn context_actions_t3_never_confirm_rejected_or_ambiguous_restores() {
-    let (dir, _db, threads) = setup();
     let key = ThreadKey::parse("t3:mcp:1").unwrap();
     for (field, value) in [
         ("delivery", json!("queued")),
@@ -187,6 +187,7 @@ fn context_actions_t3_never_confirm_rejected_or_ambiguous_restores() {
         ("accepted", json!(false)),
         ("freshContext", json!(false)),
     ] {
+        let (dir, _db, threads) = setup();
         let mut result = response(ThreadContextAction::ClearAndRestore);
         let sent = start_with(
             dir.path(),
@@ -212,6 +213,143 @@ fn context_actions_t3_never_confirm_rejected_or_ambiguous_restores() {
                 .runtime
                 .last_restore_sha
                 .is_none()
+        );
+    }
+}
+
+#[test]
+fn context_actions_t3_rejected_submission_preserves_prior_files_and_receipts() {
+    use crate::threads::bookmark::ThreadBookmarkSaveRequest;
+    let (dir, db, threads) = setup();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let now = Utc::now();
+    let store = threads.lock().unwrap().clone();
+    let request: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"original"})).unwrap();
+    let notes = TempDir::new("t3-context-notes");
+    let mirror = notes.path().join("notes.md");
+    let patch =
+        serde_json::from_value(json!({"overrides":{"custom_bookmark_md_path":mirror}})).unwrap();
+    store.patch_thread_profile(&key, patch, now).unwrap();
+    let prior = store.save_bookmark(&key, request.into(), now).unwrap();
+    let prior_mirror = std::fs::read(&mirror).unwrap();
+    let old = store.thread_profile(&key).unwrap();
+    for failure in [
+        DeliveryError::NotSendable,
+        DeliveryError::RuntimeChanged,
+        DeliveryError::Unavailable,
+        DeliveryError::Runtime,
+        DeliveryError::Interaction,
+        DeliveryError::Stopped,
+    ] {
+        let mut result = response(ThreadContextAction::ClearAndRestore);
+        let refused = start_with(dir.path(), &threads, &key, &mut result, now, |_, check| {
+            assert_ne!(store.load_bookmark(&key).unwrap().unwrap(), prior);
+            if failure == DeliveryError::NotSendable {
+                db.execute_batch("UPDATE orchestration_v2_projection_messages SET created_at=3 WHERE message_id='m1'").unwrap();
+                assert!(!check(true));
+            }
+            Err(failure)
+        });
+        assert!(refused.is_err());
+        assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), prior);
+        assert_eq!(std::fs::read(&mirror).unwrap(), prior_mirror);
+        let profile = store.thread_profile(&key).unwrap();
+        assert_eq!(profile.runtime, old.runtime);
+        assert_eq!(profile.revision, old.revision);
+        assert_eq!(result.bookmark_sha256, None);
+    }
+    let mut result = response(ThreadContextAction::ClearAndRestore);
+    let lost = start_with(dir.path(), &threads, &key, &mut result, now, |_, _| {
+        Err(DeliveryError::Unconfirmed)
+    });
+    assert_eq!(lost.unwrap_err().status, 502);
+    let (profile, latest) = store.load_bookmark_with_profile(&key).unwrap();
+    let saved = latest.unwrap();
+    assert_ne!(saved, prior);
+    assert_eq!(
+        profile.runtime.last_bookmark_sha,
+        Some(saved.bookmark.content_sha256)
+    );
+    assert!(profile.runtime.last_restore_sha.is_none());
+}
+
+#[test]
+fn context_actions_t3_reconcile_only_the_queued_run_after_reopening() {
+    for action in [
+        ThreadContextAction::ClearAndRestore,
+        ThreadContextAction::ClearContext,
+    ] {
+        let (dir, db, threads) = setup();
+        let key = ThreadKey::parse("t3:mcp:1").unwrap();
+        let now = Utc::now();
+        let mut result = response(action);
+        let queued = start_with(dir.path(), &threads, &key, &mut result, now, |_, _| {
+            let mut data = started();
+            data["status"] = json!("queued");
+            Ok(data)
+        });
+        assert_eq!(queued.unwrap_err().status, 409);
+        let reopened = ThreadStore::open(dir.path()).unwrap();
+        let profile = reopened.thread_profile(&key).unwrap();
+        assert_eq!(profile.pending_t3_context.unwrap().run_id, "r:1");
+        assert!(profile.runtime.last_clear.is_none());
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_runs VALUES('other','completed',1,'r:1')",
+        )
+        .unwrap();
+        assert_eq!(
+            reconcile(dir.path(), "mcp:1", &reopened, &key, now)
+                .unwrap_err()
+                .status,
+            409
+        );
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:1')",
+        )
+        .unwrap();
+        reconcile(dir.path(), "mcp:1", &reopened, &key, now).unwrap();
+        let profile = reopened.thread_profile(&key).unwrap();
+        assert!(profile.pending_t3_context.is_none());
+        assert_eq!(profile.runtime.generation, 1);
+        assert_eq!(
+            profile.runtime.last_restore_sha.is_some(),
+            action == ThreadContextAction::ClearAndRestore
+        );
+    }
+}
+
+#[test]
+fn context_actions_t3_large_utf8_reply_empty_context_and_estop() {
+    let (dir, db, threads) = setup();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let now = Utc::now();
+    let text = "界".repeat(MAX_MESSAGE_CONTENT_BYTES / 3 + 64);
+    db.execute("UPDATE orchestration_v2_projection_messages SET payload_json=json_object('text', ?1) WHERE message_id='m2'", [&text]).unwrap();
+    let excerpt = source(dir.path(), "mcp:1", true).unwrap().1;
+    assert!(text.starts_with(&excerpt));
+    assert_eq!(excerpt.len(), MAX_MESSAGE_CONTENT_BYTES / 3 * 3);
+    let mut result = response(ThreadContextAction::ClearAndRestore);
+    start_with(dir.path(), &threads, &key, &mut result, now, |args, _| {
+        assert!(args["message"].as_str().unwrap().contains("界"));
+        Ok(started())
+    })
+    .unwrap();
+    db.execute_batch("DELETE FROM orchestration_v2_projection_messages")
+        .unwrap();
+    let mut clean = response(ThreadContextAction::ClearContext);
+    for (status, code) in [(409, "context_already_empty"), (503, "estop_active")] {
+        if status == 503 {
+            crate::estop::engage(dir.path(), None, now).unwrap();
+        }
+        let failure = start_with(dir.path(), &threads, &key, &mut clean, now, |_, _| {
+            panic!("ineligible thread")
+        })
+        .unwrap_err();
+        assert_eq!(failure.status, status);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&failure.body).unwrap()["error"]["code"],
+            code
         );
     }
 }

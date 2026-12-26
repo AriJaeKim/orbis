@@ -21,7 +21,7 @@ fn matches_browser_turn(item: &Value, msg: &crate::threads::ThreadMessage) -> bo
 // Reserve the handoff first, then keep a contiguous suffix in chronological order.
 fn rebuild_browser_history(
     history: &mut Vec<Value>,
-    handoff: &ThreadMessage,
+    handoff: Option<&ThreadMessage>,
     after: &[&ThreadMessage],
 ) -> bool {
     history.clear();
@@ -38,7 +38,7 @@ fn rebuild_browser_history(
         history.push(item);
         true
     };
-    let retained = push(handoff);
+    let retained = handoff.is_some_and(&mut push);
     for message in after.iter().rev() {
         if !push(message) {
             break;
@@ -405,11 +405,13 @@ pub(super) fn admit_thread<'a>(
                         (&[][..], false)
                     };
                     if !thread.archived
-                        && active
-                        && let Some(snap_msg) = history.first()
+                        && !thread.clear_events.is_empty()
                         && let Some(client_history) = req.history.as_mut()
                     {
-                        let mut persisted_after: Vec<_> = history[1..]
+                        // A clean reset has no handoff to match. Rebuild solely
+                        // from persisted turns after the verified boundary.
+                        let snap_msg = history.first().filter(|_| active);
+                        let mut persisted_after: Vec<_> = history[usize::from(active)..]
                             .iter()
                             .filter(|m| {
                                 matches!(m.role.as_str(), "user" | "assistant")
@@ -421,8 +423,9 @@ pub(super) fn admit_thread<'a>(
                             && persisted_after.last().is_some_and(|m| {
                                 m.role == "user" && m.content.trim() == pending_prompt.trim()
                             });
-                        let generated = snap_msg.is_handoff_snapshot();
+                        let generated = snap_msg.is_some_and(ThreadMessage::is_handoff_snapshot);
                         let find_boundary = |expected: &[&crate::threads::ThreadMessage]| {
+                            let snap_msg = snap_msg?;
                             (0..client_history.len()).rfind(|&idx| {
                                 let tail = client_history.len() - (idx + 1);
                                 let tail_ok = if generated {
@@ -459,7 +462,7 @@ pub(super) fn admit_thread<'a>(
                             }
                             rebuild_browser_history(client_history, snap_msg, &persisted_after)
                         };
-                        if crate::dispatch_eval::ml_isolation::handoff_has_ml(&snap_msg.content, generated) {
+                        if snap_msg.is_some_and(|m| crate::dispatch_eval::ml_isolation::handoff_has_ml(&m.content, generated)) {
                             req.touches_ml = Some(true);
                         } else {
                             generated_snapshot = generated && retained;

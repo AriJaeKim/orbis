@@ -93,10 +93,16 @@ pub(crate) fn prefer_bookmark(root: &Path, c: &mut Checkpoint) -> Option<()> {
     let (profile, verified) = store.load_bookmark_with_profile(&key).ok()?;
     c.ml_tainted |= profile.bindings.ml_claude_excluded == Some(true) || excluded(c);
     if let Some(v) = verified {
-        c.ml_tainted |= crate::dispatch_eval::ml_isolation::marker(&v.restore_bundle(None, None).restore_prompt);
-        // Inspect and redact the complete summary before taking a portable prefix.
+        use crate::dispatch_eval::ml_isolation::{handoff_has_ml, packet_has_ml, snapshot_fields};
+        let text = &v.bookmark.summary;
+        let snapshot = snapshot_fields(text).filter(|(provider, _, _)| *provider == "t3" && v.is_summary_only());
+        let packet = v.restore_bundle(None, None).restore_prompt;
+        c.ml_tainted |= handoff_has_ml(text, snapshot.is_some())
+            || packet_has_ml(&packet, snapshot.map(|_| text.as_str()));
+        // The portable form flattens whitespace and cannot preserve snapshot
+        // provenance. Carry the inspected excerpt without the zero-LLM header.
         let summary = crate::portable_handoff::peer_text(
-            &v.bookmark.summary, crate::threads::MAX_MESSAGE_CONTENT_BYTES,
+            snapshot.map_or(text.as_str(), |(_, _, body)| body), crate::threads::MAX_MESSAGE_CONTENT_BYTES,
         )?;
         c.handoff_summary = crate::dynamic_rag::truncate_utf8_bytes(&summary, SUMMARY_BYTES)
             .trim_end().to_owned();

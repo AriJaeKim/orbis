@@ -101,7 +101,10 @@ fn clear_native(
     if history.is_empty() {
         return Err(error(409, "context_already_empty"));
     }
-    let plan = thread.manual_clear(source, now).map_err(fail)?;
+    let plan = thread.manual_clear(source, now).map_err(|err| match err {
+        crate::threads::StoreError::InvalidInput(_) if source.is_some() => error(409, "no_handoff_source"),
+        other => fail(other),
+    })?;
     let bundle = store.commit_auto_clear(plan).map_err(fail)?;
     Ok(source.map(|_| bundle.content_sha256))
 }
