@@ -337,7 +337,18 @@
       return { level: savedEffort(activeId()), labels: ["Auto", ...effortLabels(current)] };
     },
     composerOwnEffort: () => composerOwn,
-    pendingEffort: id => effortSaves.get(String(id || ""))?.done,
+    pendingEffort(id) {
+      const done = effortSaves.get(String(id || ""))?.done;
+      const queued = window.__fwPendingOfflinePrompts?.[0];
+      if (!done || !queued?.sending || queued.id !== window.__fwActivePromptId) return done;
+      // The queued route was checked before this wait. The payload reads Backlog afterwards.
+      const backlog = !!window.__fwSaveBacklogOn;
+      return done.then(() => {
+        if (backlog !== !!window.__fwSaveBacklogOn) {
+          throw Error("Save to Backlog changed. Restore the original setting before retrying.");
+        }
+      });
+    },
     // A saved thread's level is applied by the daemon, which also drops one its model lacks.
     promptEffort(id, chosen) {
       const key = String(id || "");

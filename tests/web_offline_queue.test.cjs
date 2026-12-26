@@ -1,6 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
+const { readFileSync } = require("node:fs");
+const { bundle } = require("./support/web_page.cjs");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const { section } = require("./steer_queue_fixture.cjs");
 
@@ -18,7 +20,8 @@ function offlineChat(t) {
   window.__fwTailscaleOffline = true;
   window.fwReplySettings = { projectFor: noop, notify: noop };
   const ctx = vm.createContext({
-    window, document, localStorage, navigator, state, stream, AbortController,
+    window, document, localStorage, navigator, state, stream, AbortController, CustomEvent: window.CustomEvent,
+    TRACE_COPY_FEEDBACK_MS: 1000, COPY_FEEDBACK_DURATION_MS: 1000, setTimeout: window.setTimeout.bind(window),
     $: id => document.getElementById(id) || document.createElement("div"),
     ORCH_PAGE: { streamLimit: 100 }, isOrchVisible: () => false, createReplyActivityDetails: noop,
     offlineStageCtl: null, mountStageInBubble: () => ({ refresh: noop, destroy: noop }),
@@ -30,10 +33,12 @@ function offlineChat(t) {
       const body = JSON.parse(init.body);
       requests.push(body);
       if (body.prompt === "lost") throw Error("connection lost");
-      return Response.json({ ok: true, reply: "reply to " + body.prompt });
+      return Response.json({ ok: true, reply: "reply to " + body.prompt,
+        message_id: body.prompt === "B" ? "answer-B" : undefined });
     }
   });
   vm.runInContext(
+    section("function fwCopyTextToClipboard(", "const boundEngCopyBtns =") +
     section("function getAskClarify()", "function setAskClarify(") +
     section("function resolveComposerSelection()", "const DELEGATION_MODES") +
     section("window.__fwComposerSnapshot =", "window.__fwHasComposerAttachments =") +
@@ -123,4 +128,99 @@ test("removing an unacknowledged prompt keeps it out of the next request", async
   assert.deepEqual(requests[2].history, [
     { role: "user", content: "A" }, { role: "assistant", content: "reply to A" }
   ]);
+});
+
+test("changing Backlog during an effort save cannot execute the queued prompt", async t => {
+  const { window, queue, reconnect, click, requests, pending } = offlineChat(t);
+  const save = Promise.withResolvers();
+  const thread = { id: "chat", provider: "codex", model: "gpt", effort: "low" };
+  window.__fwAllThreads = [thread];
+  window.FW_MODEL_CATALOG = { Codex: ["gpt"] };
+  window.document.body.insertAdjacentHTML("afterbegin", '<div id="chatsActiveTitle"></div>');
+  const source = readFileSync("web/assets/thread_main_model.js", "utf8")
+    .replaceAll('import("./generated/v1-routes.js")', "Promise.resolve(routes)");
+  vm.runInNewContext(source, {
+    window, document: window.document, Option: window.Option, routes: { v1Route: () => "/v1/threads/chat" },
+    fetch: () => save.promise
+  });
+  window.fwThreadMainModel.show(thread);
+  window.__fwSaveBacklogOn = true;
+  const item = queue("save this");
+  const saving = window.fwThreadMainModel.saveEffort("High");
+  const sent = reconnect();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(item.sending, true);
+  assert.equal(requests.length, 0);
+  window.__fwSaveBacklogOn = false;
+  save.resolve(Response.json({ thread: { ...thread, effort: "high" } }));
+  await Promise.all([saving, sent]);
+  assert.deepEqual(requests, []);
+  assert.equal(pending[0], item);
+  assert.match(item.failed, /Backlog changed/);
+  window.__fwSaveBacklogOn = true;
+  await click("Retry");
+  assert.equal(requests.length, 1, item.failed);
+  assert.equal(requests[0].save_to_backlog, true);
+  assert.equal(requests[0].prompt_id, item.id);
+  assert.equal(pending.length, 0);
+});
+
+test("an identical confirmed prompt survives deduplication and queued text stays copyable", async t => {
+  const { window, queue, reconnect, requests } = offlineChat(t);
+  const copied = [];
+  Object.defineProperty(window.navigator, "clipboard", {
+    value: { writeText: async text => { copied.push(text); } }
+  });
+  window.__fwOrchAddEntry("user", "You", "same");
+  const item = queue("same");
+  item.entry.row.querySelector(".fw-md-copy").click();
+  await reconnect();
+  assert.deepEqual(copied, ["same"]);
+  assert.deepEqual(requests[0].history, [{ role: "user", content: "same" }]);
+  item.entry.row.querySelector(".fw-md-copy").click();
+  assert.deepEqual(copied, ["same", "same"]);
+});
+
+test("three queued prompts retain conversational order in both the next request and the stream", async t => {
+  const { window, queue, reconnect, requests } = offlineChat(t);
+  for (const text of ["A", "B", "C"]) queue(text);
+  await reconnect();
+  assert.deepEqual(requests.map(r => r.prompt), ["A", "B", "C"]);
+  const turns = ["A", "B", "C"].flatMap(text => [
+    { role: "user", content: text }, { role: "assistant", content: "reply to " + text }
+  ]);
+  assert.deepEqual(requests[2].history, turns.slice(0, 4));
+  const rows = window.document.querySelectorAll("#orchStream .orch-entry");
+  assert.deepEqual([...rows].map(row => ({ role: row.dataset.kind, content: row.dataset.rawMessage })), turns);
+});
+
+test("bundled user styles apply to pending rows and exclude them from non-user styles", t => {
+  const { window, queue } = offlineChat(t);
+  const { document } = window;
+  const stream = document.getElementById("orchStream");
+  stream.insertAdjacentHTML("beforebegin", '<div id="orchPage" class="is-docked-main">' +
+    '<div id="fwChatsSidebar" class="fw-main-console"></div><div class="fw-chats-main"></div></div>');
+  document.querySelector(".fw-chats-main").append(stream);
+  const pending = queue("queued").entry.row;
+  const user = window.__fwOrchAddEntry("user", "You", "sent").row;
+  const assistant = window.__fwOrchAddEntry("assistant", "Assistant", "reply").row;
+  for (const css of [bundle("dashboard.css"), readFileSync("web/assets/styles/main-console-editorial.css", "utf8")]) {
+    const sheet = document.createElement("style");
+    sheet.textContent = css;
+    document.head.append(sheet);
+  }
+  assert.equal(pending.dataset.kind, "user-pending");
+  assert.ok(pending.matches('[data-kind|="user"]'));
+  assert.ok(!pending.matches(':not([data-kind|="user"])'));
+  for (const docked of [true, false]) {
+    document.getElementById("orchPage").classList.toggle("is-docked-main", docked);
+    const styles = row => {
+      const { alignSelf, maxWidth, padding, borderRadius } = window.getComputedStyle(row);
+      return { alignSelf, maxWidth, padding, borderRadius, fontSize: window.getComputedStyle(row.querySelector(".fw-md")).fontSize };
+    };
+    const queuedStyle = styles(pending);
+    assert.deepEqual(queuedStyle, styles(user));
+    assert.equal(queuedStyle.alignSelf, "flex-end");
+    assert.notEqual(styles(assistant).alignSelf, "flex-end");
+  }
 });
