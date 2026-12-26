@@ -4,7 +4,7 @@ pub mod burn_plan;
 
 use caseless::Caseless;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_PRE_RESET_BURN_WINDOW_MINS: u64 = 30;
@@ -12,6 +12,60 @@ pub const MIN_PRE_RESET_BURN_WINDOW_MINS: u64 = 0;
 pub const MAX_PRE_RESET_BURN_WINDOW_MINS: u64 = 180;
 pub const QUOTA_EXHAUSTED_PCT: f64 = 100.0;
 const SECONDS_PER_MINUTE: u64 = 60;
+
+/// The legacy top-level usage fields only cover Claude. This specific error
+/// leaves independent provider readings available in an otherwise valid poll.
+pub const NO_CLAUDE_USAGE: &str = "no current Claude usage reading";
+
+pub fn poll_has_usable_meters(status: &Map<String, Value>) -> bool {
+    status.get("stale").is_none_or(|v| v.is_null() || v == false)
+        && status.get("error").is_none_or(|v| v.is_null() || v == NO_CLAUDE_USAGE)
+}
+
+/// A heartbeat or a failed check can disprove freshness after a clock rollback.
+/// Neither can replace the original observation or extend its lifetime.
+pub fn meter_observation_s(
+    status: &Map<String, Value>,
+    meter: &Map<String, Value>,
+    provider: &str,
+    now_s: f64,
+    parse: impl Fn(&Value) -> Option<f64>,
+) -> Option<f64> {
+    if !poll_has_usable_meters(status)
+        || (matches!(provider, "claude" | "anthropic")
+            && status.get("error").is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    for stamp in [
+        status.get("updated_at"),
+        status.get("snapshot_at"),
+        meter.get("checked_at"),
+        meter.get("last_error").and_then(|error| error.get("checked_at")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        if parse(stamp)? > now_s {
+            return None;
+        }
+    }
+    let observed_s = parse(meter.get("as_of")?)?;
+    let age_s = now_s - observed_s;
+    if !age_s.is_finite() || age_s < 0.0 {
+        return None;
+    }
+    // age_min is rounded to tenths of a minute when the snapshot is taken.
+    if let Some(raw) = meter.get("age_min").filter(|v| !v.is_null()) {
+        const AGE_ROUNDING_S: f64 = SECONDS_PER_MINUTE as f64 * 0.05;
+        let reported_s = raw.as_f64()? * SECONDS_PER_MINUTE as f64;
+        if reported_s < 0.0 || reported_s > age_s + AGE_ROUNDING_S {
+            return None;
+        }
+    }
+    Some(observed_s)
+}
 
 /// Resolve the saved setting for a provider, accepting the meter and dashboard aliases.
 pub fn provider_pre_reset_burn_window_mins(profiles: &Value, provider: &str) -> u64 {

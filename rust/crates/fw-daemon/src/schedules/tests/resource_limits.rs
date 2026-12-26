@@ -453,6 +453,32 @@ fn unreadable_ram_never_blocks_and_manual_runs_bypass_the_ceiling() {
 }
 
 #[test]
+fn a_clock_failure_during_the_second_refusal_survives_recovery_before_the_next_tick() {
+    let clock = Arc::new(fw_core::boot_clock::FakeBootClock::new(1_000, 0));
+    let during_dispatch = clock.clone();
+    let dispatcher = GuardDispatcher::new(Box::new(move |index, _| {
+        if index == 1 {
+            during_dispatch.reboot();
+        }
+        Err(CONSOLE_BUSY.into())
+    }));
+    let service = guard_service(&dispatcher, None);
+    service.lock_retries().test_clock = Some(clock.clone());
+    let mut request = interval_req("busy", 3600);
+    request.execution_mode = ExecutionMode::Console;
+    let row = service.store().create(request, 1).unwrap();
+    service.request_run(&row.id, 2).unwrap();
+    assert_eq!(service.tick(3).deferred_busy, 1);
+    assert_eq!(service.tick(4).deferred_busy, 1);
+    clock.advance(1_001);
+    assert_eq!(service.tick(5).failed, 1);
+    assert_eq!(dispatcher.call_count(), 2);
+    assert_eq!(service.pending_runs(), 0);
+    let row = service.store().get(&row.id).unwrap().unwrap();
+    assert_eq!(row.last_outcome.as_deref(), Some("error: timed out waiting for console admission"));
+}
+
+#[test]
 fn slow_admission_delays_only_the_stale_telemetry_retry() {
     for reason in [CONSOLE_BUSY, STALE_TELEMETRY] {
         let clock = Arc::new(fw_core::boot_clock::FakeBootClock::new(1_000, 0));

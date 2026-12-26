@@ -888,6 +888,39 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
 }
 
 #[test]
+fn test_team_gate_pre_reset_burn_requires_a_valid_poll_and_no_future_failed_check() {
+    let tmp = TempDir::new("team_gate_burn");
+    write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 80.0);
+    tmp.write(
+        "daemon/toggles.json",
+        r#"{"provider_pacing":{"codex":{"pre_reset_burn_window_mins":30}}}"#,
+    );
+    let mut status: Value =
+        serde_json::from_slice(&fs::read(tmp.path.join("daemon/status.json")).unwrap()).unwrap();
+    status["meters"]["codex"]["primary"]["resets_at_epoch"] = json!(FIXED_NOW + 900.0);
+    let check = |status: &Value, burn: bool| {
+        tmp.write("daemon/status.json", &status.to_string());
+        let args = json!({"pool": "openai-workers"});
+        let gate = fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap()
+            .payload;
+        assert_eq!(gate["state"], if burn { "open" } else { "hold" }, "{gate}");
+        let providers = &gate["pools"][0]["burn_providers"];
+        assert_eq!(*providers, if burn { json!(["openai"]) } else { Value::Null });
+    };
+    check(&status, true);
+    status["error"] = json!(fw_core::pacing::NO_CLAUDE_USAGE);
+    check(&status, true);
+    status["error"] = json!("poll failed");
+    check(&status, false);
+    status["error"] = Value::Null;
+    status["meters"]["codex"]["last_error"] = json!({"error": "timeout", "checked_at": FIXED_NOW + 1.0});
+    check(&status, false);
+    status["meters"]["codex"]["last_error"]["checked_at"] = json!(FIXED_NOW - 15.0);
+    check(&status, true);
+}
+
+#[test]
 fn test_team_gate_estop_holds_all_pools_until_clear() {
     let tmp = TempDir::new("team_gate_estop");
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 35.0);

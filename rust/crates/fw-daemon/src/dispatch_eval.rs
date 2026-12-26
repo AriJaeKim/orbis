@@ -776,6 +776,13 @@ fn pre_reset_burn_window_mins(status: &Value, provider: ProviderKind) -> u64 {
     pre_reset_burn_window_mins_with_toggles(status, None, provider)
 }
 
+pub(crate) fn meter_observation_s(status: &Value, provider: ProviderKind, now_s: f64) -> Option<f64> {
+    let meter = cloud_meter(status, provider)?;
+    fw_core::pacing::meter_observation_s(
+        status.as_object()?, meter.as_object()?, provider.as_str(), now_s, parse_timestamp_s,
+    )
+}
+
 fn pre_reset_burn_active(
     status: &Value,
     provider: ProviderKind,
@@ -812,33 +819,8 @@ fn pre_reset_burn_active_with_toggles(
     {
         return Some(false);
     }
-    // Only the missing Claude usage message is provider-specific. A failed
-    // poll can leave cached meters from every provider in the snapshot.
-    let claude_only_error = provider != ProviderKind::Claude
-        && status["error"] == crate::poll::NO_CLAUDE_USAGE;
-    if status["stale"] == true || (!status["error"].is_null() && !claude_only_error) {
-        return None;
-    }
-    let meter = cloud_meter(status, provider)?;
     let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
-    // These timestamps can disprove freshness after a rollback, but cannot
-    // replace the provider observation or extend its lifetime.
-    for stamp in [&meter["checked_at"], &status["snapshot_at"], &status["updated_at"]] {
-        if !stamp.is_null() && parse_timestamp_s(stamp)? > now_s {
-            return None;
-        }
-    }
-    let observed_s = parse_timestamp_s(&meter["as_of"])?;
-    let age_s = now_s - observed_s;
-    // age_min is rounded to tenths at snapshot time. A younger wall age than
-    // the snapshot already reported is evidence of a backward clock step.
-    if let Some(raw) = meter.get("age_min").filter(|v| !v.is_null()) {
-        let reported_s = raw.as_f64()? * SECONDS_PER_MINUTE;
-        const AGE_ROUNDING_S: f64 = SECONDS_PER_MINUTE * 0.05;
-        if reported_s < 0.0 || reported_s > age_s + AGE_ROUNDING_S {
-            return None;
-        }
-    }
+    let age_s = now_s - meter_observation_s(status, provider, now_s)?;
     let mut active = false;
     for (window, minutes) in [(session, SESSION_WINDOW_MINS), (weekly, WEEKLY_WINDOW_MINS)] {
         if let Some(window) = window {

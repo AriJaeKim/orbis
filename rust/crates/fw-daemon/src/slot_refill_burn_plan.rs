@@ -29,9 +29,7 @@ pub(super) fn reading(
     now: DateTime<Utc>,
 ) -> Option<Reading> {
     let key = kind.as_str();
-    if status["stale"] == true
-        || !status["error"].is_null()
-        || crate::demo::is_demo_snapshot(status)
+    if crate::demo::is_demo_snapshot(status)
         || eval::provider_is_disabled(providers, kind)
         || pacing_gate_with_toggles(status, modes, Some(t), key) != ProviderGateDecision::Allow
         || crate::web_host_routes::endpoint_is_held(status, providers, Some(t), key)
@@ -47,7 +45,7 @@ pub(super) fn reading(
     else {
         return None;
     };
-    let observed_at = date(eval::parse_timestamp_s(&meter["as_of"])?)?;
+    let observed_at = date(eval::meter_observation_s(status, kind, now.timestamp_millis() as f64 / 1000.0)?)?;
     let aliases = crate::web_host_routes::provider_name_aliases(key);
     let settings = aliases
         .iter()

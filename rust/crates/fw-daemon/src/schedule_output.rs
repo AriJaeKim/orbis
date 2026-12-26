@@ -575,10 +575,7 @@ impl ScheduleService {
                             if was_preclaimed && let Some(lock) = run_claim.take() {
                                 state.manual_claims.insert(run.occurrence_id.clone(), lock);
                             }
-                            state
-                                .busy_since
-                                .entry(run.occurrence_id.clone())
-                                .or_insert(failed_boot_ms);
+                            state.record_refusal(&run.occurrence_id, failed_boot_ms);
                             state.keep_monitor_seen(&run.occurrence_id, attempt.take_seen());
                             // Busy console work is eligible on the very next tick, even
                             // when several admissions shared one logical tick time.

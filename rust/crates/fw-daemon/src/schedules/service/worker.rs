@@ -130,6 +130,12 @@ fn expire_admission(since: &mut u64, now: u64) -> bool {
 }
 
 impl RetryState {
+    pub(in crate::schedules) fn record_refusal(&mut self, id: &str, now: u64) {
+        // A retry can lose the clock during dispatch, after the last deadline check.
+        let since = self.busy_since.entry(id.to_owned()).or_insert(now);
+        expire_admission(since, now);
+    }
+
     pub(in crate::schedules) fn boot_ms(&self) -> u64 {
         #[cfg(test)]
         if let Some(clock) = &self.test_clock {

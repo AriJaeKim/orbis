@@ -9,6 +9,7 @@ use crate::{
     tokens::{self, Events, Scanner},
     worker::Worker,
 };
+use fw_core::pacing::NO_CLAUDE_USAGE;
 use serde_json::{Value, json};
 use std::{
     io,
@@ -18,7 +19,6 @@ use std::{
 };
 
 const RESET_HOLD_S: f64 = 600.0;
-pub(crate) const NO_CLAUDE_USAGE: &str = "no current Claude usage reading";
 
 impl Reading {
     fn from_meter(value: &Value, now: f64) -> Option<Self> {
