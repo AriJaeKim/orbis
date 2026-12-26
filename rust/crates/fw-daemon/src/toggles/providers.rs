@@ -119,6 +119,8 @@ pub struct ProviderPacingSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_cap_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_deadline_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_reset_burn_window_mins: Option<u64>,
@@ -232,6 +234,8 @@ pub struct ProviderPacingPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub hard_cap_pct: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub burn_deadline_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
     #[serde(
         default,
         deserialize_with = "deserialize_double_option",

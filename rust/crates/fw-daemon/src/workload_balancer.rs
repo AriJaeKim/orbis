@@ -26,7 +26,7 @@ use std::{
 
 pub const DEFAULT_MAX_NODE_RAM_PCT: f64 = 85.0;
 pub const DEFAULT_MAX_NODE_CPU_PCT: f64 = 85.0;
-pub const DEFAULT_MAX_HEAVY_JOBS_PER_NODE: usize = 2;
+pub const DEFAULT_MAX_HEAVY_JOBS_PER_NODE: usize = fw_core::pacing::burn_plan::MAX_HEAVY;
 pub const DEFAULT_ANTI_PIN_SPREAD_PENALTY: f64 = 15.0;
 const POLICY_FILE: &str = "delegation-balance.json";
 pub(crate) const MAX_POLICY_BYTES: usize = 16 * 1024;
@@ -238,7 +238,7 @@ pub(crate) struct Capacity {
 impl Capacity {
     pub(crate) fn local(
         policy: &BalancePolicy,
-        sessions: Option<&SessionService>,
+        _sessions: Option<&SessionService>,
         telemetry: Option<&ResourceTelemetry>,
     ) -> Self {
         let (ram_pct, cpu_pct) = telemetry
@@ -252,7 +252,7 @@ impl Capacity {
         Self {
             ram_pct,
             cpu_pct,
-            active_heavy_jobs: sessions.and_then(SessionService::active_delegate_count),
+            active_heavy_jobs: crate::slot_refill_publisher::live::jobs::sample(),
             capabilities,
         }
     }
@@ -373,14 +373,19 @@ impl WorkloadBalancer {
         telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>) -> Result<bool, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let local = Capacity::local(&policy, Some(sessions), telemetry);
+        Ok(self.local_allowed(provider, &policy, &local, admitted_ram_pct))
+    }
+
+    fn local_allowed(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
+        admitted_ram_pct: Option<f64>) -> bool {
         let scaling = policy.node_slots(
             "local", local.ram_pct.or(admitted_ram_pct), local.cpu_pct, self.allow_scale_up(), false,
         );
         // Transport admission supplies provider support until an allowlist is configured.
         let mut providers = local.capabilities.iter().filter_map(|cap| cap.strip_prefix("provider:")).peekable();
-        Ok((providers.peek().is_none() || providers.any(|name| name == provider))
+        (providers.peek().is_none() || providers.any(|name| name == provider))
             && !scaling.gated
-            && local.active_heavy_jobs.is_some_and(|jobs| jobs < scaling.effective_slots))
+            && local.active_heavy_jobs.is_some_and(|jobs| jobs < scaling.effective_slots)
     }
 
     pub(crate) fn local_capabilities(&self) -> Result<Vec<String>, Response> {
@@ -632,6 +637,7 @@ impl WorkloadBalancer {
             }
             views.push(json!({
                 "node_id": id, "reachable": reachable,
+                "active_delegates": (id == "local").then(|| sessions.and_then(SessionService::active_delegate_count)).flatten(),
                 "derp_relayed": derp_peers.get(id).copied().unwrap_or(false),
                 "load_status": if ram_pct.is_some() && cpu_pct.is_some() && active_heavy_jobs.is_some() { "known" } else { "unknown" },
                 "ram_pct": ram_pct, "cpu_pct": cpu_pct, "active_heavy_jobs": active_heavy_jobs,

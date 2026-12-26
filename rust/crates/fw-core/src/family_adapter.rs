@@ -24,6 +24,8 @@ pub enum Effort {
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
 }
 
 impl Effort {
@@ -32,6 +34,8 @@ impl Effort {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -41,11 +45,14 @@ impl Effort {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
     pub fn append_cli_args(self, provider: &str, args: &mut Vec<String>) {
         match provider {
+            "agy" | "gemini" | "antigravity" if self == Self::Max => {}
             "claude" | "agy" | "gemini" | "antigravity" => {
                 args.extend(["--effort".into(), self.as_str().into()])
             }
@@ -109,7 +116,7 @@ impl ModelFamily {
         prompt.push_str(RECEIPT);
         RenderedWorkerDispatch {
             prompt,
-            effort_option: key.zip(effort),
+            effort_option: key.zip(effort.filter(|e| self != Self::Gemini || *e != Effort::Max)),
             permission_mode: (self == Self::Anthropic).then_some(permission),
             text_only: matches!(self, Self::LocalQwen | Self::LocalBonsai),
         }
@@ -171,6 +178,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn family_adapter_extended_effort_round_trips_and_respects_provider_ceiling() {
+        for name in ["xhigh", "max"] {
+            let effort = Effort::parse(name).unwrap();
+            assert_eq!(serde_json::to_value(effort).unwrap(), name);
+            assert_eq!(effort.as_str(), name);
+            for provider in ["codex", "claude", "gemini"] {
+                let mut args = vec![];
+                effort.append_cli_args(provider, &mut args);
+                assert_eq!(args.iter().any(|s| s.contains(name)), provider != "gemini" || name != "max");
+            }
+        }
+        assert!(Effort::parse("ultra").is_none());
+        assert!(ModelFamily::Gemini.render(&WorkerPacket::default(), Some(Effort::Max), "plan")
+            .effort_option.is_none());
     }
 
     #[test]

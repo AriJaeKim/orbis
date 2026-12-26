@@ -50,7 +50,7 @@ pub(crate) fn summary(dir: &Path) -> Value {
         let s = &doc["summary"];
         let eff = s["effective_slots"].as_u64().or_else(|| s["effective_target_slots"].as_u64());
         return json!({
-            "enabled": true, "min_active_streams": target,
+            "enabled": true, "min_active_streams": target, "burn_plan":s["burn_plan"],
             "effective_slots": eff, "effective_target_slots": eff,
             "resource_headroom_slots": s["resource_headroom_slots"].as_u64(),
             "max_active_streams": policy.max_active_streams, "max_ram_pct": policy.max_ram_pct,

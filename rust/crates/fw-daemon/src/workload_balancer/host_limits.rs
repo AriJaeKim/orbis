@@ -1,5 +1,5 @@
 //! Per-host CPU and RAM guards applied to placement.
-use super::{BalancePolicy, MAX_HEAVY_JOBS_PER_NODE};
+use super::{BalancePolicy, DEFAULT_MAX_HEAVY_JOBS_PER_NODE};
 use fw_core::{
     elastic_pools::LOCAL_HOST,
     host_guards::{HostGuard, HostLimits, limits_for},
@@ -35,9 +35,10 @@ impl BalancePolicy {
         &self, ram_pct: Option<f64>, cpu_pct: Option<f64>, allow_scale_up: bool, require_known_cpu: bool,
     ) -> fw_core::resource_scaling::ResourceScalingResult {
         fw_core::resource_scaling::scale_slots(fw_core::resource_scaling::ResourceScalingInput {
-            base_slots: self.max_heavy_jobs, min_step_down_floor: 1,
-            hard_cap: Some(self.max_heavy_jobs.clamp(fw_core::resource_scaling::MAX_SCALED_HEAVY_JOBS, MAX_HEAVY_JOBS_PER_NODE)),
-            ram_pct, max_ram_pct: self.max_ram_pct, cpu_pct, max_cpu_pct: self.max_cpu_pct,
+            base_slots: self.max_heavy_jobs.min(DEFAULT_MAX_HEAVY_JOBS_PER_NODE), min_step_down_floor: 1,
+            hard_cap: Some(DEFAULT_MAX_HEAVY_JOBS_PER_NODE),
+            ram_pct, max_ram_pct: self.max_ram_pct.min(super::DEFAULT_MAX_NODE_RAM_PCT),
+            cpu_pct, max_cpu_pct: self.max_cpu_pct.min(fw_core::pacing::burn_plan::CPU_MAX_PCT),
             allow_scale_up, require_known_ram: true, require_known_cpu,
         })
     }

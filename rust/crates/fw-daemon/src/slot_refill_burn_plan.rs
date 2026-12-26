@@ -1,0 +1,592 @@
+//! Adapt canonical dispatch readings to the deterministic refill controller.
+use super::*;
+use crate::dispatch_eval::{self as eval, MeterReading, ProviderKind, QuotaWindow};
+use crate::runner::SessionService;
+use chrono::{DateTime, Utc};
+use fw_core::pacing::burn_plan::{
+    BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow,
+    State, Window,
+};
+
+type Plans = BTreeMap<String, BurnPlan>;
+const CLOUD: [ProviderKind; 3] = [
+    ProviderKind::Codex,
+    ProviderKind::Claude,
+    ProviderKind::Antigravity,
+];
+
+fn date(seconds: f64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)
+}
+
+fn optional_pct(value: &Value, key: &str, default: f64) -> Option<f64> {
+    match value.get(key) {
+        None => Some(default),
+        Some(v) => v.as_f64().filter(|p| (0.0..=100.0).contains(p)),
+    }
+}
+
+pub(super) fn reading(
+    status: &Value,
+    providers: &Value,
+    modes: &Value,
+    t: &ToggleState,
+    kind: ProviderKind,
+    now: DateTime<Utc>,
+) -> Option<Reading> {
+    let key = kind.as_str();
+    if status["stale"] == true
+        || !status["error"].is_null()
+        || crate::demo::is_demo_snapshot(status)
+        || eval::provider_is_disabled(providers, kind)
+        || pacing_gate_with_toggles(status, modes, Some(t), key) != ProviderGateDecision::Allow
+        || crate::web_host_routes::endpoint_is_held(status, providers, Some(t), key)
+    {
+        return None;
+    }
+    let meter = eval::cloud_meter(status, kind)?;
+    let MeterReading::Known {
+        session,
+        weekly: Some(weekly),
+        limit_reached: false,
+    } = eval::read_cloud_meter(status, kind, now)
+    else {
+        return None;
+    };
+    let observed_at = date(eval::parse_timestamp_s(&meter["as_of"])?)?;
+    let aliases = crate::web_host_routes::provider_name_aliases(key);
+    let settings = aliases
+        .iter()
+        .filter_map(|&name| t.provider_pacing.get(name));
+    let deadline = settings.clone().filter_map(|p| p.burn_deadline_at).min();
+    let cap = settings
+        .clone()
+        .filter_map(|p| p.hard_cap_pct)
+        .reduce(f64::min)
+        .unwrap_or(eval::WORKER_CAP_PCT);
+    let reserve = settings
+        .filter_map(|p| p.reserve_5h_pct)
+        .fold(0.0, f64::max);
+    let authorized_cap = if pacing::raises_cap(modes, t, key) {
+        100.0
+    } else {
+        eval::WORKER_CAP_PCT
+    };
+    let (short_cap, weekly_cap) = eval::provider_caps(providers, kind);
+    let window = |q: QuotaWindow, configured: Option<f64>, reserved: &str| {
+        Some(Window {
+            used_pct: q.pct,
+            reset_at: date(now.timestamp_millis() as f64 / 1000.0 + q.reset_in_s?)?,
+            reserved_pct: optional_pct(meter, reserved, 0.0)?,
+            configured_cap: configured.unwrap_or(100.0).min(cap),
+        })
+    };
+    let weekly = window(weekly, weekly_cap, "reserved_weekly_pct")?;
+    let five_hour = match session {
+        None if meter["five_hour_applicable"] == false => ShortWindow::WeeklyOnly,
+        Some(q) if meter["five_hour_applicable"] != false => ShortWindow::Active {
+            window: window(q, short_cap, "outstanding_5h_reservations")?,
+            reserve_pct: reserve,
+            k: match meter.get("five_hour_per_weekly_pct") {
+                Some(v) => Some(v.as_f64()?),
+                None => None,
+            },
+        },
+        _ => return None,
+    };
+    // Dispatch accepts legacy flattened readings. Burn requires one unambiguous
+    // identity, duration, usage and reset across every populated alias.
+    for &name in aliases {
+        let m = &status["meters"][name];
+        if m.is_null() {
+            continue;
+        }
+        if m != meter
+            && ["as_of", "account", "account_id", "plan_type", "limit_id"]
+                .iter()
+                .any(|&field| m[field] != meter[field])
+        {
+            return None;
+        }
+        for field in ["weekly", "seven_day", "primary", "secondary", "five_hour"] {
+            let w = &m[field];
+            if w.is_null() {
+                continue;
+            }
+            let short = match field {
+                "five_hour" => true,
+                "primary" | "secondary" => w["window_min"].as_u64()? == 300,
+                _ => false,
+            };
+            let expected = if short {
+                let ShortWindow::Active { window, .. } = five_hour else {
+                    return None;
+                };
+                window
+            } else {
+                weekly
+            };
+            if w.get("window_min")
+                .is_some_and(|v| v.as_u64() != Some(if short { 300 } else { 10_080 }))
+                || w["pct"].as_f64()? != expected.used_pct
+                || date(eval::window_reset_s(w)?)? != expected.reset_at
+                || w["stale"] == true
+                || w["reset_passed"] == true
+                || ["account", "account_id", "provider"]
+                    .iter()
+                    .any(|&f| !w[f].is_null() && w[f] != m[f])
+            {
+                return None;
+            }
+        }
+    }
+    Some(Reading {
+        weekly,
+        five_hour,
+        authorized_cap,
+        observed_at,
+        burn_deadline_at: deadline,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Controller {
+    history: BTreeMap<String, (Value, History)>,
+    spent: BTreeMap<String, DateTime<Utc>>,
+}
+
+#[derive(Default)]
+struct Work {
+    active: usize,
+    intervals: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)>,
+    unknown: bool,
+}
+
+impl Work {
+    fn hours(&self, since: Option<DateTime<Utc>>, end: DateTime<Utc>) -> Option<f64> {
+        let since = since?;
+        if self.unknown || end <= since {
+            return None;
+        }
+        let ms = self.intervals.iter().map(|&(start, stop)| {
+            (end.min(stop.unwrap_or(end)) - since.max(start))
+                .num_milliseconds()
+                .max(0) as f64
+        });
+        Some(ms.sum::<f64>() / 3_600_000.0)
+    }
+}
+
+fn workers(dir: &Path, svc: &SessionService) -> Option<(BTreeMap<String, Work>, Vec<String>)> {
+    // Only the owning ledger can identify a managed build. A matching id
+    // prefix or a read-only checkout alone is never authority to cancel.
+    let mut managed = std::collections::BTreeSet::new();
+    if let Some(db) = open_backlog(dir)? {
+        let mut query = db
+            .prepare(
+                "SELECT run_id,title FROM refill_claims JOIN backlog_items
+            ON item_id=id WHERE status='in_progress' AND owner_pid=?",
+            )
+            .ok()?;
+        let rows = query
+            .query_map([std::process::id()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .ok()?;
+        for row in rows {
+            let (id, title) = row.ok()?;
+            if light_task(&title).is_none() {
+                managed.insert(id);
+            }
+        }
+    }
+    let mut work = BTreeMap::<String, Work>::new();
+    let mut builds = vec![];
+    let lock = svc.thread_store();
+    let complete = lock
+        .lock()
+        .ok()?
+        .all_delegates(
+            || true,
+            |run| {
+                let key = super::routing::canonical_burn_provider(&run.provider);
+                let load = work.entry(key.to_owned()).or_default();
+                let terminal = run.state.is_terminal();
+                if !terminal {
+                    load.active += 1;
+                    if managed.contains(&run.id) && run.worktree.is_some() {
+                        builds.push(run.id.clone());
+                    }
+                }
+                let parse = |stamp: &str| {
+                    DateTime::parse_from_rfc3339(stamp)
+                        .ok()
+                        .map(|t| t.with_timezone(&Utc))
+                };
+                if let Some(start) = run.started_at.as_deref().and_then(parse) {
+                    let stop = if terminal {
+                        parse(&run.updated_at)
+                    } else {
+                        None
+                    };
+                    if !terminal || stop.is_some() {
+                        load.intervals.push((start, stop));
+                    }
+                } else if !terminal {
+                    load.unknown = true;
+                }
+                true
+            },
+        )
+        .ok()?;
+    complete.then_some((work, builds))
+}
+
+pub(super) fn auto(modes: &Value, t: &ToggleState, key: &str) -> bool {
+    let aliases = crate::web_host_routes::provider_name_aliases(key);
+    let deadline = aliases.iter().any(|&n| {
+        t.provider_pacing
+            .get(n)
+            .is_some_and(|p| p.burn_deadline_at.is_some())
+    });
+    deadline
+        || aliases.iter().all(|&n| {
+            matches!(
+                modes["provider_pacing_modes"][n].as_str(),
+                None | Some("auto" | "catch_up")
+            )
+        })
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub plans: Plans,
+    pub controlled: std::collections::BTreeSet<String>,
+    pub heavy: usize,
+    pub reserved: usize,
+}
+
+impl Batch {
+    pub fn permits(&self, c: &RefillCandidate) -> bool {
+        if c.is_heavy_local && self.heavy >= MAX_HEAVY {
+            return false;
+        }
+        if !self.controlled.contains(&c.provider) {
+            return true;
+        }
+        self.plans.get(&c.provider).is_some_and(|p| {
+            matches!(p.state, State::Calibrating | State::Burn)
+                && p.new_admissions > 0
+                && if c.is_heavy_local {
+                    p.heavy_build_slots > 0
+                } else {
+                    p.hosts.iter().any(|h| {
+                        h.light_swarm_slots > 0 && (h.host_id == LOCAL_POOL || c.remote_eligible)
+                    })
+                }
+        })
+    }
+
+    /// Keep unselected alternatives available if a higher-priority claim fails.
+    pub fn available(&self, candidates: &[RefillCandidate]) -> usize {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut builds = self.heavy;
+        candidates
+            .iter()
+            .filter(|c| {
+                if c.is_heavy_local && builds >= MAX_HEAVY {
+                    return false;
+                }
+                if self.controlled.contains(&c.provider) && !seen.insert(&c.provider) {
+                    return false;
+                }
+                if c.is_heavy_local {
+                    builds += 1;
+                }
+                true
+            })
+            .count()
+    }
+
+    pub fn effort(
+        &self,
+        key: &str,
+        routed: Option<eval::EffortLevel>,
+    ) -> Option<eval::EffortLevel> {
+        if self.controlled.contains(key)
+            && self
+                .plans
+                .get(key)
+                .is_some_and(|p| p.state == State::Calibrating)
+        {
+            routed.map(|_| eval::EffortLevel::Low)
+        } else {
+            routed
+        }
+    }
+
+    pub fn consume(&mut self, c: &RefillCandidate, controller: &mut Controller) {
+        if c.is_heavy_local {
+            self.heavy += 1;
+            self.reserved += 1;
+        }
+        if let Some(p) = self.plans.get_mut(&c.provider) {
+            if self.controlled.contains(&c.provider)
+                && let Some(at) = p.observed_at
+            {
+                controller.spent.insert(c.provider.clone(), at);
+            }
+            p.new_admissions = 0;
+            p.heavy_build_slots = 0;
+            p.light_swarm_slots = 0;
+            for h in &mut p.hosts {
+                h.heavy_build_slots = 0;
+                h.light_swarm_slots = 0;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare(
+    dir: &Path,
+    controller: &mut Controller,
+    t: &ToggleState,
+    config: &Value,
+    policy: &SlotRefillPolicy,
+    status: &Value,
+    providers: &Value,
+    snapshot: &SlotSnapshot,
+    candidates: &[RefillCandidate],
+    sessions: Option<&SessionService>,
+    active: Option<usize>,
+    additional_hosts: &BTreeMap<String, Vec<Host>>,
+    pending: &peer::Pending,
+) -> Batch {
+    let now = Utc::now();
+    let modes = pacing_modes(status, config, t);
+    let mut occupancy = sessions.and_then(|svc| workers(dir, svc));
+    if let Some((all, _)) = &mut occupancy {
+        for (provider, start) in pending.active() {
+            let work = all.entry(provider).or_default();
+            work.active += 1;
+            work.intervals.push((start, None));
+        }
+    }
+    let mut batch = Batch::default();
+    if sessions.is_some() && occupancy.is_none() {
+        batch.reserved = MAX_HEAVY;
+    }
+    if let Some((_, builds)) = &occupancy {
+        batch.reserved = builds.len();
+        if snapshot.current_ram_pct.is_some_and(|v| v > RAM_STOP_PCT)
+            && let Some(svc) = sessions
+        {
+            for id in builds {
+                let _ = svc.cancel_delegate(id, Some("host RAM stop".into()), now);
+            }
+        }
+    }
+    // Launch reservations can exist before the first compiler process.
+    // Without a reliable PID association, never assume two jobs are the same.
+    batch.heavy = snapshot.active_heavy_local.saturating_add(batch.reserved);
+    let ram = snapshot.current_ram_pct;
+    let cpu = snapshot.current_cpu_pct;
+    let capacity = crate::engine_limits_gate::refill_capacity(t, policy, true, ram, cpu);
+    let local = Host {
+        id: LOCAL_POOL.into(),
+        ram_pct: ram,
+        cpu_pct: cpu,
+        cpu_limit_pct: policy.effective_max_cpu_pct(),
+        streams: capacity.saturating_sub(active.unwrap_or(capacity)),
+        active_heavy: batch.heavy,
+        max_heavy: policy
+            .effective_max_heavy_local(ram, cpu)
+            .effective_slots
+            .min(policy.max_heavy_local),
+    };
+    for kind in CLOUD {
+        let key = kind.as_str();
+        let controlled = auto(&modes, t, key);
+        if controlled {
+            batch.controlled.insert(key.into());
+        }
+        let mut evaluate = || -> Option<BurnPlan> {
+            let r = reading(status, providers, &modes, t, kind, now)?;
+            let meter = eval::cloud_meter(status, kind)?;
+            let identity = json!([
+                meter["account_id"],
+                meter["account"],
+                meter["plan_type"],
+                meter["limit_id"]
+            ]);
+            let (account, history) = controller.history.entry(key.into()).or_default();
+            if identity != *account {
+                *history = History::default();
+                *account = identity;
+            }
+            let (all, _) = occupancy.as_ref()?;
+            let idle = Work::default();
+            let work = all.get(key).unwrap_or(&idle);
+            let mut worker_hours = work.hours(history.observed_at(), r.observed_at);
+            if all.values().map(|v| v.active).sum::<usize>() != active? {
+                worker_hours = None;
+            }
+            let demand = |heavy| {
+                candidates
+                    .iter()
+                    .filter(|c| c.provider == key && c.is_heavy_local == heavy)
+                    .count()
+            };
+            let mut streams = capacity.saturating_sub(active?.saturating_sub(work.active));
+            for p in crate::web_host_routes::provider_name_aliases(key)
+                .iter()
+                .filter_map(|&k| t.provider_pacing.get(k))
+            {
+                if let Some(n) = p.max_streams {
+                    streams = streams.min(n as usize);
+                }
+                if let Some(n) = p.max_concurrent_runtimes {
+                    streams = streams.min(n as usize);
+                }
+            }
+            let mut hosts = additional_hosts.get(key).cloned().unwrap_or_default();
+            if !controlled {
+                hosts.clear();
+            }
+            hosts.push(local.clone());
+            let inputs = Demand {
+                active: work.active,
+                heavy_tasks: demand(true),
+                light_tasks: demand(false),
+                stream_capacity: streams,
+                hosts: &hosts,
+                worker_hours,
+            };
+            let mut p = history.plan(now, r, inputs);
+            if controller.spent.get(key) == Some(&r.observed_at) && p.new_admissions > 0 {
+                p = BurnPlan::hold("awaiting_fresh_usage");
+            }
+            Some(p)
+        };
+        let p = evaluate().unwrap_or_else(|| BurnPlan::hold("meter_or_admission_unavailable"));
+        batch.plans.insert(key.into(), p);
+    }
+    batch
+}
+
+pub(crate) fn published(
+    dir: &Path,
+    status: &Value,
+    providers: &Value,
+    t: &ToggleState,
+    now: DateTime<Utc>,
+) -> Value {
+    let summary = super::summary(dir);
+    let config = read_config(dir).unwrap_or_default();
+    let modes = pacing_modes(status, &config, t);
+    let mut result = json!({});
+    for kind in CLOUD {
+        let key = kind.as_str();
+        // Even with refill disabled, show the live budgets. A read-only
+        // request never advances learning or grants an admission.
+        let Some(r) = reading(status, providers, &modes, t, kind, now) else {
+            result[key] = json!(BurnPlan::hold("meter_or_admission_unavailable"));
+            continue;
+        };
+        let budget = History::default().plan(
+            now,
+            r,
+            Demand {
+                active: 0,
+                heavy_tasks: 0,
+                light_tasks: 0,
+                stream_capacity: 0,
+                hosts: &[],
+                worker_hours: None,
+            },
+        );
+        let saved = serde_json::from_value::<BurnPlan>(summary["burn_plan"][key].clone()).ok();
+        let plan = match saved {
+            Some(p) if p.state == State::Hold => p,
+            Some(p)
+                if p.fresh(now)
+                    && p.observed_at == budget.observed_at
+                    && p.meter_reset_at == budget.meter_reset_at
+                    && p.effective_reset_at == budget.effective_reset_at
+                    && p.effective_cap == budget.effective_cap
+                    && p.weekly_used_pct == budget.weekly_used_pct
+                    && p.reserved_weekly_pct == budget.reserved_weekly_pct
+                    && p.five_hour_used_pct == budget.five_hour_used_pct
+                    && p.five_hour_budget_pct == budget.five_hour_budget_pct
+                    && p.five_hour_reset_at == budget.five_hour_reset_at =>
+            {
+                p
+            }
+            Some(_) => BurnPlan::hold("awaiting_current_plan"),
+            None => budget,
+        };
+        result[key] = json!(plan);
+    }
+    result
+}
+
+/// A title can only remove permissions. No keyword grants write access or lets
+/// a read-only request run a build. Only the explicit portable form may leave.
+pub(crate) fn portable(title: &str) -> bool {
+    title
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("[portable read-only] ")
+}
+
+pub(crate) fn light_task(title: &str) -> Option<&'static str> {
+    let title = title.trim_start().to_ascii_lowercase();
+    let task = title
+        .strip_prefix("[portable read-only] ")
+        .or_else(|| title.strip_prefix("[read-only] "))?;
+    match task.split_whitespace().next()?.trim_end_matches(':') {
+        "review" | "audit" => Some("review"),
+        "research" => Some("research"),
+        _ => None,
+    }
+}
+
+impl Batch {
+    pub fn recheck(
+        &self,
+        c: &RefillCandidate,
+        old: &ToggleState,
+        locked: Option<&ToggleState>,
+        ram: Option<f64>,
+        cpu: Option<f64>,
+        jobs: fn() -> Option<usize>,
+    ) -> Result<(), &'static str> {
+        if locked.is_some_and(|s| {
+            s.provider_pacing != old.provider_pacing || s.providers != old.providers
+        }) {
+            return Err("provider_held");
+        }
+        if self.controlled.contains(&c.provider)
+            && !self
+                .plans
+                .get(&c.provider)
+                .is_some_and(|p| p.fresh(Utc::now()))
+        {
+            return Err("provider_held");
+        }
+        if ram.is_none_or(|v| c.is_heavy_local && v > RAM_START_PCT) {
+            return Err("ram_guard");
+        }
+        if cpu.is_some_and(|v| v > fw_core::pacing::burn_plan::CPU_MAX_PCT) {
+            return Err("cpu_guard");
+        }
+        if c.is_heavy_local
+            && (self.heavy >= MAX_HEAVY
+                || jobs().is_none_or(|n| n.saturating_add(self.reserved) >= MAX_HEAVY))
+        {
+            return Err("stream_limit");
+        }
+        Ok(())
+    }
+}

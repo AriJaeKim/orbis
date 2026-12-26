@@ -14,6 +14,9 @@ use fw_contract::slot_refill::ProjectPoolsResponse;
 use fw_core::maximize_usage::GlidePathPosture;
 use std::sync::Arc;
 
+#[path = "slot_refill_burn_plan_tests.rs"]
+mod pacing_contract;
+
 fn meter_at_weekly_pct(
     now: chrono::DateTime<chrono::Utc>,
     weekly_pct: f64,
@@ -63,7 +66,7 @@ fn queue_item(dir: &Path, repo: &str, i: usize) {
         .upsert(&Entry {
             repo: repo.into(),
             worktree: Some(path.to_string_lossy().into_owned()),
-            title: format!("Implement feature {i}"),
+            title: format!("[read-only] Review feature {i}"),
             branch: Some(format!("{repo}-{i}")),
             ..Default::default()
         })

@@ -182,9 +182,10 @@ fn never_hold_auto_over_pace_is_serial_under_pace_is_parallel() {
     assert_eq!(launched, 2, "{s}");
     assert_eq!(s["parallel_providers"], json!(["codex"]));
 
-    // Four points under the RAM gate, so the host gets one stream whatever the pace.
+    // The configured 90% limit cannot override the heavy start guard.
     let (s, launched) = Refill::new("auto-ram").tick(&under, || Some(86.0));
-    assert_eq!(launched, 1, "{s}");
+    assert_eq!(launched, 0, "{s}");
+    assert_eq!(s["dispatch_status"], "ram_guard");
     assert_eq!(s["serial_providers"], json!(["codex"]));
 
     // Pace is unknown without a reset time.

@@ -41,7 +41,7 @@ pub(super) struct Routes<'a> {
     pub resting: pools::Resting,
 }
 
-fn canonical_burn_provider(provider: &str) -> &str {
+pub(super) fn canonical_burn_provider(provider: &str) -> &str {
     match provider.trim() {
         "agy" | "gemini" => "antigravity",
         "anthropic" => "claude",
