@@ -45,7 +45,7 @@ const MAX_RAPID_RESTARTS: u32 = 5;
 const POLL: Duration = Duration::from_millis(100);
 /// Time for the child to shut down after `SIGTERM`. Below launchd's `ExitTimeOut`.
 const STOP_GRACE: Duration = Duration::from_secs(20);
-/// The previous supervisor may still be releasing its lock.
+/// A previous supervisor may be releasing its lock, or a probe checking the drain lock.
 const LOCK_ATTEMPTS: u32 = 5;
 
 /// Why supervision ended.
@@ -80,7 +80,7 @@ trait Host {
     fn pause(&mut self, duration: Duration);
     /// This process received a termination signal.
     fn signalled(&mut self) -> bool;
-    /// The child can see the persistent `--stop` marker itself.
+    /// The child can see `--stop` itself or has announced its own shutdown.
     fn stop_marker(&mut self) -> bool;
     fn stop_requested(&mut self) -> bool {
         self.signalled() || self.stop_marker()
@@ -235,7 +235,21 @@ struct Process {
     staging: bool,
     origin: Instant,
     child: Option<ChildGuard>,
+    trial_drain: Option<PathBuf>,
     next_keep_alive: Duration,
+}
+
+impl Process {
+    fn new(dir: &Path, staging: bool) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            staging,
+            origin: Instant::now(),
+            child: None,
+            trial_drain: None,
+            next_keep_alive: Duration::ZERO,
+        }
+    }
 }
 
 /// The daemon itself, so it keeps the full environment.
@@ -270,12 +284,14 @@ impl Host for Process {
     fn stop_marker(&mut self) -> bool {
         // An unreadable marker does not stop the daemon; the child checks it as well.
         regular_exists_no_follow(&self.dir.join(STOP_MARKER_FILE)).unwrap_or(false)
+            || self.trial_drain.as_ref().is_some_and(|path| is_locked(path).unwrap_or(false))
     }
 
     fn spawn(&mut self, exe: &Path) -> io::Result<()> {
         // Dropping the previous guard ends what is left of the old process tree.
         self.child = None;
         verify_file_no_reparse(exe)?;
+        self.trial_drain = slots::trial_drain_path(&self.dir);
         self.child = Some(ChildGuard::spawn_in_tree(&mut child_command(exe, &self.dir, self.staging))?);
         Ok(())
     }
@@ -324,16 +340,10 @@ impl Host for Process {
 pub fn run(dir: &Path, base: &Path, staging: bool) -> io::Result<Outcome> {
     ensure_dir_no_reparse(dir)?;
     let dir = std::path::absolute(dir)?;
-    let Some(_lock) = own(&dir)? else {
+    let Some(_lock) = lock_with_retry(&dir.join(LOCK_FILE))? else {
         return Ok(Outcome::AlreadyRunning);
     };
-    let mut host = Process {
-        dir: dir.clone(),
-        staging,
-        origin: Instant::now(),
-        child: None,
-        next_keep_alive: Duration::ZERO,
-    };
+    let mut host = Process::new(&dir, staging);
     let outcome = supervise(&mut host, &dir, base);
     // systemd reports a `Type=notify` unit that ends without READY as a protocol failure.
     notify::send(notify::READY);
@@ -341,9 +351,19 @@ pub fn run(dir: &Path, base: &Path, staging: bool) -> io::Result<Outcome> {
     outcome
 }
 
-fn own(dir: &Path) -> io::Result<Option<crate::storage::FileLock>> {
+/// A signal can reach only the daemon. Tell its supervisor before HTTP dispatch stops
+/// without leaving the persistent `--stop` marker that would block a future start.
+pub(crate) fn announce_trial_stop(dir: &Path) -> Option<crate::storage::FileLock> {
+    if !is_parent(dir) {
+        return None;
+    }
+    let path = slots::trial_drain_path(dir)?;
+    lock_with_retry(&path).ok().flatten()
+}
+
+fn lock_with_retry(path: &Path) -> io::Result<Option<crate::storage::FileLock>> {
     for _ in 0..LOCK_ATTEMPTS {
-        if let Some(held) = lock(&dir.join(LOCK_FILE))? {
+        if let Some(held) = lock(path)? {
             return Ok(Some(held));
         }
         thread::sleep(POLL);

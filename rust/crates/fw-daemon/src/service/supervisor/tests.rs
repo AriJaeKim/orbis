@@ -359,22 +359,39 @@ fn a_second_supervisor_leaves_the_first_one_alone() {
     let root = TempDir::new("fw-supervise-lock");
     let dir = root.path();
     assert!(!running(dir).unwrap());
-    let _held = own(dir).unwrap().unwrap();
+    let _held = lock(&dir.join(LOCK_FILE)).unwrap().unwrap();
     assert!(running(dir).unwrap());
     assert_eq!(run(dir, Path::new(BASE), false).unwrap(), Outcome::AlreadyRunning);
+}
+
+#[test]
+fn a_child_only_shutdown_is_visible_only_while_the_trial_is_draining() {
+    let root = TempDir::new("fw-supervise-trial-drain");
+    let dir = root.path();
+    let (_, new) = slots_on_trial(dir);
+    assert!(slots::trial_drain_path(dir).is_none());
+    assert_eq!(slots::select(dir, Path::new(BASE)).exe, new);
+    let mut host = Process::new(dir, false);
+    host.trial_drain = slots::trial_drain_path(dir);
+    assert!(!host.stop_marker());
+    let path = new.with_file_name("draining.lock");
+    let drain = lock_with_retry(&path).unwrap().unwrap();
+    assert!(matches!(
+        trial::run(&mut host, BAD).unwrap(),
+        trial::Verdict::Ended(Ended::StopRequested)
+    ));
+    assert!(!dir.join(STOP_MARKER_FILE).exists());
+    drop(drain);
+    assert!(path.exists() && !host.stop_marker(), "an old lock file must not block a retry");
+    slots::commit(dir).unwrap();
+    assert!(slots::trial_drain_path(dir).is_none());
 }
 
 /// A real child in a real job or process group; the test binary stands in for the daemon.
 #[test]
 fn the_real_host_reports_the_exit_code_and_kills_the_child() {
     let root = TempDir::new("fw-supervise-process");
-    let mut host = Process {
-        dir: root.path().to_owned(),
-        staging: false,
-        origin: Instant::now(),
-        child: None,
-        next_keep_alive: Duration::ZERO,
-    };
+    let mut host = Process::new(root.path(), false);
     assert_eq!(host.exited().unwrap(), Some(None), "no child");
     // libtest refuses the daemon options and exits with a failure code.
     host.spawn(&std::env::current_exe().unwrap()).unwrap();
