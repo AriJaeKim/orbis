@@ -11,10 +11,12 @@ import {
   type FleetSharingConfig,
 } from "../daemonApi";
 import { CAPABILITY_COLUMNS, FleetMeshSharingCard } from "./FleetMeshSharingCard";
+import { ViewActive } from "../KeepAlive";
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 function makeSampleResponse(overrides?: Partial<FleetPeersResponse>): FleetPeersResponse {
@@ -73,17 +75,137 @@ function makeSampleResponse(overrides?: Partial<FleetPeersResponse>): FleetPeers
 }
 
 describe("FleetMeshSharingCard", () => {
+  it("lets operators edit confirmed sharing defaults when the daemon has zero nodes", async () => {
+    const sharing = { ...makeSampleResponse().fleet_sharing, rag: false, peers: {} };
+    const empty = normalizeFleetPeersResponse({ ok: false, nodes: [], fleet_sharing: sharing });
+    const saveSharing = vi.fn(async () => ({ ...sharing, rag: true }));
+    render(<FleetMeshSharingCard loadPeers={async () => empty} saveSharing={saveSharing} />);
+    await screen.findByText(/No Tailscale peers discovered/);
+    const rag = screen.getByRole<HTMLInputElement>("checkbox", { name: "Default RAG" });
+    expect(rag.checked).toBe(false);
+    expect(rag.disabled).toBe(false);
+    await act(async () => { fireEvent.click(rag); });
+    expect(saveSharing).toHaveBeenCalledWith({ rag: true });
+    expect(rag.checked).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("retains a confirmed OFF override when a refresh sends a non-boolean value", async () => {
+    const sample = makeSampleResponse();
+    const malformed = normalizeFleetPeersResponse({
+      ...sample, fleet_sharing: { ...sample.fleet_sharing, peers: { "beta-node": { rag: "false" } } },
+    });
+    const loadPeers = vi.fn().mockResolvedValueOnce(sample).mockResolvedValueOnce(malformed);
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <FleetMeshSharingCard loadPeers={loadPeers} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    await screen.findByText("beta-node");
+    rerender(view(false));
+    rerender(view(true));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/stale/i);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Toggle RAG for beta-node" }).checked).toBe(false);
+    expect(screen.getByRole("button", { name: "Reset RAG override for beta-node" })).toBeTruthy();
+  });
+
+  it("locks unknown defaults while loading and after a failed read, then recovers on reshow", async () => {
+    const loadPeers = vi.fn<() => Promise<FleetPeersResponse>>()
+      .mockResolvedValueOnce(makeSampleResponse({ ok: false }))
+      .mockResolvedValueOnce(makeSampleResponse());
+    const saveSharing = vi.fn();
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <FleetMeshSharingCard loadPeers={loadPeers} saveSharing={saveSharing} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    const toggle = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "Default RAG" });
+    expect(toggle().disabled).toBe(true);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/unavailable/i);
+    expect(toggle().disabled).toBe(true);
+    expect(screen.queryByText(/defaults ON/)).toBeNull();
+    expect(screen.queryByText("alpha-node")).toBeNull();
+    fireEvent.click(toggle());
+    expect(saveSharing).not.toHaveBeenCalled();
+    rerender(view(false));
+    rerender(view(true));
+    await screen.findByText("alpha-node");
+    expect(toggle().disabled).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps OFF and peer overrides visible as stale after a failed refresh", async () => {
+    const sample = makeSampleResponse();
+    sample.fleet_sharing.rag = false;
+    const loadPeers = vi.fn<() => Promise<FleetPeersResponse>>().mockResolvedValueOnce(sample)
+      .mockResolvedValueOnce(normalizeFleetPeersResponse(null)).mockResolvedValueOnce(makeSampleResponse());
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <FleetMeshSharingCard loadPeers={loadPeers} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    await screen.findByText("alpha-node");
+    rerender(view(false));
+    rerender(view(true));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/stale/i);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Default RAG" }).checked).toBe(false);
+    expect(screen.getByRole("button", { name: "Reset RAG override for beta-node" })).toBeTruthy();
+    rerender(view(false));
+    rerender(view(true));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Default RAG" }).checked).toBe(true);
+  });
+
+  it("does not use peer inventory alone as a sharing snapshot", async () => {
+    const inventory = normalizeFleetPeersResponse({ ok: true, peers: [{ host: "alpha-node" }] });
+    expect(inventory.ok).toBe(true);
+    render(<FleetMeshSharingCard initialData={inventory} />);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Default RAG" }).disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toMatch(/unavailable/i);
+  });
+
+  it("ignores an older successful read after a newer refresh confirms OFF", async () => {
+    const latest = makeSampleResponse();
+    latest.fleet_sharing.rag = false;
+    let release!: (data: FleetPeersResponse) => void;
+    const loadPeers = vi.fn<() => Promise<FleetPeersResponse>>()
+      .mockReturnValueOnce(new Promise(resolve => { release = resolve; }))
+      .mockResolvedValueOnce(latest);
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <FleetMeshSharingCard loadPeers={loadPeers} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    rerender(view(false));
+    rerender(view(true));
+    await screen.findByText("alpha-node");
+    await act(async () => release(makeSampleResponse()));
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Default RAG" }).checked).toBe(false);
+  });
+
+  it("rejects missing or failed toggle replies instead of inventing all-ON settings", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(Response.json({ ok: true, toggles: {} }))
+      .mockResolvedValueOnce(Response.json({ ok: false, toggles: { fleet_sharing: makeSampleResponse().fleet_sharing } })));
+    await expect(patchFleetSharing({ rag: false })).rejects.toThrow();
+    await expect(patchFleetSharing({ rag: false })).rejects.toThrow();
+  });
+
   it.each(["success", "error"])("keeps a confirmed toggle after a late peer load (%s)", async (result) => {
     const sample = makeSampleResponse();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    const loadPeers = async () => {
-      await gate;
-      if (result === "error") throw new Error("stale load");
-      return sample;
-    };
+    const loadPeers = vi.fn<() => Promise<FleetPeersResponse>>()
+      .mockResolvedValueOnce({ ...sample, peers: [] })
+      .mockImplementationOnce(async () => {
+        await gate;
+        if (result === "error") throw new Error("stale load");
+        return sample;
+      });
     const saveSharing = vi.fn(async () => ({ ...sample.fleet_sharing, rag: false }));
-    render(<FleetMeshSharingCard loadPeers={loadPeers} saveSharing={saveSharing} />);
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <FleetMeshSharingCard loadPeers={loadPeers} saveSharing={saveSharing} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    await screen.findByText(/No Tailscale peers discovered/);
+    rerender(view(false));
+    rerender(view(true));
     const toggle = screen.getByRole("checkbox", { name: "Default RAG" }) as HTMLInputElement;
     await act(async () => { fireEvent.click(toggle); });
     expect(saveSharing).toHaveBeenCalledWith({ rag: false });

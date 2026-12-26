@@ -3,6 +3,7 @@ import { V1_ROUTES } from "../../generated/v1-client";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
+import { ViewActive } from "../../KeepAlive";
 import { fetchBurnModeModels, patchBurnModeModels, type BurnModeModelsMap } from "../../daemonApi";
 import {
   BurnModeModelsCard,
@@ -20,6 +21,7 @@ import {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("burnModeModelsModel pure helpers", () => {
@@ -119,6 +121,103 @@ describe("burnModeModelsModel pure helpers", () => {
 });
 
 describe("BurnModeModelsCard UI", () => {
+  it("keeps __proto__ as a model ID through load, toggle and removal", async () => {
+    const loadModels = vi.fn().mockResolvedValue({ ok: true, burn_mode_models: { ["__proto__"]: false } });
+    const saveModels = vi.fn().mockResolvedValueOnce({ ["__proto__"]: true }).mockResolvedValueOnce({});
+    render(<BurnModeModelsCard loadModels={loadModels} saveModels={saveModels} />);
+    const toggle = await screen.findByRole<HTMLInputElement>("checkbox", { name: "Burn mode for __proto__" });
+    expect(toggle.checked).toBe(false);
+    await act(async () => { fireEvent.click(toggle); });
+    expect(saveModels).toHaveBeenCalledWith({ ["__proto__"]: true });
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Remove __proto__ override" }));
+    await screen.findByTestId("burn-mode-models-empty");
+    expect(saveModels).toHaveBeenLastCalledWith({ ["__proto__"]: null });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("distinguishes an unavailable initial read from a confirmed empty map", async () => {
+    const loadModels = vi.fn().mockResolvedValueOnce({ ok: false, burn_mode_models: {} })
+      .mockResolvedValueOnce({ ok: true, burn_mode_models: {} });
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <BurnModeModelsCard loadModels={loadModels} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/unavailable/i);
+    expect(screen.queryByTestId("burn-mode-models-empty")).toBeNull();
+    rerender(view(false));
+    rerender(view(true));
+    expect(await screen.findByTestId("burn-mode-models-empty")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("retains confirmed overrides on a failed refresh and clears them on a valid empty map", async () => {
+    const loadModels = vi.fn().mockResolvedValueOnce({ ok: true, burn_mode_models: { alpha: false } })
+      .mockResolvedValueOnce({ ok: false, burn_mode_models: {} })
+      .mockResolvedValueOnce({ ok: true, burn_mode_models: {} });
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <BurnModeModelsCard loadModels={loadModels} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    await screen.findByText("alpha");
+    rerender(view(false));
+    rerender(view(true));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/stale/i);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Burn mode for alpha" }).checked).toBe(false);
+    rerender(view(false));
+    rerender(view(true));
+    expect(await screen.findByTestId("burn-mode-models-empty")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("rolls back unconfirmed toggles and removals, accepting an empty map for the last removal", async () => {
+    const saveModels = vi.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({ alpha: true })
+      .mockResolvedValueOnce({ alpha: false }).mockResolvedValueOnce({});
+    render(<BurnModeModelsCard initialModels={{ alpha: false }} saveModels={saveModels} />);
+    const toggle = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "Burn mode for alpha" });
+    await act(async () => { fireEvent.click(toggle()); });
+    expect(toggle().checked).toBe(false);
+    expect(screen.getByRole("alert").textContent).toMatch(/confirm/i);
+    const remove = () => screen.getByRole("button", { name: "Remove alpha override" });
+    await act(async () => { fireEvent.click(remove()); });
+    expect(toggle().checked).toBe(false);
+    expect(screen.getByRole("alert")).toBeTruthy();
+    await act(async () => { fireEvent.click(toggle()); });
+    expect(toggle().checked).toBe(false);
+    expect(screen.getByRole("alert")).toBeTruthy();
+    await act(async () => { fireEvent.click(remove()); });
+    expect(screen.getByTestId("burn-mode-models-empty")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("preserves a custom draft on a missing confirmation and accepts an authoritative retry", async () => {
+    const saveModels = vi.fn().mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ alpha: true, beta: false });
+    render(<BurnModeModelsCard initialModels={{}} saveModels={saveModels} />);
+    const input = screen.getByTestId<HTMLInputElement>("burn-mode-model-input");
+    fireEvent.change(input, { target: { value: "alpha" } });
+    const add = screen.getByRole("button", { name: "Add model" });
+    fireEvent.click(add);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/confirm/i);
+    expect(input.value).toBe("alpha");
+    expect(screen.queryByText("alpha")).toBeNull();
+    fireEvent.click(add);
+    await screen.findByText("beta");
+    expect(screen.getByText("alpha")).toBeTruthy();
+    expect(input.value).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    { ok: true, toggles: {} },
+    { ok: false, toggles: { burn_mode_models: {} } },
+    { ok: true, toggles: { burn_mode_models: { alpha: "false" } } },
+  ])("rejects failed or malformed maps on read and save (%j)", async (reply) => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(reply)));
+    expect((await fetchBurnModeModels()).ok).toBe(false);
+    await expect(patchBurnModeModels({ alpha: null })).rejects.toThrow();
+  });
+
   it.each(["success", "error"])("keeps a saved preset after a late initial load (%s)", async (result) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });

@@ -23,6 +23,7 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [conflict, setConflict] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
@@ -32,6 +33,7 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
     setError("");
     void client.load().then((settings) => {
       if (cancelled) return;
+      setConflict(false);
       setSaved(settings);
       setDraft(toDraft(settings));
     }).catch((cause: unknown) => {
@@ -56,6 +58,7 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
     const before = draft;
     void client.load().then((settings) => {
       if (latestDraft.current !== before) return;
+      setConflict(false);
       setSaved(settings);
       setDraft(toDraft(settings));
       setError("");
@@ -85,7 +88,7 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!dirty || saving) return;
+    if (!saved || !dirty || saving) return;
     setSaving(true);
     setError("");
     setNotice("");
@@ -94,8 +97,15 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
         ...rule, label: rule.label.trim(),
         match_keywords: keywords.split("\n").map((keyword) => keyword.trim()).filter(Boolean),
       }));
-      const pro = saved!.toggles.auto_routing_rules.filter(isProRule);
-      const settings = await client.save([...rules, ...pro]);
+      // PATCH replaces the whole list, including Pro rules hidden from this editor.
+      const current = (await client.load()).toggles.auto_routing_rules;
+      if (JSON.stringify(current) !== JSON.stringify(saved.toggles.auto_routing_rules)) {
+        setConflict(true);
+        setError("Routing rules changed elsewhere. Copy any edits you want to keep before reloading.");
+        return;
+      }
+      const settings = await client.save([...rules, ...current.filter(isProRule)]);
+      setConflict(false);
       setSaved(settings);
       setDraft(toDraft(settings));
       setNotice("Routing rules saved.");
@@ -167,6 +177,11 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
       })}
       <div className="fw-settings-actions auto-task-routing-actions">
         <button type="button" className="btn fw-settings-actions-lead" disabled={saving} onClick={addRule}>+ Add Custom Rule</button>
+        {conflict && (
+          <button type="button" className="btn" disabled={saving} onClick={() => setLoadAttempt(n => n + 1)}>
+            Discard draft and reload
+          </button>
+        )}
         <button type="submit" className="btn primary" disabled={!dirty || saving}>{saving ? "Saving…" : "Save routing rules"}</button>
       </div>
       {error && <p className="fw-inline-msg is-error" role="alert">{error}</p>}
