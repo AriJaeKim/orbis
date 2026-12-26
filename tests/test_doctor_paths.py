@@ -202,6 +202,59 @@ class DoctorPathTests(unittest.TestCase):
                 with self.subTest(value=value):
                     self.assertEqual(doctor.redact_obj(value, homes=homes), "~/bin")
 
+    def test_shell_apostrophes_in_options_and_lowercase_particles(self) -> None:
+        for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PureWindowsPath("C:/Users")):
+            for name, short, option in (("O'Brien", "O", "--home="), ("Mary d'Angelo", "Mary", ""),
+                                        ("Mary d'Angelo", "Mary", "--home="), ("Alice Smith", "Alice", "--home=")):
+                home = root / name
+                shorter = doctor.home_pattern(root / short)
+                for suffix in ("", r"\hook.py" if isinstance(root, PureWindowsPath) else "/hook.py"):
+                    argument = option + str(home) + suffix
+                    escaped = argument.replace("'", r"'\''")
+                    for command in (shlex.join(["python", argument]), f"python '{escaped}'"):
+                        expected = f"python '{option}~{suffix}'"
+                        with self.subTest(command=command):
+                            self.assertEqual(doctor.redact_obj(command), expected)
+                            self.assertEqual(doctor.redact_obj(command, homes=shorter), expected)
+                            self.assertEqual(doctor.redact_obj(json.dumps(command)), json.dumps(expected))
+
+    def test_raw_windows_u_directories_survive(self) -> None:
+        root = PureWindowsPath("C:/Users")
+        for name in ("alice", "Alice Smith"):
+            home = root / name
+            for suffix in (r"\ubeef\hook.py", r"\u2024\file.py"):
+                for prefix, quote in (("python ", '"'), ("python ", "'"), ("cannot open ", ""), ("", "")):
+                    command = f"{prefix}{quote}{home}{suffix}{quote}"
+                    expected = f"{prefix}{quote}~{suffix}{quote}"
+                    with self.subTest(command=command):
+                        self.assertEqual(doctor.redact_obj(command), expected)
+                        self.assertEqual(doctor.redact_obj(command, homes=doctor.home_pattern(home)), expected)
+
+    def test_encoded_homes_preserve_unicode_separators_and_unrelated_names(self) -> None:
+        win = doctor.home_pattern(PureWindowsPath("D:/Profiles/José Alvarez"))
+        value = r"D:\u005cProfiles\u005CJos\u00e9 Alvarez\u005cbin"
+        self.assertEqual(doctor.redact_obj(value, homes=win), r"~\u005cbin")
+        posix = doctor.home_pattern(PurePosixPath("/srv/Jos"))
+        other = r'"/srv/Jos\u00e9/bin"'
+        self.assertEqual(doctor.redact_obj(other, homes=posix), other)
+        for separator in (r"\u002f", r"\u002F", r"\u005c", r"\u005C"):
+            with self.subTest(separator=separator):
+                self.assertEqual(doctor.redact_obj(f"/srv/Jos{separator}bin", homes=posix), f"~{separator}bin")
+                for root in ("/home", "/Users", r"C:\\Users"):
+                    slash = r"\\" if root.startswith("C:") else "/"
+                    path = rf'{root}{slash}Jos\u00e9{separator}bin'
+                    self.assertEqual(doctor.redact_obj(f'"{path}"'), f'"~{separator}bin"')
+                    self.assertEqual(doctor.redact_obj(f"missing {path}"), f"missing ~{separator}bin")
+
+    def test_unicode_names_in_prose_and_quoted_diagnostics(self) -> None:
+        root = "/home"
+        for name in (r"\u674e\u660e", r"Jos\u00e9"):
+            path = f"{root}/{name}"
+            with self.subTest(name=name):
+                self.assertEqual(doctor.redact_obj(f"cannot open {path}/bin"), "cannot open ~/bin")
+                for text in ("missing", "scripts/check.py", "./hook.py"):
+                    self.assertEqual(doctor.redact_obj(f'"{path} {text}"'), f'"~ {text}"')
+
     def test_json_unicode_escapes_in_ascii_and_standard_homes(self) -> None:
         homes = doctor.home_pattern(PurePosixPath("/srv/José Alvarez"))
         for value in (r"/srv/Jos\u00e9\u0020Alvarez/bin", r"/srv/\u004Aos\u00E9 \u0041lvarez/bin"):
@@ -338,6 +391,23 @@ class DoctorPathTests(unittest.TestCase):
                 expected = prefix + "~" + suffix
                 self.assertEqual(doctor.redact_obj(text), expected)
                 self.assertEqual(doctor.redact_obj(text, homes=doctor.home_pattern(home)), expected)
+
+    def test_quoted_multiword_names_before_command_and_path_delimiters(self) -> None:
+        for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PureWindowsPath("C:/Users")):
+            for prefix, suffix in (
+                ('PATH="', r';%SystemRoot%\System32"'),
+                ('PATH="', ':/usr/bin"'),
+                ('{"error": "', ': permission denied"}'),
+                ('sh -c "', ' && ./hook.py"'),
+                ('sh -c "', '&&./hook.py"'),
+                ('python "', ' -m scripts/check.py"'),
+            ):
+                for name, tail in (("Alice Smith", ""), ("Alice missing", " missing")):
+                    command = f"{prefix}{root / name}{suffix}"
+                    expected = f"{prefix}~{tail}{suffix}"
+                    with self.subTest(command=command):
+                        self.assertEqual(doctor.redact_obj(command), expected)
+                        self.assertEqual(doctor.redact_obj(command, homes=doctor.home_pattern(root / "Alice")), expected)
 
     def test_command_operators_and_options_end_profiles(self) -> None:
         posix = "/home/example"
