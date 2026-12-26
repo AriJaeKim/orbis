@@ -25,6 +25,7 @@ pub use model::{
     diff, parse_pr_url, run_id_from_url, snapshot_from_view,
 };
 
+use crate::analytics_sqlite::{AnalyticsEvent, OpKind, OpMetricFact};
 use crate::ci_heal::{self, BudgetStore};
 use crate::pr_links::{self, PrLink};
 use crate::wake_inbox::{KIND_PR_UPDATE, WakeInbox};
@@ -185,7 +186,7 @@ impl PrWatcher {
             lock_path: state_dir.map(|p| p.join("pr_watches.lock")),
             toggles: state_dir.map(crate::toggles::ToggleStore::new),
             ci_heal_budget,
-            analytics: state_dir.map(|dir| crate::analytics_sqlite::AnalyticsWorker::spawn(dir.to_owned())),
+            analytics: state_dir.map(crate::analytics_sqlite::AnalyticsWorker::for_watcher),
             watches: Mutex::new(watches),
             running: AtomicBool::new(false),
             last_tick: Mutex::new(None),
@@ -531,6 +532,7 @@ impl PrWatcher {
         };
         let mut next = live.clone();
         let Live { watches, links } = &mut next;
+        let mut ci_events = Vec::new();
         'watch: for (original, result) in results {
             let Some(index) = watches.iter().position(|w| w == &original) else {
                 continue; // removed or changed by a peer while polling
@@ -563,6 +565,23 @@ impl PrWatcher {
                     report.wakes += 1;
                 }
             }
+            if self.analytics.is_some() && !snapshot.head_sha.is_empty()
+                && let Some(check) = transitions.iter().find(|t| matches!(t, PrTransition::ChecksPassed | PrTransition::ChecksFailed))
+                && let Some(start) = pr_links::parse_ts_ms(&watch.created_at)
+            {
+                let ts_ms = now.timestamp_millis();
+                // Elapsed watch time to an observed CI result, not the GitHub job runtime.
+                ci_events.push(OpMetricFact {
+                    ci_run: Some((watch.pr.number, snapshot.head_sha.clone())),
+                    ts_ms, op_kind: OpKind::CiJob, provider: "github".into(), model: "unknown".into(),
+                    repo: format!("{}/{}", watch.pr.owner, watch.pr.repo),
+                    task_class: "ci_watch".into(), node: "unknown".into(),
+                    duration_ms: ts_ms.saturating_sub(start).max(0) as u64,
+                    failed: *check == PrTransition::ChecksFailed,
+                    tokens_in: 0, tokens_cached: 0, tokens_write: 0, tokens_out: 0,
+                    cost_micro_usd: 0, cache_save_micro_usd: 0, priced_complete: false,
+                });
+            }
             pr_links::observe(links, watch, &stamp, &snapshot, &transitions, self.analytics.as_ref());
             watch.snapshot = Some(snapshot.clone());
             if ends {
@@ -580,6 +599,11 @@ impl PrWatcher {
         if self.commit(&mut live, next).is_err() {
             report.errors += 1;
             report.unwatched = 0;
+        } else if let Some(worker) = &self.analytics {
+            let tx = worker.emitter();
+            for fact in ci_events {
+                tx.emit(AnalyticsEvent::OpMetric(fact));
+            }
         }
         report
     }

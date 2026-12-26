@@ -5,6 +5,7 @@
 use crate::{
     analytics_sqlite::{
         AnalyticsError, AnalyticsStore, DimKind, HOST_SAMPLE_INTERVAL_SECS, day_range_to_utc_ms,
+        INCOMPLETE_COST, METRICS, MISSING_DELAY, MISSING_FLAKES, MISSING_REWORK,
         day_utc_from_ms, load_dim_kind, merge_blob_into, naive_date_to_yyyymmdd,
         sanitize_dim_label, shift_day, yyyymmdd_to_naive_date,
     },
@@ -110,30 +111,40 @@ pub(crate) fn empty_scorecard(q: &ScorecardQuery) -> FleetScorecard {
     }
 }
 
+mod window;
+use window::Window;
+
+fn cost_complete(v: &[i64; METRICS]) -> bool {
+    v[INCOMPLETE_COST] == 0 && v[9] == 0 && (v[7] > 0 || (v[0] + v[1] > 0 && v[2..=6].iter().all(|&n| n == 0)))
+}
+
 pub(crate) fn build_kpis(
-    v: &[i64; 17], flk: &QuantileSketch, jain: Option<f64>, asym: Option<f64>, cost_ok: bool,
+    v: &[i64; METRICS], flk: &QuantileSketch, jain: Option<f64>, asym: Option<f64>, cost_ok: bool,
 ) -> FleetKpis {
     let (merged, tok, c_den) = (v[0], v[2] + v[3] + v[4] + v[5] + v[6], v[2] + v[3]);
     let priced_usd = (merged > 0 && v[7] > 0).then_some((v[7] as f64) / 1_000_000.0 / (merged as f64));
     FleetKpis {
         first_pass_accept_rate: (v[10] > 0).then_some((v[11] as f64) / (v[10] as f64)),
-        rework_ratio: (merged > 0).then_some(((v[12] as f64) + (v[13] as f64)) / (merged as f64)),
+        rework_ratio: (merged > 0 && v[MISSING_REWORK] == 0).then_some(((v[12] as f64) + (v[13] as f64)) / (merged as f64)),
         tokens_per_merged_pr: (merged > 0 && tok > 0).then_some((tok as f64) / (merged as f64)),
         usd_per_merged_pr: if cost_ok { priced_usd } else { None },
         priced_usd_per_merged_pr: priced_usd,
         cache_net_savings_usd: (c_den + v[4] > 0 || v[8] != 0).then_some((v[8] as f64) / 1_000_000.0),
         cache_hit_pct: (c_den > 0).then_some(100.0 * (v[3] as f64) / (c_den as f64)),
-        ci_flake_delay_ms_total: (v[14] > 0).then_some(v[16]),
+        ci_flake_delay_ms_total: (v[14] > 0 && v[MISSING_DELAY] == 0).then_some(v[16]),
         ci_flake_delay_ms_p50: flk.p50(), ci_flake_delay_ms_p95: flk.p95(),
-        ci_flake_rate: (v[14] > 0).then_some((v[15] as f64) / (v[14] as f64)),
+        ci_flake_rate: (v[14] > 0 && v[MISSING_FLAKES] == 0).then_some((v[15] as f64) / (v[14] as f64)),
         load_balance_jain_index: jain, guard_breach_asymmetry_pct: asym,
     }
 }
 
 impl AnalyticsStore {
     pub fn query_scorecard(&self, query: &ScorecardQuery) -> Result<FleetScorecard, AnalyticsError> {
-        let (start_ms, end_ms) =
-            day_range_to_utc_ms(query.start_day, query.end_day).ok_or(AnalyticsError::InvalidInput)?;
+        self.scorecard_for_window(query, Window::Utc)
+    }
+
+    fn scorecard_for_window(&self, query: &ScorecardQuery, window: Window) -> Result<FleetScorecard, AnalyticsError> {
+        let (start_ms, end_ms) = window.bounds(query.start_day, query.end_day)?;
         let res = self.with_ro(|conn| {
             let repo_id_filter = match query.repo.as_deref() {
                 Some(lbl) => match conn
@@ -156,47 +167,40 @@ impl AnalyticsStore {
                 GroupBy::TaskClass => load_dim_kind(conn, DimKind::TaskClass)?,
                 GroupBy::Wave => load_dim_kind(conn, DimKind::Wave)?,
             };
-            let (mut agg, mut groups) = ([0i64; 17], BTreeMap::<i64, [i64; 17]>::new());
+            let (mut agg, mut groups) = ([0i64; METRICS], BTreeMap::<i64, [i64; METRICS]>::new());
             let (mut flk, mut cyc, mut rev) = (
                 QuantileSketch::with_scale(SketchScale::WideLatencyMs),
                 QuantileSketch::with_scale(SketchScale::CycleMinutes),
                 QuantileSketch::with_scale(SketchScale::CycleMinutes),
             );
-            let mut stmt = conn.prepare_cached(
-                "SELECT repo_id,wave_id,model_id,task_class_id,pr_merged,pr_abandoned,tokens_in,\
-                 tokens_cached,tokens_write,tokens_out,tokens_reason,cost_micro_usd,\
-                 cache_save_micro_usd,unpriced_tokens,reviews_total,reviews_first_accept,\
-                 reviews_revise,rework_commits_72h,ci_runs_total,ci_rerun_pass_same_sha,\
-                 ci_flake_delay_ms,ci_flake_hist_blob,cycle_hist_blob,review_hist_blob \
-                 FROM rollup_1d WHERE day_utc BETWEEN ?1 AND ?2",
-            )?;
-            let mut rows = stmt.query(params![query.start_day, query.end_day])?;
+            let (sql, bounds) = window.metrics(conn, query, [start_ms, end_ms])?;
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(bounds)?;
             while let Some(r) = rows.next()? {
                 let repo_id: i64 = r.get(0)?;
                 if repo_id_filter.is_some_and(|want| want != repo_id) { continue; }
-                let mut row = [0i64; 17];
-                for (i, slot) in row.iter_mut().enumerate() { *slot = r.get(4 + i).unwrap_or(0); }
+                let mut row = [0i64; METRICS];
+                for (i, slot) in row.iter_mut().enumerate() { *slot = r.get(4 + i)?; }
                 for (a, b) in agg.iter_mut().zip(row.iter()) { *a += *b; }
-                merge_blob_into(&mut flk, r.get::<_, Vec<u8>>(21).ok());
-                merge_blob_into(&mut cyc, r.get::<_, Vec<u8>>(22).ok());
-                merge_blob_into(&mut rev, r.get::<_, Vec<u8>>(23).ok());
+                merge_blob_into(&mut flk, r.get(4 + METRICS)?);
+                merge_blob_into(&mut cyc, r.get(5 + METRICS)?);
+                merge_blob_into(&mut rev, r.get(6 + METRICS)?);
                 let gk = match query.group_by {
                     GroupBy::None => None, GroupBy::Wave => r.get(1).ok(),
                     GroupBy::Model => r.get(2).ok(), GroupBy::TaskClass => r.get(3).ok(),
                     GroupBy::Repo => Some(repo_id),
                 };
                 if let Some(id) = gk {
-                    let entry = groups.entry(id).or_insert([0i64; 17]);
+                    let entry = groups.entry(id).or_insert([0i64; METRICS]);
                     for (a, b) in entry.iter_mut().zip(row.iter()) { *a += *b; }
                 }
             }
             let (hosts, jain, asym) = query_host_fairness(conn, start_ms, end_ms)?;
-            let tot_tok = agg[2] + agg[3] + agg[4] + agg[5] + agg[6];
-            let cost_ok = agg[9] == 0 && (agg[7] > 0 || tot_tok == 0);
+            let cost_ok = cost_complete(&agg);
             let cov = if agg[0] + agg[1] == 0 { "none" } else if cost_ok { "complete" } else { "partial" };
             let empty_f = QuantileSketch::with_scale(SketchScale::WideLatencyMs);
             let mut breakdown: Vec<BreakdownRow> = groups.into_iter().map(|(id, g)| {
-                let gk = build_kpis(&g, &empty_f, None, None, g[9] == 0);
+                let gk = build_kpis(&g, &empty_f, None, None, cost_complete(&g));
                 BreakdownRow {
                     group: dim_labels.get(&id).cloned().unwrap_or_else(|| format!("id_{id}")),
                     merged_prs: g[0], reviews_total: g[10], first_pass_accept_rate: gk.first_pass_accept_rate,
@@ -465,12 +469,12 @@ pub fn render_weekly_digest_jst(
     let start_day = shift_day(end_day, -6).ok_or(AnalyticsRouteError::BadRequest("invalid_end_day"))?;
     let prev_end = shift_day(start_day, -1).ok_or(AnalyticsRouteError::BadRequest("invalid_end_day"))?;
     let prev_start = shift_day(prev_end, -6).ok_or(AnalyticsRouteError::BadRequest("invalid_end_day"))?;
-    let cur = store.query_scorecard(&ScorecardQuery {
+    let cur = store.scorecard_for_window(&ScorecardQuery {
         window_label: "7d".into(), start_day, end_day, repo: None, group_by: GroupBy::Model,
-    })?;
-    let prev = store.query_scorecard(&ScorecardQuery {
+    }, Window::Jst)?;
+    let prev = store.scorecard_for_window(&ScorecardQuery {
         window_label: "7d".into(), start_day: prev_start, end_day: prev_end, repo: None, group_by: GroupBy::None,
-    })?;
+    }, Window::Jst)?;
     let bottlenecks = query_bottlenecks(store, start_day, end_day)?;
     let mut out = vec![
         "# Orbis Weekly Fleet Digest (JST)".to_owned(),
@@ -569,23 +573,28 @@ fn md_escape(s: &str) -> String { s.replace(['|', '`', '\r', '\n'], " ") }
 struct BottleneckItem { kind: &'static str, target: String, detail: String }
 
 fn query_bottlenecks(store: &AnalyticsStore, start_day: i32, end_day: i32) -> Result<Vec<BottleneckItem>, AnalyticsError> {
-    let (s_ms, e_ms) = day_range_to_utc_ms(start_day, end_day).ok_or(AnalyticsError::InvalidInput)?;
+    let (s_ms, e_ms) = Window::Jst.bounds(start_day, end_day)?;
     Ok(store.with_ro(|conn| {
         let (repos, nodes) = (load_dim_kind(conn, DimKind::Repo)?, load_dim_kind(conn, DimKind::Node)?);
         let mut out = Vec::new();
         if let Some((id, d)) = conn.query_row(
-            "SELECT repo_id,SUM(ci_flake_delay_ms) AS d FROM rollup_1d \
-             WHERE day_utc BETWEEN ?1 AND ?2 GROUP BY repo_id HAVING d>0 ORDER BY d DESC LIMIT 1",
-            params![start_day, end_day], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            "SELECT repo_id,SUM(ci_flake_delay_ms) AS d FROM pr_outcomes \
+             WHERE closed_ms BETWEEN ?1 AND ?2 GROUP BY repo_id HAVING d>0 ORDER BY d DESC LIMIT 1",
+            params![s_ms, e_ms], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ).optional()? {
             let target = repos.get(&id).cloned().unwrap_or_else(|| format!("repo_{id}"));
             out.push(BottleneckItem { kind: "ci_flake_delay", target, detail: format!("{d} ms total flake delay") });
         }
         if let Some((id, t, m)) = conn.query_row(
-            "SELECT repo_id,SUM(tokens_in+tokens_cached+tokens_write+tokens_out+tokens_reason) AS t, \
-             SUM(pr_merged) AS m FROM rollup_1d WHERE day_utc BETWEEN ?1 AND ?2 \
-             GROUP BY repo_id HAVING m>0 ORDER BY (t*1.0/m) DESC LIMIT 1",
-            params![start_day, end_day], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            "SELECT repo_id, SUM(tokens) AS t, SUM(merged) AS m FROM (
+                SELECT repo_id, tokens_processed AS tokens, outcome=1 AS merged
+                FROM pr_outcomes WHERE closed_ms BETWEEN ?1 AND ?2
+                UNION ALL
+                SELECT repo_id, tokens_in+tokens_cached+tokens_write+tokens_out, 0
+                FROM rollup_1h WHERE bucket_ms BETWEEN ?1 AND ?2 AND op_kind=?3
+             ) GROUP BY repo_id HAVING m>0 AND t>0 ORDER BY (t*1.0/m) DESC LIMIT 1",
+            params![s_ms, e_ms, crate::analytics_sqlite::OpKind::ModelCall as i64],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
         ).optional()? {
             let target = repos.get(&id).cloned().unwrap_or_else(|| format!("repo_{id}"));
             out.push(BottleneckItem { kind: "tokens_per_merged_pr", target, detail: format!("{} tok/PR ({m} merged)", t / m.max(1)) });
@@ -603,7 +612,6 @@ fn query_bottlenecks(store: &AnalyticsStore, start_day: i32, end_day: i32) -> Re
 }
 
 /// HTTP handler for `GET /v1/analytics/fleet-scorecard`.
-#[allow(dead_code)]
 pub(crate) fn respond_fleet_scorecard(head: &Head<'_>, store: Option<&AnalyticsStore>, home_dir: Option<&str>, now: DateTime<Utc>) -> Response {
     let Some(store) = store else { return error(503, "analytics_unavailable") };
     let (query, _) = match parse_scorecard_query(head.query, now) { Ok(p) => p, Err(e) => return route_err(e) };
@@ -611,7 +619,6 @@ pub(crate) fn respond_fleet_scorecard(head: &Head<'_>, store: Option<&AnalyticsS
 }
 
 /// HTTP handler for `GET /v1/analytics/export?format=json|csv&window=7d|30d|90d&gzip=0|1`.
-#[allow(dead_code)]
 pub(crate) fn respond_analytics_export(head: &Head<'_>, store: Option<&AnalyticsStore>, home_dir: Option<&str>, now: DateTime<Utc>) -> Response {
     let Some(store) = store else { return error(503, "analytics_unavailable") };
     let (query, opts) = match parse_scorecard_query(head.query, now) { Ok(p) => p, Err(e) => return route_err(e) };
@@ -634,7 +641,6 @@ pub(crate) fn respond_analytics_export(head: &Head<'_>, store: Option<&Analytics
 }
 
 /// HTTP handler for `GET /v1/analytics/digest/weekly?end_day=YYYYMMDD`.
-#[allow(dead_code)]
 pub(crate) fn respond_weekly_digest(head: &Head<'_>, store: Option<&AnalyticsStore>, home_dir: Option<&str>, now: DateTime<Utc>) -> Response {
     let Some(store) = store else { return error(503, "analytics_unavailable") };
     let mut end_day: Option<i32> = None;
@@ -673,100 +679,4 @@ fn route_err(err: AnalyticsRouteError) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::analytics_sqlite::{
-        DailyUsageFact, HostSampleFact, PrOutcomeFact, PrOutcomeKind, ReviewOutcomeFact,
-        ReviewVerdict, day_range_to_utc_ms,
-    };
-    use crate::storage::tests::TempDir;
-    use flate2::read::GzDecoder;
-    use std::io::Read;
-
-    fn test_head<'a>(path: &'a str, query: Option<&'a str>) -> Head<'a> {
-        Head {
-            tls_group: "", secure_cookie: false, host: Some("127.0.0.1"), origin: None,
-            method: "GET", path, query, if_match: None, if_none_match: None,
-            if_modified_since: None, authorization: None, cookie: None, accept: None,
-            accept_encoding: None, last_event_id: None, fw_run_id: None, content_type: None,
-            content_length: None, body_start: 0, body: &[],
-        }
-    }
-
-    #[test]
-    fn csv_neutralizes_all_cwe_1236_prefixes_and_scrubs_pii() {
-        let home = ["C:\\", "Users\\", "ExampleUser"].concat();
-        let tok = ["sk-", "ant-api03-", "A1b2C3d4E5f6G7h8I9j0"].concat();
-        let email = ["alice.dev", "@example.org"].concat();
-        for payload in ["=CMD|' /C calc'!A0", "+1+1", "-2+3", "@SUM(1+1)", "\t=HYPERLINK(\"http://evil\")", "\r=1+1", "\n=1+1", "   =2+2"] {
-            let cell = sanitize_csv_text_cell(payload, Some(&home));
-            assert!(cell.starts_with("\"'") && cell.ends_with('"'), "not neutralized for {payload:?}: {cell}");
-        }
-        let dirty = format!("=leak {tok} {email} {home}\\secret.txt 100.88.12.34 devbox.tailnet.ts.net");
-        let cell = sanitize_csv_text_cell(&dirty, Some(&home));
-        assert!(cell.starts_with("\"'"));
-        assert!(!cell.contains(&tok) && !cell.contains(&email) && !cell.contains("ExampleUser"));
-        assert!(!cell.contains("100.88.12.34") && !cell.contains("devbox.tailnet.ts.net"));
-        assert!(cell.contains("<redacted>") && cell.contains("<email>") && cell.contains("<tailscale>"));
-    }
-
-    #[test]
-    fn scorecard_csv_json_gzip_and_jst_weekly_digest_end_to_end() {
-        let dir = TempDir::new("fw-analytics-routes");
-        let store = AnalyticsStore::for_state_dir(dir.path());
-        let now = DateTime::parse_from_rfc3339("2026-12-25T16:30:00Z").unwrap().with_timezone(&Utc);
-        let day_ms = day_range_to_utc_ms(20261225, 20261225).unwrap().0 + 3_600_000;
-        store.record_pr_outcome(&PrOutcomeFact {
-            repo: "orbis".into(), pr_number: 77, wave: "w3".into(), author_provider: "anthropic".into(),
-            author_model: "claude-opus-5-6".into(), task_class: "rust".into(), outcome: PrOutcomeKind::Merged,
-            opened_ms: day_ms - 1_800_000, ready_ms: Some(day_ms - 1_200_000), first_review_ms: Some(day_ms - 600_000),
-            closed_ms: day_ms, review_rounds: 1, first_pass_accept: true, rework_commits_72h: 0,
-            ci_runs_total: 2, ci_reruns_passed: 1, ci_flake_delay_ms: 12_000, repair_attempts: 0,
-            tokens_processed: 40_000, cost_micro_usd: 800_000, cost_complete: true,
-        }).unwrap();
-        store.record_daily_usage(&DailyUsageFact {
-            day_utc: 20261225, repo: "orbis".into(), wave: "w3".into(), provider: "anthropic".into(),
-            model: "claude-opus-5-6".into(), task_class: "rust".into(), tokens_in: 10_000,
-            tokens_cached: 5_000, tokens_write: 20_000, tokens_out: 1_000, tokens_reason: 0,
-            cost_micro_usd: 100_000, cache_save_micro_usd: -1_250_000, unpriced_tokens: 0,
-        }).unwrap();
-        store.record_review_outcome(&ReviewOutcomeFact {
-            review_id: "r1".into(), ts_ms: day_ms, repo: "orbis".into(), wave: "w3".into(),
-            author_provider: "anthropic".into(), author_model: "claude-opus-5-6".into(),
-            author_family: "claude".into(), reviewer_family: "gemini".into(), task_class: "rust".into(),
-            round_num: 1, coverage_complete: true, verdict: ReviewVerdict::Accept, turnaround_min: 10,
-        }).unwrap();
-        store.record_host_sample(&HostSampleFact {
-            ts_ms: day_ms, node: "node_1".into(), ram_pct: 88.0, cpu_pct: 60.0,
-            weight_bp: 100, heavy_jobs_cnt: 2, guard_breached: true, peer_idle: true,
-        }).unwrap();
-
-        let resp = respond_fleet_scorecard(&test_head(ANALYTICS_SCORECARD_PATH, Some("window=7d&group_by=model")), Some(&store), None, now);
-        assert_eq!(resp.status, 200);
-        let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(parsed["schema_version"], SCHEMA_VERSION);
-        assert_eq!(parsed["kpis"]["cache_net_savings_usd"], -1.25);
-
-        let csv_resp = respond_analytics_export(&test_head(ANALYTICS_EXPORT_PATH, Some("format=csv&window=7d&group_by=model")), Some(&store), None, now);
-        assert_eq!(csv_resp.status, 200);
-        let csv_text = String::from_utf8(csv_resp.body).unwrap();
-        assert!(csv_text.contains(",-1.250000,"), "negative numeric altered: {csv_text}");
-
-        let gz_resp = respond_analytics_export(&test_head(ANALYTICS_EXPORT_PATH, Some("format=json&window=7d&gzip=1")), Some(&store), None, now);
-        assert_eq!(gz_resp.status, 200);
-        assert_eq!(gz_resp.header("Content-Encoding"), Some("gzip"));
-        assert_eq!(gz_resp.header("X-Content-SHA256"), Some(hex::encode(Sha256::digest(&gz_resp.body)).as_str()));
-        let mut plain = String::new();
-        GzDecoder::new(gz_resp.body.as_slice()).read_to_string(&mut plain).unwrap();
-        assert!(serde_json::from_str::<Value>(&plain).is_ok());
-
-        let dig = respond_weekly_digest(&test_head(ANALYTICS_WEEKLY_DIGEST_PATH, None), Some(&store), None, now);
-        assert_eq!(dig.status, 200);
-        let md = String::from_utf8(dig.body).unwrap();
-        assert!(md.contains("2026-12-20..2026-12-26 (JST, UTC+9)"), "digest: {md}");
-        assert!(md.contains("insufficient_n (n=1)") && md.contains("ci_flake_delay"));
-
-        assert_eq!(respond_fleet_scorecard(&test_head(ANALYTICS_SCORECARD_PATH, Some("window=365d")), Some(&store), None, now).status, 400);
-        assert_eq!(respond_fleet_scorecard(&test_head(ANALYTICS_SCORECARD_PATH, None), None, None, now).status, 503);
-    }
-}
+mod tests;

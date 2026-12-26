@@ -194,7 +194,16 @@ fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> 
         "delivery_obligations" => Some(crate::delivery_ledger::maintain_store(state_dir)),
         "rag_binary_compact" => Some(crate::rag_binary_compact::maintain_store(state_dir)),
         "trace_history" => Some(crate::trace_history::maintain_store(state_dir)),
-        "analytics" => Some(crate::analytics_sqlite::maintain_store(state_dir)),
+        "analytics" => {
+            let outcome = crate::analytics_sqlite::maintain_store(state_dir);
+            if matches!(outcome, StoreOutcome::Maintained(_))
+                && crate::analytics_sqlite::AnalyticsStore::for_state_dir(state_dir)
+                    .prune_expired(chrono::Utc::now().timestamp_millis()).is_err()
+            {
+                return Some(StoreOutcome::Failed { hint: "Could not prune expired analytics." });
+            }
+            Some(outcome)
+        }
         _ => None,
     }
 }
@@ -784,16 +793,7 @@ mod tests {
         assert!(failure_hint(&reports, "project_memory").contains("SQLITE_CANTOPEN"));
         assert!(failure_hint(&reports, "backlog").contains("SQLITE_CANTOPEN"));
     }
-
-    #[test]
-    fn every_canonical_sqlite_store_has_an_owner_dispatcher() {
-        let temp = TempDir::new("orbis-dbm-cov");
-        let dir = temp.path();
-        for spec in crate::store_registry::active_stores()
-            .filter(|s| s.authority == crate::store_registry::Authority::CanonicalSqlite)
-        {
-            let found = dispatch_canonical_store(dir, spec.id);
-            assert_eq!(found, Some(StoreOutcome::SkippedMissing), "no dispatcher for {}", spec.id);
-        }
-    }
 }
+
+#[cfg(test)]
+mod registry_tests;

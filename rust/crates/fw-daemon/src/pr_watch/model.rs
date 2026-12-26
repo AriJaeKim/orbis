@@ -174,6 +174,12 @@ pub struct PrSnapshot {
     pub state: PrLifecycle,
     pub draft: bool,
     pub head_sha: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    #[serde(default)]
+    pub closed_at: Option<String>,
     pub review_decision: Option<String>,
     /// Sorted `login:STATE` pairs from `latestReviews`.
     pub reviews: Vec<String>,
@@ -344,6 +350,9 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
             .get("isDraft")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        created_at: text("createdAt"),
+        merged_at: text("mergedAt"),
+        closed_at: text("closedAt"),
         head_sha: text("headRefOid").unwrap_or_default(),
         review_decision: text("reviewDecision"),
         reviews,

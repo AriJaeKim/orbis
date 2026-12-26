@@ -1,0 +1,213 @@
+use super::*;
+use crate::storage::tests::TempDir;
+
+#[test]
+fn pragmas_strict_without_rowid_and_quick_check_hold() {
+    let dir = TempDir::new("fw-analytics-pragmas");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let conn = store.open_rw().unwrap();
+    assert_eq!(conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap().to_ascii_lowercase(), "wal");
+    assert_eq!(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    assert_eq!(conn.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -1024);
+    assert!(![PRAGMAS_RW, PRAGMAS_RO].iter().any(|sql| sql.contains("soft_heap_limit")));
+    assert_eq!(conn.query_row("PRAGMA mmap_size", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert!(conn.execute("INSERT INTO rollup_watermark VALUES ('5m','bad')", []).is_err());
+    drop(conn);
+    assert!(store.quick_check().unwrap());
+}
+
+#[test]
+fn empty_scorecard_returns_null_never_zero_for_all_six_kpis() {
+    let dir = TempDir::new("fw-analytics-empty");
+    let sc = AnalyticsStore::for_state_dir(dir.path()).query_scorecard(&ScorecardQuery {
+        window_label: "30d".into(), start_day: 20261126, end_day: 20261225, repo: None, group_by: GroupBy::None,
+    }).unwrap();
+    assert!(sc.kpis.first_pass_accept_rate.is_none() && sc.kpis.rework_ratio.is_none());
+    assert!(sc.kpis.tokens_per_merged_pr.is_none() && sc.kpis.usd_per_merged_pr.is_none());
+    assert!(sc.kpis.cache_net_savings_usd.is_none() && sc.kpis.ci_flake_rate.is_none());
+    assert!(sc.kpis.load_balance_jain_index.is_none());
+}
+
+#[test]
+fn six_anti_vanity_kpis_and_retention_pruning_behave_accurately() {
+    let dir = TempDir::new("fw-analytics-kpis");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let day_ms = day_range_to_utc_ms(20261220, 20261220).unwrap().0 + 3_600_000;
+    for (id, fam, v, t) in [("r1", "gemini", ReviewVerdict::Accept, 12), ("r2", "codex", ReviewVerdict::Revise, 20), ("rs", "claude", ReviewVerdict::Accept, 5)] {
+        store.record_review_outcome(&ReviewOutcomeFact {
+            review_id: id.into(), ts_ms: day_ms, repo: "orbis".into(), wave: "w3".into(),
+            author_provider: "anthropic".into(), author_model: "claude-opus-5-6".into(),
+            author_family: "claude".into(), reviewer_family: fam.into(), task_class: "rust".into(),
+            round_num: 1, coverage_complete: true, verdict: v, turnaround_min: t,
+        }).unwrap();
+    }
+    store.record_pr_outcome(&PrOutcomeFact {
+        repo: "orbis".into(), pr_number: 101, wave: "w3".into(), author_provider: "anthropic".into(),
+        author_model: "claude-opus-5-6".into(), task_class: "rust".into(), outcome: PrOutcomeKind::Merged,
+        opened_ms: Some(day_ms - 3_600_000), ready_ms: Some(day_ms - 1_800_000), first_review_ms: Some(day_ms - 900_000),
+        closed_ms: day_ms, review_rounds: 1, first_pass_accept: true, rework_commits_72h: Some(1),
+        ci_runs_total: 4, ci_reruns_passed: Some(1), ci_flake_delay_ms: Some(90_000), repair_attempts: 1,
+        tokens_processed: 100_000, cost_micro_usd: 1_500_000, cost_complete: true,
+    }).unwrap();
+    store.record_pr_outcome(&PrOutcomeFact {
+        repo: "orbis".into(), pr_number: 102, wave: "w3".into(), author_provider: "anthropic".into(),
+        author_model: "claude-opus-5-6".into(), task_class: "rust".into(), outcome: PrOutcomeKind::ClosedUnmerged,
+        opened_ms: Some(day_ms - 1_200_000), ready_ms: None, first_review_ms: None, closed_ms: day_ms,
+        review_rounds: 0, first_pass_accept: false, rework_commits_72h: Some(0), ci_runs_total: 1,
+        ci_reruns_passed: Some(0), ci_flake_delay_ms: Some(0), repair_attempts: 0, tokens_processed: 50_000,
+        cost_micro_usd: 500_000, cost_complete: true,
+    }).unwrap();
+    store.record_daily_usage(&DailyUsageFact {
+        day_utc: 20261220, repo: "orbis".into(), wave: "w3".into(), provider: "anthropic".into(),
+        model: "claude-opus-5-6".into(), task_class: "rust".into(), tokens_in: 10_000,
+        tokens_cached: 5_000, tokens_write: 20_000, tokens_out: 2_000, tokens_reason: 0,
+        cost_micro_usd: 250_000, cache_save_micro_usd: -1_250_000, unpriced_tokens: 0,
+    }).unwrap();
+    for node in ["node_1", "node_2"] {
+        store.record_host_sample(&HostSampleFact {
+            ts_ms: day_ms, node: node.into(), ram_pct: 50.0, cpu_pct: 50.0,
+            weight_bp: 100, heavy_jobs_cnt: 1, guard_breached: false, peer_idle: false,
+        }).unwrap();
+    }
+    let sc = store.query_scorecard(&ScorecardQuery {
+        window_label: "30d".into(), start_day: 20261201, end_day: 20261225,
+        repo: Some("orbis".into()), group_by: GroupBy::Model,
+    }).unwrap();
+    assert!((sc.kpis.first_pass_accept_rate.unwrap() - 0.5).abs() < 1e-6);
+    assert!((sc.kpis.rework_ratio.unwrap() - 2.0).abs() < 1e-6);
+    assert!((sc.kpis.usd_per_merged_pr.unwrap() - 2.25).abs() < 1e-6);
+    assert!((sc.kpis.cache_net_savings_usd.unwrap() + 1.25).abs() < 1e-6);
+    assert!((sc.kpis.ci_flake_rate.unwrap() - 0.2).abs() < 1e-6);
+    assert!((sc.kpis.load_balance_jain_index.unwrap() - 1.0).abs() < 1e-6);
+    store.record_op_metric(&OpMetricFact {
+        ci_run: None, ts_ms: day_ms - 10 * DAY_MS, op_kind: OpKind::ModelCall, provider: "anthropic".into(),
+        model: "claude-opus-5-6".into(), repo: "orbis".into(), task_class: "rust".into(),
+        node: "node_1".into(), duration_ms: 120, failed: false, tokens_in: 100, tokens_cached: 0,
+        tokens_write: 0, tokens_out: 50, cost_micro_usd: 1000, cache_save_micro_usd: 0, priced_complete: true,
+    }).unwrap();
+    let pruned = store.prune_expired(day_ms).unwrap();
+    assert_eq!((pruned.deleted_5m, pruned.deleted_1h), (1, 0));
+}
+
+#[test]
+fn ninety_day_scorecard_p95_under_15ms_zero_full_table_scans_and_under_2mb() {
+    let dir = TempDir::new("fw-analytics-90d-perf");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let mut conn = store.open_rw().unwrap();
+    let tx = conn.transaction().unwrap();
+    let d = intern_daily_dims(&tx, "orbis", "v080", "anthropic", "claude-opus-5-6", "rust").unwrap();
+    let (n1, n2) = (intern_dim(&tx, DimKind::Node, "node_1").unwrap(), intern_dim(&tx, DimKind::Node, "node_2").unwrap());
+    let (mut flk, mut cyc) = (QuantileSketch::with_scale(SketchScale::WideLatencyMs), QuantileSketch::with_scale(SketchScale::CycleMinutes));
+    flk.observe(45_000); cyc.observe(42);
+    let (fb, cb) = (flk.to_bytes(), cyc.to_bytes());
+    let start_day = 20260927;
+    for off in 0..90 {
+        let day = shift_day(start_day, off).unwrap();
+        for m_off in 0..3 {
+            tx.execute(
+                "INSERT INTO rollup_1d VALUES (?1,?2,?3,?4,?5,?6,2,1,50000,40000,5000,10000,1000,\
+                 1200000,300000,0,4,3,1,0,10,1,45000,?7,?8,?8,0,0,0,0)",
+                params![day, d.0, d.1, d.2, d.3 + m_off, d.4, fb, cb],
+            ).unwrap();
+        }
+    }
+    let end_day = shift_day(start_day, 89).unwrap();
+    let base_h = day_range_to_utc_ms(end_day, end_day).unwrap().0;
+    for h in 0..(30 * 24) {
+        let hm = base_h - h * BUCKET_1H_MS;
+        tx.execute("INSERT INTO host_balance_1h VALUES (?1,?2,720,3600000,2160000,100,2,0,0)", params![hm, n1]).unwrap();
+        tx.execute("INSERT INTO host_balance_1h VALUES (?1,?2,720,3240000,1800000,100,2,0,0)", params![hm, n2]).unwrap();
+    }
+    tx.commit().unwrap();
+    drop(conn);
+    let query = ScorecardQuery { window_label: "90d".into(), start_day, end_day, repo: None, group_by: GroupBy::Model };
+    let plans = store.explain_scorecard_plans(&query).unwrap();
+    assert!(!plans.is_empty());
+    for p in &plans { assert!(!p.to_ascii_uppercase().contains("SCAN "), "full-table scan: {p}"); }
+    let _ = store.query_scorecard(&query).unwrap();
+    let mut us = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let t0 = Instant::now();
+        let sc = store.query_scorecard(&query).unwrap();
+        us.push(t0.elapsed().as_micros());
+        assert_eq!(sc.data_completeness.merged_prs, 540);
+    }
+    us.sort_unstable();
+    let p95_us = us[(95 * us.len()).div_ceil(100) - 1];
+    assert!(p95_us < 15_000, "90-day p95 latency {p95_us} us >= 15_000 us");
+    assert!(std::fs::metadata(store.db_path()).unwrap().len() < 2 * 1024 * 1024);
+    assert!(store.quick_check().unwrap());
+}
+
+#[test]
+fn global_worker_shares_the_watcher_queue_and_unregisters_on_drop() {
+    let dir = TempDir::new("analytics-global");
+    let registration = AnalyticsWorker::start_global(dir.path());
+    let watcher = AnalyticsWorker::for_watcher(dir.path());
+    assert!(watcher.handle.is_none());
+    drop(watcher);
+    try_emit_global(AnalyticsEvent::HostSample(HostSampleFact {
+        ts_ms: 100, node: "test".into(), ram_pct: 12., cpu_pct: 25., weight_bp: 100,
+        heavy_jobs_cnt: 0, guard_breached: false, peer_idle: false,
+    }));
+    drop(registration);
+    assert!(GLOBAL_EMITTER.get().unwrap().read().unwrap().is_none());
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    assert_eq!(store.with_ro(|db| Ok(db.query_row(
+        "SELECT samples FROM host_balance_1h WHERE hour_ms=0", [], |r| r.get::<_, i64>(0)
+    )?)).unwrap(), Some(1));
+}
+
+#[test]
+fn legacy_daily_rows_keep_counts_without_inventing_coverage_before_or_after_upgrade() {
+    let dir = TempDir::new("analytics-upgrade");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let db = Connection::open(store.db_path()).unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch("INSERT INTO rollup_1d VALUES
+        (20261225,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,x'',x'',x'')").unwrap();
+    drop(db);
+    for upgrade in [false, true] {
+        if upgrade { drop(store.open_rw().unwrap()); }
+        let sc = store.query_scorecard(&ScorecardQuery {
+            window_label: "day".into(), start_day: 20261225, end_day: 20261225,
+            repo: None, group_by: GroupBy::None,
+        }).unwrap();
+        assert_eq!(sc.data_completeness.merged_prs, 1);
+        assert!(!sc.data_completeness.cost_complete);
+        assert_eq!(sc.kpis.rework_ratio, None);
+        assert_eq!(sc.kpis.ci_flake_rate, None);
+        assert_eq!(sc.kpis.ci_flake_delay_ms_total, None);
+    }
+}
+
+#[test]
+fn zero_token_unpriced_merge_keeps_mixed_totals_and_group_cost_incomplete() {
+    let dir = TempDir::new("analytics-mixed-pricing");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let closed_ms = day_range_to_utc_ms(20261225, 20261225).unwrap().0;
+    for (pr_number, priced) in [(1, true), (2, false)] {
+        store.record_pr_outcome(&PrOutcomeFact {
+            repo: "test".into(), pr_number, wave: "w".into(), author_provider: "p".into(),
+            author_model: "m".into(), task_class: "pr".into(), outcome: PrOutcomeKind::Merged,
+            opened_ms: None, ready_ms: None, first_review_ms: None, closed_ms,
+            review_rounds: 0, first_pass_accept: false, rework_commits_72h: Some(0),
+            ci_runs_total: 1, ci_reruns_passed: Some(0), ci_flake_delay_ms: Some(0),
+            repair_attempts: 0, tokens_processed: if priced { 100 } else { 0 },
+            cost_micro_usd: if priced { 500_000 } else { 0 }, cost_complete: priced,
+        }).unwrap();
+    }
+    let sc = store.query_scorecard(&ScorecardQuery {
+        window_label: "day".into(), start_day: 20261225, end_day: 20261225,
+        repo: None, group_by: GroupBy::Model,
+    }).unwrap();
+    assert!(!sc.data_completeness.cost_complete);
+    assert_eq!(sc.data_completeness.unpriced_tokens, 0);
+    assert_eq!(sc.kpis.usd_per_merged_pr, None);
+    assert_eq!(sc.breakdown[0].usd_per_merged_pr, None);
+    assert_eq!(sc.kpis.priced_usd_per_merged_pr, Some(0.25));
+    assert_eq!(sc.kpis.rework_ratio, Some(0.0));
+    assert_eq!(sc.kpis.ci_flake_rate, Some(0.0));
+    assert_eq!(sc.kpis.ci_flake_delay_ms_total, Some(0));
+}
