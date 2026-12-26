@@ -158,6 +158,30 @@ describe("thread context actions", () => {
     expect(toggle).toHaveBeenCalledOnce();
   });
 
+  it("restores title focus and keeps the draft after a rejected Rename save", async () => {
+    let refuse!: () => void;
+    const save = vi.fn(() => new Promise<void>((_, reject) => {
+      refuse = () => reject(new Error("Rename failed"));
+    }));
+    const { open } = setup(save);
+    open();
+    const dialog = screen.getByRole("dialog", { name: "Thread actions" });
+    fireEvent.click(within(dialog).getByText("Rename"));
+    const input = within(dialog).getByLabelText("Thread title") as HTMLInputElement;
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "Revised title" } });
+    // JSDOM does not blur a disabled input, so model focus falling back to the body.
+    input.blur();
+    fireEvent.click(within(dialog).getByText("Save"));
+    expect(input.disabled).toBe(true);
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { refuse(); });
+    expect(within(dialog).getByRole("alert").textContent).toBe("Rename failed");
+    expect(input.value).toBe("Revised title");
+    expect(input.disabled).toBe(false);
+    expect(document.activeElement).toBe(input);
+  });
+
   it("opens immediately on desktop right-click and edits the title inline", async () => {
     const { open, change, row } = setup();
     open();

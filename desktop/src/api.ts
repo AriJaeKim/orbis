@@ -17,7 +17,9 @@ import {
 } from "./components/license/licenseModel";
 import type { OrbisDependencyNode, OrbisFlowSnapshot } from "./components/orbis-flowchart/orbisFlowchartState";
 import type { TokenEconomicsCardProps } from "./components/token-economics/TokenEconomicsCard";
-import { browserPersistedModes, browserSetPacingMode, PACING_UNCONFIRMED, withPersistedModes } from "./pacingPersistence";
+import {
+  browserPersistedModes, browserSetPacingMode, nativePersistedMode, PACING_UNCONFIRMED, withPersistedModes,
+} from "./pacingPersistence";
 import { sanitizeView } from "./registry";
 import type {
   DashboardSnapshot, DiagnosticsExport, LicenseStatus, PacingMode, ProviderConfig, ProvidersPacingView, ShellError,
@@ -82,6 +84,7 @@ async function setPacingModeCall(providerId: string, mode: PacingMode): Promise<
   const reply = native
     ? await invoke<unknown>("set_provider_pacing_mode", { providerId, mode })
     : await browserSetPacingMode(providerId, mode);
+  if (native && nativePersistedMode(reply, providerId) !== mode) throw PACING_UNCONFIRMED;
   let view: ProvidersPacingView;
   try {
     view = native ? sanitizeView(reply) : await providersPacingCall(providerId);

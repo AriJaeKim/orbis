@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { ThreadChange } from "./daemonApi";
 import type { ThreadSummaryView } from "./threadsWorkspaceModel";
 import "./threadActions.css";
@@ -38,6 +38,11 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
   const suppressClick = useRef<string | null>(null);
   const thread = threads.find((item) => item.id === target);
   const hasThread = Boolean(thread);
+
+  // Focus on entering Rename and when a rejected save re-enables the input.
+  const focusTitle = useCallback((input: HTMLInputElement | null) => {
+    if (!busy) input?.focus();
+  }, [busy]);
 
   function cancelPress(pointer?: number) {
     if (pending.current && (pointer === undefined || pointer === pending.current.pointer)) {
@@ -221,7 +226,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
                 }
                 void run({ type: "update", patch: { title: trimmed } });
               }}>
-                <label>Thread title<input autoFocus value={title} disabled={busy} onChange={(event) => setTitle(event.target.value)} /></label>
+                <label>Thread title<input ref={focusTitle} value={title} disabled={busy} onChange={(event) => setTitle(event.target.value)} /></label>
                 <button type="submit" disabled={busy}>Save</button>
                 <button type="button" disabled={busy} onClick={() => { setError(""); setStep("actions"); }}>Cancel</button>
               </form>

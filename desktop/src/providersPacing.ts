@@ -110,8 +110,11 @@ export async function changePacing(
     // Losing the reply (including a timeout) can follow a successful commit.
     const error = e as Partial<DaemonClientError> | null;
     const code = error?.daemon_code ?? error?.code;
+    // A 500 config_unavailable can follow a failed rollback. Only 503 rules out the write.
     const refused = code === "unknown_provider" || code === "invalid_pacing_mode" || code === "config_write_failed"
-      || code === "invalid_input" || code === "unauthorized" || code === "daemon_rejected";
+      || code === "invalid_input" || code === "unauthorized" || code === "daemon_rejected"
+      || code === "absent" || code === "http_disabled" || code === "invalid_endpoint"
+      || (error?.http_status === 503 && (code === "config_unavailable" || code === "endpoint_unavailable"));
     const actionError = refused ? `Pacing not changed. ${saveErrorText(e)}` : PACING_UNCONFIRMED.message;
     return { state: prev, actionError };
   }

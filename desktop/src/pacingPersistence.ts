@@ -31,6 +31,11 @@ function persistedMode(modes: Record<string, PacingMode>, id: string): PacingMod
   return pacingAliases(id).some(alias => modes[alias] === "hold") ? "hold" : modes[id];
 }
 
+/** Read the requested provider before sanitizeView removes custom IDs from the persisted map. */
+export function nativePersistedMode(reply: unknown, providerId: string): PacingMode | undefined {
+  return isObj(reply) ? persistedMode(parsePacingModes(reply.persisted_modes), providerId) : undefined;
+}
+
 /** Registry rows with the daemon's effective modes laid over the configured ones; the view is now persisted. */
 export function withPersistedModes(view: ProvidersPacingView, modes: Record<string, PacingMode>): ProvidersPacingView {
   return {
