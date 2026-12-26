@@ -4,6 +4,7 @@ import json
 from pathlib import Path, PurePath, PureWindowsPath
 import re
 from typing import Any
+from urllib.parse import quote
 
 
 SCHEMA_VERSION = 1
@@ -35,25 +36,24 @@ REDACTED = "[REDACTED]"
 # inside a URL, or a drive-like suffix of a longer word, isn't a path start.
 _DRIVE_START = r"(?<![\w.%~-])"
 _PATH_START = r"(?<![\w.%~/\\-])"
-_POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://)))"
+_POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))"
 _HOME_WORD = r"""(?:[^\s/\\'";:,=()\[\]{}]|(?<=\w)'(?=\w))+"""
 _PROFILE_ROOT = (
     rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users[/\\]+)"
     rf"|{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/))"
 )
-# Preserve a standalone route like path:/users/example. A path list, a file
-# URI or a path with another component must still go through redaction.
-_USER_ROUTE = re.compile(r"(?!(?i:file):)[a-zA-Z][a-zA-Z0-9+.-]+:/users/[\w.-]+")
-_STANDARD_HOME = re.compile(
-    # Leave the third slash of file:/// for the absolute path. A lone colon
-    # can separate paths, including a relative entry followed by /home.
-    rf"(?P<scheme>{_PATH_START}[a-zA-Z][a-zA-Z0-9+.-]+://)"
-    rf"|{_POSIX_START}/home/{_HOME_WORD}"
-    # Only infer multi-word profiles in standalone or quoted paths. In a
-    # command, a space can introduce another argument with its own slashes.
-    rf"""|(?:^|(?<=['"])){_PROFILE_ROOT}{_HOME_WORD}(?: +(?!-){_HOME_WORD})+(?=[/\\'"])"""
-    rf"|{_PROFILE_ROOT}{_HOME_WORD}"
+_HOME_ROOT = rf"(?:{_PROFILE_ROOT}|{_POSIX_START}/home/)"
+# Preserve web URLs as a unit after masking secrets. For file URLs leave
+# the authority and path available for configured UNC and local homes.
+_URL = rf"""(?P<scheme>{_PATH_START}(?:(?i:https?://)[^\s"'<>]*|[a-zA-Z][a-zA-Z0-9+.-]+://))"""
+_MULTI_HOME = (
+    rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_HOME_WORD}(?: +(?!-){_HOME_WORD})+(?=[/\\]|(?P=quote)(?!\w))"""
+    # In unquoted text a bare apostrophe or prose before a dotfile is
+    # insufficient evidence that the next word belongs to the profile.
+    rf"|^{_PROFILE_ROOT}{_HOME_WORD}(?: +(?=\w){_HOME_WORD})+(?=[/\\])"
 )
+_STANDARD_HOME = re.compile(rf"{_URL}|{_MULTI_HOME}|{_HOME_ROOT}{_HOME_WORD}")
+_USER_ROUTE = re.compile(r"path:/users/[\w.-]+")
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "authorization",
@@ -141,19 +141,41 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     if home == home.parent and not home.drive.startswith("\\\\"):
         return _STANDARD_HOME
     path = home.as_posix().rstrip("/")
+    start = _DRIVE_START if home.drive else _POSIX_START
+    unc = re.match(r"(?i)//(?:\?/unc/|(?![?.]/))", path)
+    if unc:
+        path = path[unc.end():]
+        start = (
+            r"(?i:[/\\]{2,4}(?:\?[/\\]{1,2}unc[/\\]{1,2})?"
+            r"|(?<=file://)(?:%3f/unc/)?)"
+        )
+    elif not home.anchor:
+        start = _PATH_START + r"(?:\.[/\\]{1,2})?"
     literal = re.escape(path)
     if isinstance(home, PureWindowsPath) or not home.anchor:
         literal = literal.replace("/", r"[/\\]{1,2}")
+    # Path.as_uri() percent-encodes spaces and the $ of a hidden share.
+    if unc and (encoded := quote(path)) != path:
+        literal = rf"(?:{literal}|{re.escape(encoded)})"
     if isinstance(home, PureWindowsPath) or re.match(r"(?i)/(?:mnt/[a-z]/)?users/", path):
         literal = f"(?i:{literal})"
-    start = _DRIVE_START if home.drive else _POSIX_START
-    if not home.anchor:
-        start = _PATH_START + r"(?:\.[/\\]{1,2})?"
-    end = r"""(?=$|[/\\\s'",;:)\]}])"""
+    configured = start + literal
     if not home.anchor and len(home.parts) == 1:
         # A single relative name like "pass" can also be a check status.
-        end = r"(?=[/\\])"
-    return re.compile(rf"{start}{literal}{end}|{_STANDARD_HOME.pattern}")
+        configured += r"(?=[/\\])"
+    # Prefer the configured path, except when a space starts another word
+    # in a longer quoted profile (e.g. "Example Smith" versus "Example").
+    end = r"""(?=$|[/\\",;:=)\]}]|'(?!\w))"""
+    return re.compile(rf"{_URL}|{configured}{end}|{_MULTI_HOME}|{configured}(?=\s)|{_HOME_ROOT}{_HOME_WORD}")
+
+
+def _home_replacement(match: re.Match[str]) -> str:
+    # Keep the separator after the authority in file://localhost/~/...
+    authority = "file://localhost"
+    start = match.start()
+    if match.string[max(0, start - len(authority)):start].lower() == authority:
+        return "/~"
+    return match.groupdict().get("scheme") or "~"
 
 
 def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> Any:
@@ -173,7 +195,7 @@ def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> A
         text = redact_text(obj)
         if homes is None or _USER_ROUTE.fullmatch(text):
             return text
-        return homes.sub(lambda match: match.groupdict().get("scheme") or "~", text)
+        return homes.sub(_home_replacement, text)
     return obj
 
 

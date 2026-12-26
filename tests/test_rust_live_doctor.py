@@ -652,11 +652,67 @@ class RustLiveDoctorTests(unittest.TestCase):
             (PurePosixPath("pass"), "pass", "pass"),
             (PurePosixPath("pass"), "pass/bin", "~/bin"),
             (PurePosixPath("/srv/work/me"), "/srv/work/me2/file", "/srv/work/me2/file"),
+            (PurePosixPath("/srv/work/me"), "/srv/work/me=value", "~=value"),
+            (PurePosixPath("/users/example"), "bin:/users/example", "bin:~"),
             (PurePosixPath("/srv/work/me"), "https://example.org//srv/work/me/index",
              "https://example.org//srv/work/me/index"),
         ):
             with self.subTest(value=value):
                 self.assertEqual(doctor.redact_obj(value, homes=doctor.home_pattern(home)), expected)
+
+    def test_localhost_file_urls_and_unc_share_aliases(self) -> None:
+        for prefix in ("/home/example", "/Users/example"):
+            value = f"file://localhost{prefix}/report.txt"
+            self.assertEqual(doctor.redact_obj(value), "file://localhost/~/report.txt")
+        custom = doctor.home_pattern(PurePosixPath("/srv/profile"))
+        self.assertEqual(doctor.redact_obj("file://LOCALHOST/srv/profile/report", homes=custom),
+                         "file://LOCALHOST/~/report")
+        unc = doctor.home_pattern(PureWindowsPath(r"\\server\Example$"))
+        for value, expected in (
+            (r"\\?\UNC\server\Example$\bin", r"~\bin"),
+            (r"\\\\?\\UNC\\SERVER\\example$\\bin", r"~\\bin"),
+            ("file://server/Example$/bin", "file://~/bin"),
+            ("file://server/Example%24/bin", "file://~/bin"),
+            ("file://%3F/UNC/server/Example%24/bin", "file://~/bin"),
+            ("https://server/Example$/bin", "https://server/Example$/bin"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(doctor.redact_obj(value, homes=unc), expected)
+        nested = doctor.home_pattern(PureWindowsPath(r"\\server\staff\Example Person"))
+        self.assertEqual(doctor.redact_obj("file://server/staff/Example%20Person/bin", homes=nested), "file://~/bin")
+
+    def test_quoted_homes_and_prose(self) -> None:
+        mac = "/Users/example"
+        linux = "/home/example"
+        windows = r"C:\Users\example"
+        for value, expected in (
+            (f'"{linux} Smith/hook.py"', '"~/hook.py"'),
+            (f"'{mac} Smith'", "'~'"),
+            (f'"{windows} O\'Person"', '"~"'),
+            (f"{mac} failed reading .claude/settings.json", "~ failed reading .claude/settings.json"),
+            (f"{mac} can't read settings.json", "~ can't read settings.json"),
+            (f"{windows} O'Person", "~ O'Person"),
+            (f"{windows} O'Person\\bin", r"~\bin"),
+            (f'"{mac} can\'t read settings.json', '"~ can\'t read settings.json'),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(doctor.redact_obj(value), expected)
+        for home in (PurePosixPath(linux), PurePosixPath(mac), PureWindowsPath(windows)):
+            with self.subTest(home=home):
+                value = f'python "{home} Smith/hook.py"'
+                self.assertEqual(doctor.redact_obj(value, homes=doctor.home_pattern(home)), 'python "~/hook.py"')
+        known = doctor.home_pattern(PureWindowsPath(windows + " O'Person"))
+        self.assertEqual(doctor.redact_obj(windows + " O'Person", homes=known), "~")
+
+    def test_web_urls_preserve_paths_but_still_mask_secrets(self) -> None:
+        homes = doctor.home_pattern(PurePosixPath("/srv/profile"))
+        for url in ("https://example.org/?next=/users/example/profile", "http://[::1]/home/example",
+                    "https://example.org/?next=/srv/profile/bin", "https://example.org/C:/Users/example/bin"):
+            with self.subTest(url=url):
+                text = f'"{url}" /home/example/hook.py'
+                self.assertEqual(doctor.redact_obj(text, homes=homes), f'"{url}" ~/hook.py')
+        url = "https://example.org/?next=/Users/example/file&token="
+        self.assertEqual(doctor.redact_obj(url + "fixture-secret"), url + doctor.REDACTED)
 
     def test_custom_pattern_without_scheme_group(self) -> None:
         self.assertEqual(doctor.redact_obj("/custom/bin", homes=re.compile("/custom")), "~/bin")
