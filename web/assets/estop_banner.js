@@ -78,6 +78,8 @@
     let refetchQueued = false;
     let retryAt = 0;
     let retryDelay = 0;
+    // A clear reading can arrive while the banner stays paused pending confirmation.
+    let lastReportedActive = null;
     // Monotonic sequence incremented on every SSE ESTOP transition or operator
     // mutation so an older in-flight GET can never overwrite newer state.
     let stateSeq = 0;
@@ -94,6 +96,7 @@
 
     function applyEstopStatus(data, confirmed) {
       state.active = data.active === true;
+      lastReportedActive = state.active;
       state.corrupt = data.corrupt === true;
       state.reason = cleanText(data.reason);
       state.activated_at = typeof data.activated_at === "string" ? data.activated_at : null;
@@ -168,29 +171,17 @@
       const isMarker = snap.reason === "estop_changed";
       const hasFlag = typeof snap.estop?.active === "boolean";
       if (!isMarker && !hasFlag) return false;
-      if (!isMarker && hasFlag && snap.estop.active && state.active === true
-          && !state.unconfirmed && !state.stale) return false;
+      // A busy stream may never emit an idle heartbeat. Repeats share its retry guard.
+      if (!isMarker && snap.estop.active === lastReportedActive) return handleHeartbeat();
+      if (hasFlag) lastReportedActive = snap.estop.active;
 
-      if (hasFlag && snap.estop.active === true) {
-        // Engage fail-closed immediately, invalidating any earlier in-flight GET.
-        stateSeq += 1;
-        state.active = true;
-        state.unconfirmed = true;
-        emit();
-        void refresh({ preserveError: true });
-        return true;
-      }
-      if (isMarker || state.active === true || state.unconfirmed || state.active === null) {
-        // Never release a pause from an unconfirmed SSE marker alone.
-        stateSeq += 1;
-        if (state.active === true || isMarker) {
-          state.unconfirmed = true;
-          emit();
-        }
-        void refresh({ preserveError: true });
-        return true;
-      }
-      return false;
+      // Transitions and markers supersede earlier GETs. Only confirmation can release a pause.
+      stateSeq += 1;
+      if (snap.estop?.active === true) state.active = true;
+      state.unconfirmed = true;
+      emit();
+      void refresh({ preserveError: true });
+      return true;
     }
 
     function handleHeartbeat() {

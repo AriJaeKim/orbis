@@ -429,7 +429,7 @@ test("ESTOP deadlines cover stalled fetch and body reads, then reconcile mutatio
       assert.equal(dom.byId.get("fwEstopRefreshBtn").disabled, false);
       assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, false);
       assert.equal(mounted.banner.hidden, !wasPaused);
-      if (wasPaused) assert.equal(dom.byId.get("fwEstopBannerResumeBtn").disabled, false);
+      if (wasPaused) assert.equal(dom.byId.get("fwEstopBannerResumeBtn").disabled, true);
       assert.match(ctrl.getState().error, /timed out/i);
       if (method === "GET") assert.equal(ctrl.handleHeartbeat(), true);
       assert.equal(ctrl.handleHeartbeat(), false);
@@ -488,6 +488,78 @@ test("a failed stream resnapshot retries on heartbeats with capped backoff until
   await api.refresh({ preserveError: true });
   assert.equal(api.handleHeartbeat(), true, "confirmation reset the backoff");
   await flush();
+});
+
+test("ordinary inactive readings recover a failed resnapshot without an idle heartbeat", async () => {
+  const replies = [jsonRes(200, { active: false }), jsonRes(503, {}), jsonRes(200, { active: true })];
+  const { controller: ctrl, banner } = loadEstopRuntime().fwEstopBanner.mount({
+    document: makeFakeDom().document, routes: await loadRoutes(), autoRefresh: false,
+    fetch: async () => replies.shift(),
+  });
+  await ctrl.refresh();
+  await ctrl.refresh({ preserveError: true });
+  assert.equal(ctrl.getState().stale, true);
+  assert.equal(banner.hidden, true);
+  assert.equal(ctrl.handleSseEvent({ snapshot: { estop: { active: false } } }), true);
+  await flush();
+  assert.equal(ctrl.getState().stale, false);
+  assert.equal(banner.hidden, false);
+});
+
+test("repeated ESTOP readings respect retry delays and leave pending confirmations intact", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  for (const active of [false, true]) {
+    const pending = Promise.withResolvers();
+    let calls = 0;
+    const ctrl = loadEstopRuntime().fwEstopBanner.createController({
+      routes: await loadRoutes(),
+      fetch: async () => {
+        calls++;
+        if (calls === 1) return jsonRes(200, { active });
+        if (calls <= 3) throw new Error("offline");
+        return pending.promise;
+      },
+    });
+    const reading = { snapshot: { estop: { active } } };
+    await ctrl.refresh();
+    await ctrl.refresh({ preserveError: true });
+    assert.equal(ctrl.handleSseEvent(reading), true);
+    await flush();
+    t.mock.timers.tick(999);
+    assert.equal(ctrl.handleSseEvent(reading), false);
+    assert.equal(calls, 3);
+    t.mock.timers.tick(1);
+    assert.equal(ctrl.handleSseEvent(reading), true);
+    for (let i = 0; i < 4; i++) assert.equal(ctrl.handleSseEvent(reading), false);
+    pending.resolve(jsonRes(200, { active, reason: "confirmed" }));
+    await flush();
+    assert.equal(calls, 4);
+    assert.equal(ctrl.getState().reason, "confirmed");
+    assert.equal(ctrl.getState().unconfirmed, false);
+    assert.equal(ctrl.getState().stale, false);
+  }
+});
+
+test("ESTOP transitions and explicit markers bypass backoff while repeated clear readings wait", async () => {
+  let calls = 0;
+  const ctrl = loadEstopRuntime().fwEstopBanner.createController({
+    routes: await loadRoutes(),
+    fetch: async () => ++calls === 1 ? jsonRes(200, { active: false }) : jsonRes(503, {}),
+  });
+  const reading = (active, reason) => ctrl.handleSseEvent({ snapshot: { estop: { active }, reason } });
+  await ctrl.refresh();
+  await ctrl.refresh();
+  await ctrl.refresh();
+  assert.equal(reading(true), true);
+  assert.equal(ctrl.getState().active, true);
+  await flush();
+  assert.equal(reading(false), true);
+  await flush();
+  assert.equal(ctrl.getState().active, true, "a reading cannot release the pause");
+  assert.equal(reading(false), false);
+  assert.equal(reading(false, "estop_changed"), true);
+  await flush();
+  assert.equal(calls, 6);
 });
 
 test("failed mutations reconcile from GET without SSE", async () => {
