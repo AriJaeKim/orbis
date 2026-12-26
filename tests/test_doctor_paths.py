@@ -164,6 +164,20 @@ class DoctorPathTests(unittest.TestCase):
                 expected = "python ~/hook.py"
                 self.assertEqual(doctor.redact_obj(command, homes=homes), expected)
                 self.assertEqual(doctor.redact_obj(json.dumps(command), homes=homes), json.dumps(expected))
+                encoded = json.dumps(command).replace(r"\\", r"\u005c")
+                self.assertEqual(doctor.redact_obj(encoded, homes=homes), json.dumps(expected))
+
+    def test_unicode_escaped_punctuation_and_apostrophes_in_configured_homes(self) -> None:
+        for name, escaped, quote in (("Maria (Work)", r"Maria\ \(Work\)", ""),
+                                     ("O'Neil", r"O'\''Neil", "'"), ("O'Neil", shlex.quote("O'Neil")[1:-1], "'")):
+            home = PurePosixPath("/srv/profiles") / name
+            known = doctor.home_pattern(home)
+            text = f"PATH={quote}{home.parent}/{escaped}/hook.py{quote} python --version"
+            expected = f"PATH={quote}~/hook.py{quote} python --version"
+            for slash in (r"\u005c", r"\u005C"):
+                encoded = json.dumps(text).replace(r"\\", slash).replace(r'\"', r"\u0022").replace("'", r"\u0027")
+                with self.subTest(encoded=encoded):
+                    self.assertEqual(doctor.redact_obj(encoded, homes=known), json.dumps(expected).replace("'", r"\u0027"))
 
     def test_configured_home_in_shell_quoted_commands(self) -> None:
         home = PurePosixPath("/srv/O'Brien")
@@ -555,6 +569,37 @@ class DoctorPathTests(unittest.TestCase):
                     with self.subTest(value=value):
                         self.assertEqual(doctor.redact_obj(value), masked)
                         self.assertEqual(doctor.redact_obj(value, homes=known), masked)
+
+    def test_literal_path_quote_cannot_capture_a_later_argument(self) -> None:
+        known = doctor.home_pattern(PurePosixPath('/srv/profiles/Lee "MJ" Lyon'))
+        for before in (r'\"tools/bin', r'/opt/24\"/bin'):
+            prefix = f'PATH={before}:/usr/bin python '
+            for argument, masked in ((r'"--home=/srv/profiles/Lee \"MJ\" Lyon/hook.py"', '"--home=~/hook.py"'),
+                                     (r'--home=/srv/profiles/Lee\ \"MJ\"\ Lyon/hook.py', '--home=~/hook.py')):
+                for encode in (str, json.dumps):
+                    with self.subTest(value=encode(prefix + argument)):
+                        self.assertEqual(doctor.redact_obj(encode(prefix + argument), homes=known),
+                                         encode(prefix + masked))
+
+    def test_truncated_quoted_argument_after_a_literal_path_quote(self) -> None:
+        prefix = r"""PATH=\"tools/bin:/usr/bin python '"""
+        profile = PurePosixPath("/Users") / "Maria"
+        self.assertEqual(doctor.redact_obj(prefix + str(profile)), prefix + "~")
+
+    def test_shell_escapes_in_unquoted_posix_home_components(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PurePosixPath("/mnt/c/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            windows = doctor.home_pattern(PureWindowsPath(root / "Maria"))
+            for prefix, suffix in (("PATH=/usr/bin:", " python --version"), ("python ", "/hook.py --verbose")):
+                expected = prefix + "~" + suffix
+                for label in (r'\ \"MJ\"\ Lyon', r'\ \(Work\)'):
+                    text = prefix + str(root / "Maria") + label + suffix
+                    for value, masked in ((text, expected), (json.dumps(text), json.dumps(expected)),
+                                          (json.dumps(text).replace(r"\\", r"\u005c"), json.dumps(expected))):
+                        with self.subTest(value=value):
+                            self.assertEqual(doctor.redact_obj(value), masked)
+                            self.assertEqual(doctor.redact_obj(value, homes=shorter), masked)
+                            self.assertEqual(doctor.redact_obj(value, homes=windows), masked)
 
     def test_mixed_json_separators_in_windows_file_urls(self) -> None:
         for home, prefix, path in (

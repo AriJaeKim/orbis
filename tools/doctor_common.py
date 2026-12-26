@@ -39,10 +39,13 @@ _JSON_SLASH = r"\\u002[fF]"
 _DRIVE_START = rf"(?:(?<![\w.%~-])|{_AFTER_JSON_QUOTE}|(?<={_JSON_SLASH}))"
 _PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_JSON_QUOTE})"
 # A shell apostrophe closes and reopens a quote, even inside an option.
-_APOSTROPHE = r"(?:'|\\u0027)"
-_SHELL_APOSTROPHE = rf"""{_APOSTROPHE}(?:\\?"{_APOSTROPHE}\\?"|\\{{1,2}}{_APOSTROPHE}){_APOSTROPHE}"""
 _JSON_BACKSLASH = r"(?:\\\\|\\u005[cC])"
 _SHELL_BACKSLASH = rf"(?:{_JSON_BACKSLASH}|\\)"
+_JSON_DOUBLE = r'(?:\\"|\\u0022)'
+_JSON_INNER_DOUBLE = rf"{_JSON_BACKSLASH}{_JSON_DOUBLE}"
+_DOUBLE = rf'(?:{_JSON_DOUBLE}|")'
+_APOSTROPHE = r"(?:'|\\u0027)"
+_SHELL_APOSTROPHE = rf"{_APOSTROPHE}(?:{_DOUBLE}{_APOSTROPHE}{_DOUBLE}|{_SHELL_BACKSLASH}{_APOSTROPHE}){_APOSTROPHE}"
 _POSIX_ESCAPE = rf"{_SHELL_BACKSLASH}(?:{_APOSTROPHE}| )"
 _JSON_SEPARATOR = rf"(?:{_JSON_SLASH}|\\u005[cC])"
 _FORWARD_SLASH = rf"(?:\\?/|{_JSON_SLASH})"
@@ -55,7 +58,10 @@ _POSIX_START = rf"(?(file)|{_PATH_START})"
 # A closing quote and an encoded path separator belong to the surrounding text.
 _JSON_CODEPOINT = r"\\u[0-9a-fA-F]{4}"
 _JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR}|\\u002[27](?!\w|{_JSON_CODEPOINT})){_JSON_CODEPOINT}"
-_ESCAPED_CHAR = rf"(?:{_JSON_ESCAPE}|{_POSIX_ESCAPE})"
+# Escaped punctuation belongs to an unquoted name. In a quoted argument
+# the opening delimiter determines whether an escaped quote closes it.
+_UNQUOTED_ESCAPE = rf"""(?(double)(?!))(?(single)(?!))(?:{_JSON_INNER_DOUBLE}|{_SHELL_BACKSLASH}[^\w\s/\\'.-])"""
+_ESCAPED_CHAR = rf"(?:{_JSON_ESCAPE}|{_POSIX_ESCAPE}|{_UNQUOTED_ESCAPE})"
 _NAME_LETTER = rf"(?:\w|{_JSON_ESCAPE})"
 _HOME_CHAR = rf"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{{}}]|(?<=\w)'(?={_NAME_LETTER})|{_SHELL_APOSTROPHE})"""
 _RAW_WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:\\users\\)"
@@ -114,8 +120,6 @@ _COMMAND_BREAK = rf"&&|{_FLAG}|&(?=[a-zA-Z]:[/\\])"
 # In an unquoted PATH assignment, require a list delimiter beyond any drive.
 _OPTION_SPACE = r"(?:[ \t]|\\t|\\u00(?:09|20))"
 _VALUE_START = rf"(?:(?<=[=;:])|(?<![\w.-])--?[\w.-]+{_OPTION_SPACE}+)"
-_JSON_DOUBLE = r'(?:\\"|\\u0022)'
-_JSON_INNER_DOUBLE = rf"{_JSON_BACKSLASH}{_JSON_DOUBLE}"
 # Read the opening quote once for positional paths, "--home=..." and --home "...".
 # Only options and PATH entries suppress flag boundaries.
 _OPTION_OR_LIST = (
@@ -126,11 +130,11 @@ _OPTION_OR_LIST = (
 )
 # In plain shell text \" is an inner quote. In JSON it can end the span,
 # unless a separately encoded shell backslash escapes it.
-_DOUBLE = rf'(?:{_JSON_DOUBLE}|")'
 _JSON_SPECIAL = rf"(?:{_JSON_BACKSLASH}|{_JSON_DOUBLE})"
+# A raw quote starts a different shell argument and cannot occur in a JSON string.
 _JSON_DOUBLE_CHAR = (
     rf"{_JSON_BACKSLASH}(?:{_JSON_SPECIAL}|(?!{_JSON_SPECIAL}))"
-    rf"|(?!{_JSON_SPECIAL})[^\r\n]"
+    rf'|(?!{_JSON_SPECIAL})[^"\r\n]'
 )
 _JSON_QUOTED_SPAN = rf"{_JSON_DOUBLE}(?:{_JSON_DOUBLE_CHAR})*{_JSON_DOUBLE}"
 # A surname apostrophe or a shell quote escape does not end the span.
@@ -146,6 +150,7 @@ _PATH_ESCAPE = rf'''(?:{_POSIX_ESCAPE}|{_JSON_INNER_DOUBLE}|(?!{_JSON_QUOTED_SPA
 _PATH_PLAIN = rf"""(?:{_PATH_ESCAPE}|(?!{_DOUBLE}|{_APOSTROPHE}|{_PATH_ESCAPE})[^\s'"=])"""
 _PATH_SPANS = re.compile(rf"(?P<quoted>{_PATH_QUOTED})|{_PATH_PLAIN}+")
 _PATH_OPEN = re.compile(rf"{_DOUBLE}|{_APOSTROPHE}")
+_STRING_OR_PATH = re.compile(r'"(?:[^"\\\r\n]|\\.)*"|(?P<path>(?<![\w.-])(?i:PATH=))')
 # The final unquoted entry before a command is a shell argument. Keep any
 # preceding entries together, without splitting a Windows drive at its colon.
 _PATH_ASSIGNMENT = (
@@ -275,14 +280,13 @@ def _home_literal(home: PurePath, path: str) -> str:
     parts = []
     for char in path:
         raw = re.escape(char)
-        shell_escape = char in (" ", "'") and not home.drive
+        shell_escape = not home.drive and char != "/" and not char.isalnum()
         if char == "/":
             raw = r"[/\\]{1,2}" if windows or not home.anchor else r"\\?/"
+        elif shell_escape and char == "\\":
+            raw = rf"{_SHELL_BACKSLASH}?{_SHELL_BACKSLASH}"
         elif shell_escape:
             raw = rf"{_SHELL_BACKSLASH}?{raw}"
-        elif not windows and not char.isalnum():
-            # JSON doubles shell escapes and also escapes quotes and backslashes.
-            raw = (r"\\{0,3}" if char in {'"', "\\"} else r"\\{0,2}") + raw
         if char == "'":
             raw = _SHELL_APOSTROPHE + "|" + raw
         elif char == '"':
@@ -295,7 +299,7 @@ def _home_literal(home: PurePath, path: str) -> str:
             encoded.append("".join(f"%{byte:02X}" for byte in variant.encode("utf-8", "surrogateescape")))
             # JSON can escape ASCII too. Let json.dumps handle surrogate pairs.
             escaped = "".join(rf"\u{ord(c):04x}" if c.isascii() else json.dumps(c)[1:-1] for c in variant)
-            # JSON can double a shell backslash and encode the apostrophe too.
+            # JSON can encode both the shell backslash and the punctuation.
             slashes = rf"{_SHELL_BACKSLASH}?\\" if shell_escape else r"\\{1,2}"
             encoded.append(re.escape(escaped).replace(r"\\", slashes))
         # Hex digits ignore case even when the literal path is case sensitive.
@@ -335,7 +339,8 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     # A shell quote or JSON escape can extend a shorter configured name.
     # Only a raw Windows path can treat a JSON-looking escape as a directory.
     is_windows = isinstance(home, PureWindowsPath)
-    escape = _JSON_ESCAPE if is_windows else _ESCAPED_CHAR
+    # On Windows, Path("/Users/...") has Windows syntax but no drive.
+    escape = _JSON_ESCAPE if home.drive else _ESCAPED_CHAR
     raw_windows = ""
     if is_windows:
         raw = re.escape(path.replace("/", "\\"))
@@ -397,6 +402,18 @@ def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> A
         text = redact_text(obj)
         if homes is None or _USER_ROUTE.fullmatch(text):
             return text
+        # In raw shell text, two literal \" escapes can be in separate
+        # arguments. Encode once so they cannot masquerade as JSON delimiters.
+        if r'\"' in text and "path=" in text.lower() and any(
+            token["path"] for token in _STRING_OR_PATH.finditer(text)
+        ):
+            encoded = json.dumps(text, ensure_ascii=False)[1:-1]
+            masked = homes.sub(_home_replacement, encoded)
+            try:
+                return json.loads(f'"{masked}"')
+            except json.JSONDecodeError:
+                # Malformed command fragments can leave a partial escape.
+                return REDACTED
         return homes.sub(_home_replacement, text)
     return obj
 
