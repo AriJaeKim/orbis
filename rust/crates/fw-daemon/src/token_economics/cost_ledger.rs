@@ -5,7 +5,7 @@
 
 use super::{Bucket, FileGeneration, probe_generation, valid_day, valid_timestamp};
 use crate::{
-    live_routes::{LocalPrSnapshotBackend, MergedPrItem, PrSnapshotBackend},
+    ports::merged::{CachedMergedPrs, MergedPrItem},
     storage,
 };
 use chrono::{DateTime, Days, Utc};
@@ -217,9 +217,8 @@ fn update(dir: &Path, daily: &[Value], merged: &[MergedPrItem]) -> io::Result<Va
 
 /// Record the projected daily spend and the cached merged PR list, then report
 /// cost per merged PR. Unknown inputs stay unknown.
-fn rollup(dir: &Path, daily: &[Value]) -> Value {
-    let snapshot = LocalPrSnapshotBackend::cache_only().pr_snapshot(Some(dir), Utc::now(), false);
-    update(dir, daily, &snapshot.merged_prs.items).unwrap_or_else(|_| report("unavailable", None))
+fn rollup(dir: &Path, daily: &[Value], snapshot: CachedMergedPrs) -> Value {
+    update(dir, daily, &snapshot(dir)).unwrap_or_else(|_| report("unavailable", None))
 }
 
 /// Token histogram rows for one range, one per start time and provider.
@@ -284,12 +283,12 @@ impl Attribution {
         }
     }
 
-    pub(super) fn attach(&self, value: &mut Value) {
+    pub(super) fn attach(&self, value: &mut Value, snapshot: CachedMergedPrs) {
         if value["available"] != true {
             return;
         }
         let daily = value["daily"].as_array().map_or(&[][..], Vec::as_slice);
-        value["cost_per_merged_pr"] = rollup(&self.dir, daily);
+        value["cost_per_merged_pr"] = rollup(&self.dir, daily, snapshot);
         value["colab"] = crate::colab_pacing::cu_attribution(&self.budgets, Utc::now());
     }
 }
@@ -372,7 +371,7 @@ mod tests {
         let cache = TokenEconomicsCache::spawn(Some(path), None);
         cache.wait_for_idle();
         assert!(cache.snapshot().get("cost_per_merged_pr").is_none());
-        cache.set_pr_dir(&dir);
+        cache.set_pr_dir(&dir, crate::live_routes::cached_merged_prs);
         cache.wait_for_idle();
         assert_eq!(cache.snapshot()["cost_per_merged_pr"]["status"], "no_data");
         drop(cache);

@@ -1,16 +1,19 @@
 //! Resolve provider identities at the boundary, including alternate CLI names.
-use crate::web_host_routes::provider_name_aliases;
+use crate::ports::provider::provider_name_aliases;
 use fw_core::managed_policy::{ManagedPolicy, read_system_managed_policy};
 
 pub(crate) const DENIED: &str = "managed_provider_denied";
 pub(crate) const MODE_DENIED: &str = "runtime_mode_ceiling_exceeded";
 pub(crate) const UNAVAILABLE: &str = "managed_policy_unavailable";
 
+pub(crate) trait ManagedPath {
+    fn policy_path(&self) -> &std::path::Path;
+}
 pub(crate) fn load(
-    config: Option<&crate::web_host_routes::WebHostConfig>,
+    config: Option<&impl ManagedPath>,
 ) -> Result<Option<ManagedPolicy>, fw_core::managed_policy::ManagedPolicyError> {
     match config {
-        Some(cfg) => fw_core::managed_policy::read_managed_policy_file(&cfg.managed_policy_path),
+        Some(cfg) => fw_core::managed_policy::read_managed_policy_file(cfg.policy_path()),
         None => read_system_managed_policy(),
     }
 }

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "fw-mcp"
 version.workspace = true
 edition = "2021"
@@ -29,7 +30,6 @@ sha2.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-[dev-dependencies]
-rusqlite.workspace = true
-fw-hooks = { path = "../fw-hooks" }
-fw-daemon = { path = "../fw-daemon", default-features = false }
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

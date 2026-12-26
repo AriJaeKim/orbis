@@ -13,15 +13,7 @@ const MAX_AUTH_BYTES: usize = 256 * 1024;
 const AGY_TOKEN: &str = "antigravity-oauth-token";
 pub(crate) const AGY_DIR: &str = ".gemini/antigravity-cli";
 
-pub(crate) enum Auth {
-    ExplicitAgy,
-    StandaloneAgy(PathBuf),
-    T3 {
-        home: PathBuf,
-        source: PathBuf,
-        provider: &'static str,
-    },
-}
+pub(crate) use crate::ports::provider::Auth;
 
 /// The Windows handle check compares the exact verbatim path. Format it without
 /// canonicalizing through a junction or accepting a remote/verbatim input.
@@ -40,7 +32,11 @@ pub(crate) fn open_source(path: &Path) -> io::Result<fs::File> {
 }
 
 pub(crate) fn native_oauth_ready(provider: &str) -> bool {
-    let dir = |key: &str| env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let dir = |key: &str| {
+        env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -288,7 +284,9 @@ impl Auth {
             Self::StandaloneAgy(home) => ("standalone", agy_token(&home.join(AGY_DIR))),
             Self::T3 { source, .. } => ("t3", Some(source.clone())),
         };
-        let stamp = file.as_deref().and_then(|path| fs::metadata(path).ok())
+        let stamp = file
+            .as_deref()
+            .and_then(|path| fs::metadata(path).ok())
             .map(|meta| (meta.len(), meta.modified().ok()));
         format!("{label}:{file:?}:{stamp:?}")
     }

@@ -52,7 +52,7 @@
           "postUpdaterRestartForce"
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "updater_restart_routes::"
         ],
         [

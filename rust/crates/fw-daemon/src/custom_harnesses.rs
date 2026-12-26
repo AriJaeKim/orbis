@@ -1,6 +1,5 @@
 //! User-authorized, explicit-only CLI targets. No shell or batch shim fallback.
 use crate::{
-    http::{Response, error, json_response, parse_json_body_with_limit},
     provider_ingest::CustomProviderStore,
     storage::{
         atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
@@ -12,6 +11,7 @@ use crate::{
     },
 };
 use fw_core::harness_adapter::is_user_harness_id;
+use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -398,7 +398,8 @@ impl PromptExecutor for Harness {
             ));
         }
         let model = r.model.as_deref().or(self.default_model.as_deref());
-        let prompt = crate::web_host_routes::format_history_with_budget(&r.prompt, &r.history, usize::MAX);
+        let prompt =
+            crate::web_host_routes::format_history_with_budget(&r.prompt, &r.history, usize::MAX);
         let reply = self.run(&prompt, model, CLI_PROMPT_TIMEOUT, handoff)?;
         Ok(PromptExecutionOutput {
             reply,

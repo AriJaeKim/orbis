@@ -2,7 +2,13 @@
 //! optional vector provider is not part of `RagBackend::search_local`.
 #![forbid(unsafe_code)]
 
-use crate::modular_choices::{ModularChoicesStore, RagEngineType};
+#[cfg(test)]
+use crate::modular_choices::ModularChoicesStore;
+use crate::rag_config::RagEngineType;
+pub trait EngineReader {
+    fn read_engine(&self) -> Option<RagEngineType>;
+}
+
 use serde::Serialize;
 
 /// Implementations available to the query handler, independent of index health.
@@ -66,10 +72,10 @@ pub const fn select_rag_backend(requested_engine: RagEngineType) -> RagBackendSe
 
 /// Read the latest selection. The store supplies the default only for an absent file.
 #[must_use]
-pub fn load_rag_backend(store: &ModularChoicesStore) -> RagBackendSelection {
-    match store.load_rag_engine() {
-        Ok(config) => select_rag_backend(config.engine),
-        Err(_) => RagBackendSelection::SettingsUnavailable,
+pub fn load_rag_backend(store: &impl EngineReader) -> RagBackendSelection {
+    match store.read_engine() {
+        Some(engine) => select_rag_backend(engine),
+        None => RagBackendSelection::SettingsUnavailable,
     }
 }
 

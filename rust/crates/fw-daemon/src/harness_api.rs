@@ -26,19 +26,17 @@ use crate::{
         ChatMessage, ChatRole, DEFAULT_BONSAI_BASE_URL, DEFAULT_BONSAI_MODEL,
         DEFAULT_REQUEST_TIMEOUT, EnvSecretProvider, LoopbackHttpConfig, LoopbackHttpTransport,
         MAX_REQUEST_MESSAGES_BYTES, NativeChatRequest, NativeChatResponse, NativeHarnessError,
-        NativeHarnessRunner, NativeProviderTarget, NormalizedTokenUsage,
-        qwen, redact_inline_auth_schemes, validate_chat_request,
+        NativeHarnessRunner, NativeProviderTarget, NormalizedTokenUsage, qwen,
+        validate_chat_request,
     },
     runner::{ServiceError, SessionService},
     sse::{EventBus, LiveEvent},
     storage::{invalid, nonce, read, verify_dir_no_reparse},
     threads::{ThreadRecord, validate_id, validate_model},
 };
-use fw_core::{
-    json::{Limits, parse_strict},
-    redact::{scrub_for_export, scrub_secrets_only_cow},
-    secrets::{REDACTED, has_url_credentials, looks_like_raw_secret, strip_url_credentials},
-};
+use fw_core::json::{Limits, parse_strict};
+#[cfg(test)]
+use fw_core::secrets::REDACTED;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -71,7 +69,7 @@ pub const MAX_HARNESS_TARGETS: usize = 32;
 /// Maximum length of a target name.
 pub const MAX_TARGET_NAME_LEN: usize = 64;
 /// Maximum length of a harness model name (request override or configured canonical).
-pub const MAX_HARNESS_MODEL_LEN: usize = 64;
+pub use crate::ports::redaction::MAX_HARNESS_MODEL_LEN;
 /// Default byte budget for persisted thread history assembled into a harness prompt.
 pub const DEFAULT_THREAD_CONTEXT_BYTES: usize = 32 * 1024;
 /// Hard upper bound for `max_context_bytes` on `POST /v1/harness/prompt`.
@@ -237,58 +235,17 @@ fn classify(err: &NativeHarnessError, elapsed: Duration, timeout: Duration) -> F
         NativeHarnessError::ResponseTooLarge { .. } => f(502, "upstream_response_too_large"),
         NativeHarnessError::HttpStatus { status, .. } => Failure {
             status: if *status == 413 { 413 } else { 502 },
-            code: if *status == 413 { "protected_context_too_large" } else { "upstream_http_error" },
+            code: if *status == 413 {
+                "protected_context_too_large"
+            } else {
+                "upstream_http_error"
+            },
             upstream_status: Some(*status),
         },
     }
 }
 
-/// Redact credentials inside free text, so a completion keeps its readable parts.
-///
-/// Multi-word shapes (PEM private key blocks, spaced `api_key = value` /
-/// `password: value` assignments, auth headers) are scrubbed over the whole text by
-/// [`scrub_for_export`] first; mid-string `Bearer`/`Basic` values (quoted or bare) are
-/// scrubbed next; then any single word that still looks like a key or a URL with
-/// userinfo is replaced by [`REDACTED`].
-pub fn redact_text(text: &str) -> String {
-    redact_secret_words(&redact_inline_auth_schemes(&scrub_for_export(text, None)))
-}
-
-/// Same credential scrubbing as [`redact_text`], but local home-directory paths
-/// (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`) stay as written, so they can be copied
-/// and their images resolved. Only for authenticated local display (T3 chat history); exports,
-/// telemetry and events keep [`redact_text`].
-pub fn redact_secrets_only(text: &str) -> String {
-    redact_secret_words(&redact_inline_auth_schemes(&scrub_secrets_only_cow(text)))
-}
-
-fn redact_secret_words(scrubbed: &str) -> String {
-    let mut out = String::with_capacity(scrubbed.len());
-    let mut word_start = None;
-    let flush = |out: &mut String, word: &str| {
-        if looks_like_raw_secret(word, false) {
-            out.push_str(REDACTED);
-        } else if has_url_credentials(word) {
-            out.push_str(&strip_url_credentials(word));
-        } else {
-            out.push_str(word);
-        }
-    };
-    for (i, ch) in scrubbed.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(start) = word_start.take() {
-                flush(&mut out, &scrubbed[start..i]);
-            }
-            out.push(ch);
-        } else if word_start.is_none() {
-            word_start = Some(i);
-        }
-    }
-    if let Some(start) = word_start {
-        flush(&mut out, &scrubbed[start..]);
-    }
-    out
-}
+pub use crate::ports::redaction::{redact_secrets_only, redact_text};
 
 impl HarnessService {
     /// Build a service over the zero-dependency [`LoopbackHttpTransport`], bounded by the
@@ -416,8 +373,13 @@ impl HarnessService {
         }
         if qwen::applies(&input.target, &provider, target.canonical_model())
             && (!input.tools.is_empty()
-                || input.max_tokens.is_some_and(|n| n > qwen::MAX_COMPLETION_TOKENS)
-                || input.system.as_deref().is_some_and(crate::frozen_context::reserved))
+                || input
+                    .max_tokens
+                    .is_some_and(|n| n > qwen::MAX_COMPLETION_TOKENS)
+                || input
+                    .system
+                    .as_deref()
+                    .is_some_and(crate::frozen_context::reserved))
         {
             return Err(error(400, "invalid_request"));
         }
@@ -464,8 +426,13 @@ impl HarnessService {
                     .unwrap_or(DEFAULT_THREAD_CONTEXT_BYTES);
                 let ctx = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
-                let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
-                let policy = source.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
+                let source = store
+                    .lock()
+                    .map_err(|_| error(500, "internal_error"))?
+                    .clone();
+                let policy = source
+                    .context_policy()
+                    .map_err(|_| error(500, "context_policy_unavailable"))?;
                 let assembly = context::assemble_thread_messages_with_tail(
                     &thread,
                     ctx.system,
@@ -482,8 +449,16 @@ impl HarnessService {
                     if let Some(prev_window) = window.as_deref() {
                         qwen::rotate_generation_nonce(prev_window);
                     }
-                    window = Some(format!("{thread_id}:{}:{}", thread.created_at, plan.at.to_rfc3339()));
-                    pending_lifecycle = Some(context::NativePlan(store, thread.id, Pending::Clear(Box::new(plan))));
+                    window = Some(format!(
+                        "{thread_id}:{}:{}",
+                        thread.created_at,
+                        plan.at.to_rfc3339()
+                    ));
+                    pending_lifecycle = Some(context::NativePlan(
+                        store,
+                        thread.id,
+                        Pending::Clear(Box::new(plan)),
+                    ));
                 } else if let Some(pending) = assembly.projection {
                     pending_lifecycle = Some(context::NativePlan(store, thread.id, pending));
                 }

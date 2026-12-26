@@ -35,13 +35,17 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 
 | Crate | Targets | Module files | Entry points |
 | --- | --- | --- | --- |
+| fw-auth | `lib fw_auth` | 9 | `lib.rs` |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs`, `main.rs` |
-| fw-contract | `lib fw_contract` | 29 | `lib.rs` |
-| fw-core | `lib fw_core` | 123 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1209 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-contract | `lib fw_contract` | 32 | `lib.rs` |
+| fw-core | `lib fw_core` | 128 | `lib.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1354 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 70 | `lib.rs`, `main.rs` |
+| fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 73 | `lib.rs`, `main.rs` |
 | fw-meters | `lib fw_meters` | 24 | `lib.rs` |
+| fw-ml-onnx | `lib fw_ml_onnx` | 4 | `lib.rs` |
+| fw-workspace-hack | `lib fw_workspace_hack` | 0 | `lib.rs` |
 
 ## Daemon HTTP API Surface
 
@@ -739,7 +743,7 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (108
 | `supervisor.lock` | state_dir | LockOrLog | `service::supervisor` |
 | `active-slot.json` | state_dir | CanonicalJson | `service::slots` |
 | `slots/slot-*/*` | state_dir | StagedMedia | `service::slots` |
-| `tuf-trust.json` | state_dir | CanonicalJson | `service::tuf_trust` |
+| `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
 | `provider-capabilities.v1.bak` | state_dir | CanonicalJson | `provider_eval::migration` |
 | `balance_input.json` | state_dir | ProjectionReadOnly | `balance_input` |
 | `local-api.json` | state_dir | ProjectionReadOnly | `api` |

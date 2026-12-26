@@ -348,7 +348,7 @@ if __name__ == "__main__":
 "#;
     fs::write(&script, projector).unwrap();
     let req = put_body("new", &digest(b"old"));
-    let resp = respond(&head("PUT", &req), Some(&fw_dir), Some(&fw_dir));
+    let resp = respond(crate::file_policy::RULES_ACCESS, &head("PUT", &req), Some(&fw_dir), Some(&fw_dir));
     let result = body(&resp);
     assert_eq!(result["sync"]["ok"], true, "{result}");
     for (idx, (_, rel)) in HARNESS_TARGETS.iter().enumerate() {
@@ -365,7 +365,7 @@ if __name__ == "__main__":
         Err("Unsafe harness target")
     );
     assert_eq!(fs::read_to_string(&alias).unwrap(), "private");
-    let get = respond(&head("GET", b""), Some(&fw_dir), Some(&fw_dir));
+    let get = respond(crate::file_policy::RULES_ACCESS, &head("GET", b""), Some(&fw_dir), Some(&fw_dir));
     assert!(body(&get)["harnesses"][0]["file_sha256"].is_null());
     fs::remove_file(&alias).unwrap();
 

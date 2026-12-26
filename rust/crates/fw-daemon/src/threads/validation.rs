@@ -2,7 +2,7 @@
 
 use super::model::{
     MAIN_ORCHESTRATOR_PROVIDER, MAX_ID_LEN, MAX_MESSAGE_METADATA_BYTES, MAX_MODEL_LEN,
-    MAX_OUTPUT_KIND_LEN, MAX_PROJECT_ID_LEN, MAX_TITLE_LEN, StoreError, VALID_MESSAGE_ROLES,
+    MAX_OUTPUT_KIND_LEN, MAX_TITLE_LEN, StoreError, VALID_MESSAGE_ROLES,
     WINDOWS_RESERVED_NAMES,
 };
 use crate::storage::nonce;
@@ -14,9 +14,13 @@ use std::io;
 
 /// Normalize a saved effort against the canonical levels. Blank means the default.
 pub(super) fn normalize_effort(raw: Option<&str>) -> Result<Option<String>, StoreError> {
-    let level = raw.map(|raw| raw.trim().to_ascii_lowercase()).filter(|level| !level.is_empty());
+    let level = raw
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .filter(|level| !level.is_empty());
     match level {
-        Some(level) if !crate::provider_ingest::CANONICAL_EFFORT_LEVELS.contains(&level.as_str()) => {
+        Some(level)
+            if !crate::provider_ingest::CANONICAL_EFFORT_LEVELS.contains(&level.as_str()) =>
+        {
             Err(StoreError::InvalidInput("invalid_effort".into()))
         }
         level => Ok(level),
@@ -132,34 +136,7 @@ pub(crate) fn validate_title(title: &str) -> Result<String, StoreError> {
 /// must not be `.` or contain `..` (preventing path traversal), and must not match a
 /// Windows reserved device name. Slashes and whitespace are rejected by the charset.
 pub fn validate_project_id(project_id: &str) -> Result<(), StoreError> {
-    if project_id.is_empty() || project_id.len() > MAX_PROJECT_ID_LEN {
-        return Err(StoreError::InvalidInput(
-            "project_id must be 1..=64 ASCII characters".into(),
-        ));
-    }
-    if !project_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(StoreError::InvalidInput(
-            "project_id may only contain ASCII letters, digits, '.', '_' and '-'".into(),
-        ));
-    }
-    if project_id == "." || project_id.contains("..") {
-        return Err(StoreError::InvalidInput(
-            "project_id must not be '.' or contain '..'".into(),
-        ));
-    }
-    let stem = project_id.split('.').next().unwrap_or(project_id);
-    if WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-    {
-        return Err(StoreError::InvalidInput(
-            "project_id must not be a reserved device name".into(),
-        ));
-    }
-    Ok(())
+    crate::ports::projects::validate_thread_id(project_id).map_err(StoreError::InvalidInput)
 }
 
 /// Deterministically map a validated `project_id` to its single canonical output thread ID.

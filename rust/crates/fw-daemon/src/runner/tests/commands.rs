@@ -1,3 +1,4 @@
+use crate::runner::PermissionModeExt;
 use super::*;
 
 #[test]

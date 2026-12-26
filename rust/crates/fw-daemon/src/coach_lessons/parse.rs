@@ -5,9 +5,9 @@ use super::validation::{
     sanitize_single_line, validate_id, validate_state,
 };
 use super::*;
-use crate::http::SCHEMA_VERSION;
 use crate::storage::{invalid, read};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::SCHEMA_VERSION;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io;

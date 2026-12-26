@@ -17,11 +17,10 @@ use fw_contract::delegation_contract::{
     validate_task_packet,
 };
 
-/// Request header naming the delegated run that sends the request. The runner
-/// exports the same id to every worker as `FW_RUN_ID`.
-pub(crate) const RUN_ID_HEADER: &str = "x-fw-run-id";
-
-const _: () = assert!(MAX_SEAT_ID_BYTES == MAX_ID_LEN, "seat ids use the daemon id rule");
+const _: () = assert!(
+    MAX_SEAT_ID_BYTES == MAX_ID_LEN,
+    "seat ids use the daemon id rule"
+);
 
 /// Lineage checked before creation; the root task falls back to the new run id.
 pub(super) struct PendingLineage {
@@ -83,13 +82,21 @@ pub(super) fn resolve(
     input: &CreateDelegateBody,
     caller_run_id: Option<&str>,
 ) -> Result<PendingLineage, Response> {
-    if input.execution_role.is_some_and(ExecutionRole::is_orchestrator) {
-        return Err(reject(&DelegationError::RoleNotAllowed(ExecutionRole::Orchestrator)));
+    if input
+        .execution_role
+        .is_some_and(ExecutionRole::is_orchestrator)
+    {
+        return Err(reject(&DelegationError::RoleNotAllowed(
+            ExecutionRole::Orchestrator,
+        )));
     }
     if let Some(packet) = &input.task_packet {
         validate_task_packet(packet).map_err(|e| reject(&e))?;
     }
-    let packet_grant = input.task_packet.as_ref().map(|p| p.constraints.capabilities);
+    let packet_grant = input
+        .task_packet
+        .as_ref()
+        .map(|p| p.constraints.capabilities);
     let capability_grant = input
         .capability_grant
         .or(packet_grant)

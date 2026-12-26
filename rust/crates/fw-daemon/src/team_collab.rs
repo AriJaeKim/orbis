@@ -5,14 +5,12 @@
 //! through [`crate::storage::atomic_private`] because it holds teammate emails.
 #![forbid(unsafe_code)]
 
-use crate::{
-    http::{
-        Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response,
-        parse_json_body_with_limit,
-    },
-    storage::{atomic_private, ensure_dir_no_reparse, nonce, read},
-};
+use crate::storage::{atomic_private, ensure_dir_no_reparse, nonce, read};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use fw_http_proto::{
+    Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response,
+    parse_json_body_with_limit,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -157,11 +155,20 @@ fn validate_name(raw: &str) -> TeamResult<String> {
 
 fn validate_handle(raw: &str) -> TeamResult<String> {
     let handle = raw.trim().to_lowercase();
-    let valid_part = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b));
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+    };
     let shaped = match handle.strip_prefix(TAILSCALE_HANDLE_PREFIX) {
         Some(rest) => valid_part(rest),
         None => handle.split_once('@').is_some_and(|(u, d)| {
-            !d.contains('@') && valid_part(u) && valid_part(d) && d.contains('.') && !d.starts_with('.') && !d.ends_with('.')
+            !d.contains('@')
+                && valid_part(u)
+                && valid_part(d)
+                && d.contains('.')
+                && !d.starts_with('.')
+                && !d.ends_with('.')
         }),
     };
     if !shaped || handle.chars().count() > MAX_HANDLE_CHARS {
@@ -387,8 +394,7 @@ pub(crate) fn respond_team_roster(
             .filter(|e| e.status != EntryStatus::Member)
             .collect();
         let roster = store.roster(now);
-        let body =
-            json!({ "schema_version": SCHEMA_VERSION, "roster": roster, "invites": invites, "receipt": receipt(now) });
+        let body = json!({ "schema_version": SCHEMA_VERSION, "roster": roster, "invites": invites, "receipt": receipt(now) });
         Ok(json_response(200, &body))
     };
     run().unwrap_or_else(|resp| resp)

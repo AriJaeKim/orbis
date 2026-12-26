@@ -35,9 +35,15 @@ mod validation;
 pub use config::{RamProbe, ScheduleConfig, ScheduleResourceLimits};
 pub use cron::ParsedCron;
 pub use dispatch::{
-    DispatchedOccurrenceOutcome, ObservedDispatch, RecordOnlyDispatcher, ScheduleDispatcher, ScheduleTickReport,
+    DispatchedOccurrenceOutcome, ObservedDispatch, RecordOnlyDispatcher, ScheduleDispatcher,
+    ScheduleTickReport,
 };
 pub use execution::{LastTickStatus, SchedulerMode, SchedulerStatus};
+pub use monitor::{ScheduleMonitor, StoredMonitor};
+pub use notepad::{
+    MAX_NOTEPAD_KEY_CHARS, MAX_NOTEPAD_TOTAL_BYTES, MAX_NOTEPAD_VALUE_BYTES, NotepadEntry,
+    ScheduleNotepad,
+};
 pub use occurrence::{
     MAX_OUTCOME_SUMMARY_LEN, MAX_RUN_HISTORY, OccurrenceOutcome, OccurrenceOutcomeDisposition,
     OccurrenceStatus, ScheduleRunRecord, occurrence_id_for,
@@ -46,25 +52,20 @@ pub use preview::{
     PreviewOccurrence, SavedSchedulePreview, SchedulePreview, SchedulePreviewRequest,
     preview_cron_local_times, preview_schedule_local_times,
 };
-pub use monitor::{ScheduleMonitor, StoredMonitor};
-pub use retry_ladder::ScheduleRetryState;
-pub use notepad::{
-    MAX_NOTEPAD_KEY_CHARS, MAX_NOTEPAD_TOTAL_BYTES, MAX_NOTEPAD_VALUE_BYTES, NotepadEntry,
-    ScheduleNotepad,
-};
 pub use quota::ScheduleQuotaWindows;
-pub use service::{ScheduleAccess, ScheduleService, SchedulerWorker};
+pub use retry_ladder::ScheduleRetryState;
 #[cfg(test)]
 pub(crate) use service::is_transient_cli_failure;
+pub use service::{ScheduleAccess, ScheduleService, SchedulerWorker};
 pub use store::ScheduleStore;
 pub(crate) use store::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
 pub use types::{
-    ActionsMode, CompactScheduleRecord, CreateScheduleRequest, DueScheduleRun, ExecutionMode, RunRoute,
-    ScheduleCadence, ScheduleCategory, ScheduleError, ScheduleRecord, ScheduleRouting,
+    ActionsMode, CompactScheduleRecord, CreateScheduleRequest, DueScheduleRun, ExecutionMode,
+    RunRoute, ScheduleCadence, ScheduleCategory, ScheduleError, ScheduleRecord, ScheduleRouting,
     ScheduleStatus, UpdateScheduleRequest, compact_prompt_preview,
 };
-pub use validation::validate_reasoning_effort;
 pub(crate) use types::{CreateScheduleBody, explicit_schedule_provider};
+pub use validation::validate_reasoning_effort;
 
 use cron::compute_next_run_ms;
 use occurrence::{bounded_summary, format_error_outcome, parse_occurrence_id, sanitize_outcome};
@@ -73,7 +74,7 @@ use quota::quota_recovery_fire_ms;
 use serde::{Deserialize, Serialize};
 use validation::validate_short_label;
 
-pub const MAX_SCHEDULES: usize = 256;
+pub use crate::ports::schedules::MAX_SCHEDULES;
 pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 pub const MAX_NAME_LEN: usize = 96;
 pub const MIN_INTERVAL_SECS: u64 = 60;
@@ -83,7 +84,7 @@ pub const MAX_PREVIEW_COUNT: usize = 24;
 pub const MAX_SCHEDULE_PREVIEW_BODY_BYTES: usize = 4 * 1024;
 pub const SCHEDULE_TIMEZONE_UTC_LABEL: &str = "UTC";
 /// File name of the persisted schedule store inside the daemon state directory.
-pub const SCHEDULES_FILE_NAME: &str = "schedules.json";
+pub use crate::ports::schedules::SCHEDULES_FILE_NAME;
 /// Hard cap on `schedules.json` size read from disk (256 schedules * 64 history rows fits well under 8 MiB).
 const MAX_SCHEDULES_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Longest `last_outcome` a schedule records, in bytes.
@@ -178,5 +179,6 @@ pub(crate) const STALE_TELEMETRY: &str = "stale_telemetry";
 pub(super) const STALE_TELEMETRY_RETRY_DELAY_MS: i64 = 15_000;
 
 pub(super) fn is_deferrable_admission(mode: ExecutionMode, reason: &str) -> bool {
-    matches!(reason, STALE_TELEMETRY | crate::estop::BLOCKED) || (mode == ExecutionMode::Console && reason == CONSOLE_BUSY)
+    matches!(reason, STALE_TELEMETRY | crate::estop::BLOCKED)
+        || (mode == ExecutionMode::Console && reason == CONSOLE_BUSY)
 }

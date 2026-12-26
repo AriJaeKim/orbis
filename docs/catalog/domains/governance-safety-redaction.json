@@ -31,11 +31,11 @@
           ".with_routes("
         ],
         [
-          "rust/crates/fw-daemon/src/ad_hoc.rs",
+          "rust/crates/fw-daemon/src/ad_hoc/spawn.rs",
           "HeadlessMode::resolve("
         ],
         [
-          "rust/crates/fw-daemon/src/http/server.rs",
+          "rust/crates/fw-daemon/src/http/server/polling.rs",
           ".for_account_watch()"
         ],
         [
@@ -87,15 +87,15 @@
           "feedback_scrub::scrub_feedback_fail_closed("
         ],
         [
-          "rust/crates/fw-daemon/src/export_import_routes.rs",
+          "rust/crates/fw-daemon/src/export_import_routes/diagnostics.rs",
           "redact::serialize_diagnostics_json_fail_closed("
         ],
         [
-          "rust/crates/fw-daemon/src/subprocess_runner/runner.rs",
+          "rust/crates/fw-daemon/src/subprocess_runner/runner/spawn.rs",
           "log_sanitizer: LineSanitizer::with_exact_secrets("
         ],
         [
-          "rust/crates/fw-daemon/src/subprocess_runner/redaction.rs",
+          "rust/crates/fw-daemon/src/ports/stream/sanitizer.rs",
           "self.exact.feed("
         ],
         [
@@ -139,11 +139,11 @@
           "browser_url_policy::parse_preview_url(raw)"
         ],
         [
-          "rust/crates/fw-daemon/src/preview_routes.rs",
+          "rust/crates/fw-daemon/src/preview_routes/capture.rs",
           "validate_preview_url(&req.url)"
         ],
         [
-          "rust/crates/fw-daemon/src/preview_routes.rs",
+          "rust/crates/fw-daemon/src/preview_routes/capture.rs",
           "validate_preview_url(raw_url)"
         ],
         [
@@ -191,11 +191,11 @@
           "with_survivor_note("
         ],
         [
-          "rust/crates/fw-daemon/src/custom_scripts.rs",
+          "rust/crates/fw-daemon/src/custom_scripts/store.rs",
           "child_guard.kill_and_report()"
         ],
         [
-          "rust/crates/fw-daemon/src/preview_routes.rs",
+          "rust/crates/fw-daemon/src/preview_routes/capture.rs",
           "run_browser_tree(&mut command, SCREENSHOT_TIMEOUT)"
         ],
         [

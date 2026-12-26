@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "fw-meters"
 version.workspace = true
 edition.workspace = true
@@ -13,6 +14,7 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
+fw-workspace-hack = { version = "0.6", path = "../fw-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -28,3 +30,7 @@ harness = false # Run Criterion smoke mode during cargo test.
 [[bench]]
 name = "transcript_reader"
 harness = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

@@ -778,6 +778,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "fw-auth"
+version = "0.6.0"
+dependencies = [
+ "aws-lc-rs",
+ "chrono",
+ "ed25519-dalek",
+ "fw-contract",
+ "fw-core",
+ "getrandom 0.3.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "fw-cli"
 version = "0.6.0"
 dependencies = [
@@ -787,8 +805,8 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "flate2",
+ "fw-auth",
  "fw-core",
- "fw-daemon",
  "fw-hooks",
  "hex",
  "libc",
@@ -821,6 +839,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "hex",
  "libc",
  "pulp",
  "regex",
@@ -844,10 +863,16 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "flate2",
+ "fw-auth",
+ "fw-cli",
  "fw-contract",
  "fw-core",
  "fw-hooks",
+ "fw-http-proto",
+ "fw-mcp",
  "fw-meters",
+ "fw-ml-onnx",
+ "fw-workspace-hack",
  "getrandom 0.3.4",
  "hex",
  "html5gum",
@@ -855,7 +880,6 @@ dependencies = [
  "jiff",
  "libc",
  "memchr",
- "ort",
  "quick-xml",
  "rcgen",
  "rusqlite",
@@ -867,7 +891,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "sysinfo",
- "tokenizers",
  "toml_edit",
  "url",
  "webpki-roots",
@@ -894,6 +917,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fw-http-proto"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "fw-contract",
+ "fw-core",
+ "fw-workspace-hack",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zstd",
+]
+
+[[package]]
 name = "fw-mcp"
 version = "0.6.0"
 dependencies = [
@@ -901,13 +940,10 @@ dependencies = [
  "caseless",
  "fw-contract",
  "fw-core",
- "fw-daemon",
- "fw-hooks",
  "hex",
  "jiff",
  "libc",
  "regex",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -920,11 +956,43 @@ dependencies = [
  "chrono",
  "criterion",
  "fw-core",
+ "fw-workspace-hack",
  "libc",
  "serde",
  "serde_json",
  "sha2",
  "sysinfo",
+]
+
+[[package]]
+name = "fw-ml-onnx"
+version = "0.6.0"
+dependencies = [
+ "fw-core",
+ "hex",
+ "ort",
+ "sha2",
+ "tokenizers",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fw-workspace-hack"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "memchr",
+ "num-traits",
+ "once_cell",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "syn 2.0.119",
+ "syn 3.0.10",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

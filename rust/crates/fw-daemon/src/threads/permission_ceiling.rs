@@ -5,6 +5,7 @@ use super::{
     store::ThreadStore,
     validation::parse_strict_record,
 };
+use crate::runner::PermissionModeExt;
 use crate::storage::{atomic, read};
 use std::{fs::File, io};
 
@@ -27,11 +28,13 @@ impl ThreadStore {
         let (_, stored) = self.locked_ceiling_record(id)?;
         let mode = PermissionMode::parse(&stored.permission_ceiling)
             .map_err(|error| StoreError::Corrupt(error.to_string()))?;
-        Ok(if mode == PermissionMode::Supervised && !stored.user_selected {
-            unset
-        } else {
-            mode
-        })
+        Ok(
+            if mode == PermissionMode::Supervised && !stored.user_selected {
+                unset
+            } else {
+                mode
+            },
+        )
     }
 
     /// Atomically persist the server-owned permission ceiling for an existing thread.
@@ -47,7 +50,8 @@ impl ThreadStore {
     }
 
     pub(crate) fn locked_permission_ceiling(&self, id: &str) -> Result<(File, String), StoreError> {
-        self.locked_ceiling_record(id).map(|(guard, stored)| (guard, stored.permission_ceiling))
+        self.locked_ceiling_record(id)
+            .map(|(guard, stored)| (guard, stored.permission_ceiling))
     }
 
     fn locked_ceiling_record(

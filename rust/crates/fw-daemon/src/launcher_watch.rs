@@ -117,7 +117,8 @@ fn current_parent_pid() -> Option<u32> {
 #[cfg(any(target_os = "linux", test))]
 fn exited_proc_stat(stat: &[u8]) -> bool {
     // comm can contain spaces, closing parentheses and non-UTF8 bytes.
-    stat.iter().rposition(|&byte| byte == b')')
+    stat.iter()
+        .rposition(|&byte| byte == b')')
         .is_some_and(|end| matches!(stat.get(end + 2), Some(b'Z' | b'X')))
 }
 
@@ -233,9 +234,12 @@ where
 /// Starts the launcher-loss watcher if configured via environment variables.
 ///
 /// When launcher loss is detected, requests graceful daemon shutdown via
-/// [`crate::runtime::request_shutdown`] and exits with code `1` if shutdown
+/// [`crate::ports::shutdown::request_shutdown`] and exits with code `1` if shutdown
 /// exceeds [`DEFAULT_SHUTDOWN_GRACE_MS`].
 pub fn start_from_env() -> Option<LauncherWatchGuard> {
+    start_with_shutdown(crate::ports::shutdown::request_shutdown)
+}
+fn start_with_shutdown(shutdown: fn()) -> Option<LauncherWatchGuard> {
     let pid_env = env::var(LAUNCHER_PID_ENV_VAR).ok();
     let flag_env = env::var(LAUNCHER_WATCH_ENV_VAR).ok();
     let mode = resolve_watch_mode(
@@ -251,12 +255,9 @@ pub fn start_from_env() -> Option<LauncherWatchGuard> {
             Box::new(move || current_parent_pid() == Some(expected_ppid))
         }
     };
-    Some(spawn_watcher(
-        options,
-        probe,
-        crate::runtime::request_shutdown,
-        || std::process::exit(1),
-    ))
+    Some(spawn_watcher(options, probe, shutdown, || {
+        std::process::exit(1)
+    }))
 }
 
 #[cfg(test)]

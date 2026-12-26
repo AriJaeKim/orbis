@@ -3,13 +3,10 @@
 #![forbid(unsafe_code)]
 
 use super::{PrWatchError, PrWatcher};
-use crate::{
-    http::{Response, SCHEMA_VERSION, json_response, sanitize},
-    slot_refill_publisher::live::pacing_gate_with_toggles,
-    toggles::ToggleStore,
-};
+use crate::{slot_refill_publisher::live::pacing_gate_with_toggles, toggles::ToggleStore};
 use chrono::{DateTime, Utc};
 use fw_core::slot_refill::ProviderGateDecision;
+use fw_http_proto::{Response, SCHEMA_VERSION, json_response, sanitize};
 use serde_json::{Value, json};
 
 /// Providers that can take a repair packet.
@@ -44,7 +41,9 @@ pub(crate) fn rerun_exhausted(
     let pacing = repair_pacing(status, toggles);
     let repair = watcher
         .draft_exhausted_repair(id, run_id, pacing, open_pr_count, now)
-        .unwrap_or_else(|PrWatchError { code, .. }| json!({"status": "unavailable", "error": code}));
+        .unwrap_or_else(
+            |PrWatchError { code, .. }| json!({"status": "unavailable", "error": code}),
+        );
     json_response(
         429,
         &sanitize(&json!({

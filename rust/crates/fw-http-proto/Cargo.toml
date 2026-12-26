@@ -1,0 +1,19 @@
+[package]
+name = "fw-http-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.89"
+
+[dependencies]
+fw-contract = { path = "../fw-contract" }
+fw-core = { path = "../fw-core", features = ["signing"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
+zstd = { version = "=0.13.3", default-features = false, features = ["no_asm"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+fw-workspace-hack = { version = "0.6", path = "../fw-workspace-hack" }

@@ -1,10 +1,8 @@
 //! Authenticated management of user-level MCP registrations in local CLI configs.
 
-use crate::{
-    browser_url_policy::EgressPolicy,
-    http::{Head, Response, SCHEMA_VERSION, error, json_response},
-};
+use crate::browser_url_policy::EgressPolicy;
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -15,9 +13,9 @@ use std::{
 
 mod codex_layers;
 mod config;
-mod stage;
 #[cfg(test)]
 mod permission_tests;
+mod stage;
 #[cfg(test)]
 mod tests;
 
@@ -210,9 +208,9 @@ pub(crate) fn valid_url(url: &str) -> bool {
         return false;
     }
     match scheme {
-        "https" => crate::http::parse_authority(authority)
+        "https" => fw_http_proto::parse_authority(authority)
             .is_some_and(|a| EgressPolicy::Endpoint.check_host_text(&a.name).is_ok()),
-        "http" => crate::http::is_strict_loopback_host(Some(authority)),
+        "http" => fw_http_proto::is_strict_loopback_host(Some(authority)),
         _ => false,
     }
 }
@@ -236,8 +234,20 @@ fn valid_header_name(name: &str) -> bool {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                        | b'_' | b'`' | b'|' | b'~'
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
                 )
         })
 }

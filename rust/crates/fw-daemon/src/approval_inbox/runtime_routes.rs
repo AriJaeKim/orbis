@@ -3,8 +3,8 @@
 use super::routes::{map_error, preflight};
 use super::runtime::RuntimeFilter;
 use super::*;
-use crate::http::{Response, SCHEMA_VERSION, error, json_response};
 use fw_contract::payload::{RuntimeRequestCancel, RuntimeRequestInput};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 
 pub const MAX_RUNTIME_REQUEST_BODY_BYTES: usize = 8 * 1024;
 const HTTP_CREATED: u16 = 201;
@@ -49,7 +49,11 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response
 fn parse_filter(query: Option<&str>) -> Result<RuntimeFilter, &'static str> {
     let mut filter = RuntimeFilter::default();
     let mut state = None;
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
         let (key, value) = pair.split_once('=').ok_or("invalid_query")?;
         if !valid_field(value) || value.contains('%') {
             return Err("invalid_query");
@@ -73,7 +77,10 @@ fn parse_filter(query: Option<&str>) -> Result<RuntimeFilter, &'static str> {
     Ok(filter)
 }
 
-fn parse_new(input: RuntimeRequestInput, now_ms: i64) -> Result<(NewApproval, RequestBinding), ApprovalError> {
+fn parse_new(
+    input: RuntimeRequestInput,
+    now_ms: i64,
+) -> Result<(NewApproval, RequestBinding), ApprovalError> {
     let category = serde_json::from_value(json!(input.category))
         .map_err(|_| ApprovalError::InvalidInput("invalid_category"))?;
     let risk = serde_json::from_value(json!(input.risk))

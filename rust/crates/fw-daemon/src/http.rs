@@ -22,55 +22,46 @@
 #![forbid(unsafe_code)]
 
 mod api_sunset;
-mod token_efficiency;
 mod auth;
-mod peers;
-mod peer_identity_routes;
-pub(crate) mod peer_verify;
-mod peer_source;
-mod authority;
 mod delegate_schema;
 mod dispatch_pool;
+mod peer_identity_routes;
+mod peer_source;
+pub(crate) mod peer_verify;
+mod peers;
 pub(crate) mod project_counts;
 pub(crate) mod projects;
 mod thread_ownership;
+mod token_efficiency;
 pub(crate) use thread_ownership::{delete_native, t3_thread_available, visit_saved_uploads};
-mod status;
 mod worktree_activity;
 
-pub(crate) use authority::{is_strict_loopback_host, parse_authority};
-use authority::loopback_host;
-
-mod bearer;
+use crate::bearer;
 mod bodies;
-pub(crate) mod peer_export;
 mod connection;
+mod doctor_route;
 mod head;
 mod hook_timer_routes;
-mod schedule_incident_routes;
-mod schedule_notepad_routes;
 mod interaction_routes;
 mod live_rag_routes;
 mod pairing_routes;
-mod doctor_route;
+pub(crate) mod peer_export;
 mod prompt_routes;
+mod schedule_incident_routes;
+mod schedule_notepad_routes;
 pub(crate) use prompt_routes::{PromptDelegation, confirm_restore};
-mod web_delivery;
-mod local_media;
-mod t3_attachments;
-mod workspace_routes;
 mod list_queries;
+mod local_media;
 mod method_policy;
 mod misc_routes;
 mod preflight;
+mod preflighted_data;
 mod preflighted_dispatch;
-mod protocol;
 mod readiness_views;
 mod representation;
 mod request_policy;
 mod resource;
 mod resource_lookup;
-mod responses;
 mod route_builders;
 mod route_pipeline;
 mod rw_options;
@@ -80,24 +71,28 @@ mod session_helpers;
 mod session_routes;
 mod settings_io;
 mod stream_io;
+mod t3_attachments;
 mod trace_history_routes;
 mod verify_routes;
-pub use bearer::*;
+mod web_delivery;
+mod workspace_routes;
+pub use bearer::BearerToken;
+#[cfg(test)]
+use bearer::ct_eq_32;
 pub(crate) use bodies::*;
-pub(crate) use head::*;
+pub use fw_http_proto::*;
+use head::*;
 use hook_timer_routes::*;
 use list_queries::*;
 use method_policy::method_allowed;
-pub(crate) use misc_routes::*;
+use misc_routes::*;
 use preflight::*;
 use preflighted_dispatch::respond_preflighted;
-pub use protocol::*;
-pub use readiness_views::*;
+use readiness_views::*;
 use representation::*;
 use request_policy::*;
 use resource::Resource;
 use resource_lookup::resource;
-pub use responses::*;
 pub use route_builders::*;
 use route_pipeline::route_full;
 pub(crate) use rw_options::*;
@@ -125,16 +120,13 @@ const AUTH_LOGOUT: &str = "/v1/auth/logout";
 const AUTH_RESET: &str = "/v1/auth/reset";
 
 use crate::{
-    merge_train::routes::TrainRoute,
     ad_hoc::{
-        ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore,
-        MAX_ADHOC_BODY_BYTES, respond_adhoc_collection,
-        respond_adhoc_item,
+        ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore, MAX_ADHOC_BODY_BYTES,
+        respond_adhoc_collection, respond_adhoc_item,
     },
     auto_policy::{
-        AUTO_CLASSIFY_PATH, AUTO_POLICY_PATH, AutoPolicyStore,
-        MAX_AUTO_CLASSIFY_BODY_BYTES, MAX_AUTO_POLICY_BODY_BYTES,
-        respond_auto_classify, respond_auto_policy,
+        AUTO_CLASSIFY_PATH, AUTO_POLICY_PATH, AutoPolicyStore, MAX_AUTO_CLASSIFY_BODY_BYTES,
+        MAX_AUTO_POLICY_BODY_BYTES, respond_auto_classify, respond_auto_policy,
     },
     coach_lessons::{
         COACH_LESSONS_PATH, COACH_LESSONS_PROPOSE_PATH, COACH_LESSONS_VERIFY_PATH,
@@ -142,9 +134,8 @@ use crate::{
     },
     colab_routes::{
         COLAB_CLEAR_LOCK_PATH, COLAB_SETTINGS_PATH, COLAB_START_PATH, COLAB_STATUS_PATH,
-        COLAB_STOP_PATH,
-        ColabController, MAX_COLAB_BODY_BYTES, respond_colab_settings, respond_colab_start,
-        respond_colab_status, respond_colab_stop,
+        COLAB_STOP_PATH, ColabController, MAX_COLAB_BODY_BYTES, respond_colab_settings,
+        respond_colab_start, respond_colab_status, respond_colab_stop,
     },
     context_policy::ContextPolicy,
     custom_scripts::{
@@ -156,10 +147,6 @@ use crate::{
     design_docs::{
         DESIGN_DOC_ALLOW, DesignDocStore, MAX_DESIGN_DOC_BODY_BYTES, respond_design_doc,
     },
-    memory_files::{
-        MAX_MEMORY_FILE_BODY_BYTES, MEMORY_LIST_ALLOW, MEMORY_SLOT_ALLOW, MemoryFileStore,
-        respond_memory_list, respond_memory_slot,
-    },
     device_routes::{
         DEVICE_ACTION_SUFFIX, DEVICE_SCREENSHOT_SUFFIX, DEVICES_ITEM_PREFIX, DEVICES_PATH,
         MAX_CONCURRENT_DEVICE_OPS, MAX_DEVICE_BODY_BYTES,
@@ -170,11 +157,11 @@ use crate::{
         MAX_DISPATCH_LEDGER_BODY_BYTES, respond_dispatch_ledger,
     },
     dynamic_rag::{
-        DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES,
-        RagPolicyStore, respond_rag_policy,
+        DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES, RagPolicyStore, respond_rag_policy,
     },
     experiment_routes::{
-        EXPERIMENTS_ITEM_PREFIX, EXPERIMENTS_PATH, EXPERIMENTS_SETTINGS_PATH, Route as ExperimentRoute,
+        EXPERIMENTS_ITEM_PREFIX, EXPERIMENTS_PATH, EXPERIMENTS_SETTINGS_PATH,
+        Route as ExperimentRoute,
     },
     feature_requests::{
         CreateFeatureRequest, FeatureRequestDispatcher, FeatureRequestError, FeatureRequestPatch,
@@ -190,6 +177,11 @@ use crate::{
     },
     host::{MemorySnapshot, sample_memory},
     license::{ImportError, LicenseConfig},
+    memory_files::{
+        MAX_MEMORY_FILE_BODY_BYTES, MEMORY_LIST_ALLOW, MEMORY_SLOT_ALLOW, MemoryFileStore,
+        respond_memory_list, respond_memory_slot,
+    },
+    merge_train::routes::TrainRoute,
     modular_choices::{
         LOOPS_CATALOG_PATH, LOOPS_TOGGLE_PATH, MAX_LOOPS_TOGGLE_BODY_BYTES,
         MAX_RAG_ENGINE_BODY_BYTES, ModularChoicesStore, RAG_ENGINE_PATH, respond_loops_catalog,
@@ -218,7 +210,8 @@ use crate::{
     schedules::{
         MAX_SCHEDULE_PREVIEW_BODY_BYTES, MAX_SCHEDULE_RUN_BODY_BYTES,
         MAX_SCHEDULE_WRITE_BODY_BYTES, ScheduleAccess, ScheduleCategory, ScheduleError,
-        SchedulePreviewRequest, ScheduleStatus, UpdateScheduleRequest, preview_schedule_local_times,
+        SchedulePreviewRequest, ScheduleStatus, UpdateScheduleRequest,
+        preview_schedule_local_times,
     },
     secrets_prompt::{
         MAX_CONCURRENT_SECRET_WAITS, MAX_SECRET_ACTION_BODY_BYTES, MAX_SECRET_REQUEST_BODY_BYTES,
@@ -230,25 +223,27 @@ use crate::{
     },
     t3_quota::{T3QuotaConfig, project_quota},
     threads::{
-        NewMessage, NewThread, ThreadPatch, validate_id, validate_project_id as validate_thread_project_id,
+        NewMessage, NewThread, ThreadPatch, validate_id,
+        validate_project_id as validate_thread_project_id,
     },
     toggles::{MAX_TOGGLES_BODY_BYTES, TOGGLES_PATH, ToggleStore, respond_toggles},
     web_host_routes::{
-        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_HEALTH_PATH, API_HOOKS_REPAIR_PATH, API_HOOKS_WRITE_SCAN_PATH,
-        DesktopRoute, V1_HOOK_MODULES_TOGGLE_PATH, V1_THREAD_OUTPUT_PATH,
-        APK_DOWNLOAD_PATH, APK_DOWNLOAD_PREFIX, APK_MANIFEST_PATH, HEALTHZ_PATH,
-        MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES, MAX_HOOKS_WRITE_SCAN_BODY_BYTES,
-        MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
+        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_HEALTH_PATH, API_HOOKS_REPAIR_PATH,
+        API_HOOKS_WRITE_SCAN_PATH, APK_DOWNLOAD_PATH, APK_DOWNLOAD_PREFIX, APK_MANIFEST_PATH,
+        DesktopRoute, HEALTHZ_PATH, MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES,
+        MAX_HOOKS_WRITE_SCAN_BODY_BYTES, MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
         MAX_PROMPT_WITH_IMAGES_BODY_BYTES, PromptExecutor, ThreadOutputReader,
-        V1_PROMPT_HISTORY_PATH, V1_PROMPT_PATH, V1_PROMPT_STEER_PATH, V1_PROMPT_TRACE_PATH, V1_TURNS_EVENTS_PATH, V1_TURNS_SETTLEMENT_PATH, WEB_UI_ASSETS_PREFIX,
-        WEB_UI_INDEX_PATH, WEB_UI_VENDOR_THREE_PREFIX, WebHostConfig, is_spa_fallback_path, parse_prompt_trace_query,
-        respond_with_delegation, respond_apk_download,
+        V1_HOOK_MODULES_TOGGLE_PATH, V1_PROMPT_HISTORY_PATH, V1_PROMPT_PATH, V1_PROMPT_STEER_PATH,
+        V1_PROMPT_TRACE_PATH, V1_THREAD_OUTPUT_PATH, V1_TURNS_EVENTS_PATH,
+        V1_TURNS_SETTLEMENT_PATH, WEB_UI_ASSETS_PREFIX, WEB_UI_INDEX_PATH,
+        WEB_UI_VENDOR_THREE_PREFIX, WebHostConfig,
+        durable_turn::{respond_turn_events, respond_turn_settlement},
+        is_spa_fallback_path, parse_prompt_trace_query, respond_apk_download,
         respond_apk_download_for_filename, respond_apk_manifest, respond_healthz,
         respond_hooks_config, respond_hooks_custom, respond_hooks_toggle, respond_hooks_write_scan,
-        respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
-        durable_turn::{respond_turn_events, respond_turn_settlement},
-        respond_thread_output, respond_vendor_three, respond_web_ui_asset_conditional, respond_web_ui_index_with_token,
-        respond_web_ui_spa_fallback_with_token,
+        respond_prompt_history, respond_prompt_steer, respond_prompt_trace, respond_thread_output,
+        respond_vendor_three, respond_web_ui_asset_conditional, respond_web_ui_index_with_token,
+        respond_web_ui_spa_fallback_with_token, respond_with_delegation,
     },
     worktrees::{
         MAX_DIFF_MAX_BYTES, MAX_WORKTREE_BODY_BYTES, VerifyBackend, VerifyReceipt, WorktreeError,
@@ -256,17 +251,11 @@ use crate::{
     },
 };
 use chrono::{DateTime, Utc};
-use fw_core::{
-    json::{Limits, parse_strict},
-    license::MAX_LICENSE_BYTES,
-    secrets,
-};
+use fw_core::license::MAX_LICENSE_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    borrow::Cow,
-    fmt,
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener},
     path::PathBuf,
@@ -277,8 +266,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LICENSE_IMPORT_PATH: &str = "/v1/license/import";
-
 /// Collection route for stored schedules; items live under [`SCHEDULE_ITEM_PREFIX`].
 const SCHEDULES_PATH: &str = "/v1/schedules";
 const SCHEDULE_ITEM_PREFIX: &str = "/v1/schedules/";
@@ -287,8 +274,6 @@ const SCHEDULE_RUN_SUFFIX: &str = "/run";
 const SCHEDULE_NOTEPAD_SUFFIX: &str = "/notepad";
 const PROJECTS_PREFIX: &str = "/v1/projects/";
 const DESIGN_DOC_SUFFIX: &str = "/design-doc";
-
-pub(crate) use crate::http_guards::none_match;
 
 #[path = "worktree_routes.rs"]
 mod worktree_routes;
@@ -338,10 +323,10 @@ enum DelegatePlacement {
 }
 
 include!("delegate_placement.rs");
-mod peer_dispatch;
-pub(crate) mod portable;
 pub(crate) mod delegate_guards;
 mod delegate_lineage;
+mod peer_dispatch;
+pub(crate) mod portable;
 
 /// Listener bound to IPv4 loopback. There is no way to choose another address.
 pub struct LoopbackServer {

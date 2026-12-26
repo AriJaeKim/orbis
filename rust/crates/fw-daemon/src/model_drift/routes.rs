@@ -11,9 +11,9 @@ use super::{
     store::{DriftFile, ModelDriftStore, ModelEntry, budget_key},
     telemetry::{Ewma, ModelTelemetry, Tracked, TurnOutcome},
 };
-use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde_json::{Value, json};
 
 /// Live drift view.
@@ -182,7 +182,8 @@ pub(crate) fn respond(
             (Ok(file), Ok(enabled)) => {
                 let mut view = drift_view(&file, now_ms);
                 view["mutation_and_drift_canaries"] = json!(enabled);
-                view["canaries_enabled"] = json!(enabled && file.config.enabled && file.config.canaries_enabled);
+                view["canaries_enabled"] =
+                    json!(enabled && file.config.enabled && file.config.canaries_enabled);
                 json_response(200, &view)
             }
             (Err(err), _) | (_, Err(err)) => map_error(err),

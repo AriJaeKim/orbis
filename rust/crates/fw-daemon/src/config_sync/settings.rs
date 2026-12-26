@@ -1,0 +1,359 @@
+impl ConfigSync {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.into(),
+            run: Mutex::default(),
+            polling: AtomicBool::new(false),
+            live: Mutex::default(),
+            viewed: Mutex::default(),
+            #[cfg(test)]
+            remote: Mutex::default(),
+        }
+    }
+
+    fn toggles(&self) -> ToggleStore {
+        ToggleStore::new(&self.root)
+    }
+
+    /// `None` until a role is chosen. A damaged file is an error, never a default.
+    fn read(&self) -> Result<Option<State>, Code> {
+        let load = || -> Option<Option<State>> {
+            storage::verify_dir_no_reparse(&self.root).ok()?;
+            let path = self.root.join(FILE);
+            if !storage::regular_exists_no_follow(&path).ok()? {
+                return Some(None);
+            }
+            let bytes = storage::read(&path, MAX_BYTES + 16 * 1024).ok()?;
+            let state: State = serde_json::from_slice(&bytes).ok()?;
+            state.valid().then_some(Some(state))
+        };
+        load().ok_or(UNAVAILABLE)
+    }
+
+    /// [`Self::read`] for the polled status. A poll only stats the file. The copy is read
+    /// and verified again after the file changes.
+    fn read_for_view(&self) -> Result<Option<Arc<State>>, Code> {
+        // Taken before the read, so a write in between is picked up by the next poll.
+        let stamp = std::fs::symlink_metadata(self.root.join(FILE))
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+        let mut viewed = locked(&self.viewed);
+        if let Some((at, state)) = viewed.as_ref()
+            && Some(*at) == stamp
+        {
+            return Ok(Some(state.clone()));
+        }
+        *viewed = None;
+        let state = self.read()?.map(Arc::new);
+        *viewed = stamp.zip(state.clone());
+        Ok(state)
+    }
+
+    /// No network operation while holding the cross-process store lock.
+    fn change(
+        &self,
+        create: bool,
+        apply: impl FnOnce(&mut State) -> Result<(), Code>,
+    ) -> Result<Option<State>, Code> {
+        storage::verify_dir_no_reparse(&self.root).map_err(|_| UNAVAILABLE)?;
+        let path = self.root.join(FILE);
+        let _guard =
+            storage::store_lock(&path.with_extension("json.lock")).map_err(|_| UNAVAILABLE)?;
+        let old = self.read()?;
+        let mut next = match &old {
+            Some(state) => state.clone(),
+            None if !create => return Ok(None),
+            None => State {
+                schema_version: SCHEMA_VERSION,
+                node_id: storage::nonce().map_err(|_| UNAVAILABLE)?,
+                role: PeerRole::Worker,
+                peers: BTreeMap::new(),
+                snapshot: None,
+                last_sync_at_ms: None,
+            },
+        };
+        apply(&mut next)?;
+        if old.as_ref() != Some(&next) {
+            let bytes = serde_json::to_vec(&next).map_err(|_| UNAVAILABLE)?;
+            if !next.valid() {
+                return Err(UNAVAILABLE);
+            }
+            storage::atomic_private(&path, &bytes).map_err(|_| UNAVAILABLE)?;
+            // A same-size write within one clock tick leaves the file stamp unchanged.
+            *locked(&self.viewed) = None;
+        }
+        Ok(Some(next))
+    }
+
+    /// Give changed settings on Main a new revision, higher than `above`.
+    fn publish(&self, above: Option<u64>) -> Result<Option<State>, Code> {
+        self.change(false, |state| {
+            if state.role != PeerRole::Main {
+                return Ok(());
+            }
+            let toggles = self.toggles().load().map_err(|_| "toggles_unavailable")?;
+            let config = json!(SyncableConfigSnapshot::project(&toggles));
+            let old = state.snapshot.as_ref();
+            if above.is_none()
+                && old.is_some_and(|s| s.source_node_id == state.node_id && s.config == config)
+            {
+                return Ok(());
+            }
+            let base = old.map_or(0, |s| s.config_revision).max(above.unwrap_or(0));
+            if base >= MAX_REVISION {
+                return Err("config_revision_exhausted");
+            }
+            let now = Utc::now().timestamp_millis();
+            let next =
+                Envelope::seal(config, base + 1, now, &state.node_id).map_err(|e| e.code())?;
+            if serde_json::to_vec(&next).map_or(true, |bytes| bytes.len() > MAX_BYTES) {
+                return Err("config_snapshot_too_large");
+            }
+            state.snapshot = Some(next);
+            state.last_sync_at_ms = Some(now);
+            Ok(())
+        })
+    }
+
+    /// Verify, apply, then record a snapshot. Nothing changes if a check fails.
+    fn accept(
+        &self,
+        next: Snapshot,
+        trusted: impl FnOnce(&State) -> bool,
+    ) -> Result<Option<State>, Code> {
+        let now = Utc::now().timestamp_millis();
+        let state = self.change(false, |state| {
+            // Roles may have changed while the request was in flight.
+            if !trusted(state) {
+                return Err("peer_not_main");
+            }
+            next.verify_after(state.snapshot.as_ref())
+                .map_err(|e| e.code())?;
+            let config =
+                SyncableConfigSnapshot::decode(&next.config).ok_or("unsupported_config_field")?;
+            // Applying an unchanged snapshot also undoes local edits to shared settings.
+            self.toggles().apply_synced(&config, now)?;
+            if state.snapshot.as_ref() != Some(&next) {
+                state.snapshot = Some(next);
+                state.last_sync_at_ms = Some(now);
+            }
+            Ok(())
+        })?;
+        locked(&self.live).synced = Some(now);
+        Ok(state)
+    }
+
+    fn prepare_conditional_cache(
+        &self,
+        peer_name: &str,
+        has_payload: bool,
+    ) -> Option<(String, Wire)> {
+        let require_verify = self.toggles().load().map_or(true, |state| {
+            state.peer_verify_mode == fw_contract::peer_identity::PeerVerifyMode::Require
+        });
+        if has_payload || require_verify {
+            locked(&self.live).peer_etags.remove(peer_name);
+            return None;
+        }
+        locked(&self.live).peer_etags.get(peer_name).cloned()
+    }
+
+    fn send(&self, peer: &PeerEndpoint, payload: Option<&Snapshot>) -> Reply {
+        #[cfg(test)]
+        if let Some(remotes) = locked(&self.remote).clone() {
+            let Some((remote, caller)) = remotes.get(&peer.name) else {
+                return Reply::Unreachable;
+            };
+            let reply = match payload {
+                Some(next) => remote.receive_config(caller, next.clone()),
+                None => remote.serve_config(),
+            };
+            return reply.map_or(Reply::Refused, |wire| Reply::Ready(Box::new(wire)));
+        }
+        // An explicit refusal or invalid reply isn't offline, so it never starts fallback.
+        let cached = self.prepare_conditional_cache(&peer.name, payload.is_some());
+        let inm = cached.as_ref().map(|(tag, _)| tag.as_str());
+        match crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm)
+        {
+            Err(Failure::Unreachable) => {
+                locked(&self.live).peer_etags.remove(&peer.name);
+                Reply::Unreachable
+            }
+            Err(Failure::Refused) => {
+                locked(&self.live).peer_etags.remove(&peer.name);
+                Reply::Refused
+            }
+            Ok(ConfigSyncFetch::NotModified { etag: next_tag }) => {
+                let Some((prev_tag, wire)) = cached else {
+                    return Reply::Refused;
+                };
+                if let Some(tag) = next_tag.filter(|t| t != &prev_tag) {
+                    locked(&self.live)
+                        .peer_etags
+                        .insert(peer.name.clone(), (tag, wire.clone()));
+                }
+                Reply::Ready(Box::new(wire))
+            }
+            Ok(ConfigSyncFetch::Body {
+                body,
+                etag: next_tag,
+            }) => {
+                let Some(wire) = serde_json::from_slice::<Wire>(&body)
+                    .ok()
+                    .filter(|wire| wire.schema_version == SCHEMA_VERSION)
+                else {
+                    locked(&self.live).peer_etags.remove(&peer.name);
+                    return Reply::Refused;
+                };
+                if payload.is_none()
+                    && let Some(tag) = next_tag
+                {
+                    locked(&self.live)
+                        .peer_etags
+                        .insert(peer.name.clone(), (tag, wire.clone()));
+                }
+                Reply::Ready(Box::new(wire))
+            }
+        }
+    }
+
+    fn see(&self, name: &str, role: Option<PeerRole>, status: Code) {
+        locked(&self.live)
+            .peers
+            .insert(name.into(), Seen { role, status });
+    }
+
+    /// Main: read every peer, move above their revisions, then update peers that differ.
+    /// Main's own settings always win. One bad peer never blocks the others.
+    fn lead(&self, links: &BTreeMap<String, PeerEndpoint>) -> Result<(), Code> {
+        let mut state = self.publish(None)?.ok_or(UNAVAILABLE)?;
+        let mut ready = Vec::new();
+        let mut rival = false;
+        for (name, peer) in links {
+            match self.send(peer, None) {
+                Reply::Unreachable => self.see(name, None, "offline"),
+                Reply::Refused => self.see(name, None, "refused"),
+                Reply::Ready(wire) => {
+                    rival |= wire.role == PeerRole::Main;
+                    self.see(name, Some(wire.role), "stale");
+                    ready.push((name, peer, wire));
+                }
+            }
+        }
+        if rival {
+            // Two Mains must not outbid each other. Peers keep the one they chose.
+            return Err("another_main");
+        }
+        let mut healthy = Vec::new();
+        for (name, peer, wire) in ready {
+            let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
+            let theirs = wire.snapshot.as_ref().filter(|s| s.verify().is_ok());
+            if let Some(theirs) = theirs
+                && theirs.config_revision >= ours.config_revision
+                && theirs != ours
+            {
+                let revision = theirs.config_revision;
+                if revision >= MAX_REVISION || revision - ours.config_revision > MAX_REVISION_JUMP {
+                    self.see(name, Some(wire.role), "refused");
+                    continue;
+                }
+                state = self.publish(Some(revision))?.ok_or(UNAVAILABLE)?;
+            }
+            healthy.push((name, peer, wire));
+        }
+        let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
+        for (name, peer, wire) in healthy {
+            let current = wire.snapshot.as_ref() == Some(ours);
+            let reply = (!current).then(|| self.send(peer, Some(ours)));
+            let status = match reply {
+                None => "in_sync",
+                Some(Reply::Ready(ack)) if ack.snapshot.as_ref() == Some(ours) => "in_sync",
+                Some(Reply::Unreachable) => "offline",
+                // The peer has not selected this computer as Main, or rejected the copy.
+                Some(_) => "refused",
+            };
+            self.see(name, Some(wire.role), status);
+        }
+        let mut live = locked(&self.live);
+        live.synced = Some(Utc::now().timestamp_millis());
+        Ok(())
+    }
+
+    /// Backup and workers: mirror Main. Only an unreachable Main permits fallback.
+    fn follow(&self, state: &State, links: &BTreeMap<String, PeerEndpoint>) -> Result<bool, Code> {
+        let Some(main) = state.peer_with(PeerRole::Main) else {
+            return if state.role == PeerRole::Backup {
+                Err("main_not_selected")
+            } else {
+                Ok(false)
+            };
+        };
+        let endpoint = links.get(main).ok_or("main_not_linked")?;
+        match self.send(endpoint, None) {
+            Reply::Refused => {
+                self.see(main, None, "refused");
+                return Err("main_refused");
+            }
+            Reply::Ready(wire) => {
+                self.see(main, Some(wire.role), "stale");
+                let next = wire
+                    .snapshot
+                    .filter(|_| wire.authority_source == Some(AuthoritySource::Main))
+                    .filter(|_| wire.role == PeerRole::Main)
+                    .ok_or("main_not_ready")?;
+                if wire.node_id.as_ref() != Some(&next.source_node_id) {
+                    return Err("snapshot_not_from_main");
+                }
+                self.accept(next, |s| s.peer_with(PeerRole::Main) == Some(main))?;
+                self.see(main, Some(PeerRole::Main), "in_sync");
+                return Ok(false);
+            }
+            Reply::Unreachable => self.see(main, None, "offline"),
+        }
+        if state.role == PeerRole::Backup {
+            return state
+                .snapshot
+                .is_some()
+                .then_some(true)
+                .ok_or("main_offline");
+        }
+        let backup = state.peer_with(PeerRole::Backup).ok_or("main_offline")?;
+        // `assign` clears the copy when Main changes, so this one identifies the current Main.
+        let known = state.snapshot.as_ref().ok_or("main_not_verified")?;
+        let endpoint = links.get(backup).ok_or("backup_not_linked")?;
+        let wire = match self.send(endpoint, None) {
+            Reply::Unreachable => {
+                self.see(backup, None, "offline");
+                return Err("main_and_backup_offline");
+            }
+            Reply::Refused => {
+                self.see(backup, None, "refused");
+                return Err("backup_refused");
+            }
+            Reply::Ready(wire) => wire,
+        };
+        self.see(backup, Some(wire.role), "stale");
+        let next = wire
+            .snapshot
+            .filter(|_| wire.role == PeerRole::Backup && wire.authority_source.is_some())
+            .ok_or("backup_not_ready")?;
+        // The backup may only relay the Main this computer has already synced with.
+        if known.source_node_id != next.source_node_id {
+            return Err("snapshot_not_from_main");
+        }
+        // Main could not move above a larger jump when it returns.
+        if next.config_revision.saturating_sub(known.config_revision) > MAX_REVISION_JUMP {
+            return Err("config_revision_conflict");
+        }
+        self.accept(next, |s| {
+            s.peer_with(PeerRole::Main) == Some(main)
+                && s.peer_with(PeerRole::Backup) == Some(backup)
+                && s.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.source_node_id == known.source_node_id)
+        })?;
+        self.see(backup, Some(PeerRole::Backup), "in_sync");
+        Ok(true)
+    }
+}

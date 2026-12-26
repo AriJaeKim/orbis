@@ -6,7 +6,7 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 
 | Surface | Count |
 | --- | --- |
-| Workspace crates | 7 |
+| Workspace crates | 11 |
 | API route families | 71 |
 | API paths | 299 |
 | API operations (excluding HEAD) | 386 |
@@ -22,7 +22,7 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Mobile shells and screens | 7 |
 | Daemon stores (registered) | 108 |
 
-Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
+Workspace · `fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`
 
 Route families follow the architecture map. Each namespace groups single-segment paths under `(root)`. Braces mark dynamic path segments. Each method and path pair counts once. The tables below group paths by task.
 
@@ -146,7 +146,7 @@ With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. 
 
 **Network activity** · Live & Wired. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides.
 
-Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](../rust/crates/fw-daemon/src/tailscale.rs), [secrets_prompt](../rust/crates/fw-daemon/src/secrets_prompt.rs), [updater](../rust/crates/fw-daemon/src/updater.rs), [sse](../rust/crates/fw-daemon/src/sse.rs), [pr_watch](../rust/crates/fw-daemon/src/pr_watch.rs), [merge_train](../rust/crates/fw-daemon/src/merge_train.rs)
+Source · [tailscale](../rust/crates/fw-daemon/src/tailscale.rs), [secrets_prompt](../rust/crates/fw-daemon/src/secrets_prompt.rs), [updater](../rust/crates/fw-daemon/src/updater.rs), [sse](../rust/crates/fw-daemon/src/sse.rs), [pr_watch](../rust/crates/fw-daemon/src/pr_watch.rs), [merge_train](../rust/crates/fw-daemon/src/merge_train.rs)
 
 ## Multi-Agent Orchestration & Routing
 

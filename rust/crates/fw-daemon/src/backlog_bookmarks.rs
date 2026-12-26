@@ -5,11 +5,9 @@
 //! are each one validated snapshot write through the shared atomic store helper.
 #![forbid(unsafe_code)]
 
-use crate::{
-    http::{Response, SCHEMA_VERSION, error, json_response},
-    storage,
-};
+use crate::storage;
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
@@ -171,7 +169,11 @@ fn valid_url(url: &str) -> bool {
     }
     match port {
         None => true,
-        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0),
+        Some(p) => {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().is_ok_and(|n| n > 0)
+        }
     }
 }
 

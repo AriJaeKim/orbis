@@ -216,7 +216,7 @@ impl PeerLaunch for Launch<'_> {
         svc: &SessionService,
         body: Value,
     ) -> Result<(), crate::runner::ServiceError> {
-        let snap = crate::http::Snapshot {
+        let snap = fw_http_proto::Snapshot {
             status: self.status,
             providers: &self.runtime.providers,
         };

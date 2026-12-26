@@ -324,3 +324,9 @@ impl ModularChoicesStore {
         Ok((updated, resolved))
     }
 }
+
+impl crate::rag_backend_select::EngineReader for ModularChoicesStore {
+    fn read_engine(&self) -> Option<RagEngineType> {
+        self.load_rag_engine().ok().map(|cfg| cfg.engine)
+    }
+}

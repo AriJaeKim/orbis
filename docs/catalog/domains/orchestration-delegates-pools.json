@@ -75,7 +75,7 @@
           "crate::estop::active"
         ],
         [
-          "rust/crates/fw-daemon/src/provider_eval.rs",
+          "rust/crates/fw-daemon/src/provider_eval/store.rs",
           "crate::estop::active"
         ],
         [
@@ -95,7 +95,7 @@
           "svc.check_estop()"
         ],
         [
-          "rust/crates/fw-daemon/src/http/server.rs",
+          "rust/crates/fw-daemon/src/http/server/binding.rs",
           "sessions.check_estop()"
         ],
         [
@@ -227,7 +227,7 @@
           "Attempt::RejectedUnavailable("
         ],
         [
-          "rust/crates/fw-daemon/src/schedule_dispatch.rs",
+          "rust/crates/fw-daemon/src/schedule_dispatch/execution.rs",
           "portable::place("
         ],
         [
@@ -243,7 +243,7 @@
           "environment_link::handle_call("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "peers::respond("
         ],
         [
@@ -287,8 +287,8 @@
           "config_sync"
         ],
         [
-          "rust/crates/fw-daemon/src/http/auth.rs",
-          "config_sync"
+          "rust/crates/fw-daemon/src/http/peer_verify.rs",
+          "head.query != Some(\"scope=config_sync\")"
         ],
         [
           "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
@@ -315,7 +315,7 @@
           "peer_verify::guard("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "peer_identity_routes::respond("
         ],
         [
@@ -423,7 +423,7 @@
           "sessions.into_shared()"
         ],
         [
-          "rust/crates/fw-daemon/src/runner/service/dispatch.rs",
+          "rust/crates/fw-daemon/src/runner/service/dispatch/preparation.rs",
           "self.track_checkpoints("
         ],
         [
@@ -436,7 +436,7 @@
         ],
         [
           "rust/crates/fw-daemon/src/subprocess_runner/runner.rs",
-          "self.config.child_checkpoint_tokens"
+          "self.config\n            .child_checkpoint_tokens"
         ]
       ]
     },

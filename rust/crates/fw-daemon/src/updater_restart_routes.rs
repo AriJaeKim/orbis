@@ -1,14 +1,12 @@
 //! `/v1/updater/restart-*`: restart the daemon once its running work has finished.
 #![forbid(unsafe_code)]
 
-use crate::{
-    http::{Head, Response, error, error_with_allow, json_response},
-    runtime::{
-        drain::{DRAIN_DEADLINE_DEFAULT_S, Event, OnDeadline, Rejection},
-        restart::{ControlError, RestartControl},
-    },
+use crate::runtime::{
+    drain::{DRAIN_DEADLINE_DEFAULT_S, Event, OnDeadline, Rejection},
+    restart::{ControlError, RestartControl},
 };
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, error, error_with_allow, json_response};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -123,7 +121,11 @@ pub(crate) fn respond(
     };
     let refused = match control.request(event) {
         Ok(()) => {
-            let status = if route == RestartRoute::Cancel { 200 } else { 202 };
+            let status = if route == RestartRoute::Cancel {
+                200
+            } else {
+                202
+            };
             return json_response(
                 status,
                 &json!({"request_id": id, "restart": control.view(Some(dir))}),

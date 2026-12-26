@@ -53,14 +53,15 @@ pub use gate_queue::{
     MAX_GATE_QUEUE_FILE_BYTES, MAX_GATE_QUEUE_RECENT_COMPLETED, MAX_TEAM_GATE_FILE_BYTES,
     read_gate_queue_summary, read_team_gate,
 };
+#[allow(unused_imports)]
+pub(crate) use hardware::hardware_ram_from_samples;
 pub use hardware::{
     HardwareCpuReport, HardwareDiskReport, HardwareProbeBackend, HardwareRamReport, HardwareReport,
     LocalHardwareProber,
 };
-#[allow(unused_imports)]
-pub(crate) use hardware::hardware_ram_from_samples;
 pub(crate) use helpers::{default_home_dir, system_time_to_rfc3339};
 pub(crate) use live_handler::{respond_fleet_peers, respond_live};
+pub(crate) use probes::find_on_path;
 pub use probes::{
     ALLOWED_PROVIDERS, DEFAULT_BONSAI_PORT, DEFAULT_LOCAL_LLM_PORT, DEFAULT_OLLAMA_PORT,
     DEFAULT_T3_CODE_PORT, LOCAL_SERVICE_PORTS, LocalProviderTester, LocalServiceProber,
@@ -70,18 +71,18 @@ pub use probes::{
 pub(crate) use provider_rag_handlers::{
     respond_provider_script, respond_provider_test, respond_rag_contents, respond_rag_probe,
 };
+pub(crate) use prs::cached_merged_prs;
 pub use prs::{
     GhCliPrRunner, LocalPrSnapshotBackend, MAX_PR_CACHE_BYTES, MergedPrItem, MergedPrsSnapshot,
     OpenPrItem, OpenPrsSnapshot, PR_CACHE_TTL, PrCommandRunner, PrSnapshotBackend, PrSnapshots,
 };
+pub(crate) use rag::scrub_rag_probe_field;
 pub use rag::{
     LocalRagBackend, MAX_RAG_CONTENT_FILES, MAX_RAG_QUERY_BYTES, MAX_RAG_TERMS,
     NativeSqliteRagProber, PythonSqliteRagProber, RAG_CACHE_TTL, RAG_PROBE_TOP_K, RagBackend,
     RagContentsReport, RagProbeHit, RagProbeReport, RagSqliteProbeRunner, RagSqliteStats,
     RawRagProbeHit, extract_rag_terms,
 };
-pub(crate) use probes::find_on_path;
-pub(crate) use rag::scrub_rag_probe_field;
 #[allow(unused_imports)]
 pub(crate) use rag_vectors::scan_vector_collections;
 pub(crate) use rag_vectors::vector_file_stats;

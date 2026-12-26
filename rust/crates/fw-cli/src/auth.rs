@@ -1,7 +1,7 @@
 //! Local-only owner administration. Passwords never enter argv or environment.
 #![forbid(unsafe_code)]
-use crate::{invalid_args, ok_out, CliOutput};
-use fw_daemon::auth_store;
+use crate::{CliOutput, invalid_args, ok_out};
+use fw_auth::auth_store;
 use std::{
     io::{self, BufRead, IsTerminal},
     path::PathBuf,
@@ -68,7 +68,7 @@ fn execute(args: &[String]) -> io::Result<String> {
             } else {
                 "disabled"
             }
-            .into())
+            .into());
         }
         [cmd] if cmd == "disable" => {
             auth_store::disable(&root)?;
@@ -117,9 +117,11 @@ mod tests {
             assert!(!message.contains("run fleet-watch"));
         }
         let reset = read_password(io::empty(), true, "reset-password").unwrap_err();
-        assert!(reset
-            .to_string()
-            .contains("| fleet-watch auth reset-password"));
+        assert!(
+            reset
+                .to_string()
+                .contains("| fleet-watch auth reset-password")
+        );
         assert!(!reset.to_string().contains("auth init"));
     }
 

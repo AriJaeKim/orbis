@@ -1,11 +1,11 @@
 //! Shared skills use the same daemon state and ordered roots as /v1/skills.
 use crate::{
-    http::MAX_BODY_BYTES,
     live_routes::workspace::{self, InstalledSkill},
     runtime, storage,
 };
 use fw_core::json::{Limits, parse_strict};
 use fw_core::skills_guard::{SkillGuardVerdict, SkillTrustTier, scan_skill};
+use fw_http_proto::MAX_BODY_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{

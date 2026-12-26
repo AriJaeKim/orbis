@@ -8,12 +8,10 @@
 
 pub mod color_tokens;
 
-use crate::{
-    http::{Response, SCHEMA_VERSION, error, json_response},
-    storage,
-};
+use crate::storage;
 use chrono::Utc;
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -135,7 +133,10 @@ impl UiThemePatch {
         self.reset != Some(true)
             && self.theme_preset.is_none()
             && self.interface_style.is_none()
-            && self.sidebar_rows.as_ref().is_none_or(SidebarRowPatch::is_empty)
+            && self
+                .sidebar_rows
+                .as_ref()
+                .is_none_or(SidebarRowPatch::is_empty)
     }
 }
 
@@ -255,8 +256,7 @@ impl UiThemeStore {
             Ok(false) => return Ok(UiThemeState::default()),
             Err(_) => return Err(UiThemeError::Unavailable),
         }
-        let bytes =
-            storage::read(&path, MAX_STORE_BYTES).map_err(|_| UiThemeError::Unavailable)?;
+        let bytes = storage::read(&path, MAX_STORE_BYTES).map_err(|_| UiThemeError::Unavailable)?;
         let value =
             parse_strict(&bytes, limits(MAX_STORE_BYTES)).map_err(|_| UiThemeError::Corrupt)?;
         if !value.is_object() {

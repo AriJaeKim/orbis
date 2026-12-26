@@ -2,11 +2,11 @@ use super::parse::{parse_lesson_array, parse_lesson_object};
 use super::snapshot::{lesson_store_path, sqlite_store_exists_in_dir};
 use super::validation::sanitize_single_line;
 use super::*;
-use crate::http::SCHEMA_VERSION;
 use crate::storage::{
     atomic, invalid, lock, read, regular_exists_no_follow, verify_parent_no_reparse,
 };
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::SCHEMA_VERSION;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::HashSet;

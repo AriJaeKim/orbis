@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use fw_core::storage::*;
 use std::{
     fs,
@@ -363,7 +363,10 @@ fn exit_259_is_dead_while_child_handle_is_held() {
         std::process::exit(259);
     }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "exit_259_is_dead_while_child_handle_is_held"])
+        .args([
+            "--exact",
+            "storage::exit_259_is_dead_while_child_handle_is_held",
+        ])
         .env(CHILD, "1")
         .spawn()
         .unwrap();

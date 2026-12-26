@@ -367,7 +367,7 @@ pub fn approve(
 /// compare the request `Origin` with [`Session::origin`] exactly.
 pub fn resolve(root: Option<&Path>, token: &str, now: u64) -> Option<Session> {
     let presented = digest(token);
-    let same = |stored: &Digest32| crate::http::ct_eq_32(stored, &presented);
+    let same = |stored: &Digest32| fw_auth::bearer::ct_eq_32(stored, &presented);
     {
         let all = memory();
         let live = all.get(&key(root)).and_then(|state| {

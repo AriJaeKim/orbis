@@ -75,6 +75,7 @@ def routing_source(daemon):
     source = daemon("http")
     for module in (
         "resource_lookup", "method_policy", "route_pipeline", "interaction_routes", "preflighted_dispatch",
+        "preflighted_data",
         "live_rag_routes", "prompt_routes", "web_delivery", "workspace_routes",
     ):
         if f"mod {module};" in source:

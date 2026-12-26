@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::ExternalRagError;
-use crate::{live_routes::RawRagProbeHit, modular_choices::ExternalRagAdapter};
+use crate::{ports::retrieval::RawRagProbeHit, rag_config::ExternalRagAdapter};
 use serde_json::Value;
 
 fn parse_hit_object(obj: &Value, default_source: &str) -> Option<RawRagProbeHit> {

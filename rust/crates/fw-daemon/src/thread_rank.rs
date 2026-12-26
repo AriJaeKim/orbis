@@ -1,5 +1,5 @@
 //! Pure Thread RAG scoring. No source text, identities, clock or I/O.
-use super::thread_rag::DEFAULT_SEARCH_LIMIT;
+use crate::ports::ranking::DEFAULT_SEARCH_LIMIT;
 use serde::{Deserialize, Serialize};
 
 /// BM25 tuning constants.

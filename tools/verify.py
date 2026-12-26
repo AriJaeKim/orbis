@@ -415,7 +415,7 @@ def main(argv=None):
     desktop = ROOT / "desktop"
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm") or "npm"
     commands = {
-        "rust": ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--workspace", "--locked"],
+        "rust": [*PYTHON, "tools/verify_rust.py"],
         "desktop_rust": ["cargo", "test", "--manifest-path", "desktop/src-tauri/Cargo.toml"],
         "desktop_frontend": [npm, "test"],
         "docs": [*PYTHON, "tools/check_docs_links.py"],

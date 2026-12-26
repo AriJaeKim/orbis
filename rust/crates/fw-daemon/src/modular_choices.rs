@@ -12,7 +12,7 @@
 
 mod api;
 mod prompts;
-mod rag;
+use crate::rag_config as rag;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -30,7 +30,7 @@ use fw_core::{
     secrets::looks_like_raw_secret,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
 /// Route path for reading and updating the selected RAG engine.
 pub const RAG_ENGINE_PATH: &str = "/v1/rag/engine";
@@ -45,7 +45,7 @@ pub const RAG_ENGINE_FILE_NAME: &str = "rag-engine.json";
 pub const LOOPS_CONFIG_FILE_NAME: &str = "loops-config.json";
 
 /// Current persisted schema version for `rag-engine.json` and `loops-config.json`.
-pub const MODULAR_CHOICES_SCHEMA_VERSION: u8 = 1;
+pub use crate::rag_config::MODULAR_CHOICES_SCHEMA_VERSION;
 /// Upper bound on `POST /v1/rag/engine` request bodies (4 KiB).
 pub const MAX_RAG_ENGINE_BODY_BYTES: usize = 4 * 1024;
 /// Upper bound on persisted `rag-engine.json` file size (16 KiB).
@@ -57,7 +57,7 @@ pub const MAX_LOOPS_TOGGLE_BODY_BYTES: usize = 56 * 1024;
 // Each catalog entry can have its own bounded prompt override.
 pub const MAX_LOOPS_CONFIG_FILE_BYTES: usize = 768 * 1024;
 /// Upper bound on validated external HTTP RAG endpoint URLs.
-pub const MAX_EXTERNAL_URL_LEN: usize = 512;
+pub use crate::rag_config::MAX_EXTERNAL_URL_LEN;
 /// Upper bound on loop cadence expressions (5-field cron or shorthand interval).
 pub const MAX_CADENCE_LEN: usize = 64;
 
@@ -475,197 +475,6 @@ impl LoopCatalogEntry {
     }
 }
 
-impl ResolvedLoopCatalog {
-    /// Make every entry report whether this daemon will really run it.
-    pub fn apply_scheduler(&mut self, scheduler: &crate::schedules::SchedulerStatus) {
-        let LoopCatalogGroups {
-            improvement,
-            autopilot,
-        } = &mut self.groups;
-        for entry in improvement
-            .iter_mut()
-            .chain(autopilot.iter_mut())
-            .chain(self.loops.iter_mut())
-        {
-            entry.apply_scheduler(scheduler);
-        }
-    }
-}
+pub use crate::rag_config::ModularChoicesError;
 
-/// Request payload accepted by `POST /v1/loops/toggle`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LoopToggleRequest {
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub compute: Option<Option<fw_core::policy_eval::compute::ComputeContext>>,
-    #[serde(default)]
-    pub actions_mode: Option<crate::schedules::ActionsMode>,
-    pub id: String,
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub cadence: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub provider: Option<Option<String>>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub category: Option<LoopCategory>,
-}
-
-const MAX_LOOP_NAME_BYTES: usize = 96;
-const MAX_LOOP_PROMPT_BYTES: usize = 8 * 1024;
-
-fn validate_loop_text(name: Option<&str>, prompt: Option<&str>) -> Result<(), ModularChoicesError> {
-    if name
-        .is_some_and(|s| s.trim().is_empty() || s.len() > MAX_LOOP_NAME_BYTES || s.contains('\0'))
-    {
-        return Err(ModularChoicesError::InvalidInput("invalid_loop_name"));
-    }
-    if prompt
-        .is_some_and(|s| s.trim().is_empty() || s.len() > MAX_LOOP_PROMPT_BYTES || s.contains('\0'))
-    {
-        return Err(ModularChoicesError::InvalidInput("invalid_loop_prompt"));
-    }
-    Ok(())
-}
-
-impl LoopToggleRequest {
-    /// Validate loop ID, non-empty update intent, and optional cadence/provider overrides.
-    pub fn validate(&self) -> Result<&'static LoopCatalogSpec, ModularChoicesError> {
-        let Some(spec) = find_catalog_loop(&self.id) else {
-            return Err(ModularChoicesError::InvalidInput("unknown_loop_id"));
-        };
-        validate_loop_text(self.name.as_deref(), self.prompt.as_deref())?;
-        if self.enabled.is_none() && self.compute.is_none()
-            && self.cadence.is_none()
-            && self.provider.is_none()
-            && self.name.is_none()
-            && self.prompt.is_none()
-            && self.actions_mode.is_none()
-            && self.category.is_none()
-        {
-            return Err(ModularChoicesError::InvalidInput("empty_loop_update"));
-        }
-        if let Some(Some(cadence)) = &self.cadence
-            && !cadence.is_empty()
-            && !validate_cadence(cadence)
-        {
-            return Err(ModularChoicesError::InvalidInput("invalid_cadence"));
-        }
-        if let Some(Some(provider)) = &self.provider
-            && !provider.is_empty()
-            && !validate_loop_provider(provider)
-        {
-            return Err(ModularChoicesError::InvalidInput("invalid_provider"));
-        }
-        Ok(spec)
-    }
-}
-
-/// Fail-closed errors from [`ModularChoicesStore`] validation or persistence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModularChoicesError {
-    /// Persisted store is corrupt, redirected, unreadable, or unwritable (HTTP 503).
-    StoreUnavailable,
-    /// Caller supplied an invalid field or unknown choice ID (HTTP 400).
-    InvalidInput(&'static str),
-}
-
-impl fmt::Display for ModularChoicesError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::StoreUnavailable => f.write_str("modular choices store unavailable"),
-            Self::InvalidInput(code) => f.write_str(code),
-        }
-    }
-}
-
-impl std::error::Error for ModularChoicesError {}
-
-pub(crate) fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEntry {
-    let ov = config.overrides.get(spec.id);
-    let opted_in = ov.and_then(|o| o.enabled) == Some(true);
-    let enabled = ov.and_then(|o| o.enabled).unwrap_or(spec.default_enabled);
-    let cadence = ov
-        .and_then(|o| o.cadence.as_deref())
-        .unwrap_or(spec.default_cadence);
-    let provider = ov
-        .and_then(|o| o.provider.as_deref())
-        .unwrap_or(spec.default_provider);
-    let has_override = ov.is_some_and(|o| {
-        !o.actions_mode.is_off()
-            || o.name.is_some()
-            || o.compute.is_some()
-            || o.prompt.is_some()
-            || o.category.is_some()
-            || o.enabled.is_some_and(|v| v != spec.default_enabled)
-            || o.cadence.as_deref().is_some_and(|v| v != spec.default_cadence)
-            || o.provider.as_deref().is_some_and(|v| v != spec.default_provider)
-    });
-    let updated_at_ms = ov.map_or(0, |o| o.updated_at_ms);
-
-    LoopCatalogEntry {
-        compute: ov.and_then(|o| o.compute),
-        id: spec.id.to_owned(),
-        actions_mode: ov.map(|o| o.actions_mode).unwrap_or_default(),
-        category: ov.and_then(|o| o.category).unwrap_or(spec.category),
-        name: ov
-            .and_then(|o| o.name.as_deref())
-            .unwrap_or(spec.name)
-            .to_owned(),
-        description: spec.description.to_owned(),
-        enabled,
-        default_enabled: spec.default_enabled,
-        opted_in,
-        effective_active: enabled && opted_in,
-        inactive_reason: match (enabled, opted_in) {
-            (true, true) => None,
-            (true, false) => Some("not_opted_in".to_owned()),
-            (false, _) => Some("disabled".to_owned()),
-        },
-        cadence: cadence.to_owned(),
-        default_cadence: spec.default_cadence.to_owned(),
-        provider: provider.to_owned(),
-        default_provider: spec.default_provider.to_owned(),
-        prompt: ov
-            .and_then(|o| o.prompt.as_deref())
-            .unwrap_or(spec.default_prompt)
-            .to_owned(),
-        default_prompt: spec.default_prompt,
-        default_name: spec.name,
-        default_category: spec.category,
-        has_override,
-        updated_at_ms,
-    }
-}
-
-fn resolve_catalog(
-    config: &LoopsConfig,
-    category_filter: Option<LoopCategory>,
-) -> ResolvedLoopCatalog {
-    let mut improvement = Vec::new();
-    let mut autopilot = Vec::new();
-    let mut loops = Vec::new();
-    for spec in LOOP_CATALOG {
-        let entry = resolve_entry(spec, config);
-        if category_filter.is_some_and(|cat| cat != entry.category) {
-            continue;
-        }
-        match entry.category {
-            LoopCategory::Improvement => improvement.push(entry.clone()),
-            LoopCategory::Autopilot => autopilot.push(entry.clone()),
-        }
-        loops.push(entry);
-    }
-    ResolvedLoopCatalog {
-        groups: LoopCatalogGroups {
-            improvement,
-            autopilot,
-        },
-        loops,
-        updated_at_ms: config.updated_at_ms,
-    }
-}
+include!("modular_choices/resolution.rs");

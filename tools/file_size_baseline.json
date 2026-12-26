@@ -456,40 +456,10 @@
       "lineage_id": "rust/crates/fw-core/src/standalone_cutover.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/ad_hoc.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1584,
-      "lineage_id": "rust/crates/fw-daemon/src/ad_hoc.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/auto_policy.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2067,
-      "lineage_id": "rust/crates/fw-daemon/src/auto_policy.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/colab_pacing.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 850,
       "lineage_id": "rust/crates/fw-daemon/src/colab_pacing.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/custom_scripts.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2412,
-      "lineage_id": "rust/crates/fw-daemon/src/custom_scripts.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/design_docs.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1047,
-      "lineage_id": "rust/crates/fw-daemon/src/design_docs.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/device_routes.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1330,
-      "lineage_id": "rust/crates/fw-daemon/src/device_routes.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/dispatch_eval.rs": {
@@ -498,22 +468,10 @@
       "lineage_id": "rust/crates/fw-daemon/src/dispatch_eval.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/export_import_routes.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2588,
-      "lineage_id": "rust/crates/fw-daemon/src/export_import_routes.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/feature_requests.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1793,
       "lineage_id": "rust/crates/fw-daemon/src/feature_requests.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/gemini.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1867,
-      "lineage_id": "rust/crates/fw-daemon/src/gemini.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/html_render_safety.rs": {
@@ -522,40 +480,10 @@
       "lineage_id": "rust/crates/fw-daemon/src/html_render_safety.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/local_llm.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1142,
-      "lineage_id": "rust/crates/fw-daemon/src/local_llm.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/memory_files.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 919,
-      "lineage_id": "rust/crates/fw-daemon/src/memory_files.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/meters.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 985,
-      "lineage_id": "rust/crates/fw-daemon/src/meters.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/pace.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 2260,
       "lineage_id": "rust/crates/fw-daemon/src/pace.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/phone_pwa.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2124,
-      "lineage_id": "rust/crates/fw-daemon/src/phone_pwa.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/rag_collections.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1623,
-      "lineage_id": "rust/crates/fw-daemon/src/rag_collections.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/rag_sqlite.rs": {
@@ -564,52 +492,10 @@
       "lineage_id": "rust/crates/fw-daemon/src/rag_sqlite.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/rag_vector_provider.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1211,
-      "lineage_id": "rust/crates/fw-daemon/src/rag_vector_provider.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/repo_updater.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2176,
-      "lineage_id": "rust/crates/fw-daemon/src/repo_updater.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/secrets_prompt.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1100,
-      "lineage_id": "rust/crates/fw-daemon/src/secrets_prompt.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/slot_refill_publisher.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 809,
       "lineage_id": "rust/crates/fw-daemon/src/slot_refill_publisher.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/standalone_cutover_route.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1492,
-      "lineage_id": "rust/crates/fw-daemon/src/standalone_cutover_route.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/t3_quota.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1029,
-      "lineage_id": "rust/crates/fw-daemon/src/t3_quota.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/thread_rag.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1738,
-      "lineage_id": "rust/crates/fw-daemon/src/thread_rag.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/token_economics.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1153,
-      "lineage_id": "rust/crates/fw-daemon/src/token_economics.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/tokens.rs": {
@@ -628,12 +514,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 1428,
       "lineage_id": "rust/crates/fw-daemon/src/webhook_triggers.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/workspace_routes.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1438,
-      "lineage_id": "rust/crates/fw-daemon/src/workspace_routes.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-hooks/src/core_compat/storage.rs": {
@@ -682,12 +562,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 1056,
       "lineage_id": "rust/crates/fw-mcp/src/sources.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-mcp/src/tools/delegate_tools.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1428,
-      "lineage_id": "rust/crates/fw-mcp/src/tools/delegate_tools.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-mcp/src/tools/rag_search.rs": {
@@ -756,37 +630,58 @@
     "desktop/src/components/timeline/timeline.css": "desktop/src/components/timeline/timeline.css",
     "desktop/src/prompterShell.ts": "desktop/src/prompterShell.ts",
     "desktop/src/threadsWorkspaceModel.ts": "desktop/src/threadsWorkspaceModel.ts",
+    "rust/crates/fw-daemon/src/ad_hoc.rs": "rust/crates/fw-daemon/src/ad_hoc.rs",
+    "rust/crates/fw-daemon/src/auto_policy.rs": "rust/crates/fw-daemon/src/auto_policy.rs",
     "rust/crates/fw-daemon/src/auto_router.rs": "rust/crates/fw-daemon/src/auto_router.rs",
     "rust/crates/fw-daemon/src/coach_lessons.rs": "rust/crates/fw-daemon/src/coach_lessons.rs",
     "rust/crates/fw-daemon/src/colab_keepwarm.rs": "rust/crates/fw-daemon/src/colab_keepwarm.rs",
     "rust/crates/fw-daemon/src/colab_routes.rs": "rust/crates/fw-daemon/src/colab_routes.rs",
     "rust/crates/fw-daemon/src/context_policy.rs": "rust/crates/fw-daemon/src/context_policy.rs",
+    "rust/crates/fw-daemon/src/custom_scripts.rs": "rust/crates/fw-daemon/src/custom_scripts.rs",
+    "rust/crates/fw-daemon/src/design_docs.rs": "rust/crates/fw-daemon/src/design_docs.rs",
+    "rust/crates/fw-daemon/src/device_routes.rs": "rust/crates/fw-daemon/src/device_routes.rs",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/dynamic_rag.rs": "rust/crates/fw-daemon/src/dynamic_rag.rs",
+    "rust/crates/fw-daemon/src/export_import_routes.rs": "rust/crates/fw-daemon/src/export_import_routes.rs",
+    "rust/crates/fw-daemon/src/gemini.rs": "rust/crates/fw-daemon/src/gemini.rs",
     "rust/crates/fw-daemon/src/harness_api.rs": "rust/crates/fw-daemon/src/harness_api.rs",
     "rust/crates/fw-daemon/src/harness_api/tests.rs": "rust/crates/fw-daemon/src/harness_api/tests.rs",
     "rust/crates/fw-daemon/src/hook_timers.rs": "rust/crates/fw-daemon/src/hook_timers.rs",
     "rust/crates/fw-daemon/src/http.rs": "rust/crates/fw-daemon/src/http.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
+    "rust/crates/fw-daemon/src/local_llm.rs": "rust/crates/fw-daemon/src/local_llm.rs",
+    "rust/crates/fw-daemon/src/memory_files.rs": "rust/crates/fw-daemon/src/memory_files.rs",
+    "rust/crates/fw-daemon/src/meters.rs": "rust/crates/fw-daemon/src/meters.rs",
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/modular_choices.rs": "rust/crates/fw-daemon/src/modular_choices.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
+    "rust/crates/fw-daemon/src/phone_pwa.rs": "rust/crates/fw-daemon/src/phone_pwa.rs",
     "rust/crates/fw-daemon/src/pr_watch.rs": "rust/crates/fw-daemon/src/pr_watch.rs",
     "rust/crates/fw-daemon/src/preview_routes.rs": "rust/crates/fw-daemon/src/preview_routes.rs",
     "rust/crates/fw-daemon/src/provider_eval.rs": "rust/crates/fw-daemon/src/provider_eval.rs",
     "rust/crates/fw-daemon/src/provider_ingest.rs": "rust/crates/fw-daemon/src/provider_ingest.rs",
+    "rust/crates/fw-daemon/src/rag_collections.rs": "rust/crates/fw-daemon/src/rag_collections.rs",
     "rust/crates/fw-daemon/src/rag_indexer.rs": "rust/crates/fw-daemon/src/rag_indexer.rs",
+    "rust/crates/fw-daemon/src/rag_vector_provider.rs": "rust/crates/fw-daemon/src/rag_vector_provider.rs",
+    "rust/crates/fw-daemon/src/repo_updater.rs": "rust/crates/fw-daemon/src/repo_updater.rs",
     "rust/crates/fw-daemon/src/runner.rs": "rust/crates/fw-daemon/src/runner.rs",
     "rust/crates/fw-daemon/src/runtime.rs": "rust/crates/fw-daemon/src/runtime.rs",
     "rust/crates/fw-daemon/src/schedules.rs": "rust/crates/fw-daemon/src/schedules.rs",
+    "rust/crates/fw-daemon/src/secrets_prompt.rs": "rust/crates/fw-daemon/src/secrets_prompt.rs",
     "rust/crates/fw-daemon/src/sse.rs": "rust/crates/fw-daemon/src/sse.rs",
+    "rust/crates/fw-daemon/src/standalone_cutover_route.rs": "rust/crates/fw-daemon/src/standalone_cutover_route.rs",
     "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
+    "rust/crates/fw-daemon/src/t3_quota.rs": "rust/crates/fw-daemon/src/t3_quota.rs",
+    "rust/crates/fw-daemon/src/thread_rag.rs": "rust/crates/fw-daemon/src/thread_rag.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
     "rust/crates/fw-daemon/src/toggles.rs": "rust/crates/fw-daemon/src/toggles.rs",
+    "rust/crates/fw-daemon/src/token_economics.rs": "rust/crates/fw-daemon/src/token_economics.rs",
     "rust/crates/fw-daemon/src/wake_router.rs": "rust/crates/fw-daemon/src/wake_router.rs",
     "rust/crates/fw-daemon/src/web_host_routes.rs": "rust/crates/fw-daemon/src/web_host_routes.rs",
+    "rust/crates/fw-daemon/src/workspace_routes.rs": "rust/crates/fw-daemon/src/workspace_routes.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
     "rust/crates/fw-mcp/src/tools/collab_tools.rs": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
+    "rust/crates/fw-mcp/src/tools/delegate_tools.rs": "rust/crates/fw-mcp/src/tools/delegate_tools.rs",
     "rust/crates/fw-mcp/src/tools/lesson_tools.rs": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",
     "rust/crates/fw-mcp/tests/lesson_tools_tests.rs": "rust/crates/fw-mcp/tests/lesson_tools_tests.rs",
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py",

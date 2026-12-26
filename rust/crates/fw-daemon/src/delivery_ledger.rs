@@ -24,6 +24,22 @@ mod tests;
 
 pub(crate) use actions::ActionError;
 pub(crate) use holds::{ANY_TARGET, active_holds, provider_name, report, settings_or_default};
+/// Bind the durable delivery adapter at construction, including in tests.
+impl crate::wake_router::WakeRouter {
+    pub(crate) fn open(
+        config: crate::wake_router::WakeConfig,
+        dir: &std::path::Path,
+    ) -> std::io::Result<Option<std::sync::Arc<Self>>> {
+        Self::open_with(
+            config,
+            dir,
+            crate::ports::delivery::DeliveryOps {
+                report,
+                active_holds,
+            },
+        )
+    }
+}
 pub(crate) use schema::maintain_store;
 
 pub(crate) const DATABASE: &str = "delivery-obligations.sqlite3";
@@ -95,7 +111,10 @@ fn obligation(row: &Row<'_>) -> rusqlite::Result<Obligation> {
 /// One row by id. `db` may be an open transaction.
 fn find(db: &Connection, id: &str) -> rusqlite::Result<Option<DeliveryRecord>> {
     let sql = format!("SELECT {COLUMNS} FROM delivery_obligations WHERE obligation_id=?1");
-    Ok(db.query_row(&sql, [id], obligation).optional()?.map(|row| row.record))
+    Ok(db
+        .query_row(&sql, [id], obligation)
+        .optional()?
+        .map(|row| row.record))
 }
 
 pub(crate) fn obligation_id(message_id: &str, target: &str, generation: u32) -> String {
@@ -121,11 +140,16 @@ impl Ledger {
 
     /// Open for reading. `None` means nothing was ever recorded.
     pub(crate) fn open_existing(dir: &Path) -> rusqlite::Result<Option<Self>> {
-        if schema::exists(dir)? { Self::open(dir).map(Some) } else { Ok(None) }
+        if schema::exists(dir)? {
+            Self::open(dir).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     fn write(&mut self) -> rusqlite::Result<Transaction<'_>> {
-        self.db.transaction_with_behavior(TransactionBehavior::Immediate)
+        self.db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
     }
 
     /// Latest generation for a queued message, created on first sight. A message
@@ -210,7 +234,10 @@ impl Ledger {
             .query_map([read_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut closed = 0;
-        for (id, _) in open.iter().filter(|(_, message)| !queued.contains(message.as_str())) {
+        for (id, _) in open
+            .iter()
+            .filter(|(_, message)| !queued.contains(message.as_str()))
+        {
             closed += tx.execute(
                 "UPDATE delivery_obligations SET state='cancelled', last_code=?2,
                     next_attempt_ms=NULL, updated_ms=?3, settled_ms=?3
@@ -246,7 +273,14 @@ impl Ledger {
         use DeliveryState::{DeadLetter, Delivered, RetryWait, Unconfirmed};
         // The claim added this attempt. A wait on the recipient gives it back.
         let spent = claimed.record.attempts.saturating_add(1);
-        let wait = |reason, delay| (RetryWait, Some(reason), claimed.record.attempts, Some(delay));
+        let wait = |reason, delay| {
+            (
+                RetryWait,
+                Some(reason),
+                claimed.record.attempts,
+                Some(delay),
+            )
+        };
         let retry = |reason| {
             if spent < MAX_DELIVERY_ATTEMPTS {
                 let delay =
@@ -261,8 +295,12 @@ impl Ledger {
         let (state, reason, attempts, delay) = match outcome {
             SendOutcome::Delivered { .. } => (Delivered, None, spent, None),
             SendOutcome::Offline => wait(DeliveryCode::Offline, OFFLINE_RECHECK_MS),
-            SendOutcome::WaitingForAnswer => wait(DeliveryCode::WaitingForAnswer, OFFLINE_RECHECK_MS),
-            SendOutcome::NotAuthorized | SendOutcome::Estopped => wait(DeliveryCode::NotAuthorized, OFFLINE_RECHECK_MS),
+            SendOutcome::WaitingForAnswer => {
+                wait(DeliveryCode::WaitingForAnswer, OFFLINE_RECHECK_MS)
+            }
+            SendOutcome::NotAuthorized | SendOutcome::Estopped => {
+                wait(DeliveryCode::NotAuthorized, OFFLINE_RECHECK_MS)
+            }
             SendOutcome::TargetGone { code } => wait(code, TARGET_RECHECK_MS),
             // The journal writes its receipt before it sends. No receipt, no send.
             SendOutcome::ReceiptMissing => wait(DeliveryCode::OwnerLost, 0),
@@ -302,7 +340,11 @@ impl Ledger {
         until_ms: i64,
         now_ms: i64,
     ) -> rusqlite::Result<()> {
-        let state = if reason == DeliveryCode::AuthHold { "pending" } else { "retry_wait" };
+        let state = if reason == DeliveryCode::AuthHold {
+            "pending"
+        } else {
+            "retry_wait"
+        };
         self.db.execute(
             "UPDATE delivery_obligations SET state=?2, last_code=?3, next_attempt_ms=?4, updated_ms=?5
              WHERE obligation_id=?1 AND state IN ('pending','retry_wait')",
@@ -330,7 +372,9 @@ impl Ledger {
     /// Replay generations recorded for each message, used to retain send receipts.
     pub(crate) fn replayed(&self) -> rusqlite::Result<Vec<(String, u32)>> {
         self.db
-            .prepare("SELECT message_id, generation FROM delivery_obligations WHERE generation > 0")?
+            .prepare(
+                "SELECT message_id, generation FROM delivery_obligations WHERE generation > 0",
+            )?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect()
     }
@@ -356,9 +400,10 @@ impl Ledger {
         let mut rows: Vec<DeliveryRecord> = self
             .db
             .prepare(&sql)?
-            .query_map(params![state.map(DeliveryState::as_str), target, before, page], |row| {
-                obligation(row).map(|row| row.record)
-            })?
+            .query_map(
+                params![state.map(DeliveryState::as_str), target, before, page],
+                |row| obligation(row).map(|row| row.record),
+            )?
             .collect::<Result<_, _>>()?;
         let more = rows.len() > limit;
         rows.truncate(limit);
@@ -367,10 +412,13 @@ impl Ledger {
     }
 
     pub(crate) fn counts(&self) -> rusqlite::Result<DeliveryCounts> {
-        let mut statement =
-            self.db.prepare("SELECT count(*) FROM delivery_obligations WHERE state=?1")?;
+        let mut statement = self
+            .db
+            .prepare("SELECT count(*) FROM delivery_obligations WHERE state=?1")?;
         let mut count = |state: DeliveryState| -> rusqlite::Result<Option<u64>> {
-            statement.query_row([state.as_str()], |row| row.get::<_, i64>(0)).map(|n| Some(n.unsigned_abs()))
+            statement
+                .query_row([state.as_str()], |row| row.get::<_, i64>(0))
+                .map(|n| Some(n.unsigned_abs()))
         };
         Ok(DeliveryCounts {
             pending: count(DeliveryState::Pending)?,

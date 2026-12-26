@@ -27,69 +27,7 @@ fn default_stage_timeout_ms() -> u64 {
     RAG_STAGE_TIMEOUT_MS
 }
 
-/// Retrieval engine selected by [`DynamicRagRouter`](super::DynamicRagRouter).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RagEngineKind {
-    /// Symbol / AST + Callers RAG (`symbols.sqlite3`).
-    SymbolAst,
-    /// Documentation + Thread Conversation RAG (`docs.sqlite3` + `thread_rag`).
-    DocThread,
-    /// Hybrid FTS5 + Embeddings / Thread RRF retrieval.
-    #[default]
-    Hybrid,
-    /// Federated Tailscale Peer RAG (preferred for thin/wearable devices when peer available).
-    Federated,
-    /// Local Markdown outlines from scoped native document snapshots.
-    TreeIndex,
-    /// Skip retrieval completely (zero extra tokens/latency).
-    None,
-}
-
-impl RagEngineKind {
-    /// All supported engine kinds in canonical order.
-    pub const ALL: [Self; 6] = [
-        Self::SymbolAst,
-        Self::DocThread,
-        Self::Hybrid,
-        Self::Federated,
-        Self::TreeIndex,
-        Self::None,
-    ];
-
-    /// Canonical lowercase snake_case wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SymbolAst => "symbol_ast",
-            Self::DocThread => "doc_thread",
-            Self::Hybrid => "hybrid",
-            Self::Federated => "federated",
-            Self::TreeIndex => "tree_index",
-            Self::None => "none",
-        }
-    }
-
-    /// Parse a canonical lowercase snake_case wire string.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "symbol_ast" => Some(Self::SymbolAst),
-            "doc_thread" => Some(Self::DocThread),
-            "hybrid" => Some(Self::Hybrid),
-            "federated" => Some(Self::Federated),
-            "tree_index" => Some(Self::TreeIndex),
-            "none" | "off" => Some(Self::None),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` when this engine performs retrieval.
-    #[must_use]
-    pub const fn is_active(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
+pub use crate::ports::retrieval::RagEngineKind;
 
 /// Device hardware profile governing local vs federated RAG and token budgets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
