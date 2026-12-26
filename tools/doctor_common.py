@@ -34,10 +34,11 @@ REDACTED = "[REDACTED]"
 # Errors and commands can contain foreign paths and doubled backslashes.
 # A drive can follow a file URL or an extended Windows path prefix. A slash
 # inside a URL, or a drive-like suffix of a longer word, isn't a path start.
-_AFTER_JSON_QUOTE = r"(?<=\\u002[27])"
+# Malformed responses and plain diagnostic text may still contain escapes.
+_AFTER_ESCAPED_BOUNDARY = r"(?:(?<=\\[tnrf])|(?<=\\u00(?:09|0[a-dA-D]|2[027]|[aA]0)))"
 _JSON_SLASH = r"\\u002[fF]"
-_DRIVE_START = rf"(?:(?<![\w.%~-])|{_AFTER_JSON_QUOTE}|(?<={_JSON_SLASH}))"
-_PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_JSON_QUOTE})"
+_DRIVE_START = rf"(?:(?<![\w.%~-])|{_AFTER_ESCAPED_BOUNDARY}|(?<={_JSON_SLASH}))"
+_PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_ESCAPED_BOUNDARY})"
 # A shell apostrophe closes and reopens a quote, even inside an option.
 _JSON_BACKSLASH = r"(?:\\\\|\\u005[cC])"
 _SHELL_BACKSLASH = rf"(?:{_JSON_BACKSLASH}|\\)"
@@ -60,7 +61,10 @@ _JSON_CODEPOINT = r"\\u[0-9a-fA-F]{4}"
 _JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR}|\\u002[27](?!\w|{_JSON_CODEPOINT})){_JSON_CODEPOINT}"
 # Escaped punctuation belongs to an unquoted name. In a quoted argument
 # the opening delimiter determines whether an escaped quote closes it.
-_UNQUOTED_ESCAPE = rf"""(?(double)(?!))(?(single)(?!))(?:{_JSON_INNER_DOUBLE}|{_SHELL_BACKSLASH}[^\w\s/\\'.-])"""
+_UNQUOTED_ESCAPE = (
+    rf"(?(double)(?!))(?(single)(?!))(?:{_JSON_INNER_DOUBLE}|{_SHELL_BACKSLASH}"
+    rf"(?:[^\w\s/\\'.-]|(?!{_JSON_SEPARATOR}|\\u002[27]){_JSON_CODEPOINT}))"
+)
 _ESCAPED_CHAR = rf"(?:{_JSON_ESCAPE}|{_POSIX_ESCAPE}|{_UNQUOTED_ESCAPE})"
 _NAME_LETTER = rf"(?:\w|{_JSON_ESCAPE})"
 _HOME_CHAR = rf"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{{}}]|(?<=\w)'(?={_NAME_LETTER})|{_SHELL_APOSTROPHE})"""
@@ -391,10 +395,8 @@ def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> A
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             key_str = str(k)
-            if _is_sensitive_key(key_str):
-                cleaned[key_str] = REDACTED
-            else:
-                cleaned[key_str] = redact_obj(v, homes=homes)
+            masked_key = redact_obj(key_str, homes=homes)
+            cleaned[masked_key] = REDACTED if _is_sensitive_key(key_str) else redact_obj(v, homes=homes)
         return cleaned
     if isinstance(obj, (list, tuple)):
         return [redact_obj(item, homes=homes) for item in obj]

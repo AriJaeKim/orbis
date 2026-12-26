@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from .doctor_common import (MAX_DAEMON_TIMEOUT_S, MAX_PROBE_BODY_BYTES, SUPPORTED_READY_SCHEMA_VERSIONS,
     PROBE_FAILURE_HTTP_STATUS, PROBE_FAILURE_READINESS_PAYLOAD, PROBE_FAILURE_CONNECTION,
-    PROBE_EXCERPT_CHARS, ConfigError, _STANDARD_HOME, redact_obj, redact_text)
+    PROBE_EXCERPT_CHARS, REDACTED, ConfigError, _STANDARD_HOME, redact_obj, redact_text)
 
 
 def validate_loopback_daemon_url(url: str) -> str:
@@ -63,6 +63,21 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect blocked", headers, fp)
 
 
+def _readiness_excerpt(body: bytes, homes: re.Pattern[str] | None) -> str:
+    """Mask decoded JSON fields before truncation, independently of validation."""
+    try:
+        payload = json.loads(body)
+        masked = redact_obj(payload, homes=homes)
+        text = json.dumps(masked, separators=(",", ":"), allow_nan=False)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # A failed or oversized response may contain plain text or partial JSON.
+        text = redact_obj(body.decode("utf-8", errors="replace").strip(), homes=homes)
+    except (ValueError, RecursionError):
+        # Do not expose raw data if nesting or numeric limits prevent safe rendering.
+        return REDACTED
+    return text[:PROBE_EXCERPT_CHARS]
+
+
 def check_daemon_probe(
     probe_url: str | None,
     timeout_s: float = MAX_DAEMON_TIMEOUT_S,
@@ -109,14 +124,11 @@ def check_daemon_probe(
 
     oversized = len(body_bytes) > MAX_PROBE_BODY_BYTES
     body_bytes = body_bytes[:MAX_PROBE_BODY_BYTES]
-    # A cut through a profile name can leave an unrecognizable private prefix.
-    # Redact the bounded text first, keeping the original bytes for validation.
-    body_text = redact_obj(body_bytes.decode("utf-8", errors="replace").strip(), homes=homes)
     result: dict[str, Any] = {
         "status": "fail",
         "url": ready_url,
         "http_status": http_status,
-        "body_excerpt": body_text[:PROBE_EXCERPT_CHARS],
+        "body_excerpt": _readiness_excerpt(body_bytes, homes),
     }
     if http_status != 200:
         result["failure_kind"] = PROBE_FAILURE_HTTP_STATUS

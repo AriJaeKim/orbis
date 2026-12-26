@@ -557,7 +557,7 @@ class RustLiveDoctorTests(unittest.TestCase):
                                 excerpt = json.loads(probe["body_excerpt"])
                                 self.assertEqual(excerpt["command"], prefix + "~" + suffix)
 
-    def test_readiness_preserves_escaped_windows_file_url_prefixes(self) -> None:
+    def test_readiness_masks_equivalent_windows_file_urls(self) -> None:
         with _ReadyServer() as server:
             for home, url, masked in (
                 (r"D:\Profiles\Alice Smith", "file:///D:/Profiles/Alice%20Smith/hook.py", "file:///~/hook.py"),
@@ -570,7 +570,74 @@ class RustLiveDoctorTests(unittest.TestCase):
                     with self.subTest(url=url, slash=slash):
                         probe = doctor.check_daemon_probe(server.url, homes=homes)
                         self.assertEqual(probe["status"], "pass")
-                        self.assertEqual(probe["body_excerpt"], payload.replace(url, masked).replace("/", slash))
+                        self.assertEqual(json.loads(probe["body_excerpt"]), json.loads(payload.replace(url, masked)))
+
+    def test_readiness_decodes_commands_before_masking(self) -> None:
+        home = "/Users/" + "Maria"
+        custom = "/srv/profiles/Lee"
+        cases = [
+            (home, home + r'\ \"MJ\"\ Lyon/bin/python --version', "~/bin/python --version"),
+            (home, "PATH=/usr/bin:" + home + r"\ \(Work\) python --version", "PATH=/usr/bin:~ python --version"),
+        ]
+        for gap in ("\t", "\n", "\r", " ", "\u00a0"):
+            cases.append((custom, f"python{gap}{custom}/hook.py", f"python{gap}~/hook.py"))
+        with _ReadyServer() as server:
+            for configured, command, masked in cases:
+                payload = {"schema_version": 1, "ready": True, "cmd": command}
+                body = json.dumps(payload, separators=(",", ":"))
+                escaped = body.replace(r"\\", r"\u005c").replace("(", r"\u0028").replace(")", r"\u0029")
+                for wire in (body, escaped, escaped.replace(" ", r"\u0020").replace("/", r"\/")):
+                    server.body = wire.encode()
+                    for local in (False, True):
+                        with self.subTest(wire=wire, local=local):
+                            args = ["--json", "--home", configured, "--probe-daemon", server.url]
+                            _, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                            self.assertEqual(err, "")
+                            probe = json.loads(out)["checks"]["daemon_probe"]
+                            self.assertEqual(probe["status"], "pass")
+                            self.assertEqual(json.loads(probe["body_excerpt"])["cmd"], command if local else masked)
+
+    def test_readiness_masks_nested_keys_values_and_secrets(self) -> None:
+        home = "/srv/profiles/Lee"
+        nested = [{home + "/config": [home + "/bin", "Bearer abcdefghij"], "access_token": "hidden"}]
+        payload = {"schema_version": 1, "ready": True, "nested": nested}
+        body = json.dumps(payload).replace("Lee", r"\u004cee").replace("token", r"t\u006fken")
+        with _ReadyServer(200, body.encode()) as server:
+            for local in (False, True):
+                homes = None if local else doctor.home_pattern(Path(home))
+                probe = doctor.check_daemon_probe(server.url, homes=homes)
+                self.assertEqual(probe["status"], "pass")
+                shown = home if local else "~"
+                expected = [{shown + "/config": [shown + "/bin", "Bearer " + doctor.REDACTED],
+                             "access_token": doctor.REDACTED}]
+                self.assertEqual(json.loads(probe["body_excerpt"])["nested"], expected)
+
+    def test_readiness_fallback_masks_raw_escaped_text(self) -> None:
+        home = "/srv/profiles/Lee"
+        standard = "/Users/" + "Maria"
+        cases = [(f"python{gap}{home}/hook.py", f"python{gap}~/hook.py")
+                 for gap in ("\t", r"\t", r"\n", r"\u0020")]
+        cases.append(("PATH=/usr/bin:" + standard + r"\u005c \u005c\u0028Work\u005c\u0029 python --version",
+                      "PATH=/usr/bin:~ python --version"))
+        with _ReadyServer() as server:
+            for text, masked in cases:
+                with self.subTest(text=text):
+                    server.body = (text + " Bearer abcdefghij").encode()
+                    probe = doctor.check_daemon_probe(server.url, homes=doctor.home_pattern(Path(home)))
+                    self.assertEqual(probe["reason"], "readiness_body_not_json")
+                    self.assertEqual(probe["body_excerpt"], masked + " Bearer " + doctor.REDACTED)
+
+    def test_unrenderable_excerpts_do_not_change_readiness_validation(self) -> None:
+        with _ReadyServer() as server:
+            for extra in (b"1e9999", b"NaN", b"[" * 2000 + b"]" * 2000):
+                with self.subTest(extra=extra[:10]):
+                    server.body = b'{"schema_version":1,"ready":true,"extra":' + extra + b"}"
+                    # JSON decoder nesting limits vary across Python versions.
+                    reason = doctor.validate_readiness_body(server.body)
+                    probe = doctor.check_daemon_probe(server.url)
+                    self.assertEqual(probe["reason"], reason)
+                    self.assertEqual(probe["status"], "pass" if reason is None else "fail")
+                    self.assertEqual(probe["body_excerpt"], doctor.REDACTED)
 
     def test_readiness_http_401_and_503_stay_http_status_failures(self) -> None:
         for code, body in (
