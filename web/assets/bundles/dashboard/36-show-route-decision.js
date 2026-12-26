@@ -20,7 +20,7 @@
           if (statusData && activeTid && activeTid === window.__fwActiveChatThreadId) window.chatContext?.update(promptId, statusData);
           if (statusData) {
             window.__fwLastOrchStatus = statusData;
-            if (typeof window.__fwMarkLiveHeartbeat === "function") window.__fwMarkLiveHeartbeat();
+            window.__fwLastOrchStatusAt = Date.now();
           }
           if (typeof window.__fwPollPendingSecrets === "function") {
             try { window.__fwPollPendingSecrets(); } catch (_) {}

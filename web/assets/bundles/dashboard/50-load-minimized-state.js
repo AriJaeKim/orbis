@@ -337,8 +337,8 @@
   } catch (_) {}
   const LIVE_SNAPSHOT_CACHE_KEY = "fw_live_snapshot_cache_v1";
   let liveData = null;
+  // Only a successful /v1/live read advances snapshot age or resets the failure count.
   let liveLastOkMs = 0;
-  let liveLastFetchOkMs = 0;
   let liveInFlight = false;
   let liveFetchErr = null;
   let liveUsingCachedSnapshot = false;
@@ -358,10 +358,6 @@
     return false;
   }
   window.__fwIsSlowConnection = isSlowNetworkConnection;
-  window.__fwMarkLiveHeartbeat = () => {
-    liveLastOkMs = Date.now();
-    liveConsecutiveErrors = 0;
-  };
   let liveCachedSavedAtMs = 0;
   let liveLiveSyncedOnce = false;
 

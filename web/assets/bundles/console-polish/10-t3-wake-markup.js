@@ -184,7 +184,7 @@
 
   async function refreshNativeT3(chat, force = false) {
     if (chat.removed) return;
-    if (chat.loading) { chat.repaint = true; return; }
+    if (chat.loading) { chat.repaint = true; return false; }
     chat.loading = true;
     try {
       const poll = { etag: force ? null : chat.etag };
@@ -208,6 +208,7 @@
         stream.textContent = "T3 conversation unavailable. Retrying…";
         reattachWorkingTurn(stream, chat.work);
       } else if (srcTagEl) srcTagEl.textContent = "T3 · Refresh failed";
+      return false;
     } finally {
       chat.loading = false;
       if (chat.repaint && currentT3() === chat) { chat.repaint = false; refreshNativeT3(chat, true); }
@@ -258,7 +259,11 @@
   const SUBAGENT_CLOCK_TICK_MS = 1000;
   const activeChatStream = () => (isDockedOrch && orchStream) ? orchStream : streamEl;
   const nativeDelegateRequests = new Map();
-  window.addEventListener?.("fw:active-thread-changed", () => nativeDelegateRequests.clear());
+  let nativeDelegateView = 0;
+  window.addEventListener?.("fw:active-thread-changed", () => {
+    nativeDelegateView++;
+    nativeDelegateRequests.clear();
+  });
   async function refreshNativeDelegateCard(taskId) {
     const tid = activeThreadId;
     if (!tid || currentT3() || String(tid).startsWith("t3:")) return false;
@@ -267,11 +272,18 @@
     nativeDelegateRequests.set(taskId, request);
     try {
       const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
-      const response = await fetch(V1_ROUTES.getDelegatesId.replace("{id}", encodeURIComponent(taskId)), { credentials: "same-origin", cache: "no-store" });
-      if (!response.ok) return false;
-      const delegate = (await response.json()).delegate;
-      if (nativeDelegateRequests.get(taskId) !== request || activeThreadId !== tid || currentT3()
-          || !delegate || delegate.parent_thread_id !== tid) return false;
+      const { response, delegate } = await readHistory(null, async signal => {
+        const response = await fetch(V1_ROUTES.getDelegatesId.replace("{id}", encodeURIComponent(taskId)),
+          { credentials: "same-origin", cache: "no-store", signal });
+        return { response, delegate: response.ok ? (await response.json()).delegate : null };
+      });
+      if (nativeDelegateRequests.get(taskId) !== request || activeThreadId !== tid || currentT3()) return false;
+      if (response.status === 404 || response.status === 410) {
+        window.fwThreadTranscript.removeSubagentCard(activeChatStream(), taskId);
+        return true;
+      }
+      if (!delegate || delegate.parent_thread_id !== tid ||
+          (delegate.id || delegate.task_id || delegate.delegate_id) !== taskId) return false;
       const stream = activeChatStream();
       const follow = stream.scrollTop + stream.clientHeight >= stream.scrollHeight;
       // Only running subthreads stay inline; finished ones live in the Subthreads tray alone.
@@ -311,28 +323,33 @@
   // stream client retries instead of moving its cursor past the gap.
   async function onStreamResync(delegatesRoute) {
     window.fwEstopBanner?.refresh?.({ preserveError: true }).catch?.(() => {});
-    const url = delegatesRoute + "?limit=100";
-    // A read that started before the gap was reported can be older than the gap.
-    fwPanelReadsInvalidate(url);
-    const { data } = await fwPanelRead(url);
-    const items = data?.delegates ?? data?.items ?? data;
-    if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object")) {
-      throw new Error("Invalid delegate list");
-    }
-    allDelegates = items;
-    window.__fwAllDelegates = items;
+    const url = delegatesRoute + "?limit=" + DELEGATE_LIST_LIMIT;
+    const items = await pollChatList("delegates", url, true, "resync");
+    if (!items) throw new Error("Delegate resync superseded");
     window.__fwRefreshOrchSubagentStrip?.();
     const chat = currentT3();
     if (chat) {
-      refreshNativeT3(chat, true);
+      const refreshed = await refreshNativeT3(chat, true);
+      if (refreshed === false && currentT3() === chat && !chat.removed) throw new Error("T3 refresh incomplete");
       return;
     }
-    const shown = new Set([...activeChatStream().querySelectorAll("[data-subagent-id]")]
-      .map(card => card.dataset.subagentId));
+    const tid = activeThreadId, view = nativeDelegateView;
+    if (!tid || String(tid).startsWith("t3:")) return;
+    const stream = activeChatStream();
+    const shown = new Set([...stream.querySelectorAll("[data-subagent-id]")].map(card => card.dataset.subagentId));
+    const ids = new Set();
     for (const delegate of items) {
       const id = delegate.id || delegate.task_id || delegate.delegate_id;
-      if (!id || delegate.parent_thread_id !== activeThreadId || !(shown.has(id) || isInlineSubagent(delegate))) continue;
-      refreshNativeDelegateCard(id).catch(() => {});
+      if (id && delegate.parent_thread_id === tid && (shown.has(id) || isInlineSubagent(delegate))) ids.add(id);
+    }
+    // The list is capped. Also reconcile inline cards that have fallen off its last page.
+    for (const card of stream.querySelectorAll(".fw-chat-subagent-card[data-subagent-id]")) {
+      if (card.dataset.subagentId) ids.add(card.dataset.subagentId);
+    }
+    const results = await Promise.allSettled([...ids].map(refreshNativeDelegateCard));
+    if (view !== nativeDelegateView || activeThreadId !== tid || currentT3()) return;
+    if (results.some(result => result.status === "rejected" || result.value === false)) {
+      throw new Error("Delegate card refresh incomplete");
     }
   }
   function onOpenRequests(payload) {
@@ -362,6 +379,11 @@
           window.__fwDelegateEventStream = window.fwDelegateEvents.connect({
             url: V1_ROUTES.getEventsStream,
             onChange: onDelegateEvents,
+            onGap: () => {
+              threadPolls.delete("delegates");
+              nativeDelegateRequests.clear();
+              fwPanelReadsInvalidate(V1_ROUTES.getDelegates + "?");
+            },
             onResync: () => onStreamResync(V1_ROUTES.getDelegates),
             onOpenRequests,
             onLocalReading,

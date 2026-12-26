@@ -28,8 +28,15 @@
           }; const text = message || hints[code] || code || (status ? "fw-daemon returned no error details" : "no response from fw-daemon");
           const tail = (code && text.indexOf(code) < 0 ? [code] : []).concat(status ? ["HTTP " + status] : []); return tail.length ? text + " [" + tail.join(", ") + "]" : text;
         };
+        window.__fwInvalidateColabStatus = () => {
+          window.__fwColabStatusGen = (window.__fwColabStatusGen || 0) + 1;
+          window.__fwColabStatusPromise = null;
+          window.__fwColabStatusFetching = false;
+        };
         // A superseded poll (newer fetch or failed guard()) never commits; each fetch aborts after __fwColabFetchTimeoutMs.
         window.__fwRefreshColabStatus = function(force, guard) {
+          // A GET issued during a PATCH can return the pre-save settings even after confirmation.
+          if (window.__fwColabSettingsSaving) return Promise.resolve(null);
           if (window.__fwColabStatusPromise && !force) return window.__fwColabStatusPromise; const fresh = window.__fwColabStatusAt && (Date.now() - window.__fwColabStatusAt) < 15000;
           if (!force && fresh) return Promise.resolve(window.__fwColabRuntime); window.__fwColabStatusFetching = true;
           const gen = window.__fwColabStatusGen = (window.__fwColabStatusGen || 0) + 1; const stale = () => gen !== window.__fwColabStatusGen || (typeof guard === "function" && !guard());
@@ -46,7 +53,11 @@
             })
             .catch(() => { if (!stale()) colabPatch({ status_error: "Colab status unavailable: could not reach /v1/colab/status" }); return null; })
             .finally(() => {
-              if (abortTimer != null) window.clearTimeout(abortTimer); window.__fwColabStatusFetching = false; if (window.__fwColabStatusPromise === p) window.__fwColabStatusPromise = null;
+              if (abortTimer != null) window.clearTimeout(abortTimer);
+              if (window.__fwColabStatusPromise === p) {
+                window.__fwColabStatusFetching = false;
+                window.__fwColabStatusPromise = null;
+              }
             });
           window.__fwColabStatusPromise = p; return p;
         }; window.__fwStopColabWatch = function() {
@@ -226,11 +237,20 @@
           }
           await window.__fwRefreshColabStatus(true); return true;
         };
-        const saveColabSettings = patch => request("/v1/colab/settings", patch, "PATCH");
+        const saveColabSettings = async patch => {
+          window.__fwColabSettingsSaving = true;
+          window.__fwInvalidateColabStatus();
+          try {
+            return await request("/v1/colab/settings", patch, "PATCH");
+          } finally {
+            window.__fwColabSettingsSaving = false;
+          }
+        };
         window.__fwBindColabControls = function(root) {
           if (!root) return; root.querySelectorAll("[data-colab-always-active]").forEach((cb) => {
             cb.addEventListener("click", (e) => e.stopPropagation()); cb.addEventListener("change", async (e) => {
               e.stopPropagation(); const nextVal = Boolean(cb.checked), prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
+              if (window.__fwColabSettingsSaving) { cb.checked = prevVal; return; }
               cb.disabled = true; window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
               const { res, data } = await saveColabSettings({ always_active: nextVal });
               const body = data || {};
@@ -252,10 +272,15 @@
           }); root.querySelectorAll("[data-colab-limit]").forEach(sel => {
             sel.addEventListener("change", async e => {
               e.stopPropagation();
+              if (window.__fwColabSettingsSaving) {
+                sel.value = String(window.__fwColabRuntime?.fleet?.max_concurrent_runtimes ?? "");
+                return;
+              }
               sel.disabled = true;
               const {res, data} = await saveColabSettings({
                 max_concurrent_runtimes: Number(sel.value)
               });
+              sel.disabled = false;
               if (res?.ok) colabPatch(data);
               else colabPatch({action_error: "Could not save the runtime limit"});
             });

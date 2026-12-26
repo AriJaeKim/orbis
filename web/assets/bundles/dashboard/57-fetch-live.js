@@ -226,7 +226,7 @@
     const epoch = globalThis.fwOssOnboarding?.generation ?? 0;
     if (liveInFlight && liveInFlight.epoch === epoch && !force) return;
     if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()
-        && isSlowNetworkConnection() && Date.now() - liveLastFetchOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS) return;
+        && isSlowNetworkConnection() && Date.now() - liveLastOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS) return;
     const request = { epoch };
     liveInFlight = request;
     const reqEpoch = window.__fwLivePollEpoch;
@@ -242,11 +242,10 @@
         return;
       }
       liveLastDurationMs = Date.now() - fetchStartedAt;
-      liveLastFetchOkMs = Date.now();
+      liveLastOkMs = Date.now();
       liveConsecutiveErrors = 0;
       window.__fwTailscaleOffline = false;
       if (isPollResponseStale(reqEpoch, !!force)) {
-        liveLastOkMs = Date.now();
         liveFetchErr = null;
         liveUsingCachedSnapshot = false;
         liveLiveSyncedOnce = true;
@@ -261,7 +260,6 @@
       liveUsingCachedSnapshot = false;
       liveLiveSyncedOnce = true;
       liveCachedSavedAtMs = 0;
-      liveLastOkMs = Date.now();
       liveFetchErr = null;
       saveLiveSnapshotCache(data);
       try {

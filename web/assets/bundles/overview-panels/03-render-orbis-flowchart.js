@@ -36,11 +36,17 @@
         const next = buildGraph(data || {});
         const pulses = diffGraphs(graph, next);
         const entering = !graph;
+        // Ignore clock-only changes, but retain the latest generation for the next graph diff.
+        next.signature = JSON.stringify([next.stages, next.edges.map(edge => edge.key), next.mergedCount,
+          next.completed, Boolean(win.__fwOrchPromptActive), win.__fwOrchSubagents?.runningCount,
+          pulses.forward.size, pulses.shipped]);
+        const unchanged = graph?.signature === next.signature;
         graph = data ? next : undefined;
         if (!data) {
           grid.replaceChildren();
           return;
         }
+        if (unchanged) return;
         renderGraph(pulses);
         if (entering) playEntrance();
         if (drawer.open) {

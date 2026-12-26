@@ -367,10 +367,11 @@
     });
   }
 
-  // Join overlapping reads of the same list. Only a successful mutation invalidates them.
+  // A gap replaces the poll token. Ordinary polls join the new canonical read.
   async function pollChatList(key, url, force, reason, fallbacks, childrenUrl) {
+    const resync = key === "delegates" && reason === "resync";
     const current = threadPolls.get(key);
-    if (current) {
+    if (current && !resync) {
       if (force) current.force = true;
       // Coalesce wake events behind a stale socket, without chaining retries.
       if (reason === "reconnect" && !current.followUp) current.queued = true;
@@ -379,6 +380,7 @@
     const poll = { force, epoch: window.__fwLivePollEpoch, followUp: reason === "followUp", queued: false };
     threadPolls.set(key, poll);
     try {
+      if (resync) fwPanelReadsInvalidate(url);
       const fallbackUrls = fallbacks !== undefined ? fallbacks : (key === "active" ? buildThreadsListRequest(false).fallbacks : null);
       const summaryChildrenUrl = key === "active"
         ? (childrenUrl !== undefined ? childrenUrl : buildThreadsListRequest(false).childrenUrl)
@@ -410,6 +412,10 @@
         delegatesLoadedOnce = true;
         window.__fwRefreshSidebarWorkers?.();
         window.__fwRefreshSubsConsole?.();
+        if (resync) {
+          threadErrors.delete(key);
+          return items;
+        }
         if (!mainConsoleDefaultApplied) return;
       } else if (key === "archived") {
         archivedThreads = items;
@@ -437,7 +443,8 @@
           loadThread(MAIN_CONSOLE_ID, null, null, { silent: true });
         }
       }
-    } catch (_) {
+    } catch (error) {
+      if (resync) throw error;
       if (threadPolls.get(key) === poll) {
         threadErrors.add(key);
         if (!searchInput?.value.trim()) renderThreadList(allThreads, false);
