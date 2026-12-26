@@ -537,6 +537,26 @@ class RustLiveDoctorTests(unittest.TestCase):
                 expected = command if local else 'python "--home=~/hook.py"'
                 self.assertEqual(json.loads(probe["body_excerpt"])["command"], expected)
 
+    def test_readiness_masks_profile_hyphens_and_escaped_forward_slashes(self) -> None:
+        root = "/Users"
+        with _ReadyServer() as server:
+            for name in ("Maria (Équipe - Lyon)", "Maria d’Ávila (Équipe)"):
+                home = f"{root}/{name}"
+                for prefix, suffix in (('python "--home=', '/hook.py"'), ('PATH="bin;', '/bin;tools"')):
+                    command = prefix + home + suffix
+                    payload = {"schema_version": 1, "ready": True, "command": command}
+                    for slash in ("/", r"\/", r"\u002f"):
+                        server.body = json.dumps(payload).replace("/", slash).encode()
+                        for configured in (home, root + "/Maria"):
+                            with self.subTest(command=command, slash=slash, configured=configured):
+                                args = ["--json", "--home", configured, "--probe-daemon", server.url]
+                                _, out, err = _run_cli(args)
+                                self.assertEqual(err, "")
+                                probe = json.loads(out)["checks"]["daemon_probe"]
+                                self.assertEqual(probe["status"], "pass")
+                                excerpt = json.loads(probe["body_excerpt"])
+                                self.assertEqual(excerpt["command"], prefix + "~" + suffix)
+
     def test_readiness_http_401_and_503_stay_http_status_failures(self) -> None:
         for code, body in (
             (401, b'{"schema_version":1,"error":{"code":"unauthorized"}}'),

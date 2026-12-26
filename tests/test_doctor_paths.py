@@ -316,6 +316,47 @@ class DoctorPathTests(unittest.TestCase):
                         known = doctor.home_pattern(root / first)
                         self.assertEqual(doctor.redact_obj(text, homes=known), f"{prefix}~{suffix}")
 
+    def test_profile_hyphens_do_not_start_command_flags(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for name in ("Maria (Équipe - Lyon)", "Maria - Lyon", "Maria (Équipe -Lyon)", "Maria -Lyon",
+                         "Maria (Équipe -Lyon Centre)", "Maria -Lyon Centre", "Maria (Team -A Lyon)",
+                         "Maria (Office --east Équipe)"):
+                for start, end in (('python "--home=', '/hook.py"'), ('PATH="bin;', '/bin;tools"'),
+                                   ('PATH="/opt:', '/bin:/tools"')):
+                    command = f"{start}{root / name}{end}"
+                    expected = f"{start}~{end}"
+                    for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected))):
+                        with self.subTest(text=text):
+                            self.assertEqual(doctor.redact_obj(text), masked)
+                            self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
+            for flag in (" -m scripts/run.py", " --verbose", " --output=report.json", " -X utf8", " -vv"):
+                home = root / "Maria"
+                command = f'python "{home}{flag}"'
+                with self.subTest(flag=flag):
+                    self.assertEqual(doctor.redact_obj(command, homes=shorter), f'python "~{flag}"')
+
+    def test_json_forward_slashes_in_standard_and_configured_homes(self) -> None:
+        for root in ("/Users", "/home", "/mnt/c/Users", "/srv/profiles"):
+            home = PurePosixPath(root) / "Maria d’Ávila (Équipe)"
+            exact = doctor.home_pattern(home)
+            shorter = doctor.home_pattern(home.parent / "Maria")
+            for slash in (r"\/", r"\u002f", r"\u002F"):
+                for prefix in ("", 'python "--home=', "file://", "file://localhost"):
+                    suffix = '/hook.py"' if prefix.startswith("python") else "/hook.py"
+                    text = json.dumps(prefix + str(home) + suffix).replace("/", slash)
+                    masked = "/~" if prefix.endswith("localhost") else "~"
+                    expected = json.dumps(prefix + masked + suffix).replace("/", slash)
+                    with self.subTest(text=text):
+                        self.assertEqual(doctor.redact_obj(text, homes=exact), expected)
+                        if root != "/srv/profiles":
+                            self.assertEqual(doctor.redact_obj(text), expected)
+                            self.assertEqual(doctor.redact_obj(text, homes=shorter), expected)
+                url = json.dumps(f"https://example.org/?next={home}/public").replace("/", slash)
+                self.assertEqual(doctor.redact_obj(url, homes=exact), url)
+        mixed = r'"file:\/\u002flocalhost\u002Fhome\/example/bin"'
+        self.assertEqual(doctor.redact_obj(mixed), r'"file:\/\u002flocalhost\u002F~/bin"')
+
     def test_json_encoded_shell_apostrophes(self) -> None:
         for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PurePosixPath("/srv/profiles")):
             for name in ("O'Brien", "Mary d'Ávila"):

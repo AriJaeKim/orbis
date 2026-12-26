@@ -37,12 +37,19 @@ REDACTED = "[REDACTED]"
 _AFTER_JSON_QUOTE = r"(?<=\\u002[27])"
 _DRIVE_START = rf"(?:(?<![\w.%~-])|{_AFTER_JSON_QUOTE})"
 _PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_JSON_QUOTE})"
-_POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))"
 # A shell apostrophe closes and reopens a quote, even inside an option.
 _APOSTROPHE = r"(?:'|\\u0027)"
 _SHELL_APOSTROPHE = rf"""{_APOSTROPHE}(?:\\?"{_APOSTROPHE}\\?"|\\{{1,2}}{_APOSTROPHE}){_APOSTROPHE}"""
 _POSIX_ESCAPE = rf"\\{{1,2}}(?:{_APOSTROPHE}| )"
-_JSON_SEPARATOR = r"\\u00(?:2[fF]|5[cC])"
+_JSON_SLASH = r"\\u002[fF]"
+_JSON_SEPARATOR = rf"(?:{_JSON_SLASH}|\\u005[cC])"
+_FORWARD_SLASH = rf"(?:\\?/|{_JSON_SLASH})"
+# Keep the exact spelling of a local file URL, including mixed JSON escapes.
+_FILE_AUTHORITY = (
+    rf"(?P<file>{_PATH_START}(?i:file:){_FORWARD_SLASH}{{2}}(?P<localhost>(?i:localhost))?)"
+    rf"(?=(?P<separator>{_FORWARD_SLASH}))"
+)
+_POSIX_START = rf"(?(file)|{_PATH_START})"
 # A closing quote and an encoded path separator belong to the surrounding text.
 _JSON_CODEPOINT = r"\\u[0-9a-fA-F]{4}"
 _JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR}|\\u002[27](?!\w|{_JSON_CODEPOINT})){_JSON_CODEPOINT}"
@@ -52,16 +59,17 @@ _HOME_CHAR = rf"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{{}}]|(?<=\w)'(?={_NAME_LETTER})|
 _RAW_WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:\\users\\)"
 _WINDOWS_SEPARATOR = rf"(?:{_JSON_SEPARATOR}|[/\\]+)"
 _WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:{_WINDOWS_SEPARATOR}users{_WINDOWS_SEPARATOR})"
-_USERS_ROOT = rf"{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/)"
-_POSIX_ROOT = rf"(?:{_USERS_ROOT}|{_POSIX_START}/home/)"
+_USERS_ROOT = rf"(?i:(?:mnt{_FORWARD_SLASH}[a-z]{_FORWARD_SLASH})?users)"
+_POSIX_ROOT = rf"{_POSIX_START}{_FORWARD_SLASH}(?:{_USERS_ROOT}|home){_FORWARD_SLASH}"
 # Outside quotes, a single ampersand separates parameters only in the
 # query. A shell operator after the path or fragment starts a new command.
 _URL_CHAR = r"""(?:[^\s"'<>|;&?#]|(?<=\w)'(?=\w))"""
+_WEB_SCHEME = rf"(?i:https?):{_FORWARD_SLASH}{{2}}"
 _URL = (
     rf"(?P<scheme>{_PATH_START}(?:"
-    r'(?<=")(?i:https?://)[^\s"]*(?=")'
-    r"|(?<=')(?i:https?://)(?:[^\s']|(?<=\w)'(?=\w))*(?=')"
-    rf"|(?i:https?://){_URL_CHAR}*"
+    rf'(?<="){_WEB_SCHEME}[^\s"]*(?=")'
+    rf"|(?<='){_WEB_SCHEME}(?:[^\s']|(?<=\w)'(?=\w))*(?=')"
+    rf"|{_WEB_SCHEME}{_URL_CHAR}*"
     rf"(?:\?(?:{_URL_CHAR}|\?|&(?!&|(?:[a-zA-Z]:)?[/\\]))*)?"
     rf"(?:#(?:{_URL_CHAR}|[?#])*)?"
     r"|[a-zA-Z][a-zA-Z0-9+.-]+://))"
@@ -84,23 +92,29 @@ def _home_component(body: str) -> str:
 # Stop before a diagnostic without treating profile labels like "(Work)"
 # as errors. A JSON excerpt can escape the closing quote.
 _ERRNO_NAMES = "|".join(sorted(errno.errorcode.values()))
+# A token like "-m" can take a separate argument. Inside a profile label
+# such as "(Team -A Lyon)" it remains part of the directory name.
+_FLAG = (
+    r"""(?<!\s)\s+--?\w[\w.-]*(?=$|=|\\?['"]|\\u002[27])"""
+    rf"""|(?<!\s)\s+(?:-\w|--\w[\w.-]*)(?=\s)(?!(?:[^/\\()\r\n";:]|{_JSON_ESCAPE})*\))"""
+)
 _ERROR_SUFFIX = (
     rf"(?<!\s) +(?:missing|not found|permission denied|unavailable|\((?:{_ERRNO_NAMES}|(?:WinError|Errno) \d+)\))"
-    r"""(?=$|\\?["']|\\u002[27]|[.,:;!?=<>|*]|\s*&&|\s-|\s+[\[(])"""
+    rf"""(?=$|\\?["']|\\u002[27]|[.,:;!?=<>|*]|\s*&&|{_FLAG}|\s+[\[(])"""
 )
 _TEXT_SUFFIX = (
     r"(?<!\s) +(?:(?:failed|can't|cannot|could not|unable to)"
     r"""(?=\s|$|\\?["']|\\u002[27]|[.,:;!?])|(?:reading +)?(?:\.[\w.-]*|scripts?)[/\\])"""
 )
-_COMMAND_BREAK = r"&&|\s-|&(?=[a-zA-Z]:[/\\])"
+_COMMAND_BREAK = rf"&&|{_FLAG}|&(?=[a-zA-Z]:[/\\])"
 _QUOTED_OPTION = rf"""(?:(?<=['"])|{_AFTER_JSON_QUOTE})(?P<option>[\w.-]+=)"""
 _DIAGNOSTIC_START = r"(?i:(?<=cannot open )|(?<=failed to open )|(?<=error: )|(?<=missing: ))"
 
 # In quoted arguments, path lists, standalone paths and diagnostics the
 # directory boundaries determine the entire name, regardless of spelling.
 _SEGMENT_START = (
-    rf"""(?(option)|(?:(?<=(?P<quote>['"]))|{_AFTER_JSON_QUOTE}|(?<=[;:])"""
-    rf"|(?P<bare>^|{_DIAGNOSTIC_START})))"
+    rf"""(?(option)|(?(file)|(?:(?<=(?P<quote>['"]))|{_AFTER_JSON_QUOTE}|(?<=[;:])"""
+    rf"|(?P<bare>^|{_DIAGNOSTIC_START}))))"
 )
 _CLOSING_QUOTE = rf"""(?(quote)(?P=quote)|['"])(?!{_NAME_LETTER})"""
 _SEGMENT_STOP = rf"{_CLOSING_QUOTE}|{_COMMAND_BREAK}|{_ERROR_SUFFIX}|{_TEXT_SUFFIX}"
@@ -120,11 +134,11 @@ def _compile_homes(priority: str = "", fallback: str = "") -> re.Pattern[str]:
     # Exact configured homes win. At ambiguous boundaries try the complete
     # standard directory before falling back to a shorter configured prefix.
     choices = "|".join(filter(None, (priority, _FULL_HOME, fallback, _UNQUOTED_HOME)))
-    return re.compile(rf"{_URL}|(?:{_QUOTED_OPTION})?(?:{choices})")
+    return re.compile(rf"(?:{_QUOTED_OPTION})?(?:{_FILE_AUTHORITY})?(?:{_URL}|{choices})")
 
 
 _STANDARD_HOME = _compile_homes()
-_USER_ROUTE = re.compile(r"path:/users/[\w.-]+")
+_USER_ROUTE = re.compile(rf"path:{_FORWARD_SLASH}users{_FORWARD_SLASH}[\w.-]+")
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "authorization",
@@ -209,9 +223,9 @@ def _home_literal(home: PurePath, path: str) -> str:
     parts = []
     for char in path:
         raw = re.escape(char)
-        if char == "/" and (windows or not home.anchor):
-            raw = r"[/\\]{1,2}"
-        elif not windows and not char.isalnum() and char != "/":
+        if char == "/":
+            raw = r"[/\\]{1,2}" if windows or not home.anchor else r"\\?/"
+        elif not windows and not char.isalnum():
             # JSON doubles shell escapes and also escapes quotes and backslashes.
             raw = (r"\\{0,3}" if char in {'"', "\\"} else r"\\{0,2}") + raw
         if char == "'":
@@ -271,20 +285,20 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
         raw_windows = rf"|{start}(?i:{raw})(?={_JSON_ESCAPE})"
     priority = (
         rf"{configured}(?!{_SHELL_APOSTROPHE}|{escape})"
-        rf"""(?=$|[/\\":;=|<>?#*]|'(?!{_NAME_LETTER})|&&|\s+-|(?i:%2f|%5c)"""
+        rf"""(?=$|[/\\":;=|<>?#*]|'(?!{_NAME_LETTER})|&&|{_FLAG}|(?i:%2f|%5c)"""
         rf"|{_ERROR_SUFFIX}|{_TEXT_SUFFIX})"
     )
     return _compile_homes(priority, rf"{configured}(?=[\s,&)\]}}]){raw_windows}")
 
 
 def _home_replacement(match: re.Match[str]) -> str:
-    # Keep the separator after the authority in file://localhost/~/...
-    authority = "file://localhost"
-    start = match.start()
-    if match.string[max(0, start - len(authority)):start].lower() == authority:
-        return "/~"
     groups = match.groupdict()
-    return groups.get("scheme") or (groups.get("option") or "") + "~"
+    if groups.get("scheme"):
+        return match.group()
+    prefix = (groups.get("option") or "") + (groups.get("file") or "")
+    if groups.get("localhost"):
+        prefix += groups["separator"]
+    return prefix + "~"
 
 
 def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> Any:
