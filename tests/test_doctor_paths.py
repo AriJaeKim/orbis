@@ -367,6 +367,40 @@ class DoctorPathTests(unittest.TestCase):
                                 self.assertEqual(doctor.redact_obj(text), masked)
                                 self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
 
+    def test_quoted_options_preserve_only_the_outer_quotes(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for quote, nickname in (('"', "'MJ'"), ("'", '"MJ"')):
+                home = root / f"Maria {nickname} Lyon"
+                partial = doctor.home_pattern(root / f"Maria {nickname[:-1]}")
+                for option in ("--config " + quote, "--home=" + quote, "--install-dir  " + quote, quote + "--home="):
+                    prefix = f"python hook.py {option}"
+                    suffix = f"/settings.json{quote} --verbose"
+                    command = f"{prefix}{home}{suffix}"
+                    expected = f"{prefix}~{suffix}"
+                    encoded = json.dumps(command).replace(r'\"', r"\u0022").replace("'", r"\u0027")
+                    masked_json = json.dumps(expected).replace(r'\"', r"\u0022").replace("'", r"\u0027")
+                    for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected)),
+                                         (encoded, masked_json)):
+                        with self.subTest(text=text):
+                            self.assertEqual(doctor.redact_obj(text), masked)
+                            self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
+                            self.assertEqual(doctor.redact_obj(text, homes=partial), masked)
+
+    def test_url_arguments_after_path_assignments_keep_the_command(self) -> None:
+        for root, prefix in ((PurePosixPath("/Users"), "PATH=/usr/bin:"),
+                             (PurePosixPath("/home"), "PATH="), (PureWindowsPath("C:/Users"), "PATH=bin;")):
+            home = root / "Maria"
+            known = doctor.home_pattern(home)
+            for args in ("python -m pip install https://example.org/pkg.whl",
+                         "tool --index http://example.org:8080/simple", "tool --label first:second"):
+                command = f"{prefix}{home} {args}"
+                expected = f"{prefix}~ {args}"
+                for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected))):
+                    with self.subTest(text=text):
+                        self.assertEqual(doctor.redact_obj(text), masked)
+                        self.assertEqual(doctor.redact_obj(text, homes=known), masked)
+
     def test_unquoted_path_assignment_keeps_the_following_command(self) -> None:
         for root, path in ((PurePosixPath("/Users"), "/usr/bin:"), (PurePosixPath("/home"), "bin:"),
                            (PureWindowsPath("C:/Users"), "bin;")):

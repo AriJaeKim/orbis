@@ -111,9 +111,11 @@ _COMMAND_BREAK = rf"&&|{_FLAG}|&(?=[a-zA-Z]:[/\\])"
 # Capture the context before trying either the configured or standard home.
 # In an unquoted PATH assignment, require a list delimiter beyond any drive.
 _OPTION_SPACE = r"(?:[ \t]|\\t|\\u00(?:09|20))"
+_VALUE_START = rf"(?:(?<=[=;:])|(?<![\w.-])--?[\w.-]+{_OPTION_SPACE}+)"
+# Both "--home=..." and --home "..." must close with their own quote.
 _OPTION_OR_LIST = (
-    rf"""(?P<option>(?:(?<=['"])|{_AFTER_JSON_QUOTE})[\w.-]+="""
-    rf"""|(?:(?<=[=;:])|(?<![\w.-])--?[\w.-]+{_OPTION_SPACE}+)(?:\\?['"]|\\u002[27])"""
+    rf'''(?P<option>(?P<double>(?:(?<=")|(?<=\\u0022))[\w.-]+=|{_VALUE_START}(?:\\?"|\\u0022))'''
+    rf"""|(?P<single>(?:(?<=')|(?<=\\u0027))[\w.-]+=|{_VALUE_START}(?:\\?'|\\u0027))"""
     r"""|(?<![\w.-])(?i:PATH=)(?=[^'"=\r\n]*(?:;|(?<!=[a-zA-Z]):))|(?<=[;:]))"""
 )
 # The final unquoted entry before a command is a shell argument. Keep any
@@ -122,7 +124,8 @@ _PATH_ASSIGNMENT = (
     r"""(?P<assignment>(?<![\w.-])(?i:PATH=))(?!\\?['"]|\\u002[27])"""
     r"""(?P<entries>[^\s'"=]*(?:;|(?<![;:=][a-zA-Z]):))?"""
 )
-_PATH_COMMAND = rf"""(?={_OPTION_SPACE}+[^\s-])(?![^'"\\=\r\n]*[:;]\S)"""
+# Only the assignment token contains PATH delimiters. Later arguments can be URLs.
+_PATH_COMMAND = rf"(?={_OPTION_SPACE}+[^\s-])"
 _DIAGNOSTIC_START = r"(?i:(?<=cannot open )|(?<=failed to open )|(?<=error: )|(?<=missing: ))"
 
 # In quoted arguments, path lists, standalone paths and diagnostics the
@@ -131,10 +134,12 @@ _SEGMENT_START = (
     rf"""(?(option)|(?(file)|(?:(?<=(?P<quote>['"]))|{_AFTER_JSON_QUOTE}"""
     rf"|(?P<bare>^|{_DIAGNOSTIC_START}))))"
 )
-_CLOSING_QUOTE = rf"""(?(quote)(?P=quote)|['"])(?!{_NAME_LETTER})"""
+_OPTION_END = r"""(?(double)"|(?(single)'|['"]))"""
+_CLOSING_QUOTE = rf"""(?(quote)(?P=quote)|{_OPTION_END})(?!{_NAME_LETTER})"""
+_ESCAPED_INNER_QUOTE = r"""(?(double)\\u0027|(?(single)\\(?:u0022|")|(?!)))"""
 _SEGMENT_STOP = rf"{_CLOSING_QUOTE}|{_COMMAND_BREAK}|{_ERROR_SUFFIX}|{_TEXT_SUFFIX}"
 _SEGMENT_CHAR = (
-    rf"{_SHELL_APOSTROPHE}|(?!{_SHELL_APOSTROPHE}|{_SEGMENT_STOP})"
+    rf"{_SHELL_APOSTROPHE}|(?!{_JSON_ESCAPE}){_ESCAPED_INNER_QUOTE}|(?!{_SHELL_APOSTROPHE}|{_SEGMENT_STOP})"
     rf"(?(bare)(?!\s&\s+[a-z.]))[^/\\\r\n:<>|?*;=]"
 )
 _FULL_HOME = (
@@ -302,8 +307,8 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
         raw = re.escape(path.replace("/", "\\"))
         raw_windows = rf"|{start}(?i:{raw})(?={_JSON_ESCAPE})"
     priority = (
-        rf"{configured}(?!{_SHELL_APOSTROPHE}|{escape})"
-        rf"""(?=$|[/\\":;=|<>?#*]|'(?!{_NAME_LETTER})|&&|{_FLAG}|(?i:%2f|%5c)"""
+        rf"{configured}(?!{_SHELL_APOSTROPHE}|{_ESCAPED_INNER_QUOTE}|{escape})"
+        rf"(?=$|[/\\:;=|<>?#*]|{_OPTION_END}(?!{_NAME_LETTER})|&&|{_FLAG}|(?i:%2f|%5c)"
         rf"|{_ERROR_SUFFIX}|{_TEXT_SUFFIX})"
     )
     return _compile_homes(priority, rf"{configured}(?=[\s,&)\]}}]){raw_windows}")
