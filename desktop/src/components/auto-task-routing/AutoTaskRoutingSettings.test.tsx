@@ -32,6 +32,23 @@ function fixture() {
 }
 
 describe("Auto-Mode Task Routing", () => {
+  it.each([0, 2])("keeps the draft without writing when saved rule %i changes elsewhere", async (index) => {
+    const client = fixture();
+    render(<AutoTaskRoutingSettings client={client} />);
+    const light = within(await screen.findByRole("group", { name: "Light" }));
+    const keywords = light.getByLabelText<HTMLTextAreaElement>(/Keywords/);
+    fireEvent.change(keywords, { target: { value: "draft" } });
+    const current = await fixture().load();
+    const rules = current.toggles.auto_routing_rules;
+    rules[index] = index === 0 ? { ...rules[0], task_match: "changed" } : { ...rules[2], enabled: false };
+    client.load.mockResolvedValue(current);
+    fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/changed/i);
+    expect(keywords.value).toBe("draft");
+    expect(keywords.matches(":disabled")).toBe(false);
+    expect(client.save).not.toHaveBeenCalled();
+  });
+
   it("saves editable tier settings, adds a custom rule, and removes it after reloading", async () => {
     const client = fixture();
     const { unmount } = render(<AutoTaskRoutingSettings client={client} />);

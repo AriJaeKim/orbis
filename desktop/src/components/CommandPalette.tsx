@@ -38,6 +38,7 @@ export function filterCommandActions(
 export function useCommandPaletteShortcut(toggle: () => void) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const { ctrlKey, metaKey, altKey, key } = event;
       // Printable keys follow the browser's normal input path. Escape is handled by the dialog.
       if (!ctrlKey && !metaKey && !altKey &&
@@ -89,6 +90,14 @@ export function CommandPalette({
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented) return;
+    if (e.key === "Tab") {
+      // The combobox is the only tab stop. Options use aria-activedescendant.
+      e.preventDefault();
+      inputRef.current?.focus();
+      return;
+    }
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();

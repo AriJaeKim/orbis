@@ -32,6 +32,10 @@ import "./approvalInbox.css";
 
 /// Per-request cancel progress. A failed cancel leaves the request open.
 export type CancelState = "working" | "failed" | "cancelled";
+function cancelLocked(state: CancelState | undefined) {
+  return state === "working" || state === "cancelled";
+}
+
 const CANCEL_LABELS: Record<CancelState | "idle", string> = {
   idle: "Cancel request",
   working: "Cancelling…",
@@ -142,13 +146,15 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
                 : rawExplicitState;
             const resolvedState: ItemDecisionState | undefined = explicitState;
             const busy = pendingIds.has(item.id);
+            const cancel = cancelStates?.get(item.id);
+            const actionLocked = busy || cancelLocked(cancel);
             const isStaleSameRevision =
               resolvedState?.status === "stale" &&
               isValidRevision(resolvedState.revision) &&
               hasValidRevision &&
               resolvedState.revision === item.revision;
             const locked =
-              !canDecide || !hasValidRevision || busy || resolvedState?.status === "confirmed" || isStaleSameRevision;
+              !canDecide || !hasValidRevision || actionLocked || resolvedState?.status === "confirmed" || isStaleSameRevision;
             return (
               <li
                 key={item.id}
@@ -218,29 +224,26 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
                         aria-busy={busy}
                         aria-label={`${DECISION_LABELS[decision]}: ${item.title}`}
                         onClick={() => {
-                          if (!hasValidRevision) return;
+                          if (locked) return;
                           onDecide(item.id, decision, item.revision);
                         }}
                       >
                         {busy ? "Working…" : DECISION_LABELS[decision]}
                       </button>
                     ))}
-                    {onCancel && (() => {
-                      const cancel = cancelStates?.get(item.id);
-                      return (
-                        <button
-                          type="button"
-                          className="ai-action"
-                          data-action="cancel"
-                          disabled={busy || cancel === "working" || cancel === "cancelled"}
-                          aria-busy={cancel === "working"}
-                          aria-label={`${CANCEL_LABELS.idle}: ${item.title}`}
-                          onClick={() => onCancel(item.id)}
-                        >
-                          {CANCEL_LABELS[cancel ?? "idle"]}
-                        </button>
-                      );
-                    })()}
+                    {onCancel && (
+                      <button
+                        type="button"
+                        className="ai-action"
+                        data-action="cancel"
+                        disabled={actionLocked}
+                        aria-busy={cancel === "working"}
+                        aria-label={`${CANCEL_LABELS.idle}: ${item.title}`}
+                        onClick={() => onCancel(item.id)}
+                      >
+                        {CANCEL_LABELS[cancel ?? "idle"]}
+                      </button>
+                    )}
                   </div>
                 )}
               </li>
@@ -277,15 +280,7 @@ export function ApprovalInboxPanel({
   const items = useMemo(() => normalizeApprovalRequests(requests), [requests]);
   const [filter, setFilter] = useState<ApprovalFilter>("all");
   const [cancelStates, setCancelStates] = useState<ReadonlyMap<string, CancelState>>(new Map());
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
-  const handleCancel = useCallback((id: string) => {
-    const handler = onCancelRef.current;
-    if (!handler) return;
-    const mark = (state: CancelState) => setCancelStates((prev) => new Map(prev).set(id, state));
-    mark("working");
-    handler(id).then(() => mark("cancelled"), () => mark("failed"));
-  }, []);
+  const cancelStatesRef = useRef(cancelStates);
 
   const onDecisionRef = useRef(onDecision);
   onDecisionRef.current = onDecision;
@@ -345,9 +340,26 @@ export function ApprovalInboxPanel({
     activeControllerRef.current.setActiveItemIds(activeIds);
   }, [items, externalController]);
 
+  const handleCancel = useCallback(async (id: string) => {
+    if (!onCancel || cancelLocked(cancelStatesRef.current.get(id))) return;
+    if (activeControllerRef.current.getSnapshot().pendingIds.has(id)) return;
+    // Lock synchronously, before the host callback or another click can submit a decision.
+    const mark = (state: CancelState) => {
+      cancelStatesRef.current = new Map(cancelStatesRef.current).set(id, state);
+      setCancelStates(cancelStatesRef.current);
+    };
+    mark("working");
+    try {
+      await onCancel(id);
+      mark("cancelled");
+    } catch {
+      mark("failed");
+    }
+  }, [onCancel]);
+
   const handleDecide = useCallback((id: string, decision: ApprovalDecision, revision?: string) => {
     if (!onDecisionRef.current && !externalControllerRef.current) return;
-    if (!isValidRevision(revision)) return;
+    if (!isValidRevision(revision) || cancelLocked(cancelStatesRef.current.get(id))) return;
     void activeControllerRef.current.submit(id, decision, revision);
   }, []);
 

@@ -85,7 +85,7 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!dirty || saving) return;
+    if (!saved || !dirty || saving) return;
     setSaving(true);
     setError("");
     setNotice("");
@@ -94,8 +94,13 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
         ...rule, label: rule.label.trim(),
         match_keywords: keywords.split("\n").map((keyword) => keyword.trim()).filter(Boolean),
       }));
-      const pro = saved!.toggles.auto_routing_rules.filter(isProRule);
-      const settings = await client.save([...rules, ...pro]);
+      // PATCH replaces the whole list, including Pro rules hidden from this editor.
+      const current = (await client.load()).toggles.auto_routing_rules;
+      if (JSON.stringify(current) !== JSON.stringify(saved.toggles.auto_routing_rules)) {
+        setError("Routing rules changed elsewhere. Copy your draft and reload the latest rules before saving.");
+        return;
+      }
+      const settings = await client.save([...rules, ...current.filter(isProRule)]);
       setSaved(settings);
       setDraft(toDraft(settings));
       setNotice("Routing rules saved.");
