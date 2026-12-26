@@ -15,7 +15,7 @@ pub(crate) fn overlay(
     if !status.is_object() {
         return;
     }
-    status["pace_models"] = json!(crate::toggles::pace_models(state));
+    status["pace_models"] = json!(crate::toggles::pace_models(state, providers));
     status.as_object_mut().unwrap().remove("maximize_usage");
     let Some(settings) = state.maximize_usage.as_ref().filter(|s| s.enabled) else {
         return;

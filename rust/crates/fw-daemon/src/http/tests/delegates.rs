@@ -130,6 +130,27 @@ fn auto_delegate_live_guards_prevent_creation() {
 }
 
 #[test]
+fn dispatch_eval_local_pin_requires_the_exact_live_text_endpoint() {
+    use crate::auto_router::AutoRoutePolicy;
+    let (_root, mut svc, _) = session_harness();
+    svc.loopback_executor = Some(crate::web_host_routes::tests::text_executor(true, true, true));
+    let policy = AutoRoutePolicy {
+        task: Some(crate::dispatch_eval::DispatchEvalRequest::inferred("", &[])),
+        ..Default::default()
+    };
+    let mut rule = crate::auto_task_routing::default_rules().remove(0);
+    rule.model = "bonsai-2.5-27b".into();
+    let status = json!({});
+    let select = |providers: &Value| dispatch_evaluate::preferred_loopback(
+        &svc, &Snapshot { status: &status, providers }, &policy, &rule,
+        Some(40.), at(NOW), false, |_| true,
+    ).map(|(name, _, model)| (name, model));
+    assert_eq!(select(&json!({})), Some(("bonsai", rule.model.clone())));
+    assert_eq!(select(&json!({"bonsai":{"enabled":false}})), None);
+    assert_eq!(select(&json!({"bonsai":{"models":["other"]}})), None);
+}
+
+#[test]
 fn preferred_auto_delegates_try_mesh_then_text_endpoints_then_cloud() {
     let (root, mut svc, stub) = session_harness();
     let store = ToggleStore::new(&root);

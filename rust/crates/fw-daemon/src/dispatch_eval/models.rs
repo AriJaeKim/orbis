@@ -1,7 +1,16 @@
 use super::*;
+use crate::ports::models::{CATALOG, Model, TERRA_MODEL};
+use std::cmp::Reverse;
 
-pub(crate) const ASTRA_MODEL: &str = "gpt-6.3-astra";
-pub(crate) const TERRA_MODEL: &str = "gpt-6.1-terra";
+impl ModelTier {
+    pub(crate) fn default_effort(self) -> EffortLevel {
+        match self {
+            Self::Lightweight => EffortLevel::Low,
+            Self::MidWeight => EffortLevel::Medium,
+            Self::Flagship => EffortLevel::High,
+        }
+    }
+}
 
 pub(crate) fn select_tier(
     task_kind: TaskKind,
@@ -19,127 +28,315 @@ pub(crate) fn select_tier(
     }
 }
 
-/// Maps `(provider, tier)` to its approved `(model, effort)` pair.
-/// Never returns any model in [`FORBIDDEN_MODELS`].
+/// Registry configurations contain ID strings. Discovery rows can also describe
+/// tier and effort support. An empty registry list is the schema default.
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    model: Model<'a>,
+    efforts: Option<&'a [Value]>,
+}
+
+fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
+    let id = row.as_str().or_else(|| row["id"].as_str())?;
+    if row.get("enabled").is_some_and(|v| v != true)
+        || !crate::model_registry::valid_id(id)
+        || crate::model_catalog_routes::is_denied_model(id)
+        || id.eq_ignore_ascii_case("auto")
+        || id.eq_ignore_ascii_case("unknown")
+    {
+        return None;
+    }
+    let model = if let Some(known) = CATALOG.iter().find(|m| m.id.eq_ignore_ascii_case(id)) {
+        // A model ID alone cannot authorize another transport or change a known tier.
+        if known.provider != provider {
+            return None;
+        }
+        *known
+    } else {
+        use ModelTier::*;
+        let tiers: &'static [_] = match row.get("tier").filter(|v| !v.is_null()) {
+            None if !provider.has_weekly_quota() => &[Lightweight],
+            None => &[MidWeight],
+            Some(t) if t == "light" || t == "lightweight" => &[Lightweight],
+            Some(t) if t == "standard" || t == "midweight" => &[MidWeight],
+            Some(t) if t == "complex" || t == "flagship" => &[Flagship],
+            _ => return None,
+        };
+        if !provider.has_weekly_quota() && tiers != [Lightweight] {
+            return None;
+        }
+        Model {
+            provider,
+            id,
+            tiers,
+            preferred: false,
+            legacy_pin: None,
+        }
+    };
+    let efforts = match row.get("supported_effort_levels") {
+        Some(v) => Some(v.as_array()?.as_slice()).filter(|list| !list.is_empty()),
+        None => None,
+    };
+    Some(Candidate { model, efforts })
+}
+
+fn candidates(provider: ProviderKind, providers: &Value) -> impl Iterator<Item = Candidate<'_>> {
+    let rows = provider_entry(providers, provider).and_then(|p| p.get("models"));
+    let defaults = rows.is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
+    CATALOG
+        .iter()
+        .filter(move |m| defaults && m.provider == provider && !FORBIDDEN_MODELS.contains(&m.id))
+        .map(|&model| Candidate {
+            model,
+            efforts: None,
+        })
+        .chain(
+            rows.and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(move |row| configured(provider, row)),
+        )
+}
+
+pub(crate) fn tier_models(
+    tier: ModelTier,
+    providers: &Value,
+) -> impl Iterator<Item = (ProviderKind, &str)> {
+    ProviderKind::ALL
+        .into_iter()
+        .filter(move |&provider| !provider_is_disabled(providers, provider))
+        .flat_map(move |provider| candidates(provider, providers))
+        .map(|c| c.model)
+        .filter(move |m| m.tiers.contains(&tier) || m.legacy_pin == Some(tier))
+        .map(|m| (m.provider, m.id))
+}
+
+/// Lower keys win. Hard gates (including tier, isolation and effort ceilings)
+/// precede preferences. The utilization bucket is in basis points, as in quota admission.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Rank {
+    tier_fit: (bool, bool),
+    capability_fit: Reverse<u32>,
+    ml_secondary: bool,
+    burn: Reverse<u8>,
+    headroom: (bool, u32, u32, u32),
+    effort_support: u8,
+}
+
+pub(super) struct RankedChoice<'a> {
+    pub provider: ProviderKind,
+    pub model: &'a str,
+    pub effort: EffortLevel,
+    pub rank: Rank,
+}
+
+impl<'a> RankedChoice<'a> {
+    pub fn key(&self) -> (Rank, &'a str, &'static str) {
+        (self.rank, self.model, self.provider.as_str())
+    }
+}
+
+pub(super) struct Selector<'a> {
+    pub task: TaskKind,
+    pub tier: ModelTier,
+    pub pin: Option<(ProviderKind, &'a str)>,
+    pub effort: EffortLevel,
+    pub policy: Option<&'a crate::auto_router::AutoRoutePolicy>,
+    pub ml: bool,
+    pub status: &'a Value,
+    pub providers: &'a Value,
+}
+
+impl<'a> Selector<'a> {
+    /// Provider gates and quota are shared by all siblings. Reducing with the
+    /// same key used across providers preserves one fallback per transport.
+    pub fn best(
+        &self,
+        provider: ProviderKind,
+        reading: Option<&MeterReading>,
+    ) -> Option<RankedChoice<'a>> {
+        let name = provider.as_str();
+        let effort = self.effort;
+        let pin = self
+            .pin
+            .filter(|(kind, _)| *kind == provider)
+            .map(|(_, id)| id);
+        let target = match (self.ml, provider, self.task, self.tier) {
+            (false, ProviderKind::Codex, TaskKind::Research, ModelTier::MidWeight) => {
+                Some(ASTRA_MODEL)
+            }
+            (false, ProviderKind::Codex, TaskKind::Fix, ModelTier::MidWeight) => Some(TERRA_MODEL),
+            _ => None,
+        };
+        let ml_default = self
+            .ml
+            .then_some(name)
+            .and_then(crate::runner::targets::ml_model);
+        let provider_burn = self.status["provider_burn_modes"][name] == true
+            || crate::web_host_routes::provider_is_burn_mode(self.status, self.providers, provider);
+        let bps = |pct: f64| (pct.clamp(0.0, 100.0) * 100.0).round() as u32;
+        let pre_reset =
+            reading.is_some_and(|r| pre_reset_burn_active(self.status, provider, r) == Some(true));
+        let (session, week) = match reading {
+            Some(MeterReading::Known {
+                session, weekly, ..
+            }) => {
+                let week = weekly.map_or(10_000, |w| bps(w.pct));
+                (session.map_or(week, |w| bps(w.pct)), week)
+            }
+            _ => (10_000, 10_000),
+        };
+        let headroom = (
+            provider.has_weekly_quota(),
+            session.max(week),
+            session,
+            week,
+        );
+        candidates(provider, self.providers)
+            .filter_map(|candidate| {
+                let model = candidate.model;
+                let id = model.id;
+                if pin.is_some_and(|p| p != id)
+                    || self.ml && !crate::runner::targets::ml_target(name, id)
+                    || self
+                        .policy
+                        .is_some_and(|p| !p.is_candidate_capable(name, id))
+                {
+                    return None;
+                }
+                if !model.tiers.contains(&self.tier)
+                    && pin.is_none()
+                    && target != Some(id)
+                    && ml_default != Some(id)
+                {
+                    return None;
+                }
+                let effort_support = match candidate.efforts {
+                    Some(levels) if levels.iter().any(|e| e == effort.as_str()) => 0,
+                    Some(levels)
+                        if !provider.has_weekly_quota() && levels.iter().any(|e| e == "auto") =>
+                    {
+                        0
+                    }
+                    Some(_) => return None,
+                    None if model.preferred || target == Some(id) => 1,
+                    None => 2,
+                };
+                let capability = self
+                    .policy
+                    .and_then(|p| p.capability_score(name, id))
+                    .unwrap_or(crate::provider_eval::BASELINE_OUTCOME_SCORE);
+                let rank = Rank {
+                    tier_fit: (
+                        self.pin.is_some() && pin.is_none(),
+                        target.is_some_and(|preferred| preferred != id),
+                    ),
+                    capability_fit: Reverse(bps(capability * 100.0)),
+                    ml_secondary: ml_default.is_some_and(|preferred| preferred != id),
+                    burn: Reverse(self.burn(id, pre_reset, provider_burn)),
+                    headroom,
+                    effort_support,
+                };
+                Some(RankedChoice {
+                    provider,
+                    model: id,
+                    effort,
+                    rank,
+                })
+            })
+            .min_by_key(RankedChoice::key)
+    }
+
+    fn burn(&self, id: &str, pre_reset: bool, inherited: bool) -> u8 {
+        let modes = &self.status["model_burn_modes"];
+        let explicit = modes
+            .get(id)
+            .or_else(|| {
+                modes
+                    .as_object()?
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(id))
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, v)| v)
+            })
+            .and_then(Value::as_bool);
+        if explicit == Some(true) {
+            2
+        } else {
+            u8::from(pre_reset || explicit.unwrap_or(inherited))
+        }
+    }
+}
+
+/// The explicit-provider schedule path has no live snapshot at default resolution.
 pub(crate) fn model_for(
     provider: ProviderKind,
     tier: ModelTier,
 ) -> Option<(&'static str, EffortLevel)> {
-    let selected = match (tier, provider) {
-        (ModelTier::Flagship, ProviderKind::Claude) => Some(("claude-opus-5-5", EffortLevel::High)),
-        (ModelTier::Flagship, ProviderKind::Codex) => Some((ASTRA_MODEL, EffortLevel::High)),
-        (ModelTier::Flagship, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::High))
-        }
-        (ModelTier::Flagship, ProviderKind::Bonsai | ProviderKind::Qwen4) => None,
-
-        (ModelTier::MidWeight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::Medium))
-        }
-        (ModelTier::MidWeight, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::Medium)),
-        (ModelTier::MidWeight, ProviderKind::Claude) => {
-            Some(("claude-sonnet-5-5", EffortLevel::Medium))
-        }
-        (ModelTier::MidWeight, ProviderKind::Bonsai | ProviderKind::Qwen4) => None,
-
-        (ModelTier::Lightweight, ProviderKind::Qwen4) => Some((
-            crate::native_harness::DEFAULT_QWEN4_LOCAL_MODEL,
-            EffortLevel::Low,
-        )),
-        (ModelTier::Lightweight, ProviderKind::Bonsai) => {
-            Some(("bonsai-2.5-27b", EffortLevel::Low))
-        }
-        (ModelTier::Lightweight, ProviderKind::Antigravity) => {
-            Some(("gemini-helium", EffortLevel::Low))
-        }
-        (ModelTier::Lightweight, ProviderKind::Codex) => Some(("gpt-6-luna", EffortLevel::Low)),
-        (ModelTier::Lightweight, ProviderKind::Claude) => {
-            Some(("claude-haiku-5-5", EffortLevel::Low))
-        }
-    };
-    debug_assert!(
-        selected.is_none_or(|(m, _)| !FORBIDDEN_MODELS.contains(&m)),
-        "forbidden model selected"
-    );
-    selected
-}
-
-pub(super) fn tier_tiebreak_rank(tier: ModelTier, provider: ProviderKind) -> usize {
-    use ProviderKind::*;
-    let order = match tier {
-        ModelTier::Flagship => [Claude, Codex, Antigravity, Qwen4, Bonsai],
-        ModelTier::MidWeight => [Antigravity, Codex, Claude, Qwen4, Bonsai],
-        ModelTier::Lightweight => [Qwen4, Bonsai, Antigravity, Codex, Claude],
-    };
-    order
-        .iter()
-        .position(|&kind| kind == provider)
-        .expect("complete provider order")
-}
-
-pub(super) fn worker_model(
-    provider: ProviderKind,
-    tier: ModelTier,
-    req: &DispatchEvalRequest,
-    rule: Option<&crate::auto_task_routing::AutoRoutingRule>,
-    ml_isolation: bool,
-) -> Option<(&'static str, EffortLevel)> {
-    let (model, effort) = model_for(provider, tier)?;
-    let model = if let Some((_, pinned)) = rule
-        .and_then(|r| r.pinned_model())
-        .filter(|(kind, _)| *kind == provider)
-    {
-        pinned
-    } else if provider == ProviderKind::Codex && req.task_kind == TaskKind::Research {
-        ASTRA_MODEL
-    } else if provider == ProviderKind::Codex
-        && tier == ModelTier::MidWeight
-        && req.task_kind == TaskKind::Fix
-    {
-        TERRA_MODEL
-    } else {
-        model
-    };
-    let model = if ml_isolation {
-        let approved = crate::runner::targets::ml_model(provider.as_str())?;
-        if let Some((_, pin)) = rule
-            .and_then(|r| r.pinned_model())
-            .filter(|(kind, _)| *kind == provider)
-        {
-            if !crate::runner::targets::ml_target(provider.as_str(), pin) {
-                return None;
-            }
-            pin
-        } else {
-            approved
-        }
-    } else {
-        model
-    };
-    Some((model, rule.map_or(effort, |r| r.effort)))
+    Selector {
+        task: TaskKind::Implementation,
+        tier,
+        pin: None,
+        effort: tier.default_effort(),
+        policy: None,
+        ml: false,
+        status: &Value::Null,
+        providers: &Value::Null,
+    }
+    .best(provider, None)
+    .map(|c| (c.model, c.effort))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn worker_model(
+        provider: ProviderKind,
+        tier: ModelTier,
+        req: &DispatchEvalRequest,
+        rule: Option<&crate::auto_task_routing::AutoRoutingRule>,
+        ml: bool,
+    ) -> Option<(String, EffortLevel)> {
+        Selector {
+            task: req.task_kind,
+            tier,
+            pin: rule.and_then(|r| r.pin(&Value::Null)),
+            effort: rule.map_or(tier.default_effort(), |r| r.effort),
+            ml,
+            policy: None,
+            providers: &Value::Null,
+            status: &Value::Null,
+        }
+        .best(provider, None)
+        .map(|c| (c.model.into(), c.effort))
+    }
+
     #[test]
     fn inferred_research_uses_astra_without_raising_effort() {
-        let req = DispatchEvalRequest::inferred(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS, &[]);
+        let req =
+            DispatchEvalRequest::inferred(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS, &[]);
         let choice = worker_model(ProviderKind::Codex, ModelTier::MidWeight, &req, None, false);
-        assert_eq!(choice, Some((ASTRA_MODEL, EffortLevel::Medium)));
+        assert_eq!(choice, Some((ASTRA_MODEL.into(), EffortLevel::Medium)));
     }
 
     #[test]
     fn ml_isolation_allows_gemini_helium_pin_and_keeps_neon_default() {
         use crate::auto_task_routing::AutoRoutingRule;
 
-        let mut req = DispatchEvalRequest::inferred(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS, &[]);
+        let mut req =
+            DispatchEvalRequest::inferred(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS, &[]);
         req.touches_ml = Some(true);
 
         assert_eq!(
-            worker_model(ProviderKind::Antigravity, ModelTier::Lightweight, &req, None, true),
-            Some(("gemini-4-neon", EffortLevel::Low))
+            worker_model(
+                ProviderKind::Antigravity,
+                ModelTier::Lightweight,
+                &req,
+                None,
+                true
+            ),
+            Some(("gemini-4-neon".into(), EffortLevel::Low))
         );
 
         let rule = |id: &str, tier: &str, model: &str, effort: &str| -> AutoRoutingRule {
@@ -164,7 +361,7 @@ mod tests {
                 Some(&helium_rule),
                 true,
             ),
-            Some(("gemini-helium", EffortLevel::Low))
+            Some(("gemini-helium".into(), EffortLevel::Low))
         );
 
         let hydrogen_rule = rule("ml-hydrogen", "light", "gemini-4-hydrogen", "low");
