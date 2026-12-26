@@ -407,6 +407,11 @@ pub fn fuse_rrf_weighted(
         .into_iter()
         .enumerate()
     {
+        let weight = if weight.is_finite() && weight >= 0.0 {
+            weight
+        } else {
+            1.0
+        };
         let mut rank = 0usize;
         for mut hit in list {
             let source = std::mem::take(&mut hit.source);
@@ -460,7 +465,11 @@ pub fn fuse_convex(
     if lexical.is_empty() {
         return semantic;
     }
-    let a = alpha.clamp(0.0, 1.0);
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     let b = 1.0 - a;
 
     let normalize = |list: Vec<RagHitItem>| -> BTreeMap<(String, String), (RagHitItem, f64)> {
@@ -501,7 +510,7 @@ pub fn fuse_convex(
         dedup
             .into_iter()
             .map(|(k, h)| {
-                let norm = if span > 1e-12 {
+                let norm = if span.is_finite() && span > 1e-12 {
                     ((h.score - min_s) / span).clamp(0.0, 1.0)
                 } else if h.score > 0.0 {
                     1.0
@@ -596,6 +605,26 @@ mod tests {
             kind: "symbol".into(),
             score,
             snippet: path.into(),
+        }
+    }
+
+    #[test]
+    fn invalid_fusion_parameters_keep_scores_finite() {
+        let lexical = || vec![hit("src", "a", f64::MAX), hit("src", "b", -f64::MAX)];
+        let semantic = || vec![hit("src", "c", 1.0)];
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let fused = fuse_convex(lexical(), semantic(), invalid);
+            let alpha = if invalid.is_finite() { 0.0 } else { 0.5 };
+            let score = |path: &str| fused.iter().find(|h| h.path_or_id == path).unwrap().score;
+            assert_eq!(score("a"), alpha);
+            assert_eq!(score("b"), 0.0);
+            assert_eq!(score("c"), 1.0 - alpha);
+            for (left, right) in [(invalid, 0.0), (0.0, invalid)] {
+                let hits = fuse_rrf_weighted(lexical(), semantic(), left, right, 1.0);
+                assert_eq!(hits[0].path_or_id, if left == 0.0 { "c" } else { "a" });
+                assert_eq!(hits[0].score, 0.5);
+                assert!(hits.iter().all(|h| h.score.is_finite() && h.score >= 0.0));
+            }
         }
     }
 

@@ -72,7 +72,6 @@ pub(super) fn symbol_embed_digest(
 /// Result of a `git --no-optional-locks diff --name-status` incremental delta probe.
 #[derive(Debug, Clone)]
 pub(super) struct GitDelta {
-    pub head_sha: String,
     pub changed_or_added: Vec<String>,
     pub deleted: Vec<String>,
 }
@@ -112,6 +111,10 @@ pub(super) fn git_head_if_toplevel(root: &Path) -> Option<String> {
     let canon_root = root.canonicalize().ok()?;
     let canon_top = toplevel.canonicalize().ok()?;
     (canon_root == canon_top).then(|| head.to_owned())
+}
+
+pub(super) fn tracked_clean(root: &Path, head: &str) -> bool {
+    run_git(root, &["diff", "--quiet", "--no-renames", head, "--"]).is_some()
 }
 
 fn normalize_rel(bytes: &[u8]) -> Option<String> {
@@ -182,16 +185,18 @@ pub(super) fn git_diff_since(
         }
     }
 
-    // Any previously indexed file that is neither tracked nor currently untracked was deleted
-    // or newly ignored and must be pruned.
+    // Git omits ignored files. Let the sweep check policy and regular-file
+    // metadata for missing candidates before deciding whether to prune them.
     for old_path in previously_indexed {
-        if !known_live.contains(old_path) {
-            deleted.insert(old_path.clone());
+        if !known_live.contains(old_path) && !deleted.contains(old_path) {
+            changed.insert(old_path.clone());
+            if changed.len() + deleted.len() > MAX_ENTRIES {
+                return None;
+            }
         }
     }
 
     Some(GitDelta {
-        head_sha: current_head.to_owned(),
         changed_or_added: changed.into_iter().collect(),
         deleted: deleted.into_iter().collect(),
     })
@@ -361,6 +366,52 @@ pub fn gamma_dispatch(flag: bool) -> bool {
             .map(|(n, _, _)| n)
             .collect();
         assert_eq!(names, vec!["brand_new", "on_feature", "stable_fn"]);
+    }
+
+    fn tracked_fixture(label: &str) -> AutoFixture {
+        let fx = AutoFixture::new(label);
+        run_git(&fx.root, &["init"]).unwrap();
+        fs::write(fx.root.join("tracked.rs"), "pub fn original() {}\n").unwrap();
+        fs::write(fx.root.join(".gitignore"), "ignored.rs\n").unwrap();
+        run_git(&fx.root, &["add", "tracked.rs", ".gitignore"]).unwrap();
+        run_git(
+            &fx.root,
+            &[
+                "-c", "user.name=Orbis Test", "-c", "user.email=dev@example.com",
+                "commit", "-m", "initial",
+            ],
+        )
+        .unwrap();
+        fx
+    }
+
+    #[test]
+    fn restored_tracked_file_replaces_dirty_symbols() {
+        let fx = tracked_fixture("git-restore");
+        fx.sync().unwrap();
+        let initial = read_digests(&fx.path);
+        fs::write(fx.root.join("tracked.rs"), "pub fn dirty_edit() {}\n").unwrap();
+        assert_eq!(fx.sync().unwrap().files_updated, 1);
+        assert_eq!(read_digests(&fx.path)[0].0, "dirty_edit");
+        run_git(&fx.root, &["checkout", "--", "tracked.rs"]).unwrap();
+        assert_eq!(fx.sync().unwrap().files_updated, 1);
+        assert_eq!(read_digests(&fx.path), initial);
+    }
+
+    #[test]
+    fn policy_allowed_ignored_file_survives_fast_sweep_until_deleted() {
+        let fx = tracked_fixture("git-ignored");
+        let ignored = fx.root.join("ignored.rs");
+        fs::write(&ignored, "pub fn ignored() {}\n").unwrap();
+        assert_eq!(fx.sync().unwrap().files_updated, 2);
+        let initial = read_digests(&fx.path);
+        assert_eq!(initial[0].0, "ignored");
+        assert_eq!(fx.sync().unwrap().files_pruned, 0);
+        assert_eq!(read_digests(&fx.path), initial);
+        fs::write(&ignored, "pub fn edited_ignored() {}\n").unwrap();
+        assert_eq!(fx.sync().unwrap().files_updated, 1);
+        fs::remove_file(ignored).unwrap();
+        assert_eq!(fx.sync().unwrap().files_pruned, 1);
     }
 
     #[test]

@@ -133,7 +133,7 @@ fn run(
             let now_ns = std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as i64);
-            let policy_digest = policy.digest();
+            let policy_digest = format!("clean-v1:{}", policy.digest());
             let mut current_docs = None;
             let mut process_file = |path: &Path,
                                     file: String,
@@ -263,6 +263,9 @@ fn run(
             };
 
             let git_head = fast_diff::git_head_if_toplevel(root);
+            // A dirty snapshot cannot be represented by HEAD alone. Invalidate it
+            // even after full discovery so a later restore cannot disappear from the diff.
+            let clean_head = git_head.as_deref().filter(|head| fast_diff::tracked_clean(root, head));
             let saved_git = fast_diff::load_git_state(tx, repo)?;
             let can_git_fast_path = !force
                 && !old.is_empty()
@@ -319,7 +322,7 @@ fn run(
                         }
                         continue;
                     };
-                    if storage::is_reparse_or_symlink(&meta) {
+                    if !meta.is_file() || storage::is_reparse_or_symlink(&meta) {
                         if old.remove(&file).is_some() {
                             remove(tx, repo, &file, edges)?;
                             progress.files_pruned += 1;
@@ -349,13 +352,6 @@ fn run(
                 storage::verify_dir_no_reparse(root).map_err(io_error)?;
                 if !root.is_dir() {
                     return Err(rusqlite::Error::InvalidQuery);
-                }
-                if saved_git
-                    .as_ref()
-                    .map(|(h, p)| (h.as_str(), p.as_str()))
-                    != Some((delta.head_sha.as_str(), policy_digest.as_str()))
-                {
-                    fast_diff::save_git_state(tx, repo, &delta.head_sha, &policy_digest)?;
                 }
             } else {
                 let mut dirs = Vec::new();
@@ -426,17 +422,16 @@ fn run(
                         progress.files_pruned += 1;
                     }
                 }
-                if let Some(head) = git_head.as_deref() {
-                    if saved_git
-                        .as_ref()
-                        .map(|(h, p)| (h.as_str(), p.as_str()))
-                        != Some((head, policy_digest.as_str()))
-                    {
-                        fast_diff::save_git_state(tx, repo, head, &policy_digest)?;
-                    }
-                } else if saved_git.is_some() {
-                    fast_diff::clear_git_state(tx, repo)?;
+            }
+
+            if let Some(head) = clean_head {
+                if saved_git.as_ref().map(|(h, p)| (h.as_str(), p.as_str()))
+                    != Some((head, policy_digest.as_str()))
+                {
+                    fast_diff::save_git_state(tx, repo, head, &policy_digest)?;
                 }
+            } else if saved_git.is_some() {
+                fast_diff::clear_git_state(tx, repo)?;
             }
 
             policy.revalidate()?;
