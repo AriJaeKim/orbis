@@ -288,6 +288,34 @@ class DoctorPathTests(unittest.TestCase):
                     self.assertEqual(doctor.redact_obj(text), expected)
                     self.assertEqual(doctor.redact_obj(text, homes=shorter), expected)
 
+    def test_complete_bounded_profiles_take_precedence_over_shorter_homes(self) -> None:
+        for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for suffix in (" dell’olio", " dell'olio", " Smith, Jr.", " d’Ávila (Équipe)", " de la rivière",
+                           " smith", " & Co. (東京)", " García-López, III", " [Équipe 2]", " reading room (HQ)"):
+                home = root / ("Maria" + suffix)
+                for before, after in (('python "--home=', '/hook.py"'), ("python '", "/hook.py'"),
+                                      ('PATH="bin;', ';tools"'), ('PATH="/bin:', ':/usr/bin"'),
+                                      ("cannot open ", "/hook.py"), ("", "")):
+                    command = f"{before}{home}{after}"
+                    expected = f"{before}~{after}"
+                    for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected))):
+                        with self.subTest(text=text):
+                            self.assertEqual(doctor.redact_obj(text), masked)
+                            self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
+
+    def test_complete_windows_profile_at_end_or_after_diagnostic(self) -> None:
+        root = PureWindowsPath("C:/Users")
+        profile = root / r"Maria O\u2019Neil"
+        for prefix in ("", "cannot open ", "failed to open ", "error: "):
+            for suffix in ("", r"\hook.py"):
+                text = f"{prefix}{profile}{suffix}"
+                with self.subTest(text=text):
+                    self.assertEqual(doctor.redact_obj(text), f"{prefix}~{suffix}")
+                    for first in ("Maria", "Maria O", "other"):
+                        known = doctor.home_pattern(root / first)
+                        self.assertEqual(doctor.redact_obj(text, homes=known), f"{prefix}~{suffix}")
+
     def test_json_encoded_shell_apostrophes(self) -> None:
         for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PurePosixPath("/srv/profiles")):
             for name in ("O'Brien", "Mary d'Ávila"):
@@ -569,6 +597,8 @@ class DoctorPathTests(unittest.TestCase):
                 ('{"error": "', ': permission denied"}'),
                 ('sh -c "', ' && ./hook.py"'),
                 ('sh -c "', '&&./hook.py"'),
+                ('sh -c "', '|./hook.py"'),
+                ('sh -c "', '>log.txt"'),
                 ('python "', ' -m scripts/check.py"'),
             ):
                 for name, tail in (("Alice Smith", ""), ("Alice missing", " missing")):

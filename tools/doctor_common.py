@@ -49,13 +49,11 @@ _JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR}|\\u002[27](?!\w|{_JSON_CODEPOINT})
 _ESCAPED_CHAR = rf"(?:{_JSON_ESCAPE}|{_POSIX_ESCAPE})"
 _NAME_LETTER = rf"(?:\w|{_JSON_ESCAPE})"
 _HOME_CHAR = rf"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{{}}]|(?<=\w)'(?={_NAME_LETTER})|{_SHELL_APOSTROPHE})"""
-_HOME_WORD = _HOME_CHAR + "+"
 _RAW_WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:\\users\\)"
 _WINDOWS_SEPARATOR = rf"(?:{_JSON_SEPARATOR}|[/\\]+)"
 _WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:{_WINDOWS_SEPARATOR}users{_WINDOWS_SEPARATOR})"
 _USERS_ROOT = rf"{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/)"
 _POSIX_ROOT = rf"(?:{_USERS_ROOT}|{_POSIX_START}/home/)"
-_PROFILE_ROOT = rf"(?:{_WINDOWS_ROOT}|{_USERS_ROOT})"
 # Outside quotes, a single ampersand separates parameters only in the
 # query. A shell operator after the path or fragment starts a new command.
 _URL_CHAR = r"""(?:[^\s"'<>|;&?#]|(?<=\w)'(?=\w))"""
@@ -68,24 +66,18 @@ _URL = (
     rf"(?:#(?:{_URL_CHAR}|[?#])*)?"
     r"|[a-zA-Z][a-zA-Z0-9+.-]+://))"
 )
-# A lowercase continuation can be prose ("failed reading"). A following
-# capitalized name can also complete a surname such as "van Dyke".
-_PROSE = rf" +(?![a-z]'[a-z])[a-z.](?:(?!{_SHELL_APOSTROPHE})[a-z0-9_.' -])*(?!{_ESCAPED_CHAR}|{_SHELL_APOSTROPHE})"
-_PLAIN_WORDS = rf"(?:[\w.'-]|{_ESCAPED_CHAR}|{_SHELL_APOSTROPHE})+{_PROSE}"
-_COMMAND_BREAK = r"&&|\s-"
 # In raw Windows paths keep directories like u2019 intact. A backslash
 # escape joining a surname particle to an initial is part of the name.
-_LETTER_INITIAL = r"[^\W\d_a-z]"
 _PARTICLE_JOINER = r"(?<= [^\W\d_])\\u2019(?=[^\W\d_])"
 
 
-def _home_component(body: str, guard: str = "") -> str:
+def _home_component(body: str) -> str:
     # A raw Windows root cannot be JSON. Its \ubeef is a subdirectory.
     # Elsewhere, never backtrack into the middle of an escaped name.
     return (
-        rf"(?:{_RAW_WINDOWS_ROOT}{guard}(?:{body}|{_PARTICLE_JOINER})+"
-        rf"|{_WINDOWS_ROOT}{guard}(?:{body}|{_JSON_ESCAPE})+(?!{_JSON_ESCAPE})"
-        rf"|{_POSIX_ROOT}{guard}(?:{body}|{_ESCAPED_CHAR})+(?!{_ESCAPED_CHAR}))"
+        rf"(?:{_RAW_WINDOWS_ROOT}(?:{body}|{_PARTICLE_JOINER})+(?!{_PARTICLE_JOINER})"
+        rf"|{_WINDOWS_ROOT}(?:{body}|{_JSON_ESCAPE})+(?!{_JSON_ESCAPE})"
+        rf"|{_POSIX_ROOT}(?:{body}|{_ESCAPED_CHAR})+(?!{_ESCAPED_CHAR}))"
     )
 
 
@@ -94,51 +86,40 @@ def _home_component(body: str, guard: str = "") -> str:
 _ERRNO_NAMES = "|".join(sorted(errno.errorcode.values()))
 _ERROR_SUFFIX = (
     rf"(?<!\s) +(?:missing|not found|permission denied|unavailable|\((?:{_ERRNO_NAMES}|(?:WinError|Errno) \d+)\))"
-    r"""(?=$|\\?["']|\\u002[27]|[.,:;!?]| +[\[(])"""
+    r"""(?=$|\\?["']|\\u002[27]|[.,:;!?=<>|*]|\s*&&|\s-|\s+[\[(])"""
 )
-_QUOTED_END = (
-    rf"(?=[/\\:;=|<>?*]|\s*&&|\s-|{_ERROR_SUFFIX}"
-    rf"|(?!{_SHELL_APOSTROPHE})(?P=quote)(?!{_NAME_LETTER}))"
+_TEXT_SUFFIX = (
+    r"(?<!\s) +(?:(?:failed|can't|cannot|could not|unable to)"
+    r"""(?=\s|$|\\?["']|\\u002[27]|[.,:;!?])|(?:reading +)?(?:\.[\w.-]*|scripts?)[/\\])"""
 )
-_QUOTED_BODY = (
-    rf"(?=(?P=quote)){_SHELL_APOSTROPHE}"
-    rf"|(?!(?P=quote)(?!{_NAME_LETTER})|{_COMMAND_BREAK}|{_ERROR_SUFFIX})[^/\\\r\n:<>|?*;=]"
-)
-_QUOTED_NAME = _home_component(_QUOTED_BODY, rf"(?!{_PLAIN_WORDS}{_QUOTED_END})")
-# A quote may enclose an entire option or path list. Only continue past
-# spaces for a surname, allowing lowercase particles such as "de la".
-# Accept initials outside ASCII, including scripts without case. Lowercase
-# ASCII words still need a following surname or an apostrophe.
-_INITIAL = rf"(?:{_LETTER_INITIAL}|{_JSON_ESCAPE})"
-_JOINER = rf"(?:’|\\u2019|{_APOSTROPHE}|{_SHELL_APOSTROPHE}|{_POSIX_ESCAPE})"
-_SURNAME = rf"(?=(?:[a-z]+{_JOINER})?{_INITIAL}|[a-z]{_JOINER}[a-z])"
-_PROFILE_LABEL = rf"""(?!{_ERROR_SUFFIX}) +\([^()/\\\r\n":;|<>?*]+\)"""
-_MULTI_WORD = _home_component(rf"{_HOME_CHAR}|(?: +[a-z]+)* +{_SURNAME}|{_PROFILE_LABEL}")
+_COMMAND_BREAK = r"&&|\s-|&(?=[a-zA-Z]:[/\\])"
 _QUOTED_OPTION = rf"""(?:(?<=['"])|{_AFTER_JSON_QUOTE})(?P<option>[\w.-]+=)"""
-# Within an option the opening quote precedes the flag. Otherwise require
-# a list separator or an encoded quote before extending a multiword name.
-_VALUE_START = rf"(?(option)|(?:(?<=[;:])|{_AFTER_JSON_QUOTE}))"
-_FULL_NAME = (
-    rf"""(?<=(?P<quote>['"])){_QUOTED_NAME}(?<![\s&]){_QUOTED_END}"""
-    rf"""|{_VALUE_START}{_MULTI_WORD}(?=[/\\'":;]|{_ERROR_SUFFIX}|\Z)"""
-    rf"|^{_PROFILE_ROOT}{_HOME_WORD} +[A-Z][\w-]*'[A-Z][\w-]*(?=[/\\]|\Z)"
-)
-# A standalone executable path can contain shell punctuation too. Leave
-# relative arguments, path lists and command operators for the text rules.
-_BARE_NAME = _home_component(
-    rf"""(?!{_COMMAND_BREAK}|\s&\s+[a-z.])[^/\\\r\n:"<>|?*;=]""",
-    rf"(?!{_PLAIN_WORDS}[/\\])",
-)
-_BARE_PATH = rf"""^{_BARE_NAME}(?<![\s&])(?=[/\\][^\r\n:"<>|]+\Z)"""
-# An unescaped space in a shell command starts another argument. Only
-# extend an unquoted name in a standalone path or a diagnostic message.
 _DIAGNOSTIC_START = r"(?i:(?<=cannot open )|(?<=failed to open )|(?<=error: )|(?<=missing: ))"
-_UNQUOTED_HOME = rf"{_DIAGNOSTIC_START}{_MULTI_WORD}(?=[/\\])|{_home_component(_HOME_CHAR)}"
+
+# In quoted arguments, path lists, standalone paths and diagnostics the
+# directory boundaries determine the entire name, regardless of spelling.
+_SEGMENT_START = (
+    rf"""(?(option)|(?:(?<=(?P<quote>['"]))|{_AFTER_JSON_QUOTE}|(?<=[;:])"""
+    rf"|(?P<bare>^|{_DIAGNOSTIC_START})))"
+)
+_CLOSING_QUOTE = rf"""(?(quote)(?P=quote)|['"])(?!{_NAME_LETTER})"""
+_SEGMENT_STOP = rf"{_CLOSING_QUOTE}|{_COMMAND_BREAK}|{_ERROR_SUFFIX}|{_TEXT_SUFFIX}"
+_SEGMENT_CHAR = (
+    rf"{_SHELL_APOSTROPHE}|(?!{_SHELL_APOSTROPHE}|{_SEGMENT_STOP})"
+    rf"(?(bare)(?!\s&\s+[a-z.]))[^/\\\r\n:<>|?*;=]"
+)
+_FULL_HOME = (
+    rf"{_SEGMENT_START}{_home_component(_SEGMENT_CHAR)}(?<![\s&])"
+    rf"(?=[/\\:;=|<>?*]|\s*&&|{_SEGMENT_STOP}|\Z)"
+)
+# Outside these contexts a space can start a separate shell argument.
+_UNQUOTED_HOME = _home_component(_HOME_CHAR)
 
 
 def _compile_homes(priority: str = "", fallback: str = "") -> re.Pattern[str]:
-    # Keep configured paths ahead of the generic rules even in a quoted option.
-    choices = "|".join(filter(None, (priority, _FULL_NAME, _BARE_PATH, fallback, _UNQUOTED_HOME)))
+    # Exact configured homes win. At ambiguous boundaries try the complete
+    # standard directory before falling back to a shorter configured prefix.
+    choices = "|".join(filter(None, (priority, _FULL_HOME, fallback, _UNQUOTED_HOME)))
     return re.compile(rf"{_URL}|(?:{_QUOTED_OPTION})?(?:{choices})")
 
 
@@ -291,7 +272,7 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     priority = (
         rf"{configured}(?!{_SHELL_APOSTROPHE}|{escape})"
         rf"""(?=$|[/\\":;=|<>?#*]|'(?!{_NAME_LETTER})|&&|\s+-|(?i:%2f|%5c)"""
-        rf"""|{_ERROR_SUFFIX}|{_PROSE}(?=$|[^\w\s'’-]|'(?!{_NAME_LETTER})))"""
+        rf"|{_ERROR_SUFFIX}|{_TEXT_SUFFIX})"
     )
     return _compile_homes(priority, rf"{configured}(?=[\s,&)\]}}]){raw_windows}")
 

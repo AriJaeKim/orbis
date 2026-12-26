@@ -523,6 +523,20 @@ class RustLiveDoctorTests(unittest.TestCase):
         self.assertIn(doctor.REDACTED, probe["body_excerpt"])
         self.assertNotIn("fixture-secret", probe["body_excerpt"])
 
+    def test_readiness_masks_unicode_profile_labels_in_quoted_options(self) -> None:
+        root = "/Users"
+        command = f'python "--home={root}/Maria d’Ávila (Équipe)/hook.py"'
+        payload = {"schema_version": 1, "ready": True, "command": command}
+        with _ReadyServer(200, json.dumps(payload).encode("utf-8")) as server:
+            for local in (False, True):
+                args = ["--json", "--home", root + "/Maria", "--probe-daemon", server.url]
+                _, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                self.assertEqual(err, "")
+                probe = json.loads(out)["checks"]["daemon_probe"]
+                self.assertEqual(probe["status"], "pass")
+                expected = command if local else 'python "--home=~/hook.py"'
+                self.assertEqual(json.loads(probe["body_excerpt"])["command"], expected)
+
     def test_readiness_http_401_and_503_stay_http_status_failures(self) -> None:
         for code, body in (
             (401, b'{"schema_version":1,"error":{"code":"unauthorized"}}'),
