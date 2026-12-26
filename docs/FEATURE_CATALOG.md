@@ -7,9 +7,9 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 7 |
-| API route families | 70 |
-| API paths | 295 |
-| API operations (excluding HEAD) | 382 |
+| API route families | 71 |
+| API paths | 298 |
+| API operations (excluding HEAD) | 385 |
 | MCP tools | 74 |
 | CLI commands | 17 |
 | Web tabs | 5 |
@@ -30,11 +30,11 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **250 of 254** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **378** entries. Manifest overrides determine **8** entries.
+Found client requests for **253 of 257** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **379** entries. Manifest overrides determine **8** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 65 | 1 | 4 | 0 | 70 |
+| API route families | 66 | 1 | 4 | 0 | 71 |
 | MCP tools | 74 | 0 | 0 | 0 | 74 |
 | CLI commands | 17 | 0 | 0 | 0 | 17 |
 | Web tabs | 5 | 0 | 0 | 0 | 5 |
@@ -45,13 +45,13 @@ Found client requests for **250 of 254** distinct literals or dynamic prefixes a
 | Hook modes | 14 | 0 | 0 | 0 | 14 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 376 | 3 | 7 | 0 | 386 |
+| **Total** | 377 | 3 | 7 | 0 | 387 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-| API route families | Live & Wired | `v1/adhoc`, `v1/approvals`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/coach`, `v1/colab`, `v1/connectors`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegates`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/media`, `v1/memory-files`, `v1/merge-train`, `v1/messages`, `v1/models`, `v1/pack-removals`, `v1/packs`, `v1/pairing`, `v1/peers`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/prs`, `v1/rag`, `v1/regression`, `v1/review-process`, `v1/reviews`, `v1/runtime-requests`, `v1/secrets`, `v1/slot-refill`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/token-efficiency`, `v1/traces`, `v1/turns`, `v1/ui`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
+| API route families | Live & Wired | `v1/adhoc`, `v1/analytics`, `v1/approvals`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/coach`, `v1/colab`, `v1/connectors`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegates`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/media`, `v1/memory-files`, `v1/merge-train`, `v1/messages`, `v1/models`, `v1/pack-removals`, `v1/packs`, `v1/pairing`, `v1/peers`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/prs`, `v1/rag`, `v1/regression`, `v1/review-process`, `v1/reviews`, `v1/runtime-requests`, `v1/secrets`, `v1/slot-refill`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/token-efficiency`, `v1/traces`, `v1/turns`, `v1/ui`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
 | API route families | Built / Unwired | `v1/harness` |
 | API route families | Partially Wired / Drifted | `v1/(root)`, `v1/loops`, `v1/providers`, `v1/schedules` |
 | MCP tools | Live & Wired | `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release`, `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `fetch_url`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `message_ack`, `message_poll`, `message_send`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_notepad`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove` |
@@ -138,7 +138,7 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 
 With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. `ci_rerun` allows one rerun per run and head commit, then drafts a repair. The [PR Watch panel](../web/assets/pr_watch_panel.js) shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. The primary daemon saves `pr_watch.enabled` and applies it immediately.
 
-**Merge train** · Live & Wired. `fleet-watch ops merge-train-plan` orders candidate PRs that combine without a conflict. `merge-train-build` combines the plan into one unreferenced commit, checks it for leftover conflict markers and drops the PRs that fail. The check is not CI. PRs that collide only in generated files stay in, and the answer lists the generators to run. Nothing is merged or pushed. Requires PR watching and worktrees.
+**Merge train v2** · Live & Wired. `fleet-watch ops merge-train-plan` orders candidate PRs that combine without a conflict. `merge-train-build` combines the plan into one unreferenced commit, checks it for leftover conflict markers and drops the PRs that fail. Bounded parallel checks and bisection isolate failures, including combinations of changes. Run CI separately. PRs that collide only in generated files stay in, and the answer lists the generators to run. Nothing is merged or pushed. Requires PR watching and worktrees.
 
 **Task claims across computers** · Live & Wired. One Main computer grants timed leases on backlog tasks through HTTP, five `backlog_*` MCP tools and `fleet-watch backlog`. A lost claim returns HTTP 409 with the holder. If Main is unreachable, the request fails and no local lease is created. Overlapping file scopes in one project are not leased together. Web and Desktop show the holder, the remaining time and **Force Release**. See [Peer computers](PEER_NODES.md).
 
@@ -241,6 +241,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 | Colab pacing | `/v1/colab/pacing` |
 | Colab runtime pool, leases & aggregate CU | `/v1/colab/clear-lock`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
 | Delegation balance policy | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |
+| Local-first analytics | `/v1/analytics/digest/weekly`, `/v1/analytics/export`, `/v1/analytics/fleet-scorecard` |
 | Pacing modes | `/v1/pacing`, `/v1/providers/pacing-mode` |
 | Provider token efficiency | `/v1/token-efficiency/apply`, `/v1/token-efficiency/rollback`, `/v1/token-efficiency/status` |
 | Usage meters & token economics | `/v1/token-economics` |
@@ -249,11 +250,15 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 
 Web Settings includes **Subscription Optimization**.
 
+**Token economics** · Live & Wired. The desktop reads usage totals from the daemon cache. The totals distinguish priced usage from unpriced tokens and report cache savings when rates are available.
+
+**Local-first analytics scorecard** · Live & Wired. Watched PRs feed local SQLite through a bounded writer. With a daemon bearer, `fleet-watch ops analytics-scorecard` reads the fleet totals, `analytics-export` returns CSV or JSON and `analytics-weekly` renders a Markdown digest in JST. Missing data stays unknown. A full writer queue can drop observations.
+
 **Colab pacing & runtime leases** · Live & Wired. `GET /v1/colab/pacing` and the Colab runtime routes coordinate lease pacing, probe checks and lock recovery across Colab compute units. See [Colab offload](COLAB_OFFLOAD.md).
 
 Provider pacing modes accepted by Desktop and the daemon write route · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`, `never_hold_auto`
 
-Source · [http/rw_options](../rust/crates/fw-daemon/src/http/rw_options.rs), [meters](../rust/crates/fw-daemon/src/meters.rs), [token_economics](../rust/crates/fw-daemon/src/token_economics.rs), [balance_input](../rust/crates/fw-daemon/src/balance_input.rs), [colab_pacing](../rust/crates/fw-daemon/src/colab_pacing.rs)
+Source · [http/rw_options](../rust/crates/fw-daemon/src/http/rw_options.rs), [meters](../rust/crates/fw-daemon/src/meters.rs), [token_economics](../rust/crates/fw-daemon/src/token_economics.rs), [balance_input](../rust/crates/fw-daemon/src/balance_input.rs), [analytics_routes](../rust/crates/fw-daemon/src/analytics_routes.rs), [analytics_sqlite](../rust/crates/fw-daemon/src/analytics_sqlite.rs), [colab_pacing](../rust/crates/fw-daemon/src/colab_pacing.rs)
 
 ## RAG, Knowledge & Memory
 
@@ -273,6 +278,8 @@ SQLite FTS5 supports lexical lookup.
 Hybrid RRF combines ranked results with compact int8 vector search.
 
 **Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.
+
+**RAG hybrid evaluation** · Live & Wired. The offline 50-query suite exercises the same hybrid retriever as prompt search. It checks ranking quality and latency. Run `cargo test --manifest-path rust/Cargo.toml -p fw-daemon --lib eval_50_tests` to repeat it.
 
 Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop.
 

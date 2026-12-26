@@ -4,11 +4,14 @@ import { onboardingClient } from "./v1-onboarding";
 import { authoringClient } from "./v1-authoring";
 import { backlogClient } from "./v1-backlog";
 import { scheduleClient } from "./v1-schedules";
-import { threadClient, withQuery } from "./v1-threads";
+import { threadClient, withQuery, type V1Queries } from "./v1-threads";
 export type { V1Queries } from "./v1-threads";
 export const V1_ROUTES = Object.freeze({
   getAgentRules: "/v1/agent-rules",
   putAgentRules: "/v1/agent-rules",
+  getAnalyticsDigestWeekly: "/v1/analytics/digest/weekly",
+  getAnalyticsExport: "/v1/analytics/export",
+  getAnalyticsFleetScorecard: "/v1/analytics/fleet-scorecard",
   getApprovals: "/v1/approvals",
   postApprovalsIdDecide: "/v1/approvals/{id}/decide",
   postAttachments: "/v1/attachments",
@@ -270,6 +273,12 @@ export const V1_CLIENT = Object.freeze({
   ...scheduleClient(V1_ROUTES, bind, withQuery),
   ...authoringClient(V1_ROUTES, bind),
   ...backlogClient(V1_ROUTES, bind),
+  async getAnalyticsDigestWeekly<T>(request: Request<"GET", string, T>, query?: V1Queries["getAnalyticsDigestWeekly"]) {
+    return request("GET", withQuery(V1_ROUTES.getAnalyticsDigestWeekly, query)); },
+  async getAnalyticsExport<T>(request: Request<"GET", string, T>, query?: V1Queries["getAnalyticsExport"]) {
+    return request("GET", withQuery(V1_ROUTES.getAnalyticsExport, query)); },
+  async getAnalyticsFleetScorecard<T>(request: Request<"GET", string, T>, query?: V1Queries["getAnalyticsFleetScorecard"]) {
+    return request("GET", withQuery(V1_ROUTES.getAnalyticsFleetScorecard, query)); },
   async getApprovals<T>(request: Request<"GET", typeof V1_ROUTES.getApprovals, T>) {
     return request("GET", V1_ROUTES.getApprovals); },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {

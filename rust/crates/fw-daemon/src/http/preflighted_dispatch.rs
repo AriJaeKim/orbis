@@ -609,6 +609,17 @@ pub(super) fn respond_preflighted(
             .unwrap_or_else(|| Arc::new(crate::resource_telemetry::empty_history()));
         return json_response(200, &value);
     }
+    let analytics = |handler: fn(&Head, Option<&crate::analytics_sqlite::AnalyticsStore>, Option<&str>, DateTime<Utc>) -> Response| {
+        let store = panel_dir().map(crate::analytics_sqlite::AnalyticsStore::for_state_dir);
+        let home = crate::live_routes::default_home_dir();
+        handler(head, store.as_ref(), home.as_deref().and_then(std::path::Path::to_str), now)
+    };
+    match res {
+        Resource::AnalyticsScorecard => return analytics(crate::analytics_routes::respond_fleet_scorecard),
+        Resource::AnalyticsExport => return analytics(crate::analytics_routes::respond_analytics_export),
+        Resource::AnalyticsWeeklyDigest => return analytics(crate::analytics_routes::respond_weekly_digest),
+        _ => {}
+    }
     if res == Resource::TokenEconomics {
         let value = if let Some(cache) = token_economics {
             cache.trigger_refresh();

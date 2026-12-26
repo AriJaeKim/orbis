@@ -144,6 +144,7 @@ pub struct PrWatcher {
     lock_path: Option<std::path::PathBuf>,
     toggles: Option<crate::toggles::ToggleStore>,
     ci_heal_budget: BudgetStore,
+    analytics: Option<crate::analytics_sqlite::AnalyticsWorker>,
     watches: Mutex<Live>,
     running: AtomicBool,
     last_tick: Mutex<Option<Instant>>,
@@ -184,6 +185,7 @@ impl PrWatcher {
             lock_path: state_dir.map(|p| p.join("pr_watches.lock")),
             toggles: state_dir.map(crate::toggles::ToggleStore::new),
             ci_heal_budget,
+            analytics: state_dir.map(|dir| crate::analytics_sqlite::AnalyticsWorker::spawn(dir.to_owned())),
             watches: Mutex::new(watches),
             running: AtomicBool::new(false),
             last_tick: Mutex::new(None),
@@ -358,8 +360,13 @@ impl PrWatcher {
                 let mut live = lock(&self.watches);
                 let _guard = self.refresh(&mut live)?;
                 let mut next = live.clone();
-                pr_links::upsert(&mut next.links, &watch.pr, thread, &stamp, Some(&snapshot), watch.last_event)?;
+                pr_links::upsert_with_analytics(
+                    &mut next.links, &watch.pr, thread, &stamp, Some(&snapshot), watch.last_event,
+                    self.analytics.as_ref().map(|worker| worker.emitter()).as_ref(),
+                )?;
                 self.commit(&mut live, next)?;
+            } else {
+                pr_links::observe(&mut [], &watch, &stamp, &snapshot, &[], self.analytics.as_ref());
             }
             let mut body = watch.to_json();
             body["watching"] = json!(false);
@@ -540,9 +547,6 @@ impl PrWatcher {
             };
             watch.last_error = None;
             let transitions = diff(watch.snapshot.as_ref(), &snapshot);
-            if let Some(thread) = watch.thread_id.as_deref() {
-                pr_links::observe(links, &watch.pr, thread, &stamp, &snapshot, transitions.last().copied());
-            }
             let ends = transitions.iter().any(|t| t.ends_watch());
             for transition in &transitions {
                 watch.last_event = Some(*transition);
@@ -559,6 +563,7 @@ impl PrWatcher {
                     report.wakes += 1;
                 }
             }
+            pr_links::observe(links, watch, &stamp, &snapshot, &transitions, self.analytics.as_ref());
             watch.snapshot = Some(snapshot.clone());
             if ends {
                 let _ = self.ci_heal_budget.remove_pr(&watch.pr.url());

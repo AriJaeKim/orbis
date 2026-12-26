@@ -51,6 +51,9 @@ Actions:
   peer-pin             POST /v1/peers/identity/pin (--body JSON)
   peer-rotate          POST /v1/peers/identity/rotate (--body JSON)
   peer-revoke          POST /v1/peers/identity/revoke (--body JSON)
+  analytics-scorecard  GET  /v1/analytics/fleet-scorecard
+  analytics-export     GET  /v1/analytics/export (CSV by default, JSON with --json)
+  analytics-weekly     GET  /v1/analytics/digest/weekly (Markdown)
   merge-train-plan     POST /v1/merge-train/plan (--body JSON)
   merge-train-build    POST /v1/merge-train/build (--body JSON; builds a check commit, never merges)
 
@@ -69,6 +72,9 @@ fn coded_route(action: &str) -> Option<(&'static str, &'static str)> {
         "peer-pin" => ("POST", "/v1/peers/identity/pin"),
         "peer-rotate" => ("POST", "/v1/peers/identity/rotate"),
         "peer-revoke" => ("POST", "/v1/peers/identity/revoke"),
+        "analytics-scorecard" => ("GET", "/v1/analytics/fleet-scorecard"),
+        "analytics-export" => ("GET", "/v1/analytics/export"),
+        "analytics-weekly" => ("GET", "/v1/analytics/digest/weekly"),
         "merge-train-plan" => ("POST", "/v1/merge-train/plan"),
         "merge-train-build" => ("POST", "/v1/merge-train/build"),
         _ => return None,
@@ -133,6 +139,9 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         i += 1;
     }
 
+    if action.starts_with("analytics-") && (id.is_some() || body_raw.is_some()) {
+        return invalid_args("analytics reads take neither --id nor --body", as_json);
+    }
     let body = match body_raw {
         Some(raw) => {
             if raw.len() > MAX_BODY {
@@ -199,7 +208,9 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     };
 
     if let Some((method, route)) = coded_route(action) {
+        let route = if action == "analytics-export" && !as_json { "/v1/analytics/export?format=csv" } else { route };
         return match exchange(port, &token, method, route, &body, timeout, true) {
+            Ok((200, Value::String(text))) if !as_json && matches!(action, "analytics-export" | "analytics-weekly") => ok_out(text),
             Ok((200, value)) => ok_out(render(&value)),
             Ok((status, value)) => crate::backlog::refusal(status, value, as_json),
             Err(failure) => failure.output(as_json),
@@ -304,56 +315,89 @@ mod tests {
 
     #[test]
     fn coded_actions_send_their_route_and_keep_the_refusal_reason() {
-        use std::io::{Read, Write};
         for action in [
             "peer-identity", "peer-host", "peer-pin", "peer-rotate", "peer-revoke",
-            "merge-train-plan", "merge-train-build",
+            "merge-train-plan", "merge-train-build", "analytics-scorecard", "analytics-export", "analytics-weekly",
         ] {
-            let (method, route) = coded_route(action).expect("coded action");
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let port = listener.local_addr().expect("address").port();
-            let dir = std::env::temp_dir().join(format!("fw-cli-{action}-{}", std::process::id()));
-            std::fs::create_dir_all(dir.join("daemon")).expect("state dir");
-            let record = format!(
-                r#"{{"http_port":{port},"token":"{}"}}"#,
-                "a".repeat(64)
-            );
-            std::fs::write(dir.join("daemon/local-api.json"), record).expect("record");
-            let server = std::thread::spawn(move || {
-                // A client that never connects must fail the test, not hang it.
-                listener.set_nonblocking(true).expect("nonblocking");
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(cause) => assert!(std::time::Instant::now() < deadline, "no request: {cause}"),
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                };
-                stream.set_nonblocking(false).expect("blocking");
-                stream.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
-                let mut received = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                while !received.ends_with(b"{}") && !received.ends_with(b"close\r\n\r\n") {
-                    let read = stream.read(&mut chunk).expect("read");
-                    assert!(read > 0, "request ended early");
-                    received.extend_from_slice(&chunk[..read]);
-                }
-                let body = r#"{"schema_version":1,"error":{"code":"peer_already_pinned"}}"#;
-                write!(stream, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-                    .expect("reply");
-                String::from_utf8(received).expect("request")
-            });
-            let mut args = vec![action.to_owned(), "--skill-dir".into(), dir.display().to_string()];
-            if method == "POST" {
-                args.extend(["--body".into(), "{}".into()]);
-            }
-            let out = run(&args);
-            let request = server.join().expect("server");
-            let _ = std::fs::remove_dir_all(&dir);
-            assert!(request.starts_with(&format!("{method} {route} HTTP/1.1")), "{request}");
+            let route = coded_route(action).unwrap().1;
+            let body = r#"{"schema_version":1,"error":{"code":"peer_already_pinned"}}"#;
+            let out = serve_action(action, route, "409 Conflict", "application/json", body);
             assert_eq!(out.exit_code, crate::EXIT_ERROR);
-            assert!(out.stderr.contains("peer_already_pinned"), "{}", out.stderr);
+            if action == "analytics-export" {
+                let error = serde_json::from_str::<Value>(&out.stdout).unwrap();
+                assert_eq!(error["error"], "peer_already_pinned");
+            } else {
+                assert!(out.stderr.contains("peer_already_pinned"), "{action}: {}", out.stderr);
+            }
         }
+    }
+
+    #[test]
+    fn analytics_reads_require_the_expected_media() {
+        for action in ["analytics-scorecard", "analytics-export"] {
+            let path = coded_route(action).unwrap().1;
+            let out = serve_action(action, path, "200 OK", "application/json", r#"{"schema_version":1}"#);
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap()["schema_version"], 1);
+        }
+        for (action, path, media, body) in [
+            ("analytics-export", "/v1/analytics/export?format=csv", "text/csv", "scope,group"),
+            ("analytics-weekly", "/v1/analytics/digest/weekly", "text/markdown", "# Digest"),
+        ] {
+            let out = serve_action(action, path, "200 OK", media, body);
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout.trim(), body);
+            assert_eq!(serve_action(action, path, "200 OK", "text/html", body).exit_code, crate::EXIT_ERROR);
+        }
+    }
+
+    fn serve_action(action: &str, path: &str, status: &'static str, media: &'static str, body: &'static str) -> CliOutput {
+        use std::io::{Read, Write};
+        let (method, _) = coded_route(action).expect("coded action");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let dir = std::env::temp_dir().join(format!("fw-cli-{action}-{port}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("daemon")).expect("state dir");
+        let record = format!(
+            r#"{{"http_port":{port},"token":"{}"}}"#,
+            "a".repeat(64)
+        );
+        std::fs::write(dir.join("daemon/local-api.json"), record).expect("record");
+        let server = std::thread::spawn(move || {
+            // A client that never connects must fail the test, not hang it.
+            listener.set_nonblocking(true).expect("nonblocking");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(cause) => assert!(std::time::Instant::now() < deadline, "no request: {cause}"),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            stream.set_nonblocking(false).expect("blocking");
+            stream.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+            let mut received = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !received.ends_with(b"{}") && !received.ends_with(b"close\r\n\r\n") {
+                let read = stream.read(&mut chunk).expect("read");
+                assert!(read > 0, "request ended early");
+                received.extend_from_slice(&chunk[..read]);
+            }
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .expect("reply");
+            String::from_utf8(received).expect("request")
+        });
+        let mut args = vec![action.to_owned(), "--skill-dir".into(), dir.display().to_string()];
+        if method == "POST" {
+            args.extend(["--body".into(), "{}".into()]);
+        }
+        if action == "analytics-export" && !path.contains('?') {
+            args.push("--json".into());
+        }
+        let out = run(&args);
+        let request = server.join().expect("server");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(request.starts_with(&format!("{method} {path} HTTP/1.1")), "{request}");
+        out
     }
 }

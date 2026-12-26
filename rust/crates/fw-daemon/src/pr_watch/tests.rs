@@ -238,6 +238,39 @@ fn diff_detects_terminal_checks_reviews_and_lifecycle() {
 include!("../pr_watch_limits_tests.rs");
 
 #[test]
+fn analytics_records_ci_transitions_and_one_outcome_with_or_without_a_link() {
+    use crate::analytics_sqlite::{AnalyticsStore, OpKind};
+    use crate::storage::tests::TempDir;
+
+    for thread in [None, Some("thr_parent")] {
+        let dir = TempDir::new("pr-watch-analytics");
+        let gh = Arc::new(FakeGh::default());
+        gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
+        gh.push_view(URL, Ok(view("OPEN", "a", failing(), "")));
+        gh.push_view(URL, Ok(view("OPEN", "a", failing(), "")));
+        gh.push_view(URL, Ok(view("MERGED", "b", passing(), "APPROVED")));
+        let watcher = PrWatcher::new(gh, Arc::new(WakeInbox::new()), Some(dir.path())).unwrap();
+        watcher.watch(URL, thread, now()).unwrap();
+        for minute in 1..=3 {
+            assert_eq!(watcher.tick(now() + chrono::Duration::minutes(minute)).errors, 0);
+        }
+        watcher.analytics.as_ref().unwrap().emitter().flush_for_test();
+        let store = AnalyticsStore::for_state_dir(dir.path());
+        let counts = store.with_ro(|conn| {
+            Ok(conn.query_row(
+                "SELECT sum(sample_count), sum(error_count) FROM rollup_1h WHERE op_kind=?1",
+                [OpKind::CiJob as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        }).unwrap();
+        assert_eq!(counts, Some((2, 1)));
+        let (query, _) = crate::analytics_routes::parse_scorecard_query(Some("repo=acme%2Fwidgets"), now()).unwrap();
+        let facts = store.query_scorecard(&query).unwrap().data_completeness;
+        assert_eq!((facts.merged_prs, facts.ci_runs_total), (1, 1));
+    }
+}
+
+#[test]
 fn tick_emits_wakes_on_transitions_and_auto_unwatches_on_merge() {
     let gh = Arc::new(FakeGh::default());
     gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));

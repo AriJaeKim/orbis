@@ -267,12 +267,14 @@ pub fn parse_scorecard_query(
                     _ => return Err(AnalyticsRouteError::BadRequest("invalid_window")),
                 },
                 "repo" => {
+                    let v = crate::workspace_routes::percent_decode(v)
+                        .map_err(|_| AnalyticsRouteError::BadRequest("invalid_repo"))?;
                     if v.is_empty() || v.len() > 128
                         || !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
                     {
                         return Err(AnalyticsRouteError::BadRequest("invalid_repo"));
                     }
-                    repo = Some(v.to_owned());
+                    repo = Some(v);
                 }
                 "group_by" => group_by = match v {
                     "none" => GroupBy::None, "model" => GroupBy::Model, "repo" => GroupBy::Repo,

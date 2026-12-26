@@ -7,6 +7,17 @@ use crate::{
 use schemars::JsonSchema;
 use serde_json::Value;
 
+#[derive(JsonSchema)]
+pub struct FleetScorecardResponse {
+    pub schema_version: u32,
+    pub window: Value,
+    pub data_completeness: Value,
+    pub kpis: Value,
+    pub cycle_time_minutes: Value,
+    pub review_turnaround_minutes: Value,
+    pub breakdown: Vec<Value>,
+}
+
 #[derive(Default, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EstopRequest {

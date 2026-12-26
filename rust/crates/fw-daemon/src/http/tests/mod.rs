@@ -58,6 +58,7 @@ include!("t3.rs");
 include!("worktree.rs");
 include!("telemetry.rs");
 include!("token_economics.rs");
+include!("analytics.rs");
 include!("local_llm.rs");
 include!("core_routes.rs");
 include!("dispatch.rs");

@@ -3,6 +3,9 @@
 export const V1_ROUTES = Object.freeze({
   getAgentRules: "/v1/agent-rules",
   putAgentRules: "/v1/agent-rules",
+  getAnalyticsDigestWeekly: "/v1/analytics/digest/weekly",
+  getAnalyticsExport: "/v1/analytics/export",
+  getAnalyticsFleetScorecard: "/v1/analytics/fleet-scorecard",
   getApprovals: "/v1/approvals",
   postApprovalsIdDecide: "/v1/approvals/{id}/decide",
   postAttachments: "/v1/attachments",

@@ -7,9 +7,10 @@
 
 use crate::{
     analytics_sqlite::{
-        AnalyticsEmitter, AnalyticsEvent, PrOutcomeFact, PrOutcomeKind, try_emit_global,
+        AnalyticsEmitter, AnalyticsEvent, AnalyticsWorker, OpKind, OpMetricFact,
+        PrOutcomeFact, PrOutcomeKind, try_emit_global,
     },
-    pr_watch::{PrLifecycle, PrRef, PrSnapshot, PrTransition, PrWatchError},
+    pr_watch::{PrLifecycle, PrRef, PrSnapshot, PrTransition, PrWatch, PrWatchError},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -125,29 +126,38 @@ pub(crate) fn upsert_with_analytics(
     Ok(true)
 }
 
-/// Record a poll result on an existing link. Missing links stay missing.
+/// Keep thread links optional. The store deduplicates outcomes by repository and PR.
 pub(crate) fn observe(
     links: &mut [PrLink],
-    pr: &PrRef,
-    thread_id: &str,
+    watch: &PrWatch,
     now: &str,
     snapshot: &PrSnapshot,
-    event: Option<PrTransition>,
+    transitions: &[PrTransition],
+    worker: Option<&AnalyticsWorker>,
 ) {
-    observe_with_analytics(links, pr, thread_id, now, snapshot, event, None);
-}
-
-pub(crate) fn observe_with_analytics(
-    links: &mut [PrLink],
-    pr: &PrRef,
-    thread_id: &str,
-    now: &str,
-    snapshot: &PrSnapshot,
-    event: Option<PrTransition>,
-    analytics: Option<&AnalyticsEmitter>,
-) {
-    if let Some(link) = links.iter_mut().find(|l| l.matches(pr, thread_id)) {
-        apply_and_emit(link, now, Some(snapshot), event, analytics);
+    let tx = worker.map(AnalyticsWorker::emitter);
+    if let Some(tx) = &tx
+        && let Some(check) = transitions.iter().find(|t| matches!(t, PrTransition::ChecksPassed | PrTransition::ChecksFailed))
+        && let (Some(start), Some(ts_ms)) = (parse_ts_ms(&watch.created_at), parse_ts_ms(now))
+    {
+        // Elapsed watch time to an observed CI result, not the GitHub job runtime.
+        tx.emit(AnalyticsEvent::OpMetric(OpMetricFact {
+            ts_ms, op_kind: OpKind::CiJob, provider: "github".into(), model: "unknown".into(),
+            repo: format!("{}/{}", watch.pr.owner, watch.pr.repo),
+            task_class: "ci_watch".into(), node: "unknown".into(),
+            duration_ms: ts_ms.saturating_sub(start).max(0) as u64,
+            failed: *check == PrTransition::ChecksFailed,
+            tokens_in: 0, tokens_cached: 0, tokens_write: 0, tokens_out: 0,
+            cost_micro_usd: 0, cache_save_micro_usd: 0, priced_complete: false,
+        }));
+    }
+    let event = transitions.last().copied();
+    if let Some(thread) = watch.thread_id.as_deref()
+        && let Some(link) = links.iter_mut().find(|link| link.matches(&watch.pr, thread))
+    {
+        apply_and_emit(link, now, Some(snapshot), event, tx.as_ref());
+    } else {
+        emit_outcome(&watch.pr, &watch.created_at, now, Some(snapshot), Some(snapshot.state), event, tx.as_ref());
     }
 }
 
@@ -171,7 +181,19 @@ fn apply_and_emit(
     if was_terminal {
         return;
     }
-    let outcome = match (link.state, event) {
+    emit_outcome(&link.pr, &link.linked_at, now, snapshot, link.state, event, analytics);
+}
+
+fn emit_outcome(
+    pr: &PrRef,
+    linked_at: &str,
+    now: &str,
+    snapshot: Option<&PrSnapshot>,
+    state: Option<PrLifecycle>,
+    event: Option<PrTransition>,
+    analytics: Option<&AnalyticsEmitter>,
+) {
+    let outcome = match (state, event) {
         (Some(PrLifecycle::Merged), _) | (_, Some(PrTransition::Merged)) => {
             Some(PrOutcomeKind::Merged)
         }
@@ -184,11 +206,11 @@ fn apply_and_emit(
         return;
     };
     let closed_ms = parse_ts_ms(now).unwrap_or_else(|| Utc::now().timestamp_millis().max(0));
-    let opened_ms = parse_ts_ms(&link.linked_at).unwrap_or(closed_ms).min(closed_ms);
+    let opened_ms = parse_ts_ms(linked_at).unwrap_or(closed_ms).min(closed_ms);
     let ci_runs_total = snapshot.map_or(0, |s| s.checks.total);
     let fact = PrOutcomeFact {
-        repo: format!("{}/{}", link.pr.owner, link.pr.repo),
-        pr_number: link.pr.number,
+        repo: format!("{}/{}", pr.owner, pr.repo),
+        pr_number: pr.number,
         wave: "untagged".to_owned(),
         author_provider: "unknown".to_owned(),
         author_model: "unknown".to_owned(),

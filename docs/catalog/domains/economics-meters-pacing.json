@@ -3,6 +3,9 @@
     "Delegation balance policy": [
       "delegation/balance"
     ],
+    "Local-first analytics": [
+      "analytics"
+    ],
     "Pacing modes": [
       "pacing",
       "providers/pacing-mode"
@@ -58,6 +61,82 @@
       "status": "Live & Wired",
       "summary": "Web Settings includes **Subscription Optimization**.",
       "title": "Subscription Optimization"
+    },
+    {
+      "id": "token-economics",
+      "status": "Live & Wired",
+      "summary": "**Token economics** · {status}. The desktop reads usage totals from the daemon cache. The totals distinguish priced usage from unpriced tokens and report cache savings when rates are available.",
+      "title": "Token economics",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/server.rs",
+          "TokenEconomicsCache::spawn("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "cache.trigger_refresh()"
+        ],
+        [
+          "rust/crates/fw-daemon/src/token_economics.rs",
+          "fn snapshot("
+        ],
+        [
+          "desktop/src/panelS4Feeds.ts",
+          "read(\"GET\", S4_ROUTES.tokenEconomics)"
+        ],
+        [
+          "desktop/src/panelS4Feeds.ts",
+          "V1_ROUTES.getTokenEconomics"
+        ]
+      ]
+    },
+    {
+      "id": "analytics-scorecard",
+      "status": "Live & Wired",
+      "summary": "**Local-first analytics scorecard** · {status}. Watched PRs feed local SQLite through a bounded writer. With a daemon bearer, `fleet-watch ops analytics-scorecard` reads the fleet totals, `analytics-export` returns CSV or JSON and `analytics-weekly` renders a Markdown digest in JST. Missing data stays unknown. A full writer queue can drop observations.",
+      "title": "Local-first analytics scorecard",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/pr_watch.rs",
+          "pr_links::observe("
+        ],
+        [
+          "rust/crates/fw-daemon/src/pr_links.rs",
+          "AnalyticsEvent::PrOutcome("
+        ],
+        [
+          "rust/crates/fw-daemon/src/pr_links.rs",
+          "AnalyticsEvent::OpMetric("
+        ],
+        [
+          "rust/crates/fw-daemon/src/analytics_sqlite.rs",
+          "self.tx.try_send("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "analytics_routes::respond_fleet_scorecard"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "analytics_routes::respond_analytics_export"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "analytics_routes::respond_weekly_digest"
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "(\"GET\", \"/v1/analytics/fleet-scorecard\")"
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "(\"GET\", \"/v1/analytics/export\")"
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "(\"GET\", \"/v1/analytics/digest/weekly\")"
+        ]
+      ]
     }
   ],
   "order": 10,
@@ -67,6 +146,8 @@
     "http/rw_options",
     "meters",
     "token_economics",
-    "balance_input"
+    "balance_input",
+    "analytics_routes",
+    "analytics_sqlite"
   ]
 }

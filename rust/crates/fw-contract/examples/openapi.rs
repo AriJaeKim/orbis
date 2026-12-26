@@ -41,6 +41,13 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/analytics/fleet-scorecard") => read(content::<FleetScorecardResponse>(schemas)),
+        ("GET", "/v1/analytics/export") => {
+            let mut media = content::<FleetScorecardResponse>(schemas);
+            media["text/csv"] = json!({"schema": {"type": "string"}});
+            read(media)
+        }
+        ("GET", "/v1/analytics/digest/weekly") => read(json!({"text/markdown": {"schema": {"type": "string"}}})),
         ("GET", "/v1/traces") => read(content::<TraceListResponse>(schemas)),
         ("DELETE", "/v1/traces") => read(content::<TraceDeletedResponse>(schemas)),
         ("GET", "/v1/traces/{id}") => read(content::<TraceDetailResponse>(schemas)),
@@ -473,6 +480,12 @@ fn main() {
             let query: &[(&str, &str)] = match route.path {
                 schedule_state::NOTEPAD if removes_note => &[("key", "string"), ("all", "boolean")],
                 EVENT_STREAM => &[("since", "string")],
+                "/v1/analytics/digest/weekly" => &[("end_day", "integer")],
+                "/v1/analytics/fleet-scorecard" => &[("window", "string"), ("repo", "string"), ("group_by", "string")],
+                "/v1/analytics/export" => &[
+                    ("window", "string"), ("repo", "string"), ("group_by", "string"),
+                    ("format", "string"), ("gzip", "boolean"),
+                ],
                 "/v1/traces" if removes_traces => &[("thread_id", "string")],
                 "/v1/traces" => &[("thread_id", "string"), ("before_id", "integer"), ("limit", "integer")],
                 "/v1/traces/{id}" => &[("offset", "integer"), ("limit", "integer")],
@@ -515,7 +528,15 @@ fn main() {
                 _ => &[],
             };
             for &(name, kind) in query {
-                let schema = if name == "max_bytes" {
+                let schema = if name == "window" {
+                    json!({"type": kind, "enum": ["7d", "30d", "90d"], "default": "30d"})
+                } else if name == "group_by" {
+                    json!({"type": kind, "enum": ["none", "repo", "model", "task_class", "wave"]})
+                } else if name == "format" {
+                    json!({"type": kind, "enum": ["json", "csv"], "default": "json"})
+                } else if name == "end_day" {
+                    json!({"type": kind, "description": "Inclusive end date in YYYYMMDD format"})
+                } else if name == "max_bytes" {
                     json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
                 } else if name == "view" {
                     json!({"type": kind, "enum": ["full", "summary"], "default": "full"})

@@ -55,6 +55,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::Pacing | Resource::Providers | Resource::DashboardSnapshot | Resource::Ready
         | Resource::T3Quota | Resource::IntegrationStatus | Resource::T3Read(_) | Resource::ColabPacing
         | Resource::ColabStatus | Resource::ColabStop | Resource::ColabClearLock | Resource::ColabSettings
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::RegressionSummary | Resource::TokenEconomics | Resource::TelemetryResources
         | Resource::Peers | Resource::PeerIdentity | Resource::PeerIdentityHost
         | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke

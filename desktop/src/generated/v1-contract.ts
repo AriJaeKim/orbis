@@ -180,6 +180,15 @@ export type EstopSummary = {
   active: boolean;
 };
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
+export type FleetScorecardResponse = {
+  breakdown: Array<unknown>;
+  cycle_time_minutes: unknown;
+  data_completeness: unknown;
+  kpis: unknown;
+  review_turnaround_minutes: unknown;
+  schema_version: number;
+  window: unknown;
+};
 export type HealthResponse = {
   environment: string;
   ok: boolean;
@@ -338,6 +347,9 @@ export type V1Requests = {
 };
 
 export type V1Responses = {
+  getAnalyticsDigestWeekly: string;
+  getAnalyticsExport: FleetScorecardResponse | string;
+  getAnalyticsFleetScorecard: FleetScorecardResponse;
   getApprovals: ApprovalsResponse;
   postApprovalsIdDecide: DecisionResponse;
   postAuthInit: AuthInitResponse;

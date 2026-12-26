@@ -40,8 +40,8 @@
     {
       "id": "merge-train",
       "status": "Live & Wired",
-      "summary": "**Merge train** · {status}. `fleet-watch ops merge-train-plan` orders candidate PRs that combine without a conflict. `merge-train-build` combines the plan into one unreferenced commit, checks it for leftover conflict markers and drops the PRs that fail. The check is not CI. PRs that collide only in generated files stay in, and the answer lists the generators to run. Nothing is merged or pushed. Requires PR watching and worktrees.",
-      "title": "Merge train",
+      "summary": "**Merge train v2** · {status}. `fleet-watch ops merge-train-plan` orders candidate PRs that combine without a conflict. `merge-train-build` combines the plan into one unreferenced commit, checks it for leftover conflict markers and drops the PRs that fail. Bounded parallel checks and bisection isolate failures, including combinations of changes. Run CI separately. PRs that collide only in generated files stay in, and the answer lists the generators to run. Nothing is merged or pushed. Requires PR watching and worktrees.",
+      "title": "Merge train v2",
       "wiring_checks": [
         [
           "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
@@ -58,6 +58,26 @@
         [
           "rust/crates/fw-cli/src/ops.rs",
           "\"/v1/merge-train/build\""
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/routes.rs",
+          "watcher.build_merge_train("
+        ],
+        [
+          "rust/crates/fw-daemon/src/pr_watch/train.rs",
+          "merge_train::build_rollup("
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/build.rs",
+          "checker.find_culprit("
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/bisect.rs",
+          "par_map(&fresh"
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/bisect.rs",
+          "ddmin("
         ]
       ]
     },
