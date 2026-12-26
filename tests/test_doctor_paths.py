@@ -477,6 +477,43 @@ class DoctorPathTests(unittest.TestCase):
                         self.assertEqual(doctor.redact_obj(value), expected)
                         self.assertEqual(doctor.redact_obj(value, homes=known), expected)
 
+    def test_shell_escaped_double_quotes_inside_path_values(self) -> None:
+        for root in (PurePosixPath("/srv/profiles"), PurePosixPath("/Users")):
+            home = root / 'Maria "MJ" Lyon'
+            known = doctor.home_pattern(home)
+            shorter = doctor.home_pattern(root / "Maria")
+            escaped = str(home).replace('"', r'\"')
+            for before in ("", "/usr/bin:"):
+                text = f'PATH="{before}{escaped}/bin:/bin" python --version'
+                masked = f'PATH="{before}~/bin:/bin" python --version'
+                for value, expected in ((text, masked), (json.dumps(text), json.dumps(masked)),
+                                        (json.dumps(text).replace(r'\"', r"\u0022"),
+                                         json.dumps(masked).replace(r'\"', r"\u0022")),
+                                        (json.dumps(text).replace(r"\\", r"\u005c"), json.dumps(masked))):
+                    with self.subTest(value=value):
+                        self.assertEqual(doctor.redact_obj(value, homes=known), expected)
+                        if root == PurePosixPath("/Users"):
+                            self.assertEqual(doctor.redact_obj(value), expected)
+                            self.assertEqual(doctor.redact_obj(value, homes=shorter), expected)
+
+    def test_escaped_apostrophes_before_the_last_path_entry(self) -> None:
+        for root, sep in ((PurePosixPath("/Users"), ":"), (PurePosixPath("/home"), ":"),
+                          (PureWindowsPath("C:/Users"), ";")):
+            home = root / "Maria"
+            known = doctor.home_pattern(home)
+            for before in (r"/opt/O\'Neil/bin", r"/opt/O\'Neil\'s\ Tools/bin"):
+                args = " python -m pip install https://example.org/pkg.whl"
+                command = f"PATH={before}{sep}{home}{args}"
+                masked = f"PATH={before}{sep}~{args}"
+                for value, expected in ((command, masked), (json.dumps(command), json.dumps(masked)),
+                                        (json.dumps(command).replace("'", r"\u0027"),
+                                         json.dumps(masked).replace("'", r"\u0027")),
+                                        (json.dumps(command).replace(r"\\", r"\u005C"),
+                                         json.dumps(masked).replace(r"\\", r"\u005C"))):
+                    with self.subTest(value=value):
+                        self.assertEqual(doctor.redact_obj(value), expected)
+                        self.assertEqual(doctor.redact_obj(value, homes=known), expected)
+
     def test_mixed_json_separators_in_windows_file_urls(self) -> None:
         for home, prefix, path in (
             (r"D:\Profiles\Alice Smith", r"file:\/\u002F\u002f", r"D:\/Profiles\u002fAlice%20Smith"),

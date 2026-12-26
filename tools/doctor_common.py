@@ -41,7 +41,8 @@ _PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_JSON_QUOTE})"
 # A shell apostrophe closes and reopens a quote, even inside an option.
 _APOSTROPHE = r"(?:'|\\u0027)"
 _SHELL_APOSTROPHE = rf"""{_APOSTROPHE}(?:\\?"{_APOSTROPHE}\\?"|\\{{1,2}}{_APOSTROPHE}){_APOSTROPHE}"""
-_POSIX_ESCAPE = rf"\\{{1,2}}(?:{_APOSTROPHE}| )"
+_JSON_BACKSLASH = r"(?:\\\\|\\u005[cC])"
+_POSIX_ESCAPE = rf"(?:{_JSON_BACKSLASH}|\\)(?:{_APOSTROPHE}| )"
 _JSON_SEPARATOR = rf"(?:{_JSON_SLASH}|\\u005[cC])"
 _FORWARD_SLASH = rf"(?:\\?/|{_JSON_SLASH})"
 # Keep the exact spelling of a local file URL, including mixed JSON escapes.
@@ -112,26 +113,33 @@ _COMMAND_BREAK = rf"&&|{_FLAG}|&(?=[a-zA-Z]:[/\\])"
 # In an unquoted PATH assignment, require a list delimiter beyond any drive.
 _OPTION_SPACE = r"(?:[ \t]|\\t|\\u00(?:09|20))"
 _VALUE_START = rf"(?:(?<=[=;:])|(?<![\w.-])--?[\w.-]+{_OPTION_SPACE}+)"
+_JSON_DOUBLE = r'(?:\\"|\\u0022)'
+_JSON_INNER_DOUBLE = rf"{_JSON_BACKSLASH}{_JSON_DOUBLE}"
 # Both "--home=..." and --home "..." must close with their own quote.
 _OPTION_OR_LIST = (
-    rf'''(?P<option>(?P<double>(?:(?<=")|(?<=\\u0022))[\w.-]+=|{_VALUE_START}(?:\\?"|\\u0022))'''
+    rf'''(?P<option>(?P<double>(?:(?<=")|(?<=\\u0022))[\w.-]+=|{_VALUE_START}(?:(?P<raw_double>")|{_JSON_DOUBLE}))'''
     rf"""|(?P<single>(?:(?<=')|(?<=\\u0027))[\w.-]+=|{_VALUE_START}(?:\\?'|\\u0027))"""
     r"""|(?<![\w.-])(?i:PATH=)(?=[^'"=\r\n]*(?:;|(?<!=[a-zA-Z]):))|(?<=[;:]))"""
 )
-# A PATH token can mix quoted spans, escaped spaces and unquoted entries.
-# Keep JSON escapes intact so the report retains the original shell spelling.
-_DOUBLE = r'(?:\\?"|\\u0022)'
-_SINGLE = r"(?:\\?'|\\u0027)"
+# In plain shell text \" is an inner quote. In JSON it can end the span,
+# unless a separately encoded shell backslash escapes it.
+_DOUBLE = rf'(?:{_JSON_DOUBLE}|")'
+_JSON_SPECIAL = rf"(?:{_JSON_BACKSLASH}|{_JSON_DOUBLE})"
+_JSON_DOUBLE_CHAR = (
+    rf"{_JSON_BACKSLASH}(?:{_JSON_SPECIAL}|(?!{_JSON_SPECIAL}))"
+    rf"|(?!{_JSON_SPECIAL})[^\r\n]"
+)
 # A surname apostrophe or a shell quote escape does not end the span.
-_SINGLE_END = rf"(?!{_SHELL_APOSTROPHE}){_SINGLE}(?!{_NAME_LETTER})"
+_SINGLE_END = rf"(?!{_SHELL_APOSTROPHE}){_APOSTROPHE}(?!{_NAME_LETTER})"
 _SINGLE_CHAR = rf"{_SHELL_APOSTROPHE}|(?!{_SHELL_APOSTROPHE}|{_SINGLE_END})[^\r\n]"
 _PATH_QUOTED = (
-    rf"{_DOUBLE}(?:(?!{_DOUBLE})[^\r\n])*{_DOUBLE}"
-    rf"|{_SINGLE}(?:{_SINGLE_CHAR})*{_SINGLE_END}"
+    r'"(?:\\[^\r\n]|[^"\\\r\n])*"'
+    rf"|{_JSON_DOUBLE}(?:{_JSON_DOUBLE_CHAR})*{_JSON_DOUBLE}"
+    rf"|{_APOSTROPHE}(?:{_SINGLE_CHAR})*{_SINGLE_END}"
 )
-_PATH_PLAIN = rf"""(?:\\{{1,2}} |(?!{_DOUBLE}|{_SINGLE}|\\{{1,2}} )[^\s'"=])"""
+_PATH_PLAIN = rf"""(?:{_POSIX_ESCAPE}|(?!{_DOUBLE}|{_APOSTROPHE}|{_POSIX_ESCAPE})[^\s'"=])"""
 _PATH_SPANS = re.compile(rf"(?P<quoted>{_PATH_QUOTED})|{_PATH_PLAIN}+")
-_PATH_OPEN = re.compile(rf"{_DOUBLE}|{_SINGLE}")
+_PATH_OPEN = re.compile(rf"{_DOUBLE}|{_APOSTROPHE}")
 # The final unquoted entry before a command is a shell argument. Keep any
 # preceding entries together, without splitting a Windows drive at its colon.
 _PATH_ASSIGNMENT = (
@@ -150,7 +158,10 @@ _SEGMENT_START = (
 )
 _OPTION_END = r"""(?(double)"|(?(single)'|['"]))"""
 _CLOSING_QUOTE = rf"""(?(quote)(?P=quote)|{_OPTION_END})(?!{_NAME_LETTER})"""
-_ESCAPED_INNER_QUOTE = r"""(?(double)\\u0027|(?(single)\\(?:u0022|")|(?!)))"""
+_ESCAPED_INNER_QUOTE = (
+    rf'(?(double)(?:\\u0027|(?(raw_double)\\"|{_JSON_INNER_DOUBLE}))'
+    rf'|(?(single){_JSON_DOUBLE}|(?!)))'
+)
 _SEGMENT_STOP = rf"{_CLOSING_QUOTE}|{_COMMAND_BREAK}|{_ERROR_SUFFIX}|{_TEXT_SUFFIX}"
 _SEGMENT_CHAR = (
     rf"{_SHELL_APOSTROPHE}|(?!{_JSON_ESCAPE}){_ESCAPED_INNER_QUOTE}|(?!{_SHELL_APOSTROPHE}|{_SEGMENT_STOP})"
@@ -268,6 +279,8 @@ def _home_literal(home: PurePath, path: str) -> str:
             raw = (r"\\{0,3}" if char in {'"', "\\"} else r"\\{0,2}") + raw
         if char == "'":
             raw = _SHELL_APOSTROPHE + "|" + raw
+        elif char == '"':
+            raw = rf'{_JSON_INNER_DOUBLE}|\\{{0,2}}"'
         variants = (char, char.swapcase()) if insensitive and char.isalpha() else (char,)
         if windows and char == "/":
             variants = ("/", "\\")
