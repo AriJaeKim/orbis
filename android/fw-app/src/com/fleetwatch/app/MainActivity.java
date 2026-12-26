@@ -471,9 +471,11 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(v, url, favicon);
+                long id = connectionState.onNavigationStarted(savedUrl(MainActivity.this), url);
+                if (id < 0) return;
                 clearPendingAudioPermissionRequest();
-                currentNavigationUrl = url != null ? url : "";
-                currentNavigationId = connectionState.onNavigationStarted(currentNavigationUrl);
+                currentNavigationUrl = url;
+                currentNavigationId = id;
                 lastBackMs = -1;
                 progress.animate().cancel();
                 progress.setScaleX(PROGRESS_START_FRACTION);
@@ -484,10 +486,11 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
+                String server = savedUrl(MainActivity.this);
+                if (!MicBridge.isSameOriginIgnoringFragment(server, url)) return;
                 progress.setScaleX(1f);
                 progress.animate().alpha(0f).setDuration(PROGRESS_FADE_MS)
                         .withEndAction(() -> progress.setVisibility(View.GONE)).start();
-                String server = savedUrl(MainActivity.this);
                 ConnectionStateDecider.PageFinish page = connectionState.onPageFinished(
                         currentNavigationId, currentNavigationUrl, server, url, v.getUrl(),
                         !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this));
@@ -529,18 +532,17 @@ public final class MainActivity extends Activity {
                         currentNavigationId, server, url, status, response.getReasonPhrase());
                 if (error == null) return;
                 renderOfflineError(server, error, request.getUrl(), error.retryTransport ? "" : "HTTP " + status);
-                if (status >= 500 && MicBridge.isSameOriginIgnoringFragment(server, url)) probeServers(false, false);
+                if (status >= 500) probeServers(false, false);
             }
 
             @Override
             public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
                 handler.cancel();
                 String failingUrl = error != null ? error.getUrl() : null;
-                if (failingUrl != null && !MicBridge.isSameOriginIgnoringFragment(
-                        savedUrl(MainActivity.this), failingUrl)) {
-                    return;
+                if (failingUrl != null) {
+                    showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE,
+                            true, Uri.parse(failingUrl), "");
                 }
-                showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true);
             }
         });
     }
@@ -1029,9 +1031,6 @@ public final class MainActivity extends Activity {
         connectionState.onLoadRequested();
         String saved = savedUrl(this);
         if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            if (webView != null) {
-                webView.stopLoading();
-            }
             showVpnError(saved);
             return;
         }
@@ -1291,11 +1290,8 @@ public final class MainActivity extends Activity {
         return overlay;
     }
 
-    private void showOfflineError(int code, boolean tlsFailure) {
-        showOfflineError(code, tlsFailure, null, "");
-    }
-
     private void showVpnError(String server) {
+        if (webView != null) webView.stopLoading();
         ConnectionStateDecider.Decision error = connectionState.onVpnLost(currentNavigationId, server);
         if (error != null) renderOfflineError(server, error, null, "");
     }
@@ -1480,7 +1476,11 @@ public final class MainActivity extends Activity {
         connectionState.onLoadRequested();
         String saved = savedUrl(this);
         if (saved.isEmpty()) {
-            showOfflineError(0, false);
+            if (webView != null) webView.stopLoading();
+            ConnectionStateDecider.Decision setup = ConnectionStateDecider.decide(false, 0, false, saved);
+            if (connectionState.onMainFrameFailure(currentNavigationId, setup)) {
+                renderOfflineError(saved, setup, null, "");
+            }
             showUrlDialog();
             return;
         }

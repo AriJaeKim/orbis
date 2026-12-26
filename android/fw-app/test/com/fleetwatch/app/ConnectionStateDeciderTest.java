@@ -36,6 +36,7 @@ public final class ConnectionStateDeciderTest {
         vpnRoutesAndNetworkTransitions();
         vpnLossDuringRecoveryRestoresRetry();
         vpnBlockedRequestRestoresRetry();
+        previousServerCannotReplaceVpnFailure();
         serverDenialAcrossVpnTransition();
         authorizationRejectionBlocksReachablePeer();
         fragmentTimeoutRecovers();
@@ -46,7 +47,7 @@ public final class ConnectionStateDeciderTest {
         liveAndNonTransportFailuresDoNotReload();
         unsafeHealthDoesNotRecover();
         pausedAndManualRetriesInvalidateWork();
-        System.out.println("PASS: 29 tests, " + assertions + " assertions");
+        System.out.println("PASS: 30 tests, " + assertions + " assertions");
     }
 
     private static ConnectionStateDecider foreground() {
@@ -56,7 +57,7 @@ public final class ConnectionStateDeciderTest {
     }
 
     private static long fail(ConnectionStateDecider state, int code) {
-        long id = state.onNavigationStarted(SERVER);
+        long id = state.onNavigationStarted(SERVER, SERVER);
         equal(true, state.onMainFrameFailure(id, ConnectionStateDecider.decide(true, code, false, SERVER)));
         return id;
     }
@@ -101,7 +102,7 @@ public final class ConnectionStateDeciderTest {
         for (int i = 0; i < 5; i++) equal(ProbeAction.UNAVAILABLE, check(state, 200));
         equal(ProbeAction.UNAVAILABLE, check(state, 503));
         equal(ProbeAction.RETRY_CURRENT, check(state, 200));
-        long live = state.onNavigationStarted(SERVER);
+        long live = state.onNavigationStarted(SERVER, SERVER);
         equal(true, state.onPageFinished(live, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
         fail(state, ConnectionStateDecider.ERROR_CONNECT);
         equal(ProbeAction.RETRY_CURRENT, check(state, 200));
@@ -129,7 +130,7 @@ public final class ConnectionStateDeciderTest {
         back.check(url -> { equal(SERVER, url); return 200; });
         equal(ProbeAction.SWITCH, back.finish(PEER, url -> true));
         equal(SERVER, back.selected());
-        state.onNavigationStarted(SERVER);
+        state.onNavigationStarted(SERVER, SERVER);
         Probe drain = state.beginProbe(new ServerHistory(SERVER, PEER, ""), null, true);
         drain.check(url -> { equal(PEER, url); return 200; });
         equal(ProbeAction.SWITCH, drain.finish(SERVER, url -> true));
@@ -170,7 +171,7 @@ public final class ConnectionStateDeciderTest {
     }
 
     private static long startVpnRecovery(ConnectionStateDecider state) {
-        long first = state.onNavigationStarted(VPN_SERVER);
+        long first = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
         state.onMainFrameFailure(first, ConnectionStateDecider.decide(
                 true, ConnectionStateDecider.ERROR_TIMEOUT, false, VPN_SERVER));
         equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
@@ -180,7 +181,7 @@ public final class ConnectionStateDeciderTest {
     private static void vpnBlockedRequestRestoresRetry() {
         ConnectionStateDecider state = foreground();
         long first = startVpnRecovery(state);
-        long retry = state.onNavigationStarted(VPN_SERVER);
+        long retry = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
         String page = VPN_SERVER + "/index.html#events";
         equal(null, state.onMainFrameHttpError(first, VPN_SERVER, page, 403, state.vpnBlockedReason));
         equal(false, state.waitingForTransport());
@@ -192,22 +193,56 @@ public final class ConnectionStateDeciderTest {
         equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
 
         for (String server : new String[] {SERVER, VPN_SERVER}) {
-            long id = state.onNavigationStarted(server);
+            long id = state.onNavigationStarted(server, server);
             equal(false, state.onMainFrameHttpError(id, server, server, 403, "Forbidden").retryTransport);
             equal(false, state.waitingForTransport());
             equal(null, state.beginProbe(new ServerHistory(server, "", ""), null, false));
         }
-        equal(false, state.onMainFrameHttpError(
-                state.onNavigationStarted(PEER), VPN_SERVER, PEER, 403, state.vpnBlockedReason).retryTransport);
-        equal(false, state.onMainFrameHttpError(
-                state.onNavigationStarted(VPN_SERVER), VPN_SERVER, page, 401, state.vpnBlockedReason).retryTransport);
+        long id = state.onNavigationStarted(VPN_SERVER, page);
+        equal(null, state.onMainFrameHttpError(id, VPN_SERVER, PEER, 403, state.vpnBlockedReason));
+        equal(false, state.onMainFrameHttpError(id, VPN_SERVER, page, 401, state.vpnBlockedReason).retryTransport);
+    }
+
+    private static void previousServerCannotReplaceVpnFailure() {
+        for (boolean callback : new boolean[] {true, false}) {
+            ConnectionStateDecider state = foreground();
+            String oldPage = PEER + "/#/orchestrator";
+            long id = state.onNavigationStarted(PEER, oldPage);
+            state.onLoadRequested();
+            equal(true, state.onVpnLost(id, VPN_SERVER).retryTransport);
+            equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
+            Probe recovery = state.beginProbe(new ServerHistory(VPN_SERVER, PEER, ""), null, false);
+
+            // The new load stopped at its VPN check. Queued callbacks still carry the old navigation ID.
+            equal(null, state.onMainFrameHttpError(id, VPN_SERVER, oldPage, 403, "Forbidden"));
+            equal(-1L, state.onNavigationStarted(VPN_SERVER, oldPage));
+            equal(null, state.onMainFrameHttpError(id, VPN_SERVER, oldPage, 500, "Server Error"));
+            equal(null, state.onMainFrameError(id, VPN_SERVER, oldPage, 0, false));
+            equal(null, state.onMainFrameError(id, VPN_SERVER, oldPage,
+                    ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true));
+            equal(null, state.onMainFrameError(id, VPN_SERVER, oldPage, ConnectionStateDecider.ERROR_TIMEOUT, false));
+            equal(false, state.onPageFinished(id, oldPage, VPN_SERVER, oldPage, oldPage, false).clearOverlay);
+            equal(true, state.waitingForTransport());
+
+            recovery.check(url -> { equal(VPN_SERVER, url); return 200; });
+            if (callback) {
+                equal(true, state.onNetworkChanged(7, EnumSet.of(Transport.VPN, Transport.TAILSCALE), true, true));
+            }
+            equal(callback ? ProbeAction.IGNORE : ProbeAction.RETRY_CURRENT,
+                    recovery.finish(VPN_SERVER, url -> true));
+            long live = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
+            equal(id + 1, live);
+            equal(-1L, state.onNavigationStarted(VPN_SERVER, oldPage));
+            equal(null, state.onMainFrameHttpError(live, VPN_SERVER, oldPage, 401, "Unauthorized"));
+            equal(true, state.onPageFinished(live, VPN_SERVER, VPN_SERVER, VPN_SERVER, VPN_SERVER, true).clearOverlay);
+        }
     }
 
     private static void serverDenialAcrossVpnTransition() {
         ConnectionStateDecider state = foreground();
         EnumSet<Transport> vpn = EnumSet.of(Transport.WIFI, Transport.VPN, Transport.TAILSCALE);
         equal(false, state.onNetworkChanged(7, vpn, true, true));
-        long id = state.onNavigationStarted(VPN_SERVER);
+        long id = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
         equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
         equal(false, state.onMainFrameHttpError(id, VPN_SERVER, VPN_SERVER, 403, "Forbidden").retryTransport);
         equal(null, state.onPageFinished(id, VPN_SERVER, VPN_SERVER, VPN_SERVER, VPN_SERVER, false).transportFailure);
@@ -226,7 +261,7 @@ public final class ConnectionStateDeciderTest {
             ConnectionStateDecider state = foreground();
             ServerHistory history = new ServerHistory(VPN_SERVER, PEER, "");
             equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.VPN, Transport.TAILSCALE), true, true));
-            long id = state.onNavigationStarted(VPN_SERVER);
+            long id = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
             Probe stale = state.beginProbe(history, null, false);
             stale.check(vpnDown);
             equal(PEER, stale.selected());
@@ -255,7 +290,7 @@ public final class ConnectionStateDeciderTest {
     private static void fragmentTimeoutRecovers() {
         ConnectionStateDecider state = foreground();
         String page = SERVER + "/#/orchestrator";
-        long id = state.onNavigationStarted(page);
+        long id = state.onNavigationStarted(SERVER, page);
         equal(null, state.onMainFrameError(id, SERVER, PEER + "/#/orchestrator",
                 ConnectionStateDecider.ERROR_TIMEOUT, false));
         equal(false, state.waitingForTransport());
@@ -263,7 +298,7 @@ public final class ConnectionStateDeciderTest {
                 ConnectionStateDecider.ERROR_TIMEOUT, false).retryTransport);
         equal(false, state.onPageFinished(id, page, SERVER, page, page, true).clearOverlay);
         equal(ProbeAction.RETRY_CURRENT, check(state, 200));
-        long retry = state.onNavigationStarted(page);
+        long retry = state.onNavigationStarted(SERVER, page);
         equal(true, state.onPageFinished(retry, page, SERVER, page, page, true).clearOverlay);
     }
 
@@ -276,10 +311,10 @@ public final class ConnectionStateDeciderTest {
                 String server = local ? VPN_SERVER : SERVER;
                 String request = server + "/";
                 String page = request + "#/orchestrator";
-                long id = state.onNavigationStarted(server);
+                long id = state.onNavigationStarted(server, server);
                 equal(true, state.onPageFinished(id, server, server, server, server, true).clearOverlay);
                 state.onLoadRequested();
-                if (!errorFirst) id = state.onNavigationStarted(page);
+                if (!errorFirst) id = state.onNavigationStarted(server, page);
                 if (local) {
                     equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
                     equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.VPN, Transport.TAILSCALE), true, true));
@@ -287,7 +322,7 @@ public final class ConnectionStateDeciderTest {
                 equal(local, state.onMainFrameHttpError(id, server, request, status,
                         local ? state.vpnBlockedReason : reason).retryTransport);
                 Probe failover = status == 500 ? tick(state, PEER) : null;
-                if (errorFirst) id = state.onNavigationStarted(page);
+                if (errorFirst) id = state.onNavigationStarted(server, page);
                 equal(false, state.onPageFinished(id, page, server, page, page, true).clearOverlay);
                 equal(local, state.waitingForTransport());
                 if (local) {
@@ -298,7 +333,7 @@ public final class ConnectionStateDeciderTest {
                     equal(PEER, failover.selected());
                 } else {
                     equal(null, tick(state, PEER));
-                    long next = state.onNavigationStarted(page);
+                    long next = state.onNavigationStarted(server, page);
                     equal(true, state.onPageFinished(next, page, server, page, page, true).clearOverlay);
                 }
             }
@@ -313,7 +348,7 @@ public final class ConnectionStateDeciderTest {
             Probe obsolete = tick(state, PEER);
             if (manual) state.onLoadRequested();
             String next = manual ? SERVER : SERVER + "/other";
-            long id = state.onNavigationStarted(next);
+            long id = state.onNavigationStarted(SERVER, next);
             equal(ProbeAction.IGNORE, obsolete.finish(SERVER, url -> true));
             equal(true, state.onPageFinished(id, next, SERVER, next, next, true).clearOverlay);
         }
@@ -329,7 +364,7 @@ public final class ConnectionStateDeciderTest {
             EnumSet<Transport> cell = EnumSet.of(Transport.CELLULAR);
             equal(false, state.onNetworkChanged(7, tailnet ? vpn : wifi, true, false));
             for (int attempt = 0; attempt < 3; attempt++) {
-                long id = state.onNavigationStarted(server);
+                long id = state.onNavigationStarted(server, server);
                 if (attempt == 1 && tailnet) equal(false, state.onNetworkChanged(7, wifi, true, false));
                 if (attempt > 0) {
                     equal(false, state.onNetworkChanged(tailnet ? 7 : 8, tailnet ? vpn : cell, true, false));
@@ -349,7 +384,7 @@ public final class ConnectionStateDeciderTest {
         EnumSet<Transport> vpn = EnumSet.of(Transport.WIFI, Transport.VPN, Transport.TAILSCALE);
         equal(false, state.onNetworkChanged(7, vpn, true, true));
         startVpnRecovery(state);
-        long retry = state.onNavigationStarted(VPN_SERVER);
+        long retry = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
         equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
         equal(false, state.onNetworkChanged(7, vpn, true, true));
         equal(false, state.waitingForTransport());
@@ -358,7 +393,7 @@ public final class ConnectionStateDeciderTest {
         equal(true, state.onMainFrameFailure(retry, timeout));
         equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
         // A second page timeout without another outage must not start a reload loop.
-        long next = state.onNavigationStarted(VPN_SERVER);
+        long next = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
         equal(false, state.onNetworkChanged(7, vpn, true, true));
         equal(true, state.onMainFrameFailure(next, timeout));
         equal(ProbeAction.UNAVAILABLE, healthyVpnServer(state));
@@ -372,7 +407,7 @@ public final class ConnectionStateDeciderTest {
             ConnectionStateDecider state = foreground();
             equal(false, state.onNetworkChanged(7, vpn, true, true));
             long first = startVpnRecovery(state);
-            long retry = state.onNavigationStarted(VPN_SERVER);
+            long retry = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
             equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
             equal(null, state.onPageFinished(first, server, server, page, page, false).transportFailure);
             equal(null, state.onPageFinished(retry, server, server, page, server, false).transportFailure);
@@ -392,14 +427,14 @@ public final class ConnectionStateDeciderTest {
                 equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
             }
             equal(false, state.waitingForTransport());
-            long live = state.onNavigationStarted(VPN_SERVER);
+            long live = state.onNavigationStarted(VPN_SERVER, VPN_SERVER);
             equal(true, state.onPageFinished(live, server, server, page, page, true).clearOverlay);
         }
     }
 
     private static void liveAndNonTransportFailuresDoNotReload() {
         ConnectionStateDecider state = foreground();
-        long live = state.onNavigationStarted(SERVER);
+        long live = state.onNavigationStarted(SERVER, SERVER);
         equal(true, state.onPageFinished(live, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
         equal(null, tick(state, ""));
         Probe liveProbe = tick(state, PEER);
@@ -474,7 +509,7 @@ public final class ConnectionStateDeciderTest {
         equal(false, state.onPageFinished(failed, peer, peer, peer, peer, true).clearOverlay);
         equal(false, state.canFailOverTo(SERVER + "/"));
         equal(true, state.canFailOverTo("https://third.example.com"));
-        long retry = state.onNavigationStarted(peer);
+        long retry = state.onNavigationStarted(peer, peer);
         equal(false, state.onPageFinished(failed, peer, peer, peer, peer, true).clearOverlay);
         equal(false, state.canFailOverTo(SERVER));
         equal(true, state.onPageFinished(retry, peer, peer, peer, peer, true).clearOverlay);
@@ -485,7 +520,7 @@ public final class ConnectionStateDeciderTest {
         ConnectionStateDecider state = new ConnectionStateDecider();
         for (int i = 0; i < ServerHistory.MAX_RECENT_URLS; i++) {
             state.recordFailover("https://peer" + i + ".example.com");
-            state.onNavigationStarted(SERVER);
+            state.onNavigationStarted(SERVER, SERVER);
         }
         equal(false, state.canFailOverTo(SERVER));
     }
@@ -495,7 +530,7 @@ public final class ConnectionStateDeciderTest {
         Probe first = tick(state, PEER);
         equal(null, tick(state, PEER));
         first.check(url -> url.equals(SERVER) ? 503 : 200);
-        state.onNavigationStarted(SERVER);
+        state.onNavigationStarted(SERVER, SERVER);
         Probe second = tick(state, PEER);
         equal(ProbeAction.IGNORE, first.finish(SERVER, url -> true));
         second.check(url -> url.equals(SERVER) ? 503 : 200);
@@ -579,7 +614,7 @@ public final class ConnectionStateDeciderTest {
         long failedNavigation = fail(state, ConnectionStateDecider.ERROR_CONNECT);
         equal(false, state.onPageFinished(failedNavigation, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
         equal(true, state.waitingForTransport());
-        long retryNavigation = state.onNavigationStarted(SERVER);
+        long retryNavigation = state.onNavigationStarted(SERVER, SERVER);
         equal(false, state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.decide(
                 true, ConnectionStateDecider.ERROR_CONNECT, false, SERVER)));
         equal(false, state.onPageFinished(failedNavigation, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
@@ -589,7 +624,7 @@ public final class ConnectionStateDeciderTest {
 
     private static void redirectedPageStillGetsTrustedFeatures() {
         ConnectionStateDecider state = new ConnectionStateDecider();
-        long id = state.onNavigationStarted(SERVER);
+        long id = state.onNavigationStarted(SERVER, SERVER);
         for (String url : new String[] {SERVER + "/", SERVER + "/index.html"}) {
             ConnectionStateDecider.PageFinish page = state.onPageFinished(id, SERVER, SERVER, url, url, true);
             equal(true, page.injectPhoneSettings);

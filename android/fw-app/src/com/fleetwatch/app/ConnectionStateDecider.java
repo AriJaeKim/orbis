@@ -126,7 +126,9 @@ final class ConnectionStateDecider {
         return fragment < 0 ? url : url.substring(0, fragment);
     }
 
-    long onNavigationStarted(String url) {
+    long onNavigationStarted(String server, String url) {
+        // stopLoading cannot retract callbacks already queued by the previous server.
+        if (!MicBridge.isSameOriginIgnoringFragment(server, url)) return -1;
         // Chromium can report the HTTP error before committing its error document.
         // Only that document inherits the failure and any in-flight peer probe.
         boolean errorPage = pendingHttpDocument != null && pendingHttpDocument.equals(documentUrl(url));
@@ -158,8 +160,8 @@ final class ConnectionStateDecider {
     }
 
     Decision onMainFrameError(long navigationId, String server, String url, int code, boolean tlsFailure) {
-        if (transportFailure(code) && !MicBridge.isSameOriginIgnoringFragment(server, url)) return null;
-        Decision error = decide(!server.isEmpty(), code, tlsFailure, server);
+        if (!MicBridge.isSameOriginIgnoringFragment(server, url)) return null;
+        Decision error = decide(true, code, tlsFailure, server);
         return onMainFrameFailure(navigationId, error) ? error : null;
     }
 
