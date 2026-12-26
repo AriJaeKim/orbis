@@ -62,6 +62,7 @@ is_truthy() {
 }
 
 die() {
+  trap '' HUP INT TERM QUIT PIPE
   printf 'orbis-install: %s\n' "$1" >&2
   exit 1
 }
@@ -150,7 +151,15 @@ download_file() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_DOWNLOAD_MAX_SECONDS" -A "orbis-installer" -o "$out" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --timeout="$HTTP_CONNECT_TIMEOUT_SECONDS" -U "orbis-installer" -O "$out" "$url"
+    set -- -q --timeout="$HTTP_CONNECT_TIMEOUT_SECONDS" -U "orbis-installer" -O "$out" "$url"
+    if is_truthy "$DRY_RUN"; then
+      # GNU wget can update ~/.wget-hsts even when the response goes to stdout.
+      case "$(wget --help 2>&1 || :)" in
+        *--no-hsts*) set -- --no-hsts "$@" ;;
+        *--hsts-file*) set -- --hsts-file=/dev/null "$@" ;;
+      esac
+    fi
+    wget "$@"
   else
     die "neither 'curl' nor 'wget' is available to download files."
   fi
@@ -263,11 +272,17 @@ need_cmd mktemp
 
 TEMP_DIR=""
 STAGE_DIR=""
+LOCK_DIR="$INSTALL_DIR/.orbis-install.lock"
+lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer."
+# Skip the downloads if already busy. Only mkdir below grants ownership.
+[ ! -d "$LOCK_DIR" ] || die "$lock_error"
+lock_state=free
+pending_exit=0
 rollback_files=""
 cleanup() {
-  status=$?
-  trap '' HUP INT TERM
+  trap '' HUP INT TERM QUIT PIPE
   trap - EXIT
+  status=$1
   restore_failed=0
   for name in $rollback_files; do
     # A successful rename consumes its source, even if interrupted immediately afterwards.
@@ -285,15 +300,29 @@ cleanup() {
   elif [ -n "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR" || status=1
   fi
+  if [ "$lock_state" = held ]; then
+    rmdir "$LOCK_DIR" || status=1
+  fi
   if [ -n "$TEMP_DIR" ]; then
     rm -rf "$TEMP_DIR" || status=1
   fi
   exit "$status"
 }
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+signal_exit() {
+  trap '' HUP INT TERM QUIT PIPE
+  # A trap can run after mkdir returns but before the shell records ownership.
+  if [ "$lock_state" = acquiring ]; then
+    pending_exit=$1
+  else
+    exit "$1"
+  fi
+}
+trap 'cleanup "$?"' EXIT
+trap 'signal_exit 129' HUP
+trap 'signal_exit 130' INT
+trap 'signal_exit 143' TERM
+trap 'signal_exit 131' QUIT
+trap 'signal_exit 141' PIPE
 
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orbis-install.XXXXXXXX")"
 ARCHIVE_PATH="${TEMP_DIR}/${ASSET_NAME}"
@@ -326,6 +355,14 @@ fi
 printf 'SHA-256 verified: %s\n' "$ACTUAL_HASH"
 
 mkdir -p "$EXTRACT_DIR" "$INSTALL_DIR"
+lock_state=acquiring
+if (trap '' HUP INT TERM QUIT PIPE; mkdir "$LOCK_DIR"); then
+  lock_state=held
+else
+  lock_state=free
+fi
+[ "$pending_exit" -eq 0 ] || exit "$pending_exit"
+[ "$lock_state" = held ] || die "$lock_error"
 tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
 
 # Stage on the destination filesystem so each promotion is a rename.

@@ -56,7 +56,7 @@ class MacInstallTests(unittest.TestCase):
                               input=FIXTURES + inject + "\n" + (ROOT / "install.sh").read_text(encoding="utf8"),
                               text=True, capture_output=True, timeout=30)
 
-    def release(self, root, arch, corrupt=False, *, missing=None, cli_exit=0):
+    def release(self, root, arch, corrupt=False, *, missing=None, cli_exit=0, cli_script=b""):
         name = f"fleet-watch-v1.2.3-macos-{arch}.tar.gz"
         with tarfile.open(root / name, "w:gz") as tar:
             for binary in ("fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp", "LICENSE", "NOTICE"):
@@ -65,7 +65,7 @@ class MacInstallTests(unittest.TestCase):
                 info = tarfile.TarInfo("bundle/" + binary)
                 content = b'#!/bin/sh\necho "$@" > ' + binary.encode() + b'.called\n'
                 if binary == "fleet-watch":
-                    content += f"exit {cli_exit}\n".encode()
+                    content += cli_script + f"exit {cli_exit}\n".encode()
                 info.size = len(content)
                 tar.addfile(info, io.BytesIO(content))
         digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
@@ -129,18 +129,73 @@ mv() {
 """)
         self.assertIn("injected promotion failure", result.stderr)
 
-    def test_term_immediately_after_rename_restores_previous_files(self):
-        result = self.check_rollback(inject=r"""
+    def test_signal_immediately_after_rename_restores_previous_files(self):
+        for signal, status in (("TERM", 143), ("QUIT", 131), ("PIPE", 141)):
+            with self.subTest(signal=signal):
+                result = self.check_rollback(inject=r"""
 mv() {
   for dest do :; done
   command mv "$@" || return $?
   if [ "$dest" = "$INSTALL_DIR/fw-daemon" ]; then
     unset -f mv
-    kill -TERM "$$"
+    kill -SIGNAL "$$"
   fi
+}
+""".replace("SIGNAL", signal))
+                self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_overlapping_install_cannot_replace_files_or_unlock_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "Orbis' bin"
+            target.mkdir()
+            (target / "fleet-watch").write_bytes(b"original")
+            (root / "second.sh").write_bytes(FIXTURES.encode() + (ROOT / "install.sh").read_bytes())
+            # Run the contender synchronously inside the owner's smoke check.
+            # Without exclusion, it succeeds just before the owner rolls back.
+            self.release(root, "arm64", cli_exit=1, cli_script=b"""
+if [ "${CONTENDER:-}" = 1 ]; then exit 0; fi
+CONTENDER=1 sh ./second.sh --version v1.2.3 > second.log 2>&1
+echo "$?" > second.status
+if [ -d "$ORBIS_INSTALL_DIR/.orbis-install.lock" ]; then echo held > owner.status; fi
+""")
+            result = self.install(root, "arm64", "--version", "v1.2.3")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--version failed", result.stderr)
+            log = (root / "second.log").read_text()
+            self.assertNotEqual((root / "second.status").read_text().strip(), "0", log)
+            self.assertIn("lock", log)
+            self.assertNotIn("Downloading", log)
+            self.assertEqual((root / "owner.status").read_text().strip(), "held")
+            self.assertEqual(list(target.iterdir()), [target / "fleet-watch"])
+            self.assertEqual((target / "fleet-watch").read_bytes(), b"original")
+            self.assertEqual(list((root / "temp files").iterdir()), [])
+
+    def test_signal_during_lock_acquisition_releases_owned_lock(self):
+        result = self.check_rollback(inject=r"""
+mkdir() {
+  command mkdir "$@" || return $?
+  case "$*" in *.orbis-install.lock) kill -TERM "$$";; esac
 }
 """)
         self.assertEqual(result.returncode, 143, result.stderr)
+
+    def test_losing_lock_race_does_not_remove_winners_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.release(root, "arm64")
+            result = self.install(root, "arm64", "--version", "v1.2.3", inject=r"""
+mkdir() {
+  # Another writer gets here between the preflight and the atomic mkdir.
+  case "$*" in *.orbis-install.lock) command mkdir "$@" || return $?;; esac
+  command mkdir "$@"
+}
+""")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot acquire install lock", result.stderr)
+            target = root / "Orbis' bin"
+            self.assertEqual(list(target.iterdir()), [target / ".orbis-install.lock"])
+            self.assertEqual(list((root / "temp files").iterdir()), [])
 
     def test_failed_version_rolls_back_before_success_or_service(self):
         for fresh in (False, True):
@@ -158,6 +213,29 @@ mktemp() { echo "unexpected mktemp" >&2; return 77; }
             self.assertIn("fleet-watch-v1.2.3-macos-arm64.tar.gz", result.stdout)
             self.assertNotIn("unexpected mktemp", result.stderr)
             self.assertEqual(list(root.rglob("*")), [root / "temp files"])
+
+    def test_wget_only_dry_run_preserves_hsts_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / ".wget-hsts"
+            cache.write_bytes(b"existing cache")
+            result = self.install(root, "arm64", "--dry-run", inject=r"""
+command() {
+  if [ "$1" = -v ] && [ "$2" = curl ]; then return 1; fi
+  (unset -f command; command "$@")
+}
+wget() {
+  if [ "$1" = --help ]; then echo "  --no-hsts  disable HSTS"; return; fi
+  case " $* " in *" --no-hsts "*) ;; *) echo changed > "$HOME/.wget-hsts";; esac
+  while [ "$1" != -O ]; do shift; done
+  [ "$2" = - ] || return 74
+  echo '{"tag_name":"v2.0.1"}'
+}
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("fleet-watch-v2.0.1-macos-arm64.tar.gz", result.stdout)
+            self.assertEqual(cache.read_bytes(), b"existing cache")
+            self.assertEqual(set(root.rglob("*")), {cache, root / "temp files"})
 
     def test_release_steps_match_installer_archives(self):
         # Execute the release loop with stand-ins for Xcode and the compiler.
