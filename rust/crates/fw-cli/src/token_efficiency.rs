@@ -16,7 +16,7 @@ const STATUS: &str = "/v1/token-efficiency/status";
 const APPLY: &str = "/v1/token-efficiency/apply";
 const ROLLBACK: &str = "/v1/token-efficiency/rollback";
 
-type Call = (&'static str, &'static str, String);
+type Call = (&'static str, &'static str, Option<Value>);
 
 fn valid_provider(provider: &str) -> bool {
     matches!(provider, "claude" | "codex" | "gemini")
@@ -59,20 +59,20 @@ fn parse(args: &[String]) -> Option<(Call, Option<PathBuf>)> {
         }
     }
     let call = match action {
-        "status" => ("GET", STATUS, String::new()),
+        "status" => ("GET", STATUS, None),
         "apply" => {
             if providers.is_empty() {
                 providers.extend(["claude", "codex"]);
             }
             let body = json!({"providers":providers,"dry_run":dry_run});
-            ("POST", APPLY, body.to_string())
+            ("POST", APPLY, Some(body))
         }
         "rollback" if providers.len() == 1 && providers[0] != "gemini" => {
             let mut body = json!({"provider":providers[0]});
             if let Some(id) = backup {
                 body["backup_id"] = json!(id);
             }
-            ("POST", ROLLBACK, body.to_string())
+            ("POST", ROLLBACK, Some(body))
         }
         _ => return None,
     };
@@ -112,7 +112,8 @@ fn valid_change(row: &Value) -> bool {
 
 // These three daemon reports have no schema_version. Check the route's payload
 // here so other daemon clients keep requiring their versioned envelopes.
-fn report(path: &str, value: &Value) -> Option<CliOutput> {
+fn report(call: &Call, value: &Value) -> Option<CliOutput> {
+    let (_, path, request) = call;
     if value
         .get("schema_version")
         .is_some_and(|v| v.as_u64() != Some(1))
@@ -121,17 +122,31 @@ fn report(path: &str, value: &Value) -> Option<CliOutput> {
     {
         return None;
     }
-    let valid = match path {
+    let valid = match *path {
         STATUS => {
             value["rtk_available"].is_boolean()
                 && value["providers"].as_array()?.iter().all(valid_inspection)
         }
         APPLY => {
-            value["dry_run"].is_boolean() && value["changes"].as_array()?.iter().all(valid_change)
+            let request = request.as_ref()?;
+            let providers = request["providers"].as_array()?;
+            let changes = value["changes"].as_array()?;
+            // Requests contain unique providers. Require one row per provider,
+            // including unchanged settings, without depending on response order.
+            value["dry_run"] == request["dry_run"]
+                && changes.len() == providers.len()
+                && changes.iter().all(valid_change)
+                && providers
+                    .iter()
+                    .all(|provider| changes.iter().any(|row| &row["provider"] == provider))
         }
         ROLLBACK => {
-            matches!(value["provider"].as_str(), Some("claude" | "codex"))
+            let request = request.as_ref()?;
+            value["provider"] == request["provider"]
                 && valid_backup_id(&value["backup_id"])
+                && request
+                    .get("backup_id")
+                    .is_none_or(|id| id == &value["backup_id"])
                 && valid_backup_id(&value["pre_rollback_backup_id"])
         }
         _ => false,
@@ -141,7 +156,7 @@ fn report(path: &str, value: &Value) -> Option<CliOutput> {
     }
     let mut output = ok_out(render(value));
     // Keep partial inspection results visible, including each provider's error.
-    if path == STATUS
+    if *path == STATUS
         && value["providers"]
             .as_array()?
             .iter()
@@ -156,9 +171,11 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         return ok_out(HELP.into());
     }
-    let Some(((method, path, body), skill_dir)) = parse(args) else {
+    let Some((call, skill_dir)) = parse(args) else {
         return invalid_args(HELP, false);
     };
+    let (method, path, request) = &call;
+    let body = request.as_ref().map(Value::to_string).unwrap_or_default();
     let dir = skill_dir.unwrap_or_else(default_skill_dir);
     let result = credentials(&dir, None).and_then(|(port, token)| {
         exchange(
@@ -172,7 +189,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         )
     });
     match result {
-        Ok((_, data)) => report(path, &data).unwrap_or_else(|| Failure::Response.output(true)),
+        Ok((_, data)) => report(&call, &data).unwrap_or_else(|| Failure::Response.output(true)),
         Err(err) => err.output(true),
     }
 }
@@ -193,28 +210,28 @@ mod tests {
     fn routes_and_bodies() {
         assert_eq!(
             call("status").unwrap(),
-            ("GET", "/v1/token-efficiency/status", String::new())
+            ("GET", "/v1/token-efficiency/status", None)
         );
         let (method, path, body) =
             call("apply --provider codex --dry-run --provider claude").unwrap();
         assert_eq!((method, path), ("POST", "/v1/token-efficiency/apply"));
         assert_eq!(
             body,
-            json!({"providers":["codex","claude"],"dry_run":true}).to_string()
+            Some(json!({"providers":["codex","claude"],"dry_run":true}))
         );
         assert_eq!(
             call("apply").unwrap().2,
-            json!({"providers":["claude","codex"],"dry_run":false}).to_string()
+            Some(json!({"providers":["claude","codex"],"dry_run":false}))
         );
         let (_, path, body) = call("rollback --provider claude --backup-id claude-123").unwrap();
         assert_eq!(path, "/v1/token-efficiency/rollback");
         assert_eq!(
             body,
-            json!({"provider":"claude","backup_id":"claude-123"}).to_string()
+            Some(json!({"provider":"claude","backup_id":"claude-123"}))
         );
         assert_eq!(
             call("rollback --provider codex").unwrap().2,
-            json!({"provider":"codex"}).to_string()
+            Some(json!({"provider":"codex"}))
         );
     }
     #[test]

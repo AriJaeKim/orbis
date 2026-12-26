@@ -256,7 +256,10 @@ fn explicit_profile_wins_and_missing_credentials_never_fall_back_to_primary() {
         (
             "token-efficiency",
             &["apply", "--dry-run"],
-            json!({"dry_run": true, "changes": []}),
+            json!({"dry_run": true, "changes": [
+                {"provider": "codex", "diff": [], "backup_id": null},
+                {"provider": "claude", "diff": [], "backup_id": null}
+            ]}),
         ),
     ] {
         let mut cmd = primary.command(command);
@@ -295,9 +298,18 @@ fn explicit_profile_wins_and_missing_credentials_never_fall_back_to_primary() {
     assert!(matches!(guard.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
 }
 
+fn token_reply(args: &[&str], status: u16, report: &Value) -> (Request, Output) {
+    let skill = SkillDir::new();
+    let (_, server) = mock(&skill, status, "", report.clone());
+    let mut cmd = skill.command("token-efficiency");
+    let output = cmd.args(args).output().unwrap();
+    let request = server.join().unwrap();
+    assert_authenticated(&request);
+    (request, output)
+}
+
 #[test]
 fn token_efficiency_accepts_daemon_reports_and_keeps_diffs_and_backup_ids() {
-    let skill = SkillDir::new();
     let diff = json!([{"field": "tool_output_token_limit", "before": 12000, "after": 10000}]);
     for (args, line, report) in [
         (
@@ -328,17 +340,50 @@ fn token_efficiency_accepts_daemon_reports_and_keeps_diffs_and_backup_ids() {
             "POST /v1/token-efficiency/rollback HTTP/1.1",
             json!({"provider": "codex", "backup_id": "codex-1", "pre_rollback_backup_id": "codex-2"}),
         ),
+        (
+            &["rollback", "--provider", "codex", "--backup-id", "codex-1"],
+            "POST /v1/token-efficiency/rollback HTTP/1.1",
+            json!({"provider": "codex", "backup_id": "codex-1", "pre_rollback_backup_id": "codex-2"}),
+        ),
     ] {
-        let (_, server) = mock(&skill, 200, "", report.clone());
-        let output = skill
-            .command("token-efficiency")
-            .args(args)
-            .output()
-            .unwrap();
-        let request = server.join().unwrap();
-        assert_authenticated(&request);
+        let (request, output) = token_reply(args, 200, &report);
         assert_eq!(request.line, line);
         assert_eq!(document(&output, 0), report);
+    }
+}
+
+#[test]
+fn token_efficiency_rejects_reports_for_different_operations() {
+    let apply = &["apply", "--provider", "codex"][..];
+    let rollback = ["rollback", "--provider", "codex", "--backup-id", "codex-1"];
+    let codex = json!({"provider": "codex", "diff": [], "backup_id": null});
+    let claude = json!({"provider": "claude", "diff": [], "backup_id": null});
+    let restored =
+        json!({"provider": "codex", "backup_id": "codex-2", "pre_rollback_backup_id": "codex-3"});
+    for (args, report) in [
+        (apply, json!({"dry_run": true, "changes": []})),
+        (apply, json!({"dry_run": true, "changes": [codex]})),
+        (
+            &["apply", "--dry-run"],
+            json!({"dry_run": false, "changes": [claude, codex]}),
+        ),
+        (apply, json!({"dry_run": false, "changes": []})),
+        (apply, json!({"dry_run": false, "changes": [claude]})),
+        (apply, json!({"dry_run": false, "changes": [codex, claude]})),
+        (&["apply"], json!({"dry_run": false, "changes": [codex]})),
+        (
+            &["apply"],
+            json!({"dry_run": false, "changes": [codex, codex]}),
+        ),
+        (&["rollback", "--provider", "claude"], restored.clone()),
+        (&rollback, restored),
+    ] {
+        let (_, output) = token_reply(args, 200, &report);
+        assert_eq!(
+            document(&output, 1)["error"]["code"],
+            "invalid_daemon_response",
+            "{args:?}"
+        );
     }
 }
 
@@ -360,7 +405,6 @@ fn unversioned_reports_are_only_accepted_for_token_efficiency() {
 
 #[test]
 fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
-    let skill = SkillDir::new();
     for (status, report, error) in [
         (
             409,
@@ -369,7 +413,9 @@ fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
         ),
         (
             200,
-            json!({"schema_version": 2, "dry_run": true, "changes": []}),
+            json!({"schema_version": 2, "dry_run": true, "changes": [
+                {"provider": "claude", "diff": []}, {"provider": "codex", "diff": []}
+            ]}),
             "invalid_daemon_response",
         ),
         (
@@ -379,7 +425,9 @@ fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
         ),
         (
             200,
-            json!({"dry_run": true, "changes": [{}]}),
+            json!({"dry_run": true, "changes": [
+                {"provider": "claude", "diff": []}, {"provider": "codex", "diff": false}
+            ]}),
             "invalid_daemon_response",
         ),
         (
@@ -388,26 +436,14 @@ fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
             "invalid_daemon_response",
         ),
     ] {
-        let (_, server) = mock(&skill, status, "", report);
-        let output = skill
-            .command("token-efficiency")
-            .args(["apply", "--dry-run"])
-            .output()
-            .unwrap();
-        server.join().unwrap();
+        let (_, output) = token_reply(&["apply", "--dry-run"], status, &report);
         assert_eq!(document(&output, 1)["error"]["code"], error);
     }
     let report = json!({"rtk_available": false, "providers": [{
         "provider": "claude", "current": {}, "recommended": {}, "drift": "drifted",
         "backups": [], "error": "config_unavailable"
     }]});
-    let (_, server) = mock(&skill, 200, "", report.clone());
-    let output = skill
-        .command("token-efficiency")
-        .arg("status")
-        .output()
-        .unwrap();
-    server.join().unwrap();
+    let (_, output) = token_reply(&["status"], 200, &report);
     assert_eq!(document(&output, 1), report);
 }
 
