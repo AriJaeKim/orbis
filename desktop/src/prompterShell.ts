@@ -411,11 +411,11 @@ export async function sendPromptToDaemonThread(
   const requireCurrent = () => {
     if (options.isCurrent && !options.isCurrent()) throw new Error("Prompt not sent. Check the thread and connection.");
   };
+  const onHistory = (saved: DaemonThreadRecord) => options.onThreadUpdated?.(saved, "updated");
   if (options.request.refreshReceipt !== undefined) {
     requireCurrent();
     if (!options.thread) throw new Error("Select the original thread to refresh.");
-    const result = await refreshRecordedTurn(options.thread, options.request.refreshReceipt, { ...deps, requireCurrent });
-    if (!result.refreshNeeded) options.onThreadUpdated?.(result.thread, "updated");
+    const result = await refreshRecordedTurn(options.thread, options.request.refreshReceipt, { ...deps, requireCurrent, onHistory });
     return { accepted: true, ...result };
   }
   const provider = options.thread?.provider || options.provider || DEFAULT_THREAD_PROVIDER;
@@ -442,9 +442,8 @@ export async function sendPromptToDaemonThread(
   // The harness has no Clarify, delegation or parent request ID for steering.
   const { onRequestId } = request;
   if (automatic || effort || saved || attachments.length || request.clarify || request.delegate.mode !== "off" || onRequestId) {
-    const result = await sendRecordedTurn(thread, request, { ...deps, requireCurrent,
+    const result = await sendRecordedTurn(thread, request, { ...deps, requireCurrent, onHistory,
       pinnedProvider: automatic ? undefined : thread.provider }, attachments, selected, effort);
-    if (!result.refreshNeeded) options.onThreadUpdated?.(result.thread, "updated");
     return { accepted: true, ...result };
   }
 

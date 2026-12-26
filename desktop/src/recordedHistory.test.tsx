@@ -150,6 +150,48 @@ it.each([false, true])("sends a queued identical prompt only after its predecess
   expect(afterSend).toHaveBeenCalledTimes(blocked ? 4 : 3);
 });
 
+it("shows a repaired receipt before the repeated prompt posts and keeps it when that send fails", async () => {
+  const afterSend = vi.fn(() => page(32, 51)).mockImplementationOnce(() => { throw new Error("offline"); });
+  serve(() => summaries("one"), afterSend);
+  const original = invoke.getMockImplementation()!;
+  const content = "Track the recovered run.";
+  const ids: unknown[] = [];
+  let fail!: (error: Error) => void;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "daemon_web_prompt") {
+      ids.push((args?.payload as Record<string, unknown>).client_request_id);
+      if (ids.length === 2) return new Promise((_, reject) => { fail = reject; });
+      await original(cmd, args);
+      return { ok: true, replayed: true, run_id: "recovered", reply: content };
+    }
+    if (cmd === "daemon_append_thread_message") return {
+      message: { ...(args?.payload as Record<string, unknown>), created_at: now },
+      receipt: { thread_id: row.id, updated_at: now, message_count: 52 },
+    };
+    return original(cmd, args);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+  await screen.findByText("History 49", {}, { timeout: 4000 });
+  const draft = screen.getByLabelText("Prompt");
+  const submit = () => {
+    fireEvent.change(draft, { target: { value: "Run again" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  };
+  submit();
+  await screen.findByRole("button", { name: "Refresh thread history" });
+  submit();
+  await waitFor(() => expect(ids).toHaveLength(2));
+  expect(ids[1]).not.toBe(ids[0]);
+  expect(await screen.findByText(content)).toBeTruthy();
+  await act(async () => fail(new Error("second send failed")));
+  await waitFor(() => expect(draft).toHaveProperty("value", "Run again"));
+  expect(screen.getAllByText(content)).toHaveLength(1);
+  expect(screen.getByText("History 51")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Refresh thread history" })).toBeNull();
+  expect(afterSend).toHaveBeenCalledTimes(2);
+});
+
 it.each(["read", "append", "acknowledgement", "rollover"])("repairs the same launch receipt after a failed %s and remount", async failure => {
   const saved = page(30, 49);
   const afterSend = vi.fn(() => saved);

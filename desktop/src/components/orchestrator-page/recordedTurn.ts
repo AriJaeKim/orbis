@@ -37,7 +37,11 @@ export function pendingReceipt(threadId?: string | null) {
   }
 }
 
-type RecordedDeps = DaemonClientDeps & { requireCurrent?: () => void; pinnedProvider?: string };
+type RecordedDeps = DaemonClientDeps & {
+  requireCurrent?: () => void;
+  pinnedProvider?: string;
+  onHistory?: (thread: DaemonThreadRecord) => void;
+};
 
 // Both transports may scrub AlreadyExists down to HTTP 409. Count that as
 // confirmation only on a retry of this exact receipt, never on a page read.
@@ -78,6 +82,8 @@ export async function refreshRecordedTurn(thread: DaemonThreadRecord, id: string
     }
     // A remounted view may still need to fetch a write that just finished.
     deps.requireCurrent?.();
+    // Publish before retiring the receipt. A subsequent identical send can fail independently.
+    deps.onHistory?.(saved);
     confirmed.delete(id);
     pendingTurns.delete(key);
     turn.routes?.delete(turn.draftKey);
