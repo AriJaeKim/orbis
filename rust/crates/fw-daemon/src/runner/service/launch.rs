@@ -251,6 +251,11 @@ impl CoordinatedSink {
             return;
         }
         let summary = truncate_at_char_boundary(err, MAX_SUMMARY_BYTES).0.to_owned();
+        if let Ok(store) = self.store.lock()
+            && let Err(error) = store.fail_delegate_start(&created.id, &summary, now)
+        {
+            eprintln!("could not record delegate launch rejection: {error}");
+        }
         self.emit(CompletionEvent {
             run_id: created.id.clone(),
             parent_thread_id: created.parent_thread_id.clone(),

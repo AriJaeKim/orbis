@@ -402,8 +402,17 @@ impl ApprovalInboxStore {
         prompt: &str,
         now_ms: i64,
     ) -> Result<ApprovalRecord, ApprovalError> {
+        self.request_delegate_review_digest(session, &Self::review_digest(prompt), now_ms)
+    }
+
+    pub(crate) fn review_digest(prompt: &str) -> String {
         use sha2::{Digest, Sha256};
-        let fingerprint = hex::encode(Sha256::digest(prompt.as_bytes()));
+        hex::encode(Sha256::digest(prompt.as_bytes()))
+    }
+
+    pub(crate) fn request_delegate_review_digest(
+        &self, session: &str, fingerprint: &str, now_ms: i64,
+    ) -> Result<ApprovalRecord, ApprovalError> {
         let request = NewApproval {
             category: ApprovalCategory::PolicyChange,
             risk: ApprovalRisk::High,

@@ -419,7 +419,7 @@ impl PromptSteerQueue {
             target: thread_id.to_owned(),
             items: self.take_pending(thread_id)?,
         };
-        let wakes = inbox.pending_for_target(thread_id, provider, model, ml_isolation);
+        let wakes = inbox.prompt_window(thread_id, provider, model, ml_isolation);
         let requested_at_ms = |timestamp: &str| {
             DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
         };
@@ -462,9 +462,6 @@ impl PromptSteerQueue {
                 prompt.push_str(&steer.message);
                 prompt.push('\n');
             } else {
-                if applied_wakes.len() == MAX_QUEUED_WAKE_NOTICES_PER_PROMPT {
-                    continue;
-                }
                 let wake = &wakes[run.ordinal as usize];
                 applied_account_watch |= wake.kind == crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM;
                 append_wake_notice(prompt, wake, &mut account_notices);

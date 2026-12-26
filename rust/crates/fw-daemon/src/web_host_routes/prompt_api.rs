@@ -181,6 +181,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         snap
     };
 
+    let ml_isolation = toggle_state
+        .as_ref()
+        .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
     turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
     if let Some((tid, cfg)) = thread_id.as_deref().zip(config) {
         if let Some(store) = cfg.prompt_threads.as_deref()
@@ -197,7 +200,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
             }
         }
         if req.touches_ml != Some(true)
-            && cfg.prompt_wake_inbox.has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
+            && cfg.prompt_wake_inbox.has_pending_ml_account_watch(
+                tid, req.provider.as_deref().unwrap_or_default(), req.model.as_deref(), ml_isolation,
+            )
         {
             req.touches_ml = Some(true);
         }
@@ -210,9 +215,6 @@ pub(super) fn respond_api_prompt_inner<'a>(
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
         && recording.is_some() && !is_auto && turn.account_watch.is_none() && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
-    let ml_isolation = toggle_state
-        .as_ref()
-        .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
     let ml_isolation_override = config
         .and_then(|cfg| cfg.task_routing_toggles.as_ref())
         .map(|_| ml_isolation);

@@ -167,7 +167,7 @@ impl AccountWatchDrainer {
         let active_threads: HashSet<String> = pending.iter().map(|t| t.thread_id.clone()).collect();
         let candidates: Vec<PendingAccountThread> = pending
             .into_iter()
-            .filter(|entry| !entry.awaiting_confirmation && eligible(&entry.thread_id))
+            .filter(|entry| eligible(&entry.thread_id))
             .collect();
         let mut state = self
             .state
@@ -365,6 +365,12 @@ impl AccountWatchDrainer {
                     return DrainOutcome::NothingPending;
                 }
             }
+        }
+        // Held threads still need the reply reconciliation above if an interactive
+        // turn saved its receipt but could not acknowledge the sidecar.
+        if inbox.account_dispatch(&pending[0]) == Some(crate::wake_inbox::AccountDispatch::AwaitingConfirmation) {
+            self.record_backoff(thread_id, now_instant, BLOCKED_BASE_BACKOFF_SECS, true);
+            return DrainOutcome::Blocked("auto_delegate_requires_confirmation".into());
         }
         let batch_len = pending.len().min(MAX_QUEUED_WAKE_NOTICES_PER_PROMPT);
         let first_seq = pending[0].sequence;

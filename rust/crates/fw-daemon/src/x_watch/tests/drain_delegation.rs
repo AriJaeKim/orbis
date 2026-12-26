@@ -18,6 +18,9 @@ use std::{
 
 const ID: &str = DEFAULT_TARGET_THREAD;
 
+#[path = "drain_worker_lifecycle.rs"]
+mod worker_lifecycle;
+
 #[derive(Default)]
 struct TestRunner {
     stub: Arc<StubAgentRunner>,
@@ -262,7 +265,10 @@ fn failed_placement_retries_the_same_wake_without_inline_fallback() {
             .try_claim_at(&inbox, Instant::now(), false)
             .is_none()
     );
-    assert_eq!(inbox.pending_for_prompt(ID)[0].sequence, seq);
+    assert_eq!(
+        inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0].sequence,
+        seq
+    );
     assert!(f.runner.recorded_runs().is_empty());
     f.ctx.delegation.as_mut().unwrap().live = Some(delegate_guards::healthy());
     f.runner.set_behavior(StubBehavior::FailStart {
@@ -317,7 +323,7 @@ fn delegated_batch_classifies_ml_before_clipping_even_behind_other_wakes() {
             format!("https://example.com/{}", "u".repeat(380)),
         )],
     );
-    assert!(!inbox.has_pending_ml_account_watch(ID, 16));
+    assert!(!inbox.has_pending_ml_account_watch(ID, "auto", None, true));
     assert_eq!(
         f.drain(&AccountWatchDrainer::new()),
         DrainOutcome::Delivered { remaining: 0 }
@@ -358,16 +364,24 @@ fn sensitive_post_still_requires_confirmation() {
         assert!(
             drainer
                 .try_claim_at(&inbox, Instant::now(), false)
-                .is_none()
+                .is_some()
         );
         assert_eq!(
             f.drain(&drainer),
             DrainOutcome::Blocked("auto_delegate_requires_confirmation".into())
         );
     }
-    let held = inbox.pending_for_prompt(ID)[0].sequence;
+    // The next ordinary message can handle a held batch despite always_delegate.
+    f.interactive(false);
+    assert!(f.runner.recorded_runs().is_empty());
+    assert!(f.inline.calls()[0].prompt.contains("Deploy to production"));
+    assert!(
+        inbox
+            .pending_account_watch_for_thread_fresh(ID)
+            .unwrap()
+            .is_empty()
+    );
     f.queue(1);
-    inbox.mark_applied_to_prompt(&[held].into_iter().collect());
     assert_eq!(
         f.drain(&AccountWatchDrainer::new()),
         DrainOutcome::Delivered { remaining: 0 }
@@ -375,9 +389,7 @@ fn sensitive_post_still_requires_confirmation() {
     assert_eq!(f.runner.recorded_runs().len(), 1);
 }
 
-#[test]
-fn missing_receipt_recovers_the_same_worker_across_reopen_and_new_arrivals() {
-    let mut f = Fixture::new("auto", "auto", true);
+fn missing_receipt(f: &Fixture) -> String {
     let store = f.sessions.thread_store();
     let log = store
         .lock()
@@ -396,9 +408,18 @@ fn missing_receipt_recovers_the_same_worker_across_reopen_and_new_arrivals() {
     let run = &f.runner.recorded_runs()[0];
     fs::rename(&log, log.with_extension("obstruction")).unwrap();
     fs::rename(log.with_extension("saved"), &log).unwrap();
+    run.run_id.clone()
+}
+
+#[test]
+fn missing_receipt_recovers_the_same_worker_across_reopen_and_new_arrivals() {
+    let mut f = Fixture::new("auto", "auto", true);
+    let run_id = missing_receipt(&f);
+    let store = f.sessions.thread_store();
     let inbox = f.sessions.wake_inbox();
     let claimed: Vec<_> = inbox
-        .pending_for_prompt(ID)
+        .pending_account_watch_for_thread_fresh(ID)
+        .unwrap()
         .iter()
         .map(|e| e.sequence)
         .collect();
@@ -414,7 +435,7 @@ fn missing_receipt_recovers_the_same_worker_across_reopen_and_new_arrivals() {
     assert_eq!(f.runner.recorded_runs().len(), 1);
     let thread = f.sessions.get_thread(ID).unwrap();
     let reply = thread.messages.last().unwrap();
-    assert!(reply.content.contains(&run.run_id));
+    assert!(reply.content.contains(&run_id));
     assert_eq!(
         reply.metadata.as_ref().unwrap()[APPLIED_WAKE_SEQUENCES_META_KEY],
         json!(claimed)
@@ -539,7 +560,14 @@ fn managed_policy_failure_keeps_the_wake_pending() {
         }
     );
     assert!(f.runner.recorded_runs().is_empty() && f.inline.calls().is_empty());
-    assert_eq!(f.sessions.wake_inbox().pending_for_prompt(ID).len(), 1);
+    assert_eq!(
+        f.sessions
+            .wake_inbox()
+            .pending_account_watch_for_thread_fresh(ID)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

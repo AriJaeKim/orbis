@@ -447,7 +447,7 @@ pub(crate) fn respond_api_prompt_with_lock(
     batch: &[crate::wake_inbox::InboxEvent],
     delegation: Option<crate::http::PromptDelegation<'_>>,
 ) -> Response {
-    if let Some(response) = prompt_dispatch::watch::resume(config, batch, now) {
+    if let Some(response) = prompt_dispatch::watch::resume(config, batch, auto_policy, now) {
         return response;
     }
     let mut turn = PromptTurn { account_watch: Some(batch), delegation, ..Default::default() };

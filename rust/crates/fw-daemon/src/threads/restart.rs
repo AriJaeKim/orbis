@@ -466,6 +466,11 @@ impl ThreadStore {
         if self.cancel_if_requested(run, now)? {
             return Ok(());
         }
+        // A staggered launch has no checkpoint to resume. Parent snooze and
+        // settlement preferences must not leave an ownerless reservation alive.
+        if run.state == DelegateState::Starting {
+            return self.fail_start_locked(run, "Daemon stopped before worker startup.", now);
+        }
         let parent_path = self.thread_path(&run.parent_thread_id)?;
         let (parent, _) = match self.read_thread_record(&run.parent_thread_id, &parent_path) {
             Ok(parent) => parent,

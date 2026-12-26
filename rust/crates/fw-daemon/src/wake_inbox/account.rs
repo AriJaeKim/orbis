@@ -9,6 +9,7 @@ pub(super) const FILE: &str = "account-wake-events.json";
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AccountDispatch {
     Worker { id: String, sequences: Vec<u64> },
+    NotificationPending { digest: String },
     AwaitingConfirmation,
 }
 
@@ -75,6 +76,9 @@ pub(super) fn valid_row(row: &RetainedEvent) -> bool {
                     && sequences.windows(2).all(|pair| pair[0] < pair[1])
                     && sequences.contains(&row.event.sequence)
             }
+            Some(AccountDispatch::NotificationPending { digest }) => {
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            }
             _ => true,
         }
 }
@@ -126,7 +130,6 @@ pub(crate) fn wake_queued_run(
 pub(crate) struct PendingAccountThread {
     pub thread_id: String,
     pub first_sequence: u64,
-    pub awaiting_confirmation: bool,
     pub last_sequence: u64,
     pub count: usize,
 }
@@ -139,12 +142,21 @@ impl WakeInbox {
             .and_then(|row| row.account_dispatch.clone())
     }
 
+    /// Ordinary turns must be able to consume a policy hold even on Auto threads.
+    pub(crate) fn has_account_hold(&self, thread_id: &str) -> bool {
+        self.ready_state().events.iter().any(|row| {
+            !row.applied_to_prompt && row.event.thread_id == thread_id
+                && matches!(row.account_dispatch, Some(AccountDispatch::AwaitingConfirmation
+                    | AccountDispatch::NotificationPending { .. }))
+        })
+    }
+
     /// Commit the association before launch. Compare against the disk snapshot so
     /// an evicted or consumed post cannot be claimed by a stale drain.
     pub(crate) fn set_account_dispatch(
         &self,
         batch: &[InboxEvent],
-        dispatch: AccountDispatch,
+        dispatch: Option<AccountDispatch>,
     ) -> std::io::Result<()> {
         let Some(first) = batch.first() else {
             return Err(crate::storage::invalid("empty account batch"));
@@ -159,7 +171,7 @@ impl WakeInbox {
             }
             for row in &mut state.events {
                 if batch.iter().any(|event| event.sequence == row.event.sequence) {
-                    row.account_dispatch = Some(dispatch.clone());
+                    row.account_dispatch.clone_from(&dispatch);
                 }
             }
             Ok(())
@@ -185,7 +197,6 @@ impl WakeInbox {
                 .or_insert_with(|| PendingAccountThread {
                     thread_id: row.event.thread_id.clone(),
                     first_sequence: seq,
-                    awaiting_confirmation: row.account_dispatch == Some(AccountDispatch::AwaitingConfirmation),
                     last_sequence: seq,
                     count: 1,
                 });
@@ -306,26 +317,16 @@ impl WakeInbox {
         Ok(())
     }
 
-    /// Returns `true` when any unapplied `account_watch_item` eligible for the next prompt
-    /// batch on `thread_id` (matching `PromptSteerQueue::try_apply_to_prompt`'s interleaved
-    /// `emitted_at` delivery order across `DelegatedCompletion` and `Wake` lanes) carries ML
-    /// signals in its complete, un-truncated payload.
-    pub(crate) fn has_pending_ml_account_watch(
+    /// Mailbox messages share the wake budget. User steers have their own budget
+    /// and interleaving them cannot change the relative order of these two lanes.
+    pub(crate) fn prompt_window(
         &self,
         thread_id: &str,
-        max_notices: usize,
-    ) -> bool {
-        if max_notices == 0 {
-            return false;
-        }
-        let state = self.ready_state();
-        let mut wakes: Vec<&InboxEvent> = state
-            .events
-            .iter()
-            .filter(|row| !row.applied_to_prompt && row.event.thread_id == thread_id)
-            .map(|row| &row.event)
-            .collect();
-        wakes.sort_by_key(|ev| ev.sequence);
+        provider: &str,
+        model: Option<&str>,
+        ml_isolation: bool,
+    ) -> Vec<InboxEvent> {
+        let wakes = self.pending_for_target(thread_id, provider, model, ml_isolation);
         let runs: Vec<_> = wakes
             .iter()
             .enumerate()
@@ -333,12 +334,18 @@ impl WakeInbox {
             .collect();
         crate::queued_run_order::queued_runs_in_delivery_order(&runs)
             .into_iter()
-            .take(max_notices)
-            .any(|run| {
-                let ev = wakes[run.ordinal as usize];
-                ev.kind == KIND_ACCOUNT_WATCH_ITEM
-                    && crate::web_host_routes::account_watch_payload_has_ml(&ev.payload)
-            })
+            .take(crate::web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
+            .map(|run| wakes[run.ordinal as usize].clone())
+            .collect()
+    }
+
+    pub(crate) fn has_pending_ml_account_watch(
+        &self, thread_id: &str, provider: &str, model: Option<&str>, ml_isolation: bool,
+    ) -> bool {
+        self.prompt_window(thread_id, provider, model, ml_isolation).iter().any(|ev| {
+            ev.kind == KIND_ACCOUNT_WATCH_ITEM
+                && crate::web_host_routes::account_watch_payload_has_ml(&ev.payload)
+        })
     }
 
     /// A partial batch cannot be visible. The cursor may advance on a failed
@@ -583,7 +590,6 @@ mod tests {
             vec![PendingAccountThread {
                 thread_id: "link-investigation-triage".into(),
                 first_sequence: 1352,
-                awaiting_confirmation: false,
                 last_sequence: 1387,
                 count: 36,
             }]

@@ -92,6 +92,7 @@ fn worker_input(
         || !is_auto
         || options.delegate_mode == Some("off")
         || (services.config?.scheduled_turn && !watch)
+        || (!read_only && req.target_node.is_none() && services.config?.prompt_wake_inbox.has_account_hold(parent))
         || req
             .effort
             .as_deref()
@@ -300,6 +301,7 @@ pub(super) fn delegate_turn<'a>(
     }
     let augmentation = turn.account_watch
         .map(|batch| prompt_preparation::PromptAugmentation::account_watch(&mut prompt, batch));
+    let review = turn.account_watch.map(|_| crate::approval_inbox::ApprovalInboxStore::review_digest(&prompt));
     input["prompt"] = Value::String(prompt);
     let Some(host) = &turn.delegation else {
         return error(503, "sessions_unavailable");
@@ -328,12 +330,9 @@ pub(super) fn delegate_turn<'a>(
         now,
     ) {
         Ok(worker) => worker,
-        Err(response) => return watch::hold_confirmation(turn.account_watch, config, response),
+        Err(response) => return watch::hold_confirmation(turn.account_watch, config, review, response),
     };
     turn.dispatched = true;
-    if turn.account_watch.is_some() && let Err(response) = watch::confirmed(worker.state) {
-        return response;
-    }
     if remote.is_none() && known_child.is_none()
         && let (Some(running), Some(parent)) = (turn.durable.as_ref(), &parent)
         && let Err(err) = running.register_child(parent, &worker.id)
@@ -347,9 +346,15 @@ pub(super) fn delegate_turn<'a>(
         }
         event.summary.unwrap_or_else(|| format!("Remote worker {} finished.", worker.id))
     } else {
+        let reply = if turn.account_watch.is_some() {
+            match watch::receipt(&worker) {
+                Ok(reply) => reply,
+                Err(response) => return response,
+            }
+        } else { receipt(&worker) };
         turn.worker = Some(worker.id.clone());
         turn.handoff_memory();
-        receipt(&worker)
+        reply
     };
     if let Some((cfg, id)) = config.zip(options.prompt_id.as_deref()) {
         cfg.prompt_trace_store.push_event(

@@ -494,7 +494,8 @@ impl WakeInbox {
         let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
-            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
+            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id
+                && !matches!(record.account_dispatch, Some(AccountDispatch::Worker { .. })))
             .map(|record| record.event.clone())
             .chain(state.messages.iter().filter_map(|m| {
                 if m.to.starts_with("t3:") || m.state != MessageState::Queued || (m.ml_tainted && !allow_ml)
