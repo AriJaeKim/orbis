@@ -136,9 +136,10 @@ fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
             .unwrap()
             .provider
     };
-    assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+    // With equal headroom, Sonnet sorts before Sol by canonical model ID.
+    assert_eq!(choose(&policy, &rule, 20.0, json!({})), "claude");
     policy.drift.insert(
-        ("codex".into(), "gpt-6.2-sol".into()),
+        ("claude".into(), "claude-sonnet-5-5".into()),
         LiveSnapshot {
             state: LoadState::Throttled,
             health: None,
@@ -146,14 +147,14 @@ fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
             recovery_probe_eligible: false,
         },
     );
-    assert_eq!(choose(&policy, &rule, 20.0, json!({})), "claude");
-    assert_eq!(choose(&policy, &rule, 21.0, json!({})), "codex");
-    assert_eq!(
-        choose(&policy, &rule, 20.0, json!({"claude":{"enabled":false}})),
-        "codex"
-    );
-    rule.model = "gpt-6.2-sol".into();
     assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+    assert_eq!(choose(&policy, &rule, 19.0, json!({})), "claude");
+    assert_eq!(
+        choose(&policy, &rule, 20.0, json!({"codex":{"enabled":false}})),
+        "claude"
+    );
+    rule.model = "claude-sonnet-5-5".into();
+    assert_eq!(choose(&policy, &rule, 20.0, json!({})), "claude");
 }
 
 #[test]
@@ -183,23 +184,23 @@ fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
             .unwrap()
             .provider
     };
-    assert_eq!(choose(&rule, 20.0, json!({})), "codex");
+    assert_eq!(choose(&rule, 20.0, json!({})), "claude");
     let mut report = json!({"stall_count":0, "models":[
-        {"provider":"claude","model":"claude-sonnet-5-5","samples":10,"passed":9,"tool_calling":true},
+        {"provider":"claude","model":"claude-sonnet-5-5","samples":10,"passed":6,"tool_calling":true},
         {"provider":"codex","model":"gpt-6.2-sol","samples":10,"passed":null,"tool_calling":true}
     ]});
     crate::calibration::record(&dir, &report.to_string(), now).unwrap();
-    assert_eq!(choose(&rule, 20.0, json!({})), "codex");
-    report["models"][1]["passed"] = json!(6);
-    crate::calibration::record(&dir, &report.to_string(), now).unwrap();
     assert_eq!(choose(&rule, 20.0, json!({})), "claude");
-    assert_eq!(choose(&rule, 21.0, json!({})), "codex");
-    assert_eq!(
-        choose(&rule, 20.0, json!({"claude":{"enabled":false}})),
-        "codex"
-    );
-    rule.model = "gpt-6.2-sol".into();
+    report["models"][1]["passed"] = json!(9);
+    crate::calibration::record(&dir, &report.to_string(), now).unwrap();
     assert_eq!(choose(&rule, 20.0, json!({})), "codex");
+    assert_eq!(choose(&rule, 19.0, json!({})), "claude");
+    assert_eq!(
+        choose(&rule, 20.0, json!({"codex":{"enabled":false}})),
+        "claude"
+    );
+    rule.model = "claude-sonnet-5-5".into();
+    assert_eq!(choose(&rule, 20.0, json!({})), "claude");
     rule.model = "auto".into();
     let mut disabled = policies.load().unwrap();
     disabled.auto_adjust_capabilities = false;
@@ -208,7 +209,7 @@ fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
         serde_json::to_vec(&disabled).unwrap(),
     )
     .unwrap();
-    assert_eq!(choose(&rule, 20.0, json!({})), "codex");
+    assert_eq!(choose(&rule, 20.0, json!({})), "claude");
 }
 
 #[test]

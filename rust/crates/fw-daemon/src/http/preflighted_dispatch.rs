@@ -266,7 +266,9 @@ pub(super) fn respond_preflighted(
         };
     }
     if res == Resource::Toggles {
-        return respond_toggles(head, toggles, now, rw.map(|r| r.skill_dir.as_path()));
+        return respond_toggles(
+            head, toggles, now, rw.map(|r| r.skill_dir.as_path()), snap.providers,
+        );
     }
     if res == Resource::DispatchLedger {
         return respond_dispatch_ledger(

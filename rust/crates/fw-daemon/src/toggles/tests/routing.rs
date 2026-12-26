@@ -4,7 +4,8 @@ use super::*;
 fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     let root = temp_root("toggles-auto-routing");
     let store = ToggleStore::new(&root);
-    let (status, providers) = snap_values();
+    let (status, mut providers) = snap_values();
+    providers["codex"] = json!({"models":["gpt-6-luna", "next-standard", "gpt-6.2-sol"]});
     let snap = Snapshot {
         status: &status,
         providers: &providers,
@@ -82,12 +83,15 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
 
     let mut wrong_model = rules.clone();
     wrong_model[3]["model"] = json!("claude-opus-5-5");
+    let mut missing_model = rules.clone();
+    missing_model[1]["model"] = json!("absent-standard");
     let mut wrong_effort = rules.clone();
     wrong_effort[3]["effort"] = json!("high");
     let mut duplicate_id = rules.clone();
     duplicate_id.push(rules[3].clone());
     for bad in [
         json!(wrong_model),
+        json!(missing_model),
         json!(wrong_effort),
         json!(duplicate_id),
         json!([]),
@@ -103,6 +107,11 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
         assert_eq!(body["toggles"]["auto_routing_rules"], json!(rules));
     }
     rules.pop();
+    assert_eq!(initial["auto_routing_models"]["standard"].as_array().unwrap()
+        .iter().filter(|id| *id == "next-standard").count(), 1);
+    assert!(initial["pace_models"].as_array().unwrap().iter().any(|row|
+        row["model"] == "next-standard" && row["tier"] == "standard" && row["provider"] == "codex"));
+    rules[1]["model"] = json!("next-standard");
     assert_eq!(
         route(
             "PATCH",
@@ -112,7 +121,9 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
         .status,
         200
     );
-    assert_eq!(store.load().unwrap().auto_routing_rules.len(), 3);
+    let saved = store.load().unwrap().auto_routing_rules;
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[1].model, "next-standard");
     let _ = fs::remove_dir_all(root);
 }
 

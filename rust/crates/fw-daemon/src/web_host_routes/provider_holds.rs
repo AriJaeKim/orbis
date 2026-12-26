@@ -273,10 +273,9 @@ pub(crate) fn apply_pacing_holds_to_policy(
     }
 }
 
-pub(super) fn provider_is_burn_mode(
+pub(crate) fn provider_is_burn_mode(
     status: &Value,
     providers: &Value,
-    toggles: Option<&ToggleState>,
     provider: ProviderKind,
 ) -> bool {
     let aliases = provider_aliases(provider);
@@ -304,17 +303,6 @@ pub(super) fn provider_is_burn_mode(
                 p.get("burn_mode") == Some(&Value::Bool(true))
                     || p.get("pacing_mode").is_some_and(value_is_burn_mode)
             })
-        })
-    {
-        return true;
-    }
-    if let Some(t) = toggles
-        && aliases.iter().any(|k| {
-            t.provider_pacing
-                .get(*k)
-                .and_then(|p| p.mode.as_deref())
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("burn"))
-                || t.providers.get(*k).is_some_and(|s| s.burn_mode)
         })
     {
         return true;

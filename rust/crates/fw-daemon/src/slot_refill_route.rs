@@ -196,11 +196,11 @@ impl<'a> Routes<'a> {
             .filter(|m| !m.is_empty() && *m != "auto");
         if let Some(model) = model_pin {
             rule.model = model.to_owned();
-            if rule.pinned_model().is_none() {
+            if rule.pinned_provider(self.providers).is_none() {
                 // Cross-tier pins need the destination tier's effort and eligibility checks.
                 rule = crate::auto_task_routing::default_rules().into_iter().find_map(|mut r| {
                     r.model = model.to_owned();
-                    r.pinned_model().map(|_| r)
+                    r.pinned_provider(self.providers).map(|_| r)
                 })?;
             }
         }

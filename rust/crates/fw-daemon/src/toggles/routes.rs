@@ -1,26 +1,16 @@
 use super::*;
 
-pub(crate) fn pace_models(toggles: &ToggleState) -> Vec<serde_json::Value> {
-    use crate::dispatch_eval::{ModelTier, ProviderKind, model_for};
+pub(crate) fn pace_models(
+    toggles: &ToggleState,
+    providers: &serde_json::Value,
+) -> Vec<serde_json::Value> {
     let mut rows = Vec::new();
-    for provider in [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-        ProviderKind::Bonsai,
-        ProviderKind::Qwen4,
-    ] {
-        for (tier, kind) in [
-            ("light", ModelTier::Lightweight),
-            ("standard", ModelTier::MidWeight),
-            ("complex", ModelTier::Flagship),
-        ] {
-            if let Some((model, _)) = model_for(provider, kind) {
-                rows.push(json!({
-                    "provider":provider.as_str(), "model":model, "tier":tier,
-                    "burn_mode":toggles.is_model_burn_enabled(provider.as_str(), model),
-                }));
-            }
+    for tier in crate::auto_task_routing::TaskTier::ALL {
+        for (provider, model) in tier.models(providers) {
+            rows.push(json!({
+                "provider":provider.as_str(), "model":model, "tier":tier.id(),
+                "burn_mode":toggles.is_model_burn_enabled(provider.as_str(), model),
+            }));
         }
     }
     rows
@@ -113,6 +103,7 @@ pub(crate) fn respond_toggles(
     store: Option<&ToggleStore>,
     now: DateTime<Utc>,
     skill_dir: Option<&Path>,
+    providers: &serde_json::Value,
 ) -> Response {
     if !matches!(head.method, "GET" | "HEAD" | "POST" | "PATCH") {
         return error_with_allow(405, "method_not_allowed", Some("GET, HEAD, POST, PATCH"));
@@ -131,9 +122,9 @@ pub(crate) fn respond_toggles(
                     "schema_version": SCHEMA_VERSION,
                     "tls_group": head.tls_group,
                     "toggles": toggles,
-                    "pace_models": pace_models(&toggles),
+                    "pace_models": pace_models(&toggles, providers),
                     "provider_pacing": toggles.provider_pacing,
-                    "auto_routing_models": model_choices(),
+                    "auto_routing_models": model_choices(providers),
                 }),
             ),
             Err(err) => map_toggle_error(err),
@@ -143,6 +134,11 @@ pub(crate) fn respond_toggles(
         Ok(patch) => patch,
         Err(resp) => return resp,
     };
+    if patch.auto_routing_rules.iter().flatten().any(|rule| {
+        rule.is_pinned() && rule.pinned_provider(providers).is_none()
+    }) {
+        return error(400, "invalid_auto_routing_model_for_tier");
+    }
     let changes_mode = patch.provider_pacing.as_ref().is_some_and(|entries| {
         entries.values().any(|entry| entry.as_ref().is_none_or(|p| p.mode.is_some()))
     });
@@ -161,7 +157,7 @@ pub(crate) fn respond_toggles(
                 "tls_group": head.tls_group,
                 "toggles": toggles,
                 "provider_pacing": toggles.provider_pacing,
-                "auto_routing_models": model_choices(),
+                "auto_routing_models": model_choices(providers),
             }),
         ),
         Err(resp) => resp,
