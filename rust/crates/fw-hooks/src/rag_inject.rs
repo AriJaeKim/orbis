@@ -902,11 +902,11 @@ pub fn run_io(
     if !raw.iter().any(|b| !b.is_ascii_whitespace()) {
         return;
     }
-    let Some(event) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::normalize) else {
+    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
         return;
     };
     if let Some(envelope) = evaluate_event(&event, &cfg) {
-        let encoded = to_python_json_compact(&envelope);
+        let encoded = to_python_json_compact(&wire.reply(envelope));
         let _ = stdout.write_all(encoded.as_bytes());
         let _ = stdout.write_all(b"\n");
         let _ = stdout.flush();

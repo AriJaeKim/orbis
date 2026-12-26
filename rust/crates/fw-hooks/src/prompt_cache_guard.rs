@@ -109,48 +109,6 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     cwd.map_or(Ok(true), |dir| in_workspace(raw_path, dir))
 }
 
-// An input error can leave only a prefix of the envelope. Inspect complete
-// top-level fields only, never a nested payload or a substring in the prompt.
-pub(crate) fn is_prompt_submit(data: &[u8]) -> bool {
-    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-
-    struct EventName<'a>(&'a mut bool);
-    impl<'de> Visitor<'de> for EventName<'_> {
-        type Value = ();
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a hook event")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
-            let mut seen_name = false;
-            while let Some(key) = map.next_key::<String>()? {
-                match key.as_str() {
-                    "hook_event_name" | "hookEventName" if !seen_name => {
-                        seen_name = true;
-                        *self.0 = matches!(map.next_value::<String>()?.as_str(),
-                            "UserPromptSubmit" | "PreInvocation");
-                    }
-                    "hook_event_name" | "hookEventName" | "tool_name" | "tool_input"
-                    | "toolName" | "toolInput" => {
-                        *self.0 = false;
-                        return Ok(());
-                    }
-                    _ => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-    let mut submit = false;
-    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
-    // The rest of the object may be incomplete after an I/O error.
-    let _ = serde_json::Deserializer::from_slice(data).deserialize_map(EventName(&mut submit));
-    submit
-}
-
 pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
     let name = event["hook_event_name"].as_str().unwrap_or_default();
     let tokens = event["active_context_tokens"]
@@ -359,11 +317,10 @@ mod tests {
             r#"{"hook_event_name":"UserPromptSubmit","tool_input":"#,
             r#"{"tool_name":"Edit","hook_event_name":"UserPromptSubmit"}"#,
         ] {
-            assert!(!is_prompt_submit(data.as_bytes()), "{data}");
+            assert!(!crate::event::prefix(data.as_bytes()).1, "{data}");
         }
-        assert!(is_prompt_submit(
-            br#"{"hook_event_name":"UserPromptSubmit","nested":{"tool_input":{}},"prompt":""#
-        ));
+        let partial = br#"{"hook_event_name":"UserPromptSubmit","nested":{"tool_input":{}},"prompt":""#;
+        assert!(crate::event::prefix(partial).1);
     }
 
     #[test]

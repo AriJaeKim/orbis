@@ -538,16 +538,16 @@ pub fn run_io(skill: &Path, stdin: impl Read, stdout: impl Write) {
 pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &InjectConfig) {
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    let data = if raw.iter().any(|b| !b.is_ascii_whitespace()) {
+    let (wire, data) = if raw.iter().any(|b| !b.is_ascii_whitespace()) {
         match parse_strict(&raw, strict_limits()) {
-            Ok(value @ Value::Object(_)) => match crate::event::normalize(value) {
-                Some(Value::Object(map)) => map,
+            Ok(value @ Value::Object(_)) => match crate::event::decode(value) {
+                Some((wire, Value::Object(map))) => (wire, map),
                 _ => return,
             },
-            _ => Map::new(),
+            _ => Default::default(),
         }
     } else {
-        Map::new()
+        Default::default()
     };
     let event = py_str_or(data.get("hook_event_name"), "UserPromptSubmit");
     let sid = py_str_or(data.get("session_id"), "?");
@@ -573,7 +573,7 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
         inner.insert("additionalContext".to_owned(), Value::String(text));
         let mut outer = Map::new();
         outer.insert("hookSpecificOutput".to_owned(), Value::Object(inner));
-        let envelope = Value::Object(outer);
+        let envelope = wire.reply(Value::Object(outer));
         let line = if cfg.compact {
             to_python_json_compact(&envelope)
         } else {

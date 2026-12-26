@@ -15,7 +15,7 @@ fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
             "lessons": [
                 {
                     "id": "L000001",
-                    "claim": "Always run targeted cargo clippy checks before opening a PR",
+                    "claim": "Fix the failing unit test and run targeted cargo clippy checks before opening a PR",
                     "category": "engineering",
                     "op": "add_check_step",
                     "state": "active",
@@ -77,10 +77,13 @@ fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
     assert!(!ctx.contains("L000002"));
 
     let args = ["--module", "lesson_prompt_inject", "--skill-dir", skill.to_str().unwrap()];
-    let agy = json!({"hookEventName":"PreInvocation","sessionId":"agy-lesson",
-        "prompt":"Run cargo clippy checks on this engineering PR"}).to_string();
-    let (_, out, _) = run_shim(&args, agy.as_bytes());
-    assert!(String::from_utf8(out).unwrap().contains("L000001"));
+    let agy = crate::antigravity_prompt().to_string();
+    let (code, out, _) = run_shim(&args, agy.as_bytes());
+    assert_eq!(code, 0);
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert!(doc.get("hookSpecificOutput").is_none());
+    let text = doc["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(text.contains("L000001") && !text.contains("L000002"));
     assert!(run_shim(&args, agy.as_bytes()).1.is_empty(), "deduplicate by host session");
 
     // 2) --module lesson_prompt_inject --config PATH also dispatches cleanly.

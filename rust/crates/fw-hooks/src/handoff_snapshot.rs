@@ -1320,7 +1320,7 @@ fn resolve_auto_thread_with_env(
     event: &Map<String, Value>,
     env_hint: Option<&str>,
 ) -> Option<String> {
-    if event.get("subagent").and_then(Value::as_bool) == Some(true) {
+    if lifecycle::is_subagent(event) {
         return None;
     }
     let candidate = event
@@ -1611,7 +1611,7 @@ fn evaluate_event_with_env_hint(
     if !config.global_enabled || !config.options.enabled {
         return Ok(false);
     }
-    if event.get("subagent").and_then(Value::as_bool) == Some(true) {
+    if lifecycle::is_subagent(event) {
         return Ok(false);
     }
     let now_f64 = current_epoch_secs();
@@ -1655,9 +1655,9 @@ pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
         .take(MAX_STDIN_BYTES as u64 + 1)
         .read_to_end(&mut stdin_buf);
     let parse = |bytes: &[u8], max| parse_strict(bytes, JsonLimits::strict(max, MAX_JSON_DEPTH)).ok();
-    let event = match parse(&stdin_buf, MAX_STDIN_BYTES).and_then(crate::event::normalize) {
-        Some(Value::Object(event)) => event,
-        _ => Map::new(),
+    let (wire, event) = match parse(&stdin_buf, MAX_STDIN_BYTES).and_then(crate::event::decode) {
+        Some((wire, Value::Object(event))) => (wire, event),
+        _ => Default::default(),
     };
     let mut reply = lifecycle::Reply::idle(lifecycle::event_name(&event));
     let cfg_file = config_path
@@ -1678,7 +1678,7 @@ pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
     }
     let _ = io::stderr().write_all(reply.stderr.as_bytes());
     let mut out = io::stdout().lock();
-    let _ = out.write_all(reply.stdout.as_bytes());
+    let _ = out.write_all(wire.line(reply.stdout).as_bytes());
     let _ = out.flush();
     if reply.code != 0 {
         std::process::exit(reply.code);

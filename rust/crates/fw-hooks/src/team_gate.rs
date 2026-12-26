@@ -161,12 +161,12 @@ impl HookSettings {
     pub fn tool_kind(&self, tool: &str) -> Option<&str> {
         self.tools
             .iter()
-            .find(|(k, _)| k == tool)
+            .find(|(k, _)| k == tool || crate::event::eager_mcp_tool(k, tool))
             .map(|(_, v)| v.as_str())
     }
 
     pub fn has_shell_tool(&self, tool: &str) -> bool {
-        self.shell_tools.iter().any(|s| s == tool)
+        self.shell_tools.iter().any(|s| s == tool || s == crate::event::tool_alias(tool))
     }
 
     pub fn thread_pool(&self, thread_id: &str) -> Option<&str> {

@@ -270,7 +270,10 @@ impl Overlay {
             if !rule
                 .match_tools
                 .iter()
-                .any(|s| s == "*" || s.eq_ignore_ascii_case(tool))
+                .any(|s| {
+                    s == "*" || s.eq_ignore_ascii_case(tool)
+                        || s.eq_ignore_ascii_case(crate::event::tool_alias(tool))
+                })
             {
                 continue;
             }

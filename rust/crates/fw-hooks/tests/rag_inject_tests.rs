@@ -399,12 +399,7 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
         .spawn()
         .expect("spawn fw-hook-shim");
 
-    let input = json!({
-        "hookEventName": "PreInvocation",
-        "sessionId": "agy-rag",
-        "prompt": "How does Fleet Watch attach RAG context without busting KV cache?"
-    })
-    .to_string();
+    let input = crate::antigravity_prompt().to_string();
     child
         .stdin
         .as_mut()
@@ -420,13 +415,10 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
 
     let stdout_str = String::from_utf8(output.stdout).expect("utf8 stdout");
     let parsed: Value = serde_json::from_str(stdout_str.trim()).expect("valid JSON envelope");
-    assert_eq!(
-        parsed["hookSpecificOutput"]["hookEventName"],
-        HOOK_EVENT_USER_PROMPT_SUBMIT
-    );
-    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+    assert!(parsed.get("hookSpecificOutput").is_none());
+    let ctx = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
-        .expect("additionalContext string");
+        .expect("native system message");
     assert!(ctx.starts_with(CONTEXT_HEADER));
     assert!(ctx.contains("[thread] RAG Pipeline Spec (assistant):"));
     assert!(ctx.contains("[doc]"));

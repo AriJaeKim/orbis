@@ -175,8 +175,10 @@ pub(super) fn event_name(event: &Map<String, Value>) -> &str {
 }
 
 /// True for work inside a subagent, which shares the parent's session and handoff.
-fn is_subagent(event: &Map<String, Value>) -> bool {
-    event.get("subagent").and_then(Value::as_bool) == Some(true)
+pub(super) fn is_subagent(event: &Map<String, Value>) -> bool {
+    event.get("root_conversation_id").is_some_and(|root| {
+        root.as_str().is_none_or(|id| id.is_empty() || event.get("conversation_id") != Some(root))
+    }) || event.get("subagent").and_then(Value::as_bool) == Some(true)
         || event
             .get("agent_id")
             .and_then(Value::as_str)

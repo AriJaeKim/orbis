@@ -198,7 +198,7 @@ pub(super) fn evaluate(
     input: &Value,
     cwd: Option<&str>,
 ) -> Checked<String> {
-    let shell = matches!(tool, "Bash" | "PowerShell" | "Monitor");
+    let shell = matches!(crate::event::tool_alias(tool), "Bash" | "PowerShell" | "Monitor");
     let rules = cfg.opts["rules"].as_array().ok_or(Invalid)?;
     let applicable = |rule: &Value| {
         guarded(rule, tool)

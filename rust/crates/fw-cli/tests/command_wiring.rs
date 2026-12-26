@@ -302,6 +302,21 @@ mod hook_modes {
         }
     }
 
+    fn antigravity_event(event: &str, skill: &Path) -> Value {
+        let mut input = json!({
+            "hookEventName":event, "cwd":skill,
+            "conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587",
+            "rootConversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587",
+            "workspacePaths":[skill], "lastUserInput":"Fix the failing unit test"
+        });
+        if event == "PreToolUse" {
+            input["toolCall"] = json!({"id":"toolu_01","name":"run_command",
+                "args":{"CommandLine":DENY_PATTERN,"WaitMsBeforeAsync":5000}});
+            input["stepIdx"] = json!(19);
+        }
+        input
+    }
+
     /// Run a registered `fw-hook-shim ... "<target>"` command with a fixture event.
     fn run_registered(command: &str, stdin: &Value, home: &Path) -> Output {
         let (program, rest) = if let Some(rest) = command.strip_prefix("fw-hook-shim ") {
@@ -423,8 +438,19 @@ mod hook_modes {
                     "{client} {module} not idempotent"
                 );
                 for (event, cmd) in &found {
-                    let out = run_registered(cmd, &event_fixture(event, &skill), &home);
+                    let input = if client == "antigravity" {
+                        antigravity_event(event, &skill)
+                    } else {
+                        event_fixture(event, &skill)
+                    };
+                    let out = run_registered(cmd, &input, &home);
                     assert!(out.status.success(), "{client} {module} {event}: {out:?}");
+                    if client == "antigravity" && module == "guard_commands" {
+                        let denied = decision(&out);
+                        assert_eq!(denied["decision"], "deny");
+                        assert!(denied["reason"].as_str().unwrap().contains("publish"));
+                        assert!(denied.get("hookSpecificOutput").is_none());
+                    }
                     if event != "statusLine" && !out.stdout.is_empty() {
                         serde_json::from_slice::<Value>(&out.stdout)
                             .unwrap_or_else(|e| panic!("{client} {module} {event}: {e} {out:?}"));

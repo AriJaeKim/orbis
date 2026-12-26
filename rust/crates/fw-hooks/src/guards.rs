@@ -356,7 +356,11 @@ pub fn candidate(path: &str, cwd: Option<&str>, windows: bool) -> Checked<Option
 }
 
 fn guarded(opts: &Value, tool: &str) -> bool {
-    opts["tools"].as_array().unwrap().iter().any(|v| v == tool)
+    opts["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == tool || v == crate::event::tool_alias(tool))
 }
 
 enum Decision<'a> {
@@ -377,11 +381,14 @@ fn paths<'a>(
         .iter()
         .filter(|r| guarded(r, tool))
     {
-        let path = input["file_path"]
-            .as_str()
-            .or_else(|| input["notebook_path"].as_str())
-            .filter(|s| !s.is_empty() && !s.contains('\0'))
-            .ok_or(Invalid)?;
+        let path = match tool {
+            "read_file" | "write_file" | "edit_file" => tool_path(tool, input).ok(),
+            _ => input["file_path"]
+                .as_str()
+                .or_else(|| input["notebook_path"].as_str()),
+        }
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .ok_or(Invalid)?;
         for prefix in rule["prefixes"].as_array().unwrap() {
             let prefix = prefix.as_str().unwrap();
             let windows = windows_prefix(prefix);
@@ -638,21 +645,20 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
         Ok(pair) => pair,
         Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
-        Err(_) if scanner => {
-            return write_security_scan::not_scanned(
-                "invalid settings",
-                if require_bloom { "deny" } else { "allow" },
-            );
-        }
         Err(_) => {
-            if cli.module == prompt_cache_guard::MODULE_NAME {
-                // Even a partial event can identify an advisory-only submission.
-                let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
-                if prompt_cache_guard::is_prompt_submit(&data) {
-                    return ALLOW.to_owned();
-                }
-            }
-            return envelope(&cli.module, "ask", "invalid_config", INVALID);
+            let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
+            let (wire, submit) = crate::event::prefix(&data);
+            let reply = if scanner {
+                write_security_scan::not_scanned(
+                    "invalid settings",
+                    if require_bloom { "deny" } else { "allow" },
+                )
+            } else if cli.module == prompt_cache_guard::MODULE_NAME && submit {
+                ALLOW.to_owned()
+            } else {
+                envelope(&cli.module, "ask", "invalid_config", INVALID)
+            };
+            return wire.line(reply);
         }
     };
     let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
@@ -665,41 +671,40 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         };
         write_security_scan::not_scanned(reason, on_error)
     };
-    let input_error = |data: &[u8]| {
-        if scanner {
+    let input_error = |(wire, submit): (crate::event::Wire, bool)| {
+        let reply = if scanner {
             not_scanned("the hook input is too large or unreadable")
-        } else if advisory_only
-            || cli.module == prompt_cache_guard::MODULE_NAME
-                && prompt_cache_guard::is_prompt_submit(data)
-        {
+        } else if advisory_only || cli.module == prompt_cache_guard::MODULE_NAME && submit {
             ALLOW.to_owned()
         } else {
             ask(&cli.module)
-        }
+        };
+        wire.line(reply)
     };
     let read = reader
         .take((cfg.input_limit + 1) as u64)
         .read_to_end(&mut data);
     if read.is_err() || data.len() > cfg.input_limit {
-        return input_error(&data);
+        return input_error(crate::event::prefix(&data));
     }
     let Ok(event) = parse(&data) else {
         return if !scanner && cfg.opts["on_error"] == "allow" {
             ALLOW.to_owned()
         } else {
-            input_error(&data)
+            input_error(crate::event::prefix(&data))
         };
     };
+    let wire = crate::event::Wire::detect(&event);
     let Some(event) = crate::event::normalize(event) else {
-        return input_error(&data);
+        return input_error((wire, false));
     };
     let warning = match overlay.evaluate(&event) {
-        Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
+        Ok(desktop::Verdict::Block(id)) => return wire.line(envelope(&cli.module, "deny", id, "")),
         Ok(desktop::Verdict::Warn(id)) => {
             Some(format!("Guard warning: {id}"))
         }
         Ok(desktop::Verdict::Allow) => None,
-        Err(_) => return ask(&cli.module),
+        Err(_) => return wire.line(ask(&cli.module)),
     };
     let output = match evaluate(&cli.module, &cfg, &event) {
         Err(_) if scanner => not_scanned("the hook input is not a valid tool call"),
@@ -716,5 +721,5 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
         Err(_) => ask(&cli.module),
     };
-    with_warning(output, warning)
+    wire.line(with_warning(output, warning))
 }
