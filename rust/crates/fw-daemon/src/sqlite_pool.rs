@@ -4,7 +4,7 @@
 //! concurrent readers uses [`DbPool`].
 #![forbid(unsafe_code)]
 
-use crate::{rag_sqlite::memory_profile, storage};
+use crate::{ports::memory_profile, storage};
 pub(crate) use fw_core::coach_sqlite::enable_wal;
 use rusqlite::{Connection, Error, OpenFlags, Result, TransactionBehavior};
 use std::{
@@ -62,7 +62,9 @@ pub(crate) struct DbPool {
 
 impl std::fmt::Debug for DbPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DbPool").field("path", &self.path).finish_non_exhaustive()
+        f.debug_struct("DbPool")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
     }
 }
 
@@ -279,9 +281,8 @@ mod tests {
         });
         assert!(failed.is_err());
         pool.write(|conn| conn.execute(insert, [])).unwrap();
-        let count = pool.read(|conn| {
-            conn.query_row("SELECT count(*) FROM ledger", [], |r| r.get::<_, i64>(0))
-        });
+        let count = pool
+            .read(|conn| conn.query_row("SELECT count(*) FROM ledger", [], |r| r.get::<_, i64>(0)));
         assert_eq!(count.unwrap(), Some(1));
     }
 
@@ -309,17 +310,20 @@ mod tests {
                 scope.spawn(|| {
                     start.wait();
                     while !done.load(Ordering::Acquire) {
-                        settle(shared.read(|conn| {
-                            // A commit writes both halves, so a snapshot never splits them.
-                            let odd: i64 = conn.query_row(
-                                "SELECT count(*) % 2 FROM ledger",
-                                [],
-                                |r| r.get(0),
-                            )?;
-                            assert_eq!(odd, 0);
-                            Ok(())
-                        })
-                        .map(|_| ()));
+                        settle(
+                            shared
+                                .read(|conn| {
+                                    // A commit writes both halves, so a snapshot never splits them.
+                                    let odd: i64 = conn.query_row(
+                                        "SELECT count(*) % 2 FROM ledger",
+                                        [],
+                                        |r| r.get(0),
+                                    )?;
+                                    assert_eq!(odd, 0);
+                                    Ok(())
+                                })
+                                .map(|_| ()),
+                        );
                         reads.fetch_add(1, Ordering::Relaxed);
                     }
                 });

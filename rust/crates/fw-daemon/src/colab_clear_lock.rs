@@ -12,9 +12,9 @@ use crate::colab_routes::{
     map_colab_error, reject_query, status_json_response,
 };
 use crate::colab_routes::{read_strict_json_object, warm_dirs};
-use crate::http::{Head, Response, error, error_with_allow};
 use crate::storage::{self, is_reparse_or_symlink};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, error, error_with_allow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

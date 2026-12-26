@@ -1,7 +1,6 @@
 //! Explicit, opt-in Codex API profiles. Only the private store contains credentials.
 //! Public views are built from an allowlist, never by redacting the persisted document.
 use crate::{
-    http::{Response, error, json_response, parse_json_body_with_limit},
     key_vault::SecretKeyVault,
     provider_ingest::{
         CustomProviderKind, SecretLookup, validate_env_var_syntax, validate_model_id,
@@ -13,6 +12,7 @@ use fw_core::{
     providers::{self, CODEX_API, CODEX_API_URL, codex_api_id},
     secret_references::ResolvedSecret,
 };
+use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, path::Path, process::Command, time::Duration};
@@ -201,7 +201,9 @@ impl Profile {
         if !self.enabled {
             return Err("codex_api_disabled");
         }
-        let key = self.key(&CodexEnvSecretLookup).ok_or("codex_api_key_missing")?;
+        let key = self
+            .key(&CodexEnvSecretLookup)
+            .ok_or("codex_api_key_missing")?;
         // Only canonical, single-component profile IDs may become directory names.
         if codex_api_id(id) != Some(id) {
             return Err("invalid_profile");

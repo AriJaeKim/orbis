@@ -81,7 +81,7 @@ pub(super) fn scheduled_available(
     orchestrator: bool,
 ) -> bool {
     (!toggle_unavailable || orchestrator)
-        && crate::managed::load(None).is_ok_and(|policy| {
+        && fw_core::managed_policy::read_system_managed_policy().is_ok_and(|policy| {
             scheduled_allowed(name, policy.as_ref())
                 && endpoint_available(status, providers, toggle_state, name, orchestrator)
         })

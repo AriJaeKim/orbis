@@ -55,45 +55,16 @@ impl fmt::Display for AgentProvider {
     }
 }
 
-/// Execution permission boundary for a delegated agent run.
-///
-/// Ordered strictly from least to most permissive:
-/// `ReadOnly < Supervised < AutoAcceptEdits < Auto < FullAccess`.
-/// Defaults to [`PermissionMode::Supervised`] (fail-closed, least privilege).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case", from = "fw_contract::work::PermissionMode")]
-pub enum PermissionMode {
-    ReadOnly,
-    #[default]
-    Supervised,
-    AutoAcceptEdits,
-    Auto,
-    FullAccess,
-}
-
-impl From<fw_contract::work::PermissionMode> for PermissionMode {
-    fn from(mode: fw_contract::work::PermissionMode) -> Self {
-        use fw_contract::work::PermissionMode as Wire;
-        match mode {
-            Wire::ReadOnly => Self::ReadOnly,
-            Wire::Supervised => Self::Supervised,
-            Wire::AutoAcceptEdits => Self::AutoAcceptEdits,
-            Wire::Auto => Self::Auto,
-            Wire::FullAccess => Self::FullAccess,
-        }
-    }
-}
+pub use fw_contract::work::PermissionMode;
 
 /// `fw-mcp` catalog scope for a launch. Read-only and supervised runs get the read-only
 /// catalog: nobody is there to approve a change in a headless supervised run.
 pub(crate) fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly | PermissionMode::Supervised => tool_profile::RESEARCH,
-        PermissionMode::AutoAcceptEdits
-        | PermissionMode::Auto
-        | PermissionMode::FullAccess => tool_profile::IMPLEMENTATION,
+        PermissionMode::AutoAcceptEdits | PermissionMode::Auto | PermissionMode::FullAccess => {
+            tool_profile::IMPLEMENTATION
+        }
     }
 }
 
@@ -107,9 +78,16 @@ pub enum AgyMode {
 }
 
 impl AgyMode {
-    pub(crate) fn resolve(mode: Option<&str>, read_only: bool, ceiling: Option<RuntimeMode>) -> Self {
+    pub(crate) fn resolve(
+        mode: Option<&str>,
+        read_only: bool,
+        ceiling: Option<RuntimeMode>,
+    ) -> Self {
         let mode = mode.unwrap_or_default().trim();
-        if read_only || ["plan", "read_only", "read-only"].iter().any(|m| mode.eq_ignore_ascii_case(m))
+        if read_only
+            || ["plan", "read_only", "read-only"]
+                .iter()
+                .any(|m| mode.eq_ignore_ascii_case(m))
             || RuntimeMode::AutoAcceptEdits.is_above(ceiling)
         {
             Self::Plan
@@ -129,17 +107,19 @@ impl AgyMode {
     }
 }
 
-impl PermissionMode {
-    /// All permission modes ordered from least to most permissive.
-    pub const ALL: [Self; 5] = [
-        Self::ReadOnly,
-        Self::Supervised,
-        Self::AutoAcceptEdits,
-        Self::Auto,
-        Self::FullAccess,
-    ];
-
-    pub fn parse(raw: &str) -> Result<Self, RunnerError> {
+pub trait PermissionModeExt: Sized {
+    fn parse(raw: &str) -> Result<Self, RunnerError>;
+    fn from_ceiling(ceiling: Option<RuntimeMode>) -> Self;
+    fn claude_mode(self) -> &'static str;
+    fn codex_sandbox(self) -> Option<&'static str>;
+    fn dispatch_modes(self) -> DispatchModes;
+    fn enforce_ceiling(
+        requested: Option<PermissionMode>,
+        parent_ceiling: Option<PermissionMode>,
+    ) -> Result<PermissionMode, RunnerError>;
+}
+impl PermissionModeExt for PermissionMode {
+    fn parse(raw: &str) -> Result<Self, RunnerError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "read_only" => Ok(Self::ReadOnly),
             "supervised" => Ok(Self::Supervised),
@@ -152,18 +132,8 @@ impl PermissionMode {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::Supervised => "supervised",
-            Self::AutoAcceptEdits => "auto_accept_edits",
-            Self::Auto => "auto",
-            Self::FullAccess => "full_access",
-        }
-    }
-
     /// The broadest mode a managed `limits.max_runtime_mode` allows. No limit allows all.
-    pub(crate) fn from_ceiling(ceiling: Option<RuntimeMode>) -> Self {
+    fn from_ceiling(ceiling: Option<RuntimeMode>) -> Self {
         match ceiling {
             Some(RuntimeMode::ApprovalRequired) => Self::Supervised,
             Some(RuntimeMode::AutoAcceptEdits) => Self::AutoAcceptEdits,
@@ -173,7 +143,7 @@ impl PermissionMode {
     }
 
     /// Value for Claude Code's `--permission-mode`.
-    pub(crate) fn claude_mode(self) -> &'static str {
+    fn claude_mode(self) -> &'static str {
         match self {
             Self::ReadOnly => "plan",
             Self::Supervised => "manual",
@@ -184,7 +154,7 @@ impl PermissionMode {
     }
 
     /// Codex sandbox policy. `None` runs without a sandbox or approvals.
-    pub(crate) fn codex_sandbox(self) -> Option<&'static str> {
+    fn codex_sandbox(self) -> Option<&'static str> {
         match self {
             Self::ReadOnly | Self::Supervised => Some("read-only"),
             Self::AutoAcceptEdits | Self::Auto => Some("workspace-write"),
@@ -192,12 +162,7 @@ impl PermissionMode {
         }
     }
 
-    /// Returns `true` if `self` grants broader permissions than `parent`.
-    pub fn exceeds(self, parent: PermissionMode) -> bool {
-        self > parent
-    }
-
-    pub(crate) fn dispatch_modes(self) -> DispatchModes {
+    fn dispatch_modes(self) -> DispatchModes {
         DispatchModes {
             runtime_mode: match self {
                 Self::ReadOnly | Self::Supervised => RuntimeMode::ApprovalRequired,
@@ -215,7 +180,7 @@ impl PermissionMode {
 
     /// Resolve the requested mode (defaulting to [`PermissionMode::Supervised`]) and clamp it
     /// to the authoritative parent ceiling.
-    pub fn enforce_ceiling(
+    fn enforce_ceiling(
         requested: Option<PermissionMode>,
         parent_ceiling: Option<PermissionMode>,
     ) -> Result<PermissionMode, RunnerError> {
@@ -232,12 +197,6 @@ impl PermissionMode {
             }
             _ => effective,
         })
-    }
-}
-
-impl fmt::Display for PermissionMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -270,9 +229,16 @@ pub struct CommandPlan {
     pub stdin_prompt: Option<String>,
 }
 
-fn serialize_public_args<S: serde::Serializer>(args: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+fn serialize_public_args<S: serde::Serializer>(
+    args: &[String],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(args.iter().map(|arg| {
-        if arg.starts_with("--print=") { "--print=[redacted]" } else { arg.as_str() }
+        if arg.starts_with("--print=") {
+            "--print=[redacted]"
+        } else {
+            arg.as_str()
+        }
     }))
 }
 
@@ -280,15 +246,23 @@ impl CommandPlan {
     /// Rebuild Agy argv from the ceiling-checked request. Never accept a second
     /// --mode, a different CLI, or a bypass flag smuggled in via an alternate plan.
     pub(crate) fn verify_agy(&self, request: &RunRequest) -> Result<(), RunnerError> {
-        let agy = Path::new(&self.program).file_stem()
+        let agy = Path::new(&self.program)
+            .file_stem()
             .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"));
         if request.provider != AgentProvider::Agy && self.provider != AgentProvider::Agy && !agy {
             return Ok(());
         }
-        let effort = self.args.windows(2).find(|p| p[0] == "--effort")
+        let effort = self
+            .args
+            .windows(2)
+            .find(|p| p[0] == "--effort")
             .and_then(|p| crate::dispatch_eval::EffortLevel::parse(&p[1]));
-        if request.provider != AgentProvider::Agy || *self != build_command_plan_with_effort(request, effort)? {
-            return Err(RunnerError::InvalidInput("unverified agy permission plan".into()));
+        if request.provider != AgentProvider::Agy
+            || *self != build_command_plan_with_effort(request, effort)?
+        {
+            return Err(RunnerError::InvalidInput(
+                "unverified agy permission plan".into(),
+            ));
         }
         Ok(())
     }
@@ -380,7 +354,9 @@ pub(super) fn build_command_plan_with_effort(
                 ModelFamily::Gemini.render(&packet, effort, request.permission_mode.as_str());
             let agy_mode = match request.permission_mode {
                 PermissionMode::ReadOnly | PermissionMode::Supervised => AgyMode::Plan,
-                PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess => AgyMode::AcceptEdits,
+                PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess => {
+                    AgyMode::AcceptEdits
+                }
                 PermissionMode::Auto => AgyMode::Auto,
             };
             let mut args = vec![

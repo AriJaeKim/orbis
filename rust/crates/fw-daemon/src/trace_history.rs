@@ -22,7 +22,7 @@ use std::{
 use fw_contract::trace_history::{TraceDetailPage, TraceRetentionPolicy, TraceSummaryRow};
 use rusqlite::Connection;
 
-use crate::db_maintenance::StoreOutcome;
+use crate::ports::maintenance::StoreOutcome;
 
 pub(crate) const UNKNOWN: &str = "unknown";
 const MAX_DELETED_THREADS: usize = 1024;

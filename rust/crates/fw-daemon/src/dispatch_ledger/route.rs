@@ -6,9 +6,9 @@ use super::{
     DispatchState, MAX_DISPATCH_LEDGER_BODY_BYTES, MAX_JSON_DEPTH, RENDER_BYTES_MAX,
     RENDER_BYTES_MIN, UpsertDispatchRequest, list_rows, render_markdown, validate_owner,
 };
-use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;

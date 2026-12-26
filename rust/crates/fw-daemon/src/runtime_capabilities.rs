@@ -2,7 +2,19 @@
 //! wired for use in this process, without promising a successful upstream call.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 use crate::runtime::Options;
+pub trait CapabilityOptions {
+    fn http_enabled(&self) -> bool;
+    fn harness_enabled(&self) -> bool;
+    fn harness_targets_is_empty(&self) -> bool;
+    fn delegate_runner_enabled(&self) -> bool;
+    fn pr_watch_enabled(&self) -> bool;
+    fn shared_state(&self) -> bool;
+    fn hook_timers_enabled(&self) -> bool;
+    fn schedules_enabled(&self) -> bool;
+}
+
 use serde::Serialize;
 
 const ENABLE_HTTP: &str = "Set daemon_http.enabled to true and restart the daemon.";
@@ -14,7 +26,8 @@ const CHECK_RUNNER: &str = "Check delegate_runner.program_paths and runner start
 const ENABLE_PRS: &str = "Enable PR Watch in Settings on the primary daemon.";
 const CHECK_WATCHER: &str = "Check daemon startup logs and access to pr_watches.json.";
 const CHECK_GH: &str = "Install gh on the daemon PATH and verify access with gh auth status.";
-pub(crate) const ENABLE_TIMERS: &str = "Set daemon_hook_timers.enabled to true and restart the daemon.";
+pub(crate) const ENABLE_TIMERS: &str =
+    "Set daemon_hook_timers.enabled to true and restart the daemon.";
 const CHECK_TIMERS: &str = "Check access to hook-timers.json and timer worker startup errors.";
 const USE_PRIMARY: &str = "Use the primary daemon. Shared-state instances skip background ticks.";
 const ENABLE_SCHEDULES: &str = "Set daemon_schedules.enabled to true and restart the daemon.";
@@ -82,10 +95,10 @@ pub(crate) fn pr_status(enabled: bool, shared: bool, attached: bool, gh: bool) -
 
 /// Use the effective options after run overrides. No file reads, process
 /// launches, or network calls are needed to render this snapshot.
-pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities {
+pub fn snapshot(options: &impl CapabilityOptions, wiring: RuntimeWiring) -> RuntimeCapabilities {
     use Capability::*;
 
-    if !options.http.enabled {
+    if !options.http_enabled() {
         return RuntimeCapabilities {
             harness: Disabled(ENABLE_HTTP),
             delegates: Disabled(ENABLE_HTTP),
@@ -97,9 +110,9 @@ pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities
     }
 
     RuntimeCapabilities {
-        harness: if !options.harness.enabled {
+        harness: if !options.harness_enabled() {
             Disabled(ENABLE_HARNESS)
-        } else if options.harness.targets.is_empty() {
+        } else if options.harness_targets_is_empty() {
             Unconfigured(CONFIGURE_TARGET)
         } else if !wiring.harness_attached {
             Unavailable(CHECK_HARNESS)
@@ -108,29 +121,29 @@ pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities
         },
         delegates: if wiring.runner_attached {
             Active
-        } else if options.delegate_runner.enabled {
+        } else if options.delegate_runner_enabled() {
             Unavailable(CHECK_RUNNER)
         } else {
             Unconfigured(CONFIGURE_RUNNER)
         },
         prs: pr_status(
-            options.pr_watch_enabled,
-            options.shared_state,
+            options.pr_watch_enabled(),
+            options.shared_state(),
             wiring.pr_watcher_attached,
             wiring.gh_available,
         ),
-        hook_timers: if !options.hook_timers.enabled {
+        hook_timers: if !options.hook_timers_enabled() {
             Disabled(ENABLE_TIMERS)
-        } else if options.shared_state {
+        } else if options.shared_state() {
             Unavailable(USE_PRIMARY)
         } else if !wiring.hook_timer_worker_running {
             Unavailable(CHECK_TIMERS)
         } else {
             Active
         },
-        schedules: if !options.schedules.enabled {
+        schedules: if !options.schedules_enabled() {
             Disabled(ENABLE_SCHEDULES)
-        } else if options.shared_state {
+        } else if options.shared_state() {
             Unavailable(USE_PRIMARY)
         } else if !wiring.schedule_executor_attached {
             Unconfigured(SCHEDULES_RECORD_ONLY)
@@ -139,7 +152,7 @@ pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities
         } else {
             Active
         },
-        slot_refill: if options.shared_state {
+        slot_refill: if options.shared_state() {
             Unavailable(USE_PRIMARY)
         } else if !wiring.refill_web_attached {
             Unavailable(REFILL_NEEDS_WEB)
@@ -208,8 +221,14 @@ mod tests {
         assert_eq!(caps.hook_timers, Disabled(ENABLE_TIMERS));
         assert_eq!(caps.schedules, Disabled(ENABLE_SCHEDULES));
         assert_eq!(caps.slot_refill, Unavailable(REFILL_NEEDS_WEB));
-        let web = RuntimeWiring { refill_web_attached: true, ..Default::default() };
-        assert_eq!(snapshot(&options, web).slot_refill, Unconfigured(REFILL_NEEDS_RUNNER));
+        let web = RuntimeWiring {
+            refill_web_attached: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot(&options, web).slot_refill,
+            Unconfigured(REFILL_NEEDS_RUNNER)
+        );
     }
 
     #[test]

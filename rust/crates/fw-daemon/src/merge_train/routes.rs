@@ -8,12 +8,15 @@
 
 use super::{CheckFailure, SystemGitMergeTree};
 use crate::{
-    http::{Head, MAX_BODY_BYTES, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit, sanitize},
     pr_watch::{PrWatchError, PrWatcher},
     runner::SessionService,
     worktrees::{WorktreeError, WorktreeService},
 };
 use fw_contract::merge_train::{MergeTrainPlan, TrainSlice};
+use fw_http_proto::{
+    Head, MAX_BODY_BYTES, Response, SCHEMA_VERSION, error, json_response,
+    parse_json_body_with_limit, sanitize,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -68,17 +71,19 @@ pub(crate) fn respond(
             .map_err(repo_error)
     };
     let result = match route {
-        TrainRoute::Plan => parse_json_body_with_limit::<PlanBody>(head.body, MAX_BODY_BYTES).and_then(|body| {
-            let repo = repository(body.repo_path)?;
-            answer(watcher.plan_merge_train(&repo, &body.base_sha, &body.candidates))
-        }),
-        TrainRoute::Build => parse_json_body_with_limit::<BuildBody>(head.body, MAX_BODY_BYTES).and_then(|body| {
-            let repo = repository(body.repo_path)?;
-            answer(build(watcher, &repo, &body.plan)).map(|mut value| {
-                value["check"] = json!({"id": CHECK_ID, "scope": "conflict_markers"});
-                value
-            })
-        }),
+        TrainRoute::Plan => parse_json_body_with_limit::<PlanBody>(head.body, MAX_BODY_BYTES)
+            .and_then(|body| {
+                let repo = repository(body.repo_path)?;
+                answer(watcher.plan_merge_train(&repo, &body.base_sha, &body.candidates))
+            }),
+        TrainRoute::Build => parse_json_body_with_limit::<BuildBody>(head.body, MAX_BODY_BYTES)
+            .and_then(|body| {
+                let repo = repository(body.repo_path)?;
+                answer(build(watcher, &repo, &body.plan)).map(|mut value| {
+                    value["check"] = json!({"id": CHECK_ID, "scope": "conflict_markers"});
+                    value
+                })
+            }),
     };
     match result {
         Ok(mut value) => {

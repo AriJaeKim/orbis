@@ -4,7 +4,14 @@
 //! govern refill planning and storage operations separately.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 use crate::toggles::ToggleState;
+pub trait EngineLimitView {
+    fn max_concurrent_agents(&self) -> Option<NonZeroU32>;
+    fn max_open_prs(&self) -> Option<NonZeroU32>;
+    fn max_backlog_items(&self) -> Option<NonZeroU32>;
+}
+
 use fw_core::{
     policy_eval::CallerRole,
     resource_scaling::ResourceScalingResult,
@@ -55,23 +62,19 @@ fn check(limit: Limit, cap: Option<NonZeroU32>, count: Option<usize>) -> Result<
 
 /// Refill-only ceilings must not restrict manually started work.
 pub(crate) fn refill_capacity_details(
-    state: &ToggleState,
+    state: &impl EngineLimitView,
     policy: &SlotRefillPolicy,
     burn_mode: bool,
     ram_pct: Option<f64>,
     cpu_pct: Option<f64>,
 ) -> ResourceScalingResult {
-    let engine_cap = state
-        .engine_settings
-        .as_ref()
-        .and_then(|e| e.limits.max_concurrent_agents)
-        .map(|n| n.get() as usize);
+    let engine_cap = state.max_concurrent_agents().map(|n| n.get() as usize);
     policy.effective_target_slots(burn_mode, ram_pct, cpu_pct, engine_cap)
 }
 
 /// Refill-only ceilings must not restrict manually started work.
 pub(crate) fn refill_capacity(
-    state: &ToggleState,
+    state: &impl EngineLimitView,
     policy: &SlotRefillPolicy,
     burn_mode: bool,
     ram_pct: Option<f64>,
@@ -104,7 +107,7 @@ pub(crate) fn admit_refill(
 /// Check new work across all streams, including starts drawn from the backlog.
 /// Use the role of the new run, even when an orchestrator requested a worker.
 pub fn admit_agent(
-    state: &ToggleState,
+    state: &impl EngineLimitView,
     active_agents: Option<usize>,
     open_prs: Option<usize>,
     role: CallerRole,
@@ -112,10 +115,7 @@ pub fn admit_agent(
 ) -> Result<(), Denial> {
     check(
         Limit::MaxConcurrentAgents,
-        state
-            .engine_settings
-            .as_ref()
-            .and_then(|e| e.limits.max_concurrent_agents),
+        state.max_concurrent_agents(),
         active_agents,
     )?;
     admit_open_pr(state, open_prs)?;
@@ -126,27 +126,16 @@ pub fn admit_agent(
 }
 
 /// Check creation or reopening of a PR. Existing PRs can still be closed or merged.
-pub fn admit_open_pr(state: &ToggleState, open_prs: Option<usize>) -> Result<(), Denial> {
-    check(
-        Limit::MaxOpenPrs,
-        state
-            .engine_settings
-            .as_ref()
-            .and_then(|e| e.limits.max_open_prs),
-        open_prs,
-    )
+pub fn admit_open_pr(state: &impl EngineLimitView, open_prs: Option<usize>) -> Result<(), Denial> {
+    check(Limit::MaxOpenPrs, state.max_open_prs(), open_prs)
 }
 
 /// Check only operations that grow the queue so a full backlog can still drain.
-pub fn admit_backlog_item(state: &ToggleState, queued: Option<usize>) -> Result<(), Denial> {
-    check(
-        Limit::MaxBacklogItems,
-        state
-            .engine_settings
-            .as_ref()
-            .and_then(|e| e.limits.max_backlog_items),
-        queued,
-    )
+pub fn admit_backlog_item(
+    state: &impl EngineLimitView,
+    queued: Option<usize>,
+) -> Result<(), Denial> {
+    check(Limit::MaxBacklogItems, state.max_backlog_items(), queued)
 }
 
 #[cfg(test)]

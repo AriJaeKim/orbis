@@ -58,7 +58,7 @@
           "wake_rules("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "x_watch::respond("
         ],
         [
@@ -74,7 +74,7 @@
           "self.read_accounts("
         ],
         [
-          "rust/crates/fw-daemon/src/web_host_routes.rs",
+          "rust/crates/fw-daemon/src/web_host_routes/configuration.rs",
           "self.inbox.mark_applied_to_prompt("
         ]
       ]
@@ -110,7 +110,7 @@
           "/v1/fleet/threads"
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "fleet_threads::respond("
         ],
         [

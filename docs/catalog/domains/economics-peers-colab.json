@@ -19,19 +19,19 @@
       "title": "Colab pacing & runtime leases",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "crate::colab_pacing::evaluate_colab_pacing_from_paths("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "respond_colab_status("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "respond_colab_start("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "crate::colab_clear_lock::respond_colab_clear_lock("
         ],
         [

@@ -9,12 +9,20 @@ def code(text):
     return re.sub(r"(?ms)(?<!\S)(?:/\*.*?\*/|//[^\n]*)", "", text)
 
 
-def rust(path):
+def rust(path, ancestors=()):
     source = re.split(r"(?m)^(?:pub\(crate\) )?mod tests\s*\{", path.read_text(encoding="utf-8"), maxsplit=1)[0]
     # Some crates put test-only functions or differently named test modules inline.
     source = re.sub(r"(?ms)^#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*(?:pub )?(?:fn|mod) \w+[^\n]*?\{.*?^}",
                     "", source)
-    return code(source)
+    # Module-scope literal includes share their caller's Rust namespace.
+    # Only follow relative source paths, never generated or interpolated input.
+    def expand(match):
+        nested = path.parent / match[1]
+        if nested in ancestors or nested == path:
+            raise ValueError(f"recursive Rust source inclusion at {nested}")
+        return rust(nested, (*ancestors, path))
+
+    return re.sub(r'(?m)^include!\("((?:\w+/)*\w+\.rs)"\);', expand, code(source))
 
 
 def route_constants(root, http):
@@ -30,6 +38,8 @@ def route_constants(root, http):
     )
     for file in root.rglob("*.rs"):
         module = file.relative_to(root).with_suffix("").parts
+        if "tests" in module or module[-1].endswith("_tests"):
+            continue
         if module[-1] in {"mod", "lib", "main"}:
             module = module[:-1]
         source = http if file == root / "http.rs" else rust(file)
@@ -61,6 +71,11 @@ def route_constants(root, http):
                 key = f"{scope}::{module}::{name}"
                 if key in constants:
                     constants[f"{scope}::{name}"] = constants[key]
+
+    if "pub use fw_http_proto::*;" in http:
+        proto = root.parents[1] / "fw-http-proto/src/lib.rs"
+        for name, path in re.findall(r'pub const (\w+):\s*&str\s*=\s*"(' + ROUTE + ')"', rust(proto)):
+            constants[name] = path
 
     # Follow direct and grouped crate imports, including nested groups and aliases.
     for group in re.findall(r"(?m)^use crate::([^;]+);", http):

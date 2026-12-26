@@ -69,15 +69,15 @@
       "title": "Token economics",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/http/server.rs",
+          "rust/crates/fw-daemon/src/http/server/binding.rs",
           "TokenEconomicsCache::spawn("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "cache.trigger_refresh()"
         ],
         [
-          "rust/crates/fw-daemon/src/token_economics.rs",
+          "rust/crates/fw-daemon/src/token_economics/rollups.rs",
           "fn snapshot("
         ],
         [
@@ -129,15 +129,15 @@
           "self.tx.try_send("
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "analytics_routes::respond_fleet_scorecard"
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "analytics_routes::respond_analytics_export"
         ],
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "analytics_routes::respond_weekly_digest"
         ],
         [

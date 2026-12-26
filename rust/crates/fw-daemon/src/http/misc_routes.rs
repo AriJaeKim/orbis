@@ -23,7 +23,11 @@ pub(super) fn wake_inbox_query(query: Option<&str>) -> Result<WakeInboxQuery, &'
         limit: crate::wake_inbox::DEFAULT_POLL_LIMIT,
     };
     let mut seen = [false; 3];
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
         let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
         let value = decode_query_component(raw)?;
         let slot = match key {
@@ -64,7 +68,11 @@ pub(super) fn ci_logs_query(query: Option<&str>) -> Result<CiLogsQuery, &'static
         run_id: None,
         max_bytes: None,
     };
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
         let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
         let value = decode_query_component(raw)?;
         match key {
@@ -220,31 +228,6 @@ pub(super) fn respond_pr_watch(
         }
         Err(err) => pr_watch_error(err),
     }
-}
-
-pub(crate) fn decode_query_component(raw: &str) -> Result<String, &'static str> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("invalid_query");
-            }
-            let hi = (bytes[i + 1] as char)
-                .to_digit(16)
-                .ok_or("invalid_query")?;
-            let lo = (bytes[i + 2] as char)
-                .to_digit(16)
-                .ok_or("invalid_query")?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "invalid_query")
 }
 
 pub(super) fn feature_request_list_query(

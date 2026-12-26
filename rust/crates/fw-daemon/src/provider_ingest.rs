@@ -84,16 +84,7 @@ pub const MAX_TRANSPORT_RESPONSE_BYTES: usize = 512 * 1024;
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Canonical Fleet Watch effort scale mapped per model.
-pub const CANONICAL_EFFORT_LEVELS: [&str; 8] = [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent",
-    "ultrathink",
-];
+pub use crate::ports::review::CANONICAL_EFFORT_LEVELS;
 
 const MAX_PROBE_ERROR_LEN: usize = 256;
 

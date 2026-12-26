@@ -9,10 +9,8 @@
 
 mod sync;
 
-use crate::{
-    http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
-    storage::{self, atomic_private_local, lock, regular_exists_no_follow},
-};
+use crate::storage::{self, atomic_private_local, lock, regular_exists_no_follow};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde::Deserialize;
 use serde_json::json;
 use std::{io, path::Path};
@@ -45,7 +43,7 @@ fn read_local(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     // canonicalizing here could bless a junction swapped in after policy checks.
     #[cfg(windows)]
     let verbatim = {
-        let mut name = std::ffi::OsString::from(r"\\?\");
+        let mut name = std::ffi::OsString::from(r"");
         name.push(std::path::absolute(path)?);
         name
     };
@@ -88,12 +86,22 @@ fn state(fw_dir: &Path, rules: &Rules, sync: Option<SyncRun>) -> Response {
 
 // The editor never accepts a path. Use the workspace file policy even in
 // full-access mode so aliases, redirects and unsafe ancestors stay blocked.
-fn policy_allows(fw_dir: &Path, policy_dir: Option<&Path>, write: bool) -> Result<(), Response> {
+type Policy = fw_core::file_policy::FilePolicy;
+#[derive(Clone, Copy)]
+pub(crate) struct Visibility {
+    pub load: fn(Option<&Path>) -> io::Result<Policy>,
+    pub visible: fn(&Path, &Policy) -> bool,
+}
+fn policy_allows(
+    access: Visibility,
+    fw_dir: &Path,
+    policy_dir: Option<&Path>,
+    write: bool,
+) -> Result<(), Response> {
     let Some(dir) = policy_dir.filter(|dir| dir.is_dir()) else {
         return Err(error(503, "file_policy_unavailable"));
     };
-    let policy =
-        crate::file_policy::load(Some(dir)).map_err(|_| error(503, "file_policy_unavailable"))?;
+    let policy = (access.load)(Some(dir)).map_err(|_| error(503, "file_policy_unavailable"))?;
     let Some(home) = fw_dir
         .parent()
         .filter(|_| fw_dir.is_absolute() && fw_dir.ends_with(".fleet-watch"))
@@ -101,9 +109,7 @@ fn policy_allows(fw_dir: &Path, policy_dir: Option<&Path>, write: bool) -> Resul
         return Err(error(503, "agent_rules_unavailable"));
     };
     let check = |path: &Path| {
-        if !crate::file_policy::visible_path(path, &policy)
-            || regular_exists_no_follow(path).is_err()
-        {
+        if !(access.visible)(path, &policy) || regular_exists_no_follow(path).is_err() {
             return Err(error(403, "file_policy_blocked"));
         }
         Ok(())
@@ -181,7 +187,8 @@ fn write_rules(
     }
 }
 
-fn respond_with(
+fn respond_using(
+    access: Visibility,
     head: &Head<'_>,
     fw_dir: Option<&Path>,
     policy_dir: Option<&Path>,
@@ -196,7 +203,7 @@ fn respond_with(
     if !matches!(head.method, "GET" | "HEAD" | "PUT") {
         return error_with_allow(405, "method_not_allowed", Some(ALLOW));
     }
-    if let Err(response) = policy_allows(fw_dir, policy_dir, head.method == "PUT") {
+    if let Err(response) = policy_allows(access, fw_dir, policy_dir, head.method == "PUT") {
         return response;
     }
     if head.method != "PUT" {
@@ -222,12 +229,29 @@ fn respond_with(
 }
 
 pub(crate) fn respond(
+    access: Visibility,
     head: &Head<'_>,
     fw_dir: Option<&Path>,
     policy_dir: Option<&Path>,
 ) -> Response {
-    respond_with(head, fw_dir, policy_dir, run_sync_script)
+    respond_using(access, head, fw_dir, policy_dir, run_sync_script)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+fn respond_with(
+    head: &Head<'_>,
+    fw_dir: Option<&Path>,
+    policy_dir: Option<&Path>,
+    sync: impl FnOnce(&Path, &str) -> SyncRun,
+) -> Response {
+    respond_using(
+        crate::file_policy::RULES_ACCESS,
+        head,
+        fw_dir,
+        policy_dir,
+        sync,
+    )
+}

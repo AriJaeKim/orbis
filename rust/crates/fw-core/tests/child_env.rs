@@ -12,12 +12,14 @@ const MARK: &str = "child-env:";
 
 fn rerun(mut cmd: Command, test: &str, role: &str) -> String {
     let out = cmd
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .args(["--exact", &format!("child_env::{test}"), "--nocapture", "--test-threads=1"])
         .env(ROLE, role)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap()
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("test result: ok. 1 passed"), "missing child test: {stdout}");
+    stdout
 }
 
 /// Seeded parent -> scrubbed child -> the child's environment by upper-case name.

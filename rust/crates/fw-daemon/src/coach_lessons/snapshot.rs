@@ -1,11 +1,11 @@
 use super::parse::load_existing_file;
 use super::store::is_sqlite_path;
 use super::*;
-use crate::http::{Head, Response, SCHEMA_VERSION, error, json_response};
 use crate::storage::{
     invalid, read, regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse,
 };
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Component, Path, PathBuf};

@@ -44,7 +44,7 @@
       "title": "Merge train v2",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
           "merge_train::routes::respond("
         ],
         [

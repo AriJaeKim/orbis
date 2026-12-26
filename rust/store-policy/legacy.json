@@ -1,4 +1,9 @@
 {
+  "crates/fw-auth/src/auth_store.rs": [
+    "aacbb36c4a37c46e862d",
+    "8096c91fe5be7495f52c",
+    "9c3af916d6984e69a433"
+  ],
   "crates/fw-cli/src/compact_output.rs": [
     "61a28920ed38f8af3484",
     "4fa01a5d1bc58ea30f58"
@@ -123,6 +128,17 @@
   "crates/fw-core/src/curated_memory.rs": [
     "74b8695a38477e44e3c4"
   ],
+  "crates/fw-core/src/daemon_fs/atomic.rs": [
+    "9adcb200a29bd3ee97f5",
+    "14c870bcea4a1877c9f8",
+    "8cf9cccbdf50fd8925ef"
+  ],
+  "crates/fw-core/src/daemon_fs/files.rs": [
+    "07a9f6c883cb793856ce"
+  ],
+  "crates/fw-core/src/daemon_fs/private_file.rs": [
+    "6b9a21cf39d1ecee8656"
+  ],
   "crates/fw-core/src/direct_cli_runner.rs": [
     "c44f9c2b22bfec6bdf05"
   ],
@@ -189,42 +205,11 @@
     "dd36beb0940f535ea56c",
     "9a024b199c1bb4117a75"
   ],
-  "crates/fw-core/tests/storage.rs": [
-    "8f2314535a7d137b3861",
-    "638e77c395e17ba93aee",
-    "7706828860c2e07d97eb",
-    "add844f542b9bc21aae2",
-    "d8e147eb8349c7ccbb6b",
-    "9b9fef6e34bfec03b396",
-    "48abae9c48dc915554d7",
-    "7c25a93f978f1180038a",
-    "f729ac161961092bfc3e",
-    "71f814b853cdcf0f913b",
-    "0e09ccb634c3dd3907e0",
-    "69048fd296729239a353"
+  "crates/fw-daemon/src/ad_hoc/store.rs": [
+    "33866d3973fe3a68f21f"
   ],
-  "crates/fw-daemon/src/ad_hoc.rs": [
-    "33866d3973fe3a68f21f",
-    "12cb5d71d7b480c68270",
-    "a69a34cbf0563595364b"
-  ],
-  "crates/fw-daemon/src/attachments_routes.rs": [
-    "2b43e00aa1140e22adfa"
-  ],
-  "crates/fw-daemon/src/auth_store.rs": [
-    "aacbb36c4a37c46e862d",
-    "8096c91fe5be7495f52c",
-    "9c3af916d6984e69a433"
-  ],
-  "crates/fw-daemon/src/auto_policy.rs": [
-    "04ff38d5a8efcbb349d5",
-    "2f9613cb7f5c2566834c",
-    "cd66859786dad688db9c",
-    "cd66859786dad688db9c",
-    "52b4032d3e967293f156",
-    "52b4032d3e967293f156",
-    "7c49c0328c9edf25df1f",
-    "97c43c01aa63a2be06bf"
+  "crates/fw-daemon/src/auto_policy/policy.rs": [
+    "04ff38d5a8efcbb349d5"
   ],
   "crates/fw-daemon/src/calibration.rs": [
     "2594d48260a3d11b8865",
@@ -330,23 +315,8 @@
   "crates/fw-daemon/src/custom_harnesses.rs": [
     "c586867af36d095007fe"
   ],
-  "crates/fw-daemon/src/custom_scripts.rs": [
-    "45ab02c09a9e8cedce71",
-    "07f2ea2212d1139d4d78",
-    "0df09812236811caa679",
-    "7b1ab0f6fde85549a6dc"
-  ],
-  "crates/fw-daemon/src/db_maintenance.rs": [
-    "cf6f2cd874d089f9d690",
-    "2e9ed77a193bcbdb6f17"
-  ],
-  "crates/fw-daemon/src/decision_model/onnx_gliclass/tests.rs": [
-    "2321218865a7d5493451",
-    "0933f08af38aa9b5628f",
-    "69d76e30a209e17356da",
-    "544875d5a49df34d0f7a",
-    "3bf76699b276517354ee",
-    "b51c3e84b338ab1115c9"
+  "crates/fw-daemon/src/custom_scripts/execution.rs": [
+    "45ab02c09a9e8cedce71"
   ],
   "crates/fw-daemon/src/decision_model/receipts.rs": [
     "1fe85404a81b276b8cac"
@@ -356,8 +326,7 @@
   ],
   "crates/fw-daemon/src/design_docs.rs": [
     "bc1b98d86242100aeca0",
-    "65c4628cbf6b75f271d0",
-    "c6de9cb6a6a4aaf3208c"
+    "65c4628cbf6b75f271d0"
   ],
   "crates/fw-daemon/src/dispatch_ledger/store.rs": [
     "f4d629a8306895c9add1"
@@ -385,10 +354,6 @@
     "6ded8594c82156fe0ae0",
     "6ded8594c82156fe0ae0"
   ],
-  "crates/fw-daemon/src/dynamic_rag/receipt.rs": [
-    "d3fa96a3b613c5d4bd9e",
-    "42ea2b3b72eab7b4f5d2"
-  ],
   "crates/fw-daemon/src/dynamic_rag/store.rs": [
     "7ba5a5ddb0d45c69ae15"
   ],
@@ -408,43 +373,13 @@
   "crates/fw-daemon/src/experiment_routes_tests.rs": [
     "49397c43ba17584fa4f4"
   ],
-  "crates/fw-daemon/src/export_import_routes.rs": [
-    "0bc381a020a624a0dc0a",
-    "efa1f965c9b1e649a9b2",
-    "92a63779f226fa55ccbc",
-    "e0e1ff652f8163e388de",
-    "a25dda609a55ddb0c597",
-    "27a29d220b8dc75037f6",
-    "dae63cc07183f8d018a5",
-    "b9bdb941a409d5fe0a2c",
-    "19f72c16c9415d9acadb",
-    "2c426ef59e6cd5a48fe8",
-    "2c426ef59e6cd5a48fe8",
-    "2c426ef59e6cd5a48fe8",
-    "a488b6f0a8937597e2a2"
-  ],
   "crates/fw-daemon/src/feature_requests.rs": [
     "c7190fb1c9edd74ef4c8",
     "aa542010497cf7a452c0",
     "b0ced8d9fbd9ad4ac91c"
   ],
   "crates/fw-daemon/src/file_policy.rs": [
-    "5bc9d8074b0652f4cc15",
-    "1e562bcdc35ea6df3199"
-  ],
-  "crates/fw-daemon/src/gemini.rs": [
-    "3a8db6e927329d8c4c25",
-    "96a4f992f1f4a079fb48",
-    "92fd4db8c0aba4c2c0c1",
-    "ab33707417e4647b3060",
-    "8c1b1a9ef7d95e4b8d6a",
-    "fc071f923599fd4a7158",
-    "fc071f923599fd4a7158",
-    "9305aca22411298a5d6f",
-    "187fb9df7d32886466c3",
-    "9305aca22411298a5d6f",
-    "389db3d2d87e902ff393",
-    "d8976d54699a8221bafa"
+    "5bc9d8074b0652f4cc15"
   ],
   "crates/fw-daemon/src/golden/provenance.rs": [
     "6b84de4118b0a1cecefe",
@@ -479,14 +414,6 @@
     "e50bf83ea5eb506abe43",
     "5ba466beb0ace2ce8934",
     "82d734492557b2eaeb73"
-  ],
-  "crates/fw-daemon/src/license.rs": [
-    "3a0f4d963b572b58f6ca",
-    "2f3b996aa359183ae086",
-    "2a9c0065401b087f432a",
-    "018d76afe367a2864c61",
-    "6a7ad7f6dff0703bbc25",
-    "656738f7d774f01dacf1"
   ],
   "crates/fw-daemon/src/live_routes/backlog_schedules.rs": [
     "443d30fe6d80d5115eb0"
@@ -552,27 +479,12 @@
     "c0fc0d562ae6f6f31325",
     "77a60ae919733c5cc8f3"
   ],
-  "crates/fw-daemon/src/local_llm.rs": [
-    "ab878de65fb36726a429",
-    "f3a4c04ed429a293d09c",
-    "22fff6d2dc79bf2ac708",
-    "a6af8364d29ab3561976",
-    "34f72099e135a7774593",
-    "afad8b8d7961509424b4",
-    "4255d06171ca0ff1b9fd",
-    "d39e89d2c2f05255e55e",
-    "353b1374e0a301439fd5",
-    "964bc38f235171b4ce49"
+  "crates/fw-daemon/src/local_llm/lifecycle.rs": [
+    "ab878de65fb36726a429"
   ],
-  "crates/fw-daemon/src/memory_files.rs": [
+  "crates/fw-daemon/src/memory_files/store.rs": [
     "bc1b98d86242100aeca0",
     "93d4eb11d1fa109f97bc"
-  ],
-  "crates/fw-daemon/src/meters.rs": [
-    "9e1bde77a17c358959a5",
-    "c8d8f65ad68b3adc63e9",
-    "9f89bc9fddbf2db77c6f",
-    "bd4b9d86134729a0c49a"
   ],
   "crates/fw-daemon/src/model_catalog_routes/tests.rs": [
     "9c8448454a1c6323294f",
@@ -615,26 +527,13 @@
     "d22659d2b6fe5de2e287",
     "fd481409e5c06e4f4469"
   ],
-  "crates/fw-daemon/src/phone_pwa.rs": [
-    "1e2fde8f55c321cee513",
-    "f34864e2c3dce003a015",
-    "b290f2471229834104d4"
+  "crates/fw-daemon/src/phone_pwa/attachments.rs": [
+    "1e2fde8f55c321cee513"
   ],
-  "crates/fw-daemon/src/poll.rs": [
-    "a2c3fdbf615cf5684f3f",
-    "b9c75a30e61382bc6d21",
-    "c8e301ad14f2f78f006c",
-    "3708e58b72a742779d27",
-    "fa409034d148a1eefd60",
-    "e68909add6aeaf7fc4cc"
-  ],
-  "crates/fw-daemon/src/preview_routes.rs": [
+  "crates/fw-daemon/src/preview_routes/capture.rs": [
     "f2fb2b0fa27872363a16"
   ],
-  "crates/fw-daemon/src/project_rules.rs": [
-    "7f5ac7875a9d7125efe7"
-  ],
-  "crates/fw-daemon/src/provider_eval.rs": [
+  "crates/fw-daemon/src/provider_eval/store.rs": [
     "fa1fbf22e497fbfdcb1c"
   ],
   "crates/fw-daemon/src/provider_ingest/store.rs": [
@@ -648,7 +547,9 @@
     "f02a86f895d12b669237"
   ],
   "crates/fw-daemon/src/rag_collections.rs": [
-    "03ec95fe770e7825432b",
+    "03ec95fe770e7825432b"
+  ],
+  "crates/fw-daemon/src/rag_collections/requests.rs": [
     "4b728a668073f85e256b"
   ],
   "crates/fw-daemon/src/rag_fts_merge_bench.rs": [
@@ -705,18 +606,7 @@
     "043a8c721ba2ccf9327c"
   ],
   "crates/fw-daemon/src/rag_rebuild.rs": [
-    "b53517ce813074decd7d",
-    "b68dc457b5a1ed4689d7",
-    "dafb5393efdbab2464f3",
-    "2ec827bf0ebfacc7f7ad",
-    "55687167061d2b476c11",
-    "a24e645bb9f4cefdf004",
-    "e0b7349ced20071e433e",
-    "d92f9a715824f7258d36",
-    "8882177d73d8d9a80dcc",
-    "c88a78e0576ec2cd6ebf",
-    "f6aeb215f5645ce2f764",
-    "b51f22a98290a1cd24b2"
+    "b53517ce813074decd7d"
   ],
   "crates/fw-daemon/src/rag_sqlite.rs": [
     "f06d7f3ced0496df7846",
@@ -731,32 +621,12 @@
     "bc23769272502153b4e5",
     "39556ea17410ce19eb54"
   ],
-  "crates/fw-daemon/src/rag_sqlite/memory_profile/tests.rs": [
-    "74564273b4ae8093af2b",
-    "bc93c06b72b4954ca12b",
-    "8ae1d84a9194f4de63a2"
-  ],
   "crates/fw-daemon/src/rag_sqlite/project_scope.rs": [
     "21013e11811704bfa9ec"
   ],
-  "crates/fw-daemon/src/rag_vector_provider.rs": [
-    "9f0449d2560dbeb42584",
-    "f43fce5a7df41c644c8f"
-  ],
-  "crates/fw-daemon/src/regression.rs": [
-    "b3b659b187ccadb09413",
-    "db1f9e214d4386bb96f7",
-    "b083f7a66697b6d6522a",
-    "fe58bc279ed65174e9ed",
-    "d5993e1fe4dd0a3c23dc"
-  ],
-  "crates/fw-daemon/src/repo_updater.rs": [
+  "crates/fw-daemon/src/repo_updater/store.rs": [
     "1dc507e2f65abf012d6d",
-    "c40b1aaab9b5c1b4baaa",
-    "afd66264ea65cfd2e749",
-    "cca08b64b7ea1807e0d0",
-    "e90feeec6dcb0dfaf1c9",
-    "e90feeec6dcb0dfaf1c9"
+    "c40b1aaab9b5c1b4baaa"
   ],
   "crates/fw-daemon/src/review_process_routes.rs": [
     "3b2a56612553f8969257"
@@ -766,24 +636,8 @@
     "418c310ec597ad6122ac",
     "22875393612d2cb7607b"
   ],
-  "crates/fw-daemon/src/reviews.rs": [
-    "97db70b48f1232835461",
-    "075546b0c56cdcf0ac89",
-    "641f4a2b8c9bc441e299",
-    "11e4b278c5ee903b9182",
-    "da48660c33ba40ff47f4",
-    "4342372b5daabb9c9bfc",
-    "15b405c2da14bddb471d",
-    "39c7a42ee412edbe3e11",
-    "b5066292c72a54531d5a"
-  ],
   "crates/fw-daemon/src/runner/tests/capacity.rs": [
     "cd685bb26f8f76cd2828"
-  ],
-  "crates/fw-daemon/src/runner/tests/commands.rs": [
-    "25fcd94d4e0a60e5a2d0",
-    "25fcd94d4e0a60e5a2d0",
-    "32c95998c5dd51b624f8"
   ],
   "crates/fw-daemon/src/runner/tests/isolation.rs": [
     "1e0fa86092328a97b8a1"
@@ -918,8 +772,6 @@
     "463d6159e74f1d4a99e7"
   ],
   "crates/fw-daemon/src/service.rs": [
-    "93e307f081688c9545fe",
-    "b1cc9312a1e8d8e19626",
     "25fc32f25e3217cad31c",
     "687831d93f3a865fd93b",
     "40a080fb58725739ec99",
@@ -981,27 +833,6 @@
     "fbaa58225f4f62b13363",
     "445b127ec20ea85ec204"
   ],
-  "crates/fw-daemon/src/standalone_cutover_route.rs": [
-    "da7dafa201a199db4038"
-  ],
-  "crates/fw-daemon/src/storage.rs": [
-    "9adcb200a29bd3ee97f5",
-    "07a9f6c883cb793856ce",
-    "14c870bcea4a1877c9f8",
-    "8cf9cccbdf50fd8925ef",
-    "1880bbc272cbe49ff4d6",
-    "200357e0636ec185712c",
-    "10f9f0a2a5ccb9dc95a8",
-    "25b770d48fcca45a3b86"
-  ],
-  "crates/fw-daemon/src/storage/private_file.rs": [
-    "6b9a21cf39d1ecee8656",
-    "62cd60e36862d1cd6562"
-  ],
-  "crates/fw-daemon/src/subprocess_runner.rs": [
-    "c2ed705c5b01304f6e18",
-    "6c9b738754638a0c226b"
-  ],
   "crates/fw-daemon/src/subprocess_runner/tests/capacity_and_cleanup.rs": [
     "21e3b64862ff307fecaf",
     "0f0c566807940342e384"
@@ -1031,11 +862,6 @@
     "b16e76c87df7575d3081",
     "0dfefc45157064ab829c"
   ],
-  "crates/fw-daemon/src/t3_quota.rs": [
-    "ab7b7cf76f6659c7221a",
-    "aaa0b8d8961f70906ad0",
-    "aaa0b8d8961f70906ad0"
-  ],
   "crates/fw-daemon/src/telemetry_sqlite.rs": [
     "738b09fe0bc41c871868"
   ],
@@ -1047,7 +873,7 @@
     "1de65b762e5e37805a5f",
     "fbe5329ef3ea10a51776"
   ],
-  "crates/fw-daemon/src/threads/log_io.rs": [
+  "crates/fw-daemon/src/threads/log_io/persistence.rs": [
     "700ff7d976d32a8e365e",
     "74e490ba20fdd160d1da"
   ],
@@ -1124,11 +950,6 @@
     "1743d6007dcf4e8a0a11",
     "85a78c445ab577b36a51"
   ],
-  "crates/fw-daemon/src/token_economics.rs": [
-    "790f8162d78ae0d5036e",
-    "f4c5d9bdb724e5196f09",
-    "f4c5d9bdb724e5196f09"
-  ],
   "crates/fw-daemon/src/tokens.rs": [
     "15549c874166b1c134b5",
     "f330954cc60023de74d7",
@@ -1181,9 +1002,7 @@
     "159619988351537bdb47"
   ],
   "crates/fw-daemon/src/updater.rs": [
-    "9fd6ef05789c0dd446ae",
-    "7f71bd4603b284672751",
-    "7f71bd4603b284672751"
+    "9fd6ef05789c0dd446ae"
   ],
   "crates/fw-daemon/src/updater/tests.rs": [
     "f4dac3945cd37d87f5d4",
@@ -1219,7 +1038,11 @@
     "ad4b9d8a3d29dfafc5a7",
     "48422358ab604f8eea5a"
   ],
-  "crates/fw-daemon/src/web_host_routes/attachments.rs": [
+  "crates/fw-daemon/src/updater/trial.rs": [
+    "7f71bd4603b284672751",
+    "7f71bd4603b284672751"
+  ],
+  "crates/fw-daemon/src/uploads.rs": [
     "b4db51ae90b19b0a2846"
   ],
   "crates/fw-daemon/src/web_host_routes/cli_resolve.rs": [
@@ -1237,28 +1060,7 @@
   "crates/fw-daemon/src/workload_balancer.rs": [
     "da732d92767349fe98dd"
   ],
-  "crates/fw-daemon/src/workspace_routes.rs": [
-    "44246e44d7fbc096c861",
-    "d932fcbebbaefc4625b4",
-    "df30d5b790866bbc0ee6",
-    "678c47484a56c18e42c0",
-    "3343c6ca70d61b339bf9",
-    "efaee1e2e39873ca8fab",
-    "a575b21bd12f81dde3fe",
-    "2a18f8e603f4d422e0d2",
-    "1f7f9098a34de9e2b269",
-    "f50993e98e7d5bbab3c0",
-    "044a20ed872a5a2a9425",
-    "36467d58a42bec2c19dc",
-    "e4ddac4d4991951a06b6",
-    "9b00b0c3a7d0ebe3e3a3",
-    "ad5747bf31d035334aa7",
-    "b86f1ec17954b3baa6d2",
-    "4d1afe286e3f3ccac6a5",
-    "36d74081e2fa0a45137c",
-    "07f958c70bae9bbfffbc"
-  ],
-  "crates/fw-daemon/src/worktrees/cleanup.rs": [
+  "crates/fw-daemon/src/worktrees/cleanup/pruning.rs": [
     "a171a6e98f7702f0c411"
   ],
   "crates/fw-daemon/src/worktrees/cleanup_tests.rs": [
@@ -1527,15 +1329,6 @@
   "crates/fw-mcp/src/tools/collab_tools/post.rs": [
     "06695d759a5fea1d0fd7"
   ],
-  "crates/fw-mcp/src/tools/delegate_tools.rs": [
-    "196b052bf5f190c43e1e",
-    "95d1c4316f53116b6ce5",
-    "843ec7ceb6977e1fa8f1",
-    "7bda4e683523371a8c3c",
-    "9289d1b64f0fce00953d",
-    "1e04db59c91031ce8477",
-    "162d45f275936fe57344"
-  ],
   "crates/fw-mcp/src/tools/lesson_tools/store.rs": [
     "b15da132eedebc79220f",
     "df6205513368e6acb19b",
@@ -1558,12 +1351,6 @@
   ],
   "crates/fw-mcp/tests/compact_tests.rs": [
     "f61c9c96f2fad5bd5aeb"
-  ],
-  "crates/fw-mcp/tests/lesson_tools/lifecycle.rs": [
-    "0a7f35cc289f49ff6fd6"
-  ],
-  "crates/fw-mcp/tests/lesson_tools_tests.rs": [
-    "ce29f74b3e21b0952e97"
   ],
   "crates/fw-mcp/tests/mcp_tests.rs": [
     "f61c9c96f2fad5bd5aeb"

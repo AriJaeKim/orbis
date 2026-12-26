@@ -14,7 +14,6 @@
 //! state directory and written atomically. Writes require expected_revision
 //! in the JSON object (PUT/POST) or the query string (bodyless DELETE).
 use crate::{
-    http::{Response, error, json_response, parse_json_body_with_limit},
     provider_ingest::CustomProviderStore,
     review_process::{
         Document, EFFORTS, Invalid, KNOWN_SCOPES, MAX_PROFILES, MAX_REVIEWERS, MAX_SCOPES,
@@ -26,6 +25,7 @@ use crate::{
         verify_dir_no_reparse,
     },
 };
+use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
 use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
@@ -99,7 +99,7 @@ fn unavailable() -> Response {
 fn invalid(status: u16, e: Invalid) -> Response {
     json_response(
         status,
-        &json!({"schema_version": crate::http::SCHEMA_VERSION,
+        &json!({"schema_version": fw_http_proto::SCHEMA_VERSION,
                 "error": {"code": e.code, "field": e.field}}),
     )
 }
@@ -236,7 +236,7 @@ fn handle(
         return Err(json_response(
             409,
             &json!({
-                "schema_version": crate::http::SCHEMA_VERSION,
+                "schema_version": fw_http_proto::SCHEMA_VERSION,
                 "error": {"code": "review_process_revision_conflict"},
                 "revision": doc.revision,
             }),

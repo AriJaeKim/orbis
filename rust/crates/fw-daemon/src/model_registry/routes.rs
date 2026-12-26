@@ -1,6 +1,6 @@
 use super::*;
-use crate::http::{Head, Response, error, json_response};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, error, json_response};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

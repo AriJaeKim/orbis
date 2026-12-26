@@ -1,9 +1,9 @@
 use super::discovery::*;
 use super::*;
-use crate::http::SCHEMA_VERSION;
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
 use fw_core::secrets::{REDACTED, redact_string};
+use fw_http_proto::SCHEMA_VERSION;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -50,7 +50,10 @@ pub(super) fn build_completion_url(kind: CustomProviderKind, base_url: &str) -> 
     }
 }
 
-pub(super) fn build_auth_headers(kind: CustomProviderKind, secret: Option<&str>) -> Vec<(String, String)> {
+pub(super) fn build_auth_headers(
+    kind: CustomProviderKind,
+    secret: Option<&str>,
+) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     match kind {
         CustomProviderKind::AnthropicCompatible => {

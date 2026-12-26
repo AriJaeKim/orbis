@@ -199,6 +199,4 @@ where
     Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::ports::sharing::default_true;

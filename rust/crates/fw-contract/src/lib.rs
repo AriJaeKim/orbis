@@ -10,7 +10,6 @@ pub mod dispatch;
 pub mod hook_health;
 pub mod mailbox;
 pub mod merge_train;
-pub mod token_efficiency;
 pub mod operations;
 pub mod pairing;
 pub mod payload;
@@ -25,6 +24,7 @@ pub mod thread_api;
 pub mod thread_bookmark;
 pub mod thread_lifecycle;
 pub mod thread_profile;
+pub mod token_efficiency;
 pub mod tool_profile;
 pub mod trace_history;
 pub mod turn_events;
@@ -373,3 +373,6 @@ fn canonical_operations_are_unique_and_auth_is_explicit() {
     assert!(seen.contains(&(GET, "/v1/health")));
     assert!(seen.contains(&(POST, AUTH_LOGOUT)));
 }
+
+pub mod environment;
+pub mod permission;

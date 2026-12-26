@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fmt, io,
+    io,
     path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
@@ -83,15 +83,22 @@ mod git;
 
 /// Read one local Git fact without fetching, running hooks or forwarding stderr.
 pub(crate) fn handoff_git(root: &std::path::Path, args: &[&str]) -> Option<String> {
-    if !root.is_absolute() { return None; }
+    if !root.is_absolute() {
+        return None;
+    }
     let mut cmd = git::git_command(root);
-    cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "").args(args);
-    let result = git::run_git_bounded_with_timeout(cmd, 512, 512, std::time::Duration::from_secs(2)).ok()?;
-    if !result.status.success() || result.stdout_truncated { return None; }
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(args);
+    let result =
+        git::run_git_bounded_with_timeout(cmd, 512, 512, std::time::Duration::from_secs(2)).ok()?;
+    if !result.status.success() || result.stdout_truncated {
+        return None;
+    }
     Some(String::from_utf8(result.stdout).ok()?.trim_end().to_owned())
 }
 mod lifecycle;
-mod redaction;
+use crate::ports::diff_redaction as redaction;
 mod service;
 mod validation;
 
@@ -358,74 +365,7 @@ impl WorktreeConfig {
     }
 }
 
-/// Errors produced by worktree validation, containment checks, or Git operations.
-#[derive(Debug)]
-pub enum WorktreeError {
-    InvalidInput(String),
-    ForbiddenPath(String),
-    NotFound(String),
-    AlreadyExists(String),
-    Conflict(String),
-    /// Non-force teardown found ignored untracked files; filenames are intentionally omitted.
-    IgnoredUntrackedFiles {
-        count: usize,
-    },
-    /// Non-force teardown could not establish a complete ignored-file inventory.
-    IgnoredInventoryIncomplete,
-    TimedOut(String),
-    /// Git output hit a byte cap before the answer could be confirmed (never treated as
-    /// a complete result).
-    LimitExceeded(String),
-    GitFailed {
-        code: Option<i32>,
-        message: String,
-    },
-    Io(io::Error),
-}
-
-impl fmt::Display for WorktreeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
-            Self::ForbiddenPath(msg) => write!(f, "forbidden path: {msg}"),
-            Self::NotFound(msg) => write!(f, "not found: {msg}"),
-            Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
-            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
-            Self::IgnoredUntrackedFiles { count } => write!(
-                f,
-                "ignored untracked files prevent non-force removal (count: {count})"
-            ),
-            Self::IgnoredInventoryIncomplete => {
-                write!(
-                    f,
-                    "ignored-file inventory incomplete; refusing non-force removal"
-                )
-            }
-            Self::TimedOut(msg) => write!(f, "git timed out: {msg}"),
-            Self::LimitExceeded(msg) => write!(f, "git output limit exceeded: {msg}"),
-            Self::GitFailed { code, message } => match code {
-                Some(c) => write!(f, "git failed (exit {c}): {message}"),
-                None => write!(f, "git failed: {message}"),
-            },
-            Self::Io(err) => write!(f, "worktree I/O error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for WorktreeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for WorktreeError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
+pub use crate::ports::review_diff::WorktreeError;
 
 // The file-size policy pins the dynamic environment keys to this source path.
 fn git_command_base() -> Command {
@@ -515,3 +455,12 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+impl crate::reviews::ReviewSource for WorktreeService {
+    fn review_diff(
+        &self,
+        input: &crate::reviews::ReviewRequest,
+    ) -> Result<crate::ports::review_diff::ReviewDiff, WorktreeError> {
+        self.review_diff(input)
+    }
+}

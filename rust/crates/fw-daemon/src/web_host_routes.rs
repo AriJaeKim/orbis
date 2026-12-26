@@ -15,34 +15,25 @@
 //!   [`ThreadOutputReader`] trait with defense-in-depth redaction and size bounds.
 #![forbid(unsafe_code)]
 
-use std::sync::mpsc;
 use crate::{
-    auto_policy::{
-        AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN,
-    },
+    auto_policy::{AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN},
     auto_router::{
         AutoRoutePolicy, AutoRouteTier, COLAB_PROVIDER, CachedLoopbackHealthProbe,
         ColabAvailabilityChecker, LocalConcurrencyPermit, LocalConcurrencyTracker,
         ProviderSlotSnapshot, TcpLoopbackHealthProbe, is_local_provider,
     },
     auto_task_routing::{AutoRoutingRule, TaskTier, resolve_rule},
-    colab_routes::{
-        ColabController,
-        check_cu_cap,
-    },
+    colab_routes::{ColabController, check_cu_cap},
     dispatch_eval::{
-        DispatchEvalRequest, EffortLevel, FORBIDDEN_MODELS, ProviderKind, RiskLevel, ScopeSize, TaskKind,
-        TierSelection, evaluate_for_tier,
+        DispatchEvalRequest, EffortLevel, FORBIDDEN_MODELS, ProviderKind, RiskLevel, ScopeSize,
+        TaskKind, TierSelection, evaluate_for_tier,
     },
     dynamic_rag::{
         DeviceTier, DynamicRagStage, RAG_TAIL_MARKER_BEGIN, RAG_TAIL_MARKER_END,
         RAG_TRACE_EVENT_KIND, RagRouteInput, RagStageTimings, RagTraceRecord, truncate_utf8_bytes,
     },
     harness_api::HarnessService,
-    html_render_safety::{
-        MIME_GIF, MIME_JPEG, MIME_PDF, MIME_PNG, MIME_SQLITE, MIME_SVG, MIME_WEBP, MIME_ZIP,
-        file_header_mime_type, image_mime_from_bytes,
-    },
+    html_render_safety::{MIME_PNG, MIME_SVG, file_header_mime_type},
     http::{
         BearerToken, Response, RuntimeEnvironment, SCHEMA_VERSION, Snapshot, error,
         error_with_retry_after, etag, json_response, none_match,
@@ -51,18 +42,18 @@ use crate::{
         ChatMessage, ChatRole, DEFAULT_BONSAI_BASE_URL, DEFAULT_BONSAI_MODEL,
         DEFAULT_QWEN4_ABLITERATED_BASE_URL, DEFAULT_QWEN4_ABLITERATED_COLAB_L4_BASE_URL,
         DEFAULT_QWEN4_ABLITERATED_COLAB_MODEL, DEFAULT_QWEN4_ABLITERATED_COLAB_T4_BASE_URL,
-        DEFAULT_QWEN4_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport,
-        MAX_RESPONSE_BYTES, MapSecretProvider, NativeChatRequest, NativeHarnessError,
-        NativeHarnessRunner, NativeProviderTarget, SecretValue,
+        DEFAULT_QWEN4_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport, MAX_RESPONSE_BYTES,
+        MapSecretProvider, NativeChatRequest, NativeHarnessError, NativeHarnessRunner,
+        NativeProviderTarget, SecretValue,
     },
     provider_eval::ProviderEvalStore,
     queued_run_order::{Lane, QueuedRun, queued_runs_in_delivery_order},
-    storage::{
-        atomic, ensure_dir_no_reparse, invalid, is_reparse_or_symlink, nonce,
-        read as storage_read, regular, regular_exists_no_follow, verify_dir_no_reparse,
-        verify_file_no_reparse, verify_parent_no_reparse,
-    },
     runner::{AgyMode, PermissionMode},
+    storage::{
+        atomic, invalid, is_reparse_or_symlink, nonce, read as storage_read,
+        regular, regular_exists_no_follow, verify_dir_no_reparse,
+        verify_parent_no_reparse,
+    },
     threads::{
         IdleDispatchMode, MAX_MESSAGE_CONTENT_BYTES, NewMessage, StoreError,
         SubmissionDeduplicator, ThreadMessage, ThreadRecord, ThreadStore, validate_id,
@@ -83,6 +74,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::sync::mpsc;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
@@ -90,7 +82,7 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -177,7 +169,10 @@ pub(crate) const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
 const MAX_QUEUED_WAKE_NOTICE_BYTES: usize = 256;
 
 pub(crate) mod batch_wake_notice;
-pub(crate) use batch_wake_notice::{APPLIED_WAKE_SEQUENCES_META_KEY, MAX_BATCH_WAKE_NOTICE_BYTES, account_watch_payload_has_ml, format_delegate_batch_wake_notice, persisted_applied_wake_sequences};
+pub(crate) use batch_wake_notice::{
+    APPLIED_WAKE_SEQUENCES_META_KEY, MAX_BATCH_WAKE_NOTICE_BYTES, account_watch_payload_has_ml,
+    format_delegate_batch_wake_notice, persisted_applied_wake_sequences,
+};
 
 /// Maximum queued mid-turn steer messages retained per thread/prompt target.
 pub const MAX_QUEUED_STEERS: usize = 16;
@@ -224,7 +219,7 @@ const WEB_UI_CONTENT_TYPE_WOFF2: &str = "font/woff2";
 const WEB_UI_CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_ICO: &str = "image/x-icon";
 /// Minimum size for JSON, HTML and text asset compression.
-pub const MIN_COMPRESS_BYTES: usize = 1024;
+pub use fw_http_proto::compression::MIN_COMPRESS_BYTES;
 /// Default upper bound for the downloadable Android APK (16 MiB).
 pub const DEFAULT_MAX_APK_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound for the sibling `fleet-watch.json` APK update manifest (64 KiB).
@@ -233,12 +228,6 @@ pub const MAX_APK_MANIFEST_BYTES: usize = 64 * 1024;
 pub const DEFAULT_APK_DOWNLOAD_FILENAME: &str = "fleet-watch.apk";
 /// Upper bound on `POST /v1/prompt` request bodies without image uploads (64 KiB).
 pub const MAX_PROMPT_BODY_BYTES: usize = 64 * 1024;
-/// Upper bound on `POST /v1/prompt` request bodies when `uploads_dir` is configured (24 MiB).
-pub const MAX_PROMPT_WITH_IMAGES_BODY_BYTES: usize = 24 * 1024 * 1024;
-/// Upper bound on each decoded base64 attachment (12 MiB).
-pub const MAX_PROMPT_ATTACHMENT_BYTES: usize = 12 * 1024 * 1024;
-/// Upper bound on each decoded base64 image attachment (6 MiB) for legacy image-only helpers.
-pub const MAX_PROMPT_IMAGE_BYTES: usize = 6 * 1024 * 1024;
 /// Maximum number of attachments accepted by `POST /v1/prompt`.
 pub const MAX_PROMPT_ATTACHMENTS: usize = 8;
 /// Maximum byte length of optional prompt metadata strings (`env`, `resolved_model`, `mode`).
@@ -320,37 +309,6 @@ pub use prompt_contract::*;
 mod loopback_endpoint;
 pub use loopback_endpoint::*;
 
-/// Injectable fallback runner for cloud CLI providers (`claude`, `codex`, `gemini`)
-/// when `HarnessService` has no API-key target configured for that provider.
-pub trait CliPromptRunner: Send + Sync {
-    fn run_prompt(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError>;
-
-    fn vision_provider_available(&self, provider: &str) -> bool {
-        is_vision_provider(provider)
-    }
-
-    /// Run a cloud CLI prompt while optionally streaming parsed [`PromptTraceEvent`]
-    /// entries into `trace_store` as stdout lines arrive.
-    fn run_prompt_with_trace(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace_store: Option<&PromptTraceStore>,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        let _ = trace_store;
-        self.run_prompt(request)
-    }
-
-    fn run_with_handoff(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace: Option<&PromptTraceStore>,
-        handoff: &mut dyn FnMut(),
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        handoff();
-        self.run_prompt_with_trace(request, trace)
-    }
-}
-
 mod prompt_trace_events;
 pub use prompt_trace_events::*;
 
@@ -389,104 +347,13 @@ mod loopback_text;
 mod thread_output;
 pub use thread_output::*;
 
-#[derive(Debug, Clone)]
-struct CachedWebUiIndex {
-    demo_mode: bool,
-    path: PathBuf,
-    mtime: SystemTime,
-    len: u64,
-    raw_bytes: Arc<[u8]>,
-    gzip: OnceLock<Option<(Vec<u8>, String)>>,
-    zstd: OnceLock<Option<(Vec<u8>, String)>>,
-    etag: String,
-    asset_stamps: Vec<web_ui::AssetStamp>,
-}
-
-#[derive(Debug, Default)]
-struct WebUiIndexCacheState {
-    entry: Option<Arc<CachedWebUiIndex>>,
-    manifest: Option<Arc<web_ui::CachedManifest>>,
-    hits: u64,
-    misses: u64,
-}
-
 mod held_prompt;
 pub(crate) use held_prompt::*;
-
-/// Configuration and injectable backends for the Stage-1 web host routes.
-#[derive(Clone)]
-pub struct WebHostConfig {
-    pub(crate) journal: Option<Arc<durable_turn::Journal>>,
-    pub(crate) accept_prompt: Option<Arc<dyn Fn(Response) + Send + Sync>>,
-    pub(crate) demo_mode: bool,
-    /// Explicitly enabled with no configured or discovered disk bundle.
-    pub(crate) bundled_web_ui: bool,
-    pub web_ui_index_path: Option<PathBuf>,
-    pub ui_dir: Option<PathBuf>,
-    pub max_web_ui_bytes: usize,
-    pub max_web_ui_asset_bytes: usize,
-    pub apk_download_path: Option<PathBuf>,
-    pub apk_download_filename: String,
-    pub max_apk_bytes: usize,
-    pub uploads_dir: Option<PathBuf>,
-    pub prompt_executor: Option<Arc<dyn PromptExecutor>>,
-    pub thread_output_reader: Option<Arc<dyn ThreadOutputReader>>,
-    pub prompt_history_path: Option<PathBuf>,
-    pub(crate) core_dir: Option<PathBuf>,
-    /// Set only on a request authenticated with the private bearer.
-    pub(crate) harness_dir: Option<PathBuf>,
-    pub prompt_trace_store: Arc<PromptTraceStore>,
-    pub prompt_steer_queue: Arc<PromptSteerQueue>,
-    active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
-    active_prompt_count: Arc<std::sync::atomic::AtomicUsize>,
-    pub(crate) authenticated_user: bool,
-    pub(crate) interactive_browser: bool,
-    scheduled_turn: bool,
-    pub(crate) schedule_orchestrator: bool,
-    /// Set by every `scheduled_turn` caller that may use tools. A scheduled turn
-    /// without it, such as a read-only schedule, runs in Plan mode.
-    pub(crate) schedule_unattended: bool,
-    /// Set for a turn that reads X posts, whose text anybody can write.
-    account_watch: bool,
-    pub(crate) schedule_target_limit: Option<PermissionMode>,
-    pub(crate) schedule_auto: bool,
-    pub(crate) schedule_pinned_quota_fallback: bool,
-    pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
-    held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
-    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
-    prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
-    prompt_wake_inbox: Arc<WakeInbox>,
-    pub dynamic_rag: Option<Arc<DynamicRagStage>>,
-    pub(crate) frozen_context: Option<Arc<crate::frozen_context::Store>>,
-    pub(crate) t3_quota: crate::t3_quota::T3QuotaConfig,
-    pub(crate) task_routing_toggles: Option<ToggleStore>,
-    pub(crate) cache_monitor: Arc<crate::cache_advice::Monitor>,
-    pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
-    index_cache: Arc<Mutex<WebUiIndexCacheState>>,
-    /// Managed policy file with the `limits.max_runtime_mode` ceiling. Tests inject their own.
-    pub(crate) managed_policy_path: PathBuf,
-}
 
 mod thread_prompt_guard;
 use thread_prompt_guard::*;
 
 mod host_config;
-
-impl WebHostConfig {
-    #[cfg(test)]
-    pub(crate) fn hold_schedule_test_prompt<'a>(&'a self, id: &str) -> impl Drop + 'a {
-        self.begin_thread_prompt(id).unwrap()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_cache_stats(&self) -> (u64, u64) {
-        let guard = self
-            .index_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard.hits, guard.misses)
-    }
-}
 
 mod request_validation;
 pub use request_validation::*;
@@ -506,8 +373,7 @@ pub(crate) use vision::*;
 mod auto_select;
 pub(crate) use auto_select::*;
 
-mod compression;
-pub use compression::*;
+pub use fw_http_proto::compression::*;
 
 mod web_ui;
 pub use web_ui::*;
@@ -521,9 +387,11 @@ pub use vendor_three::*;
 mod healthz;
 pub use healthz::{ENGINE_NAME, HEALTHZ_PATH, respond_healthz};
 
-mod attachments;
+mod retention;
+pub(crate) use retention::expire_uploads;
+
 mod passive_thread_log;
-pub use attachments::*;
+pub use crate::uploads::*;
 
 mod prompt_inputs;
 pub use prompt_inputs::*;
@@ -534,49 +402,29 @@ pub(crate) use auto_fallback::*;
 mod prompt_api;
 use prompt_api::{PromptServices, PromptTurn, respond_api_prompt_inner};
 
-struct PendingWakeConsumption {
-    journal: Option<Arc<durable_turn::Journal>>,
-    inbox: Arc<WakeInbox>,
-    thread_id: Option<String>,
-    applied_wakes: std::collections::HashSet<u64>,
-}
-
-impl PendingWakeConsumption {
-    fn consume(self) {
-        if let (Some(journal), Some(tid)) = (self.journal.as_deref(), self.thread_id.as_deref()) {
-            let events = self.inbox.events_for(tid);
-            let children = durable_turn::completed_children(
-                events.iter().filter(|e| self.applied_wakes.contains(&e.sequence)),
-            );
-            let _ = journal.consume_children(tid, &children);
-        }
-        self.inbox.mark_applied_to_prompt(&self.applied_wakes);
-    }
-}
-
-pub(crate) mod routine;
-mod prompt_thread_admission;
-mod prompt_context;
 pub(crate) mod durable_turn;
-mod prompt_recording;
-mod prompt_dispatch;
-mod prompt_request_validation;
-mod prompt_provider_selection;
-mod prompt_preparation;
-mod prompt_retrieval;
-mod prompt_new_thread;
-mod prompt_fast_path;
-mod prompt_execution_response;
+mod prompt_context;
 mod prompt_delivery;
+mod prompt_dispatch;
+mod prompt_execution_response;
+mod prompt_fast_path;
+mod prompt_new_thread;
+mod prompt_preparation;
+mod prompt_provider_selection;
+mod prompt_recording;
+mod prompt_request_validation;
+mod prompt_retrieval;
+mod prompt_thread_admission;
+pub(crate) mod routine;
 
-use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};
+use prompt_execution_response::{PromptExecution, execution_response};
+use prompt_preparation::prepare_prompt;
+pub(crate) use prompt_provider_selection::thread_permission_limit;
 use prompt_provider_selection::{
     ProviderContext, SelectedProvider, model_preferences, select_provider,
 };
-pub(crate) use prompt_provider_selection::thread_permission_limit;
-use prompt_preparation::prepare_prompt;
+use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};
 use prompt_retrieval::AdmittedLimits;
-use prompt_execution_response::{PromptExecution, execution_response};
 
 mod trace_steer_output;
 pub use trace_steer_output::*;
@@ -599,3 +447,5 @@ pub use hooks_toggle::*;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+include!("web_host_routes/configuration.rs");

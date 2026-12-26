@@ -1,7 +1,7 @@
 use super::*;
-use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde::Deserialize;
 use serde_json::json;
 

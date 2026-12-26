@@ -12,7 +12,6 @@ use crate::{
     browser_url_policy::{
         UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs_with_deadline,
     },
-    http::{Response, SCHEMA_VERSION, error, json_response},
     preview_routes::{
         BROWSER_POLL_INTERVAL, BrowserBinary, PreviewSessionStore, find_headless_browser,
         html_extract::{UNTRUSTED_CONTENT_NOTICE, extract_readable_content},
@@ -23,6 +22,7 @@ use crate::{
     },
     storage::nonce,
 };
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use fw_meters::ChildGuard;
 use serde::Deserialize;
 use serde_json::json;
@@ -185,13 +185,8 @@ impl PreviewSnapshotBackend for HeadlessSnapshotBackend {
             return Err(SnapshotError::CaptureFailed);
         }
 
-        let args = build_headless_snapshot_args(
-            browser.name,
-            width,
-            height,
-            &profile_dir,
-            proxy_port,
-        );
+        let args =
+            build_headless_snapshot_args(browser.name, width, height, &profile_dir, proxy_port);
         let mut command =
             fw_core::child_env::command(&browser.path, fw_core::child_env::Child::Tool);
         command
@@ -222,9 +217,7 @@ fn remove_temp_dir_with_retry(dir: &Path) {
     }
 }
 
-fn spawn_stderr_port_reader(
-    mut stderr: std::process::ChildStderr,
-) -> mpsc::Receiver<Option<u16>> {
+fn spawn_stderr_port_reader(mut stderr: std::process::ChildStderr) -> mpsc::Receiver<Option<u16>> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut line = Vec::with_capacity(256);
@@ -288,7 +281,9 @@ fn run_cdp_browser_tree(
         if now >= deadline {
             break Err(SnapshotError::Timeout);
         }
-        let slice = deadline.saturating_duration_since(now).min(BROWSER_POLL_INTERVAL);
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(BROWSER_POLL_INTERVAL);
         match port_rx.recv_timeout(slice) {
             Ok(Some(port)) => break Ok(port),
             Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -311,11 +306,7 @@ fn run_cdp_browser_tree(
 }
 
 /// Handle `POST /v1/preview/snapshot` using the production headless browser backend.
-pub fn respond_snapshot(
-    query: Option<&str>,
-    body: &[u8],
-    store: &PreviewSessionStore,
-) -> Response {
+pub fn respond_snapshot(query: Option<&str>, body: &[u8], store: &PreviewSessionStore) -> Response {
     respond_snapshot_with_backend(query, body, store, &HeadlessSnapshotBackend)
 }
 

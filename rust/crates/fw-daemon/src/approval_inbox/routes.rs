@@ -1,6 +1,6 @@
 //! `/v1/approvals` HTTP handlers over [`ApprovalInboxStore`], ready for route hookup.
 use super::*;
-use crate::http::{Response, SCHEMA_VERSION, error, error_with_allow, json_response};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 
 pub(super) fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
     match err {
@@ -38,7 +38,11 @@ pub(super) fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
 }
 
 // Method and query guards shared by both handlers.
-pub(super) fn preflight(method_ok: bool, allow: &'static str, query: Option<&str>) -> Option<Response> {
+pub(super) fn preflight(
+    method_ok: bool,
+    allow: &'static str,
+    query: Option<&str>,
+) -> Option<Response> {
     if !method_ok {
         return Some(error_with_allow(
             HTTP_METHOD_NOT_ALLOWED,

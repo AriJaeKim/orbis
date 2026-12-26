@@ -1,5 +1,5 @@
 use super::*;
-use crate::harness_api::redact_text;
+use crate::ports::redaction::redact_text;
 use crate::storage::invalid;
 use std::io;
 

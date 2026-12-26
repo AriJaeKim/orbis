@@ -11,6 +11,7 @@ pub(super) fn respond(
     clarify_backend: Option<&Arc<dyn crate::clarify::ClarifyBackend>>,
     now: DateTime<Utc>,
 ) -> Option<Response> {
+    let web_host = web_host.map(|config| config as &dyn crate::uploads::UploadConfig);
     Some(match res {
         Resource::Attachments | Resource::Transcribe => crate::attachments_routes::respond(
             res == Resource::Transcribe,

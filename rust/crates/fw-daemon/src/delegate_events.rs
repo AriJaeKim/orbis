@@ -7,11 +7,10 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    http::Response,
-    runner::{CompletionEvent, CompletionSink},
     sse::{EventBus, LiveEvent},
     trace_history::{Timing, TraceHistory, TraceRecord},
 };
+use fw_http_proto::Response;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
 
@@ -58,22 +57,10 @@ impl DelegateEventSink {
     }
 }
 
-impl CompletionSink for DelegateEventSink {
-    fn emit(&self, event: CompletionEvent) {
-        self.emit_with_reply(event, None);
-    }
-
-    fn emit_with_reply(&self, event: CompletionEvent, reply: Option<&str>) {
-        // Clients hear about it before the disk write.
-        self.bus
-            .publish(state_changed(&event.run_id, event.state.as_str()));
-        keep(
-            &self.history,
-            Some(&event.parent_thread_id),
-            &event.run_id,
-            event.state.as_str(),
-            reply.or(event.summary.as_deref()),
-        );
+impl DelegateEventSink {
+    pub(crate) fn finished(&self, run_id: &str, parent: &str, state: &str, reply: Option<&str>) {
+        self.bus.publish(state_changed(run_id, state));
+        keep(&self.history, Some(parent), run_id, state, reply);
     }
 }
 
@@ -102,25 +89,42 @@ pub(crate) fn publish_created(
     if let (Some(history), Some(id), Some(state)) =
         (history, delegate["id"].as_str(), delegate["state"].as_str())
     {
-        keep(history, delegate["parent_thread_id"].as_str(), id, state, None);
+        keep(
+            history,
+            delegate["parent_thread_id"].as_str(),
+            id,
+            state,
+            None,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::{CompletionEvent, CompletionSink};
     use crate::threads::DelegateState;
     use serde_json::json;
 
     fn response(status: u16, body: Value) -> Response {
-        Response { status, headers: Vec::new(), body: serde_json::to_vec(&body).unwrap() }
+        Response {
+            status,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        }
     }
 
     #[test]
     fn accepted_delegates_and_terminal_states_reach_the_bus_without_summaries() {
         let bus = EventBus::default();
-        let accepted = response(201, json!({"delegate": {"id": "run-1", "state": "starting"}}));
-        assert_eq!(created(&accepted).map(|(event, _)| event), Some(state_changed("run-1", "starting")));
+        let accepted = response(
+            201,
+            json!({"delegate": {"id": "run-1", "state": "starting"}}),
+        );
+        assert_eq!(
+            created(&accepted).map(|(event, _)| event),
+            Some(state_changed("run-1", "starting"))
+        );
         publish_created(&bus, None, &accepted);
         assert_eq!(bus.replay_len(), 1);
         let state = crate::storage::tests::TempDir::new("delegate-events");
@@ -148,9 +152,24 @@ mod tests {
     #[test]
     fn rejected_or_recordless_responses_publish_nothing() {
         let bus = EventBus::default();
-        publish_created(&bus, None, &response(429, json!({"delegate": {"id": "run-1", "state": "starting"}})));
+        publish_created(
+            &bus,
+            None,
+            &response(
+                429,
+                json!({"delegate": {"id": "run-1", "state": "starting"}}),
+            ),
+        );
         publish_created(&bus, None, &response(202, json!({"queued": true})));
-        publish_created(&bus, None, &Response { status: 201, headers: Vec::new(), body: b"not json".to_vec() });
+        publish_created(
+            &bus,
+            None,
+            &Response {
+                status: 201,
+                headers: Vec::new(),
+                body: b"not json".to_vec(),
+            },
+        );
         assert_eq!(bus.replay_len(), 0);
     }
 }

@@ -11,7 +11,6 @@
 
 use crate::{
     auto_policy::AutoPolicyStore,
-    http::Snapshot,
     provider_eval::ProviderEvalStore,
     threads::{StoreError, ThreadStore},
     wake_inbox::{PendingAccountThread, WakeInbox},
@@ -20,6 +19,7 @@ use crate::{
     },
 };
 use chrono::{DateTime, Utc};
+use fw_http_proto::Snapshot;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -156,8 +156,7 @@ impl AccountWatchDrainer {
         // BEFORE acquiring `self.state`, keeping `drainer.state` a strict leaf lock so no
         // lock-order cycle can form with `held_prompts` or `ThreadStore`.
         let pending = inbox.pending_account_watch_threads();
-        let active_threads: HashSet<String> =
-            pending.iter().map(|t| t.thread_id.clone()).collect();
+        let active_threads: HashSet<String> = pending.iter().map(|t| t.thread_id.clone()).collect();
         let candidates: Vec<PendingAccountThread> = pending
             .into_iter()
             .filter(|entry| eligible(&entry.thread_id))
@@ -194,7 +193,9 @@ impl AccountWatchDrainer {
             })?;
         state.last_claimed_seq = state.last_claimed_seq.saturating_add(1);
         let claim_seq = state.last_claimed_seq;
-        state.last_claimed.insert(chosen.thread_id.clone(), claim_seq);
+        state
+            .last_claimed
+            .insert(chosen.thread_id.clone(), claim_seq);
         state.in_flight.insert(chosen.thread_id.clone());
         let guard = InFlightGuard {
             drainer: Arc::clone(self),
@@ -251,7 +252,9 @@ impl AccountWatchDrainer {
     }
 
     fn estopped(store: &Mutex<ThreadStore>) -> bool {
-        store.lock().map_or(true, |guard| crate::estop::active(guard.state_dir()))
+        store
+            .lock()
+            .map_or(true, |guard| crate::estop::active(guard.state_dir()))
     }
 
     /// Acquire the thread's `.prompt.lock`, re-read pending `account_watch_item` wakes
@@ -339,7 +342,10 @@ impl AccountWatchDrainer {
                         };
                     }
                 };
-                if pending.iter().any(|ev| already_consumed.contains(&ev.sequence)) {
+                if pending
+                    .iter()
+                    .any(|ev| already_consumed.contains(&ev.sequence))
+                {
                     self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
                     return DrainOutcome::Failed {
                         status: 500,
@@ -391,12 +397,7 @@ impl AccountWatchDrainer {
             let after = match inbox.pending_account_watch_for_thread_fresh(thread_id) {
                 Ok(events) => events,
                 Err(_) => {
-                    self.record_backoff(
-                        thread_id,
-                        completed_at,
-                        TRANSIENT_BASE_BACKOFF_SECS,
-                        true,
-                    );
+                    self.record_backoff(thread_id, completed_at, TRANSIENT_BASE_BACKOFF_SECS, true);
                     return DrainOutcome::Failed {
                         status: 503,
                         code: "account_wake_refresh_failed".into(),
@@ -430,7 +431,10 @@ impl AccountWatchDrainer {
             (404, "thread_not_found")
                 | (
                     409,
-                    "thread_archived" | "crash_loop_halted" | "claude_ml_context_excluded" | "ml_provider_excluded"
+                    "thread_archived"
+                        | "crash_loop_halted"
+                        | "claude_ml_context_excluded"
+                        | "ml_provider_excluded"
                 )
         ) {
             self.record_backoff(thread_id, completed_at, BLOCKED_BASE_BACKOFF_SECS, true);

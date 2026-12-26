@@ -32,11 +32,11 @@
       "title": "Auto classification",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/auto_policy.rs",
+          "rust/crates/fw-daemon/src/auto_policy/rules.rs",
           "store.classify_with_backend(&req)"
         ],
         [
-          "rust/crates/fw-daemon/src/auto_policy.rs",
+          "rust/crates/fw-daemon/src/auto_policy/policy.rs",
           "policy.classify_for_auto(Some(self)"
         ],
         [

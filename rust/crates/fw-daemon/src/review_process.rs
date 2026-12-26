@@ -3,7 +3,7 @@
 //! custom profiles can be created and deleted). This module holds the schema,
 //! the seeded default, validation and scope resolution. HTTP and persistence
 //! live in `review_process_routes`.
-use crate::packs::valid_id;
+use crate::ports::review::valid_id;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -12,7 +12,7 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 /// Scopes every installation shows, even before any profile lists them.
 pub(crate) const KNOWN_SCOPES: [&str; 4] = ["plan", "pr_low_risk", "pr_high_risk", "release"];
 /// Effort names accepted for a reviewer (same set the provider ingest uses).
-pub(crate) const EFFORTS: [&str; 8] = crate::provider_ingest::CANONICAL_EFFORT_LEVELS;
+pub(crate) const EFFORTS: [&str; 8] = crate::ports::review::CANONICAL_EFFORT_LEVELS;
 pub(crate) const MAX_PROFILES: usize = 32;
 pub(crate) const MAX_REVIEWERS: usize = 16;
 pub(crate) const MAX_SCOPES: usize = 16;

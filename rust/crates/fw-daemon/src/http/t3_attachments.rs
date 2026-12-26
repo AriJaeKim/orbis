@@ -148,7 +148,7 @@ mod tests {
 
     fn get(path: &str, userdata: Option<&Path>) -> Response {
         let raw = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        let Ok(head) = super::super::head::parse_head(raw.as_bytes()) else {
+        let Ok(head) = fw_http_proto::parse_head(raw.as_bytes()) else {
             return error(400, "invalid_request");
         };
         match super::super::resource_lookup::resource(head.path) {

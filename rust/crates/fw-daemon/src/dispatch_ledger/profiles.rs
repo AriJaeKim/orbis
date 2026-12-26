@@ -5,7 +5,7 @@ use super::{
     DispatchLedgerError, DodProfile, MAX_DOD_ITEM_CHARS, MAX_DOD_ITEMS_PER_PROFILE,
     MAX_DOD_PROFILES, validate_dod_profile_name,
 };
-use crate::harness_api::redact_text;
+use crate::ports::redaction::redact_text;
 use serde_json::Value;
 use std::collections::BTreeMap;
 

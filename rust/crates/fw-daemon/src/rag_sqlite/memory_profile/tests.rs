@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::Connection;
 use crate::rag_sqlite::{
     SQLITE_QUERY_DEADLINE_MS, open_readonly_sqlite, query_terms_native,
     tests::build_realistic_symbols_db,

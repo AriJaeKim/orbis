@@ -101,12 +101,7 @@ fn valid_target_name(name: &str) -> bool {
 
 /// Strict model-name allowlist, equivalent to `^[A-Za-z0-9._:/-]{1,64}$`, for both
 /// caller overrides and configured canonical names.
-pub fn valid_harness_model(model: &str) -> bool {
-    (1..=MAX_HARNESS_MODEL_LEN).contains(&model.len())
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-}
+pub use crate::ports::redaction::valid_harness_model;
 
 fn parse_target(name: &str, value: &Value) -> io::Result<HarnessTarget> {
     let Value::Object(map) = value else {

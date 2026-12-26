@@ -1,10 +1,8 @@
 //! Sample the daemon process outside the HTTP request path.
 #![forbid(unsafe_code)]
 
-use crate::{
-    analytics_sqlite::{AnalyticsEmitter, AnalyticsEvent, HostSampleFact, try_emit_global},
-    http::SCHEMA_VERSION,
-};
+use crate::analytics_sqlite::{AnalyticsEmitter, AnalyticsEvent, HostSampleFact, try_emit_global};
+use fw_http_proto::SCHEMA_VERSION;
 use fw_meters::resource_monitor::{HISTORY_RETENTION_MS, History, ProcessSampler, Snapshot};
 use serde_json::{Value, json};
 use std::{
@@ -229,8 +227,22 @@ mod tests {
             ts_ms,
         );
         // Neither partial reading should register another host.
-        ResourceTelemetry::emit_host_sample_if_ready(Some(&tx), "cpu_only", 100, None, Some(55.0), ts_ms);
-        ResourceTelemetry::emit_host_sample_if_ready(Some(&tx), "ram_only", 100, Some(55.0), None, ts_ms);
+        ResourceTelemetry::emit_host_sample_if_ready(
+            Some(&tx),
+            "cpu_only",
+            100,
+            None,
+            Some(55.0),
+            ts_ms,
+        );
+        ResourceTelemetry::emit_host_sample_if_ready(
+            Some(&tx),
+            "ram_only",
+            100,
+            Some(55.0),
+            None,
+            ts_ms,
+        );
         // Empty sample is skipped; disconnected emitter fails open.
         ResourceTelemetry::emit_host_sample_if_ready(Some(&tx), "node_1", 100, None, None, ts_ms);
         let dead = AnalyticsEmitter::disconnected_for_test();

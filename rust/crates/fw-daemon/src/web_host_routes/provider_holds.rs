@@ -14,7 +14,10 @@ pub struct PromptExecutorFeatureRequestSink {
 impl PromptExecutorFeatureRequestSink {
     #[must_use]
     pub fn new(executor: Arc<dyn PromptExecutor>) -> Self {
-        Self { executor, routes: Default::default() }
+        Self {
+            executor,
+            routes: Default::default(),
+        }
     }
 
     /// Where to read the target thread's permission limit.
@@ -31,7 +34,8 @@ impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink 
         record: &crate::feature_requests::FeatureRequestRecord,
     ) -> Result<crate::feature_requests::DispatchReceipt, String> {
         let mut prompt = record.prompt.clone();
-        self.executor.append_project_rules(Some(&record.project_id), &mut prompt);
+        self.executor
+            .append_project_rules(Some(&record.project_id), &mut prompt);
         let req = ResolvedPromptRequest {
             prompt,
             provider: "auto".to_owned(),
@@ -78,31 +82,29 @@ pub(super) fn value_is_burn_mode(val: &Value) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("burn"))
 }
 
-pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "claude" | "anthropic" => &["claude", "anthropic"],
-        "codex" | "openai" => &["codex", "openai"],
-        "antigravity" | "gemini" | "agy" => &["antigravity", "gemini", "agy"],
-        "bonsai" => &["bonsai"],
-        "qwen4" | "qwen4_local" => &["qwen4", "qwen4_local", "local"],
-        "local" => &["local", "qwen4", "qwen4_local", "bonsai"],
-        "colab" | "qwen4_colab" => &["colab", "qwen4_colab"],
-        _ => &[],
-    }
-}
+pub(crate) use crate::ports::provider::provider_name_aliases;
 
 /// Only an operator mode may override a meter's pacing recommendation.
 pub(crate) fn never_hold(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
     let explicit = explicit_pacing_modes(toggles, provider);
     if explicit.is_empty() {
-        return pacing_modes_in_effect(status, None, provider).into_iter().any(ProviderPacingMode::skips_meter_pacing);
+        return pacing_modes_in_effect(status, None, provider)
+            .into_iter()
+            .any(ProviderPacingMode::skips_meter_pacing);
     }
-    explicit.into_iter().all(|mode| mode.is_some_and(ProviderPacingMode::skips_meter_pacing))
+    explicit
+        .into_iter()
+        .all(|mode| mode.is_some_and(ProviderPacingMode::skips_meter_pacing))
 }
 
 /// Saved modes across the provider's aliases. A mode this build does not know stays as None.
-fn explicit_pacing_modes(toggles: Option<&ToggleState>, provider: &str) -> Vec<Option<ProviderPacingMode>> {
-    let Some(state) = toggles else { return Vec::new() };
+fn explicit_pacing_modes(
+    toggles: Option<&ToggleState>,
+    provider: &str,
+) -> Vec<Option<ProviderPacingMode>> {
+    let Some(state) = toggles else {
+        return Vec::new();
+    };
     std::iter::once(provider)
         .chain(provider_name_aliases(provider).iter().copied())
         .filter_map(|key| state.provider_pacing.get(key)?.mode.as_deref())
@@ -145,7 +147,8 @@ pub(crate) fn held_with_modes(
 ) -> bool {
     let aliases = provider_name_aliases(provider);
     let has_toggle = toggles.is_some_and(|t| {
-        std::iter::once(provider).chain(aliases.iter().copied())
+        std::iter::once(provider)
+            .chain(aliases.iter().copied())
             .any(|key| t.provider_pacing.get(key).is_some_and(|p| p.mode.is_some()))
     });
     let check_name = |k: &str| {
@@ -199,7 +202,8 @@ pub(super) fn providers_with_hold_overlay(status: &Value, providers: &Value) -> 
 fn qwen_hold_disables_all_local_aliases() {
     let result = providers_with_effective_holds(
         &serde_json::json!({"provider_pacing_modes":{"qwen4":"hold"}}),
-        &serde_json::json!({}), None,
+        &serde_json::json!({}),
+        None,
     );
     for alias in provider_name_aliases("qwen4") {
         assert_eq!(result[*alias]["enabled"], false);
@@ -276,7 +280,9 @@ pub(super) fn provider_is_burn_mode(
     provider: ProviderKind,
 ) -> bool {
     let aliases = provider_aliases(provider);
-    if let Some(modes) = status.get("provider_pacing_modes").and_then(Value::as_object)
+    if let Some(modes) = status
+        .get("provider_pacing_modes")
+        .and_then(Value::as_object)
         && aliases
             .iter()
             .any(|k| modes.get(*k).is_some_and(value_is_burn_mode))

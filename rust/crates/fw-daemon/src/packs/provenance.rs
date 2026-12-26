@@ -2,8 +2,8 @@
 //! digest of the content that was imported. Nothing is fetched, so a pin shows that the
 //! content has not changed since import. It never shows that the repository holds it.
 use super::{Pack, admission, removals::Removals};
-use crate::http::{Response, error};
 use fw_core::commit_pin::{CommitPin, SourceRepo, valid_subdir};
+use fw_http_proto::{Response, error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};

@@ -109,7 +109,7 @@ impl LicenseConfig {
 
     fn view(&self, status: &str, license: Option<&License>) -> Value {
         json!({
-            "schema_version": crate::http::SCHEMA_VERSION,
+            "schema_version": fw_http_proto::SCHEMA_VERSION,
             "status": status,
             "valid": status == "valid",
             "edition": license.map(|value| &value.edition),

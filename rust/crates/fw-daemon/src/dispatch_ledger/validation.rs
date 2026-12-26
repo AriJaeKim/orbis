@@ -5,7 +5,7 @@ use super::{
     MAX_OWNER_CHARS, MAX_PR_NUMBER, MAX_PROFILE_NAME_CHARS, MAX_REPO_SEGMENT_CHARS, MAX_TASK_CHARS,
     MAX_THREAD_ID_CHARS, MIN_HEAD_SHA_CHARS,
 };
-use crate::harness_api::redact_text;
+use crate::ports::redaction::redact_text;
 use chrono::{DateTime, Utc};
 
 pub(super) fn has_control_char(s: &str) -> bool {

@@ -1,29 +1,8 @@
 use super::*;
 use crate::storage::verify_dir_no_reparse;
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectScope {
-    #[default]
-    Unscoped,
-    Project,
-}
-
-/// Per-query evidence only. No user-controlled text, project identifiers or paths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetrievalReceipt {
-    /// An index was available in scope, independently of matches and visibility filtering.
-    pub indexed_present: bool,
-    /// None means no embedding was checked against a chunk digest.
-    pub embedding_fresh: Option<bool>,
-    pub visibility_filtered_count: usize,
-    pub injected_count: usize,
-    pub stale_excluded_count: usize,
-    pub project_scope: ProjectScope,
-}
-
+pub use crate::ports::retrieval::{ProjectScope, RetrievalReceipt};
 impl RetrievalReceipt {
     pub(super) fn filter(
         &mut self,

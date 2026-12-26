@@ -28,6 +28,8 @@ include!("../../backlog/http_tests.rs");
 include!("../../t3_chat/http_tests.rs");
 use super::authority::{is_tailscale_ip_host, is_tailscale_magicdns_host};
 use super::*;
+use crate::bearer::digest_eq;
+use fw_core::secrets;
 use std::net::TcpStream;
 
 include!("../retrieval_tests.rs");

@@ -29,7 +29,7 @@ METHODS = {
     "std::fs::write", "std::fs::copy", "std::fs::rename",
     "std::fs::File::create", "std::fs::File::create_new", "std::fs::OpenOptions::open",
     "rusqlite::Connection::open", "rusqlite::Connection::open_with_flags",
-    "fw_daemon::storage::atomic",
+    "fw_core::daemon_fs::atomic",
 }
 RAW = re.compile(
     r"\b(?:fs\s*::\s*(?:write|copy|rename)|File\s*::\s*create(?:_new)?"
@@ -97,6 +97,103 @@ def fixture_lines(name):
             for line in range(code.count("\n", 0, start) + 1, code.count("\n", 0, end) + 2)}
 
 
+# The workspace split relocated existing functions. Move only their exact
+# fingerprints from the historical inventory, consuming the source count.
+# Never apply these moves to a working copy or to a post-split baseline.
+BEFORE_SPLIT = "115cbcef2481327abc0b25ada9ae763a743bb6a4b05e99ac9c0c71327549be46"
+RELOCATIONS = {
+    "crates/fw-auth/src/auth_store.rs": (
+        "crates/fw-daemon/src/auth_store.rs",
+        ["aacbb36c4a37c46e862d", "8096c91fe5be7495f52c", "9c3af916d6984e69a433"],
+    ),
+    "crates/fw-core/src/daemon_fs/atomic.rs": (
+        "crates/fw-daemon/src/storage.rs",
+        ["9adcb200a29bd3ee97f5", "14c870bcea4a1877c9f8", "8cf9cccbdf50fd8925ef"],
+    ),
+    "crates/fw-core/src/daemon_fs/files.rs": (
+        "crates/fw-daemon/src/storage.rs",
+        ["07a9f6c883cb793856ce"],
+    ),
+    "crates/fw-core/src/daemon_fs/private_file.rs": (
+        "crates/fw-daemon/src/storage/private_file.rs",
+        ["6b9a21cf39d1ecee8656"],
+    ),
+    "crates/fw-daemon/src/ad_hoc/store.rs": (
+        "crates/fw-daemon/src/ad_hoc.rs",
+        ["33866d3973fe3a68f21f"],
+    ),
+    "crates/fw-daemon/src/auto_policy/policy.rs": (
+        "crates/fw-daemon/src/auto_policy.rs",
+        ["04ff38d5a8efcbb349d5"],
+    ),
+    "crates/fw-daemon/src/custom_scripts/execution.rs": (
+        "crates/fw-daemon/src/custom_scripts.rs",
+        ["45ab02c09a9e8cedce71"],
+    ),
+    "crates/fw-daemon/src/local_llm/lifecycle.rs": (
+        "crates/fw-daemon/src/local_llm.rs",
+        ["ab878de65fb36726a429"],
+    ),
+    "crates/fw-daemon/src/memory_files/store.rs": (
+        "crates/fw-daemon/src/memory_files.rs",
+        ["bc1b98d86242100aeca0", "93d4eb11d1fa109f97bc"],
+    ),
+    "crates/fw-daemon/src/phone_pwa/attachments.rs": (
+        "crates/fw-daemon/src/phone_pwa.rs",
+        ["1e2fde8f55c321cee513"],
+    ),
+    "crates/fw-daemon/src/preview_routes/capture.rs": (
+        "crates/fw-daemon/src/preview_routes.rs",
+        ["f2fb2b0fa27872363a16"],
+    ),
+    "crates/fw-daemon/src/provider_eval/store.rs": (
+        "crates/fw-daemon/src/provider_eval.rs",
+        ["fa1fbf22e497fbfdcb1c"],
+    ),
+    "crates/fw-daemon/src/rag_collections/requests.rs": (
+        "crates/fw-daemon/src/rag_collections.rs",
+        ["4b728a668073f85e256b"],
+    ),
+    "crates/fw-daemon/src/repo_updater/store.rs": (
+        "crates/fw-daemon/src/repo_updater.rs",
+        ["1dc507e2f65abf012d6d", "c40b1aaab9b5c1b4baaa"],
+    ),
+    "crates/fw-daemon/src/threads/log_io/persistence.rs": (
+        "crates/fw-daemon/src/threads/log_io.rs",
+        ["700ff7d976d32a8e365e", "74e490ba20fdd160d1da"],
+    ),
+    "crates/fw-daemon/src/updater/trial.rs": (
+        "crates/fw-daemon/src/updater.rs",
+        ["7f71bd4603b284672751", "7f71bd4603b284672751"],
+    ),
+    "crates/fw-daemon/src/uploads.rs": (
+        "crates/fw-daemon/src/web_host_routes/attachments.rs",
+        ["b4db51ae90b19b0a2846"],
+    ),
+    "crates/fw-daemon/src/worktrees/cleanup/pruning.rs": (
+        "crates/fw-daemon/src/worktrees/cleanup.rs",
+        ["a171a6e98f7702f0c411"],
+    ),
+}
+
+
+def relocate_historical_sites(previous):
+    if inventory_digest(previous) != BEFORE_SPLIT:
+        return previous
+    return relocate_sites(previous, RELOCATIONS)
+
+
+def relocate_sites(previous, moves):
+    updated = {name: keys.copy() for name, keys in previous.items()}
+    for destination, (source, keys) in moves.items():
+        if destination in updated:
+            raise AssertionError(f"Unexpected existing destination {destination}")
+        for key in keys:
+            updated[source].remove(key)
+        updated[destination] = keys.copy()
+    return updated
+
+
 def base_inventory():
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").strip()
@@ -113,7 +210,7 @@ def base_inventory():
         base = git("merge-base", "HEAD", ref)
     path = LEGACY.relative_to(ROOT).as_posix()
     if git("ls-tree", base, "--", path):
-        return json.loads(git("show", f"{base}:{path}"))
+        return relocate_historical_sites(json.loads(git("show", f"{base}:{path}")))
     # A rollup may adopt and shrink the inventory in the same PR.
     for commit in git("log", "--format=%H", "HEAD", "--", path).splitlines():
         if git("ls-tree", commit, "--", path):
@@ -248,7 +345,7 @@ class StoreRegistry(unittest.TestCase):
             ("active_slot", "active-slot.json", "CanonicalJson", "service::slots"),
             ("program_slots", "slots/slot-*/*", "StagedMedia", "service::slots"),
             # Written when a bundle with TUF metadata is verified only.
-            ("tuf_trust", "tuf-trust.json", "CanonicalJson", "service::tuf_trust"),
+            ("tuf_trust", "tuf-trust.json", "CanonicalJson", "ports::tuf_trust"),
             # Written only when a version 1 capability store is upgraded.
             ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
             # Written when 1-Bit Binary Compact RAG indexes or queries symbols.
@@ -337,6 +434,17 @@ class StoreRegistry(unittest.TestCase):
                 check_shrink_only(changed, previous)
         with self.assertRaises(AssertionError):
             check_shrink_only(previous, None)
+
+    def test_relocations_consume_only_existing_fingerprints_once(self):
+        previous = {"a.rs": ["old", "keep"]}
+        self.assertIs(relocate_historical_sites(previous), previous)
+        moved = relocate_sites(previous, {"b.rs": ("a.rs", ["old"])})
+        self.assertEqual(moved, {"a.rs": ["keep"], "b.rs": ["old"]})
+        for invalid in (["new"], ["old", "old"]):
+            with self.assertRaises(ValueError):
+                relocate_sites(previous, {"b.rs": ("a.rs", invalid)})
+        with self.assertRaises(AssertionError):
+            relocate_sites(moved, {"b.rs": ("a.rs", ["keep"])})
 
     def test_raw_paths_and_method_syntax(self):
         for method in sorted(METHODS | {"options.open", "atomic"}):

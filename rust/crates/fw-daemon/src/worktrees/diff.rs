@@ -250,16 +250,7 @@ pub fn worktree_diff(
     )
 }
 
-pub(crate) struct ReviewDiff {
-    pub(crate) repo_id: String,
-    pub(crate) base_sha: String,
-    pub(crate) head_sha: String,
-    pub(crate) packet: String,
-    pub(crate) binary_contents_unreviewed: bool,
-    pub(crate) submodule_contents_unreviewed: bool,
-    pub(crate) coverage_metadata_incomplete: bool,
-    pub(crate) truncated: bool,
-}
+pub(crate) use crate::ports::review_diff::ReviewDiff;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ReviewMetadata {

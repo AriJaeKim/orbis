@@ -7,8 +7,8 @@ use fw_contract::trace_history::{TraceDetailPage, TraceRetentionPolicy, TraceSum
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{Timing, TraceRecord, UNKNOWN};
-use crate::db_maintenance::{StoreOutcome, maintain_with_opener};
-use crate::worktrees::redact_multiline;
+use crate::ports::diff_redaction::redact_multiline;
+use crate::ports::maintenance::{StoreOutcome, maintain_with_opener};
 
 pub(super) const FILE_NAME: &str = "trace-history.sqlite3";
 /// Charged per row on top of its text, so tiny rows cannot grow without bound.

@@ -4,8 +4,8 @@ use super::validation::{
     sanitize_single_line, validate_id,
 };
 use super::*;
-use crate::http::{Head, Response, SCHEMA_VERSION, error, json_response};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use std::collections::HashSet;

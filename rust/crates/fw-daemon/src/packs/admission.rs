@@ -1,10 +1,10 @@
 //! Threat screening of pack text before it is saved, and the exact-line waivers that
 //! accept a single finding. It covers the assets and the labels used in loop prompts. Matched text is never returned or stored.
 use super::{MAX_BODY_BYTES, Pack, one_line, provenance, text};
-use crate::http::{Response, error, json_response, parse_json_body_with_limit};
 use fw_core::skills_guard::{
     SkillGuardCategory, SkillGuardFinding, SkillGuardSeverity, SkillTrustTier, scan_skill,
 };
+use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
@@ -172,7 +172,9 @@ pub(super) fn findings(pack: &Pack) -> Vec<Finding> {
                 finding.waived = pack.waivers.iter().any(|w| w.covers(&finding));
                 let again = finding.waivable;
                 out.push(finding);
-                let Some(line) = line.filter(|_| again) else { break };
+                let Some(line) = line.filter(|_| again) else {
+                    break;
+                };
                 *line = "";
                 next = scan_skill(lines.join("\n").as_bytes(), tier)
                     .findings
@@ -206,7 +208,7 @@ pub(super) fn admit(pack: &mut Pack, old: Option<&Pack>) -> Result<(), Response>
     Err(json_response(
         422,
         &json!({
-            "schema_version": crate::http::SCHEMA_VERSION,
+            "schema_version": fw_http_proto::SCHEMA_VERSION,
             "error": {"code": "pack_scan_blocked", "findings": blocking},
         }),
     ))
@@ -231,12 +233,16 @@ struct WaiverRequest {
 pub(super) fn parse_waivers(body: &[u8]) -> Result<Vec<Waiver>, Response> {
     let req: WaiverRequest = parse_json_body_with_limit(body, MAX_BODY_BYTES)?;
     let repeated = |i: usize, w: &Waiver| {
-        req.waivers[..i]
-            .iter()
-            .any(|o| (o.asset, o.field, o.line, &o.rule_id) == (w.asset, w.field, w.line, &w.rule_id))
+        req.waivers[..i].iter().any(|o| {
+            (o.asset, o.field, o.line, &o.rule_id) == (w.asset, w.field, w.line, &w.rule_id)
+        })
     };
     if req.waivers.len() > MAX_WAIVERS
-        || req.waivers.iter().enumerate().any(|(i, w)| !w.valid() || repeated(i, w))
+        || req
+            .waivers
+            .iter()
+            .enumerate()
+            .any(|(i, w)| !w.valid() || repeated(i, w))
     {
         return Err(error(400, "invalid_waivers"));
     }

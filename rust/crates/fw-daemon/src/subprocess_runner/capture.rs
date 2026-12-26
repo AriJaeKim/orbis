@@ -2,15 +2,13 @@ use super::{
     OUTPUT_CHUNK_BYTES, READ_CHUNK_BYTES,
     config::{ActiveRun, RunsState},
     lifecycle::record_and_prune_finished,
-    redaction::{
-        LineSanitizer, sanitize_stream_text, sanitize_stream_text_with_eof_and_secrets,
-    },
+    redaction::{LineSanitizer, sanitize_stream_text, sanitize_stream_text_with_eof_and_secrets},
 };
 use crate::{
     runner::{OutputChunk, OutputStream},
     threads::{DelegateState, MAX_SUMMARY_BYTES},
 };
-use fw_meters::Survivors;
+
 use std::{
     io::{self, Read},
     process::ExitStatus,
@@ -164,8 +162,7 @@ impl StreamCapture {
                     // A partial line at the raw capture boundary may contain a
                     // credential whose suffix was cut off. Flush only at known EOF.
                     if !output.truncated
-                        && (!output.sanitizer.line.is_empty()
-                            || !output.sanitizer.is_exact_empty())
+                        && (!output.sanitizer.line.is_empty() || !output.sanitizer.is_exact_empty())
                     {
                         let mut tail = String::new();
                         output.sanitizer.finish_pending(&mut tail);
@@ -204,7 +201,11 @@ impl StreamCapture {
     }
 
     /// Text, whether the byte cap cut it, and whether it is all that the process wrote.
-    pub(super) fn wait_and_snapshot(&self, deadline: Instant, max_bytes: usize) -> (String, bool, bool) {
+    pub(super) fn wait_and_snapshot(
+        &self,
+        deadline: Instant,
+        max_bytes: usize,
+    ) -> (String, bool, bool) {
         let Ok(mut state) = self.buf.lock() else {
             return (String::new(), false, false);
         };
@@ -225,11 +226,8 @@ impl StreamCapture {
         // drain deadline expired before EOF so a cut-off token prefix is never
         // flushed unredacted.
         let complete = state.eof && !state.aborted && !truncated;
-        let sanitized = sanitize_stream_text_with_eof_and_secrets(
-            &decoded,
-            complete,
-            &self.exact_secrets,
-        );
+        let sanitized =
+            sanitize_stream_text_with_eof_and_secrets(&decoded, complete, &self.exact_secrets);
         if sanitized.len() <= max_bytes {
             (sanitized, truncated, complete)
         } else {
@@ -312,17 +310,7 @@ pub fn truncate_utf8_bytes(bytes: &[u8], max_bytes: usize) -> (String, bool) {
     decode_bounded_utf8(capped, max_bytes, was_truncated)
 }
 
-/// Truncate a `&str` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
-pub fn truncate_utf8_str(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
+pub use crate::ports::summary::truncate_utf8_str;
 
 pub(super) fn decode_bounded_utf8(
     bytes: &[u8],
@@ -374,36 +362,7 @@ pub(super) fn strip_incomplete_trailing_utf8(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-pub(super) fn truncate_summary(text: &str) -> String {
-    truncate_utf8_str(text, MAX_SUMMARY_BYTES).to_owned()
-}
-
-/// Separates a summary from the survivor note that follows it.
-const SURVIVOR_NOTE_MARK: &str = "; cleanup: ";
-
-/// Appends a survivor note to `summary`. Unchanged when the tree is confirmed gone.
-pub(crate) fn with_survivor_note(summary: &str, survivors: Survivors) -> String {
-    match survivors.note() {
-        Some(note) => append_note(summary, &note),
-        None => summary.to_owned(),
-    }
-}
-
-/// Moves the survivor note from the runner's own `emitted` summary onto a stored cancel
-/// `reason`, which replaces that summary.
-pub(crate) fn carry_survivor_note(reason: &str, emitted: Option<&str>) -> String {
-    match emitted.and_then(|text| text.rsplit_once(SURVIVOR_NOTE_MARK)) {
-        Some((_, note)) => append_note(reason, note),
-        None => reason.to_owned(),
-    }
-}
-
-/// Shortens `summary`, never the note, to stay within [`MAX_SUMMARY_BYTES`].
-fn append_note(summary: &str, note: &str) -> String {
-    let room = MAX_SUMMARY_BYTES.saturating_sub(SURVIVOR_NOTE_MARK.len() + note.len());
-    let summary = truncate_utf8_str(summary, room);
-    truncate_summary(&format!("{summary}{SURVIVOR_NOTE_MARK}{note}"))
-}
+pub(crate) use crate::ports::summary::{carry_survivor_note, truncate_summary, with_survivor_note};
 
 pub(super) fn sanitize_summary_detail(text: &str) -> String {
     sanitize_stream_text(text)
@@ -426,7 +385,11 @@ pub(super) fn extract_codex_jsonl_summary(stdout: &str) -> Option<String> {
         };
         if matches!(
             kind,
-            "thread.started" | "turn.started" | "turn.completed" | "item.started" | "item.completed"
+            "thread.started"
+                | "turn.started"
+                | "turn.completed"
+                | "item.started"
+                | "item.completed"
         ) {
             saw_codex_event = true;
         }
@@ -450,10 +413,7 @@ pub(super) fn extract_codex_jsonl_summary(stdout: &str) -> Option<String> {
 }
 
 pub(super) enum ProviderSuccessOutcome {
-    Reply {
-        summary: String,
-        reply_text: String,
-    },
+    Reply { summary: String, reply_text: String },
     Failed(String),
 }
 
@@ -505,132 +465,4 @@ pub(super) fn extract_provider_success_output(
     }
 }
 
-pub(super) fn format_success_summary(stdout: &str, truncated: bool) -> String {
-    let stdout = sanitize_summary_detail(stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return "completed".to_owned();
-    }
-    let extracted = extract_codex_jsonl_summary(trimmed);
-    let body = extracted.as_deref().unwrap_or(trimmed);
-    if !truncated {
-        return truncate_summary(body);
-    }
-    const SUFFIX: &str = "\n[truncated]";
-    let budget = MAX_SUMMARY_BYTES.saturating_sub(SUFFIX.len());
-    let mut out = truncate_utf8_str(body, budget).to_owned();
-    out.push_str(SUFFIX);
-    out
-}
-
-pub(super) fn format_failure_summary(exit_code: Option<i32>, stderr: &str, stdout: &str) -> String {
-    let prefix = match exit_code {
-        Some(code) => format!("exited with code {code}"),
-        None => "terminated by signal".to_owned(),
-    };
-    let mut detail = sanitize_summary_detail(stderr);
-    if detail.trim().is_empty() {
-        detail = sanitize_summary_detail(stdout);
-    }
-    let detail = detail.trim();
-    if detail.is_empty() {
-        return prefix;
-    }
-    truncate_summary(&format!("{prefix}: {detail}"))
-}
-
-pub(super) fn format_timeout_summary(timeout_ms: u64, stderr: &str) -> String {
-    let base = format!("timed out after {timeout_ms}ms");
-    let stderr = sanitize_summary_detail(stderr);
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        return base;
-    }
-    truncate_summary(&format!("{base}: {detail}"))
-}
-
-#[cfg(test)]
-mod provider_output_tests {
-    use super::*;
-
-    #[test]
-    fn agy_extracts_human_reply_and_fails_on_empty_or_error() {
-        let ok = extract_provider_success_output(
-            "agy",
-            r#"{"status":"SUCCESS","response":"Fixed the bug.","usage":{"input_tokens":100,"output_tokens":20}}"#,
-            false,
-        );
-        match ok {
-            ProviderSuccessOutcome::Reply { summary, reply_text } => {
-                assert_eq!(summary, "Fixed the bug.");
-                assert_eq!(reply_text, "Fixed the bug.");
-            }
-            ProviderSuccessOutcome::Failed(err) => panic!("unexpected failure: {err}"),
-        }
-
-        let empty_reply = extract_provider_success_output(
-            "agy",
-            r#"{"status":"SUCCESS","response":"","usage":{"input_tokens":14183,"output_tokens":483}}"#,
-            false,
-        );
-        assert!(matches!(
-            empty_reply,
-            ProviderSuccessOutcome::Failed(ref msg) if msg.contains("agy_empty_reply") && !msg.contains('{')
-        ));
-
-        let empty_out = extract_provider_success_output("agy", "   \n", false);
-        assert!(matches!(
-            empty_out,
-            ProviderSuccessOutcome::Failed(ref msg) if msg.contains("agy_empty_output")
-        ));
-
-        let status_fail = extract_provider_success_output(
-            "agy",
-            r#"{"status":"FAILED","response":"quota exceeded"}"#,
-            false,
-        );
-        assert!(matches!(
-            status_fail,
-            ProviderSuccessOutcome::Failed(ref msg) if msg.contains("agy_status_failed") && !msg.contains('{')
-        ));
-    }
-
-    #[test]
-    fn claude_and_codex_unwrap_json_envelopes_while_preserving_plain_text() {
-        let claude = extract_provider_success_output(
-            "claude",
-            r#"{"type":"result","subtype":"success","is_error":false,"result":"All checks passed"}"#,
-            false,
-        );
-        match claude {
-            ProviderSuccessOutcome::Reply { summary, reply_text } => {
-                assert_eq!(summary, "All checks passed");
-                assert_eq!(reply_text, "All checks passed");
-            }
-            ProviderSuccessOutcome::Failed(err) => panic!("unexpected failure: {err}"),
-        }
-
-        let codex = extract_provider_success_output(
-            "codex",
-            concat!(
-                r#"{"type":"item.completed","item":{"type":"agent_message","text":"Codex reply"}}"#,
-                "\n",
-                r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#
-            ),
-            false,
-        );
-        match codex {
-            ProviderSuccessOutcome::Reply { summary, reply_text } => {
-                assert_eq!(summary, "Codex reply");
-                assert_eq!(reply_text, "Codex reply");
-            }
-            ProviderSuccessOutcome::Failed(err) => panic!("unexpected failure: {err}"),
-        }
-
-        let plain = extract_provider_success_output("claude", "plain output", false);
-        match plain {
-            ProviderSuccessOutcome::Reply { summary, .. } => assert_eq!(summary, "plain output"),
-            ProviderSuccessOutcome::Failed(err) => panic!("unexpected failure: {err}"),
-        }
-    }
-}
+include!("capture/summaries.rs");

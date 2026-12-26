@@ -1,9 +1,9 @@
 //! Authenticated modular choice handlers.
 
 use super::*;
-use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use crate::schedules::{ScheduleAccess, ScheduleError};
 use chrono::{DateTime, Utc};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde_json::json;
 
 fn map_error(err: ModularChoicesError) -> Response {

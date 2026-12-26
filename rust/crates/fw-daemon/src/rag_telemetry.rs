@@ -1,7 +1,7 @@
 //! Process-local window of completed local searches. Never retain prompt or hit text.
 #![forbid(unsafe_code)]
 
-use crate::dynamic_rag::{RagEngineKind, RagRetrievalOutcome, RagStageTimings};
+use crate::ports::retrieval::{RagEngineKind, RagRetrievalOutcome, RagStageTimings};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Mutex};
 

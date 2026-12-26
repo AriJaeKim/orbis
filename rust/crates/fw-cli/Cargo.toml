@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "fw-cli"
 version.workspace = true
 edition = "2021"
@@ -12,10 +13,10 @@ path = "src/main.rs"
 
 [features]
 default = ["host-auth"]
-host-auth = ["dep:fw-daemon"]
+host-auth = ["dep:fw-auth"]
 
 [dependencies]
-fw-daemon = { path = "../fw-daemon", optional = true, default-features = false }
+fw-auth = { path = "../fw-auth", optional = true }
 caseless.workspace = true
 chrono = "=0.4.45"
 crc32fast = "=1.5.6"
@@ -37,3 +38,7 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

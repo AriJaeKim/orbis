@@ -49,7 +49,11 @@ pub(crate) fn packet(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
-    Measured { bytes: usize, chars: usize, est_tokens: u32 },
+    Measured {
+        bytes: usize,
+        chars: usize,
+        est_tokens: u32,
+    },
     Unknown,
     NotApplicable,
 }
@@ -65,7 +69,11 @@ impl Section {
 
     fn json(self) -> Value {
         match self {
-            Self::Measured { bytes, chars, est_tokens } => {
+            Self::Measured {
+                bytes,
+                chars,
+                est_tokens,
+            } => {
                 json!({"status": "measured", "bytes": bytes, "chars": chars, "est_tokens": est_tokens})
             }
             Self::Unknown => json!({"status": "unknown", "bytes": null, "chars": null}),
@@ -84,7 +92,11 @@ fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord) -> [Section; 3] {
     let mut system = String::new();
     ground(&mut system, &thread.id, project);
     let grounding = system.len();
-    let grounded = if grounding == 0 { NotApplicable } else { Section::of(&system) };
+    let grounded = if grounding == 0 {
+        NotApplicable
+    } else {
+        Section::of(&system)
+    };
     let Some(store) = store else {
         return [NotApplicable, grounded, NotApplicable];
     };
@@ -92,7 +104,11 @@ fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord) -> [Section; 3] {
     let Ok(core) = Core::load(Some(store), project) else {
         return [Unknown, Unknown, Unknown];
     };
-    let stable = if core.text().is_empty() { NotApplicable } else { Section::of(core.text()) };
+    let stable = if core.text().is_empty() {
+        NotApplicable
+    } else {
+        Section::of(core.text())
+    };
     system.insert_str(0, core.text());
     let Ok(prefs) = crate::project_memory::Store::new(&store.source.0)
         .try_preferences(project, Some(&thread.id))
@@ -106,16 +122,15 @@ fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord) -> [Section; 3] {
     let header = split.stable_header.as_str();
     let grounding_text = &system[core.text().len()..];
     // Compile through the canonical 5-band PromptCompiler so token budgets match the compiler.
-    let compiled = PromptCompiler::for_profile(CompilerProfile::Orchestrator).compile(
-        &PromptCompilerInput {
+    let compiled =
+        PromptCompiler::for_profile(CompilerProfile::Orchestrator).compile(&PromptCompilerInput {
             provider: thread.provider.clone(),
             model: thread.model.clone(),
             frozen_project_id: project.map(str::to_owned),
             frozen_rules: core.text().to_owned(),
             volatile_notes: vec![split.volatile_tail.clone()],
             ..PromptCompilerInput::default()
-        },
-    );
+        });
     let stable = if core.text().is_empty() {
         NotApplicable
     } else {
@@ -156,7 +171,7 @@ fn report(thread_id: Option<&str>, parts: [Section; 3]) -> Value {
     let total = total.filter(|_| !unknown);
     let [stable, context, volatile] = parts.map(Section::json);
     json!({
-        "schema_version": crate::http::SCHEMA_VERSION,
+        "schema_version": fw_http_proto::SCHEMA_VERSION,
         "thread_id": thread_id,
         "sections": {"stable": stable, "context": context, "volatile": volatile},
         "total_bytes": total.map(|t| t.0),
