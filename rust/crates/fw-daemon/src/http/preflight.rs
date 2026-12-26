@@ -38,6 +38,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         Resource::Capabilities | Resource::DashboardSnapshot | Resource::Doctor
         | Resource::HooksHealth | Resource::Live | Resource::LocalMedia | Resource::Ready
         | Resource::RegressionSummary | Resource::T3Attachment(_) | Resource::T3Quota
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources | Resource::TokenEconomics if read => &[UiRead],
         Resource::ProviderAuth | Resource::RagEngine | Resource::Schedules | Resource::Schedule(_)
         | Resource::Thread(_) | Resource::Threads | Resource::ThreadTail(_)
@@ -142,7 +143,8 @@ pub(super) fn preflight_head<'a>(
     // over authenticated browser sessions; writes remain strictly bearer-only.
     let bearer_only = matches!(
         res,
-        Resource::WorktreePrune
+        Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
+            | Resource::WorktreePrune
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
@@ -199,6 +201,7 @@ pub(super) fn preflight_head<'a>(
         && (matches!(
             res,
             Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus
+                | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources
                 | Resource::Peers

@@ -184,6 +184,10 @@ def contract_types(spec, routes):
                 content = part["content"]
                 if "application/json" in content:
                     table[name] = ts_type(content["application/json"]["schema"])
+                    if table is responses and "text/csv" in content:
+                        table[name] += " | " + ts_type(content["text/csv"]["schema"])
+                elif table is responses and set(content) == {"text/markdown"}:
+                    table[name] = ts_type(content["text/markdown"]["schema"])
                 elif table is responses and content and all(
                     mime.startswith("image/") and value["schema"].get("format") == "binary"
                     for mime, value in content.items()
@@ -209,6 +213,9 @@ def contract_types(spec, routes):
 
 
 QUERY_PATHS = {
+    ("GET", "/v1/analytics/fleet-scorecard"),
+    ("GET", "/v1/analytics/export"),
+    ("GET", "/v1/analytics/digest/weekly"),
     ("GET", "/v1/messages"),
     ("GET", "/v1/messages/deliveries"),
     ("GET", "/v1/threads"),
@@ -346,7 +353,7 @@ export function v1Route(operation, id, itemId, query) {
 """
     client = HEADER + "".join(f'import {{ {name}Client }} from "./v1-{module}";\n' for name, module in (
         ("onboarding", "onboarding"), ("authoring", "authoring"), ("backlog", "backlog"), ("schedule", "schedules")))
-    client += 'import { threadClient, withQuery } from "./v1-threads";\n'
+    client += 'import { threadClient, withQuery, type V1Queries } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
 
@@ -438,6 +445,9 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             f'  async {name}<T>(request: Request<"{verb}", {path_type}, T>{parameters}) {{\n'
             f'{guard}    return request("{verb}", {target}); }},\n'
         )
+        if path.startswith("/v1/analytics/"):
+            client += method
+            continue
         if name in queries and "{id}" not in path:
             # Keep callbacks constrained to the literal path usable for unpaged calls.
             method = (
@@ -469,21 +479,11 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
     modules = {
-        "pacing-modes": pacing_ts,
-        "v1-mailbox": mailbox,
-        "v1-threads": threads,
-        "v1-approvals": approvals,
-        "v1-onboarding": onboarding,
-        "v1-lifecycle": lifecycle,
-        "v1-schedules": schedules,
-        "v1-work": work,
-        "v1-delegation": delegation,
-        "v1-pools": pools,
-        "v1-project-memory": memory,
-        "v1-contract": payloads,
-        "v1-authoring": authoring,
-        "v1-backlog": backlog,
-        "v1-client": client,
+        "pacing-modes": pacing_ts, "v1-mailbox": mailbox, "v1-threads": threads,
+        "v1-approvals": approvals, "v1-onboarding": onboarding, "v1-lifecycle": lifecycle,
+        "v1-schedules": schedules, "v1-work": work, "v1-delegation": delegation,
+        "v1-pools": pools, "v1-project-memory": memory, "v1-contract": payloads,
+        "v1-authoring": authoring, "v1-backlog": backlog, "v1-client": client,
     }
     targets = {f"{app}/src/generated/{name}.ts": text for name, text in modules.items() for app in ("desktop", "mobile")}
     targets["web/assets/generated/pacing-modes.js"] = pacing_web

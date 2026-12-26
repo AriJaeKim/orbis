@@ -238,6 +238,57 @@ fn diff_detects_terminal_checks_reviews_and_lifecycle() {
 include!("../pr_watch_limits_tests.rs");
 
 #[test]
+fn analytics_records_ci_transitions_and_one_outcome_with_or_without_a_link() {
+    use crate::analytics_sqlite::{AnalyticsStore, GroupBy, OpKind, ScorecardQuery};
+    use crate::storage::tests::TempDir;
+
+    for thread in [None, Some("thr_parent")] {
+        let dir = TempDir::new("pr-watch-analytics");
+        let gh = Arc::new(FakeGh::default());
+        gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
+        gh.push_view(URL, Ok(view("OPEN", "a", failing(), "")));
+        gh.push_view(URL, Ok(view("OPEN", "a", failing(), "")));
+        gh.push_view(URL, Ok(view("MERGED", "b", passing(), "APPROVED")));
+        let watcher = PrWatcher::new(gh, Arc::new(WakeInbox::new()), Some(dir.path())).unwrap();
+        watcher.watch(URL, thread, now()).unwrap();
+        for minute in 1..=3 {
+            assert_eq!(watcher.tick(now() + chrono::Duration::minutes(minute)).errors, 0);
+        }
+        watcher.analytics.as_ref().unwrap().emitter().flush_for_test();
+        let store = AnalyticsStore::for_state_dir(dir.path());
+        let counts = store.with_ro(|conn| {
+            Ok(conn.query_row(
+                "SELECT sum(sample_count), sum(error_count) FROM rollup_1h WHERE op_kind=?1",
+                [OpKind::CiJob as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        }).unwrap();
+        assert_eq!(counts, Some((2, 1)));
+        let (query, _) = crate::analytics_routes::parse_scorecard_query(Some("repo=acme%2Fwidgets"), now()).unwrap();
+        let sc = store.query_scorecard(&ScorecardQuery { group_by: GroupBy::Repo, ..query }).unwrap();
+        let facts = sc.data_completeness;
+        assert_eq!((facts.merged_prs, facts.ci_runs_total), (1, 1));
+        assert_eq!(facts.unpriced_tokens, 0);
+        assert!(!facts.cost_complete);
+        assert_eq!(facts.pr_outcomes_coverage, "partial");
+        assert_eq!(sc.kpis.usd_per_merged_pr, None);
+        assert_eq!(sc.kpis.priced_usd_per_merged_pr, None);
+        assert_eq!(sc.kpis.rework_ratio, None);
+        assert_eq!(sc.kpis.ci_flake_rate, None);
+        assert_eq!(sc.kpis.ci_flake_delay_ms_total, None);
+        assert_eq!(sc.kpis.ci_flake_delay_ms_p50, None);
+        assert_eq!(sc.kpis.ci_flake_delay_ms_p95, None);
+        assert_eq!(sc.cycle_time_minutes.sample_count, 0);
+        assert_eq!(sc.breakdown[0].rework_ratio, None);
+        assert_eq!(sc.breakdown[0].ci_flake_rate, None);
+        let md = crate::analytics_routes::render_weekly_digest_jst(&store, None, None, now()).unwrap();
+        for label in ["Rework Ratio", "CI Flake Rate", "USD / Merged PR"] {
+            assert!(md.contains(&format!("| {label} | unknown | unknown | unknown | UNKNOWN |")), "{md}");
+        }
+    }
+}
+
+#[test]
 fn tick_emits_wakes_on_transitions_and_auto_unwatches_on_merge() {
     let gh = Arc::new(FakeGh::default());
     gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
@@ -691,4 +742,55 @@ fn pr_watcher_drafts_ci_repair_and_plans_builds_merge_train() {
     assert_eq!(outcome.included_slices[0].pr_number, 1);
     assert_eq!(outcome.dropped_slices.len(), 1);
     assert_eq!(outcome.dropped_slices[0].slice.pr_number, 2);
+}
+
+#[test]
+fn ci_metrics_deduplicate_watches_and_replayed_results_across_restarts() {
+    use crate::analytics_sqlite::AnalyticsStore;
+    let dir = crate::storage::tests::TempDir::new("pr-watch-replayed");
+    for _ in 0..2 {
+        let gh = Arc::new(FakeGh::default());
+        for checks in [pending(), failing(), passing()] {
+            for _ in 0..2 {
+                gh.push_view(URL, Ok(view("OPEN", "abc", checks.clone(), "")));
+            }
+        }
+        let watcher = PrWatcher::new(gh, Arc::new(WakeInbox::new()), Some(dir.path())).unwrap();
+        for thread in ["thr_one", "thr_two"] {
+            watcher.watch(URL, Some(thread), now()).unwrap();
+        }
+        for minute in 1..=2 {
+            assert_eq!(watcher.tick(now() + chrono::Duration::minutes(minute)).errors, 0);
+        }
+        watcher.analytics.as_ref().unwrap().emitter().flush_for_test();
+        for thread in ["thr_one", "thr_two"] {
+            watcher.unwatch(&watch_id(&parse_pr_url(URL).unwrap(), Some(thread))).unwrap();
+        }
+    }
+    let counts = AnalyticsStore::for_state_dir(dir.path()).with_ro(|conn| {
+        Ok(conn.query_row("SELECT sum(sample_count),sum(error_count) FROM rollup_1h", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?)
+    }).unwrap();
+    assert_eq!(counts, Some((2, 1)));
+}
+
+#[test]
+fn watched_cycle_uses_github_times_even_when_first_seen_after_merge() {
+    let dir = crate::storage::tests::TempDir::new("pr-watch-cycle");
+    let gh = Arc::new(FakeGh::default());
+    let mut merged = view("MERGED", "abc", passing(), "APPROVED");
+    merged["createdAt"] = json!("2026-12-08T00:00:00Z");
+    merged["mergedAt"] = json!("2026-12-08T01:00:00Z");
+    merged["closedAt"] = json!("2026-12-09T01:00:00Z");
+    gh.push_view(URL, Ok(merged));
+    let watcher = PrWatcher::new(gh, Arc::new(WakeInbox::new()), Some(dir.path())).unwrap();
+    watcher.watch(URL, None, now()).unwrap();
+    watcher.analytics.as_ref().unwrap().emitter().flush_for_test();
+    let sc = crate::analytics_sqlite::AnalyticsStore::for_state_dir(dir.path())
+        .query_scorecard(&crate::analytics_sqlite::ScorecardQuery {
+            window_label: "day".into(), start_day: 20261208, end_day: 20261208,
+            repo: None, group_by: crate::analytics_sqlite::GroupBy::None,
+        }).unwrap();
+    assert_eq!(sc.data_completeness.merged_prs, 1);
+    assert!((54..=66).contains(&sc.cycle_time_minutes.p50.unwrap()));
 }

@@ -47,6 +47,9 @@ LITERAL = re.compile(
 
 # Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
 AUDITED_ROUTES = {
+    "/v1/analytics/fleet-scorecard": {"GET"},
+    "/v1/analytics/export": {"GET"},
+    "/v1/analytics/digest/weekly": {"GET"},
     "/v1/token-efficiency/status": {"GET"},
     "/v1/token-efficiency/apply": {"POST"},
     "/v1/token-efficiency/rollback": {"POST"},
@@ -346,6 +349,11 @@ class GeneratedClients(unittest.TestCase):
                 examples.write_text(f'import type * as API from "{module}";\n'
                                     f'import {{V1_CLIENT}} from "{client}";\n' + """
                     const request = async (_: string, path: string) => path;
+                    V1_CLIENT.getAnalyticsFleetScorecard(request, {repo: "a/b", window: "7d", group_by: "repo"});
+                    V1_CLIENT.getAnalyticsExport(request, {format: "csv", gzip: true});
+                    V1_CLIENT.getAnalyticsDigestWeekly(request, {end_day: 20261226});
+                    // @ts-expect-error exports support JSON and CSV only
+                    V1_CLIENT.getAnalyticsExport(request, {format: "html"});
                     const preview: API.V1Requests["postTokenEfficiencyApply"] = {
                         providers: ["claude", "codex"], dry_run: true, codex: {model_reasoning_effort: "high"}
                     };
@@ -484,6 +492,8 @@ class GeneratedClients(unittest.TestCase):
                 result = node("""
                     import {readFileSync} from 'node:fs';
                     const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
+                    const exportPath = await mod.V1_CLIENT.getAnalyticsExport(async (_, path) => path, {repo: "a/b", format: "csv"});
+                    if (exportPath !== "/v1/analytics/export?repo=a%2Fb&format=csv") throw new Error("analytics query");
                     const calls = {};
                     for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
                         const route = mod.V1_ROUTES[key];

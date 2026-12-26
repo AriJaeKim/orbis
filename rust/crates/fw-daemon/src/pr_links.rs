@@ -7,9 +7,10 @@
 
 use crate::{
     analytics_sqlite::{
-        AnalyticsEmitter, AnalyticsEvent, PrOutcomeFact, PrOutcomeKind, try_emit_global,
+        AnalyticsEmitter, AnalyticsEvent, AnalyticsWorker,
+        PrOutcomeFact, PrOutcomeKind, try_emit_global,
     },
-    pr_watch::{PrLifecycle, PrRef, PrSnapshot, PrTransition, PrWatchError},
+    pr_watch::{PrLifecycle, PrRef, PrSnapshot, PrTransition, PrWatch, PrWatchError},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -125,29 +126,23 @@ pub(crate) fn upsert_with_analytics(
     Ok(true)
 }
 
-/// Record a poll result on an existing link. Missing links stay missing.
+/// Keep thread links optional. The store deduplicates outcomes by repository and PR.
 pub(crate) fn observe(
     links: &mut [PrLink],
-    pr: &PrRef,
-    thread_id: &str,
+    watch: &PrWatch,
     now: &str,
     snapshot: &PrSnapshot,
-    event: Option<PrTransition>,
+    transitions: &[PrTransition],
+    worker: Option<&AnalyticsWorker>,
 ) {
-    observe_with_analytics(links, pr, thread_id, now, snapshot, event, None);
-}
-
-pub(crate) fn observe_with_analytics(
-    links: &mut [PrLink],
-    pr: &PrRef,
-    thread_id: &str,
-    now: &str,
-    snapshot: &PrSnapshot,
-    event: Option<PrTransition>,
-    analytics: Option<&AnalyticsEmitter>,
-) {
-    if let Some(link) = links.iter_mut().find(|l| l.matches(pr, thread_id)) {
-        apply_and_emit(link, now, Some(snapshot), event, analytics);
+    let tx = worker.map(AnalyticsWorker::emitter);
+    let event = transitions.last().copied();
+    if let Some(thread) = watch.thread_id.as_deref()
+        && let Some(link) = links.iter_mut().find(|link| link.matches(&watch.pr, thread))
+    {
+        apply_and_emit(link, now, Some(snapshot), event, tx.as_ref());
+    } else {
+        emit_outcome(&watch.pr, now, Some(snapshot), Some(snapshot.state), event, tx.as_ref());
     }
 }
 
@@ -171,7 +166,18 @@ fn apply_and_emit(
     if was_terminal {
         return;
     }
-    let outcome = match (link.state, event) {
+    emit_outcome(&link.pr, now, snapshot, link.state, event, analytics);
+}
+
+fn emit_outcome(
+    pr: &PrRef,
+    now: &str,
+    snapshot: Option<&PrSnapshot>,
+    state: Option<PrLifecycle>,
+    event: Option<PrTransition>,
+    analytics: Option<&AnalyticsEmitter>,
+) {
+    let outcome = match (state, event) {
         (Some(PrLifecycle::Merged), _) | (_, Some(PrTransition::Merged)) => {
             Some(PrOutcomeKind::Merged)
         }
@@ -183,12 +189,22 @@ fn apply_and_emit(
     let Some(outcome) = outcome else {
         return;
     };
-    let closed_ms = parse_ts_ms(now).unwrap_or_else(|| Utc::now().timestamp_millis().max(0));
-    let opened_ms = parse_ts_ms(&link.linked_at).unwrap_or(closed_ms).min(closed_ms);
+    // Observation time can date an undated outcome, but cannot measure its cycle.
+    let terminal_ms = snapshot.and_then(|s| {
+        let merged = if outcome == PrOutcomeKind::Merged {
+            s.merged_at.as_deref().and_then(parse_ts_ms)
+        } else { None };
+        merged.or_else(|| s.closed_at.as_deref().and_then(parse_ts_ms))
+    });
+    let closed_ms = terminal_ms.or_else(|| parse_ts_ms(now))
+        .unwrap_or_else(|| Utc::now().timestamp_millis().max(0));
+    let opened_ms = terminal_ms.and_then(|end| {
+        snapshot?.created_at.as_deref().and_then(parse_ts_ms).filter(|start| *start <= end)
+    });
     let ci_runs_total = snapshot.map_or(0, |s| s.checks.total);
     let fact = PrOutcomeFact {
-        repo: format!("{}/{}", link.pr.owner, link.pr.repo),
-        pr_number: link.pr.number,
+        repo: format!("{}/{}", pr.owner, pr.repo),
+        pr_number: pr.number,
         wave: "untagged".to_owned(),
         author_provider: "unknown".to_owned(),
         author_model: "unknown".to_owned(),
@@ -200,10 +216,10 @@ fn apply_and_emit(
         closed_ms,
         review_rounds: snapshot.map_or(0, |s| s.reviews.len() as u32),
         first_pass_accept: false,
-        rework_commits_72h: 0,
+        rework_commits_72h: None,
         ci_runs_total,
-        ci_reruns_passed: 0,
-        ci_flake_delay_ms: 0,
+        ci_reruns_passed: None,
+        ci_flake_delay_ms: None,
         repair_attempts: 0,
         tokens_processed: 0,
         cost_micro_usd: 0,
@@ -217,10 +233,10 @@ fn apply_and_emit(
     }
 }
 
-fn parse_ts_ms(raw: &str) -> Option<i64> {
+pub(crate) fn parse_ts_ms(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
-        .map(|dt| dt.timestamp_millis().max(0))
+        .map(|dt| dt.timestamp_millis()).filter(|ms| *ms >= 0)
 }
 
 #[cfg(test)]
@@ -327,7 +343,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sc.data_completeness.merged_prs, 1);
-        let p50 = sc.cycle_time_minutes.p50.expect("cycle time p50 recorded");
-        assert!((54..=66).contains(&p50), "expected ~60m p50, got {p50}");
+        assert_eq!(sc.cycle_time_minutes.sample_count, 0);
     }
 }

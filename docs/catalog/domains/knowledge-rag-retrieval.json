@@ -78,6 +78,34 @@
       "status": "Live & Wired",
       "summary": "**Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.",
       "title": "Hybrid retrieval"
+    },
+    {
+      "id": "rag-hybrid-eval",
+      "status": "Live & Wired",
+      "summary": "**RAG hybrid evaluation** · {status}. The offline 50-query suite exercises the same hybrid retriever as prompt search. It checks ranking quality and latency. Run `cargo test --manifest-path rust/Cargo.toml -p fw-daemon --lib eval_50_tests` to repeat it.",
+      "title": "RAG hybrid evaluation",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/dynamic_rag/stage.rs",
+          "retriever.retrieve_timed("
+        ],
+        [
+          "rust/crates/fw-daemon/src/dynamic_rag/local.rs",
+          "Some(VectorMode::HybridRrf)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/rag_golden_eval.rs",
+          "mod eval_50_tests;"
+        ],
+        [
+          "rust/crates/fw-daemon/src/rag_golden_eval/eval_50_tests.rs",
+          "hybrid.retrieve_timed("
+        ],
+        [
+          "rust/crates/fw-daemon/src/rag_golden_eval/eval_50_tests.rs",
+          "fn fifty_query_graded_offline_ci_eval_meets_quality_and_latency_gates()"
+        ]
+      ]
     }
   ],
   "order": 10,

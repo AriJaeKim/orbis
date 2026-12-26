@@ -350,6 +350,9 @@ export type ThreadToolResult = {
 };
 
 export type V1Queries = {
+  getAnalyticsDigestWeekly: { end_day?: number; };
+  getAnalyticsExport: { window?: "7d" | "30d" | "90d"; repo?: string; group_by?: "none" | "repo" | "model" | "task_class" | "wave"; format?: "json" | "csv"; gzip?: boolean; };
+  getAnalyticsFleetScorecard: { window?: "7d" | "30d" | "90d"; repo?: string; group_by?: "none" | "repo" | "model" | "task_class" | "wave"; };
   getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
   getIntegrationsT3Threads: { offset?: number; limit?: number; view?: "full" | "summary"; };
   getIntegrationsT3ThreadsId: {

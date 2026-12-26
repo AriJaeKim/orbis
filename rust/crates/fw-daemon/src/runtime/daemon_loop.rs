@@ -106,6 +106,7 @@ where
     }
     // Size SQLite memory for this device tier before any RAG index is opened.
     crate::rag_sqlite::memory_profile::install_from_state_dir(dir);
+    let _analytics = crate::analytics_sqlite::AnalyticsWorker::start_global(dir);
     // PID plus start time identifies this process even after its PID is reused;
     // null when the host cannot report it.
     let start_time_s = fw_core::storage::own_start_time_s();

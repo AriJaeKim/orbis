@@ -15,7 +15,7 @@ use std::{
 const MAX_VIEW_BYTES: usize = 2 * 1024 * 1024;
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 const GH_POLL: Duration = Duration::from_millis(20);
-const VIEW_FIELDS: &str = "number,title,state,isDraft,headRefOid,reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup";
+const VIEW_FIELDS: &str = "number,title,state,isDraft,createdAt,mergedAt,closedAt,headRefOid,reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup";
 
 /// Failure talking to the `gh` CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]

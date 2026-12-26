@@ -105,6 +105,7 @@ pub(super) fn representation_for(
         | Resource::ColabClearLock
         | Resource::ColabSettings
         | Resource::TokenEconomics
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources
         | Resource::Peers
         | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke

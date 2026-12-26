@@ -32,6 +32,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RegressionSummary
         | Resource::ColabStatus
         | Resource::TokenEconomics
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources
         | Resource::DelegationBalance
         | Resource::SlotRefillPools
