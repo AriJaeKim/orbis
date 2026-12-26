@@ -244,16 +244,31 @@ describe("changePacing", () => {
     expect(result.actionError).toBe("Pacing not changed. The daemon is unavailable.");
   });
 
-  it.each(["config_unavailable", "endpoint_unavailable"])("only treats HTTP 503 %s as a definite refusal", async daemon_code => {
+  it("only treats native config_unavailable as a definite refusal on HTTP 503", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     const prev = liveState();
-    const error = { code: "http_error", daemon_code, message: "The daemon reported an error." };
+    const error = {
+      code: "http_error", daemon_code: "config_unavailable", next_action: "check_status",
+      message: "The daemon could not read its configuration, so the setting was not saved.",
+    };
     tauriMocks.invoke.mockRejectedValueOnce({ ...error, http_status: 503 })
       .mockRejectedValueOnce({ ...error, http_status: 500 });
     const refused = await changePacing(prev, "anthropic", "hold", false);
-    expect(refused.actionError).toBe(`Pacing not changed. ${error.message} (${daemon_code})`);
+    expect(refused.actionError).toBe(`Pacing not changed. ${error.message} (config_unavailable)`);
     const uncertain = await changePacing(prev, "anthropic", "hold", false);
     expect(uncertain.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+  });
+
+  it("keeps a generic native HTTP 503 without a daemon code unconfirmed", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.invoke.mockRejectedValue({
+      code: "http_error", http_status: 503, next_action: "wait",
+      message: "The daemon harness is busy right now. Wait a moment before trying again.",
+    });
+    const prev = liveState();
+    const result = await changePacing(prev, "anthropic", "hold", false);
+    expect(result.state).toBe(prev);
+    expect(result.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
   });
 
   it.each(["timeout", "unreachable", "malformed_response", "unconfigured"])(
