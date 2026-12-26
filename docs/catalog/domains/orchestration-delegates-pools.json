@@ -28,7 +28,7 @@
         ],
         [
           "web/assets/bundles/dashboard/01-copy-feedback-duration-ms.js",
-          "const panelRoute = /^\\/v1\\/(?:capabilities|estop|hooks\\/write-scan|status)$/"
+          "const panelRoute = /^\\/v1\\/(?:capabilities|estop|fleet\\/threads|hooks\\/write-scan|status)$/"
         ],
         [
           "rust/crates/fw-mcp/src/tools/team_gate.rs",
