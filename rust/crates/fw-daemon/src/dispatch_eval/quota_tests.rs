@@ -28,6 +28,38 @@ fn pre_reset_burn_cannot_start_by_stepping_the_clock_into_the_window() {
 }
 
 #[test]
+fn pre_reset_burn_rejects_rollback_past_a_check_or_snapshot_without_age_min() {
+    let at = now();
+    let t = at.timestamp();
+    let mut status = healthy_meters(10., 80., 10.);
+    status["provider_pre_reset_burn_windows"] = json!({"codex": 30});
+    let meter = &mut status["meters"]["codex"];
+    meter["as_of"] = json!(t - 120);
+    meter["five_hour"]["resets_at_epoch"] = json!(t + 600);
+    meter["weekly"]["resets_at_epoch"] = json!(t + 86_400);
+    assert!(meter.get("age_min").is_none());
+    let burn = |s: &Value, when| {
+        let report = pre_reset_burn_status(s, &json!({}), when);
+        let active = &report["providers"]["codex"]["pre_reset_burn_active"];
+        let pace = usage::provider_pace(s, &json!({}), None, "codex", when);
+        assert_eq!(active, &json!(pace.reset_burn));
+        active.clone()
+    };
+    let rolled_back = at - chrono::Duration::seconds(1);
+    assert_eq!(burn(&status, rolled_back), true);
+    for field in ["checked_at", "snapshot_at", "updated_at"] {
+        let mut stamped = status.clone();
+        if field == "checked_at" {
+            stamped["meters"]["codex"][field] = json!(t);
+        } else {
+            stamped[field] = json!(at.to_rfc3339());
+        }
+        assert_eq!(burn(&stamped, at), true, "{field}");
+        assert_eq!(burn(&stamped, rolled_back), Value::Null, "{field}");
+    }
+}
+
+#[test]
 fn pre_reset_burn_rejects_contradictory_age_and_impossible_companion_window() {
     let at = now();
     let t = at.timestamp();

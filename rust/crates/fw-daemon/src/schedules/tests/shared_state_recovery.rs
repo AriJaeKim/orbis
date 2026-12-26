@@ -249,15 +249,21 @@ fn failed_marker_cleanup_preserves_deleted_claim_and_persisted_retry() {
 
 #[test]
 fn expired_busy_run_survives_store_failure_without_redispatch() {
-    check_busy_expiry_retry(false);
+    check_busy_expiry_retry(false, false);
 }
 
 #[test]
 fn expired_busy_run_survives_claim_probe_failure_without_redispatch() {
-    check_busy_expiry_retry(true);
+    check_busy_expiry_retry(true, false);
 }
 
-fn check_busy_expiry_retry(probe_failure: bool) {
+#[test]
+fn recovered_boot_clock_cannot_revive_an_unsettled_expired_admission() {
+    check_busy_expiry_retry(false, true);
+    check_busy_expiry_retry(true, true);
+}
+
+fn check_busy_expiry_retry(probe_failure: bool, clock_failure: bool) {
     let dir = temp_test_dir("fw-expiry-write-failure");
     fs::create_dir_all(&dir).unwrap();
     let now = OUTCOME_TEST_START_MS;
@@ -271,7 +277,11 @@ fn check_busy_expiry_retry(probe_failure: bool) {
     assert_eq!(prod.tick(now).deferred_busy, 1);
     let id = &run.run_history[0].occurrence_id;
     let since = prod.lock_retries().busy_since[id];
-    clock.advance(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64);
+    if clock_failure {
+        clock.reboot();
+    } else {
+        clock.advance(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64);
+    }
     dispatcher.busy.store(false, Ordering::SeqCst);
     let marker = dir.join("schedule-outputs").join(&row.id).join("1.started");
     if probe_failure {
@@ -280,13 +290,16 @@ fn check_busy_expiry_retry(probe_failure: bool) {
         prod.store().fail_persist_remaining.store(1, Ordering::SeqCst);
     }
     assert!(prod.tick(now).store_error.is_some());
-    assert_eq!(prod.lock_retries().busy_since[id], since);
+    // Re-enter the original ten-minute window after settlement failed.
+    clock.reboot();
+    clock.advance(since + 1);
     if probe_failure {
         fs::remove_dir(&marker).unwrap();
     }
     assert_eq!(prod.lock_retries().waiting.len(), 1);
     assert_eq!(prod.tick(now + 1).failed, 1);
     assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);
+    assert!(prod.lock_retries().busy_since.is_empty());
     let settled = prod.store().get(&row.id).unwrap().unwrap();
     assert_eq!(settled.run_history[0].status, OccurrenceStatus::Failed);
     assert_eq!(settled.last_outcome.as_deref(), Some("error: timed out waiting for console admission"));

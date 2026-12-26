@@ -812,12 +812,24 @@ fn pre_reset_burn_active_with_toggles(
     {
         return Some(false);
     }
-    if status["stale"] == true || !status["error"].is_null() {
+    // Only the missing Claude usage message is provider-specific. A failed
+    // poll can leave cached meters from every provider in the snapshot.
+    let claude_only_error = provider != ProviderKind::Claude
+        && status["error"] == crate::poll::NO_CLAUDE_USAGE;
+    if status["stale"] == true || (!status["error"].is_null() && !claude_only_error) {
         return None;
     }
     let meter = cloud_meter(status, provider)?;
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    // These timestamps can disprove freshness after a rollback, but cannot
+    // replace the provider observation or extend its lifetime.
+    for stamp in [&meter["checked_at"], &status["snapshot_at"], &status["updated_at"]] {
+        if !stamp.is_null() && parse_timestamp_s(stamp)? > now_s {
+            return None;
+        }
+    }
     let observed_s = parse_timestamp_s(&meter["as_of"])?;
-    let age_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND - observed_s;
+    let age_s = now_s - observed_s;
     // age_min is rounded to tenths at snapshot time. A younger wall age than
     // the snapshot already reported is evidence of a backward clock step.
     if let Some(raw) = meter.get("age_min").filter(|v| !v.is_null()) {

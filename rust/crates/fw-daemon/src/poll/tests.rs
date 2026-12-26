@@ -68,6 +68,35 @@ fn gemini_only_snapshot_uses_observation_time_without_claude_error() {
 }
 
 #[test]
+fn missing_claude_usage_keeps_fresh_codex_pre_reset_burn_available() {
+    let skill = temp_root("fw-poll-codex-burn");
+    let dir = skill.join("daemon");
+    fs::create_dir(&dir).unwrap();
+    fs::write(skill.join("config.json"), r#"{"meters":[],"limits_only":true}"#).unwrap();
+    let mut poll = Poll::new(&dir, Duration::from_secs(30));
+    poll.config.meters = vec!["claude".into(), "codex".into()];
+    let at = epoch_now().floor() - 5.0;
+    let reply = Ok(json!({"rateLimits": {
+        "primary": {"windowDurationMins": 300, "usedPercent": 75.0, "resetsAt": at + 900.0},
+        "secondary": {"windowDurationMins": 10080, "usedPercent": 40.0, "resetsAt": at + 86_400.0}
+    }}));
+    poll.meter_view.record("codex", at, meters::codex_meter(&reply, &poll.config.zone, at));
+    let mut snapshot = poll.snapshot();
+    assert_eq!(snapshot["error"], NO_CLAUDE_USAGE);
+    snapshot["provider_pre_reset_burn_windows"] = json!({"codex": 30});
+    let now = chrono::Utc::now();
+    let burn = |s: &Value| crate::dispatch_eval::pre_reset_burn_status(s, &json!({}), now);
+    let report = burn(&snapshot);
+    assert!(report["providers"]["claude"]["pre_reset_burn_active"].is_null());
+    assert_eq!(report["providers"]["codex"]["pre_reset_burn_active"], true);
+    let pace = crate::dispatch_eval::usage::provider_pace(&snapshot, &json!({}), None, "codex", now);
+    assert_eq!(pace.reset_burn, Some(true));
+    snapshot["error"] = json!("invalid poll snapshot");
+    assert!(burn(&snapshot)["providers"]["codex"]["pre_reset_burn_active"].is_null());
+    fs::remove_dir_all(skill).unwrap();
+}
+
+#[test]
 fn ledger_load_ignores_a_supplied_scanner_only_in_limits_mode() {
     let skill = temp_root("fw-poll-ledger-limits");
     let project = skill.join("projects/p1");

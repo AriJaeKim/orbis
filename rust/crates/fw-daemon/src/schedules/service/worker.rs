@@ -118,12 +118,15 @@ impl ScheduleAccess {
 
 /// Admission waits use time since boot, including time spent asleep.
 /// Cadence and quota recovery still use calendar time.
-fn admission_timed_out(since: u64, now: u64) -> bool {
-    // A failed or reversed boot reading cannot prove time remains.
-    since == 0
-        || now
-            .checked_sub(since)
-            .is_none_or(|elapsed| u128::from(elapsed) >= SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis())
+fn expire_admission(since: &mut u64, now: u64) -> bool {
+    // Once expired, only settlement can remove the occurrence. A recovered
+    // clock must not revive it after a failed store write or claim probe.
+    if now.checked_sub(*since).is_none_or(|elapsed| {
+        u128::from(elapsed) >= SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis()
+    }) {
+        *since = 0;
+    }
+    *since == 0
 }
 
 impl RetryState {
@@ -135,19 +138,25 @@ impl RetryState {
         SystemBootClock.boot_ms()
     }
 
-    pub(in crate::schedules) fn admission_expired(&self, id: &str) -> bool {
-        self.busy_since
-            .get(id)
-            .is_some_and(|&since| admission_timed_out(since, self.boot_ms()))
+    pub(in crate::schedules) fn admission_expired(&mut self, id: &str) -> bool {
+        self.admission_expired_at(id, self.boot_ms())
     }
 
-    pub(super) fn expired_admissions(&self) -> BTreeSet<String> {
-        let now = self.boot_ms();
+    pub(super) fn admission_expired_at(&mut self, id: &str, now: u64) -> bool {
         self.busy_since
-            .iter()
-            .filter(|(_, since)| admission_timed_out(**since, now))
-            .map(|(id, _)| id.clone())
-            .collect()
+            .get_mut(id)
+            .is_some_and(|since| expire_admission(since, now))
+    }
+
+    pub(super) fn expired_admissions(&mut self) -> BTreeSet<String> {
+        let now = self.boot_ms();
+        let mut expired = BTreeSet::new();
+        for (id, since) in &mut self.busy_since {
+            if expire_admission(since, now) {
+                expired.insert(id.clone());
+            }
+        }
+        expired
     }
 }
 

@@ -44,7 +44,8 @@ pub struct ScheduleService {
 pub(super) struct RetryState {
     pub(super) waiting: Vec<RetryEntry>,
     pub(super) running: BTreeSet<String>,
-    /// Boot milliseconds at first refusal, preserved across repeated attempts.
+    /// Boot milliseconds at first refusal. Zero marks an expired admission
+    /// awaiting settlement and is never a valid boot-clock reading.
     pub(super) busy_since: BTreeMap<String, u64>,
     #[cfg(test)]
     pub(super) test_clock: Option<Arc<fw_core::boot_clock::FakeBootClock>>,
@@ -199,17 +200,17 @@ impl ScheduleService {
             }
         }
         drop(pending);
-        let boot_ms = state.boot_ms();
-        if !state.waiting.iter().any(|e| e.wait_ms(now_ms, boot_ms) == 0) {
+        if state.waiting.is_empty() {
             return runs;
         }
+        let boot_ms = state.boot_ms();
         let mut catalog_slots = MAX_BUILTIN_LOOPS_PER_TICK;
         let config = OnceCell::new();
         state.waiting.sort_by_key(|entry| entry.ready_at_ms);
         for mut entry in std::mem::take(&mut state.waiting) {
             // A failed timeout commit leaves the expired run queued for settlement only.
-            if entry.wait_ms(now_ms, boot_ms) > 0
-                || state.admission_expired(&entry.run.occurrence_id)
+            if state.admission_expired_at(&entry.run.occurrence_id, boot_ms)
+                || entry.wait_ms(now_ms, boot_ms) > 0
             {
                 state.waiting.push(entry);
                 continue;
