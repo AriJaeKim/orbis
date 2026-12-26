@@ -330,9 +330,13 @@ impl HarnessPromptExecutor {
             })
     }
 
-    pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
+    pub(crate) fn delegate_endpoint(
+        &self,
+        provider: &str,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Option<(Self, String)> {
         self.loopback_endpoints.iter()
-            .filter(|ep| ep.provider == provider)
+            .filter(|ep| ep.provider == provider && allowed(&ep.model))
             .find_map(|ep| self.pin_delegate_endpoint(ep))
     }
 

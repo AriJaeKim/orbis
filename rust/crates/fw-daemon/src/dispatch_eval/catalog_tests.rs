@@ -6,6 +6,46 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 #[test]
+fn provider_ids_preserve_offered_spelling_and_reject_ambiguous_pins() {
+    let mut providers = json!({
+        "codex":{"models":["Vendor/Model@v2", "vendor/gemini-4-blocked:latest", "bad id", "../bad"]},
+        "claude":{"models":["shared-id"]},
+        "antigravity":{"models":["SHARED-ID","claude-sonnet-5-5"]},
+    });
+    let mut rule = default_rules().remove(1);
+    rule.model = "Shared-Id".into();
+    assert_eq!(rule.pin(&providers), None);
+    let choices = json!(model_choices(&providers));
+    assert_eq!(choices["standard"], json!(["auto", "Vendor/Model@v2"]));
+    providers["claude"]["enabled"] = json!(false);
+    assert_eq!(
+        rule.pin(&providers),
+        Some((ProviderKind::Antigravity, "SHARED-ID"))
+    );
+    rule.model = "vendor/model@V2".into();
+    let decision = evaluate_for_tier(
+        &req(TaskKind::Implementation, RiskLevel::Medium),
+        &healthy_meters(5., 60., 10.),
+        &providers,
+        None,
+        now(),
+        TierSelection {
+            rule: Some(&rule),
+            ..Default::default()
+        },
+        |_| true,
+    );
+    assert_eq!(decision.provider, Some(ProviderKind::Codex));
+    assert_eq!(decision.model.as_deref(), Some("Vendor/Model@v2"));
+    assert!(!catalog_allows(
+        &providers,
+        ProviderKind::Codex,
+        "vendor/gemini-4-blocked:latest",
+        None
+    ));
+}
+
+#[test]
 fn every_catalog_entry_is_selectable_and_every_tier_choice_round_trips() {
     let mut ids = BTreeSet::new();
     let mut status = healthy_meters(50., 50., 50.);

@@ -236,10 +236,20 @@ pub(super) fn task_target<'a>(route: &'a TaskRoute, provider: &str) -> Option<(&
 }
 
 /// The thread's saved effort, unless the selected model does not support it.
-pub(super) fn supported_thread_effort(saved: Option<&str>, model: Option<&str>) -> Option<String> {
+pub(super) fn supported_thread_effort(
+    saved: Option<&str>,
+    model: Option<&str>,
+    provider: &str,
+    providers: &Value,
+) -> Option<String> {
     let carbon = model.is_some_and(fw_core::direct_cli_runner::is_carbon);
     saved
         .filter(|level| {
+            if let (Some(model), Some(kind)) = (model, schedule_runner::admission::cloud_kind(provider))
+                && !crate::dispatch_eval::catalog_allows(providers, kind, model, Some(level))
+            {
+                return false;
+            }
             if carbon {
                 fw_core::direct_cli_runner::CARBON_EFFORTS.contains(level)
             } else {
@@ -467,7 +477,7 @@ pub(super) fn select_provider(
 
     // A saved level is a preference, so a model that lacks it uses its own default.
     let effort = effort
-        .or_else(|| supported_thread_effort(thread_effort, resolved_model.as_deref()))
+        .or_else(|| supported_thread_effort(thread_effort, resolved_model.as_deref(), &provider, snap.providers))
         .or_else(|| task_effort.map(|level| level.as_str().to_owned()))
         .or_else(|| configured_route.as_ref().map(|route| route.effort.as_str().to_owned()));
     // Auto routing may select Helium after the initial request validation.

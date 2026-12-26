@@ -114,9 +114,9 @@ fn thread_effort_support_follows_each_models_own_levels() {
         ("high", None, true),
     ] {
         let expected = kept.then(|| level.to_owned());
-        assert_eq!(supported_thread_effort(Some(level), model), expected, "{level} on {model:?}");
+        assert_eq!(supported_thread_effort(Some(level), model, "auto", &Value::Null), expected, "{level} on {model:?}");
     }
-    assert_eq!(supported_thread_effort(None, Some("gpt-6.3-astra")), None);
+    assert_eq!(supported_thread_effort(None, Some("gpt-6.3-astra"), "codex", &Value::Null), None);
 }
 
 /// A task rule moves the prompt to another model, so the level is checked against that model.

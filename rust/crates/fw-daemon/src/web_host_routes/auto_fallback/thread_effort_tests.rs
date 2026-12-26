@@ -15,8 +15,9 @@ fn light_retry_never_reclassifies_an_exhausted_rule_as_standard() {
         let mut ctx = context(true);
         ctx.providers["claude"]["enabled"] = json!(true);
         ctx.providers["codex"]["models"] = json!([
-            "gpt-6.2-sol", {"id":"gpt-6-luna", "enabled":has_luna}
+            "gpt-6.2-sol", {"id":"gpt-6-luna", "enabled":has_luna, "supported_effort_levels":["low"]}
         ]);
+        ctx.thread_effort = Some("high".into());
         ctx.status["model_burn_modes"] = json!({"gpt-6.2-sol":true});
         ctx.task_rule = Some(crate::auto_task_routing::default_rules().remove(LIGHT));
         let mut req = request();

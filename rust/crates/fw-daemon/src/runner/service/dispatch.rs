@@ -226,7 +226,7 @@ impl SessionService {
             None
         } else {
             let (executor, model) = pinned.or_else(|| {
-                self.loopback_executor.as_ref()?.delegate_endpoint(&input.provider)
+                self.loopback_executor.as_ref()?.delegate_endpoint(&input.provider, |_| true)
             }).ok_or(ServiceError::Unavailable(unavailable))?;
             if input.model == "auto" {
                 input.model = model;

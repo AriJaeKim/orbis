@@ -67,6 +67,7 @@ fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
             Some(&store),
             &plan,
             None,
+            &Value::Null,
             None,
             &mut || {},
             |_, _| true,
@@ -95,10 +96,12 @@ fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
 
 #[test]
 fn classified_retry_keeps_a_thread_level_the_alternative_supports() {
-    for (thread, model, expected) in [
-        (Some("ultra"), "gpt-6.3-astra", "ultra"),
-        (Some("ultra"), "gpt-6-luna", "medium"),
-        (None, "gpt-6.3-astra", "medium"),
+    let restricted = json!({"codex":{"models":[{"id":"gpt-6.3-astra","supported_effort_levels":["medium"]}]}});
+    for (thread, model, providers, expected) in [
+        (Some("ultra"), "gpt-6.3-astra", &Value::Null, "ultra"),
+        (Some("ultra"), "gpt-6.3-astra", &restricted, "medium"),
+        (Some("ultra"), "gpt-6-luna", &Value::Null, "medium"),
+        (None, "gpt-6.3-astra", &Value::Null, "medium"),
     ] {
         let plan = ComputeAttempts {
             local: None,
@@ -122,7 +125,7 @@ fn classified_retry_keeps_a_thread_level_the_alternative_supports() {
             agy_mode: Default::default(),
         };
         let (result, _) = dispatch_classified(
-            &FailedFirst(true), &mut req, Some(&store), &plan, thread, None, &mut || {}, |_, _| true,
+            &FailedFirst(true), &mut req, Some(&store), &plan, thread, providers, None, &mut || {}, |_, _| true,
         );
         assert!(result.is_ok());
         assert_eq!(req.effort.as_deref(), Some(expected), "{thread:?} on {model}");

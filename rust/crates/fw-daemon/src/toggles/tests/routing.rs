@@ -6,7 +6,7 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     let store = ToggleStore::new(&root);
     let (status, mut providers) = snap_values();
     providers["codex"] = json!({"models":["gpt-6-luna", "next-standard", "gpt-6.2-sol", "shared-id"]});
-    providers["claude"] = json!({"models":["shared-id", "claude-sonnet-5-5"]});
+    providers["claude"] = json!({"models":["Shared-ID", "claude-sonnet-5-5", "Vendor/Model@v2"]});
     let snap = Snapshot {
         status: &status,
         providers: &providers,
@@ -39,7 +39,9 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     });
     fs::write(store.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
     let initial = parsed_body(&route("GET", TOGGLES_PATH, None));
-    assert!(!initial["auto_routing_models"]["standard"].as_array().unwrap().contains(&json!("shared-id")));
+    let choices = initial["auto_routing_models"]["standard"].as_array().unwrap();
+    assert!(choices.iter().all(|id| !id.as_str().unwrap().eq_ignore_ascii_case("shared-id")));
+    assert!(choices.contains(&json!("Vendor/Model@v2")));
     let key = "prefer_local_colab_mesh_delegates";
     assert_eq!(initial["toggles"][key], false);
     for (method, enabled) in [("POST", true), ("PATCH", false)] {
@@ -129,6 +131,10 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     let saved = store.load().unwrap().auto_routing_rules;
     assert_eq!(saved.len(), 3);
     assert_eq!(saved[1].model, "next-standard");
+    rules[1]["model"] = json!("vendor/model@V2");
+    assert_eq!(route("PATCH", TOGGLES_PATH, Some(json!({"auto_routing_rules": rules}))).status, 200);
+    let saved = store.load().unwrap().auto_routing_rules;
+    assert_eq!(saved[1].pin(&providers), Some((crate::dispatch_eval::ProviderKind::Claude, "Vendor/Model@v2")));
     let _ = fs::remove_dir_all(root);
 }
 

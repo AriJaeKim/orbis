@@ -67,12 +67,12 @@ impl TaskTier {
 
     // Rules persist a model ID without a provider. Only advertise IDs that can
     // resolve to a single provider, even when discovery repeats a row.
-    fn pins(self, providers: &Value) -> BTreeMap<&str, Option<ProviderKind>> {
+    fn pins(self, providers: &Value) -> BTreeMap<String, Option<(ProviderKind, &str)>> {
         let mut pins = BTreeMap::new();
         for (provider, id) in self.models(providers) {
-            let owner = pins.entry(id).or_insert(Some(provider));
-            if *owner != Some(provider) {
-                *owner = None;
+            let owner = pins.entry(id.to_ascii_lowercase()).or_insert(Some((provider, id)));
+            if let Some((previous, spelling)) = *owner {
+                *owner = (previous == provider).then_some((provider, spelling.min(id)));
             }
         }
         pins
@@ -90,7 +90,7 @@ pub(crate) fn model_choices(providers: &Value) -> impl Serialize + '_ {
     ]
         .map(|tier| {
             let models: Vec<_> = std::iter::once(AUTO_MODEL)
-                .chain(tier.pins(providers).into_iter().filter_map(|(id, owner)| owner.map(|_| id)))
+                .chain(tier.pins(providers).into_values().flatten().map(|(_, id)| id))
                 .collect();
             (tier, models)
         })
@@ -206,12 +206,11 @@ impl AutoRoutingRule {
         self.pin(providers).map(|(provider, _)| provider)
     }
 
-    pub(crate) fn pin(&self, providers: &Value) -> Option<(ProviderKind, &str)> {
+    pub(crate) fn pin<'a>(&self, providers: &'a Value) -> Option<(ProviderKind, &'a str)> {
         if !self.is_pinned() {
             return None;
         }
-        let provider = self.tier.pins(providers).get(self.model.as_str()).copied().flatten()?;
-        Some((provider, self.model.as_str()))
+        self.tier.pins(providers).remove(&self.model.to_ascii_lowercase()).flatten()
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -246,8 +245,7 @@ impl AutoRoutingRule {
         let builtin = self.pinned_provider(&Value::Null);
         if self.is_pinned() && builtin.is_none()
             && (crate::ports::models::CATALOG.iter().any(|m| m.id.eq_ignore_ascii_case(&self.model))
-                || !crate::model_registry::valid_id(&self.model)
-                || crate::model_catalog_routes::is_denied_model(&self.model))
+                || !crate::dispatch_eval::valid_catalog_id(&self.model))
         {
             return Err("invalid_auto_routing_model_for_tier");
         }

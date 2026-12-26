@@ -466,11 +466,16 @@ pub(crate) fn dispatch_auto(
                         );
                     }
                     let agy = matches!(next_provider.as_str(), "gemini" | "antigravity" | "agy");
+                    let model = next_model.as_deref().or(agy.then_some(AGY_DEFAULT_MODEL));
                     let next_effort = supported_thread_effort(
                         ctx.thread_effort.as_deref(),
-                        next_model.as_deref().or(agy.then_some(AGY_DEFAULT_MODEL)),
+                        model,
+                        &next_provider,
+                        &remaining_providers,
                     )
-                    .or(next_effort);
+                    .or_else(|| supported_thread_effort(
+                        next_effort.as_deref(), model, &next_provider, &remaining_providers,
+                    ));
                     let effort = match next_provider.as_str() {
                         _ if next_model.as_deref()==Some("gemini-pro-orchestrator-neon") => None,
                         _ if agy => fw_core::direct_cli_runner::agy_effort(

@@ -1,4 +1,40 @@
 #[test]
+fn schedule_delegate_and_console_provider_only_use_the_live_catalog() {
+    let (dir, svc, stub) = session_harness();
+    let svc = Arc::new(svc);
+    stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately { summary: "done".into() });
+    let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
+        .with_live_services(delegate_guards::healthy())
+        .with_auto_policy(AutoPolicyStore::new(&dir));
+    let exec = Arc::new(RouteReply);
+    let dispatcher = schedule_fixture(exec.clone()).with_cloud_fallback_snapshot(Arc::new(|| {
+        let (status, _) = delegate_snapshot()?;
+        Some((status, json!({"codex":{"models":["next-standard"]}})))
+    }));
+    server.attach_schedule_routes(
+        &dispatcher.routes, svc.clone(), Some(WebHostConfig::default().with_prompt_executor(exec)),
+    );
+    let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+    let service = access.service().unwrap();
+    for mode in ["delegate", "console"] {
+        let mut input: Value = serde_json::from_slice(&hourly_schedule(mode)).unwrap();
+        input["execution_mode"] = json!(mode);
+        input["use_schedule_provider"] = json!(mode == "console");
+        input["provider"] = json!("codex");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        service.request_run(id, 1).unwrap();
+        assert_eq!(service.drain_pending(1).succeeded, 1, "{mode}: {:?}", service.store().get(id).unwrap().unwrap().last_outcome);
+        if mode == "delegate" {
+            assert_eq!(stub.recorded_runs().last().unwrap().model, "next-standard");
+        } else {
+            let thread = svc.get_thread(&crate::threads::scheduled_work_thread_id(id)).unwrap();
+            assert_eq!(thread.messages[1].content, "codex/next-standard");
+        }
+    }
+}
+
+#[test]
 fn console_cli_exit_survives_schedule_store_reload_without_raw_output() {
     struct Failed;
     impl PromptExecutor for Failed {

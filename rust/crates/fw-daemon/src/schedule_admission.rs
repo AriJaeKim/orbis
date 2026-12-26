@@ -240,7 +240,7 @@ pub(crate) fn admit_pin(
     is_orchestrator: bool,
     live: Option<MemorySnapshot>,
     now: DateTime<Utc>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let pacing_status = overlay_pacing_status(snap.status, toggle_state, toggle_unavailable);
     let status = pacing_status.as_ref().unwrap_or(snap.status);
     let memory = safe_memory(status, snap.providers, live)?;
@@ -267,11 +267,16 @@ pub(crate) fn admit_pin(
     ) {
         return Err("scheduled_thread_provider_unavailable".into());
     }
-    if let Some(kind) = cloud_kind(name) {
+    let kind = cloud_kind(name);
+    let mut model = model.filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("auto")).map(str::to_owned);
+    if let Some(kind) = kind {
+        if model.is_none() {
+            model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, effort, false)?;
+        }
         check_cloud_pin(
             &Snapshot { status, providers: snap.providers },
             kind,
-            model,
+            model.as_deref(),
             effort,
             policy,
             context,
@@ -283,11 +288,14 @@ pub(crate) fn admit_pin(
             return Err("blind_review_provider_unverified".into());
         }
         let id = crate::threads::project_assignment::canonical(name)?;
-        if let Some(kind) = ProviderKind::ALL.into_iter().find(|k| k.as_str() == id)
-            && let Some(model) = model.filter(|m| !matches!(*m, "" | "auto"))
-            && !dispatch_eval::catalog_allows(snap.providers, kind, model, None)
-        {
-            return Err("scheduled_model_unavailable".into());
+        if let Some(kind) = ProviderKind::ALL.into_iter().find(|k| k.as_str() == id) {
+            if let Some(pin) = model.as_deref() {
+                if !dispatch_eval::catalog_allows(snap.providers, kind, pin, None) {
+                    return Err("scheduled_model_unavailable".into());
+                }
+            } else {
+                model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, None, false)?;
+            }
         }
         if !matches!(id.as_str(), "qwen4" | "bonsai" | "colab")
             && snap.providers[name]["available"] != true
@@ -300,7 +308,7 @@ pub(crate) fn admit_pin(
             return Err("local_memory_unavailable".into());
         }
     }
-    Ok(())
+    Ok(model)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,7 +321,7 @@ pub(in crate::web_host_routes) fn auto_cli(
     is_orchestrator: bool,
     now: DateTime<Utc>,
     policy: &AutoRoutePolicy,
-) -> Option<(String, Option<String>)> {
+) -> Option<dispatch_eval::FallbackRoute> {
     if toggle_unavailable && !is_orchestrator {
         return None;
     }
@@ -346,5 +354,9 @@ pub(in crate::web_host_routes) fn auto_cli(
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {
         return None;
     }
-    Some((decision.provider?.as_str().into(), decision.model))
+    Some(dispatch_eval::FallbackRoute {
+        provider: decision.provider?,
+        model: decision.model?,
+        effort: decision.effort?,
+    })
 }

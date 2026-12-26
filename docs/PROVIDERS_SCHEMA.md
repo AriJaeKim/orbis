@@ -38,9 +38,11 @@ Each entry under `"providers": { "<id>": { ... } }` also accepts an optional `"s
 
 The daemon checks each configured model against task tier, capability, ML isolation, burn mode, remaining quota and supported effort. Equal candidates sort by model ID, then provider ID. The provider's best eligible model represents it in the fallback list. The settings menu lists models by tier and includes compatible saved pins.
 
-Built-in models retain their tier when configured by ID. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. If multiple providers offer the same ID in one tier, automatic selection can still use it. Settings omit that ID from the tier's pin menu because saved rules identify the model alone.
+Built-in models retain their tier and provider for automatic selection. An explicit provider and model pin can also use a model from another family when the provider offers it. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. IDs such as `vendor/model@v2` are valid. The pin menu compares IDs case-insensitively and preserves the provider's spelling. It omits IDs shared by multiple providers in a tier because a saved rule identifies only the model.
 
-Retries keep the resolved task tier. If no eligible model remains in that tier, the task stops. Burn mode cannot promote a Light task to Sol, bypass a quota hold or override ML isolation. A saved Complex Sol pin remains valid when the provider offers Sol. Configured model lists also constrain local text delegates and scheduled pins. A scheduled Astra trigger requires Astra at the requested effort, including Low for a pre-stall retry.
+Retries keep the resolved task tier. If no eligible model remains in that tier, the task stops. Burn mode cannot promote a Light task to Sol, bypass a quota hold or override ML isolation. A saved Complex Sol pin remains valid when the provider offers Sol.
+
+When a schedule specifies only a provider with a nonempty list, the daemon resolves an eligible model from that list before launch. If none is eligible, admission fails. Local text delegates check the selected endpoint's model. A scheduled Astra trigger requires Astra at the requested effort, including Low for a pre-stall retry. A retry uses the selected model's admitted effort unless the model also supports the saved thread preference.
 
 ### Fail-Closed Security Rules
 

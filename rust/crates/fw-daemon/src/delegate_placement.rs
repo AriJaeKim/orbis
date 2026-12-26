@@ -399,11 +399,11 @@ fn place_admitted_delegate(
         crate::provider_ingest::validate_model_id(model).map_err(|_| error(400, "invalid_model"))?;
         (record.id.clone(), model.clone(), None)
     } else if let Some(provider) = loopback {
-        if let Some(exec) = balance.schedule_loopback {
-            pinned = Some((exec, input.model.clone().ok_or_else(|| error(400, "invalid_request"))?));
-            local_limit = Some(crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
-        }
-        (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
+        local_limit = balance.schedule_loopback.as_ref().map(|_| crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
+        let (exec, model) =
+            dispatch_evaluate::explicit_loopback(svc, snap, provider, input.model.as_deref(), balance.schedule_loopback)?;
+        pinned = Some((exec, model.clone()));
+        (provider.to_owned(), model, None)
     } else if let Some(mut route_policy) = routing.filter(|_| input.provider == "auto") {
         route_policy.claude_ml_context_isolation = ml_isolation;
         prefer = toggle_state.prefer_local_colab_mesh_delegates;

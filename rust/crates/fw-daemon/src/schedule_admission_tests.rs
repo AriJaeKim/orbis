@@ -522,7 +522,7 @@ mod schedule_admission_tests {
             &AutoRoutePolicy::default(),
         );
         assert_ne!(
-            without_window.as_ref().map(|(p, _)| p.as_str()),
+            without_window.as_ref().map(|route| route.provider.as_str()),
             Some("codex"),
             "without pre-reset burn window, healthier peer should outrank 80% codex"
         );
@@ -547,7 +547,7 @@ mod schedule_admission_tests {
             &AutoRoutePolicy::default(),
         );
         assert_eq!(
-            with_window.as_ref().map(|(p, _)| p.as_str()),
+            with_window.as_ref().map(|route| route.provider.as_str()),
             Some("codex"),
             "pre-reset burn window toggle must prioritize codex identically to /v1/prompt"
         );

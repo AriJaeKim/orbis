@@ -31,7 +31,7 @@ mod ml_isolation_tests;
 mod quota_tests;
 mod request;
 pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier};
-pub(crate) use models::{catalog_allows, model_for, select_tier, tier_models};
+pub(crate) use models::{catalog_allows, schedule_default, select_tier, tier_models, valid_catalog_id};
 use models::{RankedChoice, Selector};
 
 use crate::{

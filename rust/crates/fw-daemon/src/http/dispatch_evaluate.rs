@@ -128,6 +128,33 @@ impl DispatchPlan {
     }
 }
 
+pub(super) fn explicit_loopback(
+    svc: &SessionService,
+    snap: &Snapshot<'_>,
+    provider: &str,
+    requested: Option<&str>,
+    scheduled: Option<crate::web_host_routes::HarnessPromptExecutor>,
+) -> Result<(crate::web_host_routes::HarnessPromptExecutor, String), Response> {
+    let (kind, unavailable) = match provider {
+        "qwen4" => (Some(ProviderKind::Qwen4), "qwen4_unavailable"),
+        "bonsai" => (Some(ProviderKind::Bonsai), "bonsai_unavailable"),
+        _ => (None, "colab_unavailable"),
+    };
+    let requested = requested.filter(|id| !id.eq_ignore_ascii_case("auto"));
+    let allowed = |model: &str| kind.is_none_or(|kind| {
+        crate::dispatch_eval::catalog_allows(snap.providers, kind, requested.unwrap_or(model), None)
+    });
+    if let Some(exec) = scheduled {
+        let id = requested.ok_or_else(|| error(400, "invalid_request"))?;
+        return allowed(id).then(|| (exec, id.to_owned())).ok_or_else(|| error(503, unavailable));
+    }
+    // Bind the checked endpoint so execution cannot select a different default.
+    let (exec, model) = svc.loopback_executor.as_ref()
+        .and_then(|exec| exec.delegate_endpoint(provider, allowed))
+        .ok_or_else(|| error(503, unavailable))?;
+    Ok((exec, requested.map_or(model, str::to_owned)))
+}
+
 /// A meter alone is insufficient. Both paths must be able to pin a healthy endpoint.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn preferred_loopback(
@@ -156,7 +183,7 @@ pub(super) fn preferred_loopback(
         .as_ref()?
         .preferred_text_delegate(policy, |name, model| {
             if rule.is_pinned()
-                && (pin.is_none_or(|p| p.as_str() != name) || rule.model != model)
+                && (pin.is_none_or(|p| p.as_str() != name) || !rule.model.eq_ignore_ascii_case(model))
             {
                 return false;
             }

@@ -36,16 +36,31 @@ struct Candidate<'a> {
     efforts: Option<&'a [Value]>,
 }
 
-fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
+pub(crate) fn valid_catalog_id(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && crate::threads::validate_model(id).is_ok()
+        && crate::provider_ingest::validate_model_id(id).is_ok()
+        && !id.eq_ignore_ascii_case("auto")
+        && !id.eq_ignore_ascii_case("unknown")
+}
+
+// Validate the provider's actual offer separately from automatic tier ownership.
+// An explicit transport can expose another family's model without making it
+// eligible for automatic selection on that transport.
+fn offered(row: &Value) -> Option<(&str, Option<&[Value]>)> {
     let id = row.as_str().or_else(|| row["id"].as_str())?;
-    if row.get("enabled").is_some_and(|v| v != true)
-        || !crate::model_registry::valid_id(id)
-        || crate::model_catalog_routes::is_denied_model(id)
-        || id.eq_ignore_ascii_case("auto")
-        || id.eq_ignore_ascii_case("unknown")
-    {
+    if row.get("enabled").is_some_and(|v| v != true) || !valid_catalog_id(id) {
         return None;
     }
+    let efforts = match row.get("supported_effort_levels") {
+        Some(v) => Some(v.as_array()?.as_slice()).filter(|list| !list.is_empty()),
+        None => None,
+    };
+    Some((id, efforts))
+}
+
+fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
+    let (id, efforts) = offered(row)?;
     let model = if let Some(known) = CATALOG.iter().find(|m| m.id.eq_ignore_ascii_case(id)) {
         // A model ID alone cannot authorize another transport or change a known tier.
         if known.provider != provider {
@@ -72,10 +87,6 @@ fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
             preferred: false,
             legacy_pin: None,
         }
-    };
-    let efforts = match row.get("supported_effort_levels") {
-        Some(v) => Some(v.as_array()?.as_slice()).filter(|list| !list.is_empty()),
-        None => None,
     };
     Some(Candidate { model, efforts })
 }
@@ -113,15 +124,19 @@ pub(crate) fn catalog_allows(
     model: &str,
     effort: Option<&str>,
 ) -> bool {
-    if configured_models(provider, providers).is_none() {
-        return true;
+    if crate::model_catalog_routes::is_denied_model(model) {
+        return false;
     }
-    candidates(provider, providers).any(|c| {
-        c.model.id.eq_ignore_ascii_case(model)
-            && effort.is_none_or(|level| {
-                c.efforts
-                    .is_none_or(|levels| levels.iter().any(|v| v == level))
-            })
+    let Some(rows) = configured_models(provider, providers) else {
+        return true;
+    };
+    rows.as_array().is_some_and(|rows| {
+        rows.iter().filter_map(offered).any(|(id, levels)| {
+            id.eq_ignore_ascii_case(model)
+                && effort.is_none_or(|level| {
+                    levels.is_none_or(|levels| levels.iter().any(|v| v == level))
+                })
+        })
     })
 }
 
@@ -224,7 +239,7 @@ impl<'a> Selector<'a> {
             .filter_map(|candidate| {
                 let model = candidate.model;
                 let id = model.id;
-                if pin.is_some_and(|p| p != id)
+                if pin.is_some_and(|p| !p.eq_ignore_ascii_case(id))
                     || self.ml && !crate::runner::targets::ml_target(name, id)
                     || self
                         .policy
@@ -296,23 +311,43 @@ impl<'a> Selector<'a> {
     }
 }
 
-/// The explicit-provider schedule path has no live snapshot at default resolution.
-pub(crate) fn model_for(
+/// Keep unconfigured CLI defaults unless the caller needs a concrete model
+/// (delegates do). Never let a configured provider choose outside its list.
+pub(crate) fn schedule_default(
     provider: ProviderKind,
-    tier: ModelTier,
-) -> Option<(&'static str, EffortLevel)> {
+    providers: &Value,
+    status: &Value,
+    policy: &crate::auto_router::AutoRoutePolicy,
+    effort: Option<&str>,
+    require_model: bool,
+) -> Result<Option<String>, &'static str> {
+    if !require_model && configured_models(provider, providers).is_none() {
+        return Ok(None);
+    }
+    let tier = if provider.has_weekly_quota() {
+        ModelTier::MidWeight
+    } else {
+        ModelTier::Lightweight
+    };
+    let effort = match effort {
+        Some(level) if level != "auto" => {
+            EffortLevel::parse(level).ok_or("scheduled_model_unavailable")?
+        }
+        _ => tier.default_effort(),
+    };
     Selector {
         task: TaskKind::Implementation,
         tier,
         pin: None,
-        effort: tier.default_effort(),
-        policy: None,
-        ml: false,
-        status: &Value::Null,
-        providers: &Value::Null,
+        effort,
+        policy: Some(policy),
+        ml: policy.claude_ml_context_isolation && policy.ml_isolation(),
+        status,
+        providers,
     }
     .best(provider, None)
-    .map(|c| (c.model, c.effort))
+    .map(|c| Some(c.model.to_owned()))
+    .ok_or("scheduled_model_unavailable")
 }
 
 #[cfg(test)]
