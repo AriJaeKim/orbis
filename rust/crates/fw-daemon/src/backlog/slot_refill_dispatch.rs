@@ -119,15 +119,17 @@ impl Ledger {
         if svc.check_estop().is_err() {
             return Ok(crate::estop::BLOCKED);
         }
-        // Only this ledger can attest that its previous reservation was never submitted.
-        // The next auto_refill_claimed event consumes that proof before any launch.
-        let retained = self.0.query_row(
-            "SELECT event_kind='auto_refill_reserved' FROM backlog_events WHERE item_id=?
+        // A retained vote is usable only by this ledger and only for the original
+        // reservation. Older events lack a stamp and cannot prove ownership.
+        let retained: Option<i64> = self.0.query_row(
+            "SELECT CASE WHEN event_kind='auto_refill_reserved'
+                 THEN coalesce(json_extract(detail_json,'$.refill_stamp'),0) END
+             FROM backlog_events WHERE item_id=?
              AND event_kind IN ('auto_refill_reserved','auto_refill_claimed') ORDER BY event_id DESC LIMIT 1",
-            [id], |r| r.get::<_, bool>(0),
-        ).optional()?.unwrap_or(false);
-        if retained {
-            if !failover.is_some_and(|b| b.holds_reservation("backlog", id, 0)) {
+            [id], |r| r.get(0),
+        ).optional()?.flatten();
+        if let Some(stamp) = retained {
+            if stamp <= 0 || !failover.is_some_and(|b| b.holds_reservation("backlog", id, stamp)) {
                 return Ok(if failover.is_some_and(|b| !b.can_dispatch()) { "lease_fenced" } else { "conflict" });
             }
         } else if let Some(b) = failover && let Err(reason) = b.check_refill(id) {
@@ -279,8 +281,8 @@ impl Ledger {
                 return Err(deny(crate::estop::BLOCKED));
             }
             if let Some(b) = failover {
-                if replicated {
-                    if !b.holds_reservation("backlog", id, 0) {
+                if let Some(stamp) = replicated {
+                    if !b.holds_reservation("backlog", id, stamp) {
                         return Err(deny(if b.can_dispatch() { "conflict" } else { "lease_fenced" }));
                     }
                 } else if phase == Phase::BeforeWrite {
@@ -289,8 +291,12 @@ impl Ledger {
                         return Err(deny(if b.can_dispatch() { "conflict" } else { "lease_fenced" }));
                     }
                 } else {
-                    match b.reserve_launch("backlog", id, 0) {
-                        Ok(reservation) => replicated = reservation == Reservation::Replicated,
+                    // The existing lease wire format accepts nonnegative i64 stamps.
+                    // Zero was shared by all old claims and is never reused as proof.
+                    let stamp = (getrandom::u64().map_err(|_| deny("lease_fenced"))? >> 1).max(1) as i64;
+                    match b.reserve_launch("backlog", id, stamp) {
+                        Ok(Reservation::Replicated) => replicated = Some(stamp),
+                        Ok(Reservation::Standalone) => {}
                         Err(error) => {
                             if error == ReservationError::Unknown {
                                 launch = Launch::Unknown;
@@ -453,8 +459,13 @@ impl Ledger {
                     params![at,path,old_branch,id,stamp],
                 )? == 1;
             }
-            if released && replicated && launch != Launch::Committed {
-                event(tx, id, &at, "auto_refill_reserved")?;
+            if released && launch != Launch::Committed && let Some(proof) = replicated {
+                let detail = serde_json::to_string(&snapshot::item(tx, id)?).map_err(|_| Error::Unavailable)?;
+                tx.execute(
+                    "INSERT INTO backlog_events(item_id,at,event_kind,detail_json)
+                     VALUES(?,?,'auto_refill_reserved',json_set(?,'$.refill_stamp',?))",
+                    params![id,at,detail,proof],
+                )?;
             }
             if uncertain || !at_capacity {
                 event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;

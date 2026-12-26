@@ -203,8 +203,8 @@ pub(super) fn dial_tls(
     while stream.conn.is_handshaking() {
         stream.conn.complete_io(&mut stream.sock)?;
     }
-    // A connected dispatch can spend its entire connect budget replicating the lease.
-    // The reservation has its own time limits. Give the HTTP exchange a fresh deadline.
+    // Replication and durable binding precede the dial. Run the final write
+    // guard on the connected socket, then give HTTP a fresh deadline.
     before_send().ok_or(Failure::Refused)?;
     stream.sock.until = Instant::now() + timeout;
     Ok(stream)

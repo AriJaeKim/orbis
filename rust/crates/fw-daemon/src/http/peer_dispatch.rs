@@ -125,42 +125,48 @@ impl Job {
             if let Some(route) = routing.as_mut() {
                 route.target_node.clone_from(node);
             }
+            // Both durable writes can wait on locks. Finish them before the peer
+            // starts its header deadline, keeping the final safety checks at the write.
+            let Some(claim) = pending.claim.as_ref() else { return journal_error() };
+            if claim.bind_peer(node, endpoint.config.port, routing.clone()).is_err() {
+                return journal_error();
+            }
+            if let Err(response) = balancer.check_remote_claim(&id, Some(node), Utc::now()) {
+                return response;
+            }
             let mut ticket = None;
             let attempt = send(&endpoint, &input, &mut || {
-                let claim = pending.claim.as_ref().ok_or_else(journal_error)?;
-                claim
-                    .bind_peer(node, endpoint.config.port, routing.clone())
-                    .map_err(|_| journal_error())?;
-                balancer.check_remote_claim(&id, Some(node), Utc::now())?;
-                if let Err(refused) = commit() {
-                    claim
-                        .unbind_rejected(node, endpoint.config.port)
-                        .map_err(|_| journal_error())?;
-                    balancer.release_rejected(&id, node)?;
-                    return Err(refused);
-                }
+                balancer.check_dispatch_estop()?;
+                commit()?;
                 ticket = pending.start();
                 balancer.record_dispatch(node);
                 Ok(())
             });
-            let more = peers.peek().is_some() || pending.local.is_some();
-            let response = match attempt {
-                Attempt::BeforeWrite(_) if more => continue,
-                Attempt::RejectedUnavailable(_) if more => {
-                    let Some(claim) = ticket.take() else {
-                        return journal_error();
-                    };
+            let (response, retryable) = match attempt {
+                Attempt::BeforeWrite(r) | Attempt::RejectedUnavailable(r) => (r, true),
+                Attempt::Final(r) => (r, false),
+            };
+            // Release the placement even on the last candidate. Unknown writes
+            // keep both records bound to this peer for lookup, never spillover.
+            let refused = ticket.is_none() || retryable || (400..500).contains(&response.status);
+            if refused {
+                if let Err(response) = balancer.release_rejected(&id, node) {
+                    return response;
+                }
+                let more = retryable && (peers.peek().is_some() || pending.local.is_some());
+                // Refill IDs are unique to one attempt. A confirmed non-launch
+                // can discard its journal ticket too. Keyed callers keep replay.
+                if (more || pending.refill) && let Some(claim) = ticket.take() {
+                    pending.claim = Some(claim);
+                }
+                if more {
+                    let Some(claim) = pending.claim.as_ref() else { return journal_error() };
                     if claim.unbind_rejected(node, endpoint.config.port).is_err() {
                         return journal_error();
                     }
-                    if let Err(response) = balancer.release_rejected(&id, node) {
-                        return response;
-                    }
-                    pending.claim = Some(claim);
                     continue;
                 }
-                Attempt::BeforeWrite(r) | Attempt::RejectedUnavailable(r) | Attempt::Final(r) => r,
-            };
+            }
             if response.status == 401 {
                 balancer.reject_session(&endpoint);
             }
@@ -296,55 +302,119 @@ mod tests {
             }
         }
     }
+
+    fn pinned_refill(ticket: Ticket, port: u16) -> Job {
+        let mut pending = PendingPeer::new(Some(ticket), None);
+        pending.refill = true;
+        Job {
+            endpoint: PeerEndpoint {
+                name: "a.tailnet.example".into(),
+                session: Some(std::sync::Arc::new(BearerToken::new(&"a".repeat(48)).unwrap())),
+                ip: "127.0.0.1".into(),
+                config: crate::workload_balancer::PeerConfig { port },
+            },
+            id: "child".into(),
+            input: serde_json::from_value(json!({
+                "parent_thread_id":"parent", "provider":"codex", "id":"child", "prompt":"Review this"
+            })).unwrap(),
+            pending,
+        }
+    }
+
     #[test]
-    fn a_permanent_commit_runs_only_when_a_connected_peer_is_about_to_get_the_work() {
-        for (case, commits, status) in [("unreachable", 0, 503), ("refused", 1, 503), ("ambiguous", 1, 502)] {
+    fn pinned_refill_releases_final_refusals_but_keeps_uncertain_placements() {
+        for (case, commits, status) in [
+            ("unreachable", 0, 503), ("refused", 1, 503), ("denied", 1, 409),
+            ("delegation_saturated", 1, 503), ("runner_at_capacity", 1, 503), ("ambiguous", 1, 502),
+        ] {
             let root = crate::storage::tests::temp_root(case);
             let balancer = WorkloadBalancer::new(root.clone());
             let begin = || {
                 Ticket::begin_submitted(&root, "delegate/parent", "request", &"body", "child", None).unwrap()
             };
             let Admission::New(ticket) = begin() else { panic!() };
-            let job = Job {
-                endpoint: PeerEndpoint {
-                    name: "a.tailnet.example".into(),
-                    session: None,
-                    ip: "127.0.0.1".into(),
-                    config: crate::workload_balancer::PeerConfig { port: 8444 },
-                },
-                id: "child".into(),
-                input: serde_json::from_value(json!({
-                    "parent_thread_id":"parent", "provider":"codex", "id":"child", "prompt":"Review this"
-                }))
-                .unwrap(),
-                pending: PendingPeer::new(Some(ticket), None),
-            };
             let mut committed = 0;
-            let response = job.run(
+            let response = pinned_refill(ticket, 8444).run(
                 &balancer,
                 &mut || {
                     committed += 1;
                     if case == "refused" { Err(error(503, "lease_fenced")) } else { Ok(()) }
                 },
-                |_, _| unreachable!("a refill never falls back to this computer here"),
-                |_, _, bind| {
+                |_, _| unreachable!("a pinned refill never falls back locally"),
+                |endpoint, _, bind| {
                     if case == "unreachable" {
                         return Attempt::BeforeWrite(error(503, "peer_dispatch_unavailable"));
                     }
-                    match bind() {
-                        Ok(()) => Attempt::Final(error(502, "peer_dispatch_outcome_unknown")),
-                        Err(refused) => Attempt::Final(refused),
+                    if let Err(refused) = bind() {
+                        return Attempt::Final(refused);
                     }
+                    tailnet_dispatch::dispatch_outcome(
+                        Some((if case == "denied" { 409 } else { 503 },
+                            json!({"error":{"code":case}}).to_string().into_bytes())),
+                        endpoint, "child", || {
+                            assert_eq!(case, "ambiguous");
+                            error(502, "peer_dispatch_outcome_unknown")
+                        },
+                    )
                 },
             );
             assert_eq!((committed, response.status), (commits, status), "{case}");
-            match (case, begin()) {
-                ("ambiguous", Admission::Replay(row)) => assert_eq!(row.peer.unwrap().0, "a.tailnet.example"),
-                ("ambiguous", _) => panic!("work that may have started must not start again"),
-                // Nothing was sent, so the same work can be offered again.
-                (_, Admission::New(_)) => {}
-                _ => panic!("{case} kept the work bound to the peer"),
+            let placement = balancer.check_remote_claim("child", None, Utc::now());
+            if case == "ambiguous" {
+                assert_eq!(placement.unwrap_err().status, 409);
+                let Admission::Replay(row) = begin() else { panic!("uncertain work must stay pinned") };
+                assert_eq!(row.peer.unwrap().0, "a.tailnet.example");
+            } else {
+                assert!(placement.is_ok(), "{case} leaked the last placement");
+                assert!(matches!(begin(), Admission::New(_)), "{case} leaked the refill ticket");
             }
         }
+    }
+
+    #[test]
+    fn peer_dispatch_waits_for_journal_before_native_tls_header_deadline() {
+        use fw_core::storage::{LOCK_WAIT, lock_sidecar};
+        use std::{sync::{Arc, mpsc}, time::Duration};
+        let root = crate::storage::tests::temp_root("refill-journal-contention");
+        let store = ToggleStore::new(&root);
+        let balancer = WorkloadBalancer::new(root.clone());
+        let Admission::New(ticket) = Ticket::begin_submitted(
+            &root, "delegate/parent", "request", &"body", "child", None,
+        ).unwrap() else { panic!() };
+        let cert = rcgen::generate_simple_self_signed(vec!["a.tailnet.example".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let listener = crate::tls::Listener::bind(
+            0, vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        ).unwrap();
+        let job = pinned_refill(ticket, listener.socket.local_addr().unwrap().port());
+        let mut server = LoopbackServer::bind(0, None).unwrap().with_toggle_store(ToggleStore::new(&root));
+        server.tls = Some(listener);
+        let server = Arc::new(server);
+        let empty = json!({});
+        let snap = fw_http_proto::Snapshot { status: &empty, providers: &empty };
+        let _dispatch = server.start_dispatch(&snap, None, None, None).unwrap();
+        let client = crate::tls::Mode::default().client(roots).unwrap();
+        tailnet_dispatch::TEST_CLIENT.set(Some(Arc::new(client)));
+        let (ready, held) = mpsc::channel();
+        let lock = std::thread::spawn(move || {
+            let _guard = lock_sidecar(
+                &root.join("execution-journal.lock"), LOCK_WAIT, crate::execution_journal::POLL,
+            ).unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(900));
+        });
+        held.recv().unwrap();
+        let mut submitted = false;
+        let reply = job.dispatch(&balancer, &store, false, &mut || {
+            submitted = true;
+            Ok(())
+        }, |_, _| unreachable!());
+        lock.join().unwrap();
+        // The test peer has no matching session. A real rejection proves that its
+        // native header reader received the POST instead of timing out at 500 ms.
+        assert!(submitted);
+        assert!((400..500).contains(&reply.status), "{}", reply.status);
     }
 }

@@ -142,7 +142,8 @@ pub(crate) fn start_refill(
         .with_daemon_dir(policy.state_dir())
         .with_hardware_prober(std::sync::Arc::new(crate::live_routes::LocalHardwareProber));
     live.pr_snapshot = prs;
-    let job = refill_job(body, svc, snap, policy, balancer, telemetry, target, &live)?;
+    let mut job = refill_job(body, svc, snap, policy, balancer, telemetry, target, &live)?;
+    job.pending.refill = true;
     crate::backlog::begin_refill_launch(policy.state_dir(), &job.id)
         .map_err(|_| error(503, "claim_lost"))?;
     dispatch_refill(reserve, |check| {

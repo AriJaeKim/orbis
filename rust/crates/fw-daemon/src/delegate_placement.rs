@@ -773,6 +773,7 @@ fn place_admitted_delegate(
 // release the reservation. Disarm just before the first possible wire write.
 #[derive(Default)]
 struct PendingPeer {
+    refill: bool,
     alternatives: Vec<crate::workload_balancer::PeerEndpoint>,
     allow_local: bool,
     local: Option<Box<CreateDelegateBody>>,
@@ -790,7 +791,7 @@ impl Drop for PendingPeer {
 
 impl PendingPeer {
     fn new(claim: Option<crate::execution_journal::Ticket>, lookup: Option<crate::execution_journal::Ticket>) -> Self {
-        Self { claim, lookup, local: None, allow_local: false, alternatives: Vec::new() }
+        Self { claim, lookup, local: None, allow_local: false, alternatives: Vec::new(), refill: false }
     }
 
     fn start(&mut self) -> Option<crate::execution_journal::Ticket> { self.claim.take() }

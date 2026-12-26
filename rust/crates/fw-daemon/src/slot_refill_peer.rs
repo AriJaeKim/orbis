@@ -87,6 +87,8 @@ struct Running {
     parent: String,
     /// When the peer last proved that the work is alive.
     confirmed: Instant,
+    // Keep a verified result across ledger failures, even if the link disappears.
+    finished: Option<PeerEnd>,
     provider: String,
     started_at: chrono::DateTime<chrono::Utc>,
 }
@@ -164,6 +166,20 @@ impl Pending {
         self.0.borrow().len()
     }
 
+    pub(super) fn track(&self, id: &str, node: &str, parent: &str, provider: &str) {
+        self.0.borrow_mut().insert(
+            id.into(),
+            Running {
+                node: node.into(),
+                parent: parent.into(),
+                confirmed: Instant::now(),
+                finished: None,
+                provider: routing::canonical_burn_provider(provider).into(),
+                started_at: chrono::Utc::now(),
+            },
+        );
+    }
+
     pub(super) fn active(&self) -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
         self.0
             .borrow()
@@ -187,19 +203,21 @@ impl Pending {
             crate::backlog::Ledger::open(dir).map_err(|_| io::Error::other("refill ledger"))?;
         let mut done = vec![];
         for (id, run) in self.0.get_mut().iter_mut() {
-            let (seen, row) = run.read(b, id);
-            let finished = match run.settle(seen, Instant::now()) {
-                Some(PeerEnd::State(state)) => {
-                    let reply = row["summary"]
-                        .as_str()
-                        .or_else(|| row["transcript"].as_str())
-                        .unwrap_or("Peer finished without a summary");
-                    Some(save_receipt(svc, &run.parent, id, reply, state))
-                }
-                lost_or_running => lost_or_running,
-            };
+            if run.finished.is_none() {
+                let (seen, row) = run.read(b, id);
+                run.finished = match run.settle(seen, Instant::now()) {
+                    Some(PeerEnd::State(state)) => {
+                        let reply = row["summary"]
+                            .as_str()
+                            .or_else(|| row["transcript"].as_str())
+                            .unwrap_or("Peer finished without a summary");
+                        Some(save_receipt(svc, &run.parent, id, reply, state))
+                    }
+                    lost_or_running => lost_or_running,
+                };
+            }
             if ledger
-                .peer_progress(id, finished)
+                .peer_progress(id, run.finished)
                 .map_err(|_| io::Error::other("peer refill claim"))?
             {
                 done.push(id.clone());
@@ -288,16 +306,7 @@ impl PeerLaunch for Launch<'_> {
             reserve,
         )
         .map_err(|response| response.status)?;
-        self.runtime.peers.0.borrow_mut().insert(
-            id.into(),
-            Running {
-                node: self.node.into(),
-                parent: parent.into(),
-                confirmed: Instant::now(),
-                provider: routing::canonical_burn_provider(provider).into(),
-                started_at: chrono::Utc::now(),
-            },
-        );
+        self.runtime.peers.track(id, self.node, parent, provider);
         Ok(())
     }
 }
@@ -312,6 +321,7 @@ mod tests {
             node: "linked.example.org".into(),
             parent: "parent".into(),
             confirmed: Instant::now(),
+            finished: None,
             provider: "codex".into(),
             started_at: chrono::Utc::now(),
         }

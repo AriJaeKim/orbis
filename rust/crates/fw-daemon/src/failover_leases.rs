@@ -134,7 +134,8 @@ impl Lease {
             return None;
         }
         let key = Self::key(scope, id);
-        if stamp < 0 || self.claims.get(&key).is_some_and(|v| *v >= stamp) {
+        // A backlog stamp identifies one reservation. Only schedule occurrences advance.
+        if stamp < 0 || self.claims.get(&key).is_some_and(|v| scope == "backlog" || *v >= stamp) {
             return None;
         }
         self.claims.insert(key, stamp);
@@ -394,7 +395,7 @@ impl WorkloadBalancer {
         // Replication can write locally, to the witness or to a peer before failing.
         let mut failure = Refused;
         f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;
-        if self.lease_links().as_ref() != Some(&group) || !self.can_dispatch() {
+        if self.lease_links().as_ref() != Some(&group) || !self.holds_reservation(scope, id, stamp) {
             return Err(Unknown);
         }
         Ok(Reservation::Replicated)

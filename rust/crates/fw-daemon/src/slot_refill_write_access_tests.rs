@@ -219,6 +219,16 @@ fn slot_refill_peer_rejections_after_reservation_are_distinct_from_lost_replies(
             for (host, reason) in [(&standalone, "conflict"), (&new_group, "conflict"), (&standby, "lease_fenced")] {
                 assert_eq!(refill(&f, &mut RefillChecks::default(), Some(host), || {}), reason);
             }
+            // Even with the same item and member names, a new group's vote is unrelated.
+            let (id, stamp): (String, i64) = f.db.query_row(
+                "SELECT item_id,json_extract(detail_json,'$.refill_stamp') FROM backlog_events
+                 WHERE event_kind='auto_refill_reserved'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert!(stamp > 0 && a.holds_reservation("backlog", &id, stamp));
+            let other = if stamp == 1 { 2 } else { 1 };
+            new_group.reserve_launch("backlog", &id, other).unwrap();
+            assert!(new_group.reserve_launch("backlog", &id, i64::MAX).is_err());
+            assert_eq!(refill(&f, &mut RefillChecks::default(), Some(&new_group), || {}), "conflict");
+            assert!(f.runner.recorded_runs().is_empty());
         }
         assert_eq!(attempt(&Starts(dir.clone())), if code == 503 { "launched" } else { "conflict" });
     }
@@ -289,20 +299,30 @@ fn slot_refill_peer_outcomes_match_local_ones() {
         let run: String = f.db.query_row("SELECT run_id FROM refill_claims", [], |r| r.get(0)).unwrap();
         assert!(!ledger.peer_progress(&run, None).unwrap());
         assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='in_progress'"), 1);
-        let end = if matches!(end, PeerEnd::State(S::Completed)) {
+        if matches!(end, PeerEnd::State(S::Completed)) {
+            let dir = f.git.base.join("daemon");
             let parent = f.svc.list_threads().unwrap().into_iter()
                 .find(|t| t.title == format!("Backlog {id}")).unwrap().id;
-            let save = |text| peer::save_receipt(Some(&f.svc), &parent, &run, text, S::Completed);
+            let remote = WorkloadBalancer::new(dir.clone());
+            remote.simulated_completion(&run, &parent);
+            let mut pending = peer::Pending::default();
+            pending.track(&run, "linked.example.org", &parent, "codex");
             f.db.execute_batch("CREATE TRIGGER fail_once BEFORE UPDATE ON backlog_items
                 BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END;").unwrap();
-            assert!(ledger.peer_progress(&run, Some(save("done"))).is_err());
+            assert!(pending.refresh(&dir, Some(&remote), Some(&f.svc)).is_err());
+            assert_eq!(pending.len(), 1);
             f.db.execute_batch("DROP TRIGGER fail_once").unwrap();
+            let save = |text| peer::save_receipt(Some(&f.svc), &parent, &run, text, S::Completed);
             assert!(matches!(save("different result"), PeerEnd::Lost));
-            let retry = save("done");
+            assert!(matches!(save("Peer finished without a summary"), PeerEnd::State(S::Completed)));
+            // The result was verified before the failed write. Neither the remote
+            // nor a second thread write is available during the ledger retry.
+            pending.refresh(&dir, None, None).unwrap();
+            assert_eq!(pending.len(), 0);
             assert_eq!(f.svc.get_thread(&parent).unwrap().messages.iter().filter(|m| m.id == run).count(), 1);
-            retry
-        } else { end };
-        assert!(ledger.peer_progress(&run, Some(end)).unwrap());
+        } else {
+            assert!(ledger.peer_progress(&run, Some(end)).unwrap());
+        }
         assert_eq!(f.count(&format!("SELECT count(*) FROM backlog_items WHERE status='{status}'")), 1, "{end:?}");
         assert_eq!(f.count(&format!("SELECT count(*) FROM backlog_events WHERE event_kind='{kind}'")), 1, "{end:?}");
     }
