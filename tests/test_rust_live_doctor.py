@@ -14,6 +14,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import shutil
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -262,6 +263,9 @@ class RustLiveDoctorTests(unittest.TestCase):
             ('fw-hook-shim --module="usage_hook', 0, 0),
             (f"{shim} --module usage_hook", 0, 0),
             ('python.exe hook.py "fw-hook-shim.exe"', 0, 1),
+            ("FW_SHIM=/opt/fw-hook-shim python3 /opt/usage_hook.py", 0, 1),
+            ("FW_SHIM=/opt/fw-hook-shim CUSTOM=1 python3 -m usage_hook", 0, 1),
+            (f'CUSTOM="env value" MODE=on "{shim}" --module usage_hook', 1, 0),
             ('echo fw-hook-shim', 0, 0),
             (f'"{shim}" --module usage_hook', 1, 0),
         ):
@@ -273,6 +277,18 @@ class RustLiveDoctorTests(unittest.TestCase):
                 self.assertEqual(check["rust_hook_count"], rust)
                 self.assertEqual(check["legacy_python_hook_count"], python)
                 self.assertEqual(check["status"], "pass" if rust else "fail")
+
+    def test_malformed_registration_cannot_hide_beside_a_valid_shim(self) -> None:
+        for broken in ('python3 "/opt/usage_hook.py', 'fw-hook-shim --module "usage_hook'):
+            with self.subTest(broken=broken):
+                entries = [{"command": "fw-hook-shim --module usage_hook"}, {"command": broken}]
+                _write_file(self.tmp / ".claude" / "settings.json",
+                            json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": entries}]}}))
+                check = doctor.check_claude_hooks(self.tmp)
+                self.assertEqual(check["total_hook_count"], 2)
+                self.assertEqual(check["rust_hook_count"], 1)
+                self.assertEqual(check["status"], "fail")
+                self.assertEqual(check["reason"], "malformed_hook_command")
 
     def test_claude_mcp_legacy_missing_and_corrupt(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "legacy-mcp")
@@ -486,6 +502,44 @@ class RustLiveDoctorTests(unittest.TestCase):
         self.assertEqual(probe["status"], "fail")
         self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
         self.assertIn("IncompleteRead", probe["reason"])
+
+    def test_valid_json_shorter_than_content_length_fails_as_incomplete(self) -> None:
+        body = b'{"schema_version":1,"ready":true}'
+        headers = f"HTTP/1.0 200 OK\r\nContent-Length: {len(body) + 1}\r\n\r\n".encode()
+        with _ReadyServer(raw_response=lambda stream: stream.write(headers + body)) as srv:
+            probe = doctor.check_daemon_probe(srv.url)
+        self.assertEqual(probe["status"], "fail")
+        self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+        self.assertIn("IncompleteRead", probe["reason"])
+
+    def test_loopback_fallback_and_tls_share_one_timeout(self) -> None:
+        connect = socket.create_connection
+        attempts = []
+        handshakes = []
+
+        def delayed_connect(address, timeout, source_address=None):
+            attempts.append((address[0], timeout))
+            time.sleep(0.08)
+            if address[0] == "::1":
+                raise ConnectionRefusedError("IPv6 unavailable")
+            return connect(("127.0.0.1", address[1]), timeout, source_address)
+
+        def check_handshake(context, sock, *, server_hostname):
+            handshakes.append((server_hostname, sock.gettimeout()))
+            raise TimeoutError("timed out")
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with (mock.patch("socket.create_connection", side_effect=delayed_connect),
+                  mock.patch.object(ssl.SSLContext, "wrap_socket", check_handshake)):
+                probe = doctor.check_daemon_probe(f"https://localhost:{port}")
+        self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+        self.assertEqual([host for host, _ in attempts], ["::1", "127.0.0.1"])
+        self.assertEqual([host for host, _ in handshakes], ["localhost"])
+        self.assertLess(attempts[1][1], attempts[0][1] - 0.05)
+        self.assertLess(handshakes[0][1], attempts[1][1] - 0.05)
 
     def test_slow_drip_cannot_extend_the_overall_probe_budget(self) -> None:
         for phase in ("headers", "body"):
@@ -835,6 +889,15 @@ class RustLiveDoctorTests(unittest.TestCase):
                 self.assertIn(doctor.REDACTED, command)
                 self.assertEqual(checks["claude_mcp"]["path"], str(root / ".claude.json"))
                 self.assertEqual(checks["manifest"]["path"], str(root / manifest.name))
+
+    def test_nan_timeout_fails_before_inspecting_the_installation(self) -> None:
+        with mock.patch.object(doctor, "check_binaries") as check_binaries:
+            code, out, _ = _run_cli(["--home", str(self.tmp), "--install-dir", str(self.tmp),
+                                     "--probe-daemon", "http://127.0.0.1:1234",
+                                     "--daemon-timeout", "nan", "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("timeout", json.loads(out)["error"])
+        check_binaries.assert_not_called()
 
     def test_secret_redaction_never_leaks_tokens_or_authorization_or_api_key(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "redact")

@@ -61,7 +61,7 @@ def run_doctor(
     # Validate probe URL / timeout before running checks so config errors exit 2 cleanly.
     if probe_daemon_url is not None:
         validate_loopback_daemon_url(probe_daemon_url)
-        if daemon_timeout_s <= 0 or daemon_timeout_s > MAX_DAEMON_TIMEOUT_S:
+        if not 0 < daemon_timeout_s <= MAX_DAEMON_TIMEOUT_S:
             raise ConfigError(
                 f"daemon probe timeout must be in (0, {MAX_DAEMON_TIMEOUT_S}], got {daemon_timeout_s}"
             )

@@ -10,7 +10,7 @@ from .doctor_common import (REQUIRED_BINARIES, MCP_SERVER_NAMES, _PYTHON_EXECUTA
 
 
 def _tokenize_command(cmd: str) -> list[str]:
-    """Split a shell command string into tokens without executing anything."""
+    """Return the executable and arguments, skipping leading shell assignments."""
     lexer = shlex.shlex(cmd, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -18,9 +18,12 @@ def _tokenize_command(cmd: str) -> list[str]:
         # Keep Windows path separators while checking quotes even inside --arg="...".
         lexer.escape = ""
     try:
-        return list(lexer)
+        for token in lexer:
+            if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token):
+                return [token, *lexer]
     except ValueError:
         return []
+    return []
 
 
 def _token_basename(token: str) -> str:
@@ -205,6 +208,7 @@ def check_claude_hooks(home: Path) -> dict[str, Any]:
 
     total_hook_count = 0
     rust_hook_count = 0
+    malformed_command = False
     legacy_python_hooks: list[dict[str, str]] = []
 
     for event_name in sorted(hooks_root.keys(), key=str):
@@ -224,7 +228,9 @@ def check_claude_hooks(home: Path) -> dict[str, Any]:
                     continue
                 total_hook_count += 1
                 tokens = _tokenize_command(cmd)
-                if _references_binary(tokens, "fw-hook-shim"):
+                if not tokens:
+                    malformed_command = True
+                elif _references_binary(tokens, "fw-hook-shim"):
                     rust_hook_count += 1
                 elif _is_python_command(tokens):
                     legacy_python_hooks.append(
@@ -235,9 +241,12 @@ def check_claude_hooks(home: Path) -> dict[str, Any]:
                     )
 
     legacy_count = len(legacy_python_hooks)
-    if rust_hook_count == 0:
+    if malformed_command:
         status = "fail"
-        reason: str | None = "no_rust_hooks_found"
+        reason: str | None = "malformed_hook_command"
+    elif rust_hook_count == 0:
+        status = "fail"
+        reason = "no_rust_hooks_found"
     elif legacy_count > 0:
         status = "fail"
         reason = "legacy_python_hooks_present"
