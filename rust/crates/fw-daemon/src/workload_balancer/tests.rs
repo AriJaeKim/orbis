@@ -203,3 +203,52 @@ fn implicit_local_needs_a_cpu_reading_when_a_cpu_guard_is_set() {
     // Only a CPU limit needs a CPU reading.
     assert!(allowed(json!([{"host":"local","max_ram_pct":80}]), None));
 }
+
+#[test]
+fn peer_refresh_throttles_are_independent() {
+    let mut cache = PeerCache::default();
+    cache.refresh_state(true).running = true;
+    cache.refresh_state(true).last = Some(Instant::now());
+    assert!(!cache.refresh_state(false).running);
+    assert!(cache.refresh_state(false).last.is_none());
+}
+
+#[test]
+fn conditional_peer_report_reuses_only_matching_history_and_refreshes_capacity() {
+    let root = crate::storage::tests::TempDir::new("peer-history");
+    let balancer = WorkloadBalancer::new(root.path().into());
+    balancer.simulated_link();
+    let mut cache = balancer.peers.lock().unwrap();
+    let peer = cache.links["linked.example.org"].clone();
+    let tag = cache.agents_tag(&peer).unwrap();
+    let mut report = json!(cache.reports[&peer.name]);
+    let agents = report["agents"].take();
+    report["agents"] = json!([]);
+    report["capacity"]["ram_pct"] = json!(83.0);
+    report["projects"] = json!([]);
+    report["agents_unchanged"] = json!(tag);
+    let compact = |data: &serde_json::Value| Some((200, serde_json::to_vec(data).unwrap()));
+    cache.observe(peer.clone(), compact(&report));
+    let refreshed = cache.fresh(&peer.name).unwrap();
+    assert_eq!(json!(refreshed.agents), agents);
+    assert_eq!(refreshed.capacity.ram_pct, Some(83.0));
+    assert!(refreshed.projects.is_empty());
+    assert_eq!(cache.agents_tag(&peer).unwrap(), tag);
+
+    let mut replacement = peer.clone();
+    replacement.session = Some(Arc::new(crate::http::BearerToken::new(&"b".repeat(48)).unwrap()));
+    assert!(cache.agents_tag(&replacement).is_none());
+    cache.links.insert(peer.name.clone(), replacement.clone());
+    cache.observe(replacement.clone(), compact(&report));
+    assert!(cache.fresh(&peer.name).is_none());
+
+    report["agents"] = agents;
+    report.as_object_mut().unwrap().remove("agents_unchanged");
+    cache.observe(replacement.clone(), compact(&report));
+    assert!(cache.fresh(&peer.name).is_some());
+    report["agents"] = json!([]);
+    report["agents_unchanged"] = json!("wrong");
+    cache.observe(replacement.clone(), compact(&report));
+    assert!(cache.agents_tag(&replacement).is_none());
+    assert!(cache.fresh(&peer.name).is_none());
+}

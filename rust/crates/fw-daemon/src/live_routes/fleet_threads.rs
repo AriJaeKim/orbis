@@ -327,11 +327,16 @@ fn remote(name: &str, response: Option<(u16, Vec<u8>)>) -> Host {
 }
 
 // Cache by authenticated endpoint (including its session), never just the display name.
-// One refresh batch per daemon. Waiters share results and never hold the lock during I/O.
+// Each endpoint has one worker. Waiters share results and never hold the lock during I/O.
 #[derive(Default)]
 struct State {
-    workers: usize,
-    entries: BTreeMap<String, (PeerEndpoint, Instant, Host)>,
+    workers: Vec<PeerEndpoint>,
+    entries: BTreeMap<String, Entry>,
+}
+
+struct Entry {
+    endpoint: PeerEndpoint,
+    sample: Option<(Instant, Host)>,
 }
 
 #[derive(Default)]
@@ -340,12 +345,12 @@ pub(crate) struct Cache {
     changed: Condvar,
 }
 
-struct WorkerGuard<'a>(&'a Cache);
+struct WorkerGuard<'a>(&'a Cache, &'a PeerEndpoint);
 
 impl Drop for WorkerGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.workers -= 1;
+        state.workers.retain(|peer| peer != self.1);
         self.0.changed.notify_all();
     }
 }
@@ -357,45 +362,48 @@ impl Cache {
         fetch: impl Fn(&PeerEndpoint, &str) -> Option<(u16, Vec<u8>)> + Send + Sync + 'static,
     ) -> Vec<Host> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .entries
-            .retain(|_, (old, at, _)| at.elapsed() < TTL && peers.contains(old));
-        let missing = |state: &State, peer: &PeerEndpoint| {
-            state
-                .entries
-                .get(&peer.name)
-                .is_none_or(|(saved, _, _)| saved != peer)
-        };
-        let refresh = peers.iter().any(|p| missing(&state, p));
-        if refresh && state.workers == 0 {
-            let due: Vec<_> = peers
-                .iter()
-                .filter(|p| missing(&state, p))
-                .take(MAX_WORKERS)
-                .cloned()
-                .collect();
-            let fetch = Arc::new(fetch);
-            for peer in due {
-                let cache = self.clone();
-                let fetch = fetch.clone();
-                let worker = std::thread::Builder::new()
-                    .name("fleet-threads".into())
-                    .spawn(move || {
-                        let _guard = WorkerGuard(&cache);
-                        let host = remote(&peer.name, fetch(&peer, LOCAL_PATH));
-                        let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state
-                            .entries
-                            .insert(peer.name.clone(), (peer, Instant::now(), host));
-                    });
-                if worker.is_ok() {
-                    state.workers += 1;
-                }
+        state.entries.retain(|_, entry| {
+            peers.contains(&entry.endpoint)
+                && entry.sample.as_ref().is_some_and(|(at, _)| at.elapsed() < TTL)
+        });
+        let fetch = Arc::new(fetch);
+        for peer in &peers {
+            if state.entries.contains_key(&peer.name) {
+                continue;
+            }
+            // Reserve the row for this session even if its worker is already running.
+            // A late completion from a previous session must not overwrite it.
+            state.entries.insert(peer.name.clone(), Entry {
+                endpoint: peer.clone(),
+                sample: None,
+            });
+            if state.workers.len() >= MAX_WORKERS || state.workers.contains(peer) {
+                continue;
+            }
+            let cache = self.clone();
+            let fetch = fetch.clone();
+            let endpoint = peer.clone();
+            let worker = std::thread::Builder::new()
+                .name("fleet-threads".into())
+                .spawn(move || {
+                    let _guard = WorkerGuard(&cache, &endpoint);
+                    let host = remote(&endpoint.name, fetch(&endpoint, LOCAL_PATH));
+                    let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = state.entries.get_mut(&endpoint.name)
+                        && entry.endpoint == endpoint
+                    {
+                        entry.sample = Some((Instant::now(), host));
+                    }
+                });
+            if worker.is_ok() {
+                state.workers.push(peer.clone());
             }
         }
         let (state, _) = self
             .changed
-            .wait_timeout_while(state, UI_WAIT, |s| refresh && s.workers > 0)
+            .wait_timeout_while(state, UI_WAIT, |s| {
+                peers.iter().any(|p| s.workers.contains(p))
+            })
             .unwrap_or_else(|e| e.into_inner());
         peers
             .iter()
@@ -403,8 +411,9 @@ impl Cache {
                 state
                     .entries
                     .get(&peer.name)
-                    .filter(|(saved, _, _)| saved == peer)
-                    .map(|(_, _, host)| host.clone())
+                    .filter(|entry| entry.endpoint == *peer)
+                    .and_then(|entry| entry.sample.as_ref())
+                    .map(|(_, host)| host.clone())
                     .unwrap_or_else(|| Host::new(&peer.name, false, "pending"))
             })
             .collect()
@@ -539,12 +548,14 @@ mod tests {
         }
     }
 
+    include!("fleet_threads/tests/refresh.rs");
+
     #[test]
     fn a_panicking_worker_releases_its_slot_for_the_next_read() {
         let cache = Arc::new(Cache::default());
         let hosts = cache.read(vec![peer("a")], |_, _| panic!("failed fetch"));
         assert_eq!(hosts[0].status, "pending");
-        assert_eq!(cache.state.lock().unwrap().workers, 0);
+        assert_eq!(cache.state.lock().unwrap().workers.len(), 0);
         let retry = cache.read(vec![peer("a")], |_, _| Some((200, reply())));
         assert_eq!(retry[0].status, "online");
     }
@@ -564,7 +575,9 @@ mod tests {
         assert_eq!(read()[0].status, "online");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(TTL, Duration::from_secs(5));
-        cache.state.lock().unwrap().entries.get_mut("a").unwrap().1 -= TTL;
+        let mut state = cache.state.lock().unwrap();
+        state.entries.get_mut("a").unwrap().sample.as_mut().unwrap().0 -= TTL;
+        drop(state);
         read();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }

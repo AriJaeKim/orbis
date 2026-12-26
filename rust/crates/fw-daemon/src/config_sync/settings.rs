@@ -214,6 +214,37 @@ impl ConfigSync {
             .insert(name.into(), Seen { role, status });
     }
 
+    fn push_if_needed(&self, peer: &PeerEndpoint, ours: &Snapshot, wire: &Wire) -> Code {
+        let name = &peer.name;
+        if wire.snapshot.as_ref() == Some(ours) {
+            locked(&self.live).rejected_pushes.remove(name);
+            return "in_sync";
+        }
+        let remote_tag = fw_http_proto::etag(&serde_json::to_vec(wire).expect("serializable peer config"));
+        if locked(&self.live).rejected_pushes.get(name).is_some_and(|last| {
+            last.endpoint == *peer && last.digest == ours.sha256
+                && last.remote_tag == remote_tag && Instant::now() < last.retry_at
+        }) {
+            return "refused";
+        }
+        let reply = self.send(peer, Some(ours), false);
+        let mut live = locked(&self.live);
+        live.rejected_pushes.remove(name);
+        match reply {
+            Reply::Ready(ack) if ack.snapshot.as_ref() == Some(ours) => "in_sync",
+            Reply::Unreachable => "offline",
+            Reply::Refused | Reply::Ready(_) => {
+                live.rejected_pushes.insert(name.clone(), RejectedPush {
+                    endpoint: peer.clone(),
+                    digest: ours.sha256.clone(),
+                    remote_tag,
+                    retry_at: Instant::now() + REJECTED_PUSH_RETRY,
+                });
+                "refused"
+            }
+        }
+    }
+
     /// Main: read every peer, move above their revisions, then update peers that differ.
     /// Main's own settings always win. One bad peer never blocks the others.
     fn lead(&self, links: &BTreeMap<String, PeerEndpoint>) -> Result<(), Code> {
@@ -254,15 +285,7 @@ impl ConfigSync {
         }
         let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
         for (name, peer, wire) in healthy {
-            let current = wire.snapshot.as_ref() == Some(ours);
-            let reply = (!current).then(|| self.send(peer, Some(ours), false));
-            let status = match reply {
-                None => "in_sync",
-                Some(Reply::Ready(ack)) if ack.snapshot.as_ref() == Some(ours) => "in_sync",
-                Some(Reply::Unreachable) => "offline",
-                // The peer has not selected this computer as Main, or rejected the copy.
-                Some(_) => "refused",
-            };
+            let status = self.push_if_needed(peer, ours, &wire);
             self.see(name, Some(wire.role), status);
         }
         let mut live = locked(&self.live);

@@ -44,7 +44,7 @@ impl Main {
     /// Read the receiver's report the way the real refresh does.
     fn refresh(&self) {
         crate::tailnet_dispatch::TEST_CLIENT.set(Some(self.client.clone()));
-        let (status, report) = crate::tailnet_dispatch::report(&self.store, &self.endpoint).unwrap();
+        let (status, report) = crate::tailnet_dispatch::report(&self.store, &self.endpoint, None).unwrap();
         assert_eq!(status, 200);
         self.balancer.simulated_report(self.endpoint.clone(), report);
     }

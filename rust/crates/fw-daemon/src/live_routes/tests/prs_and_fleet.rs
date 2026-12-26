@@ -107,7 +107,6 @@ fn tailscale_status_parser_and_cached_single_flight_backend_work_fail_closed() {
     assert!(down_backend.list_peers().is_empty());
 }
 
-
 struct StubPrBackend {
     snapshots: PrSnapshots,
 }
@@ -419,7 +418,9 @@ fn tailscale_peer_local_llms_probing_respects_toggle_online_and_cgnat_filters() 
     let deadline = Instant::now() + Duration::from_secs(2);
     let nodes = loop {
         let cur = backend.list_peers();
-        if !cur.is_empty() || Instant::now() >= deadline {
+        if cur.iter().any(|n| n.hostname == "peer-online" && !n.local_llms.is_empty())
+            || Instant::now() >= deadline
+        {
             break cur;
         }
         std::thread::sleep(Duration::from_millis(15));
@@ -652,7 +653,9 @@ fn per_peer_local_llms_override_disables_probing_for_single_peer_only() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let nodes = loop {
         let cur = backend.list_peers();
-        if !cur.is_empty() || Instant::now() >= deadline {
+        if cur.iter().any(|n| n.hostname == "peer-enabled" && !n.local_llms.is_empty())
+            || Instant::now() >= deadline
+        {
             break cur;
         }
         std::thread::sleep(Duration::from_millis(15));

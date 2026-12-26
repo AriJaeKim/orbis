@@ -236,7 +236,7 @@ fn peer_estop_owner_dispatch_and_svid_restart_recovery_over_tls() {
 
     // Bootstrap by an actual signed RPC, then lose only the receiver's RAM.
     tailnet_dispatch::TEST_CLIENT.set(Some(client.clone()));
-    let initial = tailnet_dispatch::report(&store, &endpoint).unwrap();
+    let initial = tailnet_dispatch::report(&store, &endpoint, None).unwrap();
     assert_eq!(initial.0, 200, "{}", String::from_utf8_lossy(&initial.1));
     crate::peer_identity::session::invalidate(&mesh.root, SENDER_ID);
     tailnet_dispatch::TEST_CLIENT.set(Some(client.clone()));
