@@ -412,7 +412,7 @@ public final class MainActivity extends Activity {
                     "No file picker available on this device",
                     Toast.LENGTH_SHORT
                 ).show();
-                return false;
+                return true; // We already cancelled the callback. WebView must not cancel it again.
             }
         });
         WebShellClient webShell = new WebShellClient(this);
