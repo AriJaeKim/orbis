@@ -132,6 +132,27 @@ final class ConnectionStateDecider {
         return true;
     }
 
+    Decision onVpnLost(long navigationId, String server) {
+        Decision lostVpn = decide(true, ERROR_CONNECT, false, server);
+        if (!onMainFrameFailure(navigationId, lostVpn)) return null;
+        retriedServer = null;
+        return lostVpn;
+    }
+
+    // WebView copies intercepted responses. Tag the local denial so it survives a fast VPN return
+    // without treating a server's own 403 reason phrase as a signal to retry.
+    final String vpnBlockedReason = "VPN unavailable " + java.util.UUID.randomUUID();
+
+    Decision onMainFrameHttpError(long navigationId, String server, String url, int status,
+                                  String reason, boolean transportAllowed) {
+        if (status == HttpURLConnection.HTTP_FORBIDDEN && (!transportAllowed || vpnBlockedReason.equals(reason))
+                && MicBridge.isSameOriginIgnoringFragment(server, url)) {
+            return onVpnLost(navigationId, server);
+        }
+        Decision error = decide(!server.isEmpty(), status, false, server);
+        return onMainFrameFailure(navigationId, error) ? error : null;
+    }
+
     interface HealthCheck {
         int status(String server) throws IOException;
     }
@@ -234,8 +255,13 @@ final class ConnectionStateDecider {
         network = handle;
         transports = active;
         validated = ready;
+        // The route can disappear and return before WebView reports the reload's timeout.
+        if (requiresVpn && !active.contains(Transport.TAILSCALE)) {
+            retriedServer = null;
+            return false;
+        }
         if (!changed || !waitingForTransport()) return false;
-        if ((requiresVpn || handle == 0) && !active.contains(Transport.TAILSCALE)) return false;
+        if (handle == 0 && !active.contains(Transport.TAILSCALE)) return false;
         onLoadRequested();
         return true;
     }
@@ -263,10 +289,7 @@ final class ConnectionStateDecider {
                 && ApkUpdateVerifier.isSameOrigin(server, url) && url.equals(currentUrl);
         if (currentPage && !transportAllowed) {
             // The VPN can disappear after the document arrives without a WebView error.
-            Decision lostVpn = decide(true, ERROR_CONNECT, false, server);
-            onMainFrameFailure(navigationId, lostVpn);
-            retriedServer = null;
-            return new PageFinish(false, false, false, lostVpn);
+            return new PageFinish(false, false, false, onVpnLost(navigationId, server));
         }
         if (currentPage) {
             failedOrigins.clear();

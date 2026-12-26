@@ -435,7 +435,8 @@ public final class MainActivity extends Activity {
                             "text/plain",
                             "utf-8",
                             HttpURLConnection.HTTP_FORBIDDEN,
-                            "Forbidden",
+                            allowed && cleartextBlocked && request.isForMainFrame()
+                                    ? connectionState.vpnBlockedReason : "Forbidden",
                             java.util.Collections.emptyMap(),
                             new ByteArrayInputStream(new byte[0]));
                 }
@@ -524,11 +525,14 @@ public final class MainActivity extends Activity {
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
                 int status = response.getStatusCode();
-                if (status >= HttpURLConnection.HTTP_BAD_REQUEST) {
-                    showOfflineError(status, false, request.getUrl(), "HTTP " + status);
-                    if (status >= 500 && ApkUpdateVerifier.isSameOrigin(
-                            savedUrl(MainActivity.this), request.getUrl().toString())) probeServers(false, false);
-                }
+                if (status < HttpURLConnection.HTTP_BAD_REQUEST) return;
+                String server = savedUrl(MainActivity.this);
+                String url = request.getUrl().toString();
+                ConnectionStateDecider.Decision error = connectionState.onMainFrameHttpError(
+                        currentNavigationId, server, url, status, response.getReasonPhrase(), transportAllowed(server));
+                if (error == null) return;
+                renderOfflineError(server, error, request.getUrl(), error.retryTransport ? "" : "HTTP " + status);
+                if (status >= 500 && ApkUpdateVerifier.isSameOrigin(server, url)) probeServers(false, false);
             }
 
             @Override
@@ -1030,7 +1034,7 @@ public final class MainActivity extends Activity {
             if (webView != null) {
                 webView.stopLoading();
             }
-            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+            showVpnError(saved);
             return;
         }
         String current = webView != null ? webView.getUrl() : null;
@@ -1293,6 +1297,11 @@ public final class MainActivity extends Activity {
         showOfflineError(code, tlsFailure, null, "");
     }
 
+    private void showVpnError(String server) {
+        ConnectionStateDecider.Decision error = connectionState.onVpnLost(currentNavigationId, server);
+        if (error != null) renderOfflineError(server, error, null, "");
+    }
+
     private void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
         String url = savedUrl(this);
         ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
@@ -1477,7 +1486,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+            showVpnError(saved);
             return;
         }
         if (errorOverlay.getVisibility() == View.VISIBLE) {

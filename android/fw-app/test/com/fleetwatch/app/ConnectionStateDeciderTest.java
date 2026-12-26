@@ -13,6 +13,7 @@ import java.util.List;
 public final class ConnectionStateDeciderTest {
     private static final String SERVER = "https://fleet.example.com";
     private static final String PEER = "https://peer.example.com";
+    private static final String VPN_SERVER = "http" + "://100.64.0.1:8444";
     private static int assertions;
 
     public static void main(String[] args) {
@@ -34,10 +35,12 @@ public final class ConnectionStateDeciderTest {
         alternateFailoverAndSwitchBack();
         vpnRoutesAndNetworkTransitions();
         vpnLossDuringRecoveryRestoresRetry();
+        vpnBlockedRequestRestoresRetry();
+        vpnReturnsBeforeReloadTimesOut();
         liveAndNonTransportFailuresDoNotReload();
         unsafeHealthDoesNotRecover();
         pausedAndManualRetriesInvalidateWork();
-        System.out.println("PASS: 21 tests, " + assertions + " assertions");
+        System.out.println("PASS: 23 tests, " + assertions + " assertions");
     }
 
     private static ConnectionStateDecider foreground() {
@@ -154,20 +157,78 @@ public final class ConnectionStateDeciderTest {
         equal(true, state.onNetworkChanged(8, EnumSet.of(Transport.WIFI, Transport.VPN), true, false));
     }
 
+    private static ProbeAction healthyVpnServer(ConnectionStateDecider state) {
+        Probe probe = state.beginProbe(new ServerHistory(VPN_SERVER, "", ""), null, false);
+        probe.check(url -> 200);
+        return probe.finish(VPN_SERVER, url -> true);
+    }
+
+    private static long startVpnRecovery(ConnectionStateDecider state) {
+        long first = state.onNavigationStarted();
+        state.onMainFrameFailure(first, ConnectionStateDecider.decide(
+                true, ConnectionStateDecider.ERROR_TIMEOUT, false, VPN_SERVER));
+        equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
+        return first;
+    }
+
+    private static void vpnBlockedRequestRestoresRetry() {
+        ConnectionStateDecider state = foreground();
+        long first = startVpnRecovery(state);
+        long retry = state.onNavigationStarted();
+        String page = VPN_SERVER + "/index.html#events";
+        equal(null, state.onMainFrameHttpError(first, VPN_SERVER, page, 403, "Forbidden", false));
+        equal(false, state.waitingForTransport());
+        ConnectionStateDecider.Decision blocked =
+                state.onMainFrameHttpError(retry, VPN_SERVER, page, 403, "Forbidden", false);
+        equal(true, blocked.retryTransport);
+        equal(true, blocked.showTailscaleGuidance);
+        equal(true, state.waitingForTransport());
+        equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
+
+        // The intercepted 403 may arrive after the VPN has already returned.
+        equal(true, state.onMainFrameHttpError(state.onNavigationStarted(), VPN_SERVER, page,
+                403, state.vpnBlockedReason, true).retryTransport);
+        equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
+        for (String server : new String[] {SERVER, VPN_SERVER}) {
+            long id = state.onNavigationStarted();
+            equal(false, state.onMainFrameHttpError(id, server, server, 403, "Forbidden", true).retryTransport);
+            equal(false, state.waitingForTransport());
+            equal(null, state.beginProbe(new ServerHistory(server, "", ""), null, false));
+        }
+        equal(false, state.onMainFrameHttpError(
+                state.onNavigationStarted(), VPN_SERVER, PEER, 403, "Forbidden", false).retryTransport);
+        equal(false, state.onMainFrameHttpError(
+                state.onNavigationStarted(), VPN_SERVER, page, 401, "Unauthorized", false).retryTransport);
+    }
+
+    private static void vpnReturnsBeforeReloadTimesOut() {
+        ConnectionStateDecider state = foreground();
+        EnumSet<Transport> vpn = EnumSet.of(Transport.WIFI, Transport.VPN, Transport.TAILSCALE);
+        equal(false, state.onNetworkChanged(7, vpn, true, true));
+        startVpnRecovery(state);
+        long retry = state.onNavigationStarted();
+        equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
+        equal(false, state.onNetworkChanged(7, vpn, true, true));
+        equal(false, state.waitingForTransport());
+        ConnectionStateDecider.Decision timeout = ConnectionStateDecider.decide(
+                true, ConnectionStateDecider.ERROR_TIMEOUT, false, VPN_SERVER);
+        equal(true, state.onMainFrameFailure(retry, timeout));
+        equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
+        // A second page timeout without another outage must not start a reload loop.
+        long next = state.onNavigationStarted();
+        equal(false, state.onNetworkChanged(7, vpn, true, true));
+        equal(true, state.onMainFrameFailure(next, timeout));
+        equal(ProbeAction.UNAVAILABLE, healthyVpnServer(state));
+    }
+
     private static void vpnLossDuringRecoveryRestoresRetry() {
-        String server = "http" + "://100.64.0.1:8444";
+        String server = VPN_SERVER;
         String page = server + "/index.html";
-        ServerHistory history = new ServerHistory(server, "", "");
         EnumSet<Transport> vpn = EnumSet.of(Transport.WIFI, Transport.VPN, Transport.TAILSCALE);
         for (boolean callback : new boolean[] {true, false}) {
             ConnectionStateDecider state = foreground();
             equal(false, state.onNetworkChanged(7, vpn, true, true));
-            long first = state.onNavigationStarted();
-            state.onMainFrameFailure(first, ConnectionStateDecider.decide(
-                    true, ConnectionStateDecider.ERROR_TIMEOUT, false, server));
-            Probe recovery = state.beginProbe(history, null, false);
-            recovery.check(url -> 200);
-            equal(ProbeAction.RETRY_CURRENT, recovery.finish(server, url -> true));
+            long first = startVpnRecovery(state);
             long retry = state.onNavigationStarted();
             equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
             equal(null, state.onPageFinished(first, server, server, page, page, false).transportFailure);
@@ -185,9 +246,7 @@ public final class ConnectionStateDeciderTest {
             if (callback) {
                 equal(true, state.onNetworkChanged(7, vpn, true, true));
             } else {
-                Probe restored = state.beginProbe(history, null, false);
-                restored.check(url -> 200);
-                equal(ProbeAction.RETRY_CURRENT, restored.finish(server, url -> true));
+                equal(ProbeAction.RETRY_CURRENT, healthyVpnServer(state));
             }
             equal(false, state.waitingForTransport());
             long live = state.onNavigationStarted();
