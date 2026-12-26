@@ -577,6 +577,58 @@ mod hook_modes {
     }
 
     #[test]
+    fn registered_antigravity_guard_blocks_paths_and_both_mcp_forms() {
+        let root = scratch("native-safety");
+        let skill = root.join("skill");
+        fs::create_dir_all(skill.join("daemon")).unwrap();
+        fs::create_dir(skill.join("bin")).unwrap();
+        let installed = skill.join("bin").join(shim().file_name().unwrap());
+        fs::copy(shim(), &installed).unwrap();
+        write_guard_config(&skill);
+        let rules = json!({"rules":[
+            {"id":"delegation","enabled":true,"action":"block",
+             "matchTools":["mcp__t3-code__delegate_task"],"patterns":["deny fixture"]},
+            {"id":"private","enabled":true,"action":"block",
+             "matchTools":["Edit"],"protectedPaths":["glob:**/.env*"]},
+            {"id":"warn","enabled":true,"action":"warn",
+             "matchTools":["Bash"],"patterns":["deploy"]}
+        ]});
+        fs::write(skill.join("daemon/pretool_rules.json"), rules.to_string()).unwrap();
+        assert!(install(&root, &skill, "antigravity", "guard_commands", false)
+            .status
+            .success());
+        let path = root.join(".gemini/config/hooks.json");
+        let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let (_, cmd) = commands_for(&doc, "guard_commands").pop().unwrap();
+        assert!(cmd.starts_with(&format!("\"{}\" ", installed.display())));
+        let mut event = antigravity_event("PreToolUse", &skill);
+        let check = |event: &Value, rule: &str| {
+            let reply = decision(&run_registered(&cmd, event, &root));
+            assert_eq!(reply["decision"], "deny", "{reply}");
+            assert!(reply.get("hookSpecificOutput").is_none());
+            let reason = reply["reason"].as_str().unwrap();
+            assert!(reason.contains(rule), "{reason}");
+            reason.to_owned()
+        };
+        assert!(check(&event, "publish").contains("Guard warning: warn"));
+        event["toolCall"] = json!({"name":"edit_file","args":{
+            "Path":"/workspace/.env","Target":"old","Replacement":"new"
+        }});
+        check(&event, "private");
+        let args = json!({"title":"deny fixture"});
+        event["toolCall"] = json!({"name":"mcp_t3-code_delegate_task","args":args});
+        check(&event, "delegation");
+        event["toolCall"] = json!({"name":"call_mcp_tool","args":{
+            "ServerName":"t3-code","ToolName":"delegate_task","Arguments":args
+        }});
+        check(&event, "delegation");
+        event["toolCall"]["args"]["ServerName"] = json!("other");
+        let reply = decision(&run_registered(&cmd, &event, &root));
+        assert_eq!(reply["decision"], "allow", "{reply}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn installed_guard_honours_the_safety_overlay_switch() {
         let root = scratch("overlay");
         let skill = root.join("skill");

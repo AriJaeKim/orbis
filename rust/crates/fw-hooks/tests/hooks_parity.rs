@@ -1528,20 +1528,14 @@ fn auto_refill_shim_requires_opt_in_and_fresh_snapshot() {
         }]
     });
     fs::write(&state, observation.to_string()).unwrap();
-    let invoke = || {
-        let (code, out, err) = run_shim(
-            &[
-                "--module",
-                "auto_refill",
-                "--skill-dir",
-                skill.to_str().unwrap(),
-            ],
-            br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#,
-        );
+    let invoke_with = |input: &[u8]| {
+        let args = ["--module", "auto_refill", "--skill-dir", skill.to_str().unwrap()];
+        let (code, out, err) = run_shim(&args, input);
         assert_eq!(code, 0);
         assert!(err.is_empty());
         out
     };
+    let invoke = || invoke_with(br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#);
     assert!(invoke().is_empty());
     fs::write(
         &config,
@@ -1563,6 +1557,11 @@ fn auto_refill_shim_requires_opt_in_and_fresh_snapshot() {
             }
         })
     );
+    let native = invoke_with(br#"{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"/tmp/demo"}}}"#);
+    let doc: Value = serde_json::from_slice(&native).unwrap();
+    assert_eq!(doc["decision"], "allow");
+    assert!(doc["reason"].as_str().unwrap().contains("build-42"));
+    assert!(doc.get("hookSpecificOutput").is_none());
     for observed_at in [now - 61, now + 3600] {
         observation["observed_at"] = json!(observed_at);
         fs::write(&state, observation.to_string()).unwrap();

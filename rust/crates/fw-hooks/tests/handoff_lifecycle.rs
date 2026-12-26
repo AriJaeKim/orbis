@@ -571,3 +571,42 @@ fn antigravity_invocation_and_idle_stop_reach_the_snapshot_handler() {
     send("Stop", "child", true);
     assert_eq!(host.snapshot().unwrap(), snapshot);
 }
+
+#[test]
+fn antigravity_tool_loop_keeps_manual_handoff_until_the_next_prompt() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let host = Host::new("agy-repeat", json!({"manual_handoff":"replace_stale"}));
+    let mut event = crate::antigravity_prompt();
+    event["cwd"] = json!(host.0);
+    let send = |now, input: &Value| {
+        let out = host.send_raw(now, input.to_string().as_bytes());
+        assert!(out.status.success(), "{out:?}");
+    };
+    send(NOW, &event);
+    let manual = "Manual handoff written during a tool call\n";
+    let path = host.path("handoff.md");
+    fs::write(&path, manual).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339(NOW).unwrap().timestamp() as u64;
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(start + 1))
+        .unwrap();
+
+    event["invocationNum"] = json!(4);
+    send("2026-12-22T12:00:10Z", &event);
+    let mut stop = event.clone();
+    stop["hookEventName"] = json!("Stop");
+    stop["continuationActive"] = json!(false);
+    send("2026-12-22T12:00:11Z", &stop);
+    assert_eq!(host.snapshot().as_deref(), Some(manual));
+
+    event["lastUserInput"] = json!("Start the next task");
+    event["invocationNum"] = json!(5);
+    send("2026-12-22T12:00:20Z", &event);
+    stop["lastUserInput"] = event["lastUserInput"].clone();
+    send("2026-12-22T12:00:21Z", &stop);
+    assert!(host.snapshot().unwrap().contains("at an idle Stop"));
+}

@@ -1,5 +1,7 @@
 use serde_json::{json, Map, Value};
 
+pub(crate) const PROMPT_DIGEST: &str = "last_user_input_sha256";
+
 /// Remember which reply the host understands before folding aliases. Flat
 /// sessionId/toolName adapters still use the original hookSpecificOutput.
 #[derive(Clone, Copy, Default)]
@@ -40,10 +42,12 @@ impl Wire {
                     }
                     _ => "deny",
                 };
-                let reason = inner["permissionDecisionReason"]
-                    .as_str()
-                    .or(context)
-                    .unwrap_or("");
+                let reason = [inner["permissionDecisionReason"].as_str(), context]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 json!({"decision": action, "reason": reason})
             }
             Self::Context => match context {
@@ -72,8 +76,12 @@ impl Wire {
 pub(crate) fn prefix(data: &[u8]) -> (Wire, bool) {
     use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
-    struct EventName<'a>(&'a mut Wire, &'a mut bool);
-    impl<'de> Visitor<'de> for EventName<'_> {
+    #[derive(Default)]
+    struct Header {
+        fields: Map<String, Value>,
+        submit: bool,
+    }
+    impl<'de> Visitor<'de> for &mut Header {
         type Value = ();
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -82,25 +90,31 @@ pub(crate) fn prefix(data: &[u8]) -> (Wire, bool) {
 
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
             let mut seen_name = false;
+            let mut ambiguous = false;
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
-                    "hook_event_name" | "hookEventName" if !seen_name => {
+                    "hook_event_name" | "hookEventName" => {
+                        ambiguous |= seen_name;
                         seen_name = true;
+                        self.submit = false;
                         let name = map.next_value::<String>()?;
-                        if key == "hookEventName" && name == "PreToolUse" {
-                            *self.0 = Wire::Tool;
-                        }
-                        *self.1 = matches!(name.as_str(), "UserPromptSubmit" | "PreInvocation");
+                        self.submit = !ambiguous
+                            && matches!(name.as_str(), "UserPromptSubmit" | "PreInvocation");
+                        self.fields.insert(key, Value::String(name));
                     }
                     "toolCall" => {
-                        *self.0 = Wire::Tool;
-                        *self.1 = false;
+                        self.fields.insert(key, Value::Null);
+                        self.submit = false;
                         return Ok(());
                     }
-                    "hook_event_name" | "hookEventName" | "tool_name" | "tool_input"
-                    | "toolName" | "toolInput" => {
-                        *self.1 = false;
-                        return Ok(());
+                    "tool_name" | "tool_input" | "toolName" | "toolInput" => {
+                        ambiguous = true;
+                        self.submit = false;
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                    "conversationId" | "lastUserInput" => {
+                        self.fields.insert(key, Value::Null);
+                        map.next_value::<IgnoredAny>()?;
                     }
                     _ => {
                         map.next_value::<IgnoredAny>()?;
@@ -110,13 +124,11 @@ pub(crate) fn prefix(data: &[u8]) -> (Wire, bool) {
             Ok(())
         }
     }
-    let mut wire = Wire::Standard;
-    let mut submit = false;
+    let mut header = Header::default();
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     // The rest of the object may be incomplete after an I/O error.
-    let _ = serde_json::Deserializer::from_slice(data)
-        .deserialize_map(EventName(&mut wire, &mut submit));
-    (wire, submit)
+    let _ = serde_json::Deserializer::from_slice(data).deserialize_map(&mut header);
+    (Wire::detect(&Value::Object(header.fields)), header.submit)
 }
 
 pub(crate) fn decode(event: Value) -> Option<(Wire, Value)> {
@@ -202,11 +214,24 @@ fn tool_call(event: &mut Map<String, Value>, mut call: Value) -> Option<()> {
     Some(())
 }
 
-/// Antigravity uses camelCase and sends PreInvocation at the prompt boundary.
+/// Antigravity sends PreInvocation before every model call, including tool loops.
 /// Reject ambiguous copies of a field, especially the idle and subagent guards.
 pub(crate) fn normalize(mut payload: Value) -> Option<Value> {
     let event = payload.as_object_mut()?;
     let native_conversation = event.contains_key("conversationId");
+    // Only the host's original input can establish the turn fingerprint.
+    if event.contains_key(PROMPT_DIGEST) {
+        return None;
+    }
+    if native_conversation
+        && event.get("hookEventName").and_then(Value::as_str)
+            == Some(crate::registry::PRE_INVOCATION)
+    {
+        if let Some(text) = event.get("lastUserInput").and_then(Value::as_str) {
+            let digest = crate::handoff_snapshot::sha256_hex(text.as_bytes());
+            event.insert(PROMPT_DIGEST.into(), Value::String(digest));
+        }
+    }
     if event.contains_key("lastUserInput") && event.contains_key("user_prompt") {
         return None;
     }
@@ -274,6 +299,48 @@ mod tests {
     }
 
     #[test]
+    fn native_detection_uses_top_level_markers_on_error_paths() {
+        let denied = json!({"hookSpecificOutput":{"permissionDecision":"deny"}});
+        for (input, native) in [
+            (
+                r#"{"hookEventName":"PreToolUse","toolName":"Bash","toolInput":{}}"#,
+                false,
+            ),
+            (
+                r#"{"hookEventName":"PreToolUse","toolInput":{"toolCall":{}}}"#,
+                false,
+            ),
+            (
+                r#"{"conversationId":"id","hookEventName":"PreToolUse"}"#,
+                true,
+            ),
+            (
+                r#"{"hookEventName":"PreToolUse","lastUserInput":"text"}"#,
+                true,
+            ),
+            (r#"{"toolCall":{}}"#, true),
+        ] {
+            let event: Value = serde_json::from_str(input).unwrap();
+            let reply = prefix(input.as_bytes()).0.reply(denied.clone());
+            assert_eq!(reply, Wire::detect(&event).reply(denied.clone()));
+            assert_eq!(reply.get("decision").is_some(), native, "{input}");
+        }
+        let (wire, _) = prefix(br#"{"hookEventName":"PreToolUse","toolName":"Bash","toolInput":"#);
+        assert_eq!(wire.reply(denied.clone()), denied);
+    }
+
+    #[test]
+    fn native_decisions_keep_both_the_rule_and_warning() {
+        for decision in ["ask", "deny"] {
+            let reply = Wire::Tool.reply(json!({"hookSpecificOutput":{
+                "permissionDecision":decision, "permissionDecisionReason":"rule",
+                "additionalContext":"warning"
+            }}));
+            assert_eq!(reply, json!({"decision":decision,"reason":"rule\nwarning"}));
+        }
+    }
+
+    #[test]
     fn native_file_calls_match_default_guard_rules() {
         use crate::guards::{config, evaluate, PATHS};
 
@@ -303,7 +370,7 @@ mod tests {
     fn rejects_ambiguous_native_arguments_and_prompt_fields() {
         let call = json!({"name":"run_command","args":{"CommandLine":"test","command":"other"}});
         assert!(normalize(json!({"hookEventName":"PreToolUse","toolCall":call})).is_none());
-        for key in ["prompt", "user_prompt"] {
+        for key in ["prompt", "user_prompt", PROMPT_DIGEST] {
             let mut event = json!({"hookEventName":"PreInvocation","lastUserInput":"native"});
             event[key] = json!("decoy");
             assert!(normalize(event).is_none());

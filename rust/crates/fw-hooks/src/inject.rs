@@ -217,6 +217,81 @@ pub fn compact_lines<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
     out
 }
 
+/// Each shim runs in a separate process. Claim the prompt before querying
+/// the local daemon, including when there will be no matching results.
+pub(crate) fn once_per_prompt(
+    event: &Value,
+    skill: Option<&Path>,
+    module: &str,
+    evaluate: impl FnOnce() -> Option<Value>,
+) -> Option<Value> {
+    let Some(digest) = event.get(crate::event::PROMPT_DIGEST) else {
+        return evaluate();
+    };
+    let conversation = event["conversation_id"].as_str()?.trim();
+    if conversation.is_empty() {
+        return None;
+    }
+    let key = format!("{module}:{:x}", Sha256::digest(conversation.as_bytes()));
+    if claim_prompt(skill?, key, digest) == Some(true) {
+        evaluate()
+    } else {
+        // A concurrent shim or an unavailable state store must not duplicate
+        // persistent context. Never hold the lock across retrieval.
+        Some(json!({}))
+    }
+}
+
+fn claim_prompt(skill: &Path, key: String, digest: &Value) -> Option<bool> {
+    use crate::core_compat::storage::lock_sidecar;
+    use crate::registry::DAEMON_DIR_NAME;
+    use std::time::Duration;
+
+    const FILE: &str = "prompt-inject-dedup.json";
+    const MAX_BYTES: usize = 128 * 1024;
+    const MAX_ENTRIES: usize = 512;
+    let root = fw_core::storage::open_verified_dir(skill).ok()?;
+    let daemon = skill.join(DAEMON_DIR_NAME);
+    let dir = match root.open_subdir(DAEMON_DIR_NAME) {
+        // A lesson store can live directly under the skill directory.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::create_dir(&daemon);
+            root.open_subdir(DAEMON_DIR_NAME).ok()?
+        }
+        result => result.ok()?,
+    };
+    let _lock = lock_sidecar(
+        &daemon.join("prompt-inject-dedup.lock"),
+        Duration::from_millis(250),
+        Duration::from_millis(10),
+    )
+    .ok()?;
+    let mut seen = match dir.bounded_read(FILE, MAX_BYTES) {
+        Ok(bytes) => match parse_strict(&bytes, JsonLimits::strict(MAX_BYTES, 2)).ok()? {
+            Value::Object(map) if map.len() <= MAX_ENTRIES => map,
+            _ => return None,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(_) => return None,
+    };
+    if seen.get(&key) == Some(digest) {
+        return Some(false);
+    }
+    // preserve_order keeps the most recently changed conversations last.
+    seen.shift_remove(&key);
+    if seen.len() == MAX_ENTRIES {
+        let oldest = seen.keys().next()?.clone();
+        seen.shift_remove(&oldest);
+    }
+    seen.insert(key, digest.clone());
+    let bytes = serde_json::to_vec(&seen).ok()?;
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    dir.atomic_replace(FILE, &bytes).ok()?;
+    Some(true)
+}
+
 /// First [`HASH_HEX_CHARS`] lowercase hex characters of the line's SHA-256.
 pub fn line_hash(line: &str) -> String {
     let digest = format!("{:x}", Sha256::digest(line.as_bytes()));

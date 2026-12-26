@@ -1302,7 +1302,7 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode_lower(&Sha256::digest(bytes))
 }
 
@@ -1619,21 +1619,7 @@ fn evaluate_event_with_env_hint(
 
     if event_name == Some("UserPromptSubmit") {
         if config.options.manual_handoff == ManualHandoffPolicy::ReplaceStale {
-            if let Ok(safe_state_root) = ensure_state_root_safe(&config.options.state_root) {
-                if let Some(state_path) = session_state_path(&safe_state_root, event) {
-                    if check_leaf_regular(&state_path).is_ok() {
-                        let payload = serde_json::to_vec(&json!({ "turn_started_at": now_f64 }))
-                            .unwrap_or_default();
-                        let _ = atomic_write_bytes(
-                            &state_path,
-                            &payload,
-                            true,
-                            ATOMIC_WRITE_RETRIES,
-                            ATOMIC_WRITE_RETRY_BASE_MS,
-                        );
-                    }
-                }
-            }
+            let _ = lifecycle::record_turn_start(event, config, now_f64);
         }
         return Ok(false);
     }

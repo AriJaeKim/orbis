@@ -899,13 +899,12 @@ pub fn run_io(
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    if !raw.iter().any(|b| !b.is_ascii_whitespace()) {
-        return;
-    }
     let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
         return;
     };
-    if let Some(envelope) = evaluate_event(&event, &cfg) {
+    let skill = cfg.skill_dir.as_deref();
+    let evaluate = || evaluate_event(&event, &cfg);
+    if let Some(envelope) = crate::inject::once_per_prompt(&event, skill, MODULE_NAME, evaluate) {
         let encoded = to_python_json_compact(&wire.reply(envelope));
         let _ = stdout.write_all(encoded.as_bytes());
         let _ = stdout.write_all(b"\n");

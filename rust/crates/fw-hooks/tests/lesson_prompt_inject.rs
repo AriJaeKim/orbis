@@ -27,6 +27,14 @@ fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
                     "category": "engineering",
                     "state": "proposed",
                     "nodes": ["clippy-gate"]
+                },
+                {
+                    "id": "L000003",
+                    "claim": "Refresh the deployment manifest and validate staging artifacts",
+                    "category": "engineering",
+                    "op": "add_check_step",
+                    "state": "active",
+                    "nodes": ["deployment"]
                 }
             ]
         }))
@@ -77,14 +85,22 @@ fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
     assert!(!ctx.contains("L000002"));
 
     let args = ["--module", "lesson_prompt_inject", "--skill-dir", skill.to_str().unwrap()];
-    let agy = crate::antigravity_prompt().to_string();
-    let (code, out, _) = run_shim(&args, agy.as_bytes());
+    let mut agy = crate::antigravity_prompt();
+    let (code, out, _) = run_shim(&args, agy.to_string().as_bytes());
     assert_eq!(code, 0);
     let doc: Value = serde_json::from_slice(&out).unwrap();
     assert!(doc.get("hookSpecificOutput").is_none());
     let text = doc["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
     assert!(text.contains("L000001") && !text.contains("L000002"));
-    assert!(run_shim(&args, agy.as_bytes()).1.is_empty(), "deduplicate by host session");
+    assert!(!text.contains("L000003"));
+    agy["invocationNum"] = json!(4);
+    let (_, repeat, _) = run_shim(&args, agy.to_string().as_bytes());
+    assert_eq!(serde_json::from_slice::<Value>(&repeat).unwrap(), json!({}));
+    agy["lastUserInput"] = json!("Refresh the deployment manifest and validate staging artifacts");
+    let (_, next, _) = run_shim(&args, agy.to_string().as_bytes());
+    let doc: Value = serde_json::from_slice(&next).unwrap();
+    let text = doc["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(text.contains("L000003") && !text.contains("L000001"));
 
     // 2) --module lesson_prompt_inject --config PATH also dispatches cleanly.
     let (cfg_code, cfg_out, cfg_err) = run_shim(
@@ -146,4 +162,33 @@ fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
         "broken stdout pipe must exit 0, stderr: {}",
         String::from_utf8_lossy(&broken_out.stderr)
     );
+}
+
+#[test]
+fn antigravity_prompt_claims_are_independent_across_injectors_and_conversations() {
+    let dir = TempDir::new("agy-prompts");
+    let skill = dir.path();
+    let config = json!({"enabled":true,"modules":{
+        "lesson_prompt_inject":{"enabled":true}, "rag_inject":{"enabled":true}
+    }});
+    fs::write(skill.join("hooks-config.json"), config.to_string()).unwrap();
+    let invoke = |module: &str, input: &Value| {
+        let args = ["--module", module, "--skill-dir", skill.to_str().unwrap()];
+        let (code, out, _) = run_shim(&args, input.to_string().as_bytes());
+        assert_eq!(code, 0);
+        out
+    };
+    let prompt = crate::antigravity_prompt();
+    let mut other = prompt.clone();
+    other["conversationId"] = json!("another-conversation");
+    for module in ["lesson_prompt_inject", "rag_inject"] {
+        // No configured lessons or local API. The initial lookup yields no
+        // matches, and only a repeated call short-circuits with an empty object.
+        assert!(invoke(module, &prompt).is_empty());
+        assert!(invoke(module, &other).is_empty());
+        for event in [&prompt, &other] {
+            let repeated: Value = serde_json::from_slice(&invoke(module, event)).unwrap();
+            assert_eq!(repeated, json!({}));
+        }
+    }
 }

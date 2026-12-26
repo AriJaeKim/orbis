@@ -202,6 +202,29 @@ pub(super) fn dispatch(ctx: &Context<'_>) -> Reply {
     handled.unwrap_or_else(|| Reply::idle(name))
 }
 
+/// A native tool loop must not move the start past a manual handoff.
+pub(super) fn record_turn_start(
+    event: &Map<String, Value>,
+    config: &HandoffSnapshotConfig,
+    now: f64,
+) -> io::Result<()> {
+    use crate::event::PROMPT_DIGEST;
+
+    let mut state = SessionState::load(config, event, super::STATE_PREFIX)?;
+    if let Some(digest) = event.get(PROMPT_DIGEST) {
+        if state.data.get(PROMPT_DIGEST) == Some(digest)
+            && state.data.get("turn_started_at").is_some_and(Value::is_number)
+        {
+            return Ok(());
+        }
+        state.data.insert(PROMPT_DIGEST.into(), digest.clone());
+    } else {
+        state.data.shift_remove(PROMPT_DIGEST);
+    }
+    state.data.insert("turn_started_at".into(), json!(now));
+    state.save()
+}
+
 /// Per-session lifecycle state, locked for as long as it is held.
 pub(super) struct SessionState {
     path: PathBuf,
@@ -214,13 +237,21 @@ impl SessionState {
     /// Lock and load the state. An unreadable file is an error: a rate limit or a spent
     /// block that cannot be read must never look unused.
     pub(super) fn open(ctx: &Context<'_>) -> io::Result<Self> {
+        Self::load(ctx.config, ctx.event, STATE_PREFIX)
+    }
+
+    fn load(
+        config: &HandoffSnapshotConfig,
+        event: &Map<String, Value>,
+        prefix: &str,
+    ) -> io::Result<Self> {
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
-        let root = ensure_state_root_safe(&ctx.config.options.state_root)?;
-        let key = session_key(STATE_PREFIX, ctx.event).ok_or_else(|| invalid("no session"))?;
+        let root = ensure_state_root_safe(&config.options.state_root)?;
+        let key = session_key(prefix, event).ok_or_else(|| invalid("no session"))?;
         let path = root.join(format!("{key}.json"));
         let lock = lock_sidecar(&root.join(format!("{key}.lock")), LOCK_WAIT, LOCK_POLL)
             .map_err(|_| invalid("state lock unavailable"))?;
-        let max_bytes = ctx.config.limits.state_bytes;
+        let max_bytes = config.limits.state_bytes;
         let data = match read_bytes_bounded(&path, Some(&root), max_bytes) {
             (_, ReadState::Missing) => Map::new(),
             (Some(bytes), ReadState::Ok) => {
