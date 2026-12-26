@@ -328,6 +328,67 @@ fn rejected_proposal_leaves_default_search_immediately() {
 }
 
 #[test]
+fn rejected_verdict_replays_the_verifier_and_conflict_links() {
+    for (store, supported, duplicates) in [
+        ("coach-lessons.json", false, json!([])),
+        ("lessons.sqlite3", false, json!([])),
+        ("coach-lessons.json", true, json!(["L000001"])),
+        // A later policy rejection must retain the earlier verifier's verdict.
+        ("lessons.sqlite3", true, json!([])),
+    ] {
+        let dir = TempDir::new("reject-replay");
+        let mut config = enabled_config("on", "off", true, 20);
+        config["workflow_rules"]["coach"]["store_file"] = json!(store);
+        dir.write("config.json", &config.to_string());
+        let mut proposer = server_for(&dir, Some("N"));
+        let mut verifier = server_for(&dir, Some("TC"));
+        for claim in ["Run quartzlint first.", "Skip quartzlint on releases."] {
+            let proposed = call_tool(
+                &mut proposer,
+                PROPOSE_TOOL,
+                json!({
+                    "claim":claim, "category":"engineering", "op":"annotate",
+                    "node_ids":["rust-gate"], "evidence":[{"kind":"collab","ref":"42"}]
+                }),
+            );
+            assert_eq!(
+                proposed["result"]["structuredContent"]["ok"], true,
+                "{proposed}"
+            );
+        }
+        let result = call_tool(
+            &mut verifier,
+            VERIFY_TOOL,
+            json!({
+                "lesson_id":"L000002", "verdict":{"supported":supported, "generalizable":true,
+                "duplicates":duplicates, "conflicts":["L000001"], "class":"L3", "note":"Conflicting advice."}
+            }),
+        );
+        assert_eq!(
+            result["result"]["structuredContent"]["state"], "rejected",
+            "{result}"
+        );
+        let mut reader = server_for(&dir, None);
+        let got = call_tool(&mut reader, GET_TOOL, json!({"id":"L000002"}));
+        assert_eq!(
+            got["result"]["structuredContent"]["lesson"]["verifier"],
+            "TC"
+        );
+        let search = call_tool(
+            &mut reader,
+            SEARCH_TOOL,
+            json!({"query":"quartzlint","status":"rejected"}),
+        );
+        assert_eq!(
+            search["result"]["structuredContent"]["results"][0]["edges"],
+            json!([{
+                "src":"L000002", "kind":"contradicts", "dst":"L000001", "via":"verdict"
+            }])
+        );
+    }
+}
+
+#[test]
 fn concurrent_propose_uses_oslock_without_lost_events_or_id_collisions() {
     let dir = TempDir::new("oslock-concurrent");
     dir.write(

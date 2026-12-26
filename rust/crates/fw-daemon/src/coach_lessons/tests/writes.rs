@@ -357,6 +357,57 @@ fn concurrent_lock_retry_waits_cleanly_and_serializes_writes() {
 }
 
 #[test]
+fn concurrent_retries_cannot_allocate_a_second_id_for_a_pending_claim() {
+    let root = crate::storage::tests::TempDir::new("fw-coach-pending-retry");
+    let path = root.path().join("coach-lessons.json");
+    let original = json!({
+        "lessons": [], "seq": 7,
+        "pending_l2": [{"id":"L000042", "claim":"Review before release", "category":"policy"}]
+    })
+    .to_string();
+    fs::write(&path, &original).unwrap();
+    let mut request = ProposeLessonRequest {
+        proposer: "worker".to_owned(),
+        claim: "REVIEW  before\nrelease".to_owned(),
+        category: "Policy".to_owned(),
+        title: None,
+        op: None,
+        nodes: vec![],
+        note: None,
+        expected_seq: None,
+    };
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let retry = || {
+            barrier.wait();
+            propose_lesson_in_path(&path, &request)
+        };
+        let worker = scope.spawn(retry);
+        assert_eq!(retry(), Err(CoachWriteError::DuplicateLesson));
+        assert_eq!(
+            worker.join().unwrap(),
+            Err(CoachWriteError::DuplicateLesson)
+        );
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    request.category = "engineering".to_owned();
+    let distinct = propose_lesson_in_path(&path, &request).unwrap();
+    assert_eq!(distinct.lesson.id, "L000043");
+    assert_eq!(distinct.seq, 8);
+    assert_eq!(
+        propose_lesson_in_path(&path, &request),
+        Err(CoachWriteError::DuplicateLesson)
+    );
+    let exhausted = original.replace("L000042", &format!("L{}", u64::MAX));
+    fs::write(&path, &exhausted).unwrap();
+    assert_eq!(
+        propose_lesson_in_path(&path, &request),
+        Err(CoachWriteError::StoreLimitReached)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), exhausted);
+}
+
+#[test]
 fn write_preserves_pending_l2_and_extra_fields_and_requires_string_proposer_on_verify() {
     let root = temp_root("fw-coach-preserve-l2");
     let path = root.join("coach-lessons.json");

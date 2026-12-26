@@ -39,7 +39,7 @@ pub(super) struct StoredLessonRecord {
 pub(super) struct StoredLessonStore {
     top_level: Map<String, Value>,
     pub(super) records: Vec<StoredLessonRecord>,
-    pub(super) pending_l2_ids: HashSet<String>,
+    pub(super) pending_l2: Vec<CoachLessonView>,
     pub(super) seq: u64,
     pub(super) audit_log: Vec<Value>,
 }
@@ -176,7 +176,7 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
         return Ok(StoredLessonStore {
             top_level: Map::new(),
             records: Vec::new(),
-            pending_l2_ids: HashSet::new(),
+            pending_l2: Vec::new(),
             seq: 0,
             audit_log: Vec::new(),
         });
@@ -187,8 +187,8 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
         ..Limits::default()
     };
     let value = parse_strict(&bytes, limits).map_err(|_| invalid("corrupt coach lessons JSON"))?;
-    let (top_level, items, pending_l2_ids, seq, audit_log) = match value {
-        Value::Array(arr) => (Map::new(), arr, HashSet::new(), 0, Vec::new()),
+    let (top_level, items, pending_l2, seq, audit_log) = match value {
+        Value::Array(arr) => (Map::new(), arr, Vec::new(), 0, Vec::new()),
         Value::Object(mut map) => {
             if let Some(version) = map.get("schema_version")
                 && version.as_u64() != Some(u64::from(SCHEMA_VERSION))
@@ -209,15 +209,14 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
                 Some(Value::Array(arr)) => arr,
                 Some(_) => return Err(invalid("coach lessons audit_log must be a JSON array")),
             };
-            let mut pending_ids = HashSet::new();
-            if let Some(pending_val) = map.get("pending_l2") {
+            let pending_l2 = if let Some(pending_val) = map.get("pending_l2") {
                 let pending_arr = pending_val
                     .as_array()
                     .ok_or_else(|| invalid("pending_l2 must be a JSON array"))?;
-                for pending in parse_lesson_array(pending_arr, Some("l2_pending"))? {
-                    pending_ids.insert(pending.id);
-                }
-            }
+                parse_lesson_array(pending_arr, Some("l2_pending"))?
+            } else {
+                Vec::new()
+            };
             if let Some(avail) = map.get("available") {
                 let Some(flag) = avail.as_bool() else {
                     return Err(invalid("coach lessons available must be a boolean"));
@@ -228,14 +227,14 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
                     {
                         return Err(invalid("unavailable snapshot must not carry lessons"));
                     }
-                    if !pending_ids.is_empty() {
+                    if !pending_l2.is_empty() {
                         return Err(invalid("unavailable snapshot must not carry pending_l2"));
                     }
                     map.remove("lessons");
                     return Ok(StoredLessonStore {
                         top_level: map,
                         records: Vec::new(),
-                        pending_l2_ids: pending_ids,
+                        pending_l2,
                         seq,
                         audit_log,
                     });
@@ -247,7 +246,7 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
             let Value::Array(arr) = lessons_val else {
                 return Err(invalid("coach lessons object must contain a lessons array"));
             };
-            (map, arr, pending_ids, seq, audit_log)
+            (map, arr, pending_l2, seq, audit_log)
         }
         _ => return Err(invalid("coach lessons JSON must be an object or array")),
     };
@@ -321,7 +320,7 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
     Ok(StoredLessonStore {
         top_level,
         records: out,
-        pending_l2_ids,
+        pending_l2,
         seq,
         audit_log,
     })
