@@ -14,6 +14,7 @@ impl ScheduleDispatcher for ScriptedDispatcher {
             .unwrap()
             .push((run.name.clone(), run.run_number));
         match run.name.as_str() {
+            "clock-lost" => Err(CONSOLE_BUSY.into()),
             "fails" => Err("provider\nunreachable".into()),
             "panics" => panic!("scripted dispatcher panic"),
             "quiet" => Ok(String::new()),
@@ -489,20 +490,39 @@ fn schedule_console_busy_deadline_survives_retries_and_ram_deferral() {
     let mut req = interval_req("busy", 3600);
     req.execution_mode = ExecutionMode::Console;
     let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(Busy));
+    let clock = service.test_admission_clock();
     let record = service.store().create(req, 1).unwrap();
     service.request_run(&record.id, 2).unwrap();
     assert_eq!(service.tick(3).deferred_busy, 1);
-    // The first refusal is stamped with real elapsed time, so read it back.
-    let since = *service.lock_retries().busy_since.values().next().unwrap();
-    let timeout_ms = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
-    assert_eq!(service.tick(since + timeout_ms / 2).deferred_busy, 1);
+    let timeout_ms = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64;
+    // A forward step cannot expire the run. A rollback cannot postpone retries.
+    assert_eq!(service.tick(1_000_000).deferred_busy, 1);
+    clock.advance(timeout_ms / 2);
+    assert_eq!(service.tick(4).deferred_busy, 1);
     let service = service.with_ram_probe(Arc::new(|| Some(99.0)));
-    assert_eq!(service.tick(since + timeout_ms - 1).failed, 0);
-    assert_eq!(service.tick(since + timeout_ms).failed, 1);
+    clock.advance(timeout_ms / 2 - 1);
+    assert_eq!(service.tick(5).deferred_ram, 1);
+    clock.advance(1);
+    assert_eq!(service.tick(5).failed, 1);
     assert_eq!(service.pending_runs(), 0);
     let record = service.store().get(&record.id).unwrap().unwrap();
     assert_eq!(record.run_history[0].status, OccurrenceStatus::Failed);
     assert!(record.last_outcome.unwrap().contains("timed out"));
+}
+
+#[test]
+fn admission_fails_closed_if_the_boot_clock_is_lost() {
+    let dispatcher = Arc::new(ScriptedDispatcher::default());
+    let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatcher.clone()));
+    let clock = service.test_admission_clock();
+    let mut request = interval_req("clock-lost", 3600);
+    request.execution_mode = ExecutionMode::Console;
+    let record = service.store().create(request, 1).unwrap();
+    service.request_run(&record.id, 2).unwrap();
+    assert_eq!(service.tick(3).deferred_busy, 1);
+    clock.reboot();
+    assert_eq!(service.tick(4).failed, 1);
+    assert_eq!(dispatcher.seen.lock().unwrap().len(), 1);
 }
 
 #[test]

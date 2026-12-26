@@ -43,11 +43,32 @@ pub fn provider_pre_reset_burn_window_mins(profiles: &Value, provider: &str) -> 
     }
 }
 
-/// Both standard gate meters must be fresh, below exhaustion, and have a future reset.
+/// A wall-clock step must not move a cached observation into the burn window.
+/// Require a fresh observation already inside it, and a countdown that has only
+/// decreased since then. An impossible window makes the whole decision unknown.
+pub fn pre_reset_burn_window_state(
+    reset_in_s: f64,
+    age_s: f64,
+    duration_mins: f64,
+    window_mins: u64,
+) -> Option<bool> {
+    let observed_left_s = reset_in_s + age_s;
+    if !(0.0..=crate::maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S).contains(&age_s)
+        || !reset_in_s.is_finite()
+        || reset_in_s <= 0.0
+        || !duration_mins.is_finite()
+        || observed_left_s > duration_mins * SECONDS_PER_MINUTE as f64
+    {
+        return None;
+    }
+    Some(in_pre_reset_burn_window(observed_left_s, window_mins))
+}
+
+/// Both standard gate meters must supply fresh (usage, observation, reset) readings.
 pub fn gate_pre_reset_burn_active(
     profiles: &Value,
     provider: &str,
-    mut fresh_meter: impl FnMut(&str) -> Option<(f64, f64)>,
+    mut fresh_meter: impl FnMut(&str) -> Option<(f64, f64, f64)>,
     now_s: f64,
 ) -> bool {
     let window_mins = provider_pre_reset_burn_window_mins(profiles, provider);
@@ -55,18 +76,23 @@ pub fn gate_pre_reset_burn_active(
         return false;
     }
     let mut in_window = false;
-    for window in ["five_hour", "weekly"] {
-        let Some((used_pct, reset_s)) = fresh_meter(window) else {
+    use crate::maximize_usage::{FIVE_HOUR_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES};
+    for (window, minutes) in [
+        ("five_hour", FIVE_HOUR_WINDOW_MINUTES),
+        ("weekly", WEEKLY_WINDOW_MINUTES),
+    ] {
+        let Some((used_pct, observed_s, reset_s)) = fresh_meter(window) else {
             return false;
         };
-        let reset_in_s = reset_s - now_s;
-        if !(0.0..QUOTA_EXHAUSTED_PCT).contains(&used_pct)
-            || !reset_in_s.is_finite()
-            || reset_in_s <= 0.0
-        {
+        if !(0.0..QUOTA_EXHAUSTED_PCT).contains(&used_pct) {
             return false;
         }
-        in_window |= in_pre_reset_burn_window(reset_in_s, window_mins);
+        let Some(active) =
+            pre_reset_burn_window_state(reset_s - now_s, now_s - observed_s, minutes, window_mins)
+        else {
+            return false;
+        };
+        in_window |= active;
     }
     in_window
 }
@@ -345,9 +371,9 @@ mod pre_reset_tests {
         let meters = |week_pct, week_reset: Option<f64>| {
             move |window: &str| {
                 if window == "five_hour" {
-                    Some((99.5, reset))
+                    Some((99.5, now, reset))
                 } else {
-                    week_reset.map(|reset| (week_pct, reset))
+                    week_reset.map(|reset| (week_pct, now, reset))
                 }
             }
         };
@@ -385,6 +411,32 @@ mod pre_reset_tests {
             0.0,
             DEFAULT_PRE_RESET_BURN_WINDOW_MINS
         ));
+    }
+
+    #[test]
+    fn gate_pre_reset_burn_requires_an_in_window_observation() {
+        let now = 1_000_000.0;
+        let reset = now + 1_800.0;
+        let active = |observed, at| {
+            gate_pre_reset_burn_active(&json!({}), "claude", |_| Some((50., observed, reset)), at)
+        };
+        assert!(!active(now - 1., now));
+        assert!(!active(now + 1., now));
+        assert!(active(now, now + 60.));
+        assert!(!active(now, reset));
+    }
+
+    #[test]
+    fn pre_reset_burn_rejects_stale_or_unbounded_countdowns() {
+        use crate::maximize_usage::{DEFAULT_MAX_TELEMETRY_AGE_S, FIVE_HOUR_WINDOW_MINUTES};
+        let state = |left, age| {
+            pre_reset_burn_window_state(left, age, FIVE_HOUR_WINDOW_MINUTES, 60)
+        };
+        assert_eq!(state(60., DEFAULT_MAX_TELEMETRY_AGE_S), Some(true));
+        assert_eq!(state(60., DEFAULT_MAX_TELEMETRY_AGE_S + 1.), None);
+        assert_eq!(state(18_000., 1.), None);
+        assert_eq!(state(f64::INFINITY, 0.), None);
+        assert_eq!(state(60., f64::NAN), None);
     }
 
     #[test]

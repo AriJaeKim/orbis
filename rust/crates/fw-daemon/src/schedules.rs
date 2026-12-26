@@ -176,7 +176,7 @@ pub(crate) const CONSOLE_BUSY: &str = "console_admission_busy";
 pub(crate) const STALE_TELEMETRY: &str = "stale_telemetry";
 /// Retry delay when a scheduled tick encounters stale telemetry (e.g. right after
 /// host reboot before the background poller writes a fresh status snapshot).
-pub(super) const STALE_TELEMETRY_RETRY_DELAY_MS: i64 = 15_000;
+pub(super) const STALE_TELEMETRY_RETRY_DELAY_MS: u64 = 15_000;
 
 pub(super) fn is_deferrable_admission(mode: ExecutionMode, reason: &str) -> bool {
     matches!(reason, STALE_TELEMETRY | crate::estop::BLOCKED)

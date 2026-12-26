@@ -266,11 +266,12 @@ fn check_busy_expiry_retry(probe_failure: bool) {
     let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher.clone()));
     let prod = access.service().unwrap();
     let row = create_oneshot(prod.store(), "expiry", ExecutionMode::Console, now);
+    let clock = prod.test_admission_clock();
     let run = prod.request_run(&row.id, now).unwrap();
     assert_eq!(prod.tick(now).deferred_busy, 1);
     let id = &run.run_history[0].occurrence_id;
     let since = prod.lock_retries().busy_since[id];
-    let deadline = since + crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+    clock.advance(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64);
     dispatcher.busy.store(false, Ordering::SeqCst);
     let marker = dir.join("schedule-outputs").join(&row.id).join("1.started");
     if probe_failure {
@@ -278,13 +279,13 @@ fn check_busy_expiry_retry(probe_failure: bool) {
     } else {
         prod.store().fail_persist_remaining.store(1, Ordering::SeqCst);
     }
-    assert!(prod.tick(deadline).store_error.is_some());
+    assert!(prod.tick(now).store_error.is_some());
     assert_eq!(prod.lock_retries().busy_since[id], since);
     if probe_failure {
         fs::remove_dir(&marker).unwrap();
     }
     assert_eq!(prod.lock_retries().waiting.len(), 1);
-    assert_eq!(prod.tick(deadline + 1).failed, 1);
+    assert_eq!(prod.tick(now + 1).failed, 1);
     assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);
     let settled = prod.store().get(&row.id).unwrap().unwrap();
     assert_eq!(settled.run_history[0].status, OccurrenceStatus::Failed);
@@ -306,12 +307,15 @@ fn busy_expiry_anchors_at_first_refused_admission_not_batch_entry() {
     let service = access.service().unwrap();
 
     let console = create_oneshot(service.store(), "[run-now] late-refusal", ExecutionMode::Console, t0);
+    let clock = service.test_admission_clock();
     let (_, run) = service.store().run_now(&console.id, t0).unwrap();
 
     // Simulate a slow earlier dispatch in the same batch that consumed almost the entire
     // 10-minute window before this Console run hit its FIRST refused admission.
     let prior_elapsed = timeout - Duration::from_secs(5);
     let started = std::time::Instant::now() - prior_elapsed;
+    clock.advance(prior_elapsed.as_millis() as u64);
+    let first_refusal = service.lock_retries().boot_ms();
     let r1 = service.dispatch_runs(vec![run.clone()], t0, started, ScheduleTickReport::default());
     assert_eq!((r1.deferred_busy, r1.failed), (1, 0), "{r1:?}");
 
@@ -320,14 +324,11 @@ fn busy_expiry_anchors_at_first_refused_admission_not_batch_entry() {
         .busy_since
         .get(&run.occurrence_id)
         .expect("first refusal must record busy_since");
-    let min_expected_anchor = t0 + prior_elapsed.as_millis() as i64;
-    assert!(
-        busy_since >= min_expected_anchor,
-        "busy_since ({busy_since}) must anchor at first refusal (>= {min_expected_anchor}), not batch entry ({t0})"
-    );
+    assert_eq!(busy_since, first_refusal);
 
     // At t0 + timeout_ms (10 min after batch entry, but only ~5s after first refusal),
     // the occurrence must NOT expire!
+    clock.advance(5_000);
     let r2 = service.tick(t0 + timeout_ms);
     assert_eq!((r2.deferred_busy, r2.failed), (1, 0), "{r2:?}");
     assert_eq!(
@@ -337,7 +338,8 @@ fn busy_expiry_anchors_at_first_refused_admission_not_batch_entry() {
     );
 
     // Once the full 10-minute window from first refusal elapses, it expires cleanly.
-    let r3 = service.tick(busy_since + timeout_ms);
+    clock.advance(prior_elapsed.as_millis() as u64);
+    let r3 = service.tick(t0 + timeout_ms);
     assert_eq!((r3.failed, r3.deferred_busy), (1, 0), "{r3:?}");
     let settled = service.store().get(&console.id).unwrap().unwrap();
     assert_eq!(settled.run_history[0].status, OccurrenceStatus::Failed);

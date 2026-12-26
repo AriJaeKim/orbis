@@ -3,6 +3,51 @@ use super::tests::{codex_from_app_server, healthy_meters, now};
 use serde_json::json;
 
 #[test]
+fn pre_reset_burn_cannot_start_by_stepping_the_clock_into_the_window() {
+    let at = now();
+    let t = at.timestamp();
+    let mut status = healthy_meters(80., 10., 10.);
+    let meter = &mut status["meters"]["claude"];
+    meter["as_of"] = json!(t);
+    meter["five_hour"]["resets_at_epoch"] = json!(t + 1_860);
+    meter["seven_day"]["resets_at_epoch"] = json!(t + 86_400);
+    let burn = |status: &Value, seconds| {
+        let now = at + chrono::Duration::seconds(seconds);
+        let report = pre_reset_burn_status(status, &json!({}), now);
+        let active = &report["providers"]["claude"]["pre_reset_burn_active"];
+        let pace = usage::provider_pace(status, &json!({}), None, "claude", now);
+        assert_eq!(active, &json!(pace.reset_burn));
+        active.clone()
+    };
+    assert_eq!(burn(&status, 0), false);
+    assert_eq!(burn(&status, 120), false);
+    status["meters"]["claude"]["as_of"] = json!(t + 120);
+    assert_eq!(burn(&status, 120), true);
+    assert_eq!(burn(&status, 119), Value::Null);
+    assert_eq!(burn(&status, 1_860), Value::Null);
+}
+
+#[test]
+fn pre_reset_burn_rejects_contradictory_age_and_impossible_companion_window() {
+    let at = now();
+    let t = at.timestamp();
+    let mut status = healthy_meters(80., 10., 10.);
+    let meter = &mut status["meters"]["claude"];
+    meter["five_hour"]["resets_at_epoch"] = json!(t + 600);
+    meter["seven_day"]["resets_at_epoch"] = json!(t + 604_800 - 120);
+    let burn = |s: &Value| usage::provider_pace(s, &json!({}), None, "claude", at).reset_burn;
+    assert_eq!(burn(&status), Some(true));
+    for age in [json!(-0.1), json!(3), json!("invalid")] {
+        status["meters"]["claude"]["age_min"] = age;
+        assert_eq!(burn(&status), None);
+    }
+    status["meters"]["claude"]["age_min"] = json!(2);
+    status["meters"]["claude"]["seven_day"]["resets_at_epoch"] = json!(t + 604_800);
+    assert_eq!(burn(&status), None);
+    assert!(!worker_capped(&status, &json!({}), "claude", at));
+}
+
+#[test]
 fn worker_capped_respects_lower_provider_caps_per_window() {
     for (window, cap) in [("five_hour", "five_hour_pct"), ("seven_day", "weekly_pct")] {
         let mut status = healthy_meters(10., 10., 10.);

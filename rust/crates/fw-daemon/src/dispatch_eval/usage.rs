@@ -102,6 +102,7 @@ pub(crate) fn provider_pace(
             toggles,
             kind,
             &read_cloud_meter(status, kind, now),
+            now,
         ),
         weekly_posture: glide.map(|(posture, _, _)| posture),
         weekly_gap_pct: glide.map(|(_, gap_pct, _)| gap_pct),

@@ -352,20 +352,7 @@ impl ScheduleService {
                     continue;
                 }
             };
-            let admission_expired = || {
-                self.lock_retries()
-                    .busy_since
-                    .get(&run.occurrence_id)
-                    .is_some_and(|since| {
-                        now_ms
-                            .saturating_add(
-                                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-                            )
-                            .saturating_sub(*since)
-                            >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis()
-                                as i64
-                    })
-            };
+            let admission_expired = || self.lock_retries().admission_expired(&run.occurrence_id);
             let expired_before_reserve = admission_expired();
             let ticket = if durable && !expired_before_reserve {
                 match self.store.reserve_execution(run) {
@@ -457,7 +444,11 @@ impl ScheduleService {
             let failed_at_ms = now_ms.saturating_add(
                 i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
             );
-            self.lock_retries().running.remove(&run.occurrence_id);
+            let failed_boot_ms = {
+                let mut retries = self.lock_retries();
+                retries.running.remove(&run.occurrence_id);
+                retries.boot_ms()
+            };
             let mut journal_release_failed = false;
             if let Some(ticket) = ticket
                 && let Err(e) = receipts::settle(
@@ -587,16 +578,20 @@ impl ScheduleService {
                             state
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
-                                .or_insert(failed_at_ms);
+                                .or_insert(failed_boot_ms);
                             state.keep_monitor_seen(&run.occurrence_id, attempt.take_seen());
                             // Busy console work is eligible on the very next tick, even
                             // when several admissions shared one logical tick time.
-                            let ready_at_ms = if reason == STALE_TELEMETRY {
-                                failed_at_ms.saturating_add(STALE_TELEMETRY_RETRY_DELAY_MS)
+                            let retry = if reason == STALE_TELEMETRY {
+                                failed_boot_ms.saturating_add(STALE_TELEMETRY_RETRY_DELAY_MS)
                             } else {
-                                now_ms
+                                failed_boot_ms
                             };
-                            state.waiting.push(RetryEntry { run: run.clone(), ready_at_ms });
+                            state.waiting.push(RetryEntry {
+                                run: run.clone(),
+                                ready_at_ms: now_ms,
+                                admission_retry_boot_ms: Some(retry),
+                            });
                             report.deferred_busy += 1;
                             continue;
                         }
