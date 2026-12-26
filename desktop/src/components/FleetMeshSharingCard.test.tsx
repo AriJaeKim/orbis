@@ -75,6 +75,39 @@ function makeSampleResponse(overrides?: Partial<FleetPeersResponse>): FleetPeers
 }
 
 describe("FleetMeshSharingCard", () => {
+  it("lets operators edit confirmed sharing defaults when the daemon has zero nodes", async () => {
+    const sharing = { ...makeSampleResponse().fleet_sharing, rag: false, peers: {} };
+    const empty = normalizeFleetPeersResponse({ ok: false, nodes: [], fleet_sharing: sharing });
+    const saveSharing = vi.fn(async () => ({ ...sharing, rag: true }));
+    render(<FleetMeshSharingCard loadPeers={async () => empty} saveSharing={saveSharing} />);
+    await screen.findByText(/No Tailscale peers discovered/);
+    const rag = screen.getByRole<HTMLInputElement>("checkbox", { name: "Default RAG" });
+    expect(rag.checked).toBe(false);
+    expect(rag.disabled).toBe(false);
+    await act(async () => { fireEvent.click(rag); });
+    expect(saveSharing).toHaveBeenCalledWith({ rag: true });
+    expect(rag.checked).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("retains a confirmed OFF override when a refresh sends a non-boolean value", async () => {
+    const sample = makeSampleResponse();
+    const malformed = normalizeFleetPeersResponse({
+      ...sample, fleet_sharing: { ...sample.fleet_sharing, peers: { "beta-node": { rag: "false" } } },
+    });
+    const loadPeers = vi.fn().mockResolvedValueOnce(sample).mockResolvedValueOnce(malformed);
+    const view = (active: boolean) => <ViewActive.Provider value={active}>
+      <FleetMeshSharingCard loadPeers={loadPeers} />
+    </ViewActive.Provider>;
+    const { rerender } = render(view(true));
+    await screen.findByText("beta-node");
+    rerender(view(false));
+    rerender(view(true));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/stale/i);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Toggle RAG for beta-node" }).checked).toBe(false);
+    expect(screen.getByRole("button", { name: "Reset RAG override for beta-node" })).toBeTruthy();
+  });
+
   it("locks unknown defaults while loading and after a failed read, then recovers on reshow", async () => {
     const loadPeers = vi.fn<() => Promise<FleetPeersResponse>>()
       .mockResolvedValueOnce(makeSampleResponse({ ok: false }))

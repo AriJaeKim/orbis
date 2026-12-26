@@ -11,14 +11,15 @@ import {
 } from "../../daemonApi";
 import {
   BURN_MODE_MODELS_CARD_ID,
+  MAX_BURN_MODE_MODELS,
   MAX_MODEL_KEY_LEN,
   SUGGESTED_BURN_MODE_MODELS,
   addBurnModeModel,
-  normalizeBurnModeModels,
   removeBurnModeModel,
   setBurnModeModel,
   sortedBurnModeModelRows,
   summarizeBurnModeModels,
+  validateModelKey,
 } from "./burnModeModelsModel";
 import "./burnModeModels.css";
 
@@ -35,10 +36,13 @@ export interface BurnModeModelsCardProps {
 
 type DraftBurnChoice = "on" | "off";
 
-function checkedModels(raw: unknown): BurnModeModelsMap {
-  const models = normalizeBurnModeModels(raw);
-  if (!isObj(raw) || Object.keys(raw).some(key => typeof raw[key] !== "boolean" || models[key] !== raw[key])) {
-    throw new Error("The daemon did not confirm per-model burn overrides.");
+function checkedModels(raw: unknown): BurnModeModelsMap | null {
+  if (!isObj(raw) || Object.keys(raw).length > MAX_BURN_MODE_MODELS) return null;
+  // Model IDs such as "__proto__" must be stored as ordinary keys.
+  const models: BurnModeModelsMap = Object.create(null);
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== "boolean" || validateModelKey(key).normalizedKey !== key) return null;
+    models[key] = value;
   }
   return models;
 }
@@ -65,12 +69,10 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
     [onToggleMinimize],
   );
 
-  const [confirmed, setModels] = useState<BurnModeModelsMap | null>(() =>
-    initialModels ? normalizeBurnModeModels(initialModels) : null,
-  );
+  const [confirmed, setModels] = useState(() => checkedModels(initialModels));
   const [draftModel, setDraftModel] = useState("");
   const [draftChoice, setDraftChoice] = useState<DraftBurnChoice>("on");
-  const [readFailed, setReadFailed] = useState(false);
+  const [readFailed, setReadFailed] = useState(!!initialModels && !confirmed);
   const loading = !confirmed && !readFailed;
   const [pending, setPending] = useState<BurnModeModelsMap | null>(null);
   const models = pending ?? confirmed ?? {};
@@ -87,8 +89,9 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
     try {
       const res = await loadModels();
       if (read !== readRevision.current) return;
-      if (res.ok !== true) throw new Error("Burn overrides unavailable");
-      setModels(checkedModels(res.burn_mode_models));
+      const next = res.ok === true ? checkedModels(res.burn_mode_models) : null;
+      if (!next) throw new Error("Burn overrides unavailable");
+      setModels(next);
       setReadFailed(false);
     } catch {
       if (read === readRevision.current) setReadFailed(true);
@@ -108,6 +111,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
       setError(null);
       try {
         const persisted = checkedModels(await saveModels(patch));
+        if (!persisted) throw new Error("The daemon did not confirm per-model burn overrides.");
         for (const [key, value] of Object.entries(patch)) {
           if (value === null ? Object.prototype.hasOwnProperty.call(persisted, key) : persisted[key] !== value) {
             throw new Error("The daemon did not confirm the burn override change.");

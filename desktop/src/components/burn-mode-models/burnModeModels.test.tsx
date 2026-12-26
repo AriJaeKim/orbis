@@ -121,6 +121,21 @@ describe("burnModeModelsModel pure helpers", () => {
 });
 
 describe("BurnModeModelsCard UI", () => {
+  it("keeps __proto__ as a model ID through load, toggle and removal", async () => {
+    const loadModels = vi.fn().mockResolvedValue({ ok: true, burn_mode_models: { ["__proto__"]: false } });
+    const saveModels = vi.fn().mockResolvedValueOnce({ ["__proto__"]: true }).mockResolvedValueOnce({});
+    render(<BurnModeModelsCard loadModels={loadModels} saveModels={saveModels} />);
+    const toggle = await screen.findByRole<HTMLInputElement>("checkbox", { name: "Burn mode for __proto__" });
+    expect(toggle.checked).toBe(false);
+    await act(async () => { fireEvent.click(toggle); });
+    expect(saveModels).toHaveBeenCalledWith({ ["__proto__"]: true });
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Remove __proto__ override" }));
+    await screen.findByTestId("burn-mode-models-empty");
+    expect(saveModels).toHaveBeenLastCalledWith({ ["__proto__"]: null });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("distinguishes an unavailable initial read from a confirmed empty map", async () => {
     const loadModels = vi.fn().mockResolvedValueOnce({ ok: false, burn_mode_models: {} })
       .mockResolvedValueOnce({ ok: true, burn_mode_models: {} });

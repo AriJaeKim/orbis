@@ -42,3 +42,16 @@ it("keeps Tab and Shift+Tab on the search field even with no matches", () => {
     }
   }
 });
+
+it("recovers Tab focus after blur and releases it when the palette closes", () => {
+  const { input } = openPalette();
+  input.blur();
+  expect(fireEvent.keyDown(document.body, { key: "Tab" })).toBe(false);
+  expect(document.activeElement).toBe(input);
+  const outside = screen.getByRole("button", { name: "Dismiss warning" });
+  outside.focus();
+  expect(fireEvent.keyDown(outside, { key: "Tab", shiftKey: true })).toBe(false);
+  expect(document.activeElement).toBe(input);
+  cleanup();
+  expect(fireEvent.keyDown(document.body, { key: "Tab" })).toBe(true);
+});

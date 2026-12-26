@@ -99,7 +99,8 @@ function countPeerOverrides(config: FleetSharingConfig): number {
 }
 
 function hasSnapshot(data: FleetPeersResponse | undefined): data is FleetPeersResponse {
-  return data?.ok === true && data.sharingAvailable !== false && !!data.fleet_sharing;
+  // The daemon sets ok to false for an empty peer list, even with complete settings.
+  return !!data?.fleet_sharing && (data.sharingAvailable ?? data.ok);
 }
 
 export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {

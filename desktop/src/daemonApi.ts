@@ -582,8 +582,11 @@ function normalizeFleetPeer(raw: unknown): FleetPeer | null {
 function hasSharingSettings(raw: Obj): boolean {
   const sharing = raw.fleet_sharing;
   if (sharing === undefined) return typeof raw.share_tailscale_local_llms === "boolean";
-  return isObj(sharing) && FLEET_CAPABILITIES.every(cap => typeof sharing[cap] === "boolean")
-    && (sharing.peers === undefined || isObj(sharing.peers));
+  if (!isObj(sharing) || !FLEET_CAPABILITIES.every(cap => typeof sharing[cap] === "boolean")) return false;
+  const peers = sharing.peers;
+  return peers === undefined || (isObj(peers) && Object.values(peers).every(
+    overrides => isObj(overrides) && Object.values(overrides).every(value => typeof value === "boolean"),
+  ));
 }
 
 export function normalizeFleetPeersResponse(raw: unknown): FleetPeersResponse {
@@ -591,19 +594,18 @@ export function normalizeFleetPeersResponse(raw: unknown): FleetPeersResponse {
     return createEmptyFleetPeersResponse();
   }
   const shareLocalLlms = typeof raw.share_tailscale_local_llms === "boolean" ? raw.share_tailscale_local_llms : true;
-  const hasFleetSharing = isObj(raw.fleet_sharing);
-  const fleetSharing = normalizeFleetSharingConfig(raw.fleet_sharing, shareLocalLlms);
+  const sharingAvailable = hasSharingSettings(raw);
   const rawPeers = Array.isArray(raw.peers) ? raw.peers : Array.isArray(raw.nodes) ? raw.nodes : [];
   const peers = rawPeers.map(normalizeFleetPeer).filter((item): item is FleetPeer => item !== null);
   const schemaVersion = finite(raw.schema_version);
   return {
     ...(schemaVersion !== null ? { schema_version: schemaVersion } : {}),
     ok: raw.ok === undefined ? peers.length > 0 : raw.ok === true,
-    sharingAvailable: hasSharingSettings(raw),
+    sharingAvailable,
     share_tailscale_local_llms: shareLocalLlms,
-    fleet_sharing: fleetSharing,
+    fleet_sharing: normalizeFleetSharingConfig(raw.fleet_sharing, shareLocalLlms),
     peers,
-    legacy: !hasFleetSharing,
+    legacy: !isObj(raw.fleet_sharing),
   };
 }
 

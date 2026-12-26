@@ -49,6 +49,29 @@ describe("Auto-Mode Task Routing", () => {
     expect(client.save).not.toHaveBeenCalled();
   });
 
+  it("discards a conflicted draft only on explicit reload and allows editing the fresh rules", async () => {
+    const client = fixture();
+    render(<AutoTaskRoutingSettings client={client} />);
+    const first = within(await screen.findByRole("group", { name: "Light" }));
+    fireEvent.change(first.getByLabelText(/Keywords/), { target: { value: "local" } });
+    const latest = await fixture().load();
+    const light = latest.toggles.auto_routing_rules[1];
+    light.match_keywords = ["remote"];
+    client.load.mockResolvedValue(latest);
+    fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
+    await screen.findByRole("alert");
+    expect(screen.getByDisplayValue("local")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+    const keywords = await screen.findByDisplayValue("remote");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Discard draft and reload" })).toBeNull();
+    expect(client.save).not.toHaveBeenCalled();
+    fireEvent.change(keywords, { target: { value: "merged" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
+    await screen.findByText("Routing rules saved.");
+    expect(client.save).toHaveBeenCalledOnce();
+  });
+
   it("saves editable tier settings, adds a custom rule, and removes it after reloading", async () => {
     const client = fixture();
     const { unmount } = render(<AutoTaskRoutingSettings client={client} />);

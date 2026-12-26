@@ -70,6 +70,14 @@ export function CommandPalette({
     setQuery("");
     setActiveIndex(0);
     inputRef.current?.focus();
+    // A click on non-focusable dialog content can leave focus on the document body.
+    const containTab = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented) return;
+      event.preventDefault();
+      inputRef.current?.focus();
+    };
+    document.addEventListener("keydown", containTab);
+    return () => document.removeEventListener("keydown", containTab);
   }, [open]);
 
   useEffect(() => {
@@ -90,14 +98,7 @@ export function CommandPalette({
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.defaultPrevented) return;
-    if (e.key === "Tab") {
-      // The combobox is the only tab stop. Options use aria-activedescendant.
-      e.preventDefault();
-      inputRef.current?.focus();
-      return;
-    }
-    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
