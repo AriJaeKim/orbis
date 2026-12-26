@@ -175,26 +175,25 @@
             let payload;
             try { payload = JSON.parse(ev.data); } catch (_) { return; }
             if (!payload || typeof payload !== "object") return;
+            const list = Array.isArray(payload) ? payload : ("events" in payload ? payload.events : [payload]);
+            if (!Array.isArray(list) || list.some(item => !item || typeof item !== "object" || Array.isArray(item))) return;
             sseSawEvent = true;
             if (cLiveStatus.textContent !== "Trace: Live SSE") cLiveStatus.textContent = "Trace: Live SSE";
             if ((payload.rag_trace || payload.rag) && latestWorkSnapshot) {
               latestWorkSnapshot.ragTrace = payload.rag_trace || payload.rag;
               if (payload.rag_context_preview) latestWorkSnapshot.ragContextPreview = payload.rag_context_preview;
             }
-            const list = Array.isArray(payload) ? payload : (Array.isArray(payload.events) ? payload.events : [payload]);
             list.forEach((item) => {
-              if (item && typeof item === "object") {
-                if (!item.kind && ev.type && ev.type !== "message") item.kind = ev.type;
-                if (String(item.kind || "").toLowerCase() === "rag" && latestWorkSnapshot && !latestWorkSnapshot.ragTrace) {
-                  latestWorkSnapshot.ragTrace = {
-                    engine: item.rag_engine,
-                    status: item.rag_status || item.status, reason: item.rag_reason,
-                    hits: item.rag_hits,
-                    latency_ms: item.rag_latency_ms
-                  };
-                }
-                acceptTrace(item, ev.type === "trace" ? Number(String(ev.lastEventId).split("-").pop()) : 0);
+              if (!item.kind && ev.type && ev.type !== "message") item.kind = ev.type;
+              if (String(item.kind || "").toLowerCase() === "rag" && latestWorkSnapshot && !latestWorkSnapshot.ragTrace) {
+                latestWorkSnapshot.ragTrace = {
+                  engine: item.rag_engine,
+                  status: item.rag_status || item.status, reason: item.rag_reason,
+                  hits: item.rag_hits,
+                  latency_ms: item.rag_latency_ms
+                };
               }
+              acceptTrace(item, ev.type === "trace" ? Number(String(ev.lastEventId).split("-").pop()) : 0);
             });
             if (ev.type === "done" || payload.done === true) {
               window.fwChatViewport?.flush();

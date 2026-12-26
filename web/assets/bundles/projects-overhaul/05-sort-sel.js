@@ -222,10 +222,12 @@
 
   if (sendBtn) sendBtn.addEventListener("click", async () => {
     const p = projects.find((x) => x.id === activeProjectId);
-    const state = promptStates.get(activeProjectId);
+    if (!p) return;
+    const submittedId = p.id;
+    const state = promptStates.get(submittedId);
     const submitted = promptInput?.value || "";
     const text = submitted.trim();
-    if (!p || !state || state.sending || !text) return;
+    if (!state || state.sending || !text) return;
     state.draft = submitted;
     state.sending = true;
     state.status = "Running live prompt…";
@@ -243,7 +245,7 @@
         const rawErr = data && data.error;
         const err = (rawErr && typeof rawErr === "object") ? (rawErr.message || rawErr.code || JSON.stringify(rawErr)) : (rawErr || "Prompt failed");
         state.status = "Error: " + err;
-        if (activeProjectId === p.id && typeof showToast === "function") showToast(`Prompt failed: ${err}`);
+        if (activeProjectId === submittedId && typeof showToast === "function") showToast(`Prompt failed: ${err}`);
         return;
       }
       if (state.draft === submitted) state.draft = "";
@@ -251,7 +253,10 @@
       state.status = err.message || "Network error";
     } finally {
       state.sending = false;
-      if (activeProjectId === p.id) renderPrompter(p);
+      if (activeProjectId === submittedId) {
+        const current = projects.find(project => project.id === submittedId);
+        if (current) renderPrompter(current);
+      }
     }
   });
 

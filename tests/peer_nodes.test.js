@@ -401,6 +401,59 @@ test("offline T3 mirror requires explicit release, local opt-in and epoch-pinned
   assert.equal(JSON.parse(lastPost().opts.body).project_id, "project-override");
 });
 
+test("resuming with a project ID clears only the submitted value and refreshes the transfer", async () => {
+  const { window, document, list, calls, set } = mount();
+  const checkpoint = { ...mirror, tombstone_target_node: standby };
+  set([{ node_id: primary, status: "offline" }], { local_node: standby, checkpoints: [{ standby, checkpoint }] });
+  await window.poll();
+  const row = list.children.at(-1).children[1];
+  const project = row.children.at(-2), resume = row.children.at(-1);
+  assert.equal(resume.textContent, "Resume in T3 here");
+  list.querySelectorAll = () => [project];
+  list.contains = node => node === project;
+  document.activeElement = project;
+  project.value = " project-override ";
+  checkpoint.resumed_thread_id = "new-thread";
+  await resume.onclick();
+  assert.equal(project.value, "");
+  assert.equal(calls.at(-1).url, "/v1/peers");
+  assert.ok(flat(list).includes("Transferred to " + standby + " · new-thread"));
+  document.activeElement = null;
+  await window.poll();
+  assert.equal(calls.filter(c => c.url === "/v1/peers").length, 3);
+});
+
+test("resume preserves new edits, unrelated handoffs and unconfirmed project IDs", async () => {
+  for (const mode of ["edit", "handoff", "failure", "after"]) {
+    const { window, list, set, fail, deferPeer } = mount();
+    const checkpoint = { ...mirror, tombstone_target_node: standby };
+    set([{ node_id: primary, status: "online", models: { codex: ["one"] },
+      capacity: { capabilities: ["provider:codex"] }, projects: [{ id: "one", name: "Library" }] }],
+      { local_node: standby, checkpoints: [{ standby, checkpoint }] });
+    await window.poll();
+    const row = list.children.at(-1).children[1];
+    const project = row.children.at(-2), resume = row.children.at(-1);
+    const task = list.children[0].children.find(el => el.placeholder);
+    list.querySelectorAll = () => [project, task];
+    project.value = "submitted";
+    if (mode === "failure") fail();
+    const refresh = mode === "after" && deferPeer();
+    const sent = resume.onclick();
+    if (refresh) {
+      await refresh.started;
+      assert.equal(project.value, "");
+      project.value = "new draft";
+      refresh.resolve(emptyPeers);
+    }
+    if (mode === "edit") project.value = "new draft";
+    if (mode === "handoff") task.value = "Unsent handoff";
+    await sent;
+    assert.equal(list.children.at(-1).children[1], row, mode);
+    assert.equal(project.value, { edit: "new draft", after: "new draft", handoff: "", failure: "submitted" }[mode]);
+    if (mode === "handoff") assert.equal(task.value, "Unsent handoff");
+  }
+});
+
 test("T3 source drain and tombstone use only the selected linked computer", async () => {
   const {window, list, calls, set} = mount();
   const checkpoint = {...mirror};

@@ -118,13 +118,20 @@ test("an initial EventSource transport error closes the stream and falls back to
 test("invalid trace data cannot suppress fallback on the first connection error", () => {
   const { window } = harness();
   const status = window.__fwWorkingTurn.wrap.querySelector(".fw-work-meta").children.at(-1);
-  for (const data of ["{", "null", "42"]) {
+  for (const data of ["{", "null", "42", '{"events":[42]}', '[{"kind":"status"},null]', '{"events":[[]]}', '{"events":false}']) {
     window.source.dispatchEvent(new MessageEvent("trace", { data }));
     assert.notEqual(status.textContent, "Trace: Live SSE");
   }
   window.source.readyState = window.EventSource.CONNECTING;
   window.source.dispatchEvent(new Event("error"));
   assert.equal(status.textContent, "Trace: Polling fallback");
+});
+
+test("valid trace batches still deliver their events", () => {
+  const { window, store } = harness();
+  const events = [{ kind: "status", title: "Running" }, { kind: "tool_call", title: "Check" }];
+  window.source.dispatchEvent(new MessageEvent("prompt_trace", { data: JSON.stringify({ events }) }));
+  assert.deepEqual(Array.from(store.getSnapshot().events, row => row.title), ["Running", "Check"]);
 });
 
 test("a named SSE error with trace data remains an application event", () => {

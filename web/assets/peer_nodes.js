@@ -147,14 +147,17 @@
     }
   }
 
-  async function transfer(scope, body) {
+  async function transfer(scope, body, submittedInput) {
     if (busy) return;
+    const submitted = submittedInput?.value;
     busy = true;
     cancelRefresh();
     status.textContent = "Updating T3 transfer...";
     try {
       const { V1_ROUTES } = await routes();
       const {result} = await request(V1_ROUTES.postPeers + "?scope=t3_" + scope, body);
+      if (submittedInput && submittedInput.value === submitted) submittedInput.value = "";
+      else submittedInput = null;
       if (scope === "forget") {
         status.textContent = result?.peer_notified === false ?
           "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
@@ -162,10 +165,11 @@
         status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
       }
     } catch {
+      submittedInput = null;
       status.textContent = "Transfer unconfirmed. Check the peer link, T3 and local project before retrying.";
     } finally {
       busy = false;
-      await refresh(true);
+      await refresh(true, submittedInput);
     }
   }
 
@@ -217,7 +221,7 @@
           if (released && !pending_project) row.append(project);
           const resume = button("Resume in T3 here", () => {
             const project_id = project.value?.trim();
-            return transfer("resume", project_id ? {...body, project_id} : body);
+            return transfer("resume", project_id ? {...body, project_id} : body, project);
           });
           resume.disabled = !released || !source || source.status === "login_required";
           if (pending_project) row.append(element("span", "Launch unconfirmed. Retry uses the same request.", "lane-sub"));
@@ -375,18 +379,18 @@
     password.value = "";
     return change(body);
   };
-  function canRefresh(force) {
+  function canRefresh(force, ignore) {
     if (busy || !section.open || document.hidden) return false;
     const focused = document.activeElement;
     if (configArea?.contains?.(focused)) return false;
-    if (list.contains?.(focused) && !(force && focused.matches?.("button, input[type=checkbox]"))) return false;
+    if (focused !== ignore && list.contains?.(focused) && !(force && focused.matches?.("button, input[type=checkbox]"))) return false;
     return !Array.from(list.querySelectorAll?.("textarea, input[type=text]") || []).some(t => t.value);
   }
-  async function refresh(force = false) {
-    if (peerRequest || !canRefresh(force)) return;
+  async function refresh(force = false, submittedInput) {
+    if (peerRequest || !canRefresh(force, submittedInput)) return;
     const controller = new AbortController();
     peerRequest = controller;
-    const current = () => peerRequest === controller && canRefresh(force);
+    const current = () => peerRequest === controller && canRefresh(force, submittedInput);
     const timer = window.setTimeout(() => {
       if (peerRequest === controller) cancelRefresh();
     }, intervalMs);

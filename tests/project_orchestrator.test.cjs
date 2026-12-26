@@ -76,8 +76,10 @@ test("project detail combines live, manual, ad-hoc and T3 rows without making au
   assert.equal(project.threads[0].id, "local-link");
 });
 
-function prompter() {
+function prompter(fetch) {
   const projects = ["a", "b"].map(id => ({ id, mainThreadId: "t3:" + id, goal: "Goal " + id }));
+  if (fetch) Object.assign(projects[0], { revision: 1, pendingSync: true });
+  const previews = [];
   const pending = new Map();
   const input = { value: "", addEventListener(type, fn) { this[type] = fn; } };
   const send = { addEventListener(type, fn) { this[type] = fn; } };
@@ -85,10 +87,12 @@ function prompter() {
   const document = {
     documentElement: { getAttribute() {} }, querySelectorAll: () => [],
     getElementById: id => ({ fwProjPrompterSendBtn: send, fwProjPrompterInput: input,
-      fwProjPrompterStatus: status, fwProjDetGoalInput: goal })[id]
+      fwProjPrompterStatus: status, fwProjDetGoalInput: goal, fwProjPrompterLog: {} })[id]
   };
   const window = {
-    FW_DEMO: true, __fwPullToRefreshInstalled: true, addEventListener() {}, switchTab() {},
+    FW_DEMO: !fetch, location: { protocol: "https:" }, __fwPullToRefreshInstalled: true,
+    addEventListener() {}, dispatchEvent() {}, switchTab() {},
+    fwProjectOrchestrator: { preview(_, id) { previews.push(id); } },
     fwReplySettings: { mountProject() {} },
     fwSubmitProjectPrompt(project, text) {
       const request = Promise.withResolvers();
@@ -98,11 +102,12 @@ function prompter() {
   };
   const localStorage = { getItem: key => key === "fw.projects.v1" ? JSON.stringify(projects) : null };
   vm.runInNewContext(require("./support/web_page.cjs").bundle("projects-overhaul.js"),
-    { window, document, localStorage, liveQueueData: null, requestAnimationFrame() {} });
+    { window, document, localStorage, liveQueueData: null, requestAnimationFrame() {},
+      fetch, Event, crypto: { randomUUID: () => "copy" } });
   const open = window.FW_PROJECTS_API.open;
   open("a");
   function type(text) { input.value = text; input.input?.(); }
-  return { open, type, send, input, status, goal, pending };
+  return { open, type, send, input, status, goal, pending, previews, api: window.FW_PROJECTS_API };
 }
 
 test("Project Prompter only clears the unchanged input for the submitted project", async () => {
@@ -156,6 +161,39 @@ test("switching projects isolates prompts, in-flight sends, statuses and unsaved
   assert.equal(status.textContent, "Sent to T3");
   open("b");
   assert.equal(input.value, "Next draft B");
+});
+
+test("a conflict copy during submission unlocks the original ID and previews its current thread", async () => {
+  const post = Promise.withResolvers(), release = Promise.withResolvers();
+  const { open, type, send, status, pending, previews, api } = prompter(async (_, { method }) => {
+    if (method === "GET") return { ok: true, json: async () => ({
+      projects: [{ id: "a", revision: 2, mainThreadId: "t3:remote" }]
+    }) };
+    if (method === "POST") {
+      post.resolve();
+      await release.promise;
+    }
+    return { ok: true, json: async () => ({ project: { revision: 1, mainThreadId: "t3:copy" } }) };
+  });
+  const local = api.list()[0];
+  type("Send to original");
+  const sent = send.click();
+  const sync = api.sync();
+  await post.promise;
+  local.goal = "Edited during conflict resolution";
+  release.resolve();
+  await sync;
+  assert.equal(local.id, "proj-copy");
+  open("a");
+  assert.equal(send.disabled, true);
+  const count = previews.length;
+  pending.get("a").resolve({ accepted: true });
+  await sent;
+  assert.equal(send.disabled, false);
+  assert.equal(status.textContent, "Sent to T3");
+  assert.deepEqual(previews.slice(count), ["t3:remote"]);
+  open("proj-copy");
+  assert.equal(status.textContent, "Ready");
 });
 
 test("appointed T3 preview and send use the literal bridge id", async () => {
