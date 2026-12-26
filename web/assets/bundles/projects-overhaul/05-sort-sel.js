@@ -190,45 +190,68 @@
     renderAll();
   });
 
+  const promptStates = new Map();
+  const promptInput = byId("fwProjPrompterInput");
+  const promptStatus = byId("fwProjPrompterStatus");
+  const defaultStatus = promptStatus?.textContent;
+  const sendBtn = byId("fwProjPrompterSendBtn");
+
+  function renderPrompter(p) {
+    if (!promptStates.has(p.id)) promptStates.set(p.id, { draft: "", status: defaultStatus, sending: false });
+    const state = promptStates.get(p.id);
+    if (promptInput && promptInput.value !== state.draft) promptInput.value = state.draft;
+    if (sendBtn) sendBtn.disabled = state.sending;
+    if (promptStatus) promptStatus.textContent = state.status;
+    const pLog = byId("fwProjPrompterLog");
+    if (pLog) window.fwProjectOrchestrator?.preview(pLog, p.mainThreadId);
+  }
+
+  function savePromptDraft() {
+    const state = promptStates.get(activeProjectId);
+    if (state) state.draft = promptInput.value;
+  }
+  promptInput?.addEventListener("input", savePromptDraft);
   document.querySelectorAll("#fwProjPrompterChips [data-proj-prompt]").forEach((chip) => {
     chip.addEventListener("click", () => {
-      const inp = byId("fwProjPrompterInput");
-      if (inp) { inp.value = chip.getAttribute("data-proj-prompt"); inp.focus(); }
+      if (!promptInput) return;
+      promptInput.value = chip.getAttribute("data-proj-prompt");
+      savePromptDraft();
+      promptInput.focus();
     });
   });
 
-  const sendBtn = byId("fwProjPrompterSendBtn");
   if (sendBtn) sendBtn.addEventListener("click", async () => {
     const p = projects.find((x) => x.id === activeProjectId);
-    const input = byId("fwProjPrompterInput");
-    const submitted = input?.value || "";
+    const state = promptStates.get(activeProjectId);
+    const submitted = promptInput?.value || "";
     const text = submitted.trim();
-    if (!p || !text) return;
-    const statusEl = byId("fwProjPrompterStatus");
-    if (statusEl) statusEl.textContent = "Running live prompt…";
+    if (!p || !state || state.sending || !text) return;
+    state.draft = submitted;
+    state.sending = true;
+    state.status = "Running live prompt…";
+    if (promptStatus) promptStatus.textContent = state.status;
     sendBtn.disabled = true;
     try {
       if (!p.mainThreadId) throw new Error("Project thread unavailable");
       const data = await window.fwSubmitProjectPrompt(p, text);
-      if (activeProjectId !== p.id) return;
       if (data?.accepted) {
-        if (statusEl) statusEl.textContent = "Sent to T3";
+        state.status = "Sent to T3";
       } else if (data?.ok && data.reply) {
         const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
-        if (statusEl) statusEl.textContent = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
+        state.status = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
       } else {
         const rawErr = data && data.error;
         const err = (rawErr && typeof rawErr === "object") ? (rawErr.message || rawErr.code || JSON.stringify(rawErr)) : (rawErr || "Prompt failed");
-        if (statusEl) statusEl.textContent = "Error: " + err;
-        if (typeof showToast === "function") showToast(`Prompt failed: ${err}`);
+        state.status = "Error: " + err;
+        if (activeProjectId === p.id && typeof showToast === "function") showToast(`Prompt failed: ${err}`);
         return;
       }
-      if (input.value === submitted) input.value = "";
+      if (state.draft === submitted) state.draft = "";
     } catch (err) {
-      if (activeProjectId === p.id && statusEl) statusEl.textContent = err.message || "Network error";
+      state.status = err.message || "Network error";
     } finally {
-      sendBtn.disabled = false;
-      renderDetail();
+      state.sending = false;
+      if (activeProjectId === p.id) renderPrompter(p);
     }
   });
 

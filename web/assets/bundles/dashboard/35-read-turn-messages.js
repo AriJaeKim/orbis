@@ -170,16 +170,14 @@
               try { es.close(); } catch (_) {}
               return;
             }
+            // Native connection errors also fire the named "error" listener, without message data.
+            if (!ev.data) return;
+            let payload;
+            try { payload = JSON.parse(ev.data); } catch (_) { return; }
+            if (!payload || typeof payload !== "object") return;
             sseSawEvent = true;
             if (cLiveStatus.textContent !== "Trace: Live SSE") cLiveStatus.textContent = "Trace: Live SSE";
-            let payload = null;
-            try { payload = JSON.parse(ev.data); } catch (_) {
-              if (ev.data && String(ev.data).trim()) {
-                payload = { kind: ev.type && ev.type !== "message" ? ev.type : "status", title: String(ev.data).trim(), detail: "", status: "ok" };
-              }
-            }
-            if (!payload) return;
-            if (payload && typeof payload === "object" && (payload.rag_trace || payload.rag) && latestWorkSnapshot) {
+            if ((payload.rag_trace || payload.rag) && latestWorkSnapshot) {
               latestWorkSnapshot.ragTrace = payload.rag_trace || payload.rag;
               if (payload.rag_context_preview) latestWorkSnapshot.ragContextPreview = payload.rag_context_preview;
             }

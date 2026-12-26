@@ -76,28 +76,86 @@ test("project detail combines live, manual, ad-hoc and T3 rows without making au
   assert.equal(project.threads[0].id, "local-link");
 });
 
+function prompter() {
+  const projects = ["a", "b"].map(id => ({ id, mainThreadId: "t3:" + id, goal: "Goal " + id }));
+  const pending = new Map();
+  const input = { value: "", addEventListener(type, fn) { this[type] = fn; } };
+  const send = { addEventListener(type, fn) { this[type] = fn; } };
+  const status = { textContent: "Ready" }, goal = {};
+  const document = {
+    documentElement: { getAttribute() {} }, querySelectorAll: () => [],
+    getElementById: id => ({ fwProjPrompterSendBtn: send, fwProjPrompterInput: input,
+      fwProjPrompterStatus: status, fwProjDetGoalInput: goal })[id]
+  };
+  const window = {
+    FW_DEMO: true, __fwPullToRefreshInstalled: true, addEventListener() {}, switchTab() {},
+    fwReplySettings: { mountProject() {} },
+    fwSubmitProjectPrompt(project, text) {
+      const request = Promise.withResolvers();
+      pending.set(project.id, { ...request, text });
+      return request.promise;
+    }
+  };
+  const localStorage = { getItem: key => key === "fw.projects.v1" ? JSON.stringify(projects) : null };
+  vm.runInNewContext(require("./support/web_page.cjs").bundle("projects-overhaul.js"),
+    { window, document, localStorage, liveQueueData: null, requestAnimationFrame() {} });
+  const open = window.FW_PROJECTS_API.open;
+  open("a");
+  function type(text) { input.value = text; input.input?.(); }
+  return { open, type, send, input, status, goal, pending };
+}
+
 test("Project Prompter only clears the unchanged input for the submitted project", async () => {
-  const html = require("./support/web_page.cjs").dashboardPage();
-  const start = html.indexOf('const sendBtn = byId("fwProjPrompterSendBtn")');
-  const code = html.slice(start, html.indexOf('// Re-wire "Levers"', start));
   for (const change of ["none", "edit", "switch", "return"]) {
-    let click, accept;
-    const input = { value: "first" }, status = {};
-    const send = { addEventListener: (_, fn) => { click = fn; } };
-    const ctx = { projects: [{ id: "a", mainThreadId: "t3:lead" }], activeProjectId: "a",
-      byId: id => ({ fwProjPrompterSendBtn: send, fwProjPrompterInput: input, fwProjPrompterStatus: status })[id],
-      window: { fwSubmitProjectPrompt: () => new Promise(resolve => { accept = resolve; }) },
-      renderDetail() {} };
-    vm.runInNewContext(code, ctx);
-    const pending = click();
-    if (change === "return" || change === "switch") ctx.activeProjectId = "b";
-    if (change !== "none") input.value = "second";
-    if (change === "return") ctx.activeProjectId = "a";
-    accept({ ok: true, accepted: true });
-    await pending;
+    const { open, type, send, input, pending } = prompter();
+    type("first");
+    const sent = send.click();
+    if (change === "switch" || change === "return") open("b");
+    if (change === "return") open("a");
+    if (change !== "none") type("second");
+    pending.get("a").resolve({ ok: true, accepted: true });
+    await sent;
     assert.equal(input.value, change === "none" ? "" : "second", change);
     assert.equal(send.disabled, false);
   }
+});
+
+test("switching projects isolates prompts, in-flight sends, statuses and unsaved goal edits", async () => {
+  const { open, type, send, input, status, goal, pending } = prompter();
+  type("Ask A");
+  const first = send.click();
+  assert.equal(send.disabled, true);
+  open("b");
+  assert.equal(input.value, "");
+  assert.equal(status.textContent, "Ready");
+  assert.equal(send.disabled, false);
+  type("Ask B");
+  open("a");
+  assert.equal(input.value, "Ask A");
+  assert.equal(send.disabled, true);
+  open("b");
+  assert.equal(input.value, "Ask B");
+  const second = send.click();
+  assert.equal(pending.get("b").text, "Ask B");
+  goal.value = "Unsaved goal B";
+  type("Next draft B");
+  pending.get("a").resolve({ accepted: true });
+  await first;
+  assert.equal(goal.value, "Unsaved goal B");
+  assert.equal(input.value, "Next draft B");
+  assert.equal(send.disabled, true);
+  assert.match(status.textContent, /Running/);
+  pending.get("b").reject(new Error("Offline"));
+  await second;
+  assert.equal(goal.value, "Unsaved goal B");
+  assert.equal(input.value, "Next draft B");
+  assert.equal(send.disabled, false);
+  assert.equal(status.textContent, "Offline");
+  open("a");
+  assert.equal(input.value, "");
+  assert.equal(status.textContent, "Sent to T3");
+  open("b");
+  assert.equal(input.value, "Next draft B");
 });
 
 test("appointed T3 preview and send use the literal bridge id", async () => {
