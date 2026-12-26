@@ -1,6 +1,10 @@
 use super::*;
 
 impl WorkloadBalancer {
+    pub(crate) fn recent_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<(Instant, String)>> {
+        self.recent.lock().unwrap()
+    }
+
     pub(crate) fn simulated_completion(&self, id: &str, parent: &str) {
         self.simulated_link();
         let mut cache = self.peers.lock().unwrap();

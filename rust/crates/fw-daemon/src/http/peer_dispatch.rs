@@ -139,9 +139,13 @@ impl Job {
                 balancer.check_dispatch_estop()?;
                 commit()?;
                 ticket = pending.start();
-                balancer.record_dispatch(node);
                 Ok(())
             });
+            // A snapshot can hold the history mutex past the peer's header deadline.
+            // Keep it out of the gap between the final guard and the socket write.
+            if ticket.is_some() {
+                balancer.record_dispatch(node);
+            }
             let (response, retryable) = match attempt {
                 Attempt::BeforeWrite(r) | Attempt::RejectedUnavailable(r) => (r, true),
                 Attempt::Final(r) => (r, false),
@@ -325,7 +329,10 @@ mod tests {
     fn pinned_refill_releases_final_refusals_but_keeps_uncertain_placements() {
         for (case, commits, status) in [
             ("unreachable", 0, 503), ("refused", 1, 503), ("denied", 1, 409),
-            ("delegation_saturated", 1, 503), ("runner_at_capacity", 1, 503), ("ambiguous", 1, 502),
+            ("delegation_saturated", 1, 503), ("runner_at_capacity", 1, 503),
+            ("handlers_busy", 1, 503), ("too_many_connections", 1, 503),
+            ("execution_journal_full", 1, 503), ("pacing_settings_unavailable", 1, 503),
+            ("delegate_program_disabled", 1, 503), ("execution_journal_unavailable", 1, 502),
         ] {
             let root = crate::storage::tests::temp_root(case);
             let balancer = WorkloadBalancer::new(root.clone());
@@ -352,15 +359,17 @@ mod tests {
                         Some((if case == "denied" { 409 } else { 503 },
                             json!({"error":{"code":case}}).to_string().into_bytes())),
                         endpoint, "child", || {
-                            assert_eq!(case, "ambiguous");
+                            assert_eq!(case, "execution_journal_unavailable");
                             error(502, "peer_dispatch_outcome_unknown")
                         },
                     )
                 },
             );
             assert_eq!((committed, response.status), (commits, status), "{case}");
+            let sent = !matches!(case, "unreachable" | "refused");
+            assert_eq!(balancer.recent_for_test().len(), usize::from(sent), "{case}");
             let placement = balancer.check_remote_claim("child", None, Utc::now());
-            if case == "ambiguous" {
+            if case == "execution_journal_unavailable" {
                 assert_eq!(placement.unwrap_err().status, 409);
                 let Admission::Replay(row) = begin() else { panic!("uncertain work must stay pinned") };
                 assert_eq!(row.peer.unwrap().0, "a.tailnet.example");
@@ -397,6 +406,39 @@ mod tests {
             assert_eq!(result.status, 503, "{denial:?}");
             assert!(balancer.check_remote_claim("child", None, Utc::now()).is_ok(), "{denial:?}");
         }
+    }
+
+    #[test]
+    fn peer_dispatch_submits_while_the_dispatch_history_is_locked() {
+        use std::{sync::{Arc, mpsc}, time::Duration};
+        let root = crate::storage::tests::temp_root("peer-history-contention");
+        let balancer = Arc::new(WorkloadBalancer::new(root.clone()));
+        let Admission::New(ticket) = Ticket::begin_submitted(
+            &root, "delegate/parent", "request", &"body", "child", None,
+        ).unwrap() else { panic!() };
+        let (locked, ready) = mpsc::channel();
+        let (written, wait) = mpsc::channel();
+        let reader = Arc::clone(&balancer);
+        let snapshot = std::thread::spawn(move || {
+            let _history = reader.recent_for_test();
+            locked.send(()).unwrap();
+            // A regression times out instead of deadlocking the suite.
+            wait.recv_timeout(Duration::from_secs(3)).is_ok()
+        });
+        let response = pinned_refill(ticket, 8444).run(
+            &balancer, &mut || Ok(()), |_, _| unreachable!(),
+            |_, _, before_write| {
+                ready.recv().unwrap();
+                before_write().unwrap();
+                let _ = written.send(());
+                Attempt::Final(json_response(201, &json!({"delegate":{"id":"child"}})))
+            },
+        );
+        assert!(snapshot.join().unwrap(), "the pre-write guard waited for dispatch history");
+        assert_eq!(response.status, 201);
+        let history = balancer.recent_for_test();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].1, "a.tailnet.example");
     }
 
     #[test]

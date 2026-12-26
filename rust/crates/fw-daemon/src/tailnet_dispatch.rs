@@ -122,7 +122,8 @@ pub(crate) fn dispatch_outcome(
         let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
         if matches!(body["error"]["code"].as_str(), Some("delegation_saturated" | "runner_at_capacity"
             | "hard_cap" | "provider_pacing_denied" | "engine_count_unavailable" | "engine_settings_unavailable"
-            | "ram_guard" | "cpu_guard"
+            | "ram_guard" | "cpu_guard" | "handlers_busy" | "too_many_connections"
+            | "execution_journal_full" | "pacing_settings_unavailable" | "delegate_program_disabled"
             | "delegate_provider_unavailable" | "balance_unavailable" | "peer_dispatch_unavailable"
             | "ram_limit_exceeded" | "local_request_limit_reached" | "daemon_draining" | crate::estop::BLOCKED)) {
             return Attempt::RejectedUnavailable(rejection(503, &endpoint.name, id));
