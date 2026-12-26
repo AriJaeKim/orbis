@@ -88,8 +88,19 @@
     border: 1px solid var(--line-strong); border-radius: var(--radius-xs); padding: 6px 9px;
     font-size: 12.5px; color: var(--ink); }
   .settings-search-count { font-size: 11px; color: var(--ink-3); white-space: nowrap; }
-  .settings-sheet.is-searching .settings-page { display: block !important; }
-  .settings-sheet.is-searching .setting-group.is-search-hidden { display: none !important; }
+  /* Override the desktop resize grid (including inactive pages and custom
+     card heights) without changing saved positions or provider tab state. */
+  #settingsSheet.is-searching #settingsSheetBody :is(.settings-page, .fwx-pane):not(.is-search-hidden) {
+    display: flex !important;
+    flex-direction: column;
+    flex: none;
+    gap: 12px;
+  }
+  #settingsSheet.is-searching #settingsSheetBody [data-size-card] {
+    min-height: 0 !important;
+    align-self: stretch !important;
+  }
+  #settingsSheet.is-searching #settingsSheetBody .is-search-hidden { display: none !important; }
   details.settings-fold { border: 1px solid var(--line); border-radius: var(--radius-sm);
     background: var(--bg-shell); }
   details.settings-fold > summary { cursor: pointer; list-style: none; padding: 9px 11px;

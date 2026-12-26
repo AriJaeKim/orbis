@@ -389,22 +389,25 @@ test("BL-0191 Web Settings consolidates everyday controls first, collapses advan
 
   // Search auto-opens matching folds and restores them on clear
   const searchScript = html.match(/<script id="fwSettingsSearchScript">([\s\S]*?)<\/script>/)[1];
-  const fold = { open: false, dataset: {} };
   const classes = new Set();
   const group = {
     textContent: "Custom CLI Harnesses",
-    classList: {
-      remove: (c) => classes.delete(c),
-      toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
-    },
-    querySelectorAll: () => [fold],
+    matches: () => false,
+    classList: { toggle: (c, on) => on ? classes.add(c) : classes.delete(c) },
+  };
+  const fold = { open: false, dataset: {}, closest: () => classes.has("is-search-hidden") ? group : null };
+  const body = {
+    addEventListener() {},
+    querySelectorAll: selector => selector === ".settings-page" ? [group] : [fold],
   };
   let onInput;
   const input = { value: "", addEventListener: (_t, fn) => { onInput = fn; } };
-  const count = { hidden: true, textContent: "" };
-  const sheet = { classList: { add() {}, remove() {} }, querySelectorAll: () => [group] };
-  const byId = { settingsSheet: sheet, settingsSearchInput: input, settingsSearchCount: count };
-  vm.runInNewContext(searchScript, { document: { getElementById: (id) => byId[id] ?? null } });
+  const sheet = { classList: { toggle() {} } };
+  const byId = { settingsSheet: sheet, settingsSheetBody: body, settingsSearchInput: input };
+  vm.runInNewContext(searchScript, {
+    document: { getElementById: (id) => byId[id] ?? null },
+    MutationObserver: class { observe() {} disconnect() {} },
+  });
 
   input.value = "Harnesses";
   onInput();
