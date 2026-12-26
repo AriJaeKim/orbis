@@ -85,7 +85,7 @@ fn slot_refill_counts_other_permits_acquired_after_claim() {
     let mut samples = vec![];
     let result = ledger
         .refill(
-            &mut Default::default(),
+            &mut crate::worktrees::RefillChecks::unverified(),
             &id,
             |load| {
                 samples.push(load);
@@ -122,7 +122,7 @@ fn slot_refill_preserves_persisted_parent_when_launch_query_fails() {
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner);
     let mut calls = 0;
     let result = ledger.refill(
-        &mut Default::default(),
+        &mut crate::worktrees::RefillChecks::unverified(),
         &id,
         |_| {
             calls += 1;
@@ -521,6 +521,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             crate::auto_policy::AutoPolicyStore::new(&dir),
             json!({"codex":{"enabled":enabled}}),
         );
+        runtime.repos = crate::worktrees::RefillRepos::unverified();
         runtime.sample_heavy = || Some(0);
         runtime.sample_cpu = || Some(20.);
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
@@ -705,4 +706,69 @@ fn slot_refill_heavy_recheck_rejects_missing_cpu() {
     super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
     assert!(runner.recorded_runs().is_empty());
     assert_eq!(summary(&dir)["dispatch_status"], "cpu_guard");
+}
+
+/// Refills one item under an optional managed limit. Returns the outcome, the parent's
+/// saved ceiling with the worker's arguments, and whether the item can be retried.
+fn refill_permission(
+    title: &str, provider: &str, model: &str, limit: Option<&str>,
+) -> (&'static str, Option<(String, Vec<String>)>, bool) {
+    let root = crate::storage::tests::TempDir::new("refill-permission");
+    let dir = root.path().join("daemon");
+    let (mut ledger, db, id, rev) = queued(&dir);
+    db.execute("UPDATE backlog_items SET title=? WHERE id=?", [title, id.as_str()]).unwrap();
+    let runner = Arc::new(StubAgentRunner::new());
+    let mut svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    svc.managed_policy_path = root.path().join("policy.json");
+    if let Some(limit) = limit {
+        let policy = json!({"schema_version":1,"organization":"Example","limits":{"max_runtime_mode":limit}});
+        fs::write(&svc.managed_policy_path, policy.to_string()).unwrap();
+    }
+    let before = svc.list_threads().unwrap();
+    let outcome = ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &id, |_| Ok(()), &svc, provider, (model, None), &rev).unwrap();
+    let launched = runner.recorded_runs().pop().map(|run| {
+        let ceiling = svc.thread_store().lock().unwrap().permission_ceiling(&run.parent_thread_id).unwrap();
+        (ceiling, run.plan.args)
+    });
+    let released = svc.list_threads().unwrap() == before && db.query_row(
+        "SELECT status='todo' AND NOT EXISTS(SELECT 1 FROM refill_claims) FROM backlog_items WHERE id=?",
+        [&id], |r| r.get(0)).unwrap();
+    (outcome, launched, released)
+}
+
+#[test]
+fn slot_refill_permission_follows_task_kind_and_managed_limit() {
+    const CODEX: (&str, &str) = ("codex", "gpt-6.3-astra");
+    const CLAUDE: (&str, &str) = ("claude", "claude-opus-5-5");
+    const AGY: (&str, &str) = ("antigravity", "gemini-4-neon");
+    const WRITE: &str = "Improve documentation";
+    let edits = Some("auto-accept-edits");
+    for (title, limit, (provider, model), arg) in [
+        (WRITE, None, CODEX, "workspace-write"),
+        (WRITE, None, CLAUDE, "acceptEdits"),
+        (WRITE, None, AGY, "accept-edits"),
+        (WRITE, edits, CODEX, "workspace-write"),
+        (WRITE, edits, CLAUDE, "acceptEdits"),
+        (WRITE, edits, AGY, "accept-edits"),
+        ("[read-only] Review documentation", None, CODEX, "read-only"),
+        ("[read-only] Review documentation", None, CLAUDE, "plan"),
+        ("[read-only] Review documentation", None, AGY, "plan"),
+        // The first word does not decide access. Only the prefix does.
+        ("[read-only] Investigate crash", None, CODEX, "read-only"),
+        ("[read-only] Investigate crash", Some("approval-required"), CLAUDE, "plan"),
+        ("[portable read-only] Summarize PR", None, CODEX, "read-only"),
+        (" [Portable Read-Only] Summarize PR", None, AGY, "plan"),
+    ] {
+        let (outcome, launched, _) = refill_permission(title, provider, model, limit);
+        assert_eq!(outcome, "launched", "{title} {provider} {limit:?}");
+        let (saved, args) = launched.unwrap();
+        let ceiling = if title == WRITE { "auto_accept_edits" } else { "supervised" };
+        assert_eq!(saved, ceiling, "{title} {provider}");
+        assert!(args.iter().any(|a| a == arg), "{title} {provider}: {args:?}");
+    }
+    // A stricter limit starts nothing and leaves no parent thread or claim.
+    for (provider, model) in [CODEX, CLAUDE, AGY] {
+        assert_eq!(refill_permission(WRITE, provider, model, Some("approval-required")),
+            (crate::managed::MODE_DENIED, None, true), "{provider}");
+    }
 }

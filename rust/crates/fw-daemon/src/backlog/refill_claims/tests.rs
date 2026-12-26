@@ -104,7 +104,7 @@ fn durable_refill_boundary_kill_before_spawn_releases_only_owned_revision() {
     ).unwrap();
     for _ in 0..2 {
         f.ledger
-            .refill(&mut Default::default(), &f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision)
+            .refill(&mut crate::worktrees::RefillChecks::unverified(), &f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision)
             .unwrap();
         reconcile_refills(&f.store).unwrap();
     }
@@ -112,7 +112,7 @@ fn durable_refill_boundary_kill_before_spawn_releases_only_owned_revision() {
     // An explicit edit releases the item. A second claim cannot launch a duplicate.
     f.ledger.write(|tx| event(tx, &f.item, &Utc::now().to_rfc3339(), "upsert")).unwrap();
     for _ in 0..2 {
-        f.ledger.refill(&mut Default::default(), &f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision).unwrap();
+        f.ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision).unwrap();
     }
     assert_eq!(stub.recorded_runs().len(), 1);
     let edited = Fixture::claim();
@@ -243,7 +243,7 @@ fn failover_previously_reserved_refill_never_launches_on_standby() {
     assert!(a.reserve_launch("backlog", &f.item, 0));
     crate::failover_leases::tests::transfer(&a, &b);
     for (node, expected) in [(a, "lease_fenced"), (b, "conflict")] {
-        let result = f.ledger.refill_checked(&mut Default::default(), &f.item, |_, _| Ok(()),
+        let result = f.ledger.refill_checked(&mut crate::worktrees::RefillChecks::unverified(), &f.item, |_, _| Ok(()),
             &svc, "codex", ("gpt-6.2-sol", None), &revision, Some(&node), |_, _| true).unwrap();
         assert_eq!(result, expected);
     }
@@ -255,7 +255,7 @@ fn slot_refill_missing_row_is_conflict_but_sql_errors_propagate() {
     let mut f = Fixture::claim();
     let svc = SessionService::without_runner(f.store);
     let attempt = |ledger: &mut Ledger| {
-        ledger.refill(&mut Default::default(), "missing", |_| panic!("unexpected admission"), &svc,
+        ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), "missing", |_| panic!("unexpected admission"), &svc,
             "codex", ("gpt-6.3-astra", None), "missing")
     };
     assert_eq!(attempt(&mut f.ledger).unwrap(), "conflict");

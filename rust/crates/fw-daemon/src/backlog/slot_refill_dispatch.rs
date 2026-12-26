@@ -1,7 +1,10 @@
 use super::*;
 use crate::slot_refill_publisher::live::burn;
-use crate::runner::{ServiceError, SessionService, StartDelegateRequest};
-use crate::threads::NewThread;
+use crate::runner::{PermissionMode, ServiceError, SessionService, StartDelegateRequest};
+use crate::threads::{NewThread, ThreadPatch};
+
+/// Lets a headless worker edit its checkout. It cannot answer approval requests.
+const WRITE_MODE: PermissionMode = PermissionMode::AutoAcceptEdits;
 
 impl SessionService {
     // The shared store includes local runs too. Keep the runner count as a
@@ -124,28 +127,36 @@ impl Ledger {
             return Ok("conflict");
         };
         let provider = target.as_str();
-        match svc.delegate_policy(Some(provider)) {
-            Ok(_) => {}
+        let policy = match svc.delegate_policy(Some(provider)) {
+            Ok(policy) => policy,
             Err(ServiceError::ManagedProviderDenied) => return Ok(crate::managed::DENIED),
             Err(_) => return Ok(crate::managed::UNAVAILABLE),
-        }
+        };
         let now = Utc::now();
-        let Some((path, old_branch, repo, head, pr, imported)) = self.0.query_row(
+        let Some((path, old_branch, repo, head, pr, imported, read_only)) = self.0.query_row(
             "SELECT worktree,branch,repo,head_sha,pr_number IS NOT NULL,
-            EXISTS(SELECT 1 FROM queue_links WHERE item_id=backlog_items.id) FROM backlog_items WHERE id=? AND updated_at=?",
+            EXISTS(SELECT 1 FROM queue_links WHERE item_id=backlog_items.id),title FROM backlog_items WHERE id=? AND updated_at=?",
             params![id,revision], |row| Ok((row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?))
+                row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?,
+                burn::read_only(&row.get::<_, String>(6)?)))
         ).optional()? else {
             return Ok("conflict");
         };
         if !retry_allowed(&self.0, id, now)? {
             return Ok("conflict");
         }
+        // Refuse here, before a claim, checkout, thread or failover reservation exists.
+        if !read_only && policy.and_then(|p| p.limits.max_runtime_mode)
+            .is_some_and(|max| WRITE_MODE.dispatch_modes().runtime_mode.is_above(Some(max)))
+        {
+            return Ok(crate::managed::MODE_DENIED);
+        }
         let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
             _ if peer.is_some() => (None, None),
             Some(p) => {
                 let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
-                if imported && !checks.repos.matches_checkout(
+                // A worker that can edit needs a checkout proven to match its item.
+                if (imported || !read_only) && !checks.repos.matches_checkout(
                     &repo, Path::new(&verified), old_branch.as_deref(), head.as_deref(), pr,
                 ) {
                     return Ok("conflict");
@@ -217,7 +228,7 @@ impl Ledger {
                     let mut prompt=refill_prompt(&r.get::<_, String>(4)?, &repo, &branch, &title, &notes);
                     let scope:Option<String>=r.get(5)?;
                     if let Some(scope)=scope {prompt.push_str(&format!("\nFile scope (only these paths): {scope}"));}
-                    Ok((prompt,burn::light_task(&title),burn::portable(&title)))
+                    Ok((prompt,burn::light_task(&title),burn::portable(&title),read_only || burn::read_only(&title)))
                 },
             )?;
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
@@ -225,7 +236,7 @@ impl Ledger {
             event(tx, id, &stamp, "auto_refill_claimed")?;
             Ok(Some(task))
         })?;
-        let Some((prompt,light,portable)) = claim else {
+        let Some((prompt,light,portable,read_only)) = claim else {
             return Ok(denied.unwrap_or("conflict"));
         };
         let mut parent_id = None;
@@ -250,6 +261,13 @@ impl Ledger {
             })
             .and_then(|parent| {
                 parent_id = Some(parent.id.clone());
+                // Reservations are permanent, so recheck the managed limit first.
+                if !read_only {
+                    svc.patch_thread(&parent.id, ThreadPatch {
+                        permission_ceiling: Some(WRITE_MODE.as_str().into()),
+                        ..Default::default()
+                    })?;
+                }
                 if failover.is_some_and(|b| !b.reserve_launch("backlog", id, 0)) {
                     denied = Some("lease_fenced");
                     return Err(ServiceError::Unavailable("lease_fenced"));
@@ -277,7 +295,7 @@ impl Ledger {
                         provider: provider.into(),
                         model: model.into(),
                         prompt,
-                        permission_mode: light.map(|_|crate::runner::PermissionMode::ReadOnly),
+                        permission_mode: Some(if read_only { PermissionMode::ReadOnly } else { WRITE_MODE }),
                         worktree,
                         ..Default::default()
                     },
@@ -313,8 +331,11 @@ impl Ledger {
             Err(_) => true,
         };
         // Policy holds are not failed attempts. Leave the item retryable after a rules edit.
-        if matches!(result, Err(ServiceError::Unavailable("refill_requires_approval"))) {
-            denied = Some("conflict");
+        match result {
+            Err(ServiceError::Unavailable("refill_requires_approval")) => denied = Some("conflict"),
+            Err(ServiceError::RuntimeModeCeiling) => denied = Some(crate::managed::MODE_DENIED),
+            Err(ServiceError::Unavailable(crate::managed::UNAVAILABLE)) => denied = Some(crate::managed::UNAVAILABLE),
+            _ => {}
         }
         let at_capacity = denied.is_some() || matches!(
             result,

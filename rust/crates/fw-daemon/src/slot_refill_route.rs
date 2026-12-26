@@ -61,6 +61,7 @@ impl<'a> Routes<'a> {
     ) -> Self {
         Self {
             sample_heavy: || Some(0),
+            checks: crate::worktrees::RefillChecks::unverified(),
             ..Self::with_store(AutoPolicyStore::new(dir), toggles, status, &status["providers"], sessions)
         }
     }

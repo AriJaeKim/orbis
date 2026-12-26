@@ -543,3 +543,6 @@ fn slot_refill_peer_launch_never_provisions_a_local_checkout() {
     assert_eq!(before, run_test_git(&f.git.repo, &["worktree", "list", "--porcelain"]));
     assert!(f.runner.recorded_runs().is_empty());
 }
+
+#[path = "slot_refill_write_access_tests.rs"]
+mod write_access;
