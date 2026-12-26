@@ -155,6 +155,7 @@
   }
 
   const dismiss = () => (composer ? returnToComposer() : closeCmd());
+  const ignoreKey = ev => ev.defaultPrevented || ev.isComposing || ev.keyCode === 229;
 
   backdrop.addEventListener("cancel", (ev) => { ev.preventDefault(); dismiss(); });
   backdrop.addEventListener("click", (ev) => { if (ev.target === backdrop) dismiss(); });
@@ -164,7 +165,7 @@
     renderCmdList();
   });
   cmdInput.addEventListener("keydown", (ev) => {
-    if (ev.isComposing) return;
+    if (ignoreKey(ev)) return;
     const count = Math.max(1, currentItems.length);
     if (ev.key === "Tab") ev.preventDefault();
     else if (ev.key === "ArrowDown") { ev.preventDefault(); selIdx = (selIdx + 1) % count; renderCmdList(); }
@@ -177,22 +178,27 @@
     }
   });
   backdrop.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape" || ev.isComposing || ev.defaultPrevented) return;
+    if (ev.key !== "Escape" || ignoreKey(ev)) return;
     ev.preventDefault();
     ev.stopPropagation();
     dismiss();
   });
 
   document.addEventListener("keydown", (ev) => {
-    if (ev.isComposing) return;
+    if (ignoreKey(ev)) return;
     const mod = ev.ctrlKey || ev.metaKey;
     if (mod && String(ev.key).toLowerCase() === "k") {
+      // Chats uses a dialog as its page shell. Keep the shortcut there, but never take focus from a modal.
+      if (document.querySelector(
+        "dialog[open]:not(#orchPageOverlay):not(#fwCmdPalette), #fwModelSheet.is-open, " +
+        "[aria-modal='true'].is-open, .fw4-overlay, #fwAuthLoginOverlay"
+      ) || ev.target?.closest?.("[aria-modal='true']")) return;
       ev.preventDefault();
       if (backdrop.hidden) openCmd(); else dismiss();
       return;
     }
     const field = ev.target;
-    if (ev.key === "/" && !mod && !ev.altKey && !ev.defaultPrevented && field?.id === "composerTextarea" &&
+    if (ev.key === "/" && !mod && !ev.altKey && field?.id === "composerTextarea" &&
       field.selectionStart === 0 && field.selectionEnd === 0) {
       ev.preventDefault();
       openCmd(field);

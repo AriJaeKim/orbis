@@ -140,6 +140,44 @@ describe("ui_theme_sync live web bridge", () => {
     assert.equal(applied.length, 2);
   });
 
+  for (const method of ["GET", "PATCH"]) {
+    it("ignores a delayed " + method + " body superseded by a newer theme choice", async () => {
+      const { document, storage, attrs } = makeFakeDom();
+      const reading = Promise.withResolvers();
+      const delayed = Promise.withResolvers();
+      const first = { revision: 1, theme_preset: "alabaster" };
+      const latest = { revision: 2, theme_preset: "forest-calm", sidebar_rows: { density: "compact" } };
+      const replies = [
+        () => { reading.resolve(); return delayed.promise; },
+        () => latest,
+        () => first,
+        () => latest,
+        () => ({ ...first, revision: 3 }),
+      ];
+      const ctrl = syncMod.createUiThemeController({
+        document, storage, endpoint: "/theme",
+        fetch: async () => ({ ok: true, json: replies.shift() }),
+      });
+      const earlier = method === "GET" ? ctrl.syncFromDaemon({ force: true })
+        : ctrl.patchDaemon({ theme_preset: first.theme_preset });
+      await reading.promise;
+      await ctrl.patchDaemon({ theme_preset: latest.theme_preset });
+      const saved = storage.getItem(syncMod.LOCAL_STORAGE_KEY);
+      assert.equal(JSON.parse(saved).revision, 2);
+      // Equal revisions still require request ordering. A later poll may also return an older revision.
+      delayed.resolve(method === "GET" ? first : { ...first, revision: 2 });
+      assert.equal((await earlier).applied, false);
+      assert.equal((await ctrl.syncFromDaemon()).applied, false);
+      assert.equal(attrs.get("data-theme-id"), "forest-calm");
+      assert.equal(attrs.get("data-sidebar-density"), "compact");
+      assert.equal(storage.getItem(syncMod.LOCAL_STORAGE_KEY), saved);
+      assert.equal(ctrl.getLastRevision(), 2);
+      assert.equal((await ctrl.syncFromDaemon()).applied, false);
+      assert.equal((await ctrl.syncFromDaemon()).applied, true);
+      assert.equal(attrs.get("data-theme-id"), "alabaster");
+    });
+  }
+
   it("patches /v1/ui/theme when user clicks theme or interface style controls", async () => {
     const { document, storage } = makeFakeDom();
     const calls = [];

@@ -46,6 +46,10 @@ test("an unmatched slash command is sent as typed", (t) => {
   const w = fixture(t);
   w.press(w.composerTextarea, "/");
   w.type("/compact");
+  assert.equal(w.press(w.fwCmdInput, "Enter", { keyCode: 229 }), true);
+  assert.equal(w.press(w.fwCmdInput, "Escape", { isComposing: true }), true);
+  assert.equal(w.fwCmdPalette.open, true);
+  assert.deepEqual(w.sent, []);
   w.press(w.fwCmdInput, "Enter");
   assert.deepEqual([...w.sent], ["/compact"]);
   assert.equal(w.fwCmdPalette.hidden, true);
@@ -74,6 +78,32 @@ test("a slash palette sends commands instead of picking a thread or a scattered-
     assert.deepEqual([...w.sent], [command]);
     assert.equal(opened, 0);
   }
+});
+
+test("Ctrl/Cmd+K respects handled keys and modal ownership, and toggles the palette itself", t => {
+  const w = fixture(t);
+  const field = w.composerTextarea;
+  field.addEventListener("keydown", ev => ev.preventDefault(), { once: true });
+  w.press(field, "k", { ctrlKey: true });
+  assert.equal(w.fwCmdPalette.hidden, true);
+  assert.equal(w.press(field, "k", { ctrlKey: true, keyCode: 229 }), true);
+  for (const markup of [
+    '<dialog open><input></dialog>',
+    '<div role="dialog" aria-modal="true" class="is-open"><input></div>',
+  ]) {
+    w.document.body.insertAdjacentHTML("beforeend", markup);
+    const modal = w.document.body.lastElementChild;
+    const input = modal.querySelector("input");
+    input.focus();
+    assert.equal(w.press(input, "k", { metaKey: true }), true);
+    assert.equal(w.document.activeElement, input);
+    assert.equal(w.fwCmdPalette.hidden, true);
+    modal.remove();
+  }
+  assert.equal(w.press(field, "k", { metaKey: true }), false);
+  assert.equal(w.fwCmdPalette.open, true);
+  assert.equal(w.press(w.fwCmdInput, "k", { ctrlKey: true }), false);
+  assert.equal(w.fwCmdPalette.open, false);
 });
 
 test("Ctrl+K still finds threads", (t) => {

@@ -1,4 +1,5 @@
     $("composerTextarea").addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         submitComposer();
@@ -389,6 +390,7 @@
     }
     if ($("orbitPromptInput")) {
       $("orbitPromptInput").addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           submitComposer($("orbitPromptInput").value);

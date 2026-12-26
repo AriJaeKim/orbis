@@ -81,12 +81,14 @@
     };
   }
 
+  function themeRevision(raw) {
+    return Number.isFinite(raw?.revision) ? raw.revision : 0;
+  }
+
   function normalizeThemeState(raw) {
     const src = raw && typeof raw === "object" ? raw : {};
     return {
-      revision: typeof src.revision === "number" && Number.isFinite(src.revision)
-        ? src.revision
-        : 0,
+      revision: themeRevision(src),
       updated_at: typeof src.updated_at === "string" ? src.updated_at : null,
       theme_preset: THEME_PRESETS.includes(src.theme_preset)
         ? src.theme_preset
@@ -188,6 +190,12 @@
     let lastSig = "";
     let timerHandle = null;
     let inFlight = false;
+    // Each choice supersedes earlier reads and writes, even while their JSON is still loading.
+    let writeGeneration = 0;
+
+    function superseded(generation, data) {
+      return generation !== writeGeneration || themeRevision(data) < lastRevision;
+    }
 
     function hydrateLocalSidebar() {
       ensureSidebarStyle(doc);
@@ -208,6 +216,7 @@
     async function syncFromDaemon(syncOpts) {
       if (!fetchFn || inFlight || demoActive()) return { ok: false, skipped: true };
       const force = Boolean(syncOpts && syncOpts.force);
+      const generation = writeGeneration;
       inFlight = true;
       try {
         const url = endpoint || (await loadV1Routes()).getUiTheme;
@@ -218,6 +227,7 @@
         });
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
         const data = await res.json();
+        if (superseded(generation, data)) return { ok: true, applied: false };
         const state = normalizeThemeState(data);
         const sig = stateSignature(state);
         // A slow reply must not revert a newer state that was applied while it was in flight.
@@ -248,12 +258,13 @@
       if (!fetchFn || !patch || typeof patch !== "object") {
         return Promise.resolve({ ok: false, error: "invalid_patch" });
       }
+      const generation = ++writeGeneration;
       // sendPatch never rejects, so one failed write cannot block the next.
-      patchQueue = patchQueue.then(() => sendPatch(patch));
+      patchQueue = patchQueue.then(() => sendPatch(patch, generation));
       return patchQueue;
     }
 
-    async function sendPatch(patch) {
+    async function sendPatch(patch, generation) {
       let timer;
       try {
         const controller = new AbortController();
@@ -274,8 +285,7 @@
         }), deadline]);
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
         const data = await Promise.race([res.json(), deadline]);
-        const stale = normalizeThemeState(data);
-        if (stale.revision < lastRevision) return { ok: true, applied: false, state: stale };
+        if (superseded(generation, data)) return { ok: true, applied: false };
         const state = applyThemeState(data, { window: win, document: doc, storage });
         initialized = true;
         lastRevision = Math.max(lastRevision, state.revision);

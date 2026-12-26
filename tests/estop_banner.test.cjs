@@ -79,6 +79,8 @@ function makeFakeDom() {
 function loadEstopRuntime() {
   const sandbox = {
     __fwEstopNoAutoInit: true,
+    AbortController,
+    Date,
     setTimeout,
     clearTimeout,
     URL,
@@ -92,6 +94,7 @@ function loadEstopRuntime() {
     JSON,
   };
   sandbox.globalThis = sandbox;
+  vm.runInNewContext(sourceBlock("async function fwTimedRequest", "const HTTP_UNAUTHORIZED"), sandbox);
   vm.runInNewContext(DELEGATE_SCRIPT, sandbox);
   vm.runInNewContext(ESTOP_SCRIPT, sandbox);
   return sandbox;
@@ -382,6 +385,109 @@ test("Resume reconciles a daemon conflict and never retries an unidentified stop
   assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, true);
   await controller.clear();
   assert.deepEqual(seen, [stopIdentity]);
+});
+
+test("ESTOP deadlines cover stalled fetch and body reads, then reconcile mutations only by GET", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const routes = await loadRoutes();
+  for (const method of ["GET", "POST", "DELETE"]) {
+    for (const phase of ["fetch", "body"]) {
+      const dom = makeFakeDom();
+      const calls = [];
+      const headers = Promise.withResolvers();
+      const stalled = Promise.withResolvers();
+      const recovery = Promise.withResolvers();
+      const wasPaused = method === "DELETE";
+      let signal;
+      const mounted = loadEstopRuntime().fwEstopBanner.mount({
+        document: dom.document, routes, autoRefresh: false,
+        fetch: async (_, opts) => {
+          calls.push(opts.method);
+          if (calls.length === 1) return jsonRes(200, { active: wasPaused, ...stopIdentity });
+          if (calls.length > 2) return recovery.promise;
+          signal = opts.signal;
+          return phase === "fetch" ? stalled.promise : headers.promise;
+        },
+      });
+      const ctrl = mounted.controller;
+      await ctrl.refresh();
+      const pending = method === "GET" ? ctrl.refresh() : method === "POST" ? ctrl.engage() : ctrl.clear();
+      await flush();
+      assert.equal(dom.byId.get("fwEstopRefreshBtn").disabled, method !== "GET");
+      // Receiving headers midway through the request must not restart the deadline.
+      t.mock.timers.tick(6000);
+      headers.resolve({ ok: true, status: 200, json: () => stalled.promise });
+      await flush();
+      t.mock.timers.tick(3999);
+      assert.equal(signal.aborted, false);
+      t.mock.timers.tick(1);
+      await flush();
+      assert.equal(signal.aborted, true, method + " " + phase);
+      await pending;
+      assert.equal(ctrl.getState().unconfirmed, true);
+      assert.equal(ctrl.getState().busy, false);
+      assert.equal(dom.byId.get("fwEstopRefreshBtn").disabled, false);
+      assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, false);
+      assert.equal(mounted.banner.hidden, !wasPaused);
+      if (wasPaused) assert.equal(dom.byId.get("fwEstopBannerResumeBtn").disabled, false);
+      assert.match(ctrl.getState().error, /timed out/i);
+      if (method === "GET") assert.equal(ctrl.handleHeartbeat(), true);
+      assert.equal(ctrl.handleHeartbeat(), false);
+      assert.deepEqual(calls, ["GET", method, "GET"]);
+      recovery.resolve(jsonRes(200, { active: !wasPaused, ...stopIdentity }));
+      await flush();
+      assert.equal(ctrl.getState().unconfirmed, false);
+      assert.equal(mounted.banner.hidden, wasPaused);
+      if (method !== "GET") assert.match(ctrl.getState().error, /timed out/i);
+      // A WebView that ignores abort can still deliver the stale result.
+      const late = { active: wasPaused, ...stopIdentity };
+      stalled.resolve(phase === "fetch" ? jsonRes(200, late) : late);
+      await flush();
+      assert.equal(ctrl.getState().active, !wasPaused);
+      assert.equal(ctrl.handleHeartbeat(), false);
+      assert.equal(calls.length, 3);
+    }
+  }
+});
+
+test("a failed stream resnapshot retries on heartbeats with capped backoff until the pause is visible", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const api = loadEstopRuntime().fwEstopBanner;
+  let calls = 0;
+  let reply = jsonRes(200, { active: false });
+  const mounted = api.mount({
+    document: makeFakeDom().document, routes: await loadRoutes(), autoRefresh: false,
+    fetch: async () => { calls++; return reply; },
+  });
+  api.activeController = mounted.controller;
+  await api.refresh();
+  reply = jsonRes(503, { error: "unavailable" });
+  const stale = await api.refresh({ preserveError: true });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.unconfirmed, false);
+  assert.equal(mounted.banner.hidden, true);
+  for (const delay of [0, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+    const before = calls;
+    if (delay) {
+      t.mock.timers.tick(delay - 1);
+      assert.equal(api.handleHeartbeat(), false);
+      t.mock.timers.tick(1);
+    }
+    assert.equal(api.handleHeartbeat(), true);
+    assert.equal(api.handleHeartbeat(), false);
+    await flush();
+    assert.equal(calls, before + 1);
+  }
+  reply = jsonRes(200, { active: true });
+  t.mock.timers.tick(30000);
+  assert.equal(api.handleHeartbeat(), true);
+  await flush();
+  assert.equal(mounted.banner.hidden, false);
+  assert.equal(api.handleHeartbeat(), false);
+  reply = jsonRes(503, {});
+  await api.refresh({ preserveError: true });
+  assert.equal(api.handleHeartbeat(), true, "confirmation reset the backoff");
+  await flush();
 });
 
 test("failed mutations reconcile from GET without SSE", async () => {

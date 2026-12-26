@@ -98,6 +98,58 @@ test("catalog filters disabled aliases and keeps custom models unique", () => {
   assert.equal(catalog.filter(m => m.provider === "demo" && m.id === "one").length, 1);
 });
 
+test("IME Escape leaves the model sheet open until an ordinary Escape", () => {
+  const dialog = element();
+  const ui = dashboard(sheet, { fwModelSheet: dialog, fwMsProviders: element() });
+  dialog.classList.add("is-open");
+  const escape = opts => {
+    let handled = false;
+    ui.document.listeners.keydown({ key: "Escape", ...opts, preventDefault() { handled = true; } });
+    return handled;
+  };
+  assert.equal(escape({ isComposing: true }), false);
+  assert.equal(escape({ keyCode: 229 }), false);
+  assert.equal(escape({ defaultPrevented: true }), false);
+  assert.ok(dialog.classList.contains("is-open"));
+  assert.equal(escape({}), true);
+  assert.equal(dialog.classList.contains("is-open"), false);
+});
+
+test("IME, handled and Shift+Enter leave both prompt drafts and inline traces alone", t => {
+  const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+  const { window: w } = new JSDOM(
+    '<div id="promptComposer"><textarea id="composerTextarea"></textarea></div>' +
+    '<input id="orbitPromptInput"><button id="composerOutputClose"></button><button id="composerClarifyToggle"></button>',
+    { runScripts: "outside-only" },
+  );
+  t.after(() => w.close());
+  const sent = [];
+  w.$ = id => w.document.getElementById(id);
+  w.submitComposer = prompt => sent.push(prompt ?? w.composerTextarea.value);
+  w.fwVisibleInterval = () => {};
+  w.eval(fs.readFileSync(path.join(web, "assets/bundles/dashboard/45-ingest-attached-files.js"), "utf8"));
+  w.eval(fs.readFileSync(path.join(web, "assets/default_overview.js"), "utf8"));
+  const traces = w.composerInlineTraces.classList;
+  for (const field of [w.orbitPromptInput, w.composerTextarea]) {
+    field.value = "入力中";
+    const enter = (options, handled = false) => {
+      const event = new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options });
+      if (handled) event.preventDefault();
+      return field.dispatchEvent(event);
+    };
+    assert.equal(enter({ isComposing: true }), true);
+    assert.equal(enter({ keyCode: 229 }), true);
+    assert.equal(enter({ shiftKey: true }), true);
+    enter({}, true);
+    assert.deepEqual(sent, []);
+    assert.equal(traces.contains("is-active"), false);
+    assert.equal(enter({}), false);
+    assert.deepEqual(sent, ["入力中"]);
+    sent.length = 0;
+    assert.equal(traces.contains("is-active"), field === w.composerTextarea);
+  }
+});
+
 test("model sheet cancel closes the dialog and restores trigger state", () => {
   const dialog = element(), trigger = element();
   const ui = dashboard(sheet, { fwModelSheet: dialog, fwMsProviders: element(), composerTargetPill: trigger });

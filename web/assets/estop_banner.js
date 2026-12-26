@@ -6,6 +6,7 @@
   const BANNER_ID = "fwEstopAlertBanner";
   const PANEL_ID = "fwEstopControlPanel";
   const MAX_REASON_CHARS = 240;
+  const REQUEST_TIMEOUT_MS = 10_000;
 
   function cleanText(value) {
     if (typeof value !== "string") return null;
@@ -35,18 +36,19 @@
       options.headers = { "Content-Type": "application/json" };
       options.body = JSON.stringify(body);
     }
-    let response;
     try {
-      response = await fetchFn(url, options);
+      return await root.fwTimedRequest(REQUEST_TIMEOUT_MS, async signal => {
+        const response = await fetchFn(url, { ...options, signal });
+        let data = null;
+        try { data = await response.json(); } catch (_) {}
+        if (!response.ok || !data || typeof data !== "object") {
+          return { ok: false, status: response.status, data, error: errorLabel(data, response.status) };
+        }
+        return { ok: true, status: response.status, data, error: null };
+      });
     } catch (err) {
       return { ok: false, status: 0, data: null, error: (err && err.message) || "network_error" };
     }
-    let data = null;
-    try { data = await response.json(); } catch (_) { data = null; }
-    if (!response.ok || !data || typeof data !== "object") {
-      return { ok: false, status: response.status, data, error: errorLabel(data, response.status) };
-    }
-    return { ok: true, status: response.status, data, error: null };
   }
 
   function createController(options) {
@@ -74,6 +76,8 @@
 
     let inFlight = null;
     let refetchQueued = false;
+    let retryAt = 0;
+    let retryDelay = 0;
     // Monotonic sequence incremented on every SSE ESTOP transition or operator
     // mutation so an older in-flight GET can never overwrite newer state.
     let stateSeq = 0;
@@ -96,68 +100,46 @@
       state.activated_by = typeof data.activated_by === "string" ? data.activated_by : null;
       state.scope = typeof data.scope === "string" ? data.scope : "global";
       state.stale = false;
+      retryAt = retryDelay = 0;
       state.error = mutationError;
       if (confirmed) state.unconfirmed = false;
     }
 
+    function markStale(error, status) {
+      state.stale = true;
+      if (status === 0) state.unconfirmed = true;
+      state.error = mutationError || error || "invalid_status_response";
+      // Allow the first heartbeat immediately. Only repeated failures back off.
+      retryAt = Date.now() + retryDelay;
+      retryDelay = Math.min(30_000, retryDelay ? retryDelay * 2 : 1000);
+      emit();
+    }
+
     async function fetchOnce() {
       const reqSeq = stateSeq;
-      if (!fetchFn || !routes.getStatus) {
-        state.stale = true;
-        state.error = mutationError || "routes_unavailable";
-        emit();
-        return snapshot();
-      }
+      if (!fetchFn || !routes.getStatus) return markStale("routes_unavailable");
       let unauthorized = false;
       if (routes.getEstop) {
         const res = await requestJson(fetchFn, "GET", routes.getEstop);
-        if (reqSeq !== stateSeq) {
-          // A newer SSE event or operator mutation arrived while this GET was in flight.
-          return snapshot();
-        }
+        if (reqSeq !== stateSeq) return;
         if (res.ok && typeof res.data.active === "boolean") {
           state.canControl = true;
           applyEstopStatus(res.data, !refetchQueued);
-          emit();
-          return snapshot();
+          return emit();
         }
-        if (res.status === 401 || res.status === 403) {
-          unauthorized = true;
-        } else {
-          // Fail closed: keep pause indicator visible if active or unconfirmed.
-          state.stale = true;
-          state.error = mutationError || res.error;
-          emit();
-          return snapshot();
-        }
+        unauthorized = res.status === 401 || res.status === 403;
+        if (!unauthorized) return markStale(res.error, res.status);
       }
       // A rejected bearer must not shadow a valid session cookie.
       const statusRes = await requestJson(fetchFn, "GET", routes.getStatus, undefined, { omitBearer: unauthorized });
-      if (reqSeq !== stateSeq) {
-        return snapshot();
+      if (reqSeq !== stateSeq) return;
+      state.canControl = false;
+      state.reason = state.activated_at = state.activated_by = null;
+      if (!statusRes.ok || typeof statusRes.data?.estop?.active !== "boolean") {
+        return markStale(statusRes.error, statusRes.status);
       }
-      if (unauthorized || !routes.getEstop) {
-        state.canControl = false;
-        state.reason = state.activated_at = state.activated_by = null;
-      }
-      if (statusRes.ok && typeof statusRes.data?.estop?.active === "boolean") {
-        state.active = statusRes.data.estop.active;
-        state.corrupt = false;
-        if (!state.active) {
-          state.reason = null;
-          state.activated_at = null;
-          state.activated_by = null;
-        }
-        state.stale = false;
-        state.error = mutationError;
-        if (!refetchQueued) state.unconfirmed = false;
-        emit();
-        return snapshot();
-      }
-      state.stale = true;
-      state.error = mutationError || statusRes.error || "invalid_status_response";
+      applyEstopStatus({ active: statusRes.data.estop.active }, !refetchQueued);
       emit();
-      return snapshot();
     }
 
     function refresh(opts) {
@@ -212,7 +194,7 @@
     }
 
     function handleHeartbeat() {
-      if (state.unconfirmed && !inFlight) {
+      if ((state.stale || state.unconfirmed) && !inFlight && !state.busy && Date.now() >= retryAt) {
         void refresh({ preserveError: true });
         return true;
       }
@@ -239,6 +221,7 @@
           needRefresh = true;
           // A GET issued before this failure settled describes pre-mutation state.
           stateSeq += 1;
+          if (res.status === 0) state.unconfirmed = true;
           if (res.status === 401 || res.status === 403) state.canControl = false;
           state.error = mutationError = res.status === 409 && (res.data?.error?.code || res.data?.error) === "estop_changed"
             ? "Stop changed. Review the latest stop before resuming." : res.error;
@@ -395,7 +378,7 @@
       if (s.active === true) {
         statusTag.textContent = s.corrupt ? "Active (Corrupt)" : (s.unconfirmed ? "Active (Confirming…)" : "Active");
       } else if (s.active === false) {
-        statusTag.textContent = s.stale ? "Inactive (Stale)" : "Inactive";
+        statusTag.textContent = s.unconfirmed ? "Confirming…" : s.stale ? "Inactive (Stale)" : "Inactive";
       } else {
         statusTag.textContent = "Unavailable (?)";
       }
