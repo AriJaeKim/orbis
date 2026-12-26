@@ -107,7 +107,7 @@ function prompter(fetch) {
   const open = window.FW_PROJECTS_API.open;
   open("a");
   function type(text) { input.value = text; input.input?.(); }
-  return { open, type, send, input, status, goal, pending, previews, api: window.FW_PROJECTS_API };
+  return { window, open, type, send, input, status, goal, pending, previews, api: window.FW_PROJECTS_API };
 }
 
 test("Project Prompter only clears the unchanged input for the submitted project", async () => {
@@ -163,7 +163,7 @@ test("switching projects isolates prompts, in-flight sends, statuses and unsaved
   assert.equal(input.value, "Next draft B");
 });
 
-async function beginConflictCopy() {
+async function beginConflictCopy(prepare) {
   const post = Promise.withResolvers(), release = Promise.withResolvers();
   const patch = Promise.withResolvers(), finish = Promise.withResolvers();
   const fixture = prompter(async (_, { method }) => {
@@ -181,6 +181,7 @@ async function beginConflictCopy() {
   });
   const { type, send, api } = fixture;
   const local = api.list()[0];
+  prepare?.(fixture.window, local);
   type("Send to original");
   const sent = send.click();
   const sync = api.sync();
@@ -191,6 +192,37 @@ async function beginConflictCopy() {
   assert.equal(local.id, "proj-copy");
   return { ...fixture, sent, sync, finish: finish.resolve };
 }
+
+test("a native reply after a conflict copy resolves the provider and notifies the original project", async () => {
+  const response = Promise.withResolvers();
+  const calls = [];
+  const { sent, sync, finish } = await beginConflictCopy((window, local) => {
+    local.mainThreadId = "native-a";
+    window.FW_PROJECTS_API.resolved = (project, provider) => calls.push(["provider", project.id, provider]);
+    window.fwReplySettings.notify = (thread, project) => calls.push(["notify", thread, project]);
+    const dashboard = require("./support/web_page.cjs").bundle("dashboard.js");
+    const start = dashboard.indexOf("window.fwSubmitProjectPrompt =");
+    vm.runInNewContext(dashboard.slice(start, dashboard.indexOf("const onboardingDraft =", start)), {
+      window, AbortController, activePromptAbort: null, state: {}, apiProfiles: new Map(),
+      document: { documentElement: { getAttribute() {} } }, $: id => id === "composerEnv" ? {} : null,
+      getAskClarify: () => false, getDelegationSummary: () => "",
+      fetch(url, init) {
+        const body = JSON.parse(init.body);
+        calls.push([url, body.project, body.thread_id]);
+        return response.promise;
+      }
+    });
+  });
+  finish(true);
+  await sync;
+  response.resolve({ ok: true, json: async () => ({ ok: true, provider: "codex", reply: "Done" }) });
+  await sent;
+  assert.deepEqual(calls, [
+    ["/v1/prompt", "a", "native-a"],
+    ["provider", "a", "codex"],
+    ["notify", "native-a", "a"]
+  ]);
+});
 
 test("a conflict copy keeps a prompt typed during its follow-up save", async () => {
   const { type, input, send, pending, sent, sync, finish } = await beginConflictCopy();

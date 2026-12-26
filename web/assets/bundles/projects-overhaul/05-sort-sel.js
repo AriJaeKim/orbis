@@ -235,7 +235,7 @@
     sendBtn.disabled = true;
     try {
       if (!p.mainThreadId) throw new Error("Project thread unavailable");
-      const data = await window.fwSubmitProjectPrompt(p, text);
+      const data = await window.fwSubmitProjectPrompt({ ...p }, text);
       if (data?.accepted) {
         state.status = "Sent to T3";
       } else if (data?.ok && data.reply) {
