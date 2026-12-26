@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, btree_map::Entry};
 
 /// Default Reciprocal Rank Fusion smoothing constant.
-pub const DEFAULT_RRF_K: f64 = 60.0;
+pub const DEFAULT_RRF_K: f64 = super::retrieval::RRF_K;
 
 /// Classified intent for a RAG query, driving both engine selection and hybrid fusion weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

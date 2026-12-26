@@ -13,6 +13,7 @@ pub struct RagHitItem {
     pub snippet: String,
 }
 
+pub(super) const RRF_K: f64 = 60.0;
 #[cfg(test)]
 const BM25_WEIGHT: f64 = 1.0;
 #[cfg(test)]
@@ -33,13 +34,7 @@ pub(super) fn rank_hits(hits: &mut [RagHitItem]) {
 // repositories from combining scores or misattributing snippets.
 #[cfg(test)]
 pub(super) fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<RagHitItem> {
-    super::intent::fuse_rrf_weighted(
-        lexical,
-        vectors,
-        BM25_WEIGHT,
-        VECTOR_WEIGHT,
-        super::intent::DEFAULT_RRF_K,
-    )
+    super::intent::fuse_rrf_weighted(lexical, vectors, BM25_WEIGHT, VECTOR_WEIGHT, RRF_K)
 }
 
 /// A project-scoped compact index and its row-aligned, policy-safe previews.
