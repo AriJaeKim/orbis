@@ -706,3 +706,57 @@ fn slot_refill_heavy_recheck_rejects_missing_cpu() {
     assert!(runner.recorded_runs().is_empty());
     assert_eq!(summary(&dir)["dispatch_status"], "cpu_guard");
 }
+
+/// Refills one item under an optional managed limit. Returns the outcome, the parent's
+/// saved ceiling with the worker's arguments, and whether the item can be retried.
+fn refill_permission(
+    title: &str, provider: &str, model: &str, limit: Option<&str>,
+) -> (&'static str, Option<(String, Vec<String>)>, bool) {
+    let root = crate::storage::tests::TempDir::new("refill-permission");
+    let dir = root.path().join("daemon");
+    let (mut ledger, db, id, rev) = queued(&dir);
+    db.execute("UPDATE backlog_items SET title=? WHERE id=?", [title, id.as_str()]).unwrap();
+    let runner = Arc::new(StubAgentRunner::new());
+    let mut svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    svc.managed_policy_path = root.path().join("policy.json");
+    if let Some(limit) = limit {
+        let policy = json!({"schema_version":1,"organization":"Example","limits":{"max_runtime_mode":limit}});
+        fs::write(&svc.managed_policy_path, policy.to_string()).unwrap();
+    }
+    let before = svc.list_threads().unwrap();
+    let outcome = ledger.refill(&mut Default::default(), &id, |_| Ok(()), &svc, provider, (model, None), &rev).unwrap();
+    let launched = runner.recorded_runs().pop().map(|run| {
+        let ceiling = svc.thread_store().lock().unwrap().permission_ceiling(&run.parent_thread_id).unwrap();
+        (ceiling, run.plan.args)
+    });
+    let released = svc.list_threads().unwrap() == before && db.query_row(
+        "SELECT status='todo' AND NOT EXISTS(SELECT 1 FROM refill_claims) FROM backlog_items WHERE id=?",
+        [&id], |r| r.get(0)).unwrap();
+    (outcome, launched, released)
+}
+
+#[test]
+fn slot_refill_permission_follows_task_kind_and_managed_limit() {
+    const CODEX: (&str, &str) = ("codex", "gpt-6.3-astra");
+    const CLAUDE: (&str, &str) = ("claude", "claude-opus-5-5");
+    // Claude's `dontAsk` is only produced by Auto.
+    for (title, ceiling, limit, (provider, model), arg) in [
+        ("Improve documentation", "auto", None, CODEX, "workspace-write"),
+        ("Improve documentation", "auto", None, CLAUDE, "dontAsk"),
+        ("Improve documentation", "auto", Some("auto"), CLAUDE, "dontAsk"),
+        ("[read-only] Review documentation", "supervised", None, CODEX, "read-only"),
+        ("[read-only] Review documentation", "supervised", None, CLAUDE, "plan"),
+        ("[portable read-only] Review documentation", "supervised", Some("auto-accept-edits"), CLAUDE, "plan"),
+    ] {
+        let (outcome, launched, _) = refill_permission(title, provider, model, limit);
+        assert_eq!(outcome, "launched", "{title} {provider} {limit:?}");
+        let (saved, args) = launched.unwrap();
+        assert_eq!(saved, ceiling, "{title} {provider}");
+        assert!(args.iter().any(|a| a == arg), "{title} {provider}: {args:?}");
+    }
+    // A stricter limit starts nothing and leaves no parent thread or claim.
+    for limit in ["auto-accept-edits", "approval-required"] {
+        assert_eq!(refill_permission("Improve documentation", CODEX.0, CODEX.1, Some(limit)),
+            ("launch_failed", None, true), "{limit}");
+    }
+}

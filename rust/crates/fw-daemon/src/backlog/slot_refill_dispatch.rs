@@ -1,7 +1,7 @@
 use super::*;
 use crate::slot_refill_publisher::live::burn;
-use crate::runner::{ServiceError, SessionService, StartDelegateRequest};
-use crate::threads::NewThread;
+use crate::runner::{PermissionMode, ServiceError, SessionService, StartDelegateRequest};
+use crate::threads::{NewThread, ThreadPatch};
 
 impl SessionService {
     // The shared store includes local runs too. Keep the runner count as a
@@ -270,6 +270,17 @@ impl Ledger {
                         "provider":provider,"model":model,"permission_mode":"read_only","effort":effort,
                     }));
                 }
+                let permission_mode = if light.is_some() {
+                    PermissionMode::ReadOnly
+                } else {
+                    // A headless worker cannot ask for approval, so it needs Auto to edit.
+                    // patch_thread refuses a mode above the managed policy's limit.
+                    svc.patch_thread(&parent.id, ThreadPatch {
+                        permission_ceiling: Some(PermissionMode::Auto.as_str().into()),
+                        ..Default::default()
+                    })?;
+                    PermissionMode::Auto
+                };
                 svc.create_refill_delegate(
                     StartDelegateRequest {
                         id: Some(run_id.clone()),
@@ -277,7 +288,7 @@ impl Ledger {
                         provider: provider.into(),
                         model: model.into(),
                         prompt,
-                        permission_mode: light.map(|_|crate::runner::PermissionMode::ReadOnly),
+                        permission_mode: Some(permission_mode),
                         worktree,
                         ..Default::default()
                     },
