@@ -681,6 +681,27 @@ class RustLiveDoctorTests(unittest.TestCase):
         nested = doctor.home_pattern(PureWindowsPath(r"\\server\staff\Example Person"))
         self.assertEqual(doctor.redact_obj("file://server/staff/Example%20Person/bin", homes=nested), "file://~/bin")
 
+    def test_encoded_configured_homes_and_uri_boundaries(self) -> None:
+        posix = PurePosixPath("/srv/Example Person")
+        unc = PureWindowsPath(r"\\server\Example$")
+        for home, value, expected in (
+            (posix, "file://localhost/srv/Example%20Person/report.txt", "file://localhost/~/report.txt"),
+            (posix, "file:///srv/Example%20Person?view=1", "file://~?view=1"),
+            (PureWindowsPath(r"D:\Profiles\Example Person"), "file:///D:/Profiles/Example%20Person#log",
+             "file:///~#log"),
+            (unc, "file://server/Example$?view=1", "file://~?view=1"),
+            (unc, "file://server/Example%24#log", "file://~#log"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(doctor.redact_obj(value, homes=doctor.home_pattern(home)), expected)
+
+    def test_empty_unc_root_leaves_normal_text_alone(self) -> None:
+        for root in (PureWindowsPath(r"\\"), PureWindowsPath("//?/UNC/")):
+            with self.subTest(root=root):
+                homes = doctor.home_pattern(root)
+                self.assertEqual(doctor.redact_obj(["", "pass", "/home/example/bin"], homes=homes),
+                                 ["", "pass", "~/bin"])
+
     def test_quoted_homes_and_prose(self) -> None:
         mac = "/Users/example"
         linux = "/home/example"
@@ -691,7 +712,8 @@ class RustLiveDoctorTests(unittest.TestCase):
             (f'"{windows} O\'Person"', '"~"'),
             (f"{mac} failed reading .claude/settings.json", "~ failed reading .claude/settings.json"),
             (f"{mac} can't read settings.json", "~ can't read settings.json"),
-            (f"{windows} O'Person", "~ O'Person"),
+            (f"{windows} O'Person", "~"),
+            (f"{mac} can't", "~ can't"),
             (f"{windows} O'Person\\bin", r"~\bin"),
             (f'"{mac} can\'t read settings.json', '"~ can\'t read settings.json'),
         ):
@@ -704,6 +726,19 @@ class RustLiveDoctorTests(unittest.TestCase):
         known = doctor.home_pattern(PureWindowsPath(windows + " O'Person"))
         self.assertEqual(doctor.redact_obj(windows + " O'Person", homes=known), "~")
 
+    def test_profile_names_do_not_consume_diagnostic_prose(self) -> None:
+        mac = "/Users/example"
+        homes = doctor.home_pattern(PurePosixPath(mac))
+        for message in ("failed reading config/settings.json", "can't read settings.json"):
+            for quote in ("", '"', "'"):
+                with self.subTest(message=message, quote=quote):
+                    text = f"{quote}{mac} {message}{quote}"
+                    expected = f"{quote}~ {message}{quote}"
+                    self.assertEqual(doctor.redact_obj(text), expected)
+                    self.assertEqual(doctor.redact_obj(text, homes=homes), expected)
+        self.assertEqual(doctor.redact_obj(f"{mac} scripts/check.py", homes=homes), "~ scripts/check.py")
+        self.assertEqual(doctor.redact_obj(f'"{mac} Mary Smith/hook.py"'), '"~/hook.py"')
+
     def test_web_urls_preserve_paths_but_still_mask_secrets(self) -> None:
         homes = doctor.home_pattern(PurePosixPath("/srv/profile"))
         for url in ("https://example.org/?next=/users/example/profile", "http://[::1]/home/example",
@@ -713,6 +748,14 @@ class RustLiveDoctorTests(unittest.TestCase):
                 self.assertEqual(doctor.redact_obj(text, homes=homes), f'"{url}" ~/hook.py')
         url = "https://example.org/?next=/Users/example/file&token="
         self.assertEqual(doctor.redact_obj(url + "fixture-secret"), url + doctor.REDACTED)
+
+    def test_web_url_ends_before_pipeline_and_preserves_internal_apostrophes(self) -> None:
+        for url in ("https://example.org/feed", "https://example.org/O'Neil?next=/users/example/profile"):
+            for quote in ("", '"', "'"):
+                with self.subTest(url=url, quote=quote):
+                    command = f"python fetch.py {quote}{url}{quote}"
+                    self.assertEqual(doctor.redact_obj(command + "|/home/example/bin/filter"),
+                                     command + "|~/bin/filter")
 
     def test_custom_pattern_without_scheme_group(self) -> None:
         self.assertEqual(doctor.redact_obj("/custom/bin", homes=re.compile("/custom")), "~/bin")

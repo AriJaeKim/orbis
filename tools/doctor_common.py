@@ -37,7 +37,7 @@ REDACTED = "[REDACTED]"
 _DRIVE_START = r"(?<![\w.%~-])"
 _PATH_START = r"(?<![\w.%~/\\-])"
 _POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))"
-_HOME_WORD = r"""(?:[^\s/\\'";:,=()\[\]{}]|(?<=\w)'(?=\w))+"""
+_HOME_WORD = r"""(?:[^\s/\\'";:,=|?#()\[\]{}]|(?<=\w)'(?=\w))+"""
 _PROFILE_ROOT = (
     rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users[/\\]+)"
     rf"|{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/))"
@@ -45,14 +45,19 @@ _PROFILE_ROOT = (
 _HOME_ROOT = rf"(?:{_PROFILE_ROOT}|{_POSIX_START}/home/)"
 # Preserve web URLs as a unit after masking secrets. For file URLs leave
 # the authority and path available for configured UNC and local homes.
-_URL = rf"""(?P<scheme>{_PATH_START}(?:(?i:https?://)[^\s"'<>]*|[a-zA-Z][a-zA-Z0-9+.-]+://))"""
-_MULTI_HOME = (
-    rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_HOME_WORD}(?: +(?!-){_HOME_WORD})+(?=[/\\]|(?P=quote)(?!\w))"""
-    # In unquoted text a bare apostrophe or prose before a dotfile is
-    # insufficient evidence that the next word belongs to the profile.
-    rf"|^{_PROFILE_ROOT}{_HOME_WORD}(?: +(?=\w){_HOME_WORD})+(?=[/\\])"
+_URL = (
+    rf"""(?P<scheme>{_PATH_START}(?:(?i:https?://)(?:[^\s"'<>|]|(?<=\w)'(?=\w))*"""
+    r"|[a-zA-Z][a-zA-Z0-9+.-]+://))"
 )
-_STANDARD_HOME = re.compile(rf"{_URL}|{_MULTI_HOME}|{_HOME_ROOT}{_HOME_WORD}")
+# Limit inferred names to a second word and further capitalized parts so
+# error messages survive. Configured names need no such guess.
+_NAME_TAIL = rf" +(?=\w){_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})*"
+_QUOTED_HOME = rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_HOME_WORD}{_NAME_TAIL}(?=[/\\]|(?P=quote)(?!\w))"""
+_UNQUOTED_HOME = (
+    rf"^{_PROFILE_ROOT}{_HOME_WORD}(?:{_NAME_TAIL}(?=[/\\])| +[A-Z][\w-]*'[A-Z][\w-]*\Z)"
+    rf"|{_HOME_ROOT}{_HOME_WORD}"
+)
+_STANDARD_HOME = re.compile(rf"{_URL}|{_QUOTED_HOME}|{_UNQUOTED_HOME}")
 _USER_ROUTE = re.compile(r"path:/users/[\w.-]+")
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -140,7 +145,7 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     # slash that must remain between the replacement and the rest of the path.
     if home == home.parent and not home.drive.startswith("\\\\"):
         return _STANDARD_HOME
-    path = home.as_posix().rstrip("/")
+    path = home.as_posix()
     start = _DRIVE_START if home.drive else _POSIX_START
     unc = re.match(r"(?i)//(?:\?/unc/|(?![?.]/))", path)
     if unc:
@@ -151,11 +156,15 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
         )
     elif not home.anchor:
         start = _PATH_START + r"(?:\.[/\\]{1,2})?"
+    path = path.rstrip("/")
+    if not path:
+        return _STANDARD_HOME
     literal = re.escape(path)
     if isinstance(home, PureWindowsPath) or not home.anchor:
         literal = literal.replace("/", r"[/\\]{1,2}")
-    # Path.as_uri() percent-encodes spaces and the $ of a hidden share.
-    if unc and (encoded := quote(path)) != path:
+    # Path.as_uri() encodes spaces and hidden share names but keeps drive colons.
+    encoded = quote(path, safe="/:" if home.drive and not unc else "/", errors="surrogateescape")
+    if encoded != path:
         literal = rf"(?:{literal}|{re.escape(encoded)})"
     if isinstance(home, PureWindowsPath) or re.match(r"(?i)/(?:mnt/[a-z]/)?users/", path):
         literal = f"(?i:{literal})"
@@ -165,8 +174,8 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
         configured += r"(?=[/\\])"
     # Prefer the configured path, except when a space starts another word
     # in a longer quoted profile (e.g. "Example Smith" versus "Example").
-    end = r"""(?=$|[/\\",;:=)\]}]|'(?!\w))"""
-    return re.compile(rf"{_URL}|{configured}{end}|{_MULTI_HOME}|{configured}(?=\s)|{_HOME_ROOT}{_HOME_WORD}")
+    end = r"""(?=$|[/\\",;:=|?#)\]}]|'(?!\w))"""
+    return re.compile(rf"{_URL}|{configured}{end}|{_QUOTED_HOME}|{configured}(?=\s)|{_UNQUOTED_HOME}")
 
 
 def _home_replacement(match: re.Match[str]) -> str:
