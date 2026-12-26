@@ -49,6 +49,19 @@ impl<'a> Policy<'a> {
         }
         Ok(())
     }
+
+    pub(super) fn digest(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        if let Ok(bytes) = serde_json::to_vec(&self.config) {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&self.visibility) {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        h.finalize().to_hex().to_string()
+    }
 }
 
 pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {

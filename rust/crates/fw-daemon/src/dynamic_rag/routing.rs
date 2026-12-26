@@ -3,13 +3,10 @@ use super::{
     META_CHAT_MAX_WORDS, MIN_RAG_STAGE_TIMEOUT_MS, ModeRagDefaults, ProjectRagOverride,
     RAG_STAGE_TIMEOUT_MS, RagEngineKind, RagPolicyConfig, RagUiMode, THIN_WEARABLE_TOKEN_BUDGET,
     TRIVIAL_PROMPT_MAX_CHARS, TRIVIAL_PROMPT_MAX_WORDS,
+    intent::{QueryIntent, classify_query_intent},
 };
 use crate::{
-    auto_policy::{
-        CATEGORY_CODING_REFACTORING, CATEGORY_GENERAL_CHAT, CATEGORY_HIGH_RISK_SENSITIVE,
-        CATEGORY_RESEARCH_ANALYSIS, CATEGORY_REVIEW_QA, CATEGORY_TESTING_VERIFICATION,
-        CATEGORY_WRITING_COMMS,
-    },
+    auto_policy::{CATEGORY_GENERAL_CHAT, CATEGORY_WRITING_COMMS},
     thread_rag::extract_substantive_terms,
 };
 use serde::{Deserialize, Serialize};
@@ -438,6 +435,7 @@ impl DynamicRagRouter {
         // Task-aware engine selection when auto_select is enabled; otherwise mode default.
         let (engine, reason) = if mode_defaults.auto_select {
             select_engine_for_task(
+                trimmed,
                 &prompt_lower,
                 input.category,
                 input.touched_paths,
@@ -508,6 +506,7 @@ impl DynamicRagRouter {
 }
 
 fn select_engine_for_task(
+    prompt: &str,
     prompt_lower: &str,
     category: Option<&str>,
     touched_paths: &[String],
@@ -516,42 +515,35 @@ fn select_engine_for_task(
     let has_code_path = touched_paths.iter().any(|p| is_code_path(p));
     let has_doc_path = !touched_paths.is_empty() && touched_paths.iter().all(|p| is_doc_path(p));
 
-    if has_doc_path && !contains_any_phrase(prompt_lower, CODE_KEYWORDS) {
-        return (RagEngineKind::DocThread, "task_spec_doc_thread");
+    match classify_query_intent(prompt, category, touched_paths) {
+        QueryIntent::Conceptual => (RagEngineKind::Hybrid, "task_conceptual_hybrid"),
+        QueryIntent::ErrorDiagnostic => (RagEngineKind::Hybrid, "task_diagnostic_hybrid"),
+        QueryIntent::DocThread => (RagEngineKind::DocThread, "task_spec_doc_thread"),
+        QueryIntent::CodeAction => (RagEngineKind::SymbolAst, "task_code_symbol_ast"),
+        QueryIntent::ExactIdentifier => {
+            if has_code_path {
+                (RagEngineKind::SymbolAst, "task_code_symbol_ast")
+            } else {
+                (mode_default, "task_exact_identifier")
+            }
+        }
+        QueryIntent::PathScoped => {
+            if has_doc_path {
+                (RagEngineKind::DocThread, "task_spec_doc_thread")
+            } else if has_code_path {
+                (RagEngineKind::SymbolAst, "task_code_symbol_ast")
+            } else {
+                (mode_default, "task_path_scoped")
+            }
+        }
+        QueryIntent::General => {
+            if contains_any_phrase(prompt_lower, RECALL_SEARCH_CUES) {
+                (RagEngineKind::Hybrid, "task_recall_hybrid")
+            } else {
+                (mode_default, "mode_default")
+            }
+        }
     }
-
-    if has_code_path
-        || matches!(
-            category,
-            Some(
-                CATEGORY_CODING_REFACTORING
-                    | CATEGORY_REVIEW_QA
-                    | CATEGORY_TESTING_VERIFICATION
-                    | CATEGORY_HIGH_RISK_SENSITIVE
-            )
-        )
-        || contains_any_phrase(prompt_lower, CODE_KEYWORDS)
-    {
-        return (RagEngineKind::SymbolAst, "task_code_symbol_ast");
-    }
-
-    if matches!(category, Some(CATEGORY_WRITING_COMMS))
-        || contains_any_phrase(prompt_lower, DOC_THREAD_KEYWORDS)
-    {
-        return (RagEngineKind::DocThread, "task_spec_doc_thread");
-    }
-
-    if matches!(category, Some(CATEGORY_RESEARCH_ANALYSIS))
-        || contains_any_phrase(prompt_lower, CONCEPTUAL_KEYWORDS)
-    {
-        return (RagEngineKind::Hybrid, "task_conceptual_hybrid");
-    }
-
-    if contains_any_phrase(prompt_lower, RECALL_SEARCH_CUES) {
-        return (RagEngineKind::Hybrid, "task_recall_hybrid");
-    }
-
-    (mode_default, "mode_default")
 }
 
 fn is_trivial_greeting(prompt_lower: &str) -> bool {
