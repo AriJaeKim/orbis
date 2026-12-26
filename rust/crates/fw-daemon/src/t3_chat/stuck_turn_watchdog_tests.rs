@@ -196,6 +196,31 @@ impl Fixture {
     }
 }
 
+pub(super) fn setup_stuck_pair(fix: &Fixture, now_secs: i64, started_offset_secs: i64) {
+    let codex_sel = json!({"instanceId": "codex", "model": "gpt-6.3-astra"});
+    fix.insert_run(
+        "run-active",
+        1,
+        "running",
+        now_secs - started_offset_secs,
+        json!({
+            "startedAt": iso(now_secs - started_offset_secs),
+            "modelSelection": codex_sel,
+        }),
+    );
+    fix.insert_run(
+        "run-queued",
+        2,
+        "queued",
+        now_secs - started_offset_secs + 60,
+        json!({
+            "freshContext": true,
+            "checkpointId": "ckpt-reg-1",
+            "modelSelection": codex_sel,
+        }),
+    );
+}
+
 pub(super) fn iso(secs: i64) -> String {
     Utc.timestamp_opt(secs, 0).unwrap().to_rfc3339()
 }
@@ -664,6 +689,38 @@ fn estop_and_claude_ml_isolation_prevent_unsafe_escalation() {
         |_, _, _, _| panic!("ESTOP must block all watchdog escalations"),
     );
     assert_eq!(estop_report.scanned, 0);
+}
+
+#[test]
+fn bookmark_expiring_during_takeover_cannot_restart() {
+    let fix = Fixture::new("expiry-during-takeover");
+    let now = BASE_NOW_SECS;
+    let config = WatchdogConfig::default();
+    setup_stuck_pair(&fix, now, 40 * 60);
+    fix.save_bookmark(
+        "Local Qwen RAG embedding checkpoint",
+        now - config.bookmark_freshness_secs + 1,
+    );
+
+    // Observe the durable takeover write through a second handle. The clock
+    // advances past expiry only once the delivery lock wait has completed.
+    let reader = ThreadStore::open(fix._daemon_dir.path()).unwrap();
+    let key = ThreadKey::parse(&format!("t3:{THREAD_ID}")).unwrap();
+    let reconciled = || reader.thread_profile(&key).unwrap().bindings.ml_claude_excluded == Some(true);
+    let clock = || (if reconciled() { now + 2 } else { now }) * MS_PER_SEC;
+    let report = run_page_with(
+        &fix.live, &fix.threads, config, clock, &Mutex::default(),
+        |_, _, plan, recheck| {
+            assert_eq!(plan.action, EscalationAction::RestartFresh);
+            assert!(plan.ml_tainted);
+            assert!(recheck(false));
+            assert!(!reconciled());
+            assert!(!recheck(true), "expired during takeover, must not send");
+            assert!(reconciled());
+            Err(DeliveryError::NotSendable)
+        },
+    );
+    assert_eq!((report.scanned, report.failed, report.restarted), (1, 1, 0));
 }
 
 #[test]

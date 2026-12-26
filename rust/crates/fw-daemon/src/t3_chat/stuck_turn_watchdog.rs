@@ -560,16 +560,6 @@ where
                 return false;
             }
             drop(db);
-            // A restore or newer checkpoint may have landed while the MCP
-            // connection was opening. Only send the exact verified snapshot.
-            if let Some(expected) = &plan.bookmark_sha256 {
-                let current = load_bookmark_status(
-                    threads, &thread_id, candidate.active_started_at_ms, &clock, config,
-                );
-                if !matches!(current, BookmarkStatus::Fresh { ref sha256, .. } if sha256 == expected) {
-                    return false;
-                }
-            }
             let restricted = ml_tainted_restart
                 || crate::wake_inbox::delivery_adapter::profile_excluded(
                     threads,
@@ -589,7 +579,20 @@ where
             {
                 return false;
             }
-            true
+            // Profile checks and takeover reconciliation can wait on session
+            // and file locks. Re-read the exact bookmark after those waits,
+            // with no more blocking work before returning to the transport.
+            let Some(expected) = &plan.bookmark_sha256 else {
+                return true;
+            };
+            let current = load_bookmark_status(
+                threads, &thread_id, candidate.active_started_at_ms, &clock, config,
+            );
+            matches!(
+                current,
+                BookmarkStatus::Fresh { ref sha256, ml_tainted, .. }
+                    if sha256 == expected && (!ml_tainted || restricted)
+            )
         };
         match send(userdata, service.port, &plan, &recheck) {
             Ok(_) => {

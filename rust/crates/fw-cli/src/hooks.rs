@@ -193,13 +193,15 @@ fn register_event(
     {
         return Err("conflicting module registration".into());
     }
-    let mut present = entry_commands(list).any(|c| c == managed.canonical);
-    let (mut migrated, mut emptied) = (0, Vec::new());
-    for (index, group) in list.iter_mut().enumerate() {
+    let mut migrated = 0;
+    let mut registered = false;
+    for group in list.iter_mut() {
         let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
             continue;
         };
-        let before = entries.len();
+        // Each matcher selects its own tools. Only a copy in this same group
+        // can replace a relocated or legacy command without losing coverage.
+        let mut present = entries.iter().any(|e| e["command"] == managed.canonical);
         entries.retain_mut(|e| {
             let Some(cmd) = e["command"].as_str() else { return true };
             if cmd == managed.canonical || (!same_shim_args(cmd, &managed.canonical) && !is_legacy(cmd)) {
@@ -214,14 +216,9 @@ fn register_event(
             present = true;
             true
         });
-        if before > 0 && entries.is_empty() {
-            emptied.push(index);
-        }
+        registered |= present;
     }
-    for index in emptied.into_iter().rev() {
-        list.remove(index);
-    }
-    if !present {
+    if !registered {
         list.push(json!({"hooks":[entry]}));
     }
     Ok(migrated)

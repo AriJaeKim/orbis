@@ -1,5 +1,5 @@
 use super::{
-    tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt},
+    tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt, setup_stuck_pair},
     *,
 };
 use chrono::{TimeZone, Utc};
@@ -8,31 +8,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-
-fn setup_stuck_pair(fix: &Fixture, now_secs: i64, started_offset_secs: i64) {
-    let codex_sel = json!({"instanceId": "codex", "model": "gpt-6.3-astra"});
-    fix.insert_run(
-        "run-active",
-        1,
-        "running",
-        now_secs - started_offset_secs,
-        json!({
-            "startedAt": iso(now_secs - started_offset_secs),
-            "modelSelection": codex_sel,
-        }),
-    );
-    fix.insert_run(
-        "run-queued",
-        2,
-        "queued",
-        now_secs - started_offset_secs + 60,
-        json!({
-            "freshContext": true,
-            "checkpointId": "ckpt-reg-1",
-            "modelSelection": codex_sel,
-        }),
-    );
-}
 
 #[test]
 fn in_flight_turn_items_skip_except_todo_list_and_notification() {

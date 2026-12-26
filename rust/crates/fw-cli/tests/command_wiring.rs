@@ -515,6 +515,42 @@ mod hook_modes {
     }
 
     #[test]
+    fn relocating_a_guard_preserves_both_edit_and_write_matchers() {
+        let root = scratch("moved-guard-matchers");
+        let skill = std::path::absolute(root.join("skill")).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let apply = || install(&root, &skill, "claude", "guard_paths", false);
+        assert!(apply().status.success());
+        let file = root.join(".claude/settings.json");
+        let initial: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let (_, canonical) = commands_for(&initial, "guard_paths").pop().unwrap();
+        let old = format!(
+            r#""/old bin/fw-hook-shim.exe" --module guard_paths --config "{}""#,
+            skill.join(GUARD_CONFIG).display()
+        );
+        assert_ne!(old, canonical);
+        let handler = |command: &str, timeout| {
+            json!({"type":"command","command":command,"timeout":timeout})
+        };
+        let sibling = json!({"type":"command","command":"user-tool"});
+        let expected = json!([
+            {"matcher":"Edit","hooks":[handler(&canonical, 7), sibling]},
+            {"matcher":"Write","hooks":[handler(&canonical, 9)]}
+        ]);
+        for first in [&old, &canonical] {
+            settings(&root, &json!({"hooks":{"PreToolUse":[
+                {"matcher":"Edit","hooks":[handler(first, 7), sibling, handler(&old, 7)]},
+                {"matcher":"Write","hooks":[handler(&old, 9)]}
+            ]}}));
+            assert!(apply().status.success());
+            let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(doc["hooks"]["PreToolUse"], expected);
+            assert!(String::from_utf8_lossy(&apply().stdout).starts_with("Already installed"));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn installed_guard_honours_the_safety_overlay_switch() {
         let root = scratch("overlay");
         let skill = root.join("skill");
