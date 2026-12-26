@@ -363,6 +363,11 @@ pub(crate) fn respond(head: &Head<'_>, dir: Option<&Path>, check: bool) -> Respo
     json_response(200, &json!(p))
 }
 
+pub(crate) const RULES_ACCESS: crate::agent_rules::Visibility = crate::agent_rules::Visibility {
+    load,
+    visible: visible_path,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,8 +489,3 @@ mod tests {
         }
     }
 }
-
-pub(crate) const RULES_ACCESS: crate::agent_rules::Visibility = crate::agent_rules::Visibility {
-    load,
-    visible: visible_path,
-};
