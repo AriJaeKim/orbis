@@ -59,6 +59,35 @@ fn run_fw(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     cmd.output().expect("execute fleet-watch binary")
 }
 
+#[test]
+fn scoped_trace_deletion_never_sends_ids_that_share_a_redacted_storage_key() {
+    let skill = TempDir::new("trace-scope");
+    let daemon = skill.path().join("daemon");
+    fs::create_dir(&daemon).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let record = json!({"http_port": port, "token": "a".repeat(64)});
+    fs::write(daemon.join("local-api.json"), record.to_string()).unwrap();
+
+    // The trace store replaces both of these distinct IDs with the same
+    // redaction marker. Sending either DELETE would purge both histories.
+    let siblings = ["Ax7z".repeat(10), "By8w".repeat(16)];
+    for action in ["traces-clear", "traces-delete"] {
+        for id in &siblings {
+            let out = run_fw(
+                &["ops", action, "--json", "--id", id],
+                &[("FW_SKILL_DIR", skill.path().to_str().unwrap())],
+            );
+            assert_eq!(out.status.code(), Some(2), "{action}, length {}", id.len());
+            let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(error["error"]["code"], "invalid_arguments");
+            assert!(!error.to_string().contains(id));
+        }
+    }
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
 fn assert_commercial_neutral(text: &str) {
     const INTERNAL_ORG_DIGEST: &str =
         "a08a90ec1125d76612840182ea5cdc1bbd2652caa514775a2d09174c7dbb3f36";
