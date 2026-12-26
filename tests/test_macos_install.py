@@ -171,6 +171,22 @@ if [ -d "$ORBIS_INSTALL_DIR/.orbis-install.lock" ]; then echo held > owner.statu
             self.assertEqual((target / "fleet-watch").read_bytes(), b"original")
             self.assertEqual(list((root / "temp files").iterdir()), [])
 
+    def test_latest_contention_fails_before_any_network_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "Orbis' bin"
+            lock = target / ".orbis-install.lock"
+            lock.mkdir(parents=True)
+            result = self.install(root, "arm64", inject=r"""
+curl() { echo curl >> network.called; return 7; }
+wget() { echo wget >> network.called; return 7; }
+""")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot acquire install lock", result.stderr)
+            self.assertFalse((root / "network.called").exists())
+            self.assertEqual(list(target.iterdir()), [lock])
+            self.assertEqual(list((root / "temp files").iterdir()), [])
+
     def test_signal_during_lock_acquisition_releases_owned_lock(self):
         result = self.check_rollback(inject=r"""
 mkdir() {

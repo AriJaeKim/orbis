@@ -239,6 +239,12 @@ parse_expected_sha256() {
 }
 
 PLATFORM="$(detect_platform)"
+LOCK_DIR="$INSTALL_DIR/.orbis-install.lock"
+lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer."
+# Fail before even looking up the latest tag. Only mkdir below grants ownership.
+if ! is_truthy "$DRY_RUN"; then
+  [ ! -d "$LOCK_DIR" ] || die "$lock_error"
+fi
 TAG="$(resolve_release_tag "$VERSION")"
 ASSET_NAME="${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
 
@@ -272,10 +278,6 @@ need_cmd mktemp
 
 TEMP_DIR=""
 STAGE_DIR=""
-LOCK_DIR="$INSTALL_DIR/.orbis-install.lock"
-lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer."
-# Skip the downloads if already busy. Only mkdir below grants ownership.
-[ ! -d "$LOCK_DIR" ] || die "$lock_error"
 lock_state=free
 pending_exit=0
 rollback_files=""
@@ -295,7 +297,7 @@ cleanup() {
     fi
   done
   if [ "$restore_failed" -ne 0 ]; then
-    printf 'orbis-install: rollback incomplete. Recovery files kept in %s\n' "$STAGE_DIR" >&2
+    printf 'orbis-install: rollback incomplete. Recovery files kept in %s\n' "$STAGE_DIR" >&2 || true
     status=1
   elif [ -n "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR" || status=1
