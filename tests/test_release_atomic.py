@@ -167,6 +167,26 @@ class ReleaseAtomicTests(unittest.TestCase):
         with zipfile.ZipFile(self.out / "patch-1.0.0-to-3.0.0.zip") as patch_zip:
             self.assertEqual(patch_zip.read("fleet-watch"), binary.read_bytes())
 
+    def test_legacy_history_cannot_retain_a_patch_to_an_unidentified_rebuild(self):
+        self.build("1.0.0")
+        binary = self.package / "fleet-watch"
+        binary.write_bytes(b"published version two")
+        self.build("2.0.0", "1.0.0")
+        self.build("3.0.0")
+        legacy = json.loads(self.manifest.read_bytes())
+        del legacy["previous_full"]
+        self.sign_manifest(legacy)
+        old_target = self.out / "fleet-watch-2.0.0.zip"
+        old_target.unlink()
+        patch_path = self.out / legacy["patches"][0]["file"]
+        with zipfile.ZipFile(patch_path) as patch_zip:
+            self.assertEqual(patch_zip.read("fleet-watch"), binary.read_bytes())
+        before = {path.name: path.read_bytes() for path in self.out.iterdir()}
+        binary.write_bytes(b"different version two")
+        self.assertIn("signed full archive identity", self.build("2.0.0", expected=1))
+        self.assertEqual({path.name: path.read_bytes() for path in self.out.iterdir()}, before)
+        self.assert_command(0, "verify", "--out", str(self.out))
+
     def test_unsigned_historical_base_cannot_be_used_for_a_patch(self):
         self.build("1.0.0")
         self.build("2.0.0")

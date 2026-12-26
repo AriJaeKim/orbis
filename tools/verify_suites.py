@@ -207,8 +207,10 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
                     ran += passed + failures + ignored
                     failed += failures
                     skipped += ignored
+                if name in ("desktop_frontend", "web_node", "python"):
+                    line = re.sub(r"\x1b\[[0-9;]*m", "", line)
                 if name == "desktop_frontend":
-                    summary = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                    summary = line.strip()
                     if summary.startswith("Tests "):
                         counts = {label: int(n) for n, label in
                                   re.findall(r"(\d+) (passed|failed|skipped|todo)\b", summary)}
@@ -217,7 +219,7 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
                         skipped = counts.get("skipped", 0) + counts.get("todo", 0)
                 if name == "web_node":
                     # node --test summary, from the spec ("\u2139 tests 534") or TAP ("# tests 534") reporter.
-                    summary = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                    summary = line.strip()
                     node = re.match(r"(?:\u2139|#) (tests|fail|skipped|todo) (\d+)$", summary)
                     if node:
                         label, n = node[1], int(node[2])

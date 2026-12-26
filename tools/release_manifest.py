@@ -439,36 +439,36 @@ def native_archive(root, output, seed):
     dest = Path('release-out') / (root.name + ('.zip' if suffix else '.tar.gz'))
     dest.parent.mkdir(exist_ok=True)
     regular(dest.parent, directory=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as work, tempfile.TemporaryDirectory(dir=root) as metadata:
-        archive = Path(work) / dest.name
-        checksum = Path(work) / (dest.name + '.sha256')
-        signed = Path(metadata) / GOLDEN_FILE
-        signed.write_bytes(sidecar)
-        sources = {n: signed if n == GOLDEN_FILE else root / n for n in names}
-        if suffix:
-            with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as z:
-                for name, source in sources.items():
-                    z.write(source, root.name + '/' + name)
-            with zipfile.ZipFile(archive) as z:
-                files = {n: z.read(root.name + '/' + n) for n in names}
-        else:
-            with tarfile.open(archive, 'x:gz') as tar:
-                for name, source in sources.items():
-                    tar.add(source, root.name + '/' + name, recursive=False)
-            with tarfile.open(archive) as tar:
-                files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
-        verify_golden(files, 'full', pub)
-        if any(sha256_bytes(files[n]) != digest for n, digest in other_hashes.items()):
-            raise Refused('archived executable differs from build output')
-        checksum.write_text(sha256_file(archive) + '  ' + dest.name + '\n', encoding='ascii')
-        # Publish only complete files. Never overwrite a concurrent winner.
-        promote = os.rename if os.name == 'nt' else os.link
-        outputs = (root / GOLDEN_FILE, dest.with_name(checksum.name), dest)
-        with ExitStack() as rollback:
+    with ExitStack() as rollback:
+        with tempfile.TemporaryDirectory(dir=dest.parent) as work, tempfile.TemporaryDirectory(dir=root) as metadata:
+            archive = Path(work) / dest.name
+            checksum = Path(work) / (dest.name + '.sha256')
+            signed = Path(metadata) / GOLDEN_FILE
+            signed.write_bytes(sidecar)
+            sources = {n: signed if n == GOLDEN_FILE else root / n for n in names}
+            if suffix:
+                with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as z:
+                    for name, source in sources.items():
+                        z.write(source, root.name + '/' + name)
+                with zipfile.ZipFile(archive) as z:
+                    files = {n: z.read(root.name + '/' + n) for n in names}
+            else:
+                with tarfile.open(archive, 'x:gz') as tar:
+                    for name, source in sources.items():
+                        tar.add(source, root.name + '/' + name, recursive=False)
+                with tarfile.open(archive) as tar:
+                    files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
+            verify_golden(files, 'full', pub)
+            if any(sha256_bytes(files[n]) != digest for n, digest in other_hashes.items()):
+                raise Refused('archived executable differs from build output')
+            checksum.write_text(sha256_file(archive) + '  ' + dest.name + '\n', encoding='ascii')
+            # Publish only complete files. Never overwrite a concurrent winner.
+            promote = os.rename if os.name == 'nt' else os.link
+            outputs = (root / GOLDEN_FILE, dest.with_name(checksum.name), dest)
             for source, final in zip((signed, checksum, archive), outputs):
                 promote(source, final)
                 rollback.callback(final.unlink)
-            rollback.pop_all()
+        rollback.pop_all()
         return outputs
 
 

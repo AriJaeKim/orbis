@@ -80,6 +80,15 @@ class UnittestSummaries(unittest.TestCase):
         self.check_counts(2, "OK (expected failures=1)", skipped=1, failed=0, code=0)
         self.check_counts(4, "OK (skipped=1, expected failures=2)", skipped=3, failed=0, code=0)
 
+    def test_colored_unittest_summaries_preserve_counts_and_verdicts(self):
+        for result, skipped, failed in (
+            ("\x1b[32mOK\x1b[0m", 0, 0),
+            ("\x1b[32mOK\x1b[0m (expected failures=1)", 1, 0),
+            ("\x1b[1;31mFAILED\x1b[0m (failures=1, expected failures=1)", 1, 1),
+        ):
+            with self.subTest(result=result):
+                self.check_counts(3, result, skipped=skipped, failed=failed, code=failed)
+
     def test_no_passing_tests_still_fails_closed(self):
         self.check_counts(2, "OK (expected failures=2)", skipped=2, failed=1, code=1)
 

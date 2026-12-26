@@ -411,6 +411,33 @@ class ReleaseProfileTests(unittest.TestCase):
             for stage in stages:
                 self.assertTrue((stage / uu.GOLDEN_FILE).is_file())
 
+    def test_native_cleanup_failure_rolls_back_published_outputs_and_allows_retry(self):
+        uu = release.UU
+        with self.native_build(["x86_64-pc-windows-msvc"]) as (stage,):
+            dest = Path("release-out") / (stage.name + ".zip")
+            checksum = dest.with_name(dest.name + ".sha256")
+            sidecar = stage / uu.GOLDEN_FILE
+            seed = os.environ["ORBIS_GOLDEN_RELEASE_SEED"]
+            cleanup = tempfile.TemporaryDirectory.cleanup
+
+            def fail_cleanup(directory):
+                cleanup(directory)
+                if Path(directory.name).parent.resolve() == parent.resolve():
+                    self.assertTrue(all(p.is_file() for p in (dest, checksum, sidecar)))
+                    raise OSError("temporary cleanup failed")
+
+            for parent in (stage, dest.parent):
+                with self.subTest(parent=parent), patch.object(tempfile.TemporaryDirectory, "cleanup", fail_cleanup):
+                    os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
+                    with self.assertRaisesRegex(OSError, "temporary cleanup failed"):
+                        uu.sign_native()
+                    self.assertFalse(sidecar.exists())
+                    self.assertEqual(list(dest.parent.iterdir()), [])
+            os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
+            uu.sign_native()
+            self.assertTrue(sidecar.is_file())
+            self.assertEqual(checksum.read_text().split()[0], uu.sha256_file(dest))
+
     def test_native_promotion_rolls_back_only_its_own_outputs(self):
         uu = release.UU
         with self.native_build(["x86_64-pc-windows-msvc"]) as (stage,):

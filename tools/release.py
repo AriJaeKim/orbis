@@ -191,6 +191,8 @@ def build_signed(a, out, old, version, oldest, froms, seed, root, profile=DEFAUL
     bases = dict(old.get('previous_full', {}))
     if old:
         bases[old['latest']] = old['full']
+    if version not in bases and any(p['to'] == version for p in kept):
+        raise Stop('cannot retain patches to %s without its signed full archive identity' % version)
     with tempfile.TemporaryDirectory(prefix='release-', dir=out) as stage:
         sidecar = UU.sign_golden(root, profile, seed, UU.load_public_key(PUBKEY_FILE), a.commit)
         full_zip = build_full_zip(stage, version, root, profile, sidecar)
