@@ -48,6 +48,10 @@ pub(super) struct RetryState {
     pub(super) busy_since: BTreeMap<String, i64>,
     /// Monitor result of a run refused as busy, so the next try reuses it.
     pub(super) monitor_seen: BTreeMap<String, super::prompt_context::Seen>,
+    /// Occurrences refused as busy after this process reserved them. The replicated fence
+    /// refuses the same stamp twice, so the next try must not reserve again. Never saved: after
+    /// a restart nothing proves that the earlier try did not start.
+    pub(super) lease_reserved: BTreeSet<String>,
     pub(super) recover_orphans: bool,
     orphan_retries: BTreeMap<String, RecoveredOrphan>,
     /// Occurrences that already used their retry.

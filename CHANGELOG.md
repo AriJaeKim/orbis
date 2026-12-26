@@ -2,6 +2,63 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [0.7.0] - 2026-12-26
+
+**Before you upgrade:** Upgrade linked computers together. `0.7.0` failover leases last 32 seconds and `0.6.0` accepts only 45, so schedules and refills stop in a mixed group. Rolling back needs a few steps first; see the [release checklist](docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
+
+### Automatic work
+
+- **Burn-only projects:** A project pool can refill all the time or only while a provider is behind its weekly pace. Refill pauses when the backlog has nothing to claim.
+- **Refill follows live usage:** Refill starts one worker, measures what it uses per hour, then sets how many can run from the weekly budget, the five-hour reserve and the time to reset.
+- **Refill workers can edit files:** Workers for tasks that change code no longer start in a read-only workspace.
+- **Refused starts no longer strand a task:** With failover on, a refill that is refused before launch, or a scheduled run that waits for a busy console, can be tried again.
+- **Long runs on linked computers:** A refill worker on another computer is followed until it ends. A healthy long run is no longer marked as in review.
+- **File conflicts between tasks:** Before leasing a task, Orbis checks its file scope and test-merges the branches. Overlaps in generated files are allowed; others get `409 file_scope_conflict`.
+- **Merge trains:** `plan` orders open pull requests that combine without conflicts and `build` makes one test commit from them, over HTTP and the CLI. Neither merges anything or runs CI.
+
+### Linked computers
+
+- **Failover clock:** Failover time keeps counting during sleep and ignores clock changes. A Cloudflare R2 bucket or private GitHub repository can optionally give the deciding vote.
+- **Claim numbers:** Each backlog claim has a number that goes up. An older number is refused with `409 stale_fencing_token`.
+- **Signed requests:** Linked computers can verify requests against pinned Ed25519 keys and either log or refuse failures. Logging is the default.
+- **Live threads in Fleet:** Fleet groups running threads and delegates by computer.
+- **Tailnet connections:** Peer calls reuse TLS settings, support Tailscale IPv6 addresses and can keep connections open. Settings sync skips unchanged data.
+
+### Security
+
+- **Saved secrets are encrypted:** Stored secrets and new computer keys are encrypted, and deleted database rows are overwritten. A `links.key` from an earlier version stays as it is, so `0.6.0` can still read it.
+- **Scoped access tokens:** Bearer tokens can be limited to a scope.
+- **Script approval covers the content:** A changed script needs approval again. On Windows, scripts run with memory, process and rights limits.
+- **One rule for outbound addresses:** Previews, search, providers, connectors and MCP servers refuse cloud metadata addresses.
+- **Secret check in shared notes:** Real passwords that contain symbols such as `%` or `$` are no longer mistaken for placeholders.
+
+### Updates and recovery
+
+- **Supervised daemon:** `fw-daemon --supervise` restarts the daemon after a crash. New service installs use it.
+- **Signed update metadata:** `fleet-watch update --verify-tuf DIR` checks an update folder.
+- **Settings recovery:** Settings are served from memory and roll back to the last good copy after repeated crashes. Two daemons sharing a state directory no longer overwrite each other's settings.
+- **SQLite:** Databases use pooled connections, wait for locks and keep their WAL files small.
+- **Account watch:** One invalid saved alert no longer stops all later checks. It is moved to a quarantine file.
+
+### Usage, search and history
+
+- **Fleet scorecard:** A local analytics store records pull request outcomes, CI changes and host samples, with CSV, JSON and weekly Markdown export.
+- **Token costs:** Costs are summed in billionths of a dollar, with the higher rates for one-hour cache writes and fast mode. Every screen uses the same cache hit rate.
+- **RAG engines:** Hybrid BGE-Small, 1-Bit Binary Compact and external HTTP engines can be selected. Searches for names such as `module::function` rank the exact match first.
+- **Tool and subagent history:** Tool calls and subagent runs survive a restart, with secrets redacted. The default limits are 7 days and 64 MiB.
+- **Web page tools:** `preview_snapshot` and `fetch_url` read public pages.
+
+### Web and desktop
+
+- **Custom providers show only what you entered:** Cards no longer fill in 25% or 40% for a missing reading. Deleting a provider also deletes it from the daemon, and a failed save shows the error with a Retry button.
+- **Core check:** Settings > Core asks the address for `/v1/health` and says **Verified, not active** when it answers. The page keeps using its own daemon.
+- **Settings search:** Matching cards, switches and provider tabs appear at the top.
+- **Desktop:** The window pauses its refresh work while hidden. On Windows and macOS, closing it hides it to a tray icon.
+- **Themes:** All presets share one set of contrast-checked colors, and `xreal-hud` is new.
+- **Live streams:** Reconnects are spread out and resume when the page comes back online or into view.
+- **Worktree deletion:** Large worktrees are removed from view at once and deleted in the background.
+- **Windows installer:** Provider commands work when PowerShell blocks scripts.
+
 ## [0.6.0] - 2026-12-25
 
 - **Android loads packed dashboard files:** The APK contains the dashboard page, scripts and styles. On each page load the app runs `HEAD /`, which keeps the session cookie current, and reads `GET /assets/manifest.json` from the saved server. It loads a packed file only when the server reports the same content hash. Everything else, including files changed by an upgrade or overlay, comes from the server.

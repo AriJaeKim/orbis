@@ -226,7 +226,7 @@
       "surface": "Settings groups",
       "status": "Built / Unwired",
       "items": [
-        "Default Text-Gen / Local Model"
+        "Saved Model Preference"
       ],
       "source": "web/assets/bundles/dashboard/05-default-providers-catalog.js",
       "source_token": "state.defaultModel = id;",
@@ -244,14 +244,14 @@
     },
     {
       "surface": "Settings groups",
-      "status": "Dead / Legacy",
+      "status": "Partially Wired / Drifted",
       "items": [
         "Provider & Compute Blocks",
         "Overview Compute & Provider Cards"
       ],
       "source": "web/assets/bundles/dashboard/47-handle-overview-block-toggle-click.js",
       "source_token": "simpleNote: category + \" source added via Customize FW\"",
-      "note": "Add-provider form creates localStorage-only static meter bars without calling /v1/providers/custom (handled by Universal Providers)."
+      "note": "Adding or removing a custom provider writes /v1/providers/custom. Its load and status are typed by hand, and row order and visibility stay in this browser."
     },
     {
       "surface": "Settings groups",
@@ -262,7 +262,7 @@
       ],
       "source": "web/assets/bundles/dashboard/08-render-pro-env-settings.js",
       "source_token": "state.coreConfig.verified = verified;",
-      "note": "Verifies endpoint or path and saves state.coreConfig to localStorage without switching the active API origin or daemon core."
+      "note": "Verifies an endpoint through /v1/health, or a path through the daemon, and labels it verified but not active. The page keeps using its own daemon."
     },
     {
       "surface": "Settings groups",

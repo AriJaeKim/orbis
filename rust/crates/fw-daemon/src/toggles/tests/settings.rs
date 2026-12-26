@@ -377,7 +377,10 @@ fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_val
         "max_workers":null,"priority_weight":250,"stretch_enabled":false,"preferred_hosts":["desktop-1"],
         "refill_mode":"always"}]);
     assert_eq!(send(refill(full.clone())), 200);
-    assert_eq!(saved(), full);
+    // The default mode is accepted but not written, so 0.6.0 can still read the settings.
+    let mut stored = full.clone();
+    stored[0].as_object_mut().unwrap().remove("refill_mode");
+    assert_eq!(saved(), stored);
     for bad in [
         json!([{"project_id":"orbis","max_worker":2}]),
         json!([{"project_id":"Orbis"}]),
@@ -388,10 +391,10 @@ fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_val
         json!({"project_id":"orbis"}),
     ] {
         assert_eq!(send(refill(bad.clone())), 400, "{bad}");
-        assert_eq!(saved(), full);
+        assert_eq!(saved(), stored);
     }
     assert_eq!(send(json!({"enabled":false,"min_active_streams":3})), 200);
-    assert_eq!(saved(), full, "a client without pool support must not remove them");
+    assert_eq!(saved(), stored, "a client without pool support must not remove them");
     assert_eq!(send(refill(json!([{"project_id":"orbis"}]))), 200);
     assert_eq!(saved()[0]["priority_weight"], 100);
     assert_eq!(send(refill(json!([]))), 200);
@@ -448,9 +451,12 @@ fn project_pool_patch_preserves_saved_refill_mode_when_older_client_omits_it() {
     ])), 200);
     assert_eq!(saved()[0]["label"], "Orbis Updated");
     assert_eq!(saved()[0]["refill_mode"], "burn_until_on_pace");
-    assert_eq!(saved()[1]["refill_mode"], "always");
+    // The default mode is not written.
+    assert_eq!(saved()[1].get("refill_mode"), None);
 
     // Explicit `refill_mode: "always"` clears it back to always.
     assert_eq!(patch(json!([{"project_id":"orbis","label":"Orbis","refill_mode":"always"}])), 200);
-    assert_eq!(saved()[0]["refill_mode"], "always");
+    assert_eq!(saved()[0].get("refill_mode"), None);
+    assert_eq!(store.load().unwrap().engine_settings.unwrap().slot_refill.pools()[0].refill_mode,
+        fw_core::elastic_pools::RefillMode::Always);
 }

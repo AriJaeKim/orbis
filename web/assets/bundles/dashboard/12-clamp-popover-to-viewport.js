@@ -101,9 +101,9 @@
         : (p.color || "ok");
       const catLabel = p.custom ? (p.category || "Custom") : (p.category || "Cloud");
       const isLocal = p.category === "Local" || p.id === "bonsai" || p.id === "ollama";
-      const isUnk = !!p.unknown;
       const has5 = p.win5h != null && isFinite(Number(p.win5h));
       const has7 = p.win7d != null && isFinite(Number(p.win7d));
+      const isUnk = !!p.unknown || (!!p.custom && !has5 && !has7);
       const fill5 = !has5 ? "is-unknown" : (p.win5h >= 95 ? "danger" : (p.win5h > 80 ? "amber" : (p.color || "ok")));
       const fill7 = !has7 ? "is-unknown" : (p.win7d >= 95 ? "danger" : (p.win7d > 75 ? "amber" : (p.color || "ok")));
       const isDrain = String(p.category || "").toLowerCase() === "cloud";
@@ -117,7 +117,7 @@
       const hasGap5 = has5 && p.expected5h != null;
       const hasGap7 = has7 && p.expected7d != null;
       const gapVal = hasGap7 ? Math.round((p.win7d - p.expected7d) * 10) / 10 : (hasGap5 ? Math.round((p.win5h - p.expected5h) * 10) / 10 : null);
-      const gapStr = isUnk ? "Unknown ≠ 0%" : (gapVal == null ? "Live" : ((gapVal >= 0 ? "+" : "") + gapVal + " pts"));
+      const gapStr = isUnk ? "Unknown ≠ 0%" : (gapVal == null ? (p.custom ? "Manual" : "Live") : ((gapVal >= 0 ? "+" : "") + gapVal + " pts"));
       const gapClass = isUnk ? "" : (gapVal != null && gapVal > 10 ? "danger" : (gapVal != null && gapVal > 1 ? "amber" : (gapVal != null && gapVal < -2 ? "ok" : "")));
 
       const bar1Label = escapeHtml(p.short || "5h / Rolling");
@@ -292,6 +292,10 @@
             0 ? " disabled" : "") + '>↑</button>' +
           '<button class="customize-icon-btn" type="button" data-cfw-prov-down="' + escapeHtml(p.id) + '" title="Move down" aria-label="Move ' + escapeHtml(p.name) + ' down"' + (
             idx === state.providers.length - 1 ? " disabled" : "") + '>↓</button>' +
+          (p.custom && p.unsynced
+            ? '<button class="customize-icon-btn" type="button" style="width:auto;padding:0 8px;" data-cfw-prov-sync="' + escapeHtml(p.id) +
+              '" title="Saved in this browser only" aria-label="Retry saving ' + escapeHtml(p.name) + ' to the daemon">Retry</button>'
+            : "") +
           (p.custom
             ? '<button class="customize-icon-btn is-danger" type="button" data-cfw-prov-del="' + escapeHtml(p.id) + '" title="Remove custom provider" aria-label="Remove ' +
               escapeHtml(p.name) + '">×</button>'

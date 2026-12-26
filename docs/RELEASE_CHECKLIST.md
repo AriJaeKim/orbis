@@ -5,9 +5,10 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
 ## 1. Pre-Tag Verification
 
 1. Match the proposed `vX.Y.Z` tag to [VERSION](../VERSION), the [README badge](../README.md) and [changelog notes](../CHANGELOG.md). Check the same version in these files.
-   - [Rust workspace](../rust/Cargo.toml) and all seven members (`fw-contract`, `fw-core`, `fw-hooks`, `fw-meters`, `fw-cli`, `fw-daemon`, `fw-mcp`).
+   - [Rust workspace](../rust/Cargo.toml) and all 11 members (`fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`).
    - `desktop/` and `mobile/` each have `package.json` and `package-lock.json`. Check both the top-level and root package versions in each lockfile.
-   - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native Android and iOS versions are separate from Expo.
+   - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native [Android](../android/fw-app/AndroidManifest.xml) and [iOS](../ios/FleetWatchApp/project.yml) versions are separate from Expo. Raise the Android `versionCode` and the iOS `CURRENT_PROJECT_VERSION` in every release.
+   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.7.0` these include 11 Rust crates and 74 MCP tools.
 2. Run the offline checks with Python 3.11+ on a clean checkout. Substitute the proposed tag for `vX.Y.Z`.
    ```bash
    python -I -B -X utf8 tools/check_release_docs.py --strict-release --tag vX.Y.Z
@@ -15,7 +16,7 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
    python -I -B -X utf8 -m unittest discover -s tests -p "test_oss_*.py" -v
    python -I -B -X utf8 -m unittest discover -s tests -p test_release_workflow.py -v
    ```
-3. Run Rust checks and confirm the applicable CI jobs pass on the target commit. Review `changes` and the `smoke` matrix, then check `Rust (Linux)` (`rust-linux`), `Desktop Rust and frontend` (`desktop`) and `macOS compatibility` (`macos-compat`) where selected.
+3. Linux builds need the `lld` linker (`sudo apt-get install lld`). Run Rust checks and confirm the applicable CI jobs pass on the target commit. Review `changes` and the `smoke` matrix, then check `Rust (Linux)` (`rust-linux`), `Desktop Rust and frontend` (`desktop`) and `macOS compatibility` (`macos-compat`) where selected.
    ```bash
    cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
    cargo test --manifest-path rust/Cargo.toml --workspace --locked
@@ -86,7 +87,13 @@ Use unsigned mobile artifacts for build verification. Before commercial distribu
 
 GitHub asset checksums cover the downloaded files. The [signed update channel](UPDATES.md) uses `tools/release.py` and an Ed25519 key matching `rust/assets/update_key.pub`. Verify its output with `python -I -B -X utf8 tools/release.py verify --out OUTPUT`. The CLI checks a signed manifest offline with `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY --artifact PACKAGE`.
 
-## 4. Rollback Procedure
+## 4. Upgrade to 0.7.0
+
+1. **Upgrade linked computers together.** With failover on, `0.7.0` writes 32-second leases and also accepts the 45-second ones `0.6.0` writes. `0.6.0` accepts only 45 seconds, so in a mixed group schedules and refills stop.
+2. **Do not share one state directory between versions.** `0.6.0` does not take the `toggles.json` lock that `0.7.0` uses, so settings can be lost. It also skips the claim number on backlog tasks. Stop every `0.6.0` daemon on shared state first.
+3. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.7.0` with the archives or installers.
+
+## 5. Rollback Procedure
 
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
@@ -95,3 +102,8 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
    - Stop the daemon and desktop app. Preserve the state directory.
    - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
    - Restart the daemon and check `fw-daemon --status --json` and `fleet-watch doctor --json`.
+3. **From 0.7.0 to 0.6.0**
+   - Before stopping `0.7.0`, clear every provider's `burn_deadline_at`, and set `peer_verify_mode` and each project's `refill_mode` back to their defaults. `0.6.0` refuses settings that contain either of the first two. It ignores `refill_mode`, so a burn-only project would refill all the time.
+   - Let running backlog tasks finish, or release them.
+   - Roll back all linked computers together. With every daemon stopped, move `failover-leases.json` out of the state directory. `0.6.0` refuses the 32-second leases in it.
+   - A `links.key` created by `0.6.0` still works. One first created by `0.7.0` is encrypted and `0.6.0` cannot read it, so link those computers again.

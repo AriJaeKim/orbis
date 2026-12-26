@@ -4603,15 +4603,15 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <details class="setting-group fw-monitor" id="contextLifecyclePanel"><summary class="setting-group-label">Context Lifecycle &amp; Clear/Restore</summary></details>
           <details class="setting-group fw-monitor" id="threadMailboxPanel"><summary class="setting-group-label">Thread Mailbox</summary></details>
           <div class="setting-group"
-            data-settings-subtitle="Default model for text generation.">
-            <div class="setting-group-label">Default Text-Gen / Local Model</div>
+            data-settings-subtitle="A model name saved in this browser.">
+            <div class="setting-group-label">Saved Model Preference</div>
             <div class="setting-row">
               <div>
-                <div class="setting-name">Primary Fallback &amp; Drafts</div>
-                <div class="setting-desc">Used for quick commands &amp; local routing</div>
+                <div class="setting-name">Preferred model</div>
+                <div class="setting-desc">Saved in this browser only. It does not change routing, fallbacks or which model answers.</div>
               </div>
               <div class="setting-control-stack">
-                <select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Default Text-Gen Model"></select>
+                <select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Preferred model"></select>
                 <form id="settingsCustomModelForm" hidden>
                   <input class="tool-select setting-control" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256">
                   <button type="submit" class="tool-btn">Save model</button>
@@ -4805,7 +4805,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   </div>
                   <div class="customize-field">
                     <label for="settingsAddProvPct">Current Load (%)</label>
-                    <input class="settings-input mono" id="settingsAddProvPct" type="number" min="0" max="100" value="0">
+                    <input class="settings-input mono" id="settingsAddProvPct" type="number" min="0" max="100" placeholder="Blank = unknown">
                   </div>
                   <div class="customize-field is-full">
                     <label for="settingsAddProvRemaining">Health Endpoint / Status Note</label>
@@ -5165,7 +5165,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <details class="settings-fold" id="settingsCoreFold">
               <summary><span>Local Engine Core (Bundled or Custom Daemon)</span><span class="tag ok mono" id="settingsCoreModeStatusTag">Bundled fw-core</span></summary>
               <div class="settings-fold-body">
-            <div class="setting-desc">Run with the bundled local Rust engine or point Fleet Watch at your own daemon or binary.</div>
+            <div class="setting-desc">Run the bundled local Rust engine, or check that your own daemon or binary responds. This page keeps using its own daemon.</div>
             <div class="core-connect-card">
               <div class="segmented is-full is-two" role="radiogroup" aria-label="Core runtime selection (Settings)">
                 <button class="seg-btn is-active" id="settingsCoreBundledBtn" type="button" role="radio" aria-checked="true"
@@ -5190,7 +5190,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   <div class="settings-prompt-row" style="margin-top:4px;">
                     <input class="settings-input mono" id="settingsCustomCoreEndpoint" type="text" placeholder="http://127.0.0.1:7842 or /usr/local/bin/fw-core"
                       aria-label="Custom daemon endpoint or local binary path">
-                    <button class="keycap-btn is-accent" id="settingsVerifyCustomCoreBtn" type="button">Verify &amp; Connect</button>
+                    <button class="keycap-btn is-accent" id="settingsVerifyCustomCoreBtn" type="button">Verify</button>
                   </div>
                 </div>
                 <div class="core-cmd-row" style="margin-top:6px;">
@@ -5198,7 +5198,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   <button class="mini-btn" id="settingsCopyCoreBridgeBtn" type="button">Copy</button>
                 </div>
                 <div class="core-status-msg" id="settingsCoreCustomStatus" role="status" aria-live="polite" style="margin-top:6px;">
-                  Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify &amp; Connect.
+                  Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.
                 </div>
               </div>
             </div>
@@ -5674,7 +5674,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               </div>
               <div class="customize-field">
                 <label for="addProvPct">Current Load (%)</label>
-                <input class="settings-input mono" id="addProvPct" type="number" min="0" max="100" value="25">
+                <input class="settings-input mono" id="addProvPct" type="number" min="0" max="100" placeholder="Blank = unknown">
               </div>
               <div class="customize-field is-full">
                 <label for="addProvRemaining">Status / Remaining</label>
@@ -5701,7 +5701,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="setting-group-label" style="margin:0;">Install / Connect Your Own Core</div>
             <span class="tag ok mono" id="coreModeStatusTag">Bundled fw-core</span>
           </div>
-          <div class="setting-desc">Run with the bundled local Rust engine or point Fleet Watch at your own daemon or binary.</div>
+          <div class="setting-desc">Run the bundled local Rust engine, or check that your own daemon or binary responds. This page keeps using its own daemon.</div>
           <div class="core-connect-card">
             <div class="segmented is-full is-two" role="radiogroup" aria-label="Core runtime selection">
               <button class="seg-btn is-active" id="coreBundledBtn" type="button" role="radio" aria-checked="true"
@@ -5726,7 +5726,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <div class="settings-prompt-row" style="margin-top:4px;">
                   <input class="settings-input mono" id="customCoreEndpoint" type="text" placeholder="http://127.0.0.1:7842 or /usr/local/bin/fw-core"
                     aria-label="Custom daemon endpoint or local binary path">
-                  <button class="keycap-btn is-accent" id="verifyCustomCoreBtn" type="button">Verify &amp; Connect</button>
+                  <button class="keycap-btn is-accent" id="verifyCustomCoreBtn" type="button">Verify</button>
                 </div>
               </div>
               <div class="core-cmd-row" style="margin-top:6px;">
@@ -5734,7 +5734,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <button class="mini-btn" id="copyCoreBridgeBtn" type="button">Copy</button>
               </div>
               <div class="core-status-msg" id="coreCustomStatus" role="status" aria-live="polite" style="margin-top:6px;">
-                Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify &amp; Connect.
+                Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.
               </div>
             </div>
           </div>

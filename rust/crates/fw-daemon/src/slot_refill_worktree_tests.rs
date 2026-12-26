@@ -517,11 +517,11 @@ fn slot_refill_resumes_after_mismatched_imported_checkouts() {
 fn slot_refill_peer_launch_never_provisions_a_local_checkout() {
     struct Peer;
     impl peer::PeerLaunch for Peer {
-        fn start(&self, _: &crate::workload_balancer::WorkloadBalancer, _: &SessionService, body: Value)
-            -> Result<(), crate::runner::ServiceError> {
+        fn start(&self, _: &crate::workload_balancer::WorkloadBalancer, _: &SessionService, body: Value,
+            reserve: crate::runner::LaunchReservation<'_>) -> Result<(), crate::runner::ServiceError> {
             assert_eq!(body["permission_mode"], "read_only");
             assert!(body.get("worktree").is_none());
-            Ok(())
+            reserve()
         }
     }
     let mut f = Fixture::new();

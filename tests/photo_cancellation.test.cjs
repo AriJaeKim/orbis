@@ -16,7 +16,8 @@ function setup({ holdRead = false, holdDecode = false } = {}) {
   const posts = [], readers = [], images = [], released = [], notices = [];
   const state = { attachments: [], attachmentUploads: 0 };
   const send = { classList: { remove() {} }, setAttribute() {} };
-  const window = { __fwActiveChatThreadId: "A", addEventListener(_, fn) { this.switchThread = fn; } };
+  const window = { __fwActiveChatThreadId: "A", V1_ROUTES: { postAttachments: "/v1/attachments" },
+    addEventListener(_, fn) { this.switchThread = fn; } };
   const ctx = vm.createContext({
     state, window, AbortController, send, draft: { value: "send text" }, stopInlineBtn: null,
     liveRunning: () => false, demoRunning: false, isTextLikeFile: () => false,

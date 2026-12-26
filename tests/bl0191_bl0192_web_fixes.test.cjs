@@ -255,7 +255,7 @@ test("multi-image ingest uses bounded concurrency (3), preserves order, reports 
   const toasts = [];
   const uploadedPayloads = [];
   const ctx = vm.createContext({
-    window: { __fwSyncComposerButtons() {} },
+    window: { __fwSyncComposerButtons() {}, V1_ROUTES: { postAttachments: "/v1/attachments" } },
     state: { attachments: [], attachmentUploads: 0 },
     isTextLikeFile: () => false,
     renderAttachments() {},

@@ -155,7 +155,7 @@
     renderCoreConnect();
     if (!silent) {
       showToast(state.coreConfig.mode === "bundled"
-        ? "Switched to Bundled Rust Core (fw-core)"
+        ? "Bundled Rust Core (fw-core) selected"
         : "Custom Core mode selected — enter endpoint to verify");
     }
   }
@@ -205,11 +205,12 @@
     } else {
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Checking " + check.value + " …"; });
       try {
-        const res = await fetch(check.value.replace(/^ws/i, "http").replace(/\/+$/, "") + "/healthz", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+        const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
+        const res = await fetch(check.value.replace(/^ws/i, "http").replace(/\/+$/, "") + V1_ROUTES.getHealth, { cache: "no-store", signal: AbortSignal.timeout(4000) });
         const body = res.ok ? await res.json().catch(() => null) : null;
-        verified = !!(body && body.ok === true && typeof body.engine === "string");
-        note = verified ? "" : "Unverified: " + (res.ok ? "unexpected /healthz response" : "HTTP " + res.status);
-      } catch (_) { note = "Unverified: endpoint unreachable or blocked by the browser (CORS)."; }
+        verified = !!(body && body.ok === true && body.service === "fw-daemon");
+        note = verified ? "" : "Unverified: " + (res.ok ? "unexpected health response" : "HTTP " + res.status);
+      } catch (_) { note = "Unverified: endpoint unreachable or blocked by the browser (another computer needs https)."; }
     }
     if (seq !== coreVerifySeq) return;
     state.coreConfig.verified = verified;
@@ -217,7 +218,7 @@
     savePass3State();
     saveLivePrefs();
     renderCoreConnect();
-    showToast(verified ? (isUrl ? "Connected to " : "Daemon verified ") + check.value : note);
+    showToast(verified ? "Verified " + check.value + ". This page still uses its own daemon." : note);
   }
 
   function renderCoreConnect(preserveError) {
@@ -249,8 +250,9 @@
 
     const tagText = !isCustom
       ? "Bundled fw-core"
-      : (state.coreConfig.verified ? "Custom · Connected" : "Custom · Unverified");
-    const tagCls = !isCustom || state.coreConfig.verified ? "tag ok mono" : "tag amber mono";
+      : (state.coreConfig.verified ? "Custom · Verified, not active" : "Custom · Unverified");
+    // Green is for the core this page uses. A verified custom core is reachable, not in use.
+    const tagCls = !isCustom ? "tag ok mono" : (state.coreConfig.verified ? "tag mono" : "tag amber mono");
     statusTags.forEach((tag) => {
       tag.textContent = tagText;
       tag.className = tagCls;
@@ -263,10 +265,11 @@
       customStatuses.forEach((customStatus) => {
         if (state.coreConfig.verified && state.coreConfig.endpoint) {
           customStatus.className = "core-status-msg is-ok";
-          customStatus.textContent = "Connected · " + state.coreConfig.endpoint + " · " + (state.coreConfig.note || "/healthz confirmed");
+          customStatus.textContent = "Verified, not active · " + state.coreConfig.endpoint + " · " + (state.coreConfig.note || "health check passed") +
+            " · This page still uses its own daemon.";
         } else {
           customStatus.className = "core-status-msg" + (state.coreConfig.note ? " is-error" : "");
-          customStatus.textContent = state.coreConfig.note || "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify & Connect.";
+          customStatus.textContent = state.coreConfig.note || "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.";
         }
       });
     }

@@ -245,7 +245,12 @@ pub(super) fn stop_overloaded(dir: &Path, sessions: Option<&SessionService>, ram
         && let Some((_, builds)) = workers(dir, svc)
     {
         for id in builds {
-            let _ = svc.cancel_delegate(&id, Some("host RAM stop".into()), Utc::now());
+            // The next tick finds a run that is still active and tries again.
+            if let Err(error) = svc.cancel_delegate(&id, Some("host RAM stop".into()), Utc::now())
+                && !svc.get_delegate(&id).is_ok_and(|run| run.state.is_terminal())
+            {
+                eprintln!("host RAM stop did not cancel {id}: {error}");
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::slot_refill_publisher::live::burn;
 use crate::runner::{PermissionMode, PermissionModeExt, ServiceError, SessionService, StartDelegateRequest};
-use crate::threads::{NewThread, ThreadPatch};
+use crate::threads::{DelegateState, NewThread, ThreadPatch};
 
 /// Lets a headless worker edit its checkout. It cannot answer approval requests.
 const WRITE_MODE: PermissionMode = PermissionMode::AutoAcceptEdits;
@@ -171,7 +171,7 @@ impl Ledger {
         let stamp = now.to_rfc3339();
         let owner = crate::execution_journal::Owner::new().map_err(|_| Error::Unavailable)?;
         let run_id = format!("refill-{id}-{}", owner.epoch);
-        let mut denied = None;
+        let denied = std::cell::Cell::new(None);
         let claim = self.write(|tx| {
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
                 return Ok(None);
@@ -180,7 +180,7 @@ impl Ledger {
                 return Ok(None);
             }
             if tx.path().and_then(|p| Path::new(p).parent()).is_none_or(authority::refill_held) {
-                denied = Some("not_backlog_main");
+                denied.set(Some("not_backlog_main"));
                 return Ok(None);
             }
             if let Some(worktree) = &worktree {
@@ -202,7 +202,7 @@ impl Ledger {
                 return Ok(None);
             };
             if let Err(reason) = admit(delegates, None) {
-                denied = Some(reason);
+                denied.set(Some(reason));
                 return Ok(None);
             }
             let changed = tx.execute(
@@ -237,13 +237,27 @@ impl Ledger {
             Ok(Some(task))
         })?;
         let Some((prompt,light,portable,read_only)) = claim else {
-            return Ok(denied.unwrap_or("conflict"));
+            return Ok(denied.get().unwrap_or("conflict"));
         };
         let mut parent_id = None;
         let mut persisted = false;
         // Never hold SQLite's writer lock while running Git. Only the winner
         // of the revision-checked claim may create the planned checkout.
         let mut created = None;
+        let deny = |reason: &'static str| {
+            denied.set(Some(reason));
+            ServiceError::Unavailable(reason)
+        };
+        // Reservations are permanent and replicated. A refusal after this point could never
+        // be retried, so both launch paths call it last, just before the worker starts.
+        let reserving = std::cell::Cell::new(false);
+        let mut reserve = || {
+            reserving.set(true);
+            match failover {
+                Some(b) if !b.reserve_launch("backlog", id, 0) => Err(deny("lease_fenced")),
+                _ => Ok(()),
+            }
+        };
         let result = plan.as_ref().map(|p| p.create()).transpose()
             .map_err(|_| ServiceError::Unavailable("provision_failed"))
             .and_then(|info| {
@@ -261,32 +275,29 @@ impl Ledger {
             })
             .and_then(|parent| {
                 parent_id = Some(parent.id.clone());
-                // Reservations are permanent, so recheck the managed limit first.
                 if !read_only {
                     svc.patch_thread(&parent.id, ThreadPatch {
                         permission_ceiling: Some(WRITE_MODE.as_str().into()),
                         ..Default::default()
                     })?;
                 }
-                if failover.is_some_and(|b| !b.reserve_launch("backlog", id, 0)) {
-                    denied = Some("lease_fenced");
-                    return Err(ServiceError::Unavailable("lease_fenced"));
-                }
                 if let Some(peer)=peer {
-                    let Some(b)=failover.filter(|b|b.can_dispatch() && portable) else {
-                        return Err(ServiceError::Unavailable("lease_fenced"));
-                    };
+                    if !portable {return Err(ServiceError::Unavailable("not_portable"));}
+                    let Some(b)=failover.filter(|b|b.can_dispatch()) else {return Err(deny("lease_fenced"));};
                     let settings=crate::toggles::ToggleStore::new(self.0.path().and_then(|p|Path::new(p).parent())
                         .ok_or(ServiceError::Unavailable("refill_store"))?).load()
                         .map_err(|_|ServiceError::Unavailable("refill_store"))?;
                     if !approve_prompt(&prompt,&settings) {return Err(ServiceError::Unavailable("refill_requires_approval"));}
-                    let count=svc.refill_delegate_count(Some(id)).ok_or(ServiceError::Unavailable("occupancy_unavailable"))?;
-                    admit(count,Some(&settings)).map_err(ServiceError::Unavailable)?;
+                    let count=svc.refill_delegate_count(Some(id)).ok_or_else(||deny("occupancy_unavailable"))?;
+                    admit(count,Some(&settings)).map_err(deny)?;
                     return peer.start(b,svc,serde_json::json!({
                         "id":run_id,"parent_thread_id":parent.id,"target_node":"auto","prompt":prompt,
                         "task_kind":light.ok_or(ServiceError::Unavailable("not_portable"))?,
                         "provider":provider,"model":model,"permission_mode":"read_only","effort":effort,
-                    }));
+                    }),&mut reserve).map_err(|e| {
+                        // A guard refused before anything was sent, so this is not a failed attempt.
+                        if reserving.get() { e } else { deny("peer_refill_unavailable") }
+                    });
                 }
                 svc.create_refill_delegate(
                     StartDelegateRequest {
@@ -303,16 +314,13 @@ impl Ledger {
                     approve_prompt,
                     &mut |active, settings| {
                         if failover.is_some_and(|b| !b.can_dispatch()) {
-                            denied = Some("lease_fenced");
-                            return Err(ServiceError::Unavailable("lease_fenced"));
+                            return Err(deny("lease_fenced"));
                         }
                         // Inside create_delegate_checked, our own permit is already held.
                         let load = svc.refill_occupancy(active, true);
-                        load.ok_or("occupancy_unavailable").and_then(|n| admit(n, Some(settings))).map_err(|reason| {
-                            denied = Some(reason);
-                            ServiceError::Unavailable(reason)
-                        })
+                        load.ok_or("occupancy_unavailable").and_then(|n| admit(n, Some(settings))).map_err(deny)
                     },
+                    &mut reserve,
                     now,
                 ).map(|_|()).map_err(|failure| {
                     persisted = failure.persisted;
@@ -332,11 +340,12 @@ impl Ledger {
         };
         // Policy holds are not failed attempts. Leave the item retryable after a rules edit.
         match result {
-            Err(ServiceError::Unavailable("refill_requires_approval")) => denied = Some("conflict"),
-            Err(ServiceError::RuntimeModeCeiling) => denied = Some(crate::managed::MODE_DENIED),
-            Err(ServiceError::Unavailable(crate::managed::UNAVAILABLE)) => denied = Some(crate::managed::UNAVAILABLE),
+            Err(ServiceError::Unavailable("refill_requires_approval")) => denied.set(Some("conflict")),
+            Err(ServiceError::RuntimeModeCeiling) => denied.set(Some(crate::managed::MODE_DENIED)),
+            Err(ServiceError::Unavailable(crate::managed::UNAVAILABLE)) => denied.set(Some(crate::managed::UNAVAILABLE)),
             _ => {}
         }
+        let denied = denied.get();
         let at_capacity = denied.is_some() || matches!(
             result,
             Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))
@@ -387,22 +396,43 @@ impl Ledger {
     }
 }
 
+/// How a peer run ended, as far as this host can tell.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PeerEnd {
+    State(DelegateState),
+    /// The peer stopped answering, or its report could not be saved.
+    Lost,
+}
+
+impl PeerEnd {
+    /// The item status and event. They match what reconciliation records for a local run,
+    /// except that a failed peer run is never started again.
+    fn record(self) -> (&'static str, &'static str) {
+        match self {
+            Self::State(DelegateState::Completed | DelegateState::NoChange) => ("in_review", "auto_refill_completed"),
+            Self::State(DelegateState::Cancelled) => ("blocked", "auto_refill_cancelled"),
+            Self::State(DelegateState::Blocked) => ("blocked", "auto_refill_blocked"),
+            _ => ("blocked", "auto_refill_uncertain"),
+        }
+    }
+}
+
 impl Ledger {
-    pub(crate) fn peer_progress(&mut self,run:&str,finished:Option<bool>)->Result<bool> {
+    pub(crate) fn peer_progress(&mut self,run:&str,finished:Option<PeerEnd>)->Result<bool> {
         self.write(|tx|{
             let Some((item,stamp))=tx.query_row("SELECT item_id,claimed_at FROM refill_claims JOIN refill_launching USING(run_id)
                 WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",params![run,std::process::id()],
                 |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(true)};
             let now=Utc::now();
-            let Some(ok)=finished else {
+            let Some((status,kind))=finished.map(PeerEnd::record) else {
                 tx.execute("UPDATE refill_claims SET heartbeat_ms=? WHERE run_id=?",params![now.timestamp_millis(),run])?;
                 return Ok(false)
             };
             let at=now.to_rfc3339();
             if tx.execute("UPDATE backlog_items SET status=?,updated_at=? WHERE id=? AND status='in_progress'
                 AND updated_at=? AND terminal_receipt_json IS NULL",
-                params![if ok{"in_review"}else{"blocked"},at,item,stamp])?==1 {
-                event(tx,&item,&at,if ok{"auto_refill_completed"}else{"auto_refill_uncertain"})?;
+                params![status,at,item,stamp])?==1 {
+                event(tx,&item,&at,kind)?;
             }
             tx.execute("DELETE FROM refill_claims WHERE run_id=?",[run])?;
             Ok(true)

@@ -39,6 +39,14 @@ pub enum RefillMode {
     BurnUntilOnPace,
 }
 
+impl RefillMode {
+    /// The default is left out of saved and synced settings. 0.6.0 does not know this field,
+    /// and config sync refuses a configuration that it cannot reproduce exactly.
+    fn is_always(&self) -> bool {
+        *self == Self::Always
+    }
+}
+
 /// One project's share of the refill ceiling, saved under `slot_refill.project_pools`.
 /// Saved values tolerate future fields. The toggles route rejects unknown ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +71,7 @@ pub struct ProjectPool {
     #[serde(default)]
     pub preferred_hosts: Vec<String>,
     /// Controls whether automatic refill runs normally or only while burning/catching up.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "RefillMode::is_always")]
     pub refill_mode: RefillMode,
 }
 
