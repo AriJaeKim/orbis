@@ -30,11 +30,13 @@ final class ConnectionStateDecider {
         final Action action;
         final boolean showTailscaleGuidance;
         final boolean retryTransport;
+        final boolean blocksAutomaticProbe;
 
-        Decision(Action action, boolean showTailscaleGuidance, boolean retryTransport) {
+        Decision(Action action, boolean showTailscaleGuidance, int code) {
             this.action = action;
             this.showTailscaleGuidance = showTailscaleGuidance;
-            this.retryTransport = retryTransport;
+            this.retryTransport = action == Action.RETRY_CONNECTION && transportFailure(code);
+            this.blocksAutomaticProbe = action == Action.CHECK_SERVER_CERTIFICATE || authorizationRejected(code);
         }
     }
 
@@ -44,13 +46,12 @@ final class ConnectionStateDecider {
     static Decision decide(boolean hasServerUrl, int webErrorCode, boolean tlsFailure,
                            String configuredServerUrl) {
         if (!hasServerUrl) {
-            return new Decision(Action.SET_SERVER_URL, false, false);
+            return new Decision(Action.SET_SERVER_URL, false, webErrorCode);
         }
         if (tlsFailure || webErrorCode == ERROR_FAILED_SSL_HANDSHAKE) {
-            return new Decision(Action.CHECK_SERVER_CERTIFICATE, false, false);
+            return new Decision(Action.CHECK_SERVER_CERTIFICATE, false, webErrorCode);
         }
-        return new Decision(Action.RETRY_CONNECTION, isTailscaleProfile(configuredServerUrl),
-                transportFailure(webErrorCode));
+        return new Decision(Action.RETRY_CONNECTION, isTailscaleProfile(configuredServerUrl), webErrorCode);
     }
 
     static boolean isTailscaleProfile(String configuredServerUrl) {
@@ -72,6 +73,10 @@ final class ConnectionStateDecider {
     static boolean transportFailure(int code) {
         return code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT || code == ERROR_IO
                 || code == ERROR_TIMEOUT;
+    }
+
+    private static boolean authorizationRejected(int status) {
+        return status == HttpURLConnection.HTTP_UNAUTHORIZED || status == HttpURLConnection.HTTP_FORBIDDEN;
     }
 
     // UI thread only. A health response does not prove the page can load.
@@ -140,8 +145,10 @@ final class ConnectionStateDecider {
     boolean onMainFrameFailure(long navigationId, Decision decision) {
         if (navigationId != currentNavigationId) return false;
         // A secondary WebView error must not turn a certificate or HTTP error into a retry.
-        if (failure != null && (failure.action == Action.CHECK_SERVER_CERTIFICATE
-                || (!failure.retryTransport && decision.retryTransport))) return false;
+        if (failure != null) {
+            if (failure.blocksAutomaticProbe && decision.action != Action.CHECK_SERVER_CERTIFICATE) return false;
+            if (!failure.retryTransport && decision.retryTransport) return false;
+        }
         cancelProbe();
         loadRequested = false;
         pendingHttpDocument = null;
@@ -189,7 +196,7 @@ final class ConnectionStateDecider {
         if (switchBack != null) {
             if (switchBack.isEmpty()) return null;
         } else {
-            if (loadRequested || (failure != null && failure.action == Action.CHECK_SERVER_CERTIFICATE)) return null;
+            if (loadRequested || (failure != null && failure.blocksAutomaticProbe)) return null;
             history.recent.removeIf(url -> !canFailOverTo(url));
             if (history.recent.isEmpty() && (disconnected || !waitingForTransport())) return null;
             if (!disconnected && activeProbe != null) return null;
@@ -230,8 +237,7 @@ final class ConnectionStateDecider {
             if (!disconnected) {
                 try {
                     int status = check.status(history.current);
-                    if (status == HttpURLConnection.HTTP_UNAUTHORIZED
-                            || status == HttpURLConnection.HTTP_FORBIDDEN) return;
+                    if (authorizationRejected(status)) return;
                     current = status == HttpURLConnection.HTTP_OK ? Health.HEALTHY : Health.OFFLINE;
                 } catch (javax.net.ssl.SSLException | RuntimeException unsafe) {
                     return;

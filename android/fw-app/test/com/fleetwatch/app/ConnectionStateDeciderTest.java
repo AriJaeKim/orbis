@@ -37,6 +37,7 @@ public final class ConnectionStateDeciderTest {
         vpnLossDuringRecoveryRestoresRetry();
         vpnBlockedRequestRestoresRetry();
         serverDenialAcrossVpnTransition();
+        authorizationRejectionBlocksReachablePeer();
         fragmentTimeoutRecovers();
         httpFailureSurvivesEitherCallbackOrder();
         httpFailureDoesNotLeakToAnotherLoad();
@@ -45,7 +46,7 @@ public final class ConnectionStateDeciderTest {
         liveAndNonTransportFailuresDoNotReload();
         unsafeHealthDoesNotRecover();
         pausedAndManualRetriesInvalidateWork();
-        System.out.println("PASS: 28 tests, " + assertions + " assertions");
+        System.out.println("PASS: 29 tests, " + assertions + " assertions");
     }
 
     private static ConnectionStateDecider foreground() {
@@ -215,6 +216,42 @@ public final class ConnectionStateDeciderTest {
         equal(null, state.beginProbe(new ServerHistory(VPN_SERVER, "", ""), null, false));
     }
 
+    private static void authorizationRejectionBlocksReachablePeer() {
+        ConnectionStateDecider.HealthCheck vpnDown = url -> {
+            if (VPN_SERVER.equals(url)) throw new IOException("VPN unavailable");
+            equal(PEER, url);
+            return 200;
+        };
+        for (int status : new int[] {401, 403, 503}) {
+            ConnectionStateDecider state = foreground();
+            ServerHistory history = new ServerHistory(VPN_SERVER, PEER, "");
+            equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.VPN, Transport.TAILSCALE), true, true));
+            long id = state.onNavigationStarted(VPN_SERVER);
+            Probe stale = state.beginProbe(history, null, false);
+            stale.check(vpnDown);
+            equal(PEER, stale.selected());
+            state.onMainFrameHttpError(id, VPN_SERVER, VPN_SERVER, status, "Server response");
+            equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
+            equal(ProbeAction.IGNORE, stale.finish(VPN_SERVER, PEER::equals));
+            equal(false, state.onPageFinished(id, VPN_SERVER, VPN_SERVER, VPN_SERVER, VPN_SERVER, false).clearOverlay);
+
+            Probe periodic = state.beginProbe(history, null, false);
+            if (status == 503) {
+                periodic.check(vpnDown);
+                equal(ProbeAction.SWITCH, periodic.finish(VPN_SERVER, PEER::equals));
+                equal(PEER, periodic.selected());
+            } else {
+                equal(null, periodic);
+                equal(null, state.beginProbe(history, null, true));
+                equal(null, state.onMainFrameError(id, VPN_SERVER, VPN_SERVER, 0, false));
+                equal(null, state.beginProbe(history, null, false));
+                Probe manual = state.beginProbe(history, PEER, false);
+                manual.check(vpnDown);
+                equal(ProbeAction.SWITCH, manual.finish(VPN_SERVER, PEER::equals));
+            }
+        }
+    }
+
     private static void fragmentTimeoutRecovers() {
         ConnectionStateDecider state = foreground();
         String page = SERVER + "/#/orchestrator";
@@ -260,7 +297,7 @@ public final class ConnectionStateDeciderTest {
                     equal(ProbeAction.SWITCH, failover.finish(SERVER, url -> true));
                     equal(PEER, failover.selected());
                 } else {
-                    equal(null, tick(state, ""));
+                    equal(null, tick(state, PEER));
                     long next = state.onNavigationStarted(page);
                     equal(true, state.onPageFinished(next, page, server, page, page, true).clearOverlay);
                 }
@@ -381,7 +418,7 @@ public final class ConnectionStateDeciderTest {
             equal(null, tick(state, ""));
             equal(false, state.onNetworkChanged(code + 20, EnumSet.of(Transport.VPN), true, false));
             Probe peer = tick(state, PEER);
-            if (code == ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE) {
+            if (code == 401 || code == 403 || code == ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE) {
                 equal(null, peer);
             } else {
                 peer.check(url -> 200);
