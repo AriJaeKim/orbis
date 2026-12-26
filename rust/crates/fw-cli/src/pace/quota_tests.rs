@@ -135,6 +135,35 @@ fn live_weekly_only_rejects_unexpected_slots_in_either_order() {
 }
 
 #[test]
+fn live_codex_requires_boolean_applicability_even_without_a_plan() {
+    let mut doc = live_codex();
+    doc["meters"]["codex"]["secondary"] =
+        json!({"window_min": 300, "pct": 1, "resets_at_epoch": NOW + 600.0});
+    assert_eq!(live_row(&doc)["known"], true);
+    doc["meters"]["codex"]["five_hour_applicable"] = json!(true);
+    assert_eq!(live_row(&doc)["known"], true);
+    for flag in [json!("false"), json!("true"), json!(0), Value::Null] {
+        doc["meters"]["codex"]["five_hour_applicable"] = flag;
+        let row = live_row(&doc);
+        assert_eq!(row["known"], false, "{doc}");
+        assert_eq!(row["reason"], "incomplete_data");
+    }
+}
+
+#[test]
+fn small_negative_pace_gap_displays_and_serializes_as_positive_zero() {
+    let mut doc = live_codex();
+    doc["meters"]["codex"]["five_hour_applicable"] = json!(false);
+    doc["meters"]["codex"]["primary"]["pct"] = json!(49.49);
+    doc["meters"]["codex"]["primary"]["resets_at_epoch"] = json!(NOW + 3.5 * 86400.0);
+    let row = live_row(&doc);
+    assert_eq!(row["even_pct"], 49.5);
+    assert_eq!(row["gap_pts"].to_string(), "0.0");
+    assert!(row["line"].as_str().unwrap().contains("gap +0.0"));
+    assert!(crate::compact::pace_text(&json!({"ok": true, "providers": [row]})).contains("gap+0.0"));
+}
+
+#[test]
 fn live_codex_checks_plan_metadata_against_observed_windows() {
     let mut doc = live_codex();
     doc["meters"]["codex"]["plan_type"] = json!("prolite");

@@ -202,7 +202,8 @@ pub(crate) fn fmt_span(seconds: f64) -> String {
 }
 
 fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+    let rounded = (v * 10.0).round() / 10.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 fn read_burn_providers(skill_root: &Path) -> BTreeSet<String> {
@@ -299,9 +300,10 @@ fn evaluate_candidate_row(
     };
 
     let scope_complete = cand.get("scope_complete").and_then(Value::as_bool) == Some(true);
-    // Older live meters can omit the plan. A supplied plan must match the windows.
+    // Older live meters can omit the plan, but a supplied applicability flag must be boolean.
     let plan_valid = if live && !cand.contains_key("plan") {
         cand.get("provider").and_then(Value::as_str) == Some(provider)
+            && cand.get("five_hour_applicable").is_none_or(Value::is_boolean)
     } else {
         has_valid_plan_windows(cand, provider)
     };
