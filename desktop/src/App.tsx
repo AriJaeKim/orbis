@@ -329,8 +329,11 @@ export function App(
     }
   }, [shellInert]);
 
+  // Returning from a palette command also fires onFocus on the original tab or menu item.
+  const onViewIntent = (id: View) => {
+    if (!modalOpener.current) preloadView(id);
+  };
   const onNewProjectIntent = useCallback(() => {
-    // Restoring focus fires onFocus synchronously, before the opener ref is cleared.
     if (!modalOpener.current) preloadNewProject();
   }, []);
 
@@ -1199,7 +1202,7 @@ export function App(
       <div className="shell-main" ref={shellBgRef} aria-hidden={shellInert || undefined}>
         <nav className="nav" aria-label={PUBLIC_BRAND_TITLE}>
           <div className="brand"><span className="mark" aria-hidden />{PUBLIC_BRAND_TITLE}</div>
-          <NavTabs tabs={VIEWS} active={view} onSelect={selectView} onIntent={preloadView} label="Sections" orientation="horizontal" />
+          <NavTabs tabs={VIEWS} active={view} onSelect={selectView} onIntent={onViewIntent} label="Sections" orientation="horizontal" />
           <div className="nav-actions">
             <button
               type="button"
@@ -1253,7 +1256,7 @@ export function App(
               mode={mode}
               onSelectMode={handleSelectMode}
               onOpenOnboarding={() => setOnboardingOpen(true)}
-              onOnboardingIntent={preloadOnboarding}
+              onOnboardingIntent={() => { if (!modalOpener.current) preloadOnboarding(); }}
               triggerRef={modeSwitcherBtnRef}
             />
           </div>
@@ -1492,8 +1495,7 @@ export function App(
                 className={`bottom-tab${selected ? " active" : ""}`}
                 aria-current={selected ? "page" : undefined}
                 onClick={() => selectView(t.id)}
-                onMouseEnter={() => preloadView(t.id)}
-                onFocus={() => preloadView(t.id)}
+                {...intentProps(() => onViewIntent(t.id))}
               >
                 {t.label}
               </button>
