@@ -67,7 +67,7 @@ fn six_anti_vanity_kpis_and_retention_pruning_behave_accurately() {
     for node in ["node_1", "node_2"] {
         store.record_host_sample(&HostSampleFact {
             ts_ms: day_ms, node: node.into(), ram_pct: 50.0, cpu_pct: 50.0,
-            weight_bp: 100, heavy_jobs_cnt: 1, guard_breached: false, peer_idle: false,
+            weight_bp: 100, heavy_jobs_cnt: 1, guard_breached: false, peer_idle: Some(false),
         }).unwrap();
     }
     let sc = store.query_scorecard(&ScorecardQuery {
@@ -116,8 +116,8 @@ fn ninety_day_scorecard_p95_under_15ms_zero_full_table_scans_and_under_2mb() {
     let base_h = day_range_to_utc_ms(end_day, end_day).unwrap().0;
     for h in 0..(30 * 24) {
         let hm = base_h - h * BUCKET_1H_MS;
-        tx.execute("INSERT INTO host_balance_1h VALUES (?1,?2,720,3600000,2160000,100,2,0,0)", params![hm, n1]).unwrap();
-        tx.execute("INSERT INTO host_balance_1h VALUES (?1,?2,720,3240000,1800000,100,2,0,0)", params![hm, n2]).unwrap();
+        tx.execute("INSERT INTO host_balance_1h VALUES (?1,?2,720,3600000,2160000,100,2,0,0,720)", params![hm, n1]).unwrap();
+        tx.execute("INSERT INTO host_balance_1h VALUES (?1,?2,720,3240000,1800000,100,2,0,0,720)", params![hm, n2]).unwrap();
     }
     tx.commit().unwrap();
     drop(conn);
@@ -149,7 +149,7 @@ fn global_worker_shares_the_watcher_queue_and_unregisters_on_drop() {
     drop(watcher);
     try_emit_global(AnalyticsEvent::HostSample(HostSampleFact {
         ts_ms: 100, node: "test".into(), ram_pct: 12., cpu_pct: 25., weight_bp: 100,
-        heavy_jobs_cnt: 0, guard_breached: false, peer_idle: false,
+        heavy_jobs_cnt: 0, guard_breached: false, peer_idle: Some(false),
     }));
     drop(registration);
     assert!(GLOBAL_EMITTER.get().unwrap().read().unwrap().is_none());
@@ -165,6 +165,8 @@ fn legacy_daily_rows_keep_counts_without_inventing_coverage_before_or_after_upgr
     let store = AnalyticsStore::for_state_dir(dir.path());
     let db = Connection::open(store.db_path()).unwrap();
     db.execute_batch(SCHEMA).unwrap();
+    let hour = day_range_to_utc_ms(20261225, 20261225).unwrap().0;
+    db.execute("INSERT INTO host_balance_1h VALUES (?1,1,1,4000,5000,100,0,0,0)", [hour]).unwrap();
     db.execute_batch("INSERT INTO rollup_1d VALUES
         (20261225,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,x'',x'',x'')").unwrap();
     drop(db);
@@ -175,6 +177,8 @@ fn legacy_daily_rows_keep_counts_without_inventing_coverage_before_or_after_upgr
             repo: None, group_by: GroupBy::None,
         }).unwrap();
         assert_eq!(sc.data_completeness.merged_prs, 1);
+        assert_eq!(sc.data_completeness.hosts_sampled, 1);
+        assert_eq!(sc.kpis.guard_breach_asymmetry_pct, None);
         assert!(!sc.data_completeness.cost_complete);
         assert_eq!(sc.kpis.rework_ratio, None);
         assert_eq!(sc.kpis.ci_flake_rate, None);

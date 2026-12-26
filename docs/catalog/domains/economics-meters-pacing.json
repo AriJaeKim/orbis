@@ -93,7 +93,7 @@
     {
       "id": "analytics-scorecard",
       "status": "Live & Wired",
-      "summary": "**Local-first analytics scorecard** · {status}. A bounded writer stores watched PR outcomes, CI transitions, review receipts and host samples in local SQLite. DailyUsage and review verdicts have no live producer. Watched PRs alone cannot measure cost, rework or flakes. With a daemon bearer, `fleet-watch ops analytics-scorecard` reads the fleet totals, `analytics-export` returns CSV or JSON and `analytics-weekly` renders a Markdown digest from timestamped facts and hourly samples in JST. Missing data stays unknown. A full writer queue can drop observations.",
+      "summary": "**Local-first analytics scorecard** · {status}. A bounded writer stores watched PR outcomes, CI transitions, review receipts and host samples in local SQLite. DailyUsage, ModelCall and review verdicts have no live producer. Live samples cover only the local host, so Jain fairness stays unknown until two hosts report. Missing peer-idle telemetry leaves guard_breach_asymmetry_pct unknown. Watched PRs alone cannot measure cost, rework or flakes. With a daemon bearer, `fleet-watch ops analytics-scorecard` reads the fleet totals, `analytics-export` returns CSV or JSON and `analytics-weekly` renders a Markdown digest from timestamped facts and hourly samples in JST. Missing data stays unknown. A full writer queue can drop observations.",
       "title": "Local-first analytics scorecard",
       "wiring_checks": [
         [

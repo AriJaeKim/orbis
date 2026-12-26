@@ -228,10 +228,13 @@ impl AnalyticsStore {
 }
 
 fn query_host_fairness(conn: &Connection, start_ms: i64, end_ms: i64) -> Result<(u64, Option<f64>, Option<f64>), AnalyticsError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT node_id,SUM(samples),SUM(sum_ram_bp),SUM(sum_cpu_bp),AVG(weight_bp),SUM(peer_idle_s) \
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let coverage = if version >= 2 { "SUM(peer_idle_samples)" } else { "0" };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT node_id,SUM(samples),SUM(sum_ram_bp),SUM(sum_cpu_bp),AVG(weight_bp),SUM(peer_idle_s),{coverage} \
          FROM host_balance_1h WHERE hour_ms BETWEEN ?1 AND ?2 GROUP BY node_id",
-    )?;
+    ))?;
+    let mut idle_complete = true;
     let mut rows = stmt.query(params![start_ms, end_ms])?;
     let (mut loads, mut tot_s, mut tot_idle) = (Vec::new(), 0i64, 0i64);
     while let Some(r) = rows.next()? {
@@ -239,14 +242,15 @@ fn query_host_fairness(conn: &Connection, start_ms: i64, end_ms: i64) -> Result<
         if s <= 0 { continue; }
         let avg = ((r.get::<_, i64>(2).unwrap_or(0) + r.get::<_, i64>(3).unwrap_or(0)) as f64) / (2.0 * (s as f64));
         loads.push(avg / r.get::<_, f64>(4).unwrap_or(100.0).max(1.0));
-        tot_s += s; tot_idle += r.get::<_, i64>(5).unwrap_or(0);
+        tot_s += s; tot_idle += r.get::<_, i64>(5)?;
+        idle_complete &= r.get::<_, i64>(6)? == s;
     }
     let n = loads.len() as u64;
     if n == 0 { return Ok((0, None, None)); }
     let (su, su2): (f64, f64) = (loads.iter().sum(), loads.iter().map(|u| u * u).sum());
-    let jain = (su2 > 0.0).then_some((su * su) / ((n as f64) * su2));
+    let jain = (n >= 2 && su2 > 0.0).then_some((su * su) / ((n as f64) * su2));
     let secs = (tot_s * HOST_SAMPLE_INTERVAL_SECS) as f64;
-    Ok((n, jain, (secs > 0.0).then_some((100.0 * (tot_idle as f64) / secs).min(100.0))))
+    Ok((n, jain, (idle_complete && secs > 0.0).then_some((100.0 * (tot_idle as f64) / secs).min(100.0))))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

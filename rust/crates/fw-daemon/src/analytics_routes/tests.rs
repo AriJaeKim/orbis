@@ -62,7 +62,7 @@ fn scorecard_csv_json_gzip_and_jst_weekly_digest_end_to_end() {
     }).unwrap();
     store.record_host_sample(&HostSampleFact {
         ts_ms: day_ms, node: "node_1".into(), ram_pct: 88.0, cpu_pct: 60.0,
-        weight_bp: 100, heavy_jobs_cnt: 2, guard_breached: true, peer_idle: true,
+        weight_bp: 100, heavy_jobs_cnt: 2, guard_breached: true, peer_idle: Some(true),
     }).unwrap();
 
     let resp = respond_fleet_scorecard(&test_head(ANALYTICS_SCORECARD_PATH, Some("window=7d&group_by=model")), Some(&store), None, now);
@@ -95,6 +95,31 @@ fn scorecard_csv_json_gzip_and_jst_weekly_digest_end_to_end() {
 }
 
 #[test]
+fn single_host_has_unknown_fairness_and_mixed_peer_coverage_is_unknown() {
+    let dir = TempDir::new("analytics-single-host");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let mut sample = HostSampleFact {
+        ts_ms: day_range_to_utc_ms(20261225, 20261225).unwrap().0, node: "local".into(),
+        ram_pct: 91., cpu_pct: 40., weight_bp: 100, heavy_jobs_cnt: 0,
+        guard_breached: true, peer_idle: Some(false),
+    };
+    let q = ScorecardQuery {
+        window_label: "day".into(), start_day: 20261225, end_day: 20261225,
+        repo: None, group_by: GroupBy::None,
+    };
+    store.record_host_sample(&sample).unwrap();
+    let sc = store.query_scorecard(&q).unwrap();
+    assert_eq!(sc.data_completeness.hosts_sampled, 1);
+    assert_eq!(sc.kpis.load_balance_jain_index, None);
+    assert_eq!(sc.kpis.guard_breach_asymmetry_pct, Some(0.0));
+    let md = render_weekly_digest_jst(&store, Some(20261226), None, Utc::now()).unwrap();
+    assert!(md.lines().any(|line| line.starts_with("| Jain Fairness |") && line.ends_with("| UNKNOWN |")));
+    sample.peer_idle = None;
+    store.record_host_sample(&sample).unwrap();
+    assert_eq!(store.query_scorecard(&q).unwrap().kpis.guard_breach_asymmetry_pct, None);
+}
+
+#[test]
 fn jst_week_uses_exact_midnights_for_facts_hosts_and_bottlenecks() {
     let dir = TempDir::new("analytics-jst");
     let store = AnalyticsStore::for_state_dir(dir.path());
@@ -120,7 +145,7 @@ fn jst_week_uses_exact_midnights_for_facts_hosts_and_bottlenecks() {
         }).unwrap();
         store.record_host_sample(&HostSampleFact {
             ts_ms: ts, node: repo.into(), ram_pct: 40., cpu_pct: 55., weight_bp: 100,
-            heavy_jobs_cnt: 1, guard_breached: !inside, peer_idle: !inside,
+            heavy_jobs_cnt: 1, guard_breached: !inside, peer_idle: Some(!inside),
         }).unwrap();
     }
     let md = render_weekly_digest_jst(&store, Some(20261226), None, Utc::now()).unwrap();

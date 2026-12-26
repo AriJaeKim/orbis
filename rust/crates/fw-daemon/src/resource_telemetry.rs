@@ -159,11 +159,9 @@ impl ResourceTelemetry {
         cpu_pct: Option<f64>,
         now_ms: i64,
     ) {
-        if ram_pct.is_none() && cpu_pct.is_none() {
+        let (Some(ram), Some(cpu)) = (ram_pct, cpu_pct) else {
             return;
-        }
-        let ram = ram_pct.unwrap_or(0.0);
-        let cpu = cpu_pct.unwrap_or(0.0);
+        };
         let event = AnalyticsEvent::HostSample(HostSampleFact {
             ts_ms: now_ms.max(0),
             node: node.to_owned(),
@@ -172,7 +170,7 @@ impl ResourceTelemetry {
             weight_bp: weight_bp.max(1),
             heavy_jobs_cnt: 0,
             guard_breached: ram >= RAM_GUARD_PCT || cpu >= CPU_GUARD_PCT,
-            peer_idle: false,
+            peer_idle: None,
         });
         if let Some(tx) = emitter {
             tx.emit(event);
@@ -230,6 +228,9 @@ mod tests {
             Some(38.0),
             ts_ms,
         );
+        // Neither partial reading should register another host.
+        ResourceTelemetry::emit_host_sample_if_ready(Some(&tx), "cpu_only", 100, None, Some(55.0), ts_ms);
+        ResourceTelemetry::emit_host_sample_if_ready(Some(&tx), "ram_only", 100, Some(55.0), None, ts_ms);
         // Empty sample is skipped; disconnected emitter fails open.
         ResourceTelemetry::emit_host_sample_if_ready(Some(&tx), "node_1", 100, None, None, ts_ms);
         let dead = AnalyticsEmitter::disconnected_for_test();
@@ -253,6 +254,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sc.data_completeness.hosts_sampled, 2);
+        assert_eq!(sc.kpis.guard_breach_asymmetry_pct, None);
         assert!((sc.kpis.load_balance_jain_index.unwrap() - 1.0).abs() < 1e-6);
     }
 }

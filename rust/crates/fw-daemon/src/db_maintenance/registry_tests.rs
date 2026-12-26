@@ -22,7 +22,7 @@ fn analytics_maintenance_prunes_only_expired_rows() {
     for ts_ms in [0, now] {
         store.record_host_sample(&HostSampleFact {
             ts_ms, node: "test".into(), ram_pct: 20., cpu_pct: 25., weight_bp: 100,
-            heavy_jobs_cnt: 0, guard_breached: false, peer_idle: false,
+            heavy_jobs_cnt: 0, guard_breached: false, peer_idle: None,
         }).unwrap();
     }
     assert!(matches!(dispatch_canonical_store(dir.path(), "analytics"), Some(StoreOutcome::Maintained(_))));

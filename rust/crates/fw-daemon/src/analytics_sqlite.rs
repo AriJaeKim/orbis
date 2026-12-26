@@ -116,7 +116,7 @@ pub struct PrOutcomeFact {
 #[derive(Debug, Clone)]
 pub struct HostSampleFact {
     pub ts_ms: i64, pub node: String, pub ram_pct: f64, pub cpu_pct: f64,
-    pub weight_bp: i64, pub heavy_jobs_cnt: i64, pub guard_breached: bool, pub peer_idle: bool,
+    pub weight_bp: i64, pub heavy_jobs_cnt: i64, pub guard_breached: bool, pub peer_idle: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -522,13 +522,14 @@ impl AnalyticsStore {
             let hour_ms = (f.ts_ms / BUCKET_1H_MS) * BUCKET_1H_MS;
             let (ram_bp, cpu_bp) = ((f.ram_pct.clamp(0.0, 100.0) * 100.0).round() as i64, (f.cpu_pct.clamp(0.0, 100.0) * 100.0).round() as i64);
             let breach = if f.guard_breached { HOST_SAMPLE_INTERVAL_SECS } else { 0 };
-            let idle = if f.guard_breached && f.peer_idle { HOST_SAMPLE_INTERVAL_SECS } else { 0 };
+            let idle = if f.guard_breached && f.peer_idle == Some(true) { HOST_SAMPLE_INTERVAL_SECS } else { 0 };
             tx.execute(
-                "INSERT INTO host_balance_1h VALUES (?1,?2,1,?3,?4,?5,?6,?7,?8) ON CONFLICT(hour_ms,node_id) DO UPDATE SET
+                "INSERT INTO host_balance_1h VALUES (?1,?2,1,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(hour_ms,node_id) DO UPDATE SET
                  samples=samples+1, sum_ram_bp=sum_ram_bp+excluded.sum_ram_bp, sum_cpu_bp=sum_cpu_bp+excluded.sum_cpu_bp,
                  weight_bp=excluded.weight_bp, heavy_jobs_cnt=heavy_jobs_cnt+excluded.heavy_jobs_cnt,
-                 guard_breach_s=guard_breach_s+excluded.guard_breach_s, peer_idle_s=peer_idle_s+excluded.peer_idle_s",
-                params![hour_ms, node, ram_bp, cpu_bp, f.weight_bp.max(1), f.heavy_jobs_cnt.max(0), breach, idle],
+                 guard_breach_s=guard_breach_s+excluded.guard_breach_s, peer_idle_s=peer_idle_s+excluded.peer_idle_s,
+                 peer_idle_samples=peer_idle_samples+excluded.peer_idle_samples",
+                params![hour_ms, node, ram_bp, cpu_bp, f.weight_bp.max(1), f.heavy_jobs_cnt.max(0), breach, idle, f.peer_idle.is_some()],
             )?;
             advance_watermark(tx, "1h", hour_ms)
         })

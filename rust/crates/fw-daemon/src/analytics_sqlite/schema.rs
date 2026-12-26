@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS host_balance_1h (hour_ms INTEGER NOT NULL, node_id IN
 /// Keep their totals, but never infer measured zeros or a JST review date.
 pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     let version = |conn: &Connection| conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
-    if version(conn)? != 0 { return Ok(()); }
+    if version(conn)? >= 2 { return Ok(()); }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if version(&tx)? == 0 {
         tx.execute_batch("
@@ -81,6 +81,13 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
             ALTER TABLE review_outcomes ADD COLUMN first_pass_eligible INTEGER NOT NULL DEFAULT 0;
             CREATE INDEX review_outcomes_time ON review_outcomes(ts_ms);
             PRAGMA user_version=1;
+        ")?;
+    }
+    if version(&tx)? == 1 {
+        // Earlier writers used false even when peer idle was never observed.
+        tx.execute_batch("
+            ALTER TABLE host_balance_1h ADD COLUMN peer_idle_samples INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version=2;
         ")?;
     }
     tx.commit()
