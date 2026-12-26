@@ -75,12 +75,21 @@ async function providersPacingCall(): Promise<ProvidersPacingView> {
   throw OFFLINE;
 }
 
+export const PACING_READBACK_FAILED: ShellError = {
+  code: "pacing_readback_failed",
+  message: "The daemon accepted the pacing change, but the current mode is unconfirmed. Refresh to check the active mode.",
+};
+
 /** Persist one mode through the daemon (Tauri command or the daemon's own route), then re-read the shared state. */
 async function setPacingModeCall(providerId: string, mode: PacingMode): Promise<ProvidersPacingView> {
   if (isLiveTauri()) return sanitizeView(await invoke<unknown>("set_provider_pacing_mode", { providerId, mode }));
   if (isBrowserDaemonActive()) {
     await browserSetPacingMode(providerId, mode);
-    return providersPacingCall();
+    try {
+      return await providersPacingCall();
+    } catch {
+      throw PACING_READBACK_FAILED;
+    }
   }
   throw OFFLINE;
 }

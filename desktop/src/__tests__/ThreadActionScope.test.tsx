@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useCommandPaletteShortcut } from "../components/CommandPalette";
+import { OrchestratorPage } from "../components/orchestrator-page/OrchestratorPage";
 import type { ThreadChange } from "../daemonApi";
 import { LONG_PRESS_MS, LONG_PRESS_MOVE_THRESHOLD_PX } from "../ThreadActionScope";
 import { ThreadsWorkspaceDrawer } from "../ThreadsWorkspace";
@@ -88,6 +90,32 @@ describe("thread context actions", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.click(row());
     expect(select).toHaveBeenCalledWith(older.id);
+  });
+
+  it("leaves Escape to native dialog cancellation and keeps global shortcuts out of Rename", () => {
+    const back = vi.fn();
+    const toggle = vi.fn();
+    render(<OrchestratorPage state={{ status: "running", model: "auto" }} entries={[]} onBack={back} />);
+    renderHook(() => useCommandPaletteShortcut(toggle));
+    const { open, row } = setup();
+    const opener = row();
+    open();
+    const dialog = screen.getByRole("dialog", { name: "Thread actions" });
+    fireEvent.click(within(dialog).getByText("Rename"));
+    const input = within(dialog).getByLabelText("Thread title");
+    fireEvent.keyDown(input, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "K", metaKey: true });
+    expect.soft(toggle).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(true);
+    expect(back).not.toHaveBeenCalled();
+    // JSDOM does not dispatch the native cancel event after an unprevented Escape.
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    fireEvent.keyDown(opener, { key: "Escape" });
+    fireEvent.keyDown(opener, { key: "k", ctrlKey: true });
+    expect(back).toHaveBeenCalledOnce();
+    expect(toggle).toHaveBeenCalledOnce();
   });
 
   it("opens immediately on desktop right-click and edits the title inline", async () => {

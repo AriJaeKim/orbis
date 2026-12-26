@@ -183,7 +183,7 @@ describe("changePacing", () => {
     const prev = demoState();
     const result = await changePacing(prev, "nope", "hold", true);
     expect(result.state).toBe(prev);
-    expect(result.actionError).toBe(UNKNOWN_PROVIDER.message);
+    expect(result.actionError).toBe(`Pacing not changed. ${UNKNOWN_PROVIDER.message}`);
   });
 
   it("calls set_provider_pacing_mode with camelCase providerId when live", async () => {
@@ -205,7 +205,7 @@ describe("changePacing", () => {
     const prev = liveState();
     const result = await changePacing(prev, "anthropic", "hold", false);
     expect(result.state).toBe(prev);
-    expect(result.actionError).toBe(UNKNOWN_PROVIDER.message);
+    expect(result.actionError).toBe(`Pacing not changed. ${UNKNOWN_PROVIDER.message}`);
   });
 
   it("rejects a malformed live reply instead of keeping it", async () => {
@@ -216,7 +216,7 @@ describe("changePacing", () => {
     const prev = liveState();
     const result = await changePacing(prev, "anthropic", "hold", false);
     expect(result.state).toBe(prev);
-    expect(result.actionError).toBe(SCHEMA_MISMATCH.message);
+    expect(result.actionError).toBe(`Pacing not changed. ${SCHEMA_MISMATCH.message}`);
   });
 
   it("loads the live view through get_providers_pacing and sanitizes it", async () => {

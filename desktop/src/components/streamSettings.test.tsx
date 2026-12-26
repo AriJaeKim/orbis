@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { OrchestratorPage } from "./orchestrator-page/OrchestratorPage";
 import { ProviderConnectPanel } from "./provider-connect/ProviderConnectPanel";
-import { StreamInput, saveDelegation, useProviderLimits } from "./streamSettings";
+import { StreamInput, saveDelegation, useDelegateSettings, useProviderLimits } from "./streamSettings";
 
 afterEach(() => {
   cleanup();
@@ -47,6 +47,29 @@ it("retains Full Fleet and the separate agent count with sparse delegation edits
   expect(await saveDelegation({ streams: 64 })).toEqual({ mode: "all", streams: 64 });
   expect(await saveDelegation({ streams: "unlimited" })).toEqual({ mode: "all", streams: "unlimited" });
   expect(patches).toEqual(["64", "unlimited"].map(max_streams => ({ auto_delegation: { max_streams } })));
+});
+
+it("waits for a pending delegation save before reading the reconnected daemon", async () => {
+  const reply = (streams: number, always = false) => Response.json({
+    schema_version: 1, ok: true,
+    toggles: { auto_delegation: { enabled: true, mode: "smart", max_streams: String(streams), always_delegate: always } },
+  });
+  let confirm!: () => void;
+  const request = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(reply(3))
+    .mockImplementationOnce(() => new Promise<Response>(resolve => { confirm = () => resolve(reply(9)); }))
+    .mockResolvedValueOnce(reply(9, true));
+  const { result, rerender } = renderHook(useDelegateSettings, { initialProps: true });
+  await waitFor(() => expect(result.current.streams).toBe(3));
+  await act(async () => { result.current.pick({ streams: 9 }); });
+  expect(request.mock.calls[1][1]?.method).toBe("PATCH");
+  rerender(false);
+  await act(async () => { rerender(true); });
+  expect(request).toHaveBeenCalledTimes(2);
+  await act(async () => { confirm(); });
+  await waitFor(() => expect(result.current.always).toBe(true));
+  expect(request.mock.calls[2][1]?.method).toBe("GET");
+  expect(result.current.streams).toBe(9);
 });
 
 it("keeps focus and the newer draft when an older stream save is acknowledged", () => {

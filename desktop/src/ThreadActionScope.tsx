@@ -178,6 +178,14 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
           ref={dialog}
           className="thread-actions-dialog"
           aria-label="Thread actions"
+          onKeyDown={(event) => {
+            // Let Escape trigger native cancel without closing the prompter underneath.
+            if (event.key === "Escape") event.stopPropagation();
+            if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+              event.stopPropagation();
+              event.preventDefault();
+            }
+          }}
           onCancel={(event) => {
             event.preventDefault();
             if (!busy) setTarget(null);

@@ -1,6 +1,6 @@
 // Provider pacing rules and readouts for the Providers & Pacing panel, unit-tested in providersPacing.test.ts.
 
-import { api } from "./api";
+import { api, PACING_READBACK_FAILED } from "./api";
 import type { LoadState } from "./App";
 import { PACING_MODE_CATALOG } from "./generated/pacing-modes";
 import { BURN_LABEL, UNKNOWN, pct, saveErrorText } from "./format";
@@ -86,7 +86,7 @@ export function applyPacingLocal(view: ProvidersPacingView, providerId: string, 
 
 export interface PacingChange {
   state: LoadState<ProvidersPacingView> | null;
-  /// Why the change was refused; the loaded view is kept as it was.
+  /// A rejection or an unconfirmed change keeps the last known view.
   actionError: string | null;
 }
 
@@ -105,7 +105,10 @@ export async function changePacing(
     const data = await api.setPacingMode(providerId, mode);
     return { state: { data, offline: null, error: null, errorCode: null }, actionError: null };
   } catch (e) {
-    return { state: prev, actionError: saveErrorText(e) };
+    const actionError = e === PACING_READBACK_FAILED
+      ? PACING_READBACK_FAILED.message
+      : `Pacing not changed. ${saveErrorText(e)}`;
+    return { state: prev, actionError };
   }
 }
 

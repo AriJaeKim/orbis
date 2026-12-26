@@ -80,8 +80,12 @@ export function useDelegateSettings(live: boolean) {
     if (!live) return;
     let active = true;
     const initial = pending.current;
-    void toggles().then(data => {
-      if (active && initial === pending.current) setSetting(readDelegation(data.auto_delegation));
+    void initial.then(async () => {
+      if (!active || initial !== pending.current) return;
+      const data = await toggles();
+      if (!active || initial !== pending.current) return;
+      setSetting(readDelegation(data.auto_delegation));
+      setError(undefined);
     }).catch(() => {
       if (active && initial === pending.current) setError("Could not load delegation settings.");
     });

@@ -17,6 +17,7 @@ import { api } from "./api";
 import { loadCachedSnapshot } from "./cachedSnapshot";
 import { ROUTE_CUSTOM_PROVIDERS, ROUTE_PROJECTS } from "./daemonPersistence";
 import { DEMO_PROVIDERS, DEMO_PROVIDERS_PACING } from "./demo";
+import { ROUTE_PACING_MODE, ROUTE_STATUS } from "./pacingPersistence";
 import { applyPacingLocal } from "./providersPacing";
 import {
   resetBrowserDaemonProbeCache,
@@ -276,6 +277,48 @@ describe("App browser hosted daemon mode", () => {
     fireEvent(window, new Event("online"));
     await advance(60_000);
     expect(host.probes).toBe(2);
+  });
+
+  it.each(["write", "registry read", "status read"])("reports a pacing %s failure and refreshes without replaying the write", async (failure) => {
+    vi.useFakeTimers();
+    serveDaemon();
+    const serve = fetchMock.getMockImplementation()!;
+    let saved = false;
+    let failRead = false;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (input === ROUTE_PACING_MODE && init?.method === "POST") {
+        if (failure === "write") return jsonResponse({ error: { code: "config_write_failed" } }, 500);
+        saved = true;
+        failRead = true;
+        return jsonResponse({ provider_pacing_modes: { anthropic: "hold" } });
+      }
+      if (failRead && input === (failure === "registry read" ? ROUTE_PROVIDERS : ROUTE_STATUS)) {
+        return jsonResponse({ error: { code: "unavailable" } }, 503);
+      }
+      if (input === ROUTE_STATUS) {
+        return jsonResponse({ schema_version: 1, status: { provider_pacing_modes: saved ? { anthropic: "hold" } : {} } });
+      }
+      return serve(input, init);
+    });
+    render(<App initialView="providers" />);
+    await advance();
+    const group = screen.getByRole("radiogroup", { name: "Pacing for Anthropic Live" });
+    const hold = within(group).getByRole("radio", { name: "Hold" });
+    fireEvent.click(hold);
+    await advance();
+    expect(hold.getAttribute("aria-checked")).toBe("false");
+    if (failure === "write") {
+      expect(screen.getByText(/config_write_failed/).closest('[role="alert"]')?.textContent).toContain("Pacing not changed.");
+    } else {
+      expect(screen.queryByText(/Pacing not changed/)).toBeNull();
+      expect(screen.getByText(/unconfirmed/i).closest('[role="alert"]')?.textContent).toMatch(/refresh/i);
+    }
+    failRead = false;
+    fireEvent.click(within(group.closest("section")!).getByRole("button", { name: "Refresh" }));
+    await advance();
+    expect(hold.getAttribute("aria-checked")).toBe(String(saved));
+    expect(screen.queryByText(/unconfirmed|Pacing not changed/i)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([input]) => input === ROUTE_PACING_MODE)).toHaveLength(1);
   });
 
   it("keeps the confirmed mode when a refresh started during the save finishes last", async () => {
