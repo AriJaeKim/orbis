@@ -20,6 +20,15 @@ Use **Stop worker** or `POST /v1/colab/stop` with the exact `runtime_id` and cur
 
 Wait for `teardown_verified: true`. The target must have zero assignments and 0.00 CU/hr. The provider roster must match every surviving lease and the rate must exactly equal their combined rate. The final worker leaves `active_workers: 0` even if a standing runtime remains billable. The last runtime requires an explicitly empty account, zero assignments and 0.00 CU/hr before releasing admission. Failed or ambiguous verification retains the lease and lock. Never clear an unverified lock automatically.
 
+### Manual recovery after a crash
+
+If a stale lock blocks new starts, first confirm with the provider that no runtimes or assignments remain and usage is 0.00 CU/hr. Send an authenticated `POST /v1/colab/clear-lock` with JSON body `{}`. Recovery applies across all profiles, even if you supply a `tier`. It clears stale local locks and `last_error` and marks unverified receipts as `cleared`. It does not stop remote runtimes or verify teardown.
+
+Resolve any refusal before retrying.
+
+- `409 Conflict` means a start or stop is in progress, a managed lease remains, a warm server holds its service lock or the admission lock changed during recovery. If the admission lock exists, the daemon also returns `409` unless it can verify that the owner has exited.
+- `503 Service Unavailable` can indicate an unsafe path or unreadable warm state.
+
 ## Historical single-session offload
 
 > Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/COLAB_OFFLOAD.md)
