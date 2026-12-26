@@ -219,16 +219,16 @@ def check_claude_hooks(home: Path) -> dict[str, Any]:
             if not isinstance(group, dict):
                 continue
             nested = group.get("hooks")
-            entries = nested if isinstance(nested, list) else ([group] if "command" in group else [])
+            entries = nested if isinstance(nested, list) else [group]
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
-                cmd = entry.get("command")
-                if not isinstance(cmd, str) or not cmd.strip():
+                if entry.get("type", "command" if "command" in entry else None) != "command":
                     continue
                 total_hook_count += 1
-                tokens = _tokenize_command(cmd)
-                if not tokens:
+                cmd = entry.get("command")
+                tokens = _tokenize_command(cmd) if isinstance(cmd, str) else []
+                if not tokens or not tokens[0].strip():
                     malformed_command = True
                 elif _references_binary(tokens, "fw-hook-shim"):
                     rust_hook_count += 1

@@ -1,11 +1,14 @@
 """Loopback daemon and readiness response validation."""
 from __future__ import annotations
+import errno
+from functools import partial
 import http.client
+import io
 import ipaddress
 import json
 import re
+import select
 import socket
-import threading
 import time
 from typing import Any
 import urllib.error
@@ -67,42 +70,89 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect blocked", headers, fp)
 
 
+class _DeadlineReader(io.RawIOBase):
+    """Refresh the socket timeout below buffering, including for header lines."""
+
+    def __init__(self, raw, sock, remaining):
+        self.raw = raw
+        self.sock = sock
+        self.remaining = remaining
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.remaining())
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class _DeadlineResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, remaining, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        self.fp = io.BufferedReader(_DeadlineReader(self.fp.detach(), sock, remaining))
+
+
 class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
     """Use one budget for loopback connection attempts, TLS and response reads."""
 
     def __init__(self, deadline: float):
         super().__init__()
         self.deadline = deadline
-        self.expired = threading.Event()
-        self.sock: socket.socket | None = None
 
     def remaining(self) -> float:
         budget = self.deadline - time.monotonic()
-        if budget <= 0 or self.expired.is_set():
+        if budget <= 0:
             raise TimeoutError("timed out")
         return budget
 
-    def expire(self):
-        self.expired.set()
-        if self.sock is not None:
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass  # The response already closed.
+    def _connect_localhost(self, port, source_address):
+        # On Windows a refused IPv6 connection alone can use the entire budget.
+        pending = []
+        try:
+            for family, host in ((socket.AF_INET6, "::1"), (socket.AF_INET, "127.0.0.1")):
+                sock = None
+                try:
+                    sock = socket.socket(family, socket.SOCK_STREAM)
+                    sock.setblocking(False)
+                    if source_address:
+                        sock.bind(source_address)
+                    code = sock.connect_ex((host, port))
+                except OSError:
+                    if sock is not None:
+                        sock.close()
+                    continue  # One address family may be unavailable.
+                if code in (0, errno.EWOULDBLOCK, errno.EINPROGRESS, errno.EALREADY, errno.EINTR):
+                    pending.append(sock)
+                else:
+                    sock.close()
+
+            while pending:
+                # Winsock signals failed connects in the exceptional set.
+                _, writable, exceptional = select.select([], pending, pending, self.remaining())
+                if not writable and not exceptional:
+                    raise TimeoutError("timed out")
+                for sock in dict.fromkeys(writable + exceptional):
+                    error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    pending.remove(sock)
+                    if not error:
+                        return sock
+                    sock.close()
+            raise ConnectionRefusedError("no loopback address accepted the connection")
+        finally:
+            for sock in pending:
+                sock.close()
 
     def _connect_tcp(self, address, timeout, source_address):
-        # create_connection otherwise gives every resolved address the full timeout.
         # Keep the original hostname on HTTPSConnection for certificate checks.
         host, port = address
-        targets = ("::1", "127.0.0.1") if host == "localhost" else (host,)
-        for target in targets:
-            budget = self.remaining()
-            try:
-                sock = socket.create_connection((target, port), budget, source_address)
-                break
-            except OSError:
-                if target == targets[-1]:
-                    raise
+        if host == "localhost":
+            sock = self._connect_localhost(port, source_address)
+        else:
+            sock = socket.create_connection(address, self.remaining(), source_address)
         try:
             # HTTPSConnection.connect wraps this socket and inherits its timeout.
             sock.settimeout(self.remaining())
@@ -115,11 +165,10 @@ class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
         def connect(host, **options):
             conn = http_class(host, **options)
             conn._create_connection = self._connect_tcp
+            conn.response_class = partial(_DeadlineResponse, remaining=self.remaining)
             try:
                 conn.connect()
-                # urllib detaches the socket after headers. Retain it for slow reads.
-                self.sock = conn.sock
-                self.sock.settimeout(self.remaining())
+                conn.sock.settimeout(self.remaining())
                 return conn
             except OSError:
                 conn.close()
@@ -166,8 +215,6 @@ def check_daemon_probe(
     handler = _DeadlineHandler(deadline)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler(), handler)
     req = urllib.request.Request(ready_url, method="GET", headers={"Accept": "application/json"})
-    timer = threading.Timer(max(0, deadline - time.monotonic()), handler.expire)
-    timer.start()
     try:
         with opener.open(req, timeout=handler.remaining()) as resp:
             http_status = int(getattr(resp, "status", resp.getcode()))
@@ -188,7 +235,7 @@ def check_daemon_probe(
             "reason": redact_text(f"http_error_{exc.code}"),
         }
     except (http.client.HTTPException, OSError) as exc:
-        reason = "timed out" if handler.expired.is_set() or time.monotonic() >= deadline else str(exc)
+        reason = "timed out" if time.monotonic() >= deadline else str(exc)
         return {
             "status": "fail",
             "url": ready_url,
@@ -196,8 +243,6 @@ def check_daemon_probe(
             "failure_kind": PROBE_FAILURE_CONNECTION,
             "reason": redact_obj(f"connection_error: {reason}", homes=homes),
         }
-    finally:
-        timer.cancel()
 
     oversized = len(body_bytes) > MAX_PROBE_BODY_BYTES
     body_bytes = body_bytes[:MAX_PROBE_BODY_BYTES]
