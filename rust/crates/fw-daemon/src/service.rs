@@ -110,12 +110,24 @@ fn unit_arg(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn unit_text(exe: &Path, dir: &Path) -> io::Result<String> {
+fn unit_text(exe: &Path, dir: &Path, staging: bool) -> io::Result<String> {
+    // The daemon, a child of the supervisor, sends the notifications: `NotifyAccess=all`.
     Ok(format!(
-        "[Unit]\nDescription=Fleet Watch headless daemon\n[Service]\nType=simple\nExecStart={} --run --state-dir {}\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Fleet Watch headless daemon\n\
+         [Service]\nType=notify\nNotifyAccess=all\nTimeoutStartSec=120\nWatchdogSec={}s\nExecStart={} --supervise --state-dir {}{}\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus={}\n\
+         [Install]\nWantedBy=default.target\n",
+        notify::WATCHDOG_SEC,
         unit_arg(exe)?,
-        unit_arg(dir)?
+        unit_arg(dir)?,
+        mode_arg(staging),
+        crate::runtime::EXIT_ALREADY_RUNNING,
     ))
+}
+
+/// Appended to the registered command line, which always uses `--state-dir` before it.
+#[cfg(any(windows, target_os = "linux", test))]
+fn mode_arg(staging: bool) -> &'static str {
+    if staging { " --staging" } else { "" }
 }
 
 #[cfg(any(windows, test))]
@@ -129,7 +141,7 @@ fn valid_user_sid(user_sid: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn task_xml(exe: &Path, dir: &Path, user_sid: &str) -> io::Result<String> {
+fn task_xml(exe: &Path, dir: &Path, user_sid: &str, staging: bool) -> io::Result<String> {
     if !valid_user_sid(user_sid) {
         return Err(invalid("invalid task owner SID"));
     }
@@ -156,13 +168,14 @@ fn task_xml(exe: &Path, dir: &Path, user_sid: &str) -> io::Result<String> {
     let trailing_bs = dir_arg.bytes().rev().take_while(|&b| b == b'\\').count();
     dir_arg.extend(std::iter::repeat_n('\\', trailing_bs));
     let dir_arg = xml_escape(&dir_arg);
+    let mode = mode_arg(staging);
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user_sid}</UserId></LogonTrigger></Triggers>
 <Principals><Principal id="Owner"><UserId>{user_sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><Hidden>true</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>
-<Actions Context="Owner"><Exec><Command>{exe_cmd}</Command><Arguments>--background-run --state-dir "{dir_arg}"</Arguments></Exec></Actions></Task>"#
+<Actions Context="Owner"><Exec><Command>{exe_cmd}</Command><Arguments>--supervise --state-dir "{dir_arg}"{mode}</Arguments></Exec></Actions></Task>"#
     ))
 }
 
@@ -188,8 +201,6 @@ mod launchd;
 
 /// Explicit per-user registration. Registration does not start the service.
 pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = staging;
     let _control = control(dir)?;
     verify_dir_no_reparse(dir)?;
     verify_file_no_reparse(runner)?;
@@ -211,7 +222,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
         if !output.status.success() {
             return Err(io::Error::other("cannot identify task owner"));
         }
-        let xml = task_xml(&runner, &dir, sid)?;
+        let xml = task_xml(&runner, &dir, sid, staging)?;
         let bytes: Vec<_> = std::iter::once(0xfeff)
             .chain(xml.encode_utf16())
             .flat_map(u16::to_le_bytes)
@@ -222,7 +233,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let unit = unit_text(&runner, &dir)?;
+        let unit = unit_text(&runner, &dir, staging)?;
         let definition = dir.join(format!("{id}.service"));
         atomic(&definition, unit.as_bytes(), None)?;
         checked(
@@ -236,7 +247,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
     launchd::install(&id, &runner, &dir, staging)?;
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (&runner, &id);
+        let _ = (&runner, &id, staging);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "service registration is unavailable on this platform",
@@ -325,8 +336,12 @@ fn launch(
 }
 
 pub mod boot_readiness;
+pub(crate) mod notify;
 pub mod relaunch;
 pub mod restart_request;
+pub mod slots;
+pub mod supervisor;
+pub(crate) mod tuf_trust;
 
 /// Opt-in, read-only probe of boot/logout survival for the registered unit (Linux only; unknown
 /// elsewhere). `Ok(None)` means no registration. Independent of current runtime health.
@@ -451,11 +466,12 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
         None,
     )?;
     let until = Instant::now() + wait;
-    while lock(&dir.join("daemon.lock"))?.is_none() {
+    // A `--start` right after this must not meet a supervisor that is still ending.
+    while lock(&dir.join("daemon.lock"))?.is_none() || supervisor::running(dir)? {
         if Instant::now() >= until {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "stop requested; daemon still holds its lock",
+                "stop requested; the daemon or its supervisor still holds its lock",
             ));
         }
         thread::sleep(Duration::from_millis(30));
@@ -522,6 +538,7 @@ mod tests {
             Path::new(r"C:\Fleet & Watch\fw-daemon.exe"),
             Path::new(r"C:\Fleet & Watch\data"),
             "S-1-5-21-1",
+            false,
         )
         .unwrap();
         assert!(xml.contains(r"<Command>C:\Fleet &amp; Watch\fw-daemon.exe</Command>"));
@@ -537,15 +554,17 @@ mod tests {
             Path::new(r"\\?\C:\Fleet Watch\fw-daemon.exe"),
             Path::new(r"\\?\C:\"),
             "S-1-5-18",
+            false,
         )
         .unwrap();
         assert!(root_xml.contains(r"<Command>C:\Fleet Watch\fw-daemon.exe</Command>"));
-        assert!(root_xml.contains(r#"--background-run --state-dir "C:\\""#));
+        assert!(root_xml.contains(r#"--supervise --state-dir "C:\\""#));
 
         let double_bs_xml = task_xml(
             Path::new(r"C:\bin\fw-daemon.exe"),
             Path::new(r"C:\Fleet & Watch\data\\"),
             "S-1-5-21-3623811015-1001",
+            false,
         )
         .unwrap();
         assert!(double_bs_xml.contains(r#"--state-dir "C:\Fleet &amp; Watch\data\\\\""#));
@@ -554,6 +573,7 @@ mod tests {
             Path::new(r"\\?\UNC\srv\share\fw-daemon.exe"),
             Path::new(r"\\?\UNC\srv\share\"),
             "S-1-5-21-1",
+            false,
         )
         .unwrap();
         assert!(unc_xml.contains(r"<Command>\\srv\share\fw-daemon.exe</Command>"));
@@ -574,6 +594,7 @@ mod tests {
                     Path::new(r"C:\fw-daemon.exe"),
                     Path::new(r"C:\state"),
                     bad_sid,
+                    false,
                 )
                 .is_err(),
                 "expected invalid SID to fail: {bad_sid:?}"
@@ -603,6 +624,7 @@ mod tests {
         let unit = unit_text(
             Path::new(r#"/opt/fw $HOME/${USER}/bin/%u/a"b\c/fw-daemon"#),
             Path::new("/home/example-user/state with %n and $VAR and ${X}"),
+            false,
         )
         .unwrap();
         let exec_line = unit
@@ -616,9 +638,37 @@ mod tests {
         assert!(!exec_line.contains("ExecStart=\":"));
         assert_eq!(
             exec_line,
-            r#"ExecStart="/opt/fw $$HOME/$${USER}/bin/%%u/a\"b\\c/fw-daemon" --run --state-dir "/home/example-user/state with %%n and $$VAR and $${X}""#
+            r#"ExecStart="/opt/fw $$HOME/$${USER}/bin/%%u/a\"b\\c/fw-daemon" --supervise --state-dir "/home/example-user/state with %%n and $$VAR and $${X}""#
         );
         assert!(unit_arg(Path::new("/bad\npath")).is_err());
+    }
+
+    #[test]
+    fn every_registration_keeps_the_staging_flag() {
+        let (exe, dir) = (Path::new("/opt/fw-daemon"), Path::new("/state"));
+        let exec = r#""/opt/fw-daemon" --supervise --state-dir "/state""#;
+        let arguments = r#"<Arguments>--supervise --state-dir "/state""#;
+        for (staging, mode) in [(true, " --staging"), (false, "")] {
+            let unit = unit_text(exe, dir, staging).unwrap();
+            assert!(unit.contains(&format!("ExecStart={exec}{mode}\n")), "{unit}");
+            let task = task_xml(exe, dir, "S-1-5-18", staging).unwrap();
+            assert!(task.contains(&format!("{arguments}{mode}</Arguments>")), "{task}");
+        }
+    }
+
+    #[test]
+    fn systemd_unit_waits_for_readiness_and_never_restarts_a_duplicate() {
+        let unit = unit_text(Path::new("/fw-daemon"), Path::new("/state"), false).unwrap();
+        for line in [
+            "Type=notify",
+            "NotifyAccess=all",
+            "TimeoutStartSec=120",
+            "WatchdogSec=30s",
+            "Restart=on-failure",
+            "RestartPreventExitStatus=75",
+        ] {
+            assert!(unit.lines().any(|l| l == line), "missing {line}: {unit}");
+        }
     }
 
     #[test]

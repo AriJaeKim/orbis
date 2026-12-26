@@ -73,6 +73,8 @@ pub mod storage;
 pub mod tailnet_dispatch;
 pub mod thread_connectors;
 pub mod tool_sequence_repair;
+#[cfg(feature = "signing")]
+pub mod tuf;
 pub mod turn_meter;
 pub mod usage_merge;
 pub mod usage_pricing;

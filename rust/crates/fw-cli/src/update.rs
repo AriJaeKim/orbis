@@ -1,4 +1,4 @@
-//! `fleet-watch update (--status | --verify-manifest PATH ...) [--json]`
+//! `fleet-watch update (--status | --verify-manifest PATH ... | --verify-tuf DIR ...) [--json]`
 //!
 //! Native, strictly offline port of the CLI surface of `usage_update.py` (status and
 //! manifest/artifact verification). Nothing here opens a network connection: the
@@ -10,10 +10,15 @@
 //!   shape published for `usage_update.py`;
 //! - native bundle manifest (`product` / `target` / `version` / `from_version` /
 //!   `sha256` / `size`), the shape consumed by `fw-daemon`'s updater.
+//!
+//! `--verify-tuf` checks the TUF metadata of a release directory and, with `--artifact` and
+//! `--target`, one file against it. It keeps no record of earlier versions, so only the
+//! daemon's updater detects a rollback of the whole directory.
 
 use std::path::{Component, Path, PathBuf};
 
-use fw_core::signing;
+use chrono::{DateTime, Utc};
+use fw_core::{signing, tuf};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -410,6 +415,54 @@ fn verify_manifest(opts: &VerifyOptions) -> Result<Value, Refusal> {
     Ok(Value::Object(result))
 }
 
+// ----- TUF metadata -----
+
+struct TufOptions {
+    dir: PathBuf,
+    root: Option<PathBuf>,
+    artifact: Option<PathBuf>,
+    target: Option<String>,
+}
+
+fn verify_tuf(opts: &TufOptions, now: DateTime<Utc>) -> Result<Value, Refusal> {
+    if opts.artifact.is_some() != opts.target.is_some() {
+        return refuse("invalid_arguments", "--artifact and --target belong together with --verify-tuf");
+    }
+    let pinned = match &opts.root {
+        Some(path) => read_local(path, "TUF root", tuf::MAX_METADATA_BYTES)?,
+        None => tuf::EMBEDDED_ROOT.to_vec(),
+    };
+    let refused = |error: String| Refusal { code: "tuf_invalid", message: error };
+    if !tuf::root_is_provisioned(&pinned).map_err(|e| refused(e.to_string()))? {
+        return Err(refused(tuf::TufError::Unprovisioned.to_string()));
+    }
+    let set = tuf::MetadataSet::load(&pinned, |name| {
+        match read_local(&opts.dir.join(name), name, tuf::MAX_METADATA_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(refusal) if refusal.code == "file_missing" => Ok(None),
+            Err(refusal) => Err(std::io::Error::other(refusal.message)),
+        }
+    })
+    .map_err(|e| refused(e.to_string()))?;
+    let verified = tuf::verify(&pinned, &set, &tuf::TrustedVersions::default(), now)
+        .map_err(|e| refused(e.to_string()))?;
+    if let (Some(path), Some(target)) = (&opts.artifact, &opts.target) {
+        let bytes = read_local(path, "artifact", MAX_ARTIFACT_BYTES)?;
+        verified
+            .check(target, bytes.len() as u64, &Sha256::digest(&bytes).into())
+            .map_err(|e| Refusal { code: "hash_mismatch", message: e.to_string() })?;
+    }
+    Ok(json!({
+        "ok": true,
+        "schema_version": CLI_SCHEMA_VERSION,
+        "action": "verify-tuf",
+        "versions": verified.versions,
+        "targets": verified.targets.keys().collect::<Vec<_>>(),
+        "artifact_checked": opts.artifact.is_some(),
+        "message": "TUF metadata verified",
+    }))
+}
+
 // ----- status -----
 
 fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
@@ -500,8 +553,9 @@ fn status_text(v: &Value) -> String {
 fn usage() -> String {
     format!(
         "Usage: {BINARY_NAME} update --status [--json] [--skill-dir DIR] [--state PATH]\n       \
-         {BINARY_NAME} update --verify-manifest PATH --pubkey KEY_OR_HEX [--signature SIG_OR_HEX] [--artifact PATH] [--installed VERSION] [--json]\n\n\
-         Offline update status and Ed25519 manifest verification. No network access is performed.\n\
+         {BINARY_NAME} update --verify-manifest PATH --pubkey KEY_OR_HEX [--signature SIG_OR_HEX] [--artifact PATH] [--installed VERSION] [--json]\n       \
+         {BINARY_NAME} update --verify-tuf DIR [--tuf-root PATH] [--artifact PATH --target NAME] [--json]\n\n\
+         Offline update status, Ed25519 manifest and TUF metadata verification. No network access is performed.\n\
          Fails closed on bad signature, hash mismatch, downgrade or path traversal."
     )
 }
@@ -529,13 +583,17 @@ pub fn run_update_cmd(args: &[String]) -> CliOutput {
     let mut pubkey = None;
     let mut artifact = None;
     let mut installed = None;
+    let mut tuf_dir: Option<PathBuf> = None;
+    let mut tuf_root = None;
+    let mut target = None;
 
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
         let value = match flag {
             "--verify-manifest" | "--signature" | "--pubkey" | "--pub-key" | "--artifact"
-            | "--installed" | "--skill-dir" | "--state" => match take_value(args, &mut i, flag) {
+            | "--installed" | "--skill-dir" | "--state" | "--verify-tuf" | "--tuf-root"
+            | "--target" => match take_value(args, &mut i, flag) {
                 Ok(v) => Some(v.to_owned()),
                 Err(e) => return invalid_args(&e, json_hint),
             },
@@ -553,15 +611,29 @@ pub fn run_update_cmd(args: &[String]) -> CliOutput {
             ("--installed", v) => installed = v,
             ("--skill-dir", Some(v)) => skill_dir = Some(PathBuf::from(v)),
             ("--state", Some(v)) => state_path = Some(PathBuf::from(v)),
+            ("--verify-tuf", Some(v)) => tuf_dir = Some(PathBuf::from(v)),
+            ("--tuf-root", Some(v)) => tuf_root = Some(PathBuf::from(v)),
+            ("--target", v) => target = v,
             ("-h" | "--help", _) => return ok_out(usage()),
             (other, _) => return invalid_args(&format!("unknown option for update: {other}"), json_hint),
         }
         i += 1;
     }
 
+    if let Some(dir) = tuf_dir {
+        let other_action = status || verify.is_some() || skill_dir.is_some() || state_path.is_some();
+        if other_action || signature.is_some() || pubkey.is_some() || installed.is_some() {
+            return invalid_args("--verify-tuf takes only --tuf-root, --artifact and --target", json_hint);
+        }
+        let opts = TufOptions { dir, root: tuf_root, artifact, target };
+        return finish_verification("verify-tuf", verify_tuf(&opts, Utc::now()), as_json);
+    }
+    if tuf_root.is_some() || target.is_some() {
+        return invalid_args("--tuf-root and --target require --verify-tuf DIR", json_hint);
+    }
     match (status, verify) {
         (true, Some(_)) => invalid_args("--status and --verify-manifest are mutually exclusive", json_hint),
-        (false, None) => invalid_args("update requires --status or --verify-manifest PATH", json_hint),
+        (false, None) => invalid_args("update requires --status, --verify-manifest PATH or --verify-tuf DIR", json_hint),
         (true, None) => {
             if signature.is_some() || pubkey.is_some() || artifact.is_some() || installed.is_some() {
                 return invalid_args("verification options require --verify-manifest", json_hint);
@@ -579,26 +651,32 @@ pub fn run_update_cmd(args: &[String]) -> CliOutput {
             opts.pubkey = pubkey;
             opts.artifact = artifact;
             opts.installed = installed;
-            match verify_manifest(&opts) {
-                Ok(value) => {
-                    let text = format!(
-                        "update manifest verified: {}\n",
-                        value["message"].as_str().unwrap_or("ok")
-                    );
-                    emit(EXIT_OK, &value, text, as_json)
-                }
-                Err(r) if r.code == "invalid_arguments" => invalid_args(&r.message, json_hint),
-                Err(r) => {
-                    let value = json!({
-                        "ok": false,
-                        "schema_version": CLI_SCHEMA_VERSION,
-                        "action": "verify-manifest",
-                        "error": { "code": r.code, "message": crate::redact::scrub(&r.message, None) },
-                    });
-                    let text = format!("{BINARY_NAME}: update refused ({}): {}", r.code, r.message);
-                    emit(EXIT_ERROR, &value, text, as_json)
-                }
-            }
+            finish_verification("verify-manifest", verify_manifest(&opts), as_json)
+        }
+    }
+}
+
+fn finish_verification(action: &str, result: Result<Value, Refusal>, as_json: bool) -> CliOutput {
+    match result {
+        Ok(value) => {
+            let message = value["message"].as_str().unwrap_or("ok");
+            let text = if action == "verify-manifest" {
+                format!("update manifest verified: {message}\n")
+            } else {
+                format!("{message}\n")
+            };
+            emit(EXIT_OK, &value, text, as_json)
+        }
+        Err(r) if r.code == "invalid_arguments" => invalid_args(&r.message, as_json),
+        Err(r) => {
+            let value = json!({
+                "ok": false,
+                "schema_version": CLI_SCHEMA_VERSION,
+                "action": action,
+                "error": { "code": r.code, "message": crate::redact::scrub(&r.message, None) },
+            });
+            let text = format!("{BINARY_NAME}: update refused ({}): {}", r.code, r.message);
+            emit(EXIT_ERROR, &value, text, as_json)
         }
     }
 }
@@ -641,5 +719,72 @@ mod tests {
     fn parent_components_rejected() {
         let err = read_local(Path::new("a/../b"), "manifest", 10).unwrap_err();
         assert_eq!(err.code, "path_traversal");
+    }
+
+    /// Metadata written by `tools/tuf_sign.py`; it lists only `example/payload`.
+    const TUF_FILES: [(&str, &[u8]); 4] = [
+        ("root.json", include_bytes!("../../fw-core/src/tuf/fixtures/root.json")),
+        ("timestamp.json", include_bytes!("../../fw-core/src/tuf/fixtures/timestamp.json")),
+        ("snapshot.json", include_bytes!("../../fw-core/src/tuf/fixtures/snapshot.json")),
+        ("targets.json", include_bytes!("../../fw-core/src/tuf/fixtures/targets.json")),
+    ];
+
+    /// The caller removes the returned directory.
+    fn tuf_repo(name: &str) -> TufOptions {
+        let dir = std::env::temp_dir().join(format!("fw-cli-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in TUF_FILES {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let root = Some(dir.join("root.json"));
+        TufOptions { dir, root, artifact: None, target: None }
+    }
+
+    #[test]
+    fn update_tuf_checks_metadata_and_the_named_artifact() {
+        let now: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
+        let mut opts = tuf_repo("tuf-check");
+        let value = verify_tuf(&opts, now).unwrap();
+        assert_eq!(value["targets"], json!(["example/payload"]));
+        assert_eq!(value["artifact_checked"], false);
+
+        let artifact = opts.dir.join("payload");
+        std::fs::write(&artifact, "example payload").unwrap();
+        opts.artifact = Some(artifact.clone());
+        assert_eq!(verify_tuf(&opts, now).unwrap_err().code, "invalid_arguments");
+        opts.target = Some("example/payload".into());
+        assert_eq!(verify_tuf(&opts, now).unwrap()["artifact_checked"], true);
+        std::fs::write(&artifact, "changed").unwrap();
+        assert_eq!(verify_tuf(&opts, now).unwrap_err().code, "hash_mismatch");
+
+        let late: DateTime<Utc> = "2031-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(verify_tuf(&opts, late).unwrap_err().code, "tuf_invalid");
+        std::fs::remove_file(opts.dir.join("snapshot.json")).unwrap();
+        assert_eq!(verify_tuf(&opts, now).unwrap_err().code, "tuf_invalid");
+        std::fs::remove_dir_all(&opts.dir).unwrap();
+    }
+
+    #[test]
+    fn update_tuf_options_belong_to_verify_tuf() {
+        let run = |args: &[&str]| {
+            run_update_cmd(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+        };
+        for args in [
+            &["--status", "--tuf-root", "r"][..],
+            &["--status", "--target", "t"],
+            &["--verify-tuf", "d", "--status"],
+            &["--verify-tuf", "d", "--pubkey", "k"],
+            &["--verify-tuf", "d", "--target", "t"],
+        ] {
+            let output = run(args);
+            assert_ne!(output.exit_code, EXIT_OK, "{args:?}");
+            assert!(!output.stderr.contains("update refused"), "{args:?}: {}", output.stderr);
+        }
+        // This build ships a root without keys, so it trusts no metadata by itself.
+        let opts = tuf_repo("tuf-options");
+        let output = run(&["--verify-tuf", opts.dir.to_str().unwrap(), "--json"]);
+        assert_eq!(output.exit_code, EXIT_ERROR);
+        assert!(output.stdout.contains("tuf_invalid"), "{}", output.stdout);
+        std::fs::remove_dir_all(&opts.dir).unwrap();
     }
 }

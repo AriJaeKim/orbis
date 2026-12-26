@@ -13,6 +13,8 @@ use std::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEALTH_PATH: &str = "/v1/health";
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 
 fn invalid(message: &str) -> io::Error {
@@ -29,18 +31,30 @@ pub fn restart_when_idle(dir: &Path, deadline_s: Option<u64>) -> io::Result<Valu
 }
 
 fn post(port: u16, token: &str, body: &Value) -> io::Result<(u16, Value)> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
-    stream.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
     let body = body.to_string();
-    write!(
-        stream,
+    let request = format!(
         "POST {RESTART_WHEN_IDLE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
          Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )?;
+    );
+    exchange(port, &request, RESPONSE_TIMEOUT)
+}
+
+/// `GET /v1/health`, which needs no token.
+pub(super) fn get_health(port: u16) -> io::Result<(u16, Value)> {
+    let request = format!(
+        "GET {HEALTH_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    exchange(port, &request, HEALTH_TIMEOUT)
+}
+
+fn exchange(port: u16, request: &str, timeout: Duration) -> io::Result<(u16, Value)> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(request.as_bytes())?;
     let mut raw = Vec::new();
     stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw)?;
     parse(&raw)

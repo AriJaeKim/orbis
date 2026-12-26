@@ -13,9 +13,14 @@
 //!   at most once per `attempt_id` (tracked via `last_counted_rollback_id`).
 //! - After [`MAX_CONSECUTIVE_ROLLBACKS`] rollbacks (trial failures or crash recoveries)
 //!   automatic applies are refused until a clean commit or [`reset_rollbacks`].
-use crate::storage::{
-    atomic, atomic_with, invalid, lock, read, regular, regular_exists_no_follow, remove_if_present,
-    verify_dir_no_reparse,
+//!
+//! A bundle may add TUF metadata in `tuf/`. It is then checked as well and never ignored.
+use crate::{
+    service::tuf_trust,
+    storage::{
+        atomic, atomic_with, invalid, lock, read, regular, regular_exists_no_follow,
+        remove_if_present, verify_dir_no_reparse,
+    },
 };
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -31,7 +36,7 @@ use std::{
 const KEY: &str = include_str!("../../../assets/update_key.pub");
 const MAX: usize = 64 << 20;
 /// Reusable chunk buffer size for streaming payload hashing, staging, backup, and rollback.
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const TARGET: &str = if cfg!(windows) {
     "fleet-watch.exe"
 } else {
@@ -74,9 +79,9 @@ fn digest(b: &[u8]) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileDigest {
-    len: u64,
-    sha256: String,
+pub(crate) struct FileDigest {
+    pub(crate) len: u64,
+    pub(crate) sha256: String,
 }
 
 fn stream_hash_and_copy(
@@ -122,12 +127,12 @@ fn hash_reader(reader: &mut impl Read, limit: usize, buf: &mut [u8]) -> io::Resu
     stream_hash_and_copy(reader, None, limit, buf)
 }
 
-fn hash_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<FileDigest> {
+pub(crate) fn hash_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<FileDigest> {
     let (mut file, _) = regular(path, OpenOptions::new().read(true))?;
     hash_reader(&mut file, limit, buf)
 }
 
-fn atomic_copy_verified(
+pub(crate) fn atomic_copy_verified(
     src: &mut fs::File,
     dst_path: &Path,
     perms: Option<fs::Permissions>,
@@ -184,6 +189,25 @@ fn verify_payload(m: &Manifest, payload: &FileDigest) -> io::Result<()> {
     if m.size != payload.len || payload.len == 0 || m.sha256 != payload.sha256 {
         return Err(invalid("update payload differs from signed manifest"));
     }
+    Ok(())
+}
+
+/// Second check for a bundle with TUF metadata: the payload must be the target
+/// `<platform>/<version>/<executable>`. Releases without `tuf/` rely on the signed manifest.
+fn verify_tuf(
+    dir: &Path,
+    bundle: &Path,
+    root: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+    version: &str,
+    payload: &FileDigest,
+) -> io::Result<()> {
+    let digest = hex::decode(&payload.sha256)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| invalid("invalid payload digest"))?;
+    let name = format!("{}/{version}/{TARGET}", platform());
+    tuf_trust::verify_bundle(dir, bundle, root, now)?.check(&name, payload.len, &digest)?;
     Ok(())
 }
 
@@ -481,6 +505,9 @@ fn apply_key_with_limit(
     let (mut payload_file, _) = regular(&bundle.join("payload"), OpenOptions::new().read(true))?;
     let payload = hash_reader(&mut payload_file, max_bytes, &mut buf)?;
     verify_payload(&m, &payload)?;
+    if tuf_trust::has_metadata(bundle)? {
+        verify_tuf(dir, bundle, fw_core::tuf::EMBEDDED_ROOT, chrono::Utc::now(), &m.version, &payload)?;
+    }
     let target = dir.join(TARGET);
     let (mut target_file, target_meta) = regular(&target, OpenOptions::new().read(true))?;
     let target_perms = target_meta.permissions();
@@ -600,3 +627,65 @@ fn apply_key_with_limit(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tuf_tests {
+    use super::*;
+    use crate::{service::tuf_trust::tests as repo, storage::tests::TempDir};
+
+    const PAYLOAD: &[u8] = b"new release";
+
+    fn check(dir: &Path, bundle: &Path, version: &str, payload: &[u8]) -> io::Result<()> {
+        let payload = FileDigest { len: payload.len() as u64, sha256: digest(payload) };
+        verify_tuf(dir, bundle, &repo::root(), repo::now(), version, &payload)
+    }
+
+    #[test]
+    fn a_tuf_bundle_must_pin_this_platform_version_and_payload() {
+        let root = TempDir::new("fw-update-tuf");
+        let (dir, bundle) = (root.path(), root.path().join("bundle"));
+        let name = format!("{}/1.2.4/{TARGET}", platform());
+        repo::write_metadata(&bundle, 1, &[(name, PAYLOAD)]);
+        check(dir, &bundle, "1.2.4", PAYLOAD).unwrap();
+        assert!(check(dir, &bundle, "1.2.5", PAYLOAD).is_err(), "version not listed");
+        assert!(check(dir, &bundle, "1.2.4", b"evil").is_err(), "different payload");
+    }
+
+    #[test]
+    fn apply_refuses_unverifiable_tuf_metadata_before_it_changes_anything() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let root = TempDir::new("fw-update-tuf-apply");
+        let (dir, bundle) = (root.path(), root.path().join("bundle"));
+        // The embedded root does not trust the test keys.
+        repo::write_metadata(&bundle, 1, &[]);
+        fs::write(dir.join(TARGET), b"old release").unwrap();
+        fs::write(bundle.join("payload"), PAYLOAD).unwrap();
+        let mut manifest = Manifest {
+            from_sha256: digest(b"old release"),
+            from_version: "1.2.3".into(),
+            product: "fleet-watch".into(),
+            schema: 1,
+            sha256: digest(PAYLOAD),
+            signature: String::new(),
+            size: PAYLOAD.len() as u64,
+            target: platform(),
+            version: "1.2.4".into(),
+        };
+        let key = SigningKey::from_bytes(&[29; 32]);
+        manifest.signature = hex::encode(key.sign(&manifest.canonical().unwrap()).to_bytes());
+        let mut signed = serde_json::to_value(&manifest).unwrap();
+        signed["signature"] = manifest.signature.clone().into();
+        fs::write(bundle.join("manifest.json"), signed.to_string()).unwrap();
+        let apply = || {
+            apply_key(dir, &bundle, key.verifying_key().to_bytes(), |_| Some(u64::MAX), |_, _| {
+                Ok(TrialReport::Prepared)
+            })
+        };
+        assert!(apply().is_err());
+        assert_eq!(fs::read(dir.join(TARGET)).unwrap(), b"old release");
+        assert!(!dir.join(BACKUP).exists());
+        // Without `tuf/` the signed manifest alone decides, as before.
+        fs::remove_dir_all(bundle.join("tuf")).unwrap();
+        assert_eq!(apply().unwrap().version, "1.2.4");
+    }
+}

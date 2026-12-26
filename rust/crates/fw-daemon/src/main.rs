@@ -61,7 +61,8 @@ fn health(binary: &Path, version: &str) -> io::Result<()> {
 /// Most processes a console can list when it was created just for this process.
 #[cfg(windows)]
 const SOLE_CONSOLE_OWNER: u32 = 1;
-/// Scheduled and detached runs (`--background-run`) must never leave a console window on screen.
+/// Scheduled and detached runs (`--supervise`, `--background-run`) must never leave a console
+/// window on screen.
 ///
 /// The binary uses the console subsystem so interactive `--status`, `--start` and `--run`
 /// print to, and block, the caller's terminal. Spawns by this crate use `CREATE_NO_WINDOW`,
@@ -70,7 +71,7 @@ const SOLE_CONSOLE_OWNER: u32 = 1;
 #[cfg(windows)]
 fn release_background_console() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-    if !env::args_os().any(|a| a == "--background-run") {
+    if !env::args_os().any(|a| a == "--background-run" || a == "--supervise") {
         return;
     }
     let mut pids = [0u32; 2];
@@ -185,12 +186,14 @@ where
             }
             "--json" => json = true,
             "--run"
+            | "--supervise"
             | "--start"
             | "--stop"
             | "--status"
             | "--doctor"
             | "--install-service"
             | "--restart-when-idle"
+            | "--apply-slot"
             | "--apply-update"
             | "--recover-update"
             | "--reset-update-rollbacks"
@@ -213,7 +216,7 @@ where
         "--apply-update" | "--recover-update" | "--reset-update-rollbacks"
     );
     if detached && action != "--start"
-        || bundle.is_some() && action != "--apply-update"
+        || bundle.is_some() && !matches!(action.as_str(), "--apply-update" | "--apply-slot")
         || install.is_some() && !update_action
         || staging && update_action
         || deadline_s.is_some() && action != "--restart-when-idle"
@@ -326,6 +329,28 @@ fn execute() -> io::Result<Value> {
                 }
             }
         }
+        "--supervise" => {
+            // From a terminal this clears a `--stop` marker. A marker that stays ends
+            // supervision at once.
+            service::gate_run_after_stop(&dir, io::stdin().is_terminal())?;
+            runtime::install_signals()?;
+            let outcome = service::supervisor::run(&dir, &env::current_exe()?, cli.staging)?;
+            if outcome == service::supervisor::Outcome::AlreadyRunning {
+                // Only systemd is told not to restart after exit code 75. launchd and Task
+                // Scheduler would retry any failure code, so they get success.
+                return Ok(json!({
+                    "ok": true,
+                    "action": "supervise",
+                    "started": false,
+                    "reason": "already_running",
+                    "already_running": cfg!(target_os = "linux"),
+                }));
+            }
+        }
+        "--apply-slot" => {
+            let bundle = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
+            return service::slots::apply(&dir, &bundle);
+        }
         "--start" => {
             return Ok(serde_json::to_value(service::start(
                 &dir,
@@ -336,12 +361,17 @@ fn execute() -> io::Result<Value> {
             ))?);
         }
         "--status" => {
-            return Ok(match live_status(&dir) {
+            let mut status = match live_status(&dir) {
                 Ok(s) => json!({"ok":true,"action":"status","daemon":{"running":true},"status":s}),
                 Err(e) => {
                     json!({"ok":false,"action":"status","daemon":{"running":false},"error":e.to_string()})
                 }
-            });
+            };
+            let slots = service::slots::report(&dir);
+            if !slots.is_null() {
+                status["program_slots"] = slots;
+            }
+            return Ok(status);
         }
         "--doctor" => {
             let mut run = headless_doctor::run(&dir);
@@ -483,6 +513,23 @@ mod tests {
             &["--restart-when-idle", "--relaunch-after", "r1"],
             &["--relaunch-after"],
             &["--restart-when-idle", "--port", "1"],
+        ] {
+            assert!(parse_args(os_args(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn supervise_and_apply_slot_take_only_their_own_options() {
+        let cli = parse_args(os_args(&["--supervise", "--state-dir", "/s", "--staging"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.staging), ("--supervise", true));
+        assert_eq!(cli.dir, Some("/s".into()));
+        let cli = parse_args(os_args(&["--apply-slot", "--bundle", "/b"])).unwrap();
+        assert_eq!(cli.bundle, Some("/b".into()));
+        for args in [
+            &["--supervise", "--bundle", "/b"][..],
+            &["--supervise", "--port", "1"],
+            &["--supervise", "--run"],
+            &["--apply-slot", "--bundle", "/b", "--install-dir", "/i"],
         ] {
             assert!(parse_args(os_args(args)).is_err(), "{args:?}");
         }
