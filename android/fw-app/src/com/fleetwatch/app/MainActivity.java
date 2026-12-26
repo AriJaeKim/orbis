@@ -473,7 +473,7 @@ public final class MainActivity extends Activity {
                 super.onPageStarted(v, url, favicon);
                 clearPendingAudioPermissionRequest();
                 currentNavigationUrl = url != null ? url : "";
-                currentNavigationId = connectionState.onNavigationStarted();
+                currentNavigationId = connectionState.onNavigationStarted(currentNavigationUrl);
                 lastBackMs = -1;
                 progress.animate().cancel();
                 progress.setScaleX(PROGRESS_START_FRACTION);
@@ -513,11 +513,8 @@ public final class MainActivity extends Activity {
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
                     int code = error != null ? error.getErrorCode() : 0;
-                    if (ConnectionStateDecider.transportFailure(code) && !ApkUpdateVerifier.isSameOrigin(
-                            savedUrl(MainActivity.this), request.getUrl().toString())) return;
                     showOfflineError(code, false,
                             request.getUrl(), error != null ? error.getDescription() : "Connection failed");
-                    if (connectionState.waitingForTransport()) probeServers(false, false);
                 }
             }
 
@@ -529,17 +526,18 @@ public final class MainActivity extends Activity {
                 String server = savedUrl(MainActivity.this);
                 String url = request.getUrl().toString();
                 ConnectionStateDecider.Decision error = connectionState.onMainFrameHttpError(
-                        currentNavigationId, server, url, status, response.getReasonPhrase(), transportAllowed(server));
+                        currentNavigationId, server, url, status, response.getReasonPhrase());
                 if (error == null) return;
                 renderOfflineError(server, error, request.getUrl(), error.retryTransport ? "" : "HTTP " + status);
-                if (status >= 500 && ApkUpdateVerifier.isSameOrigin(server, url)) probeServers(false, false);
+                if (status >= 500 && MicBridge.isSameOriginIgnoringFragment(server, url)) probeServers(false, false);
             }
 
             @Override
             public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
                 handler.cancel();
                 String failingUrl = error != null ? error.getUrl() : null;
-                if (failingUrl != null && !ApkUpdateVerifier.isSameOrigin(savedUrl(MainActivity.this), failingUrl)) {
+                if (failingUrl != null && !MicBridge.isSameOriginIgnoringFragment(
+                        savedUrl(MainActivity.this), failingUrl)) {
                     return;
                 }
                 showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true);
@@ -1304,10 +1302,11 @@ public final class MainActivity extends Activity {
 
     private void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
         String url = savedUrl(this);
-        ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
-                !url.isEmpty(), code, tlsFailure, url);
-        if (!connectionState.onMainFrameFailure(currentNavigationId, decision)) return;
+        ConnectionStateDecider.Decision decision = connectionState.onMainFrameError(
+                currentNavigationId, url, failed == null ? null : failed.toString(), code, tlsFailure);
+        if (decision == null) return;
         renderOfflineError(url, decision, failed, summary);
+        if (decision.retryTransport) probeServers(false, false);
     }
 
     private void renderOfflineError(String url, ConnectionStateDecider.Decision decision,

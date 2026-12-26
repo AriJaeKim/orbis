@@ -89,7 +89,8 @@ final class ConnectionStateDecider {
     private boolean foreground;
     private boolean loadRequested;
     private Decision failure;
-    // A green health endpoint can coexist with a broken page. Rearm on outage or page success.
+    private String pendingHttpDocument;
+    // A green health endpoint can coexist with a broken page. Rearm on outage, route change or success.
     private String retriedServer;
     private volatile Probe activeProbe;
 
@@ -110,14 +111,30 @@ final class ConnectionStateDecider {
     void onLoadRequested() {
         cancelProbe();
         failure = null;
+        pendingHttpDocument = null;
         loadRequested = true;
     }
 
-    long onNavigationStarted() {
-        cancelProbe();
-        failure = null;
+    private static String documentUrl(String url) {
+        if (url == null || url.isEmpty()) return null;
+        int fragment = url.indexOf('#');
+        return fragment < 0 ? url : url.substring(0, fragment);
+    }
+
+    long onNavigationStarted(String url) {
+        // Chromium can report the HTTP error before committing its error document.
+        // Only that document inherits the failure and any in-flight peer probe.
+        boolean errorPage = pendingHttpDocument != null && pendingHttpDocument.equals(documentUrl(url));
+        pendingHttpDocument = null;
         loadRequested = false;
-        return ++currentNavigationId;
+        currentNavigationId++;
+        if (errorPage) {
+            failedNavigationId = currentNavigationId;
+        } else {
+            cancelProbe();
+            failure = null;
+        }
+        return currentNavigationId;
     }
 
     boolean onMainFrameFailure(long navigationId, Decision decision) {
@@ -127,9 +144,16 @@ final class ConnectionStateDecider {
                 || (!failure.retryTransport && decision.retryTransport))) return false;
         cancelProbe();
         loadRequested = false;
+        pendingHttpDocument = null;
         failedNavigationId = navigationId;
         failure = decision;
         return true;
+    }
+
+    Decision onMainFrameError(long navigationId, String server, String url, int code, boolean tlsFailure) {
+        if (transportFailure(code) && !MicBridge.isSameOriginIgnoringFragment(server, url)) return null;
+        Decision error = decide(!server.isEmpty(), code, tlsFailure, server);
+        return onMainFrameFailure(navigationId, error) ? error : null;
     }
 
     Decision onVpnLost(long navigationId, String server) {
@@ -143,14 +167,13 @@ final class ConnectionStateDecider {
     // without treating a server's own 403 reason phrase as a signal to retry.
     final String vpnBlockedReason = "VPN unavailable " + java.util.UUID.randomUUID();
 
-    Decision onMainFrameHttpError(long navigationId, String server, String url, int status,
-                                  String reason, boolean transportAllowed) {
-        if (status == HttpURLConnection.HTTP_FORBIDDEN && (!transportAllowed || vpnBlockedReason.equals(reason))
-                && MicBridge.isSameOriginIgnoringFragment(server, url)) {
-            return onVpnLost(navigationId, server);
-        }
-        Decision error = decide(!server.isEmpty(), status, false, server);
-        return onMainFrameFailure(navigationId, error) ? error : null;
+    Decision onMainFrameHttpError(long navigationId, String server, String url, int status, String reason) {
+        boolean blocked = status == HttpURLConnection.HTTP_FORBIDDEN && vpnBlockedReason.equals(reason)
+                && MicBridge.isSameOriginIgnoringFragment(server, url);
+        Decision error = blocked ? onVpnLost(navigationId, server)
+                : onMainFrameError(navigationId, server, url, status, false);
+        if (error != null) pendingHttpDocument = documentUrl(url);
+        return error;
     }
 
     interface HealthCheck {
@@ -255,13 +278,11 @@ final class ConnectionStateDecider {
         network = handle;
         transports = active;
         validated = ready;
-        // The route can disappear and return before WebView reports the reload's timeout.
-        if (requiresVpn && !active.contains(Transport.TAILSCALE)) {
-            retriedServer = null;
-            return false;
-        }
-        if (!changed || !waitingForTransport()) return false;
-        if (handle == 0 && !active.contains(Transport.TAILSCALE)) return false;
+        if (!changed) return false;
+        // A handoff can complete before WebView reports the reload's timeout.
+        retriedServer = null;
+        if (!waitingForTransport()) return false;
+        if ((requiresVpn || handle == 0) && !active.contains(Transport.TAILSCALE)) return false;
         onLoadRequested();
         return true;
     }
@@ -283,10 +304,13 @@ final class ConnectionStateDecider {
 
     PageFinish onPageFinished(long navigationId, String startedUrl, String server, String url,
                               String currentUrl, boolean transportAllowed) {
+        // In the start -> HTTP error -> finish ordering there is no later commit to adopt.
+        if (navigationId == currentNavigationId && pendingHttpDocument != null
+                && pendingHttpDocument.equals(documentUrl(url))) pendingHttpDocument = null;
         // A successful same-origin redirect can finish at a different path than it started.
         boolean currentPage = !loadRequested && navigationId == currentNavigationId
-                && navigationId > failedNavigationId && ApkUpdateVerifier.isSameOrigin(server, startedUrl)
-                && ApkUpdateVerifier.isSameOrigin(server, url) && url.equals(currentUrl);
+                && navigationId > failedNavigationId && MicBridge.isSameOriginIgnoringFragment(server, startedUrl)
+                && MicBridge.isSameOriginIgnoringFragment(server, url) && url.equals(currentUrl);
         if (currentPage && !transportAllowed) {
             // The VPN can disappear after the document arrives without a WebView error.
             return new PageFinish(false, false, false, onVpnLost(navigationId, server));
