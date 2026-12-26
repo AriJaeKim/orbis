@@ -21,7 +21,7 @@ use std::{
 pub(crate) const PATH: &str = "/v1/fleet/threads";
 pub(crate) const LOCAL_PATH: &str = "/v1/fleet/threads?local_only=1";
 const TTL: Duration = Duration::from_secs(5);
-const MAX_WORKERS: usize = 4;
+const MAX_WORKERS: usize = crate::workload_balancer::MAX_CONFIGURED_PEERS;
 // One shared wait budget, independent of the number of linked machines.
 const UI_WAIT: Duration = Duration::from_millis(2100);
 const MAX_ROWS: usize = 128;
@@ -114,6 +114,13 @@ impl Thread {
 // Use the chat reader's visibility predicate and snapshot, but select open runs before
 // limiting. A page of recently updated idle chats must not hide a long-running job.
 fn t3_rows(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Thread>> {
+    // json_extract returns objects as serialized text and numbers as SQL numbers.
+    // Only JSON strings are suitable labels, otherwise try the next source.
+    let text = |table: &str, path: &str| {
+        format!(
+            "CASE json_type({table}.payload_json,'{path}') WHEN 'text' THEN json_extract({table}.payload_json,'{path}') END"
+        )
+    };
     let sql = format!(
         "WITH visible AS (SELECT t.thread_id,t.title,t.updated_at,t.payload_json,p.title AS project
           {active}), open_runs AS (
@@ -123,11 +130,8 @@ fn t3_rows(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Thread>> {
              WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
                AND completed_at IS NULL)
          SELECT t.thread_id,t.title,t.updated_at,r.status,r.provider,
-         coalesce(json_extract(r.payload_json,'$.executedModel'),
-                  json_extract(r.payload_json,'$.modelSelection.model'),
-                  json_extract(t.payload_json,'$.modelSelection.model')),
-         coalesce(json_extract(r.payload_json,'$.currentActivity'),
-                  json_extract(r.payload_json,'$.summary'),
+         coalesce({executed}, {selected}, {default_model}),
+         coalesce({activity}, {summary},
                   (SELECT CASE i.type
                     WHEN 'command_execution' THEN 'Running a command'
                     WHEN 'file_change' THEN 'Editing files'
@@ -142,6 +146,11 @@ fn t3_rows(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Thread>> {
          WHERE r.priority=1
          ORDER BY t.updated_at DESC,t.thread_id LIMIT ?1",
         active = t3_chat::ACTIVE,
+        executed = text("r", "$.executedModel"),
+        selected = text("r", "$.modelSelection.model"),
+        default_model = text("t", "$.modelSelection.model"),
+        activity = text("r", "$.currentActivity"),
+        summary = text("r", "$.summary"),
     );
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query([MAX_ROWS as i64 + 1])?;
@@ -173,8 +182,12 @@ fn local(
     let mut host = Host::new(host_label::local().unwrap_or("localhost"), true, "online");
     let mut rows = Vec::new();
     if let Some(dir) = live.and_then(|s| s.bridge_userdata.as_deref()) {
-        match t3_chat::open(dir).and_then(|db| t3_rows(&db)) {
-            Ok(t3) => rows.extend(t3),
+        match dir.join("statev2.sqlite").try_exists() {
+            Ok(false) => {}
+            Ok(true) => match t3_chat::open(dir).and_then(|db| t3_rows(&db)) {
+                Ok(t3) => rows.extend(t3),
+                Err(_) => host.partial = true,
+            },
             Err(_) => host.partial = true,
         }
     }
@@ -304,6 +317,16 @@ pub(crate) struct Cache {
     changed: Condvar,
 }
 
+struct WorkerGuard<'a>(&'a Cache);
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.workers -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
 impl Cache {
     fn read(
         self: &Arc<Self>,
@@ -325,36 +348,22 @@ impl Cache {
             let due: Vec<_> = peers
                 .iter()
                 .filter(|p| missing(&state, p))
+                .take(MAX_WORKERS)
                 .cloned()
                 .collect();
-            let count = MAX_WORKERS.min(due.len());
-            let queue = Arc::new(Mutex::new(due.into_iter()));
             let fetch = Arc::new(fetch);
-            for _ in 0..count {
+            for peer in due {
                 let cache = self.clone();
-                let queue = queue.clone();
                 let fetch = fetch.clone();
                 let worker = std::thread::Builder::new()
                     .name("fleet-threads".into())
                     .spawn(move || {
-                        loop {
-                            let Some(peer) = queue.lock().unwrap_or_else(|e| e.into_inner()).next()
-                            else {
-                                break;
-                            };
-                            let host = remote(&peer.name, fetch(&peer, LOCAL_PATH));
-                            let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-                            state
-                                .entries
-                                .insert(peer.name.clone(), (peer, Instant::now(), host));
-                            cache.changed.notify_all();
-                        }
-                        cache
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .workers -= 1;
-                        cache.changed.notify_all();
+                        let _guard = WorkerGuard(&cache);
+                        let host = remote(&peer.name, fetch(&peer, LOCAL_PATH));
+                        let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state
+                            .entries
+                            .insert(peer.name.clone(), (peer, Instant::now(), host));
                     });
                 if worker.is_ok() {
                     state.workers += 1;
@@ -373,7 +382,7 @@ impl Cache {
                     .get(&peer.name)
                     .filter(|(saved, _, _)| saved == peer)
                     .map(|(_, _, host)| host.clone())
-                    .unwrap_or_else(|| Host::new(&peer.name, false, "unreachable"))
+                    .unwrap_or_else(|| Host::new(&peer.name, false, "pending"))
             })
             .collect()
     }
@@ -477,6 +486,44 @@ mod tests {
         for host in &hosts[3..] {
             assert_eq!(json!(host)["threads"], Value::Null);
         }
+    }
+
+    #[test]
+    fn four_slow_peers_do_not_block_a_healthy_fifth() {
+        let cache = Arc::new(Cache::default());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let wait = gate.clone();
+        let hosts = cache.read(
+            ["a", "b", "c", "d", "healthy"].map(peer).into(),
+            move |p, _| {
+                if p.name == "healthy" {
+                    return Some((200, reply()));
+                }
+                let _wait = wait
+                    .1
+                    .wait_timeout_while(wait.0.lock().unwrap(), UI_WAIT * 3, |released| !*released)
+                    .unwrap();
+                None
+            },
+        );
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert_eq!(hosts[4].status, "online");
+        assert_eq!(hosts[4].threads.as_ref().unwrap().len(), 1);
+        for host in &hosts[..4] {
+            assert_eq!(host.status, "pending");
+            assert_eq!(json!(host)["threads"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn a_panicking_worker_releases_its_slot_for_the_next_read() {
+        let cache = Arc::new(Cache::default());
+        let hosts = cache.read(vec![peer("a")], |_, _| panic!("failed fetch"));
+        assert_eq!(hosts[0].status, "pending");
+        assert_eq!(cache.state.lock().unwrap().workers, 0);
+        let retry = cache.read(vec![peer("a")], |_, _| Some((200, reply())));
+        assert_eq!(retry[0].status, "online");
     }
 
     #[test]
@@ -637,6 +684,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_t3_database_is_not_partial() {
+        let dir = TempDir::new("fleet-no-t3");
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(dir.path().into());
+        let host = local(None, Some(&live), None);
+        assert!(!host.partial);
+        assert!(host.threads.unwrap().is_empty());
+        assert!(!dir.path().join("statev2.sqlite").exists());
+    }
+
+    #[test]
+    fn corrupt_t3_database_is_partial() {
+        let dir = TempDir::new("fleet-bad-t3");
+        std::fs::write(dir.path().join("statev2.sqlite"), b"not sqlite").unwrap();
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(dir.path().into());
+        assert!(local(None, Some(&live), None).partial);
+    }
+
+    #[test]
     fn t3_open_runs_prefer_running_over_queued_and_skip_archived() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(r#"
@@ -648,7 +715,7 @@ mod tests {
           INSERT INTO projection_projects VALUES(1,'Workspace',NULL,NULL);
           INSERT INTO orchestration_v2_projection_threads VALUES ('a',1,'Test','today','{}',NULL,NULL),('b',1,'Old','today','{}',NULL,1);
           INSERT INTO orchestration_v2_projection_runs VALUES
-          ('a',1,'running','codex','{"modelSelection":{"model":"active"}}',NULL,1),
+          ('a',1,'running','codex','{"executedModel":3,"modelSelection":{"model":"active"},"currentActivity":{"id":2},"summary":false}',NULL,1),
           ('a',2,'queued','codex','{}',NULL,2), ('a',3,'completed','codex','{}',1,3), ('b',1,'running','codex','{}',NULL,4);
         "#).unwrap();
         let rows = t3_rows(&db).unwrap();

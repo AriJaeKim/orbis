@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { V1_CLIENT } from "../generated/v1-client";
 import { HostBadge } from "../HostBadge";
 import { useViewActive } from "../KeepAlive";

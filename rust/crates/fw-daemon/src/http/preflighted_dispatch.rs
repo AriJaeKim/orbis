@@ -584,15 +584,18 @@ pub(super) fn respond_preflighted(
         return response;
     }
     if res == Resource::FleetThreads {
-        if let Some(auth::Browser::Peer(_, source)) = token.map(|t| &t.browser) {
-            let allowed = head.method == "GET" && head.query == Some("local_only=1")
-                && workload_balancer.zip(*source).is_some_and(|(b, ip)| {
-                    b.linked_names_at(&ip.to_canonical().to_string()).len() == 1
-                        && peers::inbound_allowed(token, b, live_services,
-                            &crate::toggles::FleetSharingConfig::from_store(toggles), false)
-                });
-            if !allowed {
-                return error(403, "service_sharing_disabled");
+        if let Some(auth::Browser::Peer(..)) = token.map(|t| &t.browser) {
+            let denied = || error(403, "service_sharing_disabled");
+            if head.method != "GET" || head.query != Some("local_only=1") {
+                return denied();
+            }
+            let Some(b) = workload_balancer else { return denied() };
+            let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
+            let Some(names) = peers::allowed_inbound_links(token, b, live_services, &sharing, false)
+            else { return denied() };
+            let [name] = names.as_slice() else { return denied() };
+            if let Err(response) = peer_verify::check_sender(toggles, verified_peer, name, head) {
+                return response;
             }
         }
         return crate::live_routes::fleet_threads::respond(

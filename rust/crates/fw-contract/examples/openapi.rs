@@ -549,7 +549,7 @@ fn main() {
                     json!({"type": kind, "enum": ["full", "summary"], "default": "full"})
                 } else if name == "refresh" {
                     json!({"type": kind, "enum": [0, 1]})
-                } else if matches!(name, "full" | "preview") {
+                } else if matches!(name, "full" | "preview" | "local_only") {
                     json!({"type": kind, "enum": [1]})
                 } else {
                     json!({"type": kind})

@@ -1,4 +1,4 @@
-﻿(function () {
+(function () {
   "use strict";
   const root = document.getElementById("fleetThreads");
   const tab = document.getElementById("tab-fleet");
@@ -36,7 +36,7 @@
     if (busy || document.hidden || !tab.classList.contains("is-active")) return;
     busy = true;
     try {
-      const { V1_ROUTES } = await import("../generated/v1-routes.js");
+      const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
       const data = await request(V1_ROUTES.getFleetThreads);
       const groups = data.hosts.map(computer);
       if (!groups.length) throw new Error();

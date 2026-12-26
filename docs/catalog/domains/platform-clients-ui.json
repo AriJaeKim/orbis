@@ -82,7 +82,7 @@
     {
       "id": "fleet-threads",
       "status": "Live & Wired",
-      "summary": "**Network activity** {status}. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides.",
+      "summary": "**Network activity** · {status}. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides.",
       "title": "Network activity",
       "wiring_checks": [
         [

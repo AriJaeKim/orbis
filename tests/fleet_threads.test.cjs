@@ -1,4 +1,4 @@
-﻿"use strict";
+"use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -23,12 +23,13 @@ test("Fleet renders host badges and live work, pauses hidden polls and never inv
       { host_name: "Desk", status: "online", threads: [
         { title: "<img>", model: "Model B", status: "running", current_activity: "Testing" },
       ] },
+      { host_name: "Busy", status: "pending", threads: null },
       { host_name: "Away", status: "offline", threads: null },
     ] }) };
   };
   win.routes = await import("data:text/javascript;base64," + Buffer.from(asset("generated/v1-routes.js")).toString("base64"));
   win.eval(asset("operator_panel.js"));
-  win.eval(asset("bundles/fleet-threads.js").replace('import("../generated/v1-routes.js")', "Promise.resolve(window.routes)"));
+  win.eval(asset("bundles/fleet-threads.js").replace('import("/assets/generated/v1-routes.js")', "Promise.resolve(window.routes)"));
   assert.equal(paths.length, 0);
   win.document.getElementById("tab-fleet").classList.add("is-active");
   await new Promise(resolve => win.setTimeout(resolve, 0));
@@ -36,6 +37,9 @@ test("Fleet renders host badges and live work, pauses hidden polls and never inv
   const desk = win.document.querySelector('[data-host-name="Desk"]').closest("section");
   for (const text of ["1 active", "Model B", "Testing", "running", "<img>"]) assert.ok(desk.textContent.includes(text));
   assert.equal(desk.querySelector("img"), null);
+  const busy = win.document.querySelector('[aria-label="Busy"]');
+  assert.match(busy.textContent, /pending/);
+  assert.doesNotMatch(busy.textContent, /0 active/);
   const away = win.document.querySelector('[aria-label="Away"]');
   assert.match(away.textContent, /offline/);
   assert.doesNotMatch(away.textContent, /0 active/);
