@@ -5,6 +5,10 @@ from .receipt_input import (SHA, SUITES, COUNT_KEYS, FIXED_MODULES, FULL_CORE, F
     FAST_CORE_COMMANDS, CORE_LANE_FIELDS, GUI_MODULE, MODULE_STATUS, TEST_ID, RUNNER_LINE, FULL_SHA,
     InputError, clean_text, safe_path, _strict_loads, _positive)
 
+# The reader must independently establish the scope promised by verify_suites.receipt.
+CORE_CHECKS = {"rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node"}
+GUARDRAILS = {"sabotage_diff_gate", "protected_path_gate", "mutation_spot_check", "signed_junit_receipt"}
+
 
 def _receipt_row(data):
     try:
@@ -105,6 +109,39 @@ def _valid_seconds(record):
                                        and (record["seconds"] == 0 or _positive(record["seconds"])))
 
 
+def _validate_core_pass(checks, totals):
+    """Reconcile the individual commands with the single CORE discovery module."""
+    if not isinstance(checks, list):
+        raise InputError("invalid_receipt_scope")
+    names = set()
+    actual = dict.fromkeys(COUNT_KEYS, 0)
+    guard_ran = False
+    for check in checks:
+        if not isinstance(check, dict):
+            raise InputError("invalid_receipt_scope")
+        name, code = check.get("name"), check.get("returncode")
+        if (not isinstance(name, str) or name in names or (name not in CORE_CHECKS and name not in GUARDRAILS)
+                or type(code) is not int or code != 0 or check.get("executed", True) is not True):
+            raise InputError("invalid_receipt_scope")
+        names.add(name)
+        # verify._disabled_check records a skipped supplemental command, not a test.
+        if name in GUARDRAILS and check.get("status") == "disabled":
+            if any(type(check.get(k)) is not int or check[k] != int(k == "skipped") for k in COUNT_KEYS):
+                raise InputError("invalid_receipt_scope")
+            actual["skipped"] += 1
+            continue
+        counts = _counts(check)
+        if (check.get("status", "passed") != "passed" or counts["failed"]
+                or name != "docs" and executed(counts) <= 0):
+            raise InputError("invalid_receipt_scope")
+        if name in GUARDRAILS:
+            guard_ran = True
+        for key in COUNT_KEYS:
+            actual[key] += counts[key]
+    if not CORE_CHECKS <= names or (names & GUARDRAILS and not guard_ran) or actual != totals:
+        raise InputError("invalid_receipt_scope")
+
+
 def _suite_scope(row):
     selected = row.get("selected_suites")
     suites, modules = row.get("suites"), row.get("modules")
@@ -156,6 +193,12 @@ def _suite_scope(row):
             raise InputError("invalid_receipt_scope")
         return {"kind": "fast_core", "selected_suites": ordered, "module_counts": module_counts,
                 "changed_gui": False, **{key: row[key] for key in CORE_LANE_FIELDS}}, totals
+
+    # Legacy aggregate-only reports did not declare a lane. Failed runs may be
+    # incomplete (for example, a failed preflight) and remain readable as failures.
+    if ("core" in selected and row["status"] == "passed"
+            and ("checks" in row or "core_lane" in row)):
+        _validate_core_pass(row.get("checks"), totals["core"])
 
     changed_gui = changed is not None
     scope = {"kind": "full" if ordered == list(SUITES) and not changed_gui else "partial",

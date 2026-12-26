@@ -424,6 +424,15 @@ class Rust(unittest.TestCase):
                  "tests/common/child.rs": "", "src/main.rs": '#[path="../tests/x.rs"] mod demo;'}
         self.assertEqual(graph(files).caps["tests/common/child.rs"], 800)
 
+    def test_explicit_path_overrides_conventional_sibling(self):
+        for literal in ('"../tests/live.rs"', r'"\x2e\u{2e}/tests/live.rs"',
+                        'r"../tests/live.rs"', 'r##"../tests/live.rs"##'):
+            files = {"Cargo.toml": '[package]\nname="x"\n',
+                     "src/lib.rs": f'#[path = {literal}] mod live;',
+                     "src/live.rs": "", "tests/live.rs": ""}
+            with self.subTest(literal=literal):
+                self.assertEqual(graph(files).caps["tests/live.rs"], 800)
+
     def test_cfg_is_item_scoped(self):
         files = {"Cargo.toml": '[package]\nname="x"',
                  "src/lib.rs": '#[cfg(test)]\n#[path="a.rs"]\nmod tests;\npub mod regression;',

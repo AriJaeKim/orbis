@@ -264,6 +264,29 @@ def static_path(expr):
     return literal(expr)
 
 
+def worker_script(g, name, origin, spec, *, imported=False):
+    if spec is None:
+        g.dynamic("JS dependency")
+        return
+    if re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", spec):
+        return
+    # Constructors can be document- or script-relative. importScripts always
+    # uses the worker entry URL, even inside a script in another directory.
+    folders = (g.worker_bases.get(name, {origin}) if imported
+               else {origin} | g.document_bases.get(name, set()))
+    key = (name, origin, spec, imported)
+    g.unresolved_workers.add(key)
+    for folder in sorted(folders):
+        for script in g.blobs.keys() & set(local_candidates(g, folder, spec)):
+            g.unresolved_workers.discard(key)
+            g.promote(script)
+            base = folder if imported else dirname(script)
+            known = g.worker_bases.setdefault(script, set())
+            if base not in known:
+                known.add(base)
+                g.pending.add(script)
+
+
 def javascript(g, name, source, cwd=None):
     from .node import processes
 
@@ -283,22 +306,11 @@ def javascript(g, name, source, cwd=None):
             expr = args[0]
             if expr[:3] == ["new", "URL", "("]:
                 expr = group(expr, 2)[0][0]
-            spec = literal(expr)
-            if spec is None:
-                g.dynamic("JS dependency")
-            elif not re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", spec):
-                # Worker strings use the document URL. Keep script-relative
-                # candidates too, including bundler and import.meta.url forms.
-                origin = cwd or dirname(name)
-                folders = {origin} | g.document_bases.get(name, set())
-                candidates = [candidate for folder in sorted(folders)
-                              for candidate in local_candidates(g, folder, spec)]
-                key = (name, origin, spec)
-                if any(p in g.blobs for p in candidates):
-                    g.unresolved_workers.discard(key)
-                    g.resolve(candidates)
-                else:
-                    g.unresolved_workers.add(key)
+            worker_script(g, name, cwd or dirname(name), literal(expr))
+        elif word == "importScripts" and following[:1] == ["("]:
+            args, _ = group(ts, i + 1)
+            for expr in args:
+                worker_script(g, name, dirname(name), literal(expr), imported=True)
         elif (word == "import" and following[:3] == [".", "meta", "."]
               and following[3:4] in (["glob"], ["globEager"])):
             args, _ = group(ts, i + 5)

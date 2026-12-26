@@ -168,6 +168,21 @@ class Web(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unresolved worker"):
             graph(files)
 
+    def test_nested_import_scripts_keeps_each_worker_base(self):
+        files = {"app.js": 'new Worker("tests/a/run.js"); new SharedWorker("tests/b/run.js")',
+                 "tests/a/run.js": 'importScripts("../shared.js")',
+                 "tests/b/run.js": 'importScripts("../shared.js")',
+                 "tests/shared.js": 'self.importScripts("live.js")',
+                 "tests/a/live.js": "", "tests/b/live.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
+    def test_worker_import_scripts_rejects_dynamic_arguments(self):
+        for args in ('url', '"first.js", choose(a, b)', '...urls'):
+            files = {"app.js": 'new Worker("tests/worker.js")',
+                     "tests/worker.js": f'self.importScripts({args})', "tests/first.js": ""}
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "unmapped dynamic JS dependency"):
+                graph(files)
+
     def test_worker_and_glob(self):
         files = {"a.ts": 'new Worker(new URL("./tests/a.ts?worker",import.meta.url));'
                  'new SharedWorker("./tests/b.ts?sharedworker"); import.meta.globEager("./tests/*.js")',

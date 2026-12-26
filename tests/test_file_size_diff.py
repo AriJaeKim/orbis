@@ -218,6 +218,16 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             verify(old, new, NOW)
 
+    def test_classic_worker_imports_use_the_production_cap(self):
+        helper = "web/tests/lib/live.js"
+        old = self.tree({helper: "x\n" * 500, "web/tests/first.js": ""})
+        new = self.tree({"web/index.js": 'new Worker("tests/worker.js")',
+                         "web/tests/worker.js": 'importScripts("first.js", "lib/live.js?v=1")'})
+        self.assertEqual(new.caps["web/tests/first.js"], 500)
+        verify(old, new, NOW)
+        with self.assertRaisesRegex(ValueError, "live.js: 501 exceeds 500"):
+            verify(new, self.tree({helper: "x\n" * 501}), NOW)
+
     def run_gate(self, candidate, *mode):
         command = [
             sys.executable, "-I", "-B", "-X", "utf8", "-c",

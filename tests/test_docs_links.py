@@ -27,6 +27,7 @@ class SlugTests(unittest.TestCase):
         self.assertEqual(cdl.slugify("`code` and [link](x.md)"), "code-and-link")
         self.assertEqual(cdl.slugify("A & B -- C"), "a--b----c")
         self.assertEqual(cdl.slugify("snake_case **bold**"), "snake_case-bold")
+        self.assertEqual(cdl.slugify("See [guide](docs/example(v2).md) here"), "see-guide-here")
 
 
 class CheckerTests(unittest.TestCase):
@@ -71,6 +72,24 @@ class CheckerTests(unittest.TestCase):
             "tools/x.py": "pass\n",
         })
         self.assertEqual(r["broken"], [])
+
+    def test_inline_code_cannot_define_an_html_anchor(self):
+        r = self.run_check({
+            "README.md": "[example](docs/A.md#example) [real](docs/A.md#real)\n",
+            "docs/A.md": 'Use `<a id="example"></a>`. <a name="real"></a>\n',
+        })
+        self.assertEqual([b["target"] for b in r["broken"]], ["docs/A.md#example"])
+
+    def test_balanced_parentheses_in_link_destinations(self):
+        r = self.run_check({
+            "README.md": '[a](docs/example(v2).md) [b](docs/example(v2).md#ok "Title") '
+                         '[c](docs/missing(a(b)).md) [d](<docs/file (v2).md>)\n',
+            "docs/example(v2).md": "# Ok\n",
+            "docs/file (v2).md": "# Also ok\n",
+            "docs/missing(a(b": "A truncated destination must not count.\n",
+        })
+        self.assertEqual(r["links"], 4)
+        self.assertEqual([b["target"] for b in r["broken"]], ["docs/missing(a(b)).md"])
 
     def test_json_cli_and_exit_code(self):
         tmp, root = make_repo({"README.md": "[x](gone.md)\n"})

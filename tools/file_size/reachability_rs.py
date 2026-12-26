@@ -23,7 +23,23 @@ BLOCK_EDGE = re.compile(r"/\*|\*/")
 INCLUDE = re.compile(
     RUST_TEXT.pattern + r"|\b(?P<kind>include(?:_str|_bytes)?)\s*!\s*[(\[{]\s*", re.S
 )
-INCLUDE_PATH = re.compile(r'(?:r(?P<hash>#*))?"(?P<path>[^"]+)"(?(hash)(?P=hash))\s*,?\s*[)\]}]')
+PATH_LITERAL = r'(?>r(?P<hash>#*)"(?P<raw>.*?)"(?P=hash)|"(?P<path>(?:[^"\\]|\\.)*)")'
+INCLUDE_PATH = re.compile(PATH_LITERAL + r'\s*,?\s*[)\]}]', re.S)
+MODULE_PATH = re.compile(r'#\s*\[\s*path\s*=\s*' + PATH_LITERAL + r'\s*\]', re.S)
+ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|u\{((?:[0-9a-fA-F]_*){1,6})\}|\n\s*|(.))')
+
+
+def literal_path(match):
+    if match["raw"] is not None:
+        return match["raw"]
+
+    def decode_escape(escape):
+        if escape[1] or escape[2]:
+            return chr(int((escape[1] or escape[2]).replace("_", ""), 16))
+        char = escape[3]
+        return {"n": "\n", "r": "\r", "t": "\t", "0": "\0", None: ""}.get(char, char)
+
+    return ESCAPE.sub(decode_escape, match["path"])
 
 
 def targets(blobs):
@@ -86,10 +102,10 @@ def modules(filename, text, roots):
     folder = dirname(filename)
     local = folder if filename in roots or basename(filename) == "mod.rs" else splitext(filename)[0]
     for attrs, name in ATTRIBUTES.findall(text):
-        explicit = re.search(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]', attrs)
+        explicit = MODULE_PATH.search(attrs)
         test = re.search(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", attrs)
         if explicit:
-            candidates = [path(folder, explicit[1])]
+            candidates = [path(folder, literal_path(explicit))]
         else:
             candidates = [path(local, name + ".rs"), path(local, name, "mod.rs")]
         yield bool(test), candidates
@@ -267,7 +283,7 @@ def scan(g, name, source):
         literal = INCLUDE_PATH.match(text, match.end())
         if literal:
             data = () if kind == "include" else (".json", ".md", ".pub")
-            g.promote(path(folder, literal["path"]), data=data)
+            g.promote(path(folder, literal_path(literal)), data=data)
         else:
             g.dynamic("Rust include")
     for use in re.findall(r"\buse\s+(?:self::|crate::)?([\w:]+)", text):

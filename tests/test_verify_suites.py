@@ -125,6 +125,38 @@ class VerifySuites(unittest.TestCase):
                 self.path.with_name(self.path.name + gate.SIDECAR_SUFFIX).write_text(json.dumps(sidecar))
                 self.assertTrue(gate.check_bound_receipt(self.path, expect_slot="core")["ok"])
 
+    def test_bound_core_rejects_checks_that_contradict_a_pass(self):
+        report = self.invoke()
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        checks = report["checks"]
+        web, python = checks[-1], checks[-2]
+        for label, changed in (
+            ("missing web", [*checks[:-2], dict(python, ran=2)]),
+            ("failed web", [*checks[:-1], dict(web, failed=1, returncode=1)]),
+            ("nonzero exit", [*checks[:-1], dict(web, returncode=1)]),
+            ("boolean exit", [*checks[:-1], dict(web, returncode=False)]),
+            ("failed status", [*checks[:-1], dict(web, status="failed")]),
+            ("unexecuted python", [*checks[:-2], dict(python, executed=False), web]),
+            ("no python tests", [*checks[:-2], dict(python, ran=0), dict(web, ran=2)]),
+            ("guard instead of web", [*checks[:-1], dict(web, name="mutation_spot_check")]),
+            ("duplicate", [*checks, checks[3]]),
+            ("wrong total", [*checks[:-1], dict(web, ran=2)]),
+            ("missing checks", None),
+        ):
+            with self.subTest(label=label):
+                altered = dict(report, checks=changed)
+                if changed is None:
+                    del altered["checks"]
+                data = json.dumps(altered).encode()
+                self.path.write_bytes(data)
+                # Bind the passing verdict to these exact bytes, even when inspection would refuse them.
+                sidecar = gate.build_sidecar(
+                    dict(inspected, receipt_sha256=gate.receipt_digest(data)), repo="owner/orbis", pr=1,
+                    pr_head=OTHER_HEAD, tested_base="c" * 40, tested_merge=HEAD, slot="core", suite="core")
+                self.path.with_name(self.path.name + gate.SIDECAR_SUFFIX).write_text(json.dumps(sidecar))
+                result = gate.check_bound_receipt(self.path, expect_slot="core", require_bound=True)
+                self.assertEqual((result["ok"], result["reason"]), (False, "invalid_receipt_scope"))
+
     def test_individual_suites_and_aliases(self):
         for selection, checks in [
             ("rust", ["rust"]), ("desktop", CORE[1:3]), ("desktop_rust", ["desktop_rust"]),
@@ -233,6 +265,18 @@ class VerifySuites(unittest.TestCase):
             self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
             guard.update(returncode=0, failed=0, ran=0, skipped=1)
             self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
+
+    def test_guardrail_skips_cannot_hide_an_all_skipped_core_check(self):
+        guards = [success("mutation_spot_check", [], self.root),
+                  verify._disabled_check("signed_junit_receipt", [])]
+        with patch.object(verify, "run_guardrail_checks", return_value=(guards, {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        # Move the skip to Python while keeping all aggregate counts identical.
+        report["checks"].pop()
+        report["checks"][CORE.index("python")]["skipped"] = 1
+        self.path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(gate.inspect_gate(receipt_file=self.path)["error"], "invalid_receipt_scope")
 
     def test_empty_web_discovery_fails_core(self):
         (self.root / "tests" / "sample.test.js").unlink()
