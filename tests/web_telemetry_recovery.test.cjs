@@ -74,7 +74,8 @@ async function streamFixture(t) {
     },
     __fwRefreshSidebarWorkers() { published.push(win.__fwAllDelegates[0]?.state); }
   });
-  run(section("  function readHistory(signal,", "  function historyBar(") +
+  run(section("async function fwTimedRequest(", "const HTTP_UNAUTHORIZED =") +
+    section("  function readHistory(signal,", "  function historyBar(") +
     section("  const THREAD_FETCH_TIMEOUT_MS =", "  function fetchThreads(force, reason)") +
     section("  const SUBAGENT_CLOCK_TICK_MS =", "  window.__fwCurrentT3 = currentT3;"));
   await ready.promise;
@@ -480,6 +481,74 @@ for (const change of ["child event", "gap"]) {
   });
 }
 
+for (const failure of ["timeout", "HTTP error", "malformed response"]) {
+  test("a switched thread keeps the first valid transcript when a child event triggers a reread that ends in " + failure, async t => {
+    const { win, requests, cards, message, find } = await historyFixture(t);
+    let expire;
+    const timer = win.setTimeout;
+    win.setTimeout = (fn, ms) => {
+      if (ms === 1234) { expire = fn; return 1234; }
+      return timer(fn, ms);
+    };
+    const loading = win.loadThread("next", null, null, { timeoutMs: 1234 });
+    const child = { ...worker("running"), parent_thread_id: "next", id: "new-child" };
+    win.__fwOnDelegateEvents([{ task_id: child.id }]);
+    await tick();
+    cards[0].resolve(response({ delegate: child }));
+    await tick();
+    requests[0].resolve(response({ thread: { id: "next" }, messages: [message], delegates: [worker("running")] }));
+    await tick();
+    assert.equal(requests.length, 2);
+    if (failure === "timeout") {
+      expire();
+      assert.equal(requests[1].signal.aborted, true);
+    } else requests[1].resolve(failure === "HTTP error" ? response(null, 503) : response({}));
+    await tick();
+    assert.equal(find("article")?.textContent, "Recent");
+    await loading;
+    assert.match(find(".fw-delegates-unavailable").textContent, /unavailable/i);
+    assert.equal(find(".fw-thread-load-error"), null);
+    assert.equal(find(".fw-chat-subagent-card").dataset.subagentId, "new-child");
+    assert.equal(find(".fw-subthreads-count").textContent, "1");
+    requests[1].resolve(response({ thread: { id: "next" }, messages: [{ ...message, content: "Late" }] }));
+    await tick();
+    assert.equal(find("article").textContent, "Recent");
+  });
+}
+
+test("continuous child events during a switch reconcile the one reread without starving history", async t => {
+  const { win, requests, cards, message, find } = await historyFixture(t);
+  const loading = win.loadThread("next");
+  const child = (id, state = "running") => ({ id, state, parent_thread_id: "next" });
+  async function change(id, state) {
+    win.__fwOnDelegateEvents([{ task_id: id }]);
+    await tick();
+    cards.at(-1).resolve(state ? response({ delegate: child(id, state) }) : response(null, 410));
+    await tick();
+  }
+  await change("first", "running");
+  requests[0].resolve(response({ thread: { id: "next" }, messages: [message] }));
+  await tick();
+  await change("finishing", "running");
+  await change("new", "running");
+  await change("finishing", "completed");
+  await change("removed", null);
+  requests[1].resolve(response({ thread: { id: "next" }, messages: [{ ...message, content: "Second" }],
+    delegates: [child("first", "completed"), child("finishing"), child("removed"), child("sibling")],
+    subthread_total: 4, subthread_running: 3 }));
+  await tick();
+  assert.equal(requests.length, 2);
+  await loading;
+  assert.equal(find("article").textContent, "Second");
+  assert.equal(find(".fw-subthreads-count").textContent, "4");
+  assert.equal(find(".fw-subthreads-running").textContent, "2 running");
+  assert.deepEqual([...win.streamEl.querySelectorAll(".fw-chat-subagent-card")].map(c => c.dataset.subagentId).sort(), ["new", "sibling"]);
+  find(".fw-subthreads-toggle").click();
+  assert.ok(find('[data-subagent-id="finishing"]'));
+  assert.ok(find('[data-subagent-id="first"]'));
+  assert.equal(find('[data-subagent-id="removed"]'), null);
+});
+
 test("switching again aborts a superseded history reread and ignores its late response", async t => {
   const { win, gap, requests, message, find } = await historyFixture(t);
   const first = win.loadThread("next");
@@ -517,6 +586,52 @@ test("live upsert of an off-list child keeps the older subthreads button and cur
   assert.deepEqual(cursors, ["page-2"]);
   assert.ok(find('[data-subagent-id="older"]'));
   assert.equal(more.hidden, true);
+});
+
+for (const late of [false, true]) {
+  test("an off-list completion keeps 121 workers and 120 running with " + (late ? "late" : "fresh") + " page counts", async t => {
+    const { win, requests, message, cards, find } = await historyFixture(t);
+    const agents = Array.from({ length: 120 }, (_, i) => ({ ...worker("running"), id: "child-" + i }));
+    const loading = win.loadThread("parent");
+    requests[0].resolve(response({ thread: { id: "parent" }, messages: [message], delegates: agents,
+      subthread_total: 121, subthread_running: 121, subthreads_next_cursor: "older" }));
+    await loading;
+    const counts = () => [find(".fw-subthreads-count").textContent, find(".fw-subthreads-running").textContent];
+    assert.deepEqual(counts(), ["121", "121 running"]);
+    find(".fw-subthreads-toggle").click();
+    const more = find(".fw-subthreads-more");
+    if (late) more.click();
+    win.__fwOnDelegateEvents([{ task_id: "off-list" }]);
+    await tick();
+    const finished = { ...worker("completed"), id: "off-list" };
+    cards[0].resolve(response({ delegate: finished }));
+    await tick();
+    assert.deepEqual(counts(), ["121", "120 running"]);
+    if (!late) more.click();
+    assert.match(requests[1].url, /subthreads_cursor=older/);
+    requests[1].resolve(response({ delegates: [late ? { ...finished, state: "running" } : finished],
+      subthread_total: late ? 122 : 121, subthread_running: late ? 121 : 120 }));
+    await tick();
+    assert.deepEqual(counts(), ["121", "120 running"]);
+    assert.ok(find('[data-subagent-id="off-list"]'));
+    assert.equal(more.hidden, true);
+  });
+}
+
+test("a fresh older page corrects the thread's total and unlisted running count", async t => {
+  const { win, requests, message, find } = await historyFixture(t);
+  const loading = win.loadThread("parent");
+  requests[0].resolve(response({ thread: { id: "parent" }, messages: [message], delegates: [worker("running")],
+    subthread_total: 12, subthread_running: 6, subthreads_next_cursor: "page-2" }));
+  await loading;
+  find(".fw-subthreads-toggle").click();
+  find(".fw-subthreads-more").click();
+  requests[1].resolve(response({ delegates: [{ ...worker("completed"), id: "two" }],
+    subthread_total: 8, subthread_running: 3, subthreads_next_cursor: "page-3" }));
+  await tick();
+  assert.equal(find(".fw-subthreads-count").textContent, "8");
+  assert.equal(find(".fw-subthreads-running").textContent, "3 running");
+  assert.equal(find(".fw-subthreads-more").hidden, false);
 });
 
 test("late pre-gap history can update messages but cannot resurrect a recovered running child", async t => {
@@ -678,10 +793,15 @@ test("the unmodified model catalog participates in the dashboard and inspector s
 
 test("catalog confirmation reaches shared state before unlock even if its status refresh fails", async t => {
   const { win, saves, reads, warm, preset } = await catalog(t);
+  const dashboard = win.document.createElement("div");
+  win.renderOverviewProviders = () => { dashboard.innerHTML = win.__fwRenderColabControlsHtml(); };
+  win.renderOverviewProviders();
+  assert.equal(dashboard.querySelector("[data-colab-always-active]").checked, false);
   const saving = warm.onclick();
   const atUnlock = win.fwColabSettings.pending.then(() => win.__fwColabRuntime.always_active);
   saves[0].resolve(Response.json({ always_active: true }));
   assert.equal(await atUnlock, true);
+  assert.equal(dashboard.querySelector("[data-colab-always-active]").checked, true);
   await tick();
   preset(200).click();
   saves[1].resolve(response({ daily_cu_cap: 200 }));

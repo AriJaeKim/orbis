@@ -5,6 +5,7 @@
         // Start returns "starting" at once; poll /v1/colab/status until running, last_error, or the warm-up limit.
         window.__fwColabWatchEveryMs = window.__fwColabWatchEveryMs || 3000; window.__fwColabWatchMaxMs = window.__fwColabWatchMaxMs || 360000;
         const colabRerender = () => { if (typeof renderOverviewProviders === "function") renderOverviewProviders(); if (typeof renderProviders === "function") renderProviders(); };
+        if (window.fwColabSettings) window.fwColabSettings.redraw = colabRerender;
         const colabToast = (msg) => { if (typeof showToast === "function") showToast(msg); };
         const colabStatusOf = (rt) => (rt && typeof rt.status === "string" ? rt.status.trim().toLowerCase() : "") || "unknown";
         const colabSetRuntime = (next) => { window.__fwColabRuntime = next; colabRerender(); };

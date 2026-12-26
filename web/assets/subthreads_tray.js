@@ -199,10 +199,15 @@
     let failed = false;
     paint(state);
     try {
-      const page = await state.opts.older(state.next);
+      const snapshot = state.opts;
+      const page = await snapshot.older(state.next);
       if (!Array.isArray(page?.agents)) throw new Error("Invalid subthread page");
       state.paged = true;
       state.next = page.next || null;
+      // A live update or new history snapshot replaces opts while the page is in flight.
+      if (state.opts === snapshot && !state.removedWhileLoading.size) {
+        state.opts = { ...snapshot, total: page.total ?? snapshot.total, running: page.running ?? snapshot.running };
+      }
       for (const agent of page.agents) {
         const key = agentId(agent) || Symbol();
         if (!state.agents.has(key) && !state.removedWhileLoading.has(key)) put(state, key, agent, null);
@@ -328,13 +333,14 @@
     const key = agentId(agent);
     const previous = state.agents.get(key);
     const before = state.opts;
-    const total = (Number(before.total) || 0) + (previous ? 0 : 1);
+    // An unseen id can already be counted on a page we haven't loaded.
+    const total = Math.max(Number(before.total) || 0, state.agents.size + (previous ? 0 : 1));
     state.opts = {
       ...before,
       // Live rows supply display rules only. Paging belongs to the history snapshot.
       describe: opts?.describe ?? before.describe,
       open: opts?.open ?? before.open,
-      total: Math.max(total, state.agents.size + (previous ? 0 : 1)),
+      total,
       truncated: opts?.truncated === true || before.truncated === true,
     };
     const sameRules = before.describe === state.opts.describe && before.open === state.opts.open;
@@ -344,6 +350,7 @@
       }
     }
     const next = put(state, key, agent, previous);
+    state.unlisted = Math.min(state.unlisted, total - state.agents.size);
     state.opts.running = state.live.size + state.unlisted;
     const patch = sameRules && previous && bucket(next.info) === bucket(previous.info)
       && before.truncated === state.opts.truncated;

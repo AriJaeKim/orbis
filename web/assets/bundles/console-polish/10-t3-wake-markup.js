@@ -143,7 +143,8 @@
       { total: data.subagents_total, truncated: data.subagents_truncated === true,
         running: data.subthread_running, next: data.subthreads_next_cursor,
         older: data.subthreads_next_cursor && (cursor => t3Request(chat.path + "?limit=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(cursor), null, chat.signal)
-          .then(page => ({ agents: page.subagents, next: page.subthreads_next_cursor }))) });
+          .then(page => ({ agents: page.subagents, next: page.subthreads_next_cursor,
+            total: page.subagents_total, running: page.subthread_running }))) });
     chat.messages = messages;
     reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
     t3HistoryBar(chat, stream);
@@ -279,23 +280,28 @@
       });
       if (nativeDelegateRequests.get(taskId) !== request || activeThreadId !== tid || currentT3()) return false;
       const stream = activeChatStream();
-      if (response.status === 404 || response.status === 410) {
-        stream._fwDelegateEpoch = Symbol();
-        window.fwThreadTranscript.removeSubagentCard(stream, taskId);
-        window.fwSubthreadsTray?.remove?.(stream, tid, taskId);
-        return true;
-      }
-      if (!delegate || delegate.parent_thread_id !== tid ||
-          (delegate.id || delegate.task_id || delegate.delegate_id) !== taskId) return false;
+      const missing = response.status === 404 || response.status === 410;
+      if (!missing && (!delegate || delegate.parent_thread_id !== tid ||
+          (delegate.id || delegate.task_id || delegate.delegate_id) !== taskId)) return false;
       stream._fwDelegateEpoch = Symbol();
-      const follow = stream.scrollTop + stream.clientHeight >= stream.scrollHeight;
-      // Only running subthreads stay inline; finished ones live in the Subthreads tray alone.
-      const card = chatSubagentCard(delegate, false);
-      const added = isInlineSubagent(delegate)
-        ? window.fwThreadTranscript.upsertSubagentCard(stream, card)
-        : (window.fwThreadTranscript.removeSubagentCard(stream, card.dataset.subagentId), false);
-      window.fwSubthreadsTray?.upsert(stream, tid, delegate, subthreadTrayOptions(false));
-      if (added && follow) stream.scrollTop = stream.scrollHeight;
+      const paint = () => {
+        if (missing) {
+          window.fwThreadTranscript.removeSubagentCard(stream, taskId);
+          window.fwSubthreadsTray?.remove?.(stream, tid, taskId);
+          return;
+        }
+        const follow = stream.scrollTop + stream.clientHeight >= stream.scrollHeight;
+        // Only running subthreads stay inline; finished ones live in the Subthreads tray alone.
+        const card = chatSubagentCard(delegate, false);
+        const added = isInlineSubagent(delegate)
+          ? window.fwThreadTranscript.upsertSubagentCard(stream, card)
+          : (window.fwThreadTranscript.removeSubagentCard(stream, card.dataset.subagentId), false);
+        window.fwSubthreadsTray?.upsert(stream, tid, delegate, subthreadTrayOptions(false));
+        if (added && follow) stream.scrollTop = stream.scrollHeight;
+      };
+      // A thread switch may still be waiting for its first tray. Keep only the latest change per child.
+      stream._fwHistoryChanges?.set(taskId, paint);
+      paint();
       return true;
     } finally {
       if (nativeDelegateRequests.get(taskId) === request) nativeDelegateRequests.delete(taskId);

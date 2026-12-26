@@ -296,8 +296,10 @@
         }, timeoutMs);
       }
     }
+    let changes = new Map();
     try {
       const tray = tsDirect?.querySelector?.(":scope > .fw-subthreads-tray");
+      if (tsDirect && tray?.dataset?.threadId !== String(tid)) tsDirect._fwHistoryChanges = changes;
       const fetchInit = ctrl ? { credentials: "same-origin", signal: ctrl.signal } : { credentials: "same-origin" };
       const current = () => activeThreadId === tid && (!ctrl || loadThread._abort === ctrl);
       let data, superseded;
@@ -325,10 +327,24 @@
         if (!current()) return;
         if (timedOut) throw new Error("timeout");
         superseded = delegateEpoch !== tsDirect?._fwDelegateEpoch;
-        if (!superseded || (tray?.dataset?.threadId === String(tid) && tray.parentNode === tsDirect)) break;
-        // A live child alone cannot initialize a new thread's siblings or paging metadata.
-        // Read a fresh full snapshot under this load's deadline.
+        break;
+      }
+      if (superseded && !(tray?.dataset?.threadId === String(tid) && tray.parentNode === tsDirect)) {
+        // Reread at most once. Continuous child events must not starve the transcript.
+        const firstChanges = changes;
+        tsDirect._fwHistoryChanges = changes = new Map();
         cursor = null;
+        const aborted = new Promise(resolve => ctrl?.signal.addEventListener("abort", () => resolve(null), { once: true }));
+        const fresh = fetch(threadHistoryUrl(tid, maxBytes, cursor), fetchInit).then(r => r.ok ? r.json() : null);
+        const latest = await Promise.race([fresh, aborted]).catch(() => null);
+        if (!current()) return;
+        if (!timedOut && !latest?.error && Array.isArray(latest?.messages ?? latest?.thread?.messages)) data = latest;
+        else {
+          // Keep the successful page's messages and only show independently verified children.
+          data = { ...data, delegates_unavailable: true, subthread_total: null, subthread_running: null, subthreads_next_cursor: null };
+          for (const [id, paint] of firstChanges) if (!changes.has(id)) changes.set(id, paint);
+        }
+        superseded = false;
       }
       const thread = data.thread || data;
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
@@ -363,7 +379,9 @@
           next: data.subthreads_next_cursor,
           older: subCursor => fetchChatList(threadsRouteBase() + "/" + encodeURIComponent(tid)
             + "?preview=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(subCursor), null)
-            .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor })) });
+            .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor,
+              total: page.subthread_total, running: page.subthread_running })) });
+      for (const paint of changes.values()) paint();
       const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
       if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
         const olderBar = document.createElement("div");
@@ -461,6 +479,7 @@
         }
       }
     } finally {
+      if (tsDirect?._fwHistoryChanges === changes) delete tsDirect._fwHistoryChanges;
       if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);
       if (ctrl && loadThread._abort === ctrl) loadThread._abort = null;
       if (activeThreadId === tid) reattachWorkingTurn(tsDirect, work, last);

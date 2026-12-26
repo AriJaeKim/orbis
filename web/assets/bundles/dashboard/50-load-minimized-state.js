@@ -452,6 +452,7 @@
           // Publish the confirmed toggle before releasing the lock.
           if (typeof submitted?.always_active === "boolean" && result.data.always_active === submitted.always_active) {
             window.__fwColabRuntime = { ...window.__fwColabRuntime, always_active: submitted.always_active };
+            this.redraw?.();
           }
           this.revision++;
         }
