@@ -395,6 +395,14 @@ use under `triage`, with an `error` if the file could not be used and the defaul
 Orbis always adds a rule that posts and linked pages are untrusted data. These
 instructions do not change what the thread is allowed to do.
 
+An Auto thread can hand a batch of up to 16 posts to a read-only research worker
+when automatic delegation and `always_delegate` are enabled and policy permits it.
+The worker runs on the same computer and receives the same triage rules and
+untrusted-post labels. A saved provider or model pin keeps triage on the thread.
+If the worker cannot start, the posts stay queued for retry. After launch, the
+thread saves a receipt with the run ID before acknowledging the posts. Track the
+investigation in **Workers**.
+
 ### T3 Code sign-in
 
 Orbis uses explicit CLI environment settings and standalone sign-ins first.

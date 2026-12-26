@@ -11,11 +11,13 @@
 
 use crate::{
     auto_policy::AutoPolicyStore,
+    http::PromptDelegation,
     provider_eval::ProviderEvalStore,
     threads::{StoreError, ThreadStore},
     wake_inbox::{PendingAccountThread, WakeInbox},
     web_host_routes::{
-        WebHostConfig, persisted_applied_wake_sequences, respond_api_prompt_with_lock,
+        MAX_QUEUED_WAKE_NOTICES_PER_PROMPT, WebHostConfig, persisted_applied_wake_sequences,
+        respond_api_prompt_with_lock,
     },
 };
 use chrono::{DateTime, Utc};
@@ -31,8 +33,6 @@ use std::{
 
 /// How often the primary daemon loop checks `WakeInbox` for pending account watch wakes.
 pub(crate) const DRAIN_TICK_INTERVAL: Duration = Duration::from_secs(15);
-/// Matches `web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT` for accurate prompt headers.
-const DRAIN_BATCH_SIZE_HINT: usize = 16;
 /// Strictly greater than `DRAIN_TICK_INTERVAL` so a busy head-of-line thread is skipped on
 /// the next tick and idle threads behind it can drain without starvation.
 const BUSY_BACKOFF_SECS: u64 = 30;
@@ -73,9 +73,17 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Keep the daemon's session and admission services alive for the background turn.
+pub(crate) struct DrainDelegation {
+    pub sessions: Arc<crate::runner::SessionService>,
+    pub live: Option<crate::live_routes::LiveServices>,
+    pub telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
+}
+
 /// Runtime snapshot and stores passed to a spawned background drain turn.
 pub(crate) struct DrainContext {
     pub web: WebHostConfig,
+    pub delegation: Option<DrainDelegation>,
     /// Holds the watch config. The thread store may live in another directory.
     pub fw_dir: Option<PathBuf>,
     pub auto_policy: Option<AutoPolicyStore>,
@@ -358,12 +366,12 @@ impl AccountWatchDrainer {
                 }
             }
         }
-        let batch_len = pending.len().min(DRAIN_BATCH_SIZE_HINT);
+        let batch_len = pending.len().min(MAX_QUEUED_WAKE_NOTICES_PER_PROMPT);
         let first_seq = pending[0].sequence;
         let batch_last_seq = pending[batch_len - 1].sequence;
         let rules = super::triage::wake_rules(ctx.fw_dir.as_deref());
         let prompt = format!(
-            "[Account watch wake] Triage {batch_len} queued update(s) from watched accounts (sequences {first_seq}..={batch_last_seq}).\n{rules}"
+            "[Account watch wake] Triage {batch_len} queued post(s) from watched accounts (sequences {first_seq}..={batch_last_seq}).\n{rules}"
         );
         // Omit `provider` and `model` so `admit_thread` strictly inherits the thread's
         // persisted provider/model pin and enforces ML isolation before any write.
@@ -382,15 +390,23 @@ impl AccountWatchDrainer {
         if Self::estopped(store) {
             return DrainOutcome::Blocked(crate::estop::BLOCKED.into());
         }
+        let delegation = ctx.delegation.as_ref().map(|host| PromptDelegation {
+            sessions: &host.sessions,
+            live: host.live.as_ref(),
+            telemetry: host.telemetry.as_deref(),
+            // A watch is not an authenticated request to export work to a peer.
+            balancer: None,
+        });
         let response = respond_api_prompt_with_lock(
-            None,
             body.to_string().as_bytes(),
             &snap,
             Some(&ctx.web),
             ctx.auto_policy.as_ref(),
             ctx.provider_eval.as_ref(),
             ctx.now,
-            Some(prompt_lock),
+            prompt_lock,
+            &pending[..batch_len],
+            delegation,
         );
         let completed_at = now_instant.max(Instant::now());
         if response.status == 200 {
@@ -433,6 +449,7 @@ impl AccountWatchDrainer {
                     409,
                     "thread_archived"
                         | "crash_loop_halted"
+                        | "auto_delegate_requires_confirmation"
                         | "claude_ml_context_excluded"
                         | "ml_provider_excluded"
                 )

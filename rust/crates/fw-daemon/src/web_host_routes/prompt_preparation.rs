@@ -10,6 +10,7 @@ fn record_rag(config: Option<&WebHostConfig>, prompt_id: Option<&str>, (record, 
     }
 }
 
+#[derive(Default)]
 pub(super) struct PromptAugmentation {
     uploads: prompt_inputs::StagedUploads,
     reservation: Option<SteerReservation>,
@@ -21,6 +22,19 @@ pub(super) struct PromptAugmentation {
 }
 
 impl PromptAugmentation {
+    /// Use only the locked snapshot. Leave steers, mail, worker completions and
+    /// later arrivals in the queue, and never add workspace retrieval to a post.
+    pub(super) fn account_watch(prompt: &mut String, batch: &[crate::wake_inbox::InboxEvent]) -> Self {
+        prompt.push_str("\n\n[Queued account posts]:\n");
+        let mut notices = batch_wake_notice::AccountNotices::new(prompt.len(), batch);
+        let mut augmentation = Self::default();
+        for wake in batch {
+            steer_queue::append_wake_notice(prompt, wake, &mut notices);
+            augmentation.applied_wakes.insert(wake.sequence);
+        }
+        augmentation
+    }
+
     /// Run the retrieval that preparation left for after the acknowledgement. An
     /// interrupted turn skips it: dispatch ends that turn without a provider.
     pub(super) fn retrieve_accepted(

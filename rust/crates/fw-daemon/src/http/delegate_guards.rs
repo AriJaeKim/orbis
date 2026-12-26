@@ -277,7 +277,7 @@ pub(super) fn admit_placement(
 }
 
 #[cfg(test)]
-pub(super) fn healthy() -> LiveServices {
+pub(crate) fn healthy() -> LiveServices {
     sample(Some(20.), Some(200.), Some(0))
 }
 #[cfg(test)]

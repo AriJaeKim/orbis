@@ -144,6 +144,7 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
     let t0 = Instant::now();
     assert!(!server.tick_account_watch_drain(&drainer, &exhausted_snap, &svc, None, now()));
     let drain_ctx = DrainContext {
+        delegation: None,
         web: web
             .clone()
             .for_account_watch()

@@ -107,6 +107,7 @@ fn healthy_context(
     executor: Arc<dyn PromptExecutor>,
 ) -> DrainContext {
     DrainContext {
+        delegation: None,
         web: WebHostConfig::new()
             .for_account_watch()
             .with_prompt_executor(executor)
@@ -629,6 +630,9 @@ mod regressions_r2;
 
 #[path = "drain_triage.rs"]
 mod triage;
+
+#[path = "drain_delegation.rs"]
+mod delegation;
 
 #[test]
 fn restart_retry_after_chat_or_clear_records_a_fresh_wake() {

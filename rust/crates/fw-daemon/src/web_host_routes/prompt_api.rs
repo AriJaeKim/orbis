@@ -9,7 +9,8 @@ use super::prompt_provider_selection::task_target;
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 pub(super) struct PromptTurn<'a> {
-    pub(super) account_watch: bool,
+    /// Only the lock-holding drainer may supply a batch, never a prompt request.
+    pub(super) account_watch: Option<&'a [crate::wake_inbox::InboxEvent]>,
     pub(super) interactive_pin: bool,
     pub(super) durable: Option<durable_turn::Running>,
     pub(super) payload_sha256: Option<String>,
@@ -185,10 +186,11 @@ pub(super) fn respond_api_prompt_inner<'a>(
                 return error(status, code);
             }
         }
+        // A drain can claim posts behind other inbox events. Classify the full
+        // batch before clipping notices or selecting a project provider.
         if req.touches_ml != Some(true)
-            && cfg
-                .prompt_wake_inbox
-                .has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
+            && (turn.account_watch.is_some_and(|batch| batch.iter().any(batch_wake_notice::wake_is_ml_tainted))
+                || cfg.prompt_wake_inbox.has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT))
         {
             req.touches_ml = Some(true);
         }
@@ -199,7 +201,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
     context_task.touches_ml = req.touches_ml;
     let is_auto = prompt_thread_admission::auto_field(req.provider.as_deref());
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
-        && recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
+        && recording.is_some() && !is_auto && turn.account_watch.is_none() && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
     let ml_isolation = toggle_state
         .as_ref()
@@ -311,7 +313,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         let native_pin = recording.is_some() && assignment.is_none()
             && req.project.is_none() && req.provider.is_none();
         let interactive_pin = native_pin && config.is_some_and(|cfg| cfg.interactive_browser)
-            && !turn.account_watch;
+            && turn.account_watch.is_none();
         if toggle_unavailable {
             return error(503, "auto_routing_unavailable");
         }

@@ -425,18 +425,19 @@ pub(crate) fn respond_with_delegation(
 /// execution remain atomic under the thread's `.prompt.lock`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn respond_api_prompt_with_lock(
-    query: Option<&str>,
     body: &[u8],
     snap: &Snapshot<'_>,
     config: Option<&WebHostConfig>,
     auto_policy: Option<&AutoPolicyStore>,
     provider_eval: Option<&ProviderEvalStore>,
     now: DateTime<Utc>,
-    prompt_lock: Option<crate::storage::FileLock>,
+    prompt_lock: crate::storage::FileLock,
+    batch: &[crate::wake_inbox::InboxEvent],
+    delegation: Option<crate::http::PromptDelegation<'_>>,
 ) -> Response {
-    let mut turn = PromptTurn { account_watch: true, ..Default::default() };
+    let mut turn = PromptTurn { account_watch: Some(batch), delegation, ..Default::default() };
     let response = respond_api_prompt_inner(
-        query,
+        None,
         body,
         snap,
         config,
@@ -446,7 +447,7 @@ pub(crate) fn respond_api_prompt_with_lock(
         None,
         now,
         None,
-        prompt_lock,
+        Some(prompt_lock),
         &mut turn,
     );
     turn.finish(&response);

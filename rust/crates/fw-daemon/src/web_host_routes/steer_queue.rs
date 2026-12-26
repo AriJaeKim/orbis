@@ -14,6 +14,38 @@ use transaction::{QueueResult, UNAVAILABLE};
 const STEER_CLAIM_LEASE: Duration = Duration::from_secs(300);
 const STEER_IDLE_TTL: Duration = Duration::from_secs(3600);
 
+/// Keep the same redaction, budgets and untrusted labels on inline and delegated turns.
+pub(super) fn append_wake_notice(
+    prompt: &mut String,
+    wake: &crate::wake_inbox::InboxEvent,
+    account_notices: &mut batch_wake_notice::AccountNotices,
+) {
+    // Signal ML content before clipping the payload so fallbacks see the same restriction.
+    prompt.push_str(if batch_wake_notice::wake_is_ml_tainted(wake) {
+        "- ML wake event ("
+    } else {
+        "- Wake event ("
+    });
+    prompt.push_str(&wake.kind);
+    prompt.push_str("): ");
+    match wake.kind.as_str() {
+        crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM => {
+            prompt.push_str(batch_wake_notice::ACCOUNT_WATCH_NOTICE_PREFIX);
+            prompt.push_str(&account_notices.notice(&wake.payload));
+        }
+        crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH => {
+            let summary = format_delegate_batch_wake_notice(&wake.payload)
+                .unwrap_or_else(|| wake.payload.to_string());
+            prompt.push_str(truncate_utf8_bytes(&secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES));
+        }
+        _ => prompt.push_str(truncate_utf8_bytes(
+            &secrets::redact_string(&wake.payload.to_string()),
+            MAX_QUEUED_WAKE_NOTICE_BYTES,
+        )),
+    }
+    prompt.push('\n');
+}
+
 /// One queued mid-turn steer message waiting to be read by the active or next turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSteerItem {
@@ -434,36 +466,8 @@ impl PromptSteerQueue {
                     continue;
                 }
                 let wake = &wakes[run.ordinal as usize];
-                let (notice_body, notice_limit) = match wake.kind.as_str() {
-                    crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH => {
-                        let summary = format_delegate_batch_wake_notice(&wake.payload)
-                            .unwrap_or_else(|| wake.payload.to_string());
-                        (secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES)
-                    }
-                    crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM => {
-                        (account_notices.notice(&wake.payload), usize::MAX)
-                    }
-                    _ => (
-                        secrets::redact_string(&wake.payload.to_string()),
-                        MAX_QUEUED_WAKE_NOTICE_BYTES,
-                    ),
-                };
-                // The outbound policy also inspects this prefix on every fallback.
-                // Put the signal before the truncated payload for opaque ML messages
-                // and ML-tainted account watch items classified prior to truncation.
-                if super::batch_wake_notice::wake_is_ml_tainted(wake) {
-                    prompt.push_str("- ML wake event (");
-                } else {
-                    prompt.push_str("- Wake event (");
-                }
-                prompt.push_str(&wake.kind);
-                prompt.push_str("): ");
-                if wake.kind == crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM {
-                    applied_account_watch = true;
-                    prompt.push_str(super::batch_wake_notice::ACCOUNT_WATCH_NOTICE_PREFIX);
-                }
-                prompt.push_str(truncate_utf8_bytes(&notice_body, notice_limit));
-                prompt.push('\n');
+                applied_account_watch |= wake.kind == crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM;
+                append_wake_notice(prompt, wake, &mut account_notices);
                 applied_wakes.insert(wake.sequence);
             }
         }

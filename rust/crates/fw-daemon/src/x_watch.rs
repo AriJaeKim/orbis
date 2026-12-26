@@ -14,7 +14,7 @@ mod outbox;
 mod triage;
 #[cfg(test)]
 pub(crate) use drain::DrainOutcome;
-pub(crate) use drain::{AccountWatchDrainer, DrainContext};
+pub(crate) use drain::{AccountWatchDrainer, DrainContext, DrainDelegation};
 use outbox::{Delivery, PendingWakes};
 #[cfg(test)]
 mod tests;

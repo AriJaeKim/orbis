@@ -100,7 +100,7 @@ pub(super) fn record_prompt<'a>(
                 .expect("recording requires an active thread prompt");
             let mut restore_reservation = None;
             let (message, cleared) =
-                active.record_run(turn.account_watch, raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
+                active.record_run(turn.account_watch.is_some(), raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
                     };
@@ -131,7 +131,7 @@ pub(super) fn record_prompt<'a>(
                         Err(response) => return Err(response),
                     };
                     // A changed batch or restart continuation needs its own message and run ID.
-                    let retry = if turn.account_watch && !matches!(pending, Some(crate::harness_api::Pending::Clear(_))) {
+                    let retry = if turn.account_watch.is_some() && !matches!(pending, Some(crate::harness_api::Pending::Clear(_))) {
                         wake_retry(&thread, raw_prompt)
                     } else {
                         None

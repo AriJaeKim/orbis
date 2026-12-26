@@ -5,7 +5,7 @@ impl LoopbackServer {
         &self,
         drainer: &Arc<crate::x_watch::AccountWatchDrainer>,
         snap: &Snapshot<'_>,
-        sessions: &SessionService,
+        sessions: &Arc<SessionService>,
         fw_dir: Option<&std::path::Path>,
         now: DateTime<Utc>,
     ) -> bool {
@@ -41,6 +41,11 @@ impl LoopbackServer {
             .with_prompt_wake_inbox(Arc::clone(&inbox));
         let ctx = crate::x_watch::DrainContext {
             web: config,
+            delegation: Some(crate::x_watch::DrainDelegation {
+                sessions: Arc::clone(sessions),
+                live: self.live_services.clone(),
+                telemetry: self.resource_telemetry.clone(),
+            }),
             fw_dir: fw_dir.map(std::path::Path::to_path_buf),
             auto_policy: self.auto_policy.clone(),
             provider_eval: self.provider_eval.clone(),
