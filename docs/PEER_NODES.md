@@ -172,9 +172,18 @@ Shutdown drains the owner and allows up to 1.5 seconds for handoff to the
 highest-ranked healthy peer. To yield before sleep, send `{"action":"yield_lease"}`
 to `POST /v1/peers` with local operator authorization. `notified` reports whether
 the target acknowledged the drain. An abrupt sleep uses the offline path.
-After 45 seconds without renewal,
-the first eligible standby by node ID can take over with all other surviving
-members. If the handoff was lost, the returning owner can adopt a takeover at
+
+Without renewal, the owner stops launching work 26 seconds after it starts
+asking for votes. The first eligible standby by node ID waits at least 32 seconds
+from receipt of the last lease (45 seconds for legacy leases) before it can take
+over with the other surviving members. Each computer uses its own boot clock,
+which counts time asleep and ignores wall-clock changes.
+
+If the lease names an optional witness (R2 or GitHub), renewing or taking over
+with a member missing also requires that witness's vote. This can delay takeover.
+When all members can reach each other, they do not contact the witness.
+
+If the handoff was lost, the returning owner can adopt a takeover at
 the same epoch as its own drain when membership matches and all reservations
 are preserved. A second outage before resynchronization can pause work.
 
@@ -218,7 +227,7 @@ The MCP tools are `backlog_claim`, `backlog_claim_next`, `backlog_heartbeat`,
 - If Main is offline, claims return HTTP 503 and no local lease is created. The same applies when
   computers are linked and no Main is set (`main_not_configured`).
 - An emergency stop on a computer also blocks new claims that it would forward to Main.
-- Automatic refill starts tasks only on Main, or on a computer that does not follow another Main.
+- Main coordinates automatic refill. A computer that follows Main never starts its own refill.
   While computers are linked and no Main is set, claims are refused but refill still runs on each
   computer, from that computer's own ledger. Set Main on every computer to stop refill on the others.
 
