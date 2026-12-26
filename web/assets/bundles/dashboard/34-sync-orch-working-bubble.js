@@ -31,7 +31,7 @@
       if (!active) {
         // Another thread's turn ending must not close the trace the shared store still follows.
         const ownedStore = !finished || fwStoreOwner === turn;
-        if (finished && fwStoreOwner === turn) fwStoreOwner = null;
+        if (finished && fwStoreOwner === turn) fwSetStoreOwner(null);
         if (ownedStore || fwWorkingTurns.size === 0) {
           try {
             window.dispatchEvent(new CustomEvent("fw:orch-working-state", {
@@ -50,6 +50,7 @@
         return;
       }
       if (turn.wrap) return;
+      fwSetStoreOwner(turn);
       if (key === fwViewedTurnKey()) {
         fwResolvedRoute = null;
         if (typeof showRouteDecision === "function") showRouteDecision("");
