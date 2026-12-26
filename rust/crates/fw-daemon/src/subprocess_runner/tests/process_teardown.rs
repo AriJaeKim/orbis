@@ -158,3 +158,40 @@ fn cancel_lets_a_child_shut_down_and_kills_one_that_refuses() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn a_permanent_commit_runs_after_preflight_and_its_refusal_starts_nothing() {
+    let runner = SubprocessAgentRunner::with_config(
+        SubprocessRunnerConfig::default()
+            .with_timeout_ms(30_000)
+            .allow_program(helper_exe())
+            .allow_program("fw-no-such-program"),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let request = sample_request("run-commit-1", "x");
+    let plan = helper_plan("hang", "x");
+    let mut commits = 0;
+    let mut start = |plan: &CommandPlan, refuse: bool| {
+        let permit = runner.reserve_capacity().unwrap();
+        let started = runner.start_committed(&request, plan, sink.clone(), permit, &mut || {
+            commits += 1;
+            if refuse { Err(RunnerError::ExecutionFailed("refused".into())) } else { Ok(()) }
+        });
+        (started.map(drop), commits)
+    };
+    let missing = CommandPlan { program: "fw-no-such-program".into(), ..plan.clone() };
+    let (started, commits) = start(&missing, false);
+    assert!(started.is_err());
+    assert_eq!(commits, 0, "a missing program is found before the commit");
+
+    let (started, commits) = start(&plan, true);
+    assert!(matches!(started, Err(RunnerError::ExecutionFailed(ref m)) if m == "refused"), "{started:?}");
+    assert_eq!(commits, 1);
+    assert_eq!(runner.retained_count(), 0, "nothing was started");
+    assert_eq!(runner.active_delegate_count(), Some(0), "the slot is free again");
+
+    let (started, commits) = start(&plan, false);
+    started.unwrap();
+    assert_eq!(commits, 2);
+    runner.cancel(&request.run_id).unwrap();
+}

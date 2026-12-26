@@ -18,17 +18,12 @@ fn private_read(dir: &Path, file: &str) -> io::Result<Vec<u8>> {
     read(dir, file)
 }
 
-/// Callers hold the store lock. A key file from an older build is replaced by a wrapped one. If
-/// that fails the old file stays, the links keep working and the next call tries again.
+/// Callers hold the store lock. A key file from an older build is read but never rewritten:
+/// 0.6.0 cannot read a wrapped key, so a rollback or a daemon sharing this state would lose
+/// its links. Only a new key is wrapped.
 fn key(root: &Path, dir: &Path) -> io::Result<Zeroizing<Key>> {
     let stored = Zeroizing::new(private_read(dir, LINKS_KEY)?);
-    let key = unwrap_key(root, LINKS_CONTEXT, &stored)?;
-    if !SecretKeyVault::is_wrapped(&stored)
-        && let Err(error) = write_key(root, dir, &key)
-    {
-        eprintln!("peer link key was not re-encrypted: {error}");
-    }
-    Ok(key)
+    unwrap_key(root, LINKS_CONTEXT, &stored)
 }
 
 fn write_key(root: &Path, dir: &Path, key: &Key) -> io::Result<()> {
@@ -69,35 +64,22 @@ mod tests {
     use crate::storage::tests::TempDir;
 
     #[test]
-    fn link_key_from_an_older_build_is_wrapped_on_load_and_save() {
+    fn link_key_from_an_older_build_is_never_rewritten() {
         let temp = TempDir::new("peer-link-key");
         let root = temp.path();
         let path = root.join("peer-links").join(LINKS_KEY);
         save(root, b"one").unwrap();
         let wrapped = fs::read(&path).unwrap();
+        assert!(SecretKeyVault::is_wrapped(&wrapped), "a new key is wrapped");
         let plain = unwrap_key(root, LINKS_CONTEXT, &wrapped).unwrap();
         let old = SecretKeyVault::old_format(&*plain);
         assert!(!SecretKeyVault::is_wrapped(&old));
-        let migrated = || {
-            let stored = fs::read(&path).unwrap();
-            assert!(SecretKeyVault::is_wrapped(&stored));
-            assert_eq!(*unwrap_key(root, LINKS_CONTEXT, &stored).unwrap(), *plain);
-            stored
-        };
 
         storage::atomic_private(&path, &old).unwrap();
         assert_eq!(load(root).unwrap().unwrap(), b"one");
-        let stored = migrated();
-        assert_eq!(load(root).unwrap().unwrap(), b"one");
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            stored,
-            "a wrapped key is not written again"
-        );
-
-        storage::atomic_private(&path, &old).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), old, "load keeps the old format");
         save(root, b"two").unwrap();
-        migrated();
+        assert_eq!(fs::read(&path).unwrap(), old, "save keeps the old format");
         assert_eq!(load(root).unwrap().unwrap(), b"two");
     }
 }

@@ -520,12 +520,12 @@ mod config_tests {
         let server = server(&dir);
         server.tls_policy().unwrap();
         let store = ToggleStore::new(dir.path());
-        let patch = serde_json::from_value(json!({"auto_clear": true})).unwrap();
+        let patch = serde_json::from_value(json!({"auto_clear": false})).unwrap();
         store.apply_patch(&patch, 1).unwrap();
         for _ in 0..3 {
-            assert!(store.load().unwrap().auto_clear);
+            assert!(!store.load().unwrap().auto_clear);
             server.report_handler_panic();
         }
-        assert!(!store.load().unwrap().auto_clear);
+        assert!(store.load().unwrap().auto_clear);
     }
 }

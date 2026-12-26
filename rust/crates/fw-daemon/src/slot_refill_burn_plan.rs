@@ -245,7 +245,12 @@ pub(super) fn stop_overloaded(dir: &Path, sessions: Option<&SessionService>, ram
         && let Some((_, builds)) = workers(dir, svc)
     {
         for id in builds {
-            let _ = svc.cancel_delegate(&id, Some("host RAM stop".into()), Utc::now());
+            // The next tick finds a run that is still active and tries again.
+            if let Err(error) = svc.cancel_delegate(&id, Some("host RAM stop".into()), Utc::now())
+                && !svc.get_delegate(&id).is_ok_and(|run| run.state.is_terminal())
+            {
+                eprintln!("host RAM stop did not cancel {id}: {error}");
+            }
         }
     }
 }
@@ -270,6 +275,8 @@ pub(super) fn auto(
 #[derive(Default)]
 pub(super) struct Batch {
     pub plans: Plans,
+    // A refused peer cannot spend the provider's sole admission or hide later local tasks.
+    pub local_alternatives: Plans,
     pub controlled: std::collections::BTreeSet<String>,
     pub heavy: usize,
 }
@@ -471,6 +478,18 @@ pub(super) fn prepare(
                 hosts: &hosts,
                 worker_hours,
             };
+            if controlled && hosts.len() > 1
+                && let Some(index) = tasks.iter().position(|t| *t == Task::PortableLight)
+                && index + 1 < tasks.len()
+            {
+                // Use the same sample without teaching the controller a second time.
+                let local_plan = history.clone().plan(now, r, Demand {
+                    hosts: std::slice::from_ref(&local),
+                    tasks: &tasks[index + 1..],
+                    ..inputs
+                });
+                batch.local_alternatives.insert(key.into(), local_plan);
+            }
             let mut p = history.plan(now, r, inputs);
             if controller.spent.get(key) == Some(&r.observed_at) && p.new_admissions > 0 {
                 p = BurnPlan::hold("awaiting_fresh_usage");

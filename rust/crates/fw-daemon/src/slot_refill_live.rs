@@ -173,23 +173,23 @@ fn backlog(
         .query_map(rusqlite::params![cursor.0, cursor.1, limit as i64, closed], |row| {
             let id: String = row.get(0)?;
             let repo: String = row.get(4)?;
+            let title: String = row.get(5)?;
+            let light = burn::light_task(&title).is_some();
+            let portable = light && burn::portable(&title);
             let project = match &budget {
-                Some(budget) => match budget.admits(&repo, &id) {
+                Some(budget) => match budget.admits(&repo, &id, portable) {
                     Some(project) => Some(project),
                     None => return Ok(None),
                 },
                 None => None,
             };
-            let title: String = row.get(5)?;
             let notes: String = row.get(6)?;
             let mut branch: Option<String> = row.get(7)?;
             let head: Option<String> = row.get(10)?;
             let pr: bool = row.get(11)?;
             let mut path = row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty());
-            let light = burn::light_task(&title).is_some();
             // A worker that can edit needs the same proof as an imported item.
             let verify = row.get(12)? || (automatic && !burn::read_only(&title));
-            let portable = light && burn::portable(&title);
             let provision = path.is_none();
             if !portable && provision && automatic && let Some(plan) = repos.plan(&repo, &id, branch.as_deref().filter(|s| !s.is_empty()), head.as_deref(), pr) {
                 branch = Some(plan.branch);
@@ -283,7 +283,7 @@ fn backlog(
         routes.record_kept_candidate(&provider);
         candidate.provider = provider;
         if let (Some(budget), Some(project)) = (&budget, project) {
-            budget.offer(&project);
+            budget.offer(project, &candidate.task_id, candidate.remote_eligible);
         }
         input.candidates.push(candidate);
     }
@@ -301,6 +301,7 @@ fn backlog(
     if routes.rows_left == 0 && input.candidates.is_empty() && !skipped_for_capacity {
         routes.cursor = last_position;
     }
+    routes.budget = budget;
     Some(())
 }
 
@@ -524,7 +525,12 @@ pub(crate) fn tick(
     let hosts = peer::hosts(runtime.failover.as_deref(), &t, &mut candidates, &runtime.store, &routes);
     let mut batch = burn::prepare(dir, &mut runtime.controller, &t, &config, &policy, status,
         &runtime.providers, &snapshot, &candidates, sessions, active, &hosts, &runtime.peers);
-    let candidates: Vec<_> = candidates.into_iter().filter(|c| batch.permits(c)).collect();
+    let all_candidates = candidates;
+    let mut budget = routes.budget.take();
+    let mut candidates: Vec<_> = all_candidates.iter().filter(|c| batch.permits(c)).cloned().collect();
+    if let Some(pool) = &budget {
+        pool.limit(&mut candidates);
+    }
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
@@ -550,10 +556,14 @@ pub(crate) fn tick(
                 checks.repos = runtime.repos.clone();
                 let mut held = HeldCursor::default();
                 let mut stopped_early = false;
-                for candidate in &candidates {
+                for candidate in &all_candidates {
                     if checks.exhausted() || launched >= planned {
                         break;
                     }
+                    let allowance = if let Some(pool) = &mut budget {
+                        let Some(slots) = pool.remaining(&candidate.task_id) else { continue };
+                        Some(slots)
+                    } else { None };
                     let candidate_cap = candidate_capacity(&t, &policy, &snapshot, &candidate.provider);
                     if current.is_some_and(|n| n >= candidate_cap) {
                         continue;
@@ -657,6 +667,11 @@ pub(crate) fn tick(
                             },
                         )
                         .unwrap_or("ledger_error");
+                    if candidate.remote_eligible && outcome != "launched"
+                        && let Some(local) = batch.local_alternatives.remove(&candidate.provider)
+                    {
+                        batch.plans.insert(candidate.provider.clone(), local);
+                    }
                     if approval_held {
                         held.record(&route.position);
                     }
@@ -664,12 +679,13 @@ pub(crate) fn tick(
                         routes.resting.rest_task(&candidate.task_id);
                     }
                     if outcome == "launched" {
+                        if let Some(slots) = allowance { *slots -= 1; }
                         batch.consume(candidate, &mut runtime.controller);
                         launched += 1;
                         current = current.map(|n| n.saturating_add(1));
                     } else if outcome == "stream_limit" && current.is_some_and(|n| n < cap) {
                         continue;
-                    } else if !matches!(outcome, "conflict" | "provider_held" | "provision_failed" | crate::managed::MODE_DENIED) {
+                    } else if !matches!(outcome, "conflict" | "peer_refill_unavailable" | "provider_held" | "provision_failed" | crate::managed::MODE_DENIED) {
                         stopped_early = true;
                         break;
                     }
@@ -681,7 +697,7 @@ pub(crate) fn tick(
                         launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
                     )
                 };
-                if launched > 0 && matches!(outcome, "conflict" | "stream_limit" | "provider_held" | "project_budget" | crate::managed::MODE_DENIED) {
+                if launched > 0 && matches!(outcome, "conflict" | "peer_refill_unavailable" | "stream_limit" | "provider_held" | "project_budget" | crate::managed::MODE_DENIED) {
                     "launched"
                 } else {
                     outcome
@@ -707,7 +723,11 @@ pub(crate) fn tick(
             clear(dir)?;
             return Ok(Outcome::Cleared);
         };
-        updated
+        let (snapshot, mut candidates) = updated;
+        if let Some(pool) = &routes.budget {
+            pool.limit(&mut candidates);
+        }
+        (snapshot, candidates)
     } else {
         (snapshot, candidates)
     };

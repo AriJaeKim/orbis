@@ -39,7 +39,7 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs`, `main.rs` |
 | fw-contract | `lib fw_contract` | 32 | `lib.rs` |
 | fw-core | `lib fw_core` | 128 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1354 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1355 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
 | fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 73 | `lib.rs`, `main.rs` |
@@ -569,7 +569,7 @@ Dynamic ES module imports: `assets/token_efficiency.js`.
 | Turn Events |
 | Context Lifecycle & Clear/Restore |
 | Thread Mailbox |
-| Default Text-Gen / Local Model |
+| Saved Model Preference |
 | Universal Providers (+ Add Any Provider) |
 | Overview Compute & Provider Cards |
 | Orbis Display & Nodes |
@@ -669,7 +669,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (108 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (110 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -723,6 +723,7 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (108
 | `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
 | `blind-review-receipts.json` | state_dir | CanonicalJson | `review_process_routes::receipts` |
 | `toggles.json` | state_dir | CanonicalJson | `toggles::store` |
+| `toggles.json.lock` | state_dir | LockOrLog | `toggles::store::write_guard` |
 | `schedule-submit.lock` | state_dir | LockOrLog | `schedules::store` |
 | `schedules.json` | state_dir | CanonicalJson | `schedules::store` |
 | `schedule-state.sqlite3` | state_dir | CanonicalSqlite | `schedules::state_db` |
@@ -771,6 +772,7 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (108
 | `<fw>/SHARED_AGENT_RULES.md` | external | ExternalText | `agent_rules` |
 | `<fw>/agent-rules.lock` | external | LockOrLog | `agent_rules` |
 | `<fw>/x-watch-config.json` | external | ExternalJson | `x_watch` |
+| `<fw>/x-watch-quarantine.json` | external | ExternalJson | `x_watch` |
 | `<fw>/x-watch-config.json.lock` | external | LockOrLog | `x_watch` |
 | `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `analytics.sqlite3` | state_dir | CanonicalSqlite | `analytics_sqlite` |

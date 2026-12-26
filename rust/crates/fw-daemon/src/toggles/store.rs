@@ -32,10 +32,8 @@ pub struct ToggleStore {
     pub(super) policy_path: PathBuf,
 }
 
-// Assume one daemon process per state directory. This mutex is process-local.
-// Independently constructed route and worker stores must serialize read-modify-write.
-// Atomic replacement already gives readers a complete old or new snapshot.
-pub(super) static WRITE_LOCK: Mutex<()> = Mutex::new(());
+mod write_guard;
+pub(super) use write_guard::{WRITE_LOCK, WriteGuard};
 
 // Legacy provider fields are a projection only. In particular, an old
 // providers.colab.always_active value cannot turn keep-warm back on.
@@ -152,9 +150,7 @@ impl ToggleStore {
         mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
     ) -> Result<ToggleState, ToggleError> {
         patch.validate()?;
-        let _guard = WRITE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.write_guard()?;
         let policy = self.policy()?;
         let mut next = self.load_with_policy(policy.as_ref())?;
         if let Some(settings) = &patch.maximize_usage {
@@ -443,12 +439,13 @@ impl ToggleStore {
         {
             return Err(ToggleError::TooManyProviders);
         }
-        self.commit(next, policy.as_ref(), now_ms, mirror)
+        self.commit(&guard, next, policy.as_ref(), now_ms, mirror)
     }
 
-    /// Finish a change begun under [`WRITE_LOCK`].
+    /// Finish a change that was read under `guard`.
     pub(super) fn commit(
         &self,
+        _guard: &WriteGuard,
         mut next: ToggleState,
         policy: Option<&fw_core::managed_policy::ManagedPolicy>,
         now_ms: i64,
@@ -469,7 +466,7 @@ impl ToggleStore {
             return Err(ToggleError::StoreUnavailable);
         }
         mirror(&next)?;
-        // Another process may have saved since the read. Never replace its newer revision.
+        // An older version writes without the sidecar lock. Never replace its newer revision.
         let unchanged = || match self.load_with_policy(policy) {
             Ok(disk) if disk.persisted_revision == base => Ok(()),
             _ => Err(std::io::Error::other("toggle store changed")),

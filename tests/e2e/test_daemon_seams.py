@@ -21,7 +21,7 @@ STORES = {
     "prompt-turns.sqlite3", "prompt-turns.sqlite3-wal", "prompt-turns.sqlite3-shm", "prompt-turns.sqlite3-journal",
     "approval_inbox.json", "balance_input.json", "daemon.lock", "daemon.log", "local-api.json",
     "schedules.json", "schedule-submit.lock", "schedules.json.lock", "schedules.worker.lock",
-    "status.json", "team_collab.json", "toggles.json",
+    "status.json", "team_collab.json", "toggles.json", "toggles.json.lock",
     "rag-engine.json", "loops-config.json", "custom-hooks.json", "hooks_toggles.json",
     "sessions/permission-ceilings/main-console.json",
     "sessions/threads/.threads.lock",

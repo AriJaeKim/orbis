@@ -1,6 +1,7 @@
 //! Portable callers await a terminal linked result. Never register a remote
 //! worker as a child of the local runner or retry a delivery timeout.
 use super::*;
+use crate::slot_refill_publisher::live::peer::{Gate, Phase};
 use crate::{
     runner::CompletionEvent, toggles::FleetCapability, workload_balancer::WorkloadBalancer,
 };
@@ -64,6 +65,7 @@ pub(super) fn place(
         balancer,
         store,
         capability == FleetCapability::Schedules,
+        &mut || Ok(()),
         |input, route| peer_dispatch::local(input, svc, snap, store, policy, fallback, route),
     );
     if !(200..300).contains(&response.status) {
@@ -127,21 +129,36 @@ pub(crate) fn start_refill(
     telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     prs: Option<std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
     target: &str,
+    reserve: Gate<'_>,
 ) -> Result<(), Response> {
+    // Reject a non-exportable task even if a temporary placement hold (such as
+    // missing PR telemetry) would otherwise hide the refusal. The final packet
+    // still goes through the full export filter before delivery.
+    if body["prompt"].as_str().is_some_and(|p| !peer_export::portable(p)) {
+        return Err(error(409, "peer_export_denied"));
+    }
     let store = ToggleStore::new(policy.state_dir());
     let mut live = crate::live_routes::LiveServices::default()
         .with_daemon_dir(policy.state_dir())
         .with_hardware_prober(std::sync::Arc::new(crate::live_routes::LocalHardwareProber));
     live.pr_snapshot = prs;
-    let job = refill_job(body, svc, snap, policy, balancer, telemetry, target, &live)?;
-    if !balancer.can_dispatch() || svc.check_estop().is_err() {
-        return Err(error(503, "peer_unavailable"));
-    }
+    let mut job = refill_job(body, svc, snap, policy, balancer, telemetry, target, &live)?;
+    job.pending.refill = true;
     crate::backlog::begin_refill_launch(policy.state_dir(), &job.id)
         .map_err(|_| error(503, "claim_lost"))?;
-    let response = job.dispatch(balancer, &store, false, |_, _| {
-        Err(error(503, "peer_unavailable"))
-    });
+    dispatch_refill(reserve, |check| {
+        job.dispatch(balancer, &store, false, check, |_, _| Err(error(503, "peer_unavailable")))
+    })
+}
+
+/// The native listener gives us only 500 ms for headers after the TLS handshake.
+/// Finish the vote first. Keep only the authority and ESTOP checks at the write.
+pub(crate) fn dispatch_refill(
+    gate: Gate<'_>,
+    send: impl FnOnce(&mut dyn FnMut() -> Result<(), Response>) -> Response,
+) -> Result<(), Response> {
+    gate(Phase::Reserve).map_err(map_service_error)?;
+    let response = send(&mut || gate(Phase::BeforeWrite).map_err(map_service_error));
     if (200..300).contains(&response.status) {
         Ok(())
     } else {

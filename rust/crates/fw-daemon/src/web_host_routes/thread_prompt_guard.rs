@@ -199,7 +199,7 @@ fn thread_prompt_guard_slot_refill_counts_prompts_without_locking_the_map() {
                 assert!(store.try_lock().is_err());
                 sampled.send(web.active_prompt_count()).unwrap();
                 Ok(())
-            }, now)
+            }, &mut || Ok(()), now)
         });
         // Bound the wait: on regression, unwinding releases the map before joining.
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(1));

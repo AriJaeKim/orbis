@@ -1,5 +1,30 @@
 use super::*;
 
+impl WorkloadBalancer {
+    pub(crate) fn with_locked_peer_cache(&self, run: impl FnOnce() -> bool) -> bool {
+        let _cache = self.peers.lock().unwrap();
+        run()
+    }
+
+    pub(crate) fn recent_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<(Instant, String)>> {
+        self.recent.lock().unwrap()
+    }
+
+    pub(crate) fn simulated_completion(&self, id: &str, parent: &str) {
+        self.simulated_link();
+        let mut cache = self.peers.lock().unwrap();
+        let node = "linked.example.org";
+        let owner = cache.links[node].session.as_ref().unwrap().raw_token();
+        let remote = linked::remote_parent(owner, id, parent);
+        let report = cache.reports.get_mut(node).unwrap();
+        report.results = false;
+        let agent = &mut report.agents[0];
+        agent.id = id.into();
+        agent.parent_thread_id = remote;
+        agent.state = crate::threads::DelegateState::Completed;
+    }
+}
+
 fn node(id: &str) -> NodeCapacitySample {
     NodeCapacitySample {
         node_id: id.into(),

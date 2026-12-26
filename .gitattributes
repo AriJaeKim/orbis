@@ -8,6 +8,11 @@ tests/fixtures/review_packet_eval/receipts/* -text whitespace=cr-at-eol
 # The legacy store inventory is checked in with CRLF.
 rust/store-policy/legacy.json -text whitespace=cr-at-eol
 
+# Dashboard sources are stored with CRLF. Still check trailing spaces and blank lines.
+web/assets/bundles/dashboard.js whitespace=cr-at-eol
+web/assets/bundles/dashboard/*.js whitespace=cr-at-eol
+web/index.html whitespace=cr-at-eol
+
 # Generated monolithic reference views compiled from source and docs/catalog/ shards.
 docs/ARCHITECTURE_MAP.md linguist-generated=true
 docs/FEATURE_CATALOG.md linguist-generated=true

@@ -215,7 +215,7 @@ fn http_loopback_server_roundtrip_head_post_patch_and_corrupt_503() {
     assert!(get_head.starts_with("HTTP/1.1 200 OK"));
     let v: Value = serde_json::from_str(&get_body).unwrap();
     assert_eq!(v["schema_version"], 1);
-    assert_eq!(v["toggles"]["auto_clear"], false);
+    assert_eq!(v["toggles"]["auto_clear"], true);
     assert_eq!(v["toggles"]["providers"], json!({}));
 
     let (head_head, head_body) = exchange(&server, req_bytes("HEAD", TOGGLES_PATH, &hdr, b""));

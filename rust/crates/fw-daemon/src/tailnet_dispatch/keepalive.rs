@@ -192,8 +192,9 @@ pub(super) fn dial_tls(
     host: &str,
     addr: SocketAddr,
     timeout: Duration,
-    until: Instant,
+    before_send: impl FnOnce() -> Option<()>,
 ) -> Result<PeerTlsStream, Failure> {
+    let until = Instant::now() + timeout;
     let name =
         rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| Failure::Refused)?;
     let conn = rustls::ClientConnection::new(config, name).map_err(|_| Failure::Refused)?;
@@ -202,6 +203,10 @@ pub(super) fn dial_tls(
     while stream.conn.is_handshaking() {
         stream.conn.complete_io(&mut stream.sock)?;
     }
+    // Replication and durable binding precede the dial. Run the final write
+    // guard on the connected socket, then give HTTP a fresh deadline.
+    before_send().ok_or(Failure::Refused)?;
+    stream.sock.until = Instant::now() + timeout;
     Ok(stream)
 }
 
@@ -381,6 +386,52 @@ mod tests {
     }
 
     #[test]
+    fn slot_refill_votes_before_dialing_the_native_tls_header_reader() {
+        use crate::failover_leases::tests::{after_vote, pair};
+        use crate::slot_refill_publisher::live::peer::Phase;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let listener = crate::tls::Listener::bind(
+            0, vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        ).unwrap();
+        let addr = listener.socket.local_addr().unwrap();
+        let dir = crate::storage::tests::temp_root("slow-refill-vote");
+        let mut server = crate::http::LoopbackServer::bind(0, None).unwrap()
+            .with_toggle_store(crate::toggles::ToggleStore::new(dir));
+        server.tls = Some(listener);
+        let server = Arc::new(server);
+        let empty = serde_json::json!({});
+        let snap = fw_http_proto::Snapshot { status: &empty, providers: &empty };
+        let _dispatch = server.start_dispatch(&snap, None, None, None).unwrap();
+        let client = Arc::new(crate::tls::Mode::default().client(roots).unwrap());
+        let (a, _b) = pair();
+        after_vote(&a, || {
+            std::thread::sleep(Duration::from_millis(750));
+            true
+        });
+        let mut gate = |phase| {
+            match phase {
+                Phase::Reserve => { a.reserve_launch("backlog", "review", 0).unwrap(); }
+                Phase::BeforeWrite => assert!(a.holds_reservation("backlog", "review", 0)),
+            }
+            Ok(())
+        };
+        let sent = crate::http::portable::dispatch_refill(&mut gate, |check| {
+            assert!(a.holds_reservation("backlog", "review", 0));
+            let mut stream = dial_tls(client, "localhost", addr, Duration::from_secs(3),
+                || check().ok()).unwrap();
+            stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+            let reply = read_http_response(&mut stream, false).unwrap();
+            assert_eq!(reply.status, 200);
+            crate::http::json_response(reply.status, &empty)
+        });
+        assert!(sent.is_ok());
+    }
+
+    #[test]
     fn bounded_keepalive_pool_reuses_single_tls_connection_and_evicts_on_close() {
         let id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = id.cert.der().clone();
@@ -433,10 +484,12 @@ mod tests {
         };
         let req = b"GET /v1/peers?scope=local HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
 
-        // First RPC dials and parks the TLS stream in the pool.
-        let until = Instant::now() + Duration::from_secs(5);
-        let mut s1 = dial_tls(Arc::clone(&client_cfg), "localhost", addr, Duration::from_secs(5), until)
-            .unwrap();
+        // The reservation outlasts the original socket deadline on a real TLS connection.
+        let budget = Duration::from_secs(1);
+        let mut s1 = dial_tls(Arc::clone(&client_cfg), "localhost", addr, budget, || {
+            std::thread::sleep(budget + Duration::from_millis(10));
+            Some(())
+        }).unwrap();
         s1.write_all(req).unwrap();
         s1.flush().unwrap();
         let r1 = read_http_response(&mut s1, true).unwrap();

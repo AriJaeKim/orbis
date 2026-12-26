@@ -134,7 +134,8 @@ impl Lease {
             return None;
         }
         let key = Self::key(scope, id);
-        if stamp < 0 || self.claims.get(&key).is_some_and(|v| *v >= stamp) {
+        // A backlog stamp identifies one reservation. Only schedule occurrences advance.
+        if stamp < 0 || self.claims.get(&key).is_some_and(|v| scope == "backlog" || *v >= stamp) {
             return None;
         }
         self.claims.insert(key, stamp);
@@ -217,7 +218,23 @@ struct Authority {
     started_ms: u64,
 }
 
+/// Only a replicated reservation grants ownership of a stamp on a later retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Reservation {
+    Standalone,
+    Replicated,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReservationError {
+    Refused,
+    /// A voter may already have persisted the claim. Never retry it blindly.
+    Unknown,
+}
+
 pub(crate) struct Fence {
+    #[cfg(test)]
+    after_vote: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>>,
     #[cfg(test)]
     remote: Mutex<Option<std::sync::Weak<WorkloadBalancer>>>,
     root: PathBuf,
@@ -237,6 +254,8 @@ impl Fence {
         Self {
             #[cfg(test)]
             remote: Mutex::new(None),
+            #[cfg(test)]
+            after_vote: Mutex::default(),
             root: root.into(),
             stopping: AtomicBool::new(false),
             polling: AtomicBool::new(false),
@@ -277,7 +296,10 @@ impl Fence {
 
     /// How old this process's right to launch under `lease` is, if it has one.
     fn authority_age_ms(&self, node: &str, lease: &Lease) -> Option<u64> {
-        let ready = (*self.ready.lock().ok()?)?;
+        self.age_at(node, lease, (*self.ready.lock().ok()?)?)
+    }
+
+    fn age_at(&self, node: &str, lease: &Lease, ready: Authority) -> Option<u64> {
         if lease.draining || lease.owner_node != node || lease.epoch != ready.epoch {
             return None;
         }
@@ -285,7 +307,12 @@ impl Fence {
     }
 
     fn holds(&self, node: &str, lease: &Lease) -> bool {
-        self.authority_age_ms(node, lease).is_some_and(|age| age < OWNER_WINDOW_MS)
+        self.ready.lock().ok().and_then(|slot| *slot)
+            .is_some_and(|ready| self.holds_at(node, lease, ready))
+    }
+
+    fn holds_at(&self, node: &str, lease: &Lease, ready: Authority) -> bool {
+        self.age_at(node, lease, ready).is_some_and(|age| age < OWNER_WINDOW_MS)
     }
 
     fn witness_id(&self) -> Option<&str> {
@@ -356,6 +383,55 @@ impl Fence {
         }
         self.lease_now(lease)?;
         Some(state)
+    }
+}
+
+impl WorkloadBalancer {
+    pub(crate) fn reserve_launch(
+        &self, scope: &str, id: &str, stamp: i64,
+    ) -> Result<Reservation, ReservationError> {
+        use ReservationError::{Refused, Unknown};
+        let f = &self.fence;
+        let _serial = f.outgoing.lock().map_err(|_| Refused)?;
+        let group = self.lease_links().ok_or(Refused)?;
+        let Some(state) = self.admission(&group).ok_or(Refused)? else {
+            return Ok(Reservation::Standalone);
+        };
+        let old = state.local.lease.as_ref().ok_or(Refused)?;
+        let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Refused)?;
+        next.reserve(scope, id, stamp).ok_or(Refused)?;
+        // Replication can write locally, to the witness or to a peer before failing.
+        let mut failure = Refused;
+        f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;
+        if self.lease_links().as_ref() != Some(&group) || !self.holds_reservation(scope, id, stamp) {
+            return Err(Unknown);
+        }
+        Ok(Reservation::Replicated)
+    }
+
+    /// One nonblocking admission check for a connected peer. Never re-enter
+    /// can_dispatch on failure: that would wait on the same busy cache or vote.
+    pub(crate) fn check_refill_before_write(&self, id: &str, stamp: Option<i64>) -> Result<(), &'static str> {
+        let group = self.try_lease_links().ok_or("lease_fenced")?;
+        let state = self.admission_with(&group, || *self.fence.ready.try_lock().ok()?)
+            .ok_or("lease_fenced")?;
+        match (state, stamp) {
+            (None, None) => Ok(()),
+            (Some(s), Some(stamp)) if s.local.lease.as_ref()
+                .is_some_and(|l| l.claims.get(&Lease::key("backlog", id)) == Some(&stamp)) => Ok(()),
+            _ => Err("conflict"),
+        }
+    }
+
+    /// The caller must also have proof that it made this particular reservation.
+    pub(crate) fn holds_reservation(&self, scope: &str, id: &str, stamp: i64) -> bool {
+        match self.lease_links().and_then(|g| self.admission(&g)) {
+            None | Some(None) => false,
+            Some(Some(state)) => state
+                .local
+                .lease
+                .is_some_and(|l| l.claims.get(&Lease::key(scope, id)) == Some(&stamp)),
+        }
     }
 }
 

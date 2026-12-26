@@ -4,7 +4,7 @@
 //! the store write lock, so a rejected write never reaches the active snapshot. Readers
 //! clone one `Arc` and never touch the disk. [`ConfigHub::refresh`] picks up edits made
 //! outside this process. The HTTP dispatcher calls it once per heartbeat.
-use super::{ToggleError, ToggleState, ToggleStore, store::WRITE_LOCK};
+use super::{ToggleError, ToggleState, ToggleStore, store::{WRITE_LOCK, WriteGuard}};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
@@ -57,7 +57,7 @@ pub(crate) struct ConfigHub {
 type HubKey = (PathBuf, PathBuf);
 // Routes, workers and settings handles build their own `ToggleStore` for one directory.
 // Sharing the hub lets a write through any of them reach every reader.
-// Lock order: WRITE_LOCK, HUBS, lifecycle, active.
+// Lock order: WRITE_LOCK, the `toggles.json.lock` sidecar, HUBS, lifecycle, active.
 static HUBS: RwLock<BTreeMap<HubKey, Arc<ConfigHub>>> = RwLock::new(BTreeMap::new());
 
 fn key(store: &ToggleStore) -> HubKey {
@@ -75,7 +75,7 @@ fn existing(key: &HubKey) -> Option<Arc<ConfigHub>> {
         .cloned()
 }
 
-/// Called by the store after each successful write, with [`WRITE_LOCK`] held.
+/// Called by the store after each successful write, with a [`WriteGuard`] held.
 pub(super) fn committed(store: &ToggleStore, state: &ToggleState) {
     // Without a hub nobody has read a snapshot yet. The first reader loads this write.
     if let Some(hub) = existing(&key(store)) {
@@ -230,7 +230,7 @@ impl ConfigHub {
     /// that still validate.
     /// A change made after the `suspect` generation wins over the rollback.
     fn roll_back(&self, suspect: u64, now_ms: i64) -> Result<bool, ToggleError> {
-        let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard: WriteGuard = self.store.write_guard()?;
         let active = self.snapshot();
         if active.generation != suspect {
             return Ok(false);
@@ -254,7 +254,7 @@ impl ConfigHub {
                 // The suspect change touched only protected settings, so there is nothing to undo.
                 return Ok(false);
             }
-            let saved = self.store.commit(next, policy.as_ref(), now_ms, |_| Ok(()));
+            let saved = self.store.commit(&guard, next, policy.as_ref(), now_ms, |_| Ok(()));
             if saved.is_ok() {
                 self.lifecycle().canary = Canary::Settled;
                 return Ok(true);
@@ -354,12 +354,12 @@ mod tests {
         let store = ToggleStore::new(dir.path());
         let hub = ConfigHub::for_store(&store).unwrap();
         for air_gap in [true, false] {
-            let patch = json!({"air_gap_mode": air_gap, "auto_clear": true});
+            let patch = json!({"air_gap_mode": air_gap, "auto_clear": false});
             let changed = apply(&store, patch).unwrap();
             crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
             assert_eq!(fail_canary(&hub), Ok(true));
             let restored = hub.snapshot();
-            assert!(!restored.toggles.auto_clear);
+            assert!(restored.toggles.auto_clear);
             assert_eq!(restored.toggles.air_gap_mode, air_gap);
             assert!(crate::estop::active(dir.path()));
             assert_eq!(
@@ -410,7 +410,7 @@ mod tests {
             let hub = ConfigHub::for_store(&store).unwrap();
 
             let mut patch = after.clone();
-            patch["auto_clear"] = json!(true);
+            patch["auto_clear"] = json!(false);
             let mut expected = json!(apply(&store, patch).unwrap());
             for key in after.as_object().unwrap().keys() {
                 assert_ne!(
@@ -420,7 +420,7 @@ mod tests {
             }
             assert_eq!(fail_canary(&hub), Ok(true));
             let mut restored = json!(hub.snapshot().toggles);
-            assert_eq!(restored["auto_clear"], json!(false));
+            assert_eq!(restored["auto_clear"], json!(true));
             for key in ["auto_clear", "persisted_revision", "updated_at_ms"] {
                 expected[key].take();
                 restored[key].take();

@@ -299,6 +299,21 @@
     renderPrioritizationPanel();
   }
 
+  const PROVIDER_STATUS_UNKNOWN = "Status not reported";
+
+  // A saved custom reading as a percentage, or null when nobody entered one.
+  // Older versions stored expected 40 on every custom row, and 25 / "Ready" when the form was left blank.
+  function savedCustomReading(item) {
+    const legacy = item.expected5h === 40;
+    const value = item.win5h;
+    const known = typeof value === "number" && isFinite(value) && !(legacy && value === 25);
+    const status = String(item.remainingText || "");
+    return {
+      win5h: known ? Math.max(0, Math.min(100, value)) : null,
+      status: (!status || (legacy && status === "Ready") ? PROVIDER_STATUS_UNKNOWN : status).slice(0, 36)
+    };
+  }
+
   function saveCustomization() {
     try {
       const payload = {
@@ -314,13 +329,18 @@
           expected5h: p.expected5h,
           win7d: p.win7d,
           expected7d: p.expected7d,
-          remainingText: p.remainingText || "Ready",
-          simpleNote: p.simpleNote || "Connected compute source",
-          resetText: p.resetText || "Live",
+          remainingText: p.remainingText || PROVIDER_STATUS_UNKNOWN,
+          simpleNote: p.simpleNote || "Compute source",
+          resetText: p.resetText || PROVIDER_STATUS_UNKNOWN,
           color: p.color || "ok",
           proOnly: !!p.proOnly,
           custom: !!p.custom,
-          enabledOnOverview: p.enabledOnOverview !== false
+          enabledOnOverview: p.enabledOnOverview !== false,
+          // What a daemon sync retry needs. apiKeyEnv is a variable name, never a key.
+          ...(p.custom ? {
+            kind: p.kind, hosts: p.hosts, apiKeyEnv: p.apiKeyEnv, defaultModel: p.defaultModel,
+            maxSlots: p.maxSlots, unsynced: !!p.unsynced
+          } : {})
         }))
       };
       window.localStorage.setItem(CUSTOMIZE_STORAGE_KEY, JSON.stringify(payload));
@@ -343,49 +363,6 @@
               state.overviewBlocks[def.key] = parsed.overviewBlocks[def.key];
             }
           });
-        }
-        if (Array.isArray(parsed.providers) && parsed.providers.length > 0 && false) {
-          const validColors = { ok: 1, accent: 1, amber: 1, violet: 1, danger: 1 };
-          const loaded = [];
-          const seenIds = {};
-          parsed.providers.forEach((item) => {
-            if (!item || typeof item.id !== "string" || !item.id || seenIds[item.id]) return;
-            seenIds[item.id] = true;
-            const builtin = DEFAULT_PROVIDERS_CATALOG.find((d) => d.id === item.id);
-            const pct5 = Math.max(0, Math.min(100, Number(item.win5h) || 0));
-            const pct7 = Math.max(0, Math.min(100, Number(item.win7d) || pct5));
-            loaded.push(Object.assign(
-              {},
-              builtin || {},
-              {
-                id: item.id,
-                name: String(item.name || (builtin ? builtin.name : "Custom Provider")).slice(0, 40),
-                category: String(item.category || (builtin ? builtin.category : "Cloud")).slice(0, 20),
-                short: String(item.short || (builtin ? builtin.short : "Rolling")).slice(0, 28),
-                pace: PACE_MODES.includes(paceName(item.pace)) ? paceName(item.pace) : "Auto",
-                win5h: pct5,
-                expected5h: Math.max(0, Math.min(100, Number(item.expected5h) || (builtin ? builtin.expected5h : 40))),
-                win7d: pct7,
-                expected7d: Math.max(0, Math.min(100, Number(item.expected7d) || (builtin ? builtin.expected7d : 40))),
-                remainingText: String(item.remainingText || (builtin ? builtin.remainingText : "Ready")).slice(0, 36),
-                simpleNote: String(item.simpleNote || (builtin ? builtin.simpleNote : "Custom connected source")).slice(0, 80),
-                resetText: String(item.resetText || (builtin ? builtin.resetText : "Active")).slice(0, 40),
-                color: validColors[item.color] ? item.color : "ok",
-                proOnly: builtin ? !!builtin.proOnly : false,
-                custom: builtin ? false : true,
-                enabledOnOverview: item.enabledOnOverview !== false
-              }
-            ));
-          });
-          // Ensure any newly introduced built-ins are appended if missing
-          DEFAULT_PROVIDERS_CATALOG.forEach((def) => {
-            if (!seenIds[def.id]) {
-              loaded.push(Object.assign({}, def));
-            }
-          });
-          if (loaded.length > 0) {
-            state.providers = loaded;
-          }
         }
       }
     } catch (_) {
@@ -414,25 +391,32 @@
           }));
         } else if (item.custom) {
           seen[item.id] = true;
-          const pct5 = Math.max(0, Math.min(100, Number(item.win5h) || 0));
-          const pct7 = Math.max(0, Math.min(100, Number(item.win7d) || pct5));
+          const reading = savedCustomReading(item);
+          const text = (value, max) => (typeof value === "string" && value ? value.slice(0, max) : undefined);
           merged.push({
             id: item.id,
             name: String(item.name || "Custom Provider").slice(0, 40),
             category: String(item.category || "Cloud").slice(0, 20),
             short: String(item.short || "Rolling").slice(0, 28),
             pace: PACE_MODES.includes(paceName(item.pace)) ? paceName(item.pace) : "Auto",
-            win5h: pct5,
-            expected5h: Math.max(0, Math.min(100, Number(item.expected5h) || 40)),
-            win7d: pct7,
-            expected7d: Math.max(0, Math.min(100, Number(item.expected7d) || 40)),
-            remainingText: String(item.remainingText || "Ready").slice(0, 36),
-            simpleNote: String(item.simpleNote || "Custom connected source").slice(0, 80),
-            resetText: String(item.resetText || "Active").slice(0, 40),
+            win5h: reading.win5h,
+            expected5h: null,
+            win7d: null,
+            expected7d: null,
+            remainingText: reading.status,
+            simpleNote: String(item.simpleNote || "Custom source").slice(0, 80),
+            resetText: reading.status,
             color: validColors[item.color] ? item.color : "ok",
             proOnly: false,
             custom: true,
-            enabledOnOverview: item.enabledOnOverview !== false
+            enabledOnOverview: item.enabledOnOverview !== false,
+            kind: text(item.kind, 40),
+            hosts: text(item.hosts, 200),
+            apiKeyEnv: text(item.apiKeyEnv, 128),
+            defaultModel: text(item.defaultModel, 80),
+            maxSlots: Number.isInteger(item.maxSlots) ? Math.max(1, Math.min(32, item.maxSlots)) : undefined,
+            // Without a saved kind there is nothing to send again.
+            unsynced: item.unsynced === true && !!item.kind
           });
         }
       });

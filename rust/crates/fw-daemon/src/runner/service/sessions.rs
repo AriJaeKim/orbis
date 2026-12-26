@@ -169,7 +169,13 @@ impl SessionService {
     }
 
     pub(super) fn coordinated_sink(&self) -> Arc<CoordinatedSink> {
+        self.launch_sink(false)
+    }
+
+    /// `owns_refill` is true only for a launch that this daemon's own backlog claimed.
+    pub(super) fn launch_sink(&self, owns_refill: bool) -> Arc<CoordinatedSink> {
         Arc::new(CoordinatedSink {
+            owns_refill,
             managed_policy_path: self.managed_policy_path.clone(),
             store: self.store.clone(),
             retries: self.retries.clone(),

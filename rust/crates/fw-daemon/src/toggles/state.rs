@@ -258,7 +258,10 @@ impl EngineSettings {
 #[serde(deny_unknown_fields)]
 pub struct ToggleState {
     pub schema_version: u8,
+    /// Saved and reported here only. `ContextPolicy` decides at runtime whether threads are
+    /// cleared, so a `false` saved by an older version does not turn auto-clear off.
     pub auto_clear: bool,
+    /// Saved and reported here only, like `auto_clear`.
     pub auto_restore: bool,
     pub ad_hoc_mode: bool,
     /// Requested local-only mode. This preference is not a dispatcher receipt.
@@ -332,8 +335,8 @@ impl Default for ToggleState {
     fn default() -> Self {
         Self {
             schema_version: TOGGLES_SCHEMA_VERSION,
-            auto_clear: false,
-            auto_restore: false,
+            auto_clear: true,
+            auto_restore: true,
             ad_hoc_mode: false,
             air_gap_mode: false,
             gate_queue_enabled: false,

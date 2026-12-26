@@ -89,10 +89,9 @@ impl SessionService {
             }
         };
 
-        let refilled = refill.is_some();
-        let (admission, approve_prompt, persisted) = match refill {
-            Some((a, p, b)) => (Some(a), Some(p), Some(b)),
-            None => (None, None, None),
+        let (admission, approve_prompt, reserve, persisted) = match refill {
+            Some((a, p, r, b)) => (Some(a), Some(p), Some(r), Some(b)),
+            None => (None, None, None, None),
         };
         let created = self.persist_delegate(
             NewDelegate {
@@ -130,23 +129,23 @@ impl SessionService {
             worktree: created.worktree.as_ref().map(PathBuf::from),
             permission_mode,
         };
-        let mut plan = match build_command_plan_with_effort(&request, effort) {
-            Ok(plan) => plan,
-            Err(e) => {
-                if let Some(batch) = &batch {
-                    self.inbox.unregister_batch_member(
-                        &created.parent_thread_id,
-                        batch,
-                        &created.id,
-                    );
-                }
-                release_provisioned(&provisioned);
-                self.emit_launch_failure(&created, &e.to_string(), now);
-                return Err(ServiceError::InvalidInput(e.to_string()));
+        let abandon = |error: ServiceError, detail: &str| {
+            if let Some(batch) = &batch {
+                self.inbox.unregister_batch_member(
+                    &created.parent_thread_id,
+                    batch,
+                    &created.id,
+                );
             }
+            release_provisioned(&provisioned);
+            self.emit_launch_failure(&created, detail, now);
+            error
         };
-
-        if !refilled {
+        let mut plan = build_command_plan_with_effort(&request, effort).map_err(|e| {
+            let detail = e.to_string();
+            abandon(ServiceError::InvalidInput(detail.clone()), &detail)
+        })?;
+        if reserve.is_none() {
             self.track_checkpoints(&request, effort, created.checkpoint.as_ref(), &mut plan);
         }
 
@@ -160,8 +159,8 @@ impl SessionService {
                 schema,
                 permit,
                 provisioned,
-                refilled,
             },
+            reserve,
             now,
         )
     }

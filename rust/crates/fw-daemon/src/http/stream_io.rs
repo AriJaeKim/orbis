@@ -192,7 +192,7 @@ impl LoopbackServer {
             .spawn(move || {
                 let _conn_slot = conn_slot;
                 let _slot = slot;
-                let response = job.dispatch(&balancer, &store, false, |input, route| {
+                let response = job.dispatch(&balancer, &store, false, &mut || Ok(()), |input, route| {
                     let svc = sessions.as_deref().ok_or_else(|| error(503, "sessions_unavailable"))?;
                     let balance = BalanceContext {
                         balancer: Some(&balancer), live: live.as_ref(), authenticated: true,

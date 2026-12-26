@@ -240,7 +240,7 @@ fn failover_previously_reserved_refill_never_launches_on_standby() {
     let revision: String = f.ledger.0.query_row(
         "SELECT updated_at FROM backlog_items WHERE id=?", [&f.item], |row| row.get(0)
     ).unwrap();
-    assert!(a.reserve_launch("backlog", &f.item, 0));
+    assert!(a.reserve_launch("backlog", &f.item, 0).is_ok());
     crate::failover_leases::tests::transfer(&a, &b);
     for (node, expected) in [(a, "lease_fenced"), (b, "conflict")] {
         let result = f.ledger.refill_checked(&mut crate::worktrees::RefillChecks::unverified(), &f.item, |_, _| Ok(()),

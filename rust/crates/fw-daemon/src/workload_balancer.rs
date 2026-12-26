@@ -440,8 +440,7 @@ impl WorkloadBalancer {
         Ok(policy)
     }
 
-    /// Pin outbound request IDs before sending. An ambiguous response must not cause
-    /// the same ID to start on a different target after a client retry or daemon restart.
+    /// Count a dispatch for load balancing. Durable placement claims handle duplicate prevention.
     pub(crate) fn record_dispatch(&self, id: &str) {
         let mut recent = self
             .recent

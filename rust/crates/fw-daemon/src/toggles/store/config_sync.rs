@@ -149,14 +149,12 @@ impl ToggleStore {
         now_ms: i64,
         mirror: impl FnOnce(&ToggleState, &[String]) -> Result<(), ToggleError>,
     ) -> Result<ToggleState, ToggleError> {
-        let _guard = WRITE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.write_guard()?;
         let policy = self.policy()?;
         let mut next = self.load_with_policy(policy.as_ref())?;
         let changed = snapshot.changed_modes(&next);
         snapshot.apply(&mut next);
-        self.commit(next, policy.as_ref(), now_ms, |state| mirror(state, &changed))
+        self.commit(&guard, next, policy.as_ref(), now_ms, |state| mirror(state, &changed))
     }
 }
 
@@ -242,6 +240,69 @@ mod tests {
                 assert!(SyncableConfigSnapshot::decode(&missing).is_none(), "{section}/{key}");
             }
         }
+    }
+
+    /// 0.6.0 neither sends nor accepts `refill_mode`, so the default must stay off the wire.
+    #[test]
+    fn config_sync_omits_the_default_refill_mode_for_older_peers() {
+        let engine = |pools: Value| json!({"engine_settings": {"disk_free_gb":null,
+            "tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+            "parallel_streams":null,"limits":{},
+            "slot_refill":{"enabled":true,"min_active_streams":2,"project_pools":pools}}});
+        let main = store(engine(json!([
+            {"project_id":"normal","refill_mode":"always"},
+            {"project_id":"burning","refill_mode":"burn_until_on_pace"},
+        ])));
+        let snapshot = SyncableConfigSnapshot::project(&main.load().unwrap());
+        let mut wire = json!(snapshot);
+        let pools = &wire["slot_refill"]["project_pools"];
+        assert!(pools[0].get("refill_mode").is_none(), "{pools}");
+        assert_eq!(pools[1]["refill_mode"], "burn_until_on_pace");
+        assert_eq!(SyncableConfigSnapshot::decode(&wire), Some(snapshot));
+
+        // The shape 0.6.0 sends: the same fields without `refill_mode`.
+        wire["slot_refill"]["project_pools"].as_array_mut().unwrap().truncate(1);
+        let old = SyncableConfigSnapshot::decode(&wire).unwrap();
+        let peer = store(json!({}));
+        peer.apply_synced(&old, 2).unwrap();
+        let saved = peer.load().unwrap().engine_settings.unwrap().slot_refill;
+        assert_eq!(saved.project_pools.unwrap()[0].refill_mode, fw_core::elastic_pools::RefillMode::Always);
+    }
+
+    #[test]
+    fn writers_wait_for_another_process_holding_the_store() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let peer = store(json!({}));
+        let main = store(json!({"provider_pacing": {"codex":{"mode":"hold"}}}));
+        let snapshot = SyncableConfigSnapshot::project(&main.load().unwrap());
+        // The sidecar is what a second daemon on the same directory holds.
+        let held = crate::storage::store_lock(&peer.path().with_extension("json.lock")).unwrap();
+        let revision = peer.load().unwrap().persisted_revision;
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for sync in [false, true] {
+                let (peer, snapshot, done) = (&peer, &snapshot, done.clone());
+                scope.spawn(move || {
+                    let saved = if sync {
+                        peer.apply_synced(snapshot, 2).is_ok()
+                    } else {
+                        let patch = serde_json::from_value(json!({"air_gap_mode": true})).unwrap();
+                        peer.apply_patch(&patch, 2).is_ok()
+                    };
+                    done.send(saved).unwrap();
+                });
+            }
+            assert!(finished.recv_timeout(Duration::from_millis(300)).is_err());
+            assert_eq!(peer.load().unwrap().persisted_revision, revision);
+            drop(held);
+            for _ in 0..2 {
+                assert!(finished.recv_timeout(Duration::from_secs(10)).unwrap());
+            }
+        });
+        let state = peer.load().unwrap();
+        assert_eq!(state.persisted_revision, revision + 2, "neither change was lost");
+        assert!(state.air_gap_mode && state.provider_pacing.contains_key("codex"));
     }
 
     #[test]

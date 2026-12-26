@@ -2,7 +2,9 @@
 //! Local checkout tasks never leave this host.
 use super::*;
 use crate::{
+    backlog::PeerEnd,
     runner::SessionService,
+    threads::DelegateState,
     toggles::FleetCapability,
     workload_balancer::{PlacementScope, WorkloadBalancer},
 };
@@ -83,9 +85,78 @@ pub(super) fn hosts(
 struct Running {
     node: String,
     parent: String,
-    started: Instant,
+    /// When the peer last proved that the work is alive.
+    confirmed: Instant,
+    // Keep a verified result across ledger failures, even if the link disappears.
+    finished: Option<PeerEnd>,
     provider: String,
     started_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One reading of a peer run, already checked against its link.
+enum Seen {
+    Alive,
+    /// The peer cannot be reached, or its answer proves nothing about this run.
+    Unknown,
+    /// Also a run that was handed over: its successor is not reported to this host.
+    Ended(DelegateState),
+}
+
+impl Running {
+    fn read(&self, b: Option<&WorkloadBalancer>, id: &str) -> (Seen, Value) {
+        let Some((b, row)) = b.and_then(|b| Some((b, b.remote_status(&self.node, id).ok()?)))
+        else {
+            return (Seen::Unknown, Value::Null);
+        };
+        if !b.matches_parent(&self.node, id, &self.parent, row["parent_thread_id"].as_str()) {
+            return (Seen::Unknown, Value::Null);
+        }
+        let seen = match serde_json::from_value::<DelegateState>(row["state"].clone()) {
+            Ok(state) if state.is_terminal() => Seen::Ended(state),
+            Ok(_) => Seen::Alive,
+            Err(_) => Seen::Unknown,
+        };
+        (seen, row)
+    }
+
+    /// `None` while the run may still be working. A run has no time limit as long as its peer
+    /// answers. Only silence for the whole timeout makes the outcome unknown.
+    fn settle(&mut self, seen: Seen, now: Instant) -> Option<PeerEnd> {
+        match seen {
+            Seen::Ended(state) => return Some(PeerEnd::State(state)),
+            Seen::Alive => self.confirmed = now,
+            Seen::Unknown => {
+                return (now.saturating_duration_since(self.confirmed)
+                    >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT)
+                    .then_some(PeerEnd::Lost);
+            }
+        }
+        None
+    }
+}
+
+/// The thread write can survive a failed ledger transaction. A retry must
+/// recognize that same assistant message without accepting an unrelated id collision.
+pub(super) fn save_receipt(
+    svc: Option<&SessionService>, parent: &str, id: &str, reply: &str, state: DelegateState,
+) -> PeerEnd {
+    let Some(svc) = svc else { return PeerEnd::Lost };
+    let message = crate::threads::NewMessage {
+        id: Some(id.into()),
+        role: "assistant".into(),
+        content: reply.into(),
+        finish_reason: None,
+        partial: false,
+    };
+    match svc.append_message(parent, message, chrono::Utc::now()) {
+        Ok(_) => PeerEnd::State(state),
+        Err(crate::runner::ServiceError::Conflict(_))
+            if svc.get_thread(parent).is_ok_and(|thread| thread.messages.iter().any(|m| {
+                m.id == id && m.role == "assistant" && m.content == reply && !m.partial
+                    && m.finish_reason.is_none()
+            })) => PeerEnd::State(state),
+        _ => PeerEnd::Lost,
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +164,20 @@ pub(crate) struct Pending(RefCell<BTreeMap<String, Running>>);
 impl Pending {
     pub fn len(&self) -> usize {
         self.0.borrow().len()
+    }
+
+    pub(super) fn track(&self, id: &str, node: &str, parent: &str, provider: &str) {
+        self.0.borrow_mut().insert(
+            id.into(),
+            Running {
+                node: node.into(),
+                parent: parent.into(),
+                confirmed: Instant::now(),
+                finished: None,
+                provider: routing::canonical_burn_provider(provider).into(),
+                started_at: chrono::Utc::now(),
+            },
+        );
     }
 
     pub(super) fn active(&self) -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
@@ -117,47 +202,22 @@ impl Pending {
         let mut ledger =
             crate::backlog::Ledger::open(dir).map_err(|_| io::Error::other("refill ledger"))?;
         let mut done = vec![];
-        for (id, run) in self.0.get_mut().iter() {
-            let result = b.and_then(|b| {
-                let row = b.remote_status(&run.node, id).ok()?;
-                if !b.matches_parent(&run.node, id, &run.parent, row["parent_thread_id"].as_str()) {
-                    return None;
-                }
-                let state: crate::threads::DelegateState =
-                    serde_json::from_value(row["state"].clone()).ok()?;
-                state.is_terminal().then_some((state, row))
-            });
-            let finished = match result {
-                Some((state, row)) => {
-                    let reply = row["summary"]
-                        .as_str()
-                        .or_else(|| row["transcript"].as_str())
-                        .unwrap_or("Peer finished without a summary");
-                    let saved = svc.is_some_and(|svc| {
-                        svc.append_message(
-                            &run.parent,
-                            crate::threads::NewMessage {
-                                id: Some(id.clone()),
-                                role: "assistant".into(),
-                                content: reply.to_owned(),
-                                finish_reason: None,
-                                partial: false,
-                            },
-                            chrono::Utc::now(),
-                        )
-                        .is_ok()
-                    });
-                    Some(saved && state.has_reply())
-                }
-                None if run.started.elapsed()
-                    >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT =>
-                {
-                    Some(false)
-                }
-                None => None,
-            };
+        for (id, run) in self.0.get_mut().iter_mut() {
+            if run.finished.is_none() {
+                let (seen, row) = run.read(b, id);
+                run.finished = match run.settle(seen, Instant::now()) {
+                    Some(PeerEnd::State(state)) => {
+                        let reply = row["summary"]
+                            .as_str()
+                            .or_else(|| row["transcript"].as_str())
+                            .unwrap_or("Peer finished without a summary");
+                        Some(save_receipt(svc, &run.parent, id, reply, state))
+                    }
+                    lost_or_running => lost_or_running,
+                };
+            }
             if ledger
-                .peer_progress(id, finished)
+                .peer_progress(id, run.finished)
                 .map_err(|_| io::Error::other("peer refill claim"))?
             {
                 done.push(id.clone());
@@ -200,13 +260,23 @@ impl<'a> Launch<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Phase {
+    Reserve,
+    BeforeWrite,
+}
+
+pub(crate) type Gate<'a> = &'a mut dyn FnMut(Phase) -> Result<(), crate::runner::ServiceError>;
+
 pub(crate) trait PeerLaunch {
+    /// Reserve after placement but before dialing, then revalidate on the connected socket.
     fn start(
         &self,
         b: &WorkloadBalancer,
         svc: &SessionService,
         body: Value,
-    ) -> Result<(), crate::runner::ServiceError>;
+        reserve: Gate<'_>,
+    ) -> Result<(), u16>;
 }
 
 impl PeerLaunch for Launch<'_> {
@@ -215,15 +285,15 @@ impl PeerLaunch for Launch<'_> {
         b: &WorkloadBalancer,
         svc: &SessionService,
         body: Value,
-    ) -> Result<(), crate::runner::ServiceError> {
+        reserve: Gate<'_>,
+    ) -> Result<(), u16> {
         let snap = fw_http_proto::Snapshot {
             status: self.status,
             providers: &self.runtime.providers,
         };
-        let denied = || crate::runner::ServiceError::Unavailable("peer_refill_unavailable");
-        let id = body["id"].as_str().ok_or_else(denied)?;
-        let parent = body["parent_thread_id"].as_str().ok_or_else(denied)?;
-        let provider = body["provider"].as_str().ok_or_else(denied)?;
+        let id = body["id"].as_str().ok_or(400u16)?;
+        let parent = body["parent_thread_id"].as_str().ok_or(400u16)?;
+        let provider = body["provider"].as_str().ok_or(400u16)?;
         crate::http::portable::start_refill(
             &body,
             svc,
@@ -233,18 +303,44 @@ impl PeerLaunch for Launch<'_> {
             self.runtime.telemetry.as_deref(),
             self.runtime.pr_snapshot.clone(),
             self.node,
+            reserve,
         )
-        .map_err(|_| denied())?;
-        self.runtime.peers.0.borrow_mut().insert(
-            id.into(),
-            Running {
-                node: self.node.into(),
-                parent: parent.into(),
-                started: Instant::now(),
-                provider: routing::canonical_burn_provider(provider).into(),
-                started_at: chrono::Utc::now(),
-            },
-        );
+        .map_err(|response| response.status)?;
+        self.runtime.peers.track(id, self.node, parent, provider);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT as TIMEOUT;
+
+    fn running() -> Running {
+        Running {
+            node: "linked.example.org".into(),
+            parent: "parent".into(),
+            confirmed: Instant::now(),
+            finished: None,
+            provider: "codex".into(),
+            started_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_peer_run_that_keeps_answering_has_no_time_limit() {
+        let mut run = running();
+        let mut now = run.confirmed;
+        for _ in 0..5 {
+            now += TIMEOUT;
+            assert!(run.settle(Seen::Alive, now).is_none());
+        }
+        // Silence counts from the last answer, not from the start.
+        assert!(run.settle(Seen::Unknown, now + TIMEOUT / 2).is_none());
+        assert!(matches!(run.settle(Seen::Unknown, now + TIMEOUT), Some(PeerEnd::Lost)));
+        for state in [DelegateState::Completed, DelegateState::Blocked, DelegateState::Continued, DelegateState::Failed] {
+            assert!(matches!(running().settle(Seen::Ended(state), now),
+                Some(PeerEnd::State(s)) if s == state));
+        }
     }
 }

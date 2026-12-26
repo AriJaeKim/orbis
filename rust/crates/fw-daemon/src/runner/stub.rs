@@ -1,6 +1,6 @@
 use super::{
     AgentProvider, AgentRunner, CancelOutcome, CommandPlan, CompletionEvent, CompletionSink,
-    RunHandle, RunRequest, RunnerError,
+    LaunchCommit, RunHandle, RunRequest, RunnerError, RunnerPermit,
 };
 use crate::threads::DelegateState;
 use chrono::Utc;
@@ -274,6 +274,21 @@ impl AgentRunner for StubAgentRunner {
             plan: plan.clone(),
             summary,
         })
+    }
+
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        // `FailStart` stands for a refused preflight check.
+        if !matches!(self.behavior.lock().as_deref(), Ok(StubBehavior::FailStart { .. })) {
+            commit()?;
+        }
+        self.start_reserved(request, plan, sink, permit)
     }
 
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError> {

@@ -3,6 +3,25 @@ use crate::hook_timers::{HookRunStatus, HookTimerAccess};
 use std::fs;
 
 #[test]
+fn estop_before_write_fails_closed_without_waiting_for_a_mutation() {
+    let dir = storage::tests::temp_root("estop-before-write");
+    let check = DispatchCheck::prepare(&dir).unwrap();
+    let other = storage::tests::temp_root("estop-independent");
+    let independent = DispatchCheck::prepare(&other).unwrap();
+    let slot = pause_slot(&dir).unwrap();
+    let held = slot.lock().unwrap();
+    assert!(!independent.blocked_before_write());
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = send.send(check.blocked_before_write());
+    });
+    let denied = receive.recv_timeout(std::time::Duration::from_secs(3));
+    drop(held);
+    worker.join().unwrap();
+    assert!(denied.unwrap());
+}
+
+#[test]
 fn estop_cross_process_lock_serializes_concurrent_engage_and_clear() {
     use std::{thread, time::Duration};
     let tmp = storage::tests::TempDir::new("estop-xproc");

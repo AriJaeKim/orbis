@@ -91,6 +91,7 @@ pub const STORES: &[StoreSpec] = &[
         CanonicalSqlite, "delivery_ledger::schema", None),
     store!("blind_review_receipts", "blind-review-receipts.json", CanonicalJson, "review_process_routes::receipts", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
+    store!("toggles_lock", "toggles.json.lock", LockOrLog, "toggles::store::write_guard", None),
     store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
     store!("schedule_state", "schedule-state.sqlite3", CanonicalSqlite, "schedules::state_db", None),
@@ -145,6 +146,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("agent_rules", "<fw>/SHARED_AGENT_RULES.md", ExternalText, "agent_rules", None),
     store!("agent_rules_lock", "<fw>/agent-rules.lock", LockOrLog, "agent_rules", None),
     store!("x_watch_config", "<fw>/x-watch-config.json", ExternalJson, "x_watch", None),
+    store!("x_watch_quarantine", "<fw>/x-watch-quarantine.json", ExternalJson, "x_watch", None),
     store!("x_watch_lock", "<fw>/x-watch-config.json.lock", LockOrLog, "x_watch", None),
     // Created by the first recorded tool call or subagent trace.
     store!("trace_history", "trace-history.sqlite3", CanonicalSqlite, "trace_history::store", None),

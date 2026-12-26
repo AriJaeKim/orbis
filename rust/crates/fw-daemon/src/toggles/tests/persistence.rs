@@ -7,13 +7,26 @@ fn defaults_returned_when_file_missing_without_creating_file() {
     let state = store.load().unwrap();
     assert_eq!(state, ToggleState::default());
     assert_eq!(state.schema_version, 1);
-    assert!(!state.auto_clear);
-    assert!(!state.auto_restore);
+    assert!(state.auto_clear);
+    assert!(state.auto_restore);
     assert!(!state.ad_hoc_mode);
     assert!(!state.gate_queue_enabled);
     assert!(state.providers.is_empty());
     assert_eq!(state.updated_at_ms, 0);
     assert!(!store.path().exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_false_auto_clear_never_overrides_the_context_policy() {
+    let root = temp_root("fw-toggles-context-policy");
+    let store = ToggleStore::new(&root);
+    let patch = serde_json::from_value(json!({"auto_clear": false, "auto_restore": false})).unwrap();
+    store.apply_patch(&patch, 1).unwrap();
+    let saved = store.load().unwrap();
+    assert!(!saved.auto_clear && !saved.auto_restore, "a saved value is kept");
+    let policy = crate::threads::ThreadStore::open(&root).unwrap().context_policy().unwrap();
+    assert!(policy.auto_clear_enabled && policy.auto_restore_enabled);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -61,7 +74,7 @@ fn partial_patch_merges_and_persists_roundtrip() {
     .unwrap();
     let s1 = store.apply_patch(&p1, 1000).unwrap();
     assert!(s1.auto_clear);
-    assert!(!s1.auto_restore);
+    assert!(s1.auto_restore, "an omitted switch keeps its default");
     assert_eq!(s1.updated_at_ms, 1000);
     assert_eq!(
         s1.providers["claude"],

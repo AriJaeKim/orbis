@@ -95,7 +95,9 @@ fn is_placeholder(record: &Record) -> bool {
 impl Fence {
     /// Asks the witness to let `next` replace whatever it holds. A vote this node
     /// cannot confirm is no vote. The caller has started its own window already.
-    pub(super) fn vote(&self, state: &State, mut next: Lease) -> Option<Lease> {
+    pub(super) fn vote(
+        &self, state: &State, mut next: Lease, before_write: impl FnOnce(),
+    ) -> Option<Lease> {
         let store = self.witness.as_ref().filter(|w| Some(w.id()) == next.witness.as_deref())?;
         let old = state.local.lease.as_ref()?;
         let me = &state.local.node_id;
@@ -140,6 +142,7 @@ impl Fence {
         next.epoch = newest.checked_add(2)?;
         let body = serde_json::to_vec(&next).ok().filter(|b| b.len() <= MAX_BYTES)?;
         let expected = record.as_ref().map(|r| r.tag.as_str());
+        before_write();
         store.swap(&group, expected, &body).map_err(failed).ok()?.then_some(next)
     }
 

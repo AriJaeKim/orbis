@@ -153,18 +153,23 @@ impl Fence {
         Some(s)
     }
 
-    fn send(&self, peer: &PeerEndpoint, payload: Option<&Lease>) -> Option<Option<View>> {
+    fn send(
+        &self, peer: &PeerEndpoint, payload: Option<&Lease>, before_write: impl FnOnce(),
+    ) -> Option<Option<View>> {
         #[cfg(test)]
         if let Some(remote) = self.remote.lock().unwrap().as_ref() {
             let Some(remote) = remote.upgrade() else {
                 return Some(None);
             };
-            return remote
-                .peer_lease(&peer.name, payload.cloned(), 0)
-                .map(Some);
+            before_write();
+            let reply = remote.peer_lease(&peer.name, payload.cloned(), 0)?;
+            if payload.is_some() && self.after_vote.lock().unwrap().take().is_some_and(|ack| !ack()) {
+                return Some(None);
+            }
+            return Some(Some(reply));
         }
         let store = ToggleStore::new(&self.root);
-        let Some((status, bytes)) = tailnet_dispatch::lease(&store, peer, payload) else {
+        let Some((status, bytes)) = tailnet_dispatch::lease(&store, peer, payload, before_write) else {
             return Some(None);
         };
         // An explicit refusal, invalid reply or incompatible peer isn't offline.
@@ -178,7 +183,7 @@ impl Fence {
         Some(Some(view))
     }
 
-    fn propose(&self, state: &State, missing: Option<&str>) -> Option<Lease> {
+    pub(super) fn propose(&self, state: &State, missing: Option<&str>) -> Option<Lease> {
         let now = match &state.local.lease {
             Some(lease) => self.lease_now(lease)?,
             // Only the first lease of a group takes its label from the wall clock.
@@ -187,7 +192,9 @@ impl Fence {
         state.proposal_with(now, missing, self.witness_id())
     }
 
-    fn replicate(&self, group: &Group, state: &State, next: Lease) -> Option<()> {
+    pub(super) fn replicate(
+        &self, group: &Group, state: &State, next: Lease, mut before_write: impl FnMut(),
+    ) -> Option<()> {
         // Before the first request, so a slow vote shortens this node's window.
         let started_ms = self.boot_ms()?;
         // Before a previously excluded node can vote again, durably give up
@@ -199,10 +206,11 @@ impl Fence {
                 && (l.excluded.is_some() || (l.witness.is_some() && next.witness.is_none()))
         });
         if rejoining {
+            before_write();
             self.commit(state, next.clone())?;
         }
         let next = if next.excluded.is_some() && next.witness.is_some() {
-            self.vote(state, next)?
+            self.vote(state, next, &mut before_write)?
         } else {
             next
         };
@@ -211,12 +219,13 @@ impl Fence {
             if next.excluded.as_ref() == Some(id) {
                 continue;
             }
-            let ack = self.send(peer, Some(&next))??;
+            let ack = self.send(peer, Some(&next), &mut before_write)??;
             if &ack.node_id != id || ack.lease.as_ref() != Some(&next) {
                 return None;
             }
         }
         if !rejoining {
+            before_write();
             self.commit(state, next.clone())?;
         }
         if self.stopping.load(Ordering::Acquire) || self.read()?.local.lease.as_ref() != Some(&next) {
@@ -261,7 +270,7 @@ impl WorkloadBalancer {
         let mut views = BTreeMap::new();
         let mut missing = None;
         for (name, peer) in &group {
-            if let Some(view) = f.send(peer, None)? {
+            if let Some(view) = f.send(peer, None, || {})? {
                 views.insert(name.clone(), view);
             } else if missing.replace(name).is_some() {
                 return None;
@@ -282,7 +291,7 @@ impl WorkloadBalancer {
         if self.lease_links()? != group {
             return None;
         }
-        f.replicate(&group, &state, next)
+        f.replicate(&group, &state, next, || {})
     }
 
     pub(crate) fn poll_lease(self: &Arc<Self>) {
@@ -306,7 +315,13 @@ impl WorkloadBalancer {
         }
     }
 
-    fn admission(&self, group: &Group) -> Option<Option<State>> {
+    pub(super) fn admission(&self, group: &Group) -> Option<Option<State>> {
+        self.admission_with(group, || *self.fence.ready.lock().ok()?)
+    }
+
+    pub(super) fn admission_with(
+        &self, group: &Group, ready: impl FnOnce() -> Option<Authority>,
+    ) -> Option<Option<State>> {
         let f = &self.fence;
         if f.stopping.load(Ordering::Acquire) {
             return None;
@@ -319,7 +334,7 @@ impl WorkloadBalancer {
             return None;
         }
         let lease = s.local.lease.as_ref()?;
-        if !f.holds(&s.local.node_id, lease) {
+        if !f.holds_at(&s.local.node_id, lease, ready()?) {
             return None;
         }
         Some(Some(s))
@@ -347,23 +362,6 @@ impl WorkloadBalancer {
         Ok(())
     }
 
-    pub(crate) fn reserve_launch(&self, scope: &str, id: &str, stamp: i64) -> bool {
-        let claim = || -> Option<()> {
-            let f = &self.fence;
-            let _serial = f.outgoing.lock().ok()?;
-            let group = self.lease_links()?;
-            let Some(state) = self.admission(&group)? else {
-                return Some(());
-            };
-            let old = state.local.lease.as_ref()?;
-            let mut next = f.propose(&state, old.excluded.as_deref())?;
-            next.reserve(scope, id, stamp)?;
-            f.replicate(&group, &state, next)?;
-            (self.lease_links()? == group && self.can_dispatch()).then_some(())
-        };
-        claim().is_some()
-    }
-
     fn begin_drain(&self) -> Option<(Option<PeerEndpoint>, Lease)> {
         let f = &self.fence;
         let group = self.lease_links().unwrap_or_default();
@@ -388,7 +386,7 @@ impl WorkloadBalancer {
         let (peer, next) = self.begin_drain()?;
         Some(peer.is_some_and(|peer| {
             self.fence
-                .send(&peer, Some(&next))
+                .send(&peer, Some(&next), || {})
                 .flatten()
                 .is_some_and(|ack| ack.lease.as_ref() == Some(&next))
         }))
@@ -407,7 +405,7 @@ impl WorkloadBalancer {
         std::thread::Builder::new()
             .name("lease-handoff".into())
             .spawn(move || {
-                let _ = b.fence.send(&peer, Some(&next));
+                let _ = b.fence.send(&peer, Some(&next), || {});
                 drop(b);
                 let _ = done.send(());
             })
@@ -467,7 +465,7 @@ pub(super) mod boot_clock_tests {
             *self.b.fence.remote.lock().unwrap() = Some(peer.map_or_else(Weak::new, |p| Arc::downgrade(&p.b)));
         }
         fn run(&self, id: &str) -> bool {
-            self.b.reserve_launch("backlog", id, 0)
+            self.b.reserve_launch("backlog", id, 0).is_ok()
         }
     }
 

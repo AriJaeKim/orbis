@@ -120,9 +120,18 @@ pub(crate) fn dispatch_outcome(
     // Only the peer's explicit pre-launch denials release a bound claim.
     if let Some((503, bytes)) = &result {
         let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
-        if matches!(body["error"]["code"].as_str(), Some("delegation_saturated"
-            | "delegate_provider_unavailable" | "balance_unavailable" | "peer_dispatch_unavailable"
-            | "ram_limit_exceeded" | "local_request_limit_reached" | "daemon_draining")) {
+        if matches!(body["error"]["code"].as_str(), Some("delegation_saturated" | "runner_at_capacity"
+            | "hard_cap" | "provider_pacing_denied" | "engine_count_unavailable" | "engine_settings_unavailable"
+            | "ram_guard" | "cpu_guard" | "handlers_busy" | "too_many_connections"
+            | "execution_journal_full" | "pacing_settings_unavailable" | "delegate_program_disabled"
+            | "sessions_unavailable" | "store_unavailable" | "threads_unavailable" | "estop_unavailable"
+            | "balance_policy_unavailable" | "balance_claims_unavailable" | "balance_claims_at_capacity"
+            | "projects_unavailable" | "invalid_project_store" | "unsafe_project_store"
+            | "invalid_project_provider" | "project_provider_unavailable" | "auto_routing_unavailable"
+            | "toggle_store_unavailable" | "completion_outbox_unavailable" | crate::managed::UNAVAILABLE
+            | "worktree_isolation_unavailable" | "delegate_provider_unavailable"
+            | "balance_unavailable" | "peer_dispatch_unavailable"
+            | "ram_limit_exceeded" | "local_request_limit_reached" | "daemon_draining" | crate::estop::BLOCKED)) {
             return Attempt::RejectedUnavailable(rejection(503, &endpoint.name, id));
         }
         return Attempt::Final(lookup());
@@ -306,12 +315,16 @@ pub(crate) fn report(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoin
 
 pub(crate) fn lease(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::failover_leases::Lease>,
+    before_write: impl FnOnce(),
 ) -> Option<(u16, Vec<u8>)> {
     endpoint.session.as_ref()?;
     let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
     if !sharing.failover_peer(&endpoint.name, &endpoint.ip) { return Some((403, Vec::new())); }
     let scope = if payload.is_some() { "lease_handoff" } else { "lease" };
-    request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
+    request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || {
+        before_write();
+        Some(())
+    })
 }
 
 fn peer_verify_requires_signature(store: &crate::toggles::ToggleStore) -> Result<bool, Failure> {
@@ -381,6 +394,13 @@ fn config_sync_reply(status: u16, body: Vec<u8>) -> Result<Vec<u8>, Failure> {
     }
 }
 
+// Trust a test listener for one exchange on the test thread only.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_CLIENT: std::cell::Cell<Option<std::sync::Arc<rustls::ClientConfig>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn exchange<T: serde::Serialize>(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<&T>,
     if_none_match: Option<&str>, before_send: impl FnOnce() -> Option<()>,
@@ -388,6 +408,8 @@ fn exchange<T: serde::Serialize>(
 ) -> Result<keepalive::HttpReply, Failure> {
     let mode = store.load().map_err(|_| Failure::Refused)?.pq_tls;
     let config = mode.cached_client().map_err(|_| Failure::Refused)?;
+    #[cfg(test)]
+    let config = TEST_CLIENT.take().unwrap_or(config);
     let port = endpoint.config.port;
     let addr = SocketAddr::new(endpoint.ip.parse().map_err(|_| Failure::Refused)?, port);
     let is_derp = crate::live_routes::TailscalePeersBackend::is_peer_derp_relayed(&endpoint.name);
@@ -444,9 +466,7 @@ fn exchange<T: serde::Serialize>(
         return Ok(reply);
     }
 
-    let until = Instant::now() + timeout;
-    let mut stream = keepalive::dial_tls(config, &endpoint.name, addr, timeout, until)?;
-    before_send().ok_or(Failure::Refused)?;
+    let mut stream = keepalive::dial_tls(config, &endpoint.name, addr, timeout, before_send)?;
     stream.write_all(request.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()?;

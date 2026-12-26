@@ -537,3 +537,76 @@ fn scheduler_worker_recovers_manual_run_drained_before_tick_panic() {
     assert_eq!(row.run_count, 1);
     assert!(row.last_outcome.unwrap().contains("interrupted"));
 }
+
+#[test]
+fn schedule_busy_console_retry_keeps_its_failover_reservation() {
+    #[derive(Default)]
+    struct BusyOnce(Mutex<Vec<(String, i64)>>);
+    impl ScheduleDispatcher for BusyOnce {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            let mut tries = self.0.lock().unwrap();
+            tries.push((run.schedule_id.clone(), run.scheduled_for_ms));
+            if tries.len() == 1 { Err(CONSOLE_BUSY.into()) } else { Ok("done".into()) }
+        }
+    }
+    // The second case restarts the daemon in between, which must not send the prompt twice.
+    for restarted in [false, true] {
+        let dispatcher = Arc::new(BusyOnce::default());
+        let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(Arc::clone(&dispatcher)));
+        let (a, _b) = crate::failover_leases::tests::pair();
+        assert!(service.failover.set(a.clone()).is_ok());
+        let mut req = interval_req("busy", 3600);
+        req.execution_mode = ExecutionMode::Console;
+        let record = service.store().create(req, 1).unwrap();
+        service.request_run(&record.id, 2).unwrap();
+        assert_eq!(service.tick(3).deferred_busy, 1);
+        assert_eq!(service.lock_retries().lease_reserved.len(), 1);
+        if restarted {
+            service.lock_retries().lease_reserved.clear();
+        }
+        let report = service.tick(4);
+        assert_eq!((report.succeeded, report.failed), if restarted { (0, 1) } else { (1, 0) });
+        let tries = dispatcher.0.lock().unwrap().clone();
+        assert_eq!(tries.len(), if restarted { 1 } else { 2 });
+        assert!(a.reserve_launch("schedules", &tries[0].0, tries[0].1).is_err(), "the stamp stays used");
+        assert!(service.lock_retries().lease_reserved.is_empty());
+    }
+}
+
+#[test]
+fn schedule_busy_retry_replicates_its_claim_when_failover_was_enabled_in_between() {
+    struct BusyOnce(Mutex<usize>);
+    impl ScheduleDispatcher for BusyOnce {
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            let mut tries = self.0.lock().unwrap();
+            *tries += 1;
+            if *tries == 1 { Err(CONSOLE_BUSY.into()) } else { Ok("done".into()) }
+        }
+    }
+    use crate::failover_leases::tests::{alone, has_claim, join, transfer};
+    for transferred in [false, true] {
+        let dispatch = Arc::new(BusyOnce(Mutex::new(0)));
+        let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatch.clone()));
+        let a = alone();
+        assert!(service.failover.set(a.clone()).is_ok());
+        let mut req = interval_req("busy", 3600);
+        req.execution_mode = ExecutionMode::Console;
+        let record = service.store().create(req, 1).unwrap();
+        service.request_run(&record.id, 2).unwrap();
+        assert_eq!(service.tick(3).deferred_busy, 1);
+        assert!(service.lock_retries().lease_reserved.is_empty());
+        let b = join(&a);
+        let claimed = |b: &_| has_claim(b, "schedules", &record.id);
+        assert!(!claimed(&a) && !claimed(&b), "standalone admission records no claim");
+        if transferred {
+            transfer(&a, &b);
+            let stamp = service.lock_retries().waiting[0].run.scheduled_for_ms;
+            b.reserve_launch("schedules", &record.id, stamp).unwrap();
+            transfer(&b, &a);
+        }
+        let report = service.tick(4);
+        assert_eq!((report.succeeded, report.failed), if transferred { (0, 1) } else { (1, 0) });
+        assert_eq!(*dispatch.0.lock().unwrap(), if transferred { 1 } else { 2 });
+        assert!(claimed(&a) && claimed(&b));
+    }
+}

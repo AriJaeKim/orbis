@@ -110,6 +110,12 @@
       $("settingsOverviewBlocksList").addEventListener("click", handleOverviewBlockToggleClick);
     }
 
+    // Off while the daemon answers. A failed change can leave the row as it was, so turn it on again.
+    const disableDuring = (btn, change) => {
+      btn.disabled = true;
+      return change.finally(() => { btn.disabled = false; });
+    };
+
     // Provider toggle, reorder, and custom-provider delete (synced 2-way between Customize FW & Settings)
     const handleCustomizeProviderListClick = (e) => {
       const toggleBtn = e.target.closest("[data-cfw-prov-toggle]");
@@ -158,18 +164,19 @@
         return;
       }
 
+      const syncBtn = e.target.closest("[data-cfw-prov-sync]");
+      if (syncBtn) {
+        const prov = state.providers.find((x) => x.id === syncBtn.getAttribute("data-cfw-prov-sync") && x.custom);
+        if (prov) {
+          disableDuring(syncBtn, syncCustomProvider(prov))
+            .then((ok) => { if (ok) showToast("Saved " + prov.name + " to the daemon"); });
+        }
+        return;
+      }
+
       const delBtn = e.target.closest("[data-cfw-prov-del]");
       if (delBtn) {
-        const pid = delBtn.getAttribute("data-cfw-prov-del");
-        const idx = state.providers.findIndex((x) => x.id === pid && x.custom);
-        if (idx >= 0) {
-          const removed = state.providers.splice(idx, 1)[0];
-          saveCustomization();
-          renderOverviewStatus();
-          renderQuotas();
-          renderCustomizeModal();
-          showToast("Removed " + removed.name);
-        }
+        disableDuring(delBtn, deleteCustomProvider(delBtn.getAttribute("data-cfw-prov-del")));
       }
     };
     if ($("customizeProvidersList")) {
@@ -236,10 +243,20 @@
         const maxSlots = Number.isFinite(slotsRaw) ? Math.max(1, Math.min(32, slotsRaw)) : 1;
         const short = ($(pfx + "Short")?.value || "").trim().slice(0, 28) || (category === "Local" ? "Local GPU" : category === "Compute" ? "Remote Compute" : category ===
           "Harness" ? "Agent Harness" : "Rolling cap");
-        const pct = Math.max(0, Math.min(100, parseInt($(pfx + "Pct")?.value, 10) || 25));
-        const remaining = ($(pfx + "Remaining")?.value || "").trim().slice(0, 36) || "Ready";
+        // One typed reading for the entry's own window. Blank means unknown, 0 means 0.
+        const pctRaw = parseInt($(pfx + "Pct")?.value, 10);
+        const pct = Number.isFinite(pctRaw) ? Math.max(0, Math.min(100, pctRaw)) : null;
+        const remaining = ($(pfx + "Remaining")?.value || "").trim().slice(0, 36) || PROVIDER_STATUS_UNKNOWN;
         const slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "").slice(0, 40) ||
           ("custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6));
+        // Reserve live rows even before the first refresh. Older custom records
+        // using these dashboard IDs can still be removed through the daemon.
+        if (!validCustomProviderId(slug) || ["ollama", "t3-code", "claude-code", "openai-codex"].includes(slug) ||
+            state.providers.some((p) => p && !p.custom && p.id === slug)) {
+          form.__fwSubmitAborted = true;
+          showToast("That provider ID is reserved. Choose a different name.");
+          return;
+        }
         const customKind = inferCustomKind(category, name, hosts);
         const entry = {
           id: slug,
@@ -248,9 +265,9 @@
           short: short,
           pace: "Auto",
           win5h: pct,
-          expected5h: 40,
-          win7d: pct,
-          expected7d: 40,
+          expected5h: null,
+          win7d: null,
+          expected7d: null,
           remainingText: remaining,
           simpleNote: category + " source added via Customize FW",
           resetText: remaining,
@@ -258,6 +275,8 @@
           proOnly: false,
           custom: true,
           enabledOnOverview: true,
+          kind: customKind,
+          unsynced: !!customProvidersPath(),
           hosts: hosts || undefined,
           apiKeyEnv: envCandidate || undefined,
           defaultModel: defaultModel || undefined,
@@ -279,31 +298,7 @@
           model: defaultModel || slug,
           runEval: runEvalEl ? !!runEvalEl.checked : true
         };
-        const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
-        const customPath = window.fwCustomProvidersPath;
-        if (!isDemo && customPath && typeof fetch === "function") {
-          fetch(customPath, {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              id: slug,
-              display_name: name,
-              kind: customKind,
-              base_url: hosts,
-              api_key_env: envCandidate || null,
-              default_model: defaultModel || null
-            })
-          }).then(async (res) => {
-            if (res && res.ok) window.__fwReloadModelCatalog?.();
-            else if (res) {
-              const errBody = await res.json?.().catch(() => null);
-              const errCode = (errBody && errBody.error && errBody.error.code) || (typeof errBody?.error === "string" ? errBody.error : "");
-              const detail = errCode ? ("HTTP " + res.status + " " + errCode) : ("HTTP " + res.status);
-              showToast("Added " + name + " locally (daemon sync " + detail + ")");
-            }
-          }).catch(() => {});
-        }
+        syncCustomProvider(entry);
         form.reset();
         form.classList.remove("is-open");
         showToast("Added " + name + " to Overview");

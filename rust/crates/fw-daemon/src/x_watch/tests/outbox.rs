@@ -162,3 +162,91 @@ fn patch_replacing_a_source_wins_over_an_in_flight_fetch() {
     assert!(account["last_result"].get("github_atom").is_none());
     assert!(cfg.get("pending_wakes").is_none());
 }
+
+/// Save `batch` as pending, run one tick, then prove that polling works again.
+fn quarantine_case(pending: Value, delivered: usize, failed: usize) -> Value {
+    let (_tmp, fw) = setup(live_like());
+    let (fetch, at) = primed_feed(&fw);
+    let mut config = saved(&fw);
+    config["pending_wakes"] = pending;
+    fs::write(fw.join(CONFIG_FILE), config.to_string()).unwrap();
+    let (report, out) = tick(&fw, &fetch, at);
+    assert_eq!((report.fetched, report.delivered, report.failed), (0, delivered, failed));
+    assert_eq!(out.len(), delivered);
+    assert!(saved(&fw).get("pending_wakes").is_none());
+    let (next, out) = tick(&fw, &fetch, at + chrono::Duration::minutes(1));
+    assert_eq!((next.delivered, next.failed), (1, 0), "polling continues");
+    assert_eq!(out[0].1["id"], "tag:github.com,2008:PushEvent/3");
+    let kept: Value = serde_json::from_slice(&fs::read(fw.join(QUARANTINE_FILE)).unwrap()).unwrap();
+    assert_eq!(kept["batches"].as_array().unwrap().len(), 1);
+    kept["batches"][0]["batch"].clone()
+}
+
+fn batch_of(handles: &[&str]) -> Value {
+    let items: Vec<_> = handles.iter().map(|handle| json!({"handle": handle, "kind": KIND_GITHUB_ATOM,
+        "item": {"id": format!("post-{handle}"), "title": "Post", "link": null}})).collect();
+    json!({"id": "0123456789abcdef0123456789abcdef", "thread_id": DEFAULT_TARGET_THREAD,
+        "emitted_at": now().to_rfc3339(), "items": items})
+}
+
+#[test]
+fn invalid_saved_batches_are_set_aside_and_never_stop_polling() {
+    let mut bad_id = batch_of(&["dextune"]);
+    bad_id["id"] = json!("short");
+    assert_eq!(quarantine_case(bad_id.clone(), 0, 1), bad_id);
+    // Written by another version, or damaged.
+    let unreadable = json!({"id": 7, "future_field": true});
+    assert_eq!(quarantine_case(unreadable.clone(), 0, 1), unreadable);
+    // The account was removed while its alert was pending.
+    let removed = batch_of(&["removed"]);
+    assert_eq!(quarantine_case(removed.clone(), 0, 1), removed);
+    // Valid alerts of the same batch are still delivered.
+    assert_eq!(quarantine_case(batch_of(&["removed", "dextune"]), 1, 1), removed);
+}
+
+#[test]
+fn one_malformed_alert_does_not_hold_back_the_others() {
+    let bad = [json!({"handle": "dextune", "kind": KIND_GITHUB_ATOM, "item": {"id": 7}}), json!("text"),
+        json!({"handle": "dextune", "kind": KIND_GITHUB_ATOM, "future_field": 1})];
+    for bad in bad {
+        let mut mixed = batch_of(&["dextune", "removed"]);
+        mixed["items"].as_array_mut().unwrap().insert(0, bad.clone());
+        let kept = quarantine_case(mixed, 1, 2);
+        let mut expected = batch_of(&["removed"]);
+        expected["items"].as_array_mut().unwrap().insert(0, bad);
+        assert_eq!(kept, expected, "only the bad alerts are set aside");
+    }
+}
+
+#[test]
+fn an_unexpected_quarantine_file_is_replaced() {
+    for old in ["[]", "7", "null", "{}", "{\"batches\":{}}", "not json"] {
+        let (_tmp, fw) = setup(live_like());
+        let mut config = saved(&fw);
+        config["pending_wakes"] = batch_of(&["removed", "dextune"]);
+        fs::write(fw.join(CONFIG_FILE), config.to_string()).unwrap();
+        fs::write(fw.join(QUARANTINE_FILE), old).unwrap();
+        let (report, out) = tick(&fw, &FakeFetch::default(), now());
+        assert_eq!((report.delivered, report.failed, out.len()), (1, 1, 1), "{old}");
+        let kept: Value = serde_json::from_slice(&fs::read(fw.join(QUARANTINE_FILE)).unwrap()).unwrap();
+        assert_eq!(kept["batches"][0]["batch"], batch_of(&["removed"]), "{old}");
+    }
+}
+
+#[test]
+fn a_failed_quarantine_write_keeps_the_batch() {
+    let (_tmp, fw) = setup(live_like());
+    let mut config = saved(&fw);
+    config["pending_wakes"] = batch_of(&["removed", "dextune"]);
+    fs::write(fw.join(CONFIG_FILE), config.to_string()).unwrap();
+    fs::create_dir(fw.join(QUARANTINE_FILE)).unwrap();
+    let (report, out) = tick(&fw, &FakeFetch::default(), now());
+    assert_eq!((report.delivered, report.failed, out.len()), (0, 1, 0));
+    assert_eq!(saved(&fw)["pending_wakes"], config["pending_wakes"]);
+    // A failed delivery keeps only the valid alert, under the same batch ID.
+    fs::remove_dir(fw.join(QUARANTINE_FILE)).unwrap();
+    let report = run_tick(&fw, &FakeFetch::default(), &no_env, &mut |_| false, now());
+    assert_eq!((report.delivered, report.failed), (0, 2));
+    assert_eq!(saved(&fw)["pending_wakes"], batch_of(&["dextune"]));
+    assert_eq!(tick(&fw, &FakeFetch::default(), now()).0.delivered, 1);
+}

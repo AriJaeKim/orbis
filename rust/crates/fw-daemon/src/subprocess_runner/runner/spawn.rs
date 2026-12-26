@@ -1,6 +1,19 @@
 //! Validate the plan and install all child, output and monitor guards.
 use super::*;
 
+// Only a typed refusal from the launch guard proves that no spawn was attempted.
+// Messages from a child, the OS or a later ownership hook cannot establish that.
+fn guard_error(error: std::io::Error) -> RunnerError {
+    use crate::runner::ServiceError;
+    match error.get_ref().and_then(|e| e.downcast_ref::<ServiceError>()) {
+        Some(ServiceError::Unavailable(code @ (crate::estop::BLOCKED | crate::managed::UNAVAILABLE))) =>
+            RunnerError::LaunchRefused(code),
+        Some(ServiceError::ManagedProviderDenied) => RunnerError::LaunchRefused(crate::managed::DENIED),
+        Some(ServiceError::RuntimeModeCeiling) => RunnerError::LaunchRefused(crate::managed::MODE_DENIED),
+        _ => RunnerError::ExecutionFailed(format!("worker launch: {error}")),
+    }
+}
+
 impl SubprocessAgentRunner {
     pub(super) fn spawn_reserved(
         &self,
@@ -8,6 +21,7 @@ impl SubprocessAgentRunner {
         plan: &CommandPlan,
         sink: Arc<dyn CompletionSink>,
         mut permit: RunnerPermit,
+        commit: Option<LaunchCommit<'_>>,
     ) -> Result<RunHandle, RunnerError> {
         let plan_env = checked_environment(request, plan)?;
         let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)
@@ -153,17 +167,32 @@ impl SubprocessAgentRunner {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
                 RunnerError::ExecutionFailed("provider home unavailable".into())
             })?;
-        if let Err(e) = sink.worker_launching(&request.run_id) {
+        // Checked once before a commit that cannot be undone, and again when the process starts.
+        // The guard is not kept: a commit may call other computers.
+        let checked = if commit.is_some() {
+            sink.launch_guard(request).map(drop).map_err(guard_error)
+        } else {
+            Ok(())
+        };
+        let ready = checked
+            .and_then(|()| sink.worker_launching(&request.run_id)
+                .map_err(|e| RunnerError::ExecutionFailed(format!("worker launch: {e}"))))
+            .and_then(|()| commit.map_or(Ok(()), |commit| commit()));
+        if let Err(e) = ready {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));
+            return Err(e);
         }
-        let spawned = sink.launch_guard(request).and_then(|guard| {
+        let guard = sink.launch_guard(request).map_err(|err| {
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            guard_error(err)
+        })?;
+        let spawned = (|| {
             let control = entry.control.lock().map_err(|_| std::io::Error::other("control poisoned"))?;
             if control.cancel_requested {
                 return Err(std::io::Error::other("delegate cancelled before spawn"));
             }
             ChildGuard::spawn_in_tree(&mut cmd).map(|child| (child, guard.and_then(|g| g.live)))
-        });
+        })();
         let (mut child_guard, live) = match spawned {
             Ok(guard) => guard,
             Err(err) => {
