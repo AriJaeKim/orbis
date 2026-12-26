@@ -27,12 +27,7 @@ pub(super) fn hosts(
         return hosts;
     }
     // Only the selected task has proven model and role support on this link.
-    let mut portable: Vec<_> = candidates
-        .iter_mut()
-        .filter(|c| c.remote_eligible)
-        .collect();
-    portable.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
-    for c in portable {
+    for c in candidates.iter_mut().filter(|c| c.remote_eligible) {
         c.remote_eligible = false;
         if hosts.contains_key(&c.provider) {
             continue;

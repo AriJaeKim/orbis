@@ -434,10 +434,9 @@ pub(super) fn prepare(
             if all.values().map(|v| v.active).sum::<usize>() != active? {
                 worker_hours = None;
             }
-            let mut ordered: Vec<_> = candidates.iter().filter(|c| c.provider == key).collect();
-            ordered.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
-            let tasks: Vec<_> = ordered
+            let tasks: Vec<_> = candidates
                 .iter()
+                .filter(|c| c.provider == key)
                 .map(|c| {
                     if c.is_heavy_local {
                         Task::Heavy

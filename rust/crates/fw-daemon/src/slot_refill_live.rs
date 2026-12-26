@@ -516,6 +516,8 @@ pub(crate) fn tick(
         (!counts.is_empty()).then(|| counts.values().copied().fold(0usize, usize::saturating_add));
     let stopped = crate::estop::active(dir);
     let mut candidates = if stopped { Vec::new() } else { candidates };
+    // Peer selection, demand and admission must use the same priority order.
+    candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.task_id.cmp(&b.task_id)));
     let hosts = peer::hosts(runtime.failover.as_deref(), &t, &mut candidates, &runtime.store, &routes);
     let mut batch = burn::prepare(dir, &mut runtime.controller, &t, &config, &policy, status,
         &runtime.providers, &snapshot, &candidates, sessions, active, &hosts, &runtime.peers);
@@ -541,13 +543,11 @@ pub(crate) fn tick(
             if let Ok(mut db) = crate::backlog::Ledger::open(dir) {
                 // A ledger conflict must not spend a slot. Check policy independently
                 // in planner order, then let the transaction check earlier claims.
-                let mut queue: Vec<_> = candidates.iter().collect();
-                queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
                 let mut checks = crate::worktrees::RefillChecks::default();
                 checks.repos = runtime.repos.clone();
                 let mut held = HeldCursor::default();
                 let mut stopped_early = false;
-                for candidate in queue {
+                for candidate in &candidates {
                     if checks.exhausted() || launched >= planned {
                         break;
                     }
