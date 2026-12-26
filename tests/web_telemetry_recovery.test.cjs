@@ -396,6 +396,70 @@ for (const failure of ["timeout", "HTTP error", "malformed response"]) {
   });
 }
 
+for (const late of [false, true]) for (const live of [false, true]) {
+  const kind = late ? "an outstanding older page" : "cached older pages";
+  test("returning across a gap discards " + kind + (live ? " with a verified child" : " with no live children"), async t => {
+    const { win, gap, fire, lists, cards, requests, message, thread, find, cursor } = await historyFixture(t);
+    const page = Promise.withResolvers();
+    const older = { agents: [{ ...worker("running"), id: "pre-gap" }], total: 2, running: 1 };
+    win.renderConversation("parent", thread, [message], [worker("completed")], false, [], null,
+      { total: 2, running: 1, next: "older", older: () => page.promise });
+    find(".fw-subthreads-toggle").click();
+    find(".fw-subthreads-more").click();
+    if (!late) {
+      page.resolve(older);
+      await tick();
+      assert.ok(find('[data-subagent-id="pre-gap"]'));
+    }
+    const leaving = win.loadThread("away");
+    const returning = win.loadThread("parent");
+    requests[0].resolve(response({ thread: { id: "away" }, messages: [message] }));
+    await leaving;
+    gap();
+    requests[1].resolve(response({ thread, messages: [message] }));
+    await tick();
+    gap();
+    fire(250);
+    const verified = { ...worker("running"), id: "verified" };
+    lists[0].resolve({ data: live ? [verified] : [] });
+    await tick();
+    if (live) {
+      cards[0].resolve(response({ delegate: verified }));
+      await tick();
+      assert.equal(find(".fw-subthreads-count").textContent, "1", "the live update must not remount the stale page");
+    }
+    assert.equal(cursor(), "a-9");
+    requests[2].resolve(response({ thread, messages: [message], delegates: older.agents }));
+    await returning;
+    if (late) { page.resolve(older); await tick(); }
+    assert.match(find(".fw-delegates-unavailable").textContent, /unavailable/i);
+    assert.equal(find(".fw-subthreads-count").textContent, live ? "1" : "0");
+    assert.equal(find(".fw-subthreads-running").textContent, live ? "1 running" : "");
+    assert.equal(find(".fw-subthreads-more").hidden, true);
+    assert.deepEqual([...win.streamEl.querySelectorAll(".fw-subthreads-row")].map(row => row.dataset.subagentId), live ? ["verified"] : []);
+    assert.equal(find(".fw-chat-subagent-card")?.dataset.subagentId, live ? "verified" : undefined);
+  });
+}
+
+test("a worker spawned during a bounded reread adds to its snapshot even if it finishes before paint", async t => {
+  const { win, requests, cards, message, find, loading, child, change } = await switchingThread(t);
+  const at = Date.parse("2026-12-27T01:00:00Z");
+  win.Date.now = () => at;
+  await change("first", "completed");
+  requests[0].resolve(response({ thread: { id: "next" }, messages: [message] }));
+  await tick();
+  win.Date.now = () => at + 3000;
+  win.__fwOnDelegateEvents([{ task_id: "fast" }]);
+  await tick();
+  cards.at(-1).resolve(response({ delegate: { ...child("fast", "completed"), started_at: new Date(at + 1000).toISOString() } }));
+  await tick();
+  requests[1].resolve(response({ thread: { id: "next" }, messages: [message], delegates: [child("first", "completed")],
+    subthread_total: 4, subthread_running: 1, subthreads_next_cursor: "more" }));
+  await loading;
+  assert.equal(find(".fw-subthreads-count").textContent, "5");
+  assert.equal(find(".fw-subthreads-running").textContent, "1 running");
+});
+
 for (const valid of [true, false]) {
   test("a gap during the " + (valid ? "successful" : "failed") + " reread replays only post-gap children", async t => {
     const { win, gap, fire, lists, cards, requests, message, cursor, loading, child, change, find } = await switchingThread(t);

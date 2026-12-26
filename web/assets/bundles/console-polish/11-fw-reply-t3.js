@@ -302,8 +302,9 @@
       if (tsDirect && tray?.dataset?.threadId !== String(tid)) tsDirect._fwHistoryChanges = changes;
       const fetchInit = ctrl ? { credentials: "same-origin", signal: ctrl.signal } : { credentials: "same-origin" };
       const current = () => activeThreadId === tid && (!ctrl || loadThread._abort === ctrl);
-      let data, superseded;
+      let data, superseded, snapshotAtMs;
       for (;;) {
+        snapshotAtMs = Date.now();
         const delegateEpoch = tsDirect?._fwDelegateEpoch;
         const threadUrl = threadHistoryUrl(tid, maxBytes, cursor);
         let resp = await fetch(cursor ? threadUrl + "&include_delegates=0" : threadUrl, fetchInit);
@@ -335,6 +336,7 @@
         tsDirect._fwHistoryChanges = changes = new Map();
         cursor = null;
         const aborted = new Promise(resolve => ctrl?.signal.addEventListener("abort", () => resolve(null), { once: true }));
+        snapshotAtMs = Date.now();
         const fresh = fetch(threadHistoryUrl(tid, maxBytes, cursor), fetchInit).then(r => r.ok ? r.json() : null);
         const latest = await Promise.race([fresh, aborted]).catch(() => null);
         if (!current()) return;
@@ -380,7 +382,7 @@
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, superseded || unavailable ? [] : delegates || [], false, data.traces || thread.traces,
         null, superseded ? { keepDelegates: true } : { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
-          next: data.subthreads_next_cursor,
+          snapshotAtMs, next: data.subthreads_next_cursor,
           older: subCursor => fetchChatList(threadsRouteBase() + "/" + encodeURIComponent(tid)
             + "?preview=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(subCursor), null)
             .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor,

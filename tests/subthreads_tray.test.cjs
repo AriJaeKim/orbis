@@ -103,6 +103,45 @@ test("live upsert adds a new child to the current thread's tray only", t => {
   assert.equal(el.querySelector(".fw-subthreads-running").textContent, "2 running");
 });
 
+for (const status of ["running", "completed"]) {
+  test("a genuinely new " + status + " worker leaves the pre-existing off-list runner counted", t => {
+    const { win, stream } = load(t);
+    const tray = win.fwSubthreadsTray;
+    const at = Date.parse("2026-12-27T01:00:00Z");
+    win.Date.now = () => at;
+    const loaded = agents(120).map(agent => ({ ...agent, status: "running" }));
+    const el = tray.render(stream, "chat", loaded, { describe, total: 122, running: 121, next: "older" });
+    tray.mount(stream, el);
+    const counts = () => [el.querySelector(".fw-subthreads-count").textContent, el.querySelector(".fw-subthreads-running").textContent];
+    assert.deepEqual(counts(), ["122", "121 running"]);
+    win.Date.now = () => at + 3000;
+    const spawned = { id: "new", status, created_at: new Date(at + 1000).toISOString() };
+    tray.upsert(stream, "chat", spawned, { describe });
+    tray.upsert(stream, "chat", spawned, { describe });
+    assert.deepEqual(counts(), ["123", status === "running" ? "122 running" : "121 running"]);
+    tray.upsert(stream, "chat", { ...spawned, status: "completed" }, { describe });
+    assert.deepEqual(counts(), ["123", "121 running"]);
+    tray.upsert(stream, "chat", { id: "older", status: "completed", started_at: new Date(at - 1000).toISOString() }, { describe });
+    assert.deepEqual(counts(), ["123", "120 running"]);
+  });
+}
+
+test("fresh older-page counts include workers born since the first snapshot", async t => {
+  const { win, stream } = load(t);
+  const tray = win.fwSubthreadsTray, at = Date.parse("2026-12-27T01:00:00Z");
+  win.Date.now = () => at;
+  const el = tray.render(stream, "chat", agents(1), { describe, total: 4, running: 1, next: "older",
+    older: async () => ({ agents: [], total: 5, running: 2 }) });
+  tray.mount(stream, el);
+  win.Date.now = () => at + 2000;
+  el.querySelector(".fw-subthreads-toggle").click();
+  el.querySelector(".fw-subthreads-more").click();
+  await new Promise(resolve => setImmediate(resolve));
+  tray.upsert(stream, "chat", { id: "included", status: "running", started_at: new Date(at + 1000).toISOString() }, { describe });
+  assert.equal(el.querySelector(".fw-subthreads-count").textContent, "5");
+  assert.equal(el.querySelector(".fw-subthreads-running").textContent, "2 running");
+});
+
 test("live upsert creates and mounts a tray on a stream with no tray yet", t => {
   const { win, stream } = load(t);
   const T = win.fwSubthreadsTray;

@@ -194,21 +194,23 @@
   }
 
   async function loadOlder(state) {
-    if (state.loading || !state.next || !state.opts.older) return;
+    if (state.retired || state.loading || !state.next || !state.opts.older) return;
     state.loading = true;
     // A late page must not reinsert a child removed by a live 404 or 410.
     state.removedWhileLoading = new Set();
     let failed = false;
     paint(state);
     try {
-      const snapshot = state.opts;
+      const snapshot = state.opts, requestedAtMs = Date.now();
       const page = await snapshot.older(state.next);
+      if (state.retired) return;
       if (!Array.isArray(page?.agents)) throw new Error("Invalid subthread page");
       state.paged = true;
       state.next = page.next || null;
       // A live update or new history snapshot replaces opts while the page is in flight.
       if (state.opts === snapshot && !state.removedWhileLoading.size) {
         state.opts = { ...snapshot, total: page.total ?? snapshot.total, running: page.running ?? snapshot.running };
+        if (Number.isFinite(page.total)) state.snapshotAtMs = requestedAtMs;
       }
       for (const agent of page.agents) {
         const key = agentId(agent) || Symbol();
@@ -219,6 +221,7 @@
     } catch { failed = true; }
     state.loading = false;
     state.removedWhileLoading = null;
+    if (state.retired) return;
     paint(state);
     if (failed) text(state.more, "Older subthreads unavailable. Retry");
   }
@@ -272,16 +275,21 @@
     text(state.more, state.loading ? "Loading older subthreads\u2026" : "Load older subthreads");
   }
 
+  function replaceTray(stream, tid, previous) {
+    if (previous) previous.retired = true;
+    const state = create(stream.ownerDocument, tid);
+    trays.set(stream, state);
+    return state;
+  }
+
   // Build or reuse the tray for this stream and thread. Call before the stream is
   // cleared; reattach the returned element with mount() afterwards.
   function render(stream, tid, agents, opts = {}) {
     if (!stream?.ownerDocument) return null;
     const list = Array.isArray(agents) ? agents : [];
     let state = trays.get(stream);
-    if (!state || state.tid !== String(tid ?? "")) {
-      state = create(stream.ownerDocument, tid);
-      trays.set(stream, state);
-    }
+    if (opts.reset || !state || state.tid !== String(tid ?? "")) state = replaceTray(stream, tid, state);
+    state.snapshotAtMs = opts.snapshotAtMs ?? Date.now();
     const doc = stream.ownerDocument;
     state.refocus = doc.activeElement === state.search
       ? [state.search.selectionStart, state.search.selectionEnd] : null;
@@ -327,11 +335,10 @@
     if (!stream?.ownerDocument || !agentId(agent)) return false;
     const threadKey = String(tid ?? "");
     let state = trays.get(stream);
-    if (!state) {
-      state = create(stream.ownerDocument, threadKey);
-      trays.set(stream, state);
-    } else if (state.tid !== threadKey) {
-      return false;
+    if (state && state.tid !== threadKey) return false;
+    // A live change can arrive before history returns. Never remount a detached tray's old pages.
+    if (!state || (state.el.parentNode !== stream && (state.paged || state.loading))) {
+      state = replaceTray(stream, threadKey, state);
     }
     const key = agentId(agent);
     const previous = state.agents.get(key);
@@ -350,10 +357,12 @@
       }
     }
     const next = put(state, key, agent, previous);
-    // If every running child was visible, a new runner adds to the total even with older finished pages.
-    const spawned = !previous && !state.unlisted && next.info.running;
+    // New workers were never included in the snapshot, even if they finished before the first event.
+    // Legacy rows without a start time can only be distinguished when every runner was already visible.
+    const created = !previous && (root.fwThreadTranscript?.time || Date.parse)(agent.created_at ?? agent.started_at);
+    const spawned = !previous && (Number.isFinite(created) ? created > state.snapshotAtMs : !state.unlisted && next.info.running);
     state.opts.total = Math.max((Number(before.total) || 0) + (spawned ? 1 : 0), state.agents.size);
-    if (!previous && state.unlisted) state.unlisted--;
+    if (!previous && !spawned && state.unlisted) state.unlisted--;
     state.unlisted = Math.min(state.unlisted, state.opts.total - state.agents.size);
     state.opts.running = state.live.size + state.unlisted;
     const patch = sameRules && previous && bucket(next.info) === bucket(previous.info)

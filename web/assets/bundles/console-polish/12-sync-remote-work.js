@@ -184,6 +184,8 @@
   function openNativeSubthread(d) { return subagentOpener(d, false); }
   function subthreadTrayOptions(isT3, subMeta = {}) {
     return {
+      // A retained tray bypasses render. Otherwise unavailable history must start with no cached pages.
+      reset: subMeta.unavailable === true, snapshotAtMs: subMeta.snapshotAtMs,
       total: subMeta.total, truncated: subMeta.truncated === true,
       describe: describeTrayAgent,
       open: isT3 ? openT3Subthread : openNativeSubthread,
