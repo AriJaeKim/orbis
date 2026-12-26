@@ -154,6 +154,25 @@ impl RetryState {
             .is_some_and(|since| expire_admission(since, now))
     }
 
+    fn manual_retry_wait_ms(&mut self, now_ms: i64) -> Option<i64> {
+        let boot_ms = self.boot_ms();
+        // Visit every queued admission even when one is already ready. A clock
+        // failure must survive recovery before the next reconciliation.
+        self.waiting
+            .iter()
+            .map(|entry| {
+                if self.busy_since
+                    .get_mut(&entry.run.occurrence_id)
+                    .is_some_and(|since| expire_admission(since, boot_ms))
+                {
+                    0 // Ready for settlement only.
+                } else {
+                    entry.wait_ms(now_ms, boot_ms)
+                }
+            })
+            .min()
+    }
+
     pub(super) fn expired_admissions(&mut self) -> BTreeSet<String> {
         let now = self.boot_ms();
         let mut expired = BTreeSet::new();
@@ -219,7 +238,7 @@ impl ScheduleService {
 
     /// Block until a manual run is queued, a deferred manual retry/commit is
     /// due, or `stop` is set. Idle queues wait indefinitely with zero polling.
-    fn wait_for_manual_work(&self, stop: &AtomicBool) {
+    pub(in crate::schedules) fn wait_for_manual_work(&self, stop: &AtomicBool) {
         const RETRY_FLOOR_MS: i64 = 250;
         const RETRY_CEILING_MS: i64 = 5_000;
         const COMMIT_RETRY_MS: u64 = 1_000;
@@ -235,10 +254,9 @@ impl ScheduleService {
             return;
         }
         let retry_wait = {
-            let retries = self.lock_retries();
+            let mut retries = self.lock_retries();
             let now_ms = Utc::now().timestamp_millis();
-            let boot_ms = retries.boot_ms();
-            if let Some(delta_ms) = retries.waiting.iter().map(|e| e.wait_ms(now_ms, boot_ms)).min() {
+            if let Some(delta_ms) = retries.manual_retry_wait_ms(now_ms) {
                 Some(Duration::from_millis(
                     delta_ms.clamp(RETRY_FLOOR_MS, RETRY_CEILING_MS) as u64,
                 ))
@@ -306,13 +324,11 @@ impl ScheduleService {
         retries.recover_orphans && !retries.manual_occurrences.is_empty()
     }
 
-    fn has_ready_manual_work(&self, now_ms: i64) -> bool {
+    pub(in crate::schedules) fn has_ready_manual_work(&self, now_ms: i64) -> bool {
         if !self.lock_pending().is_empty() {
             return true;
         }
-        let state = self.lock_retries();
-        let boot_ms = state.boot_ms();
-        state.waiting.iter().any(|entry| entry.wait_ms(now_ms, boot_ms) == 0)
+        self.lock_retries().manual_retry_wait_ms(now_ms) == Some(0)
     }
 
     /// Scoped busy-expiration and orphan recovery for `EditOnly` manual runs.
