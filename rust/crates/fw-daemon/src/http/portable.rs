@@ -217,7 +217,9 @@ fn slot_refill_portable_review_pins_one_link_and_never_falls_back_locally() {
         ..Default::default()
     };
     fleet.peer_roles.insert(target.into(), PeerRole::FullWorker);
-    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    policy
+        .replace(serde_json::from_value(json!(fleet)).unwrap(), 1)
+        .unwrap();
     let live = delegate_guards::healthy();
     let telemetry =
         crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32., 17.);
