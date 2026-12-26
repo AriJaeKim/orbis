@@ -66,23 +66,25 @@ def run_doctor(
                 f"daemon probe timeout must be in (0, {MAX_DAEMON_TIMEOUT_S}], got {daemon_timeout_s}"
             )
 
-    checks: dict[str, dict[str, Any]] = {
-        "binaries": check_binaries(install_dir),
-        "claude_hooks": check_claude_hooks(home),
-        "claude_mcp": check_claude_mcp(home),
-        "manifest": check_manifest(manifest),
-        "daemon_probe": check_daemon_probe(probe_daemon_url, timeout_s=daemon_timeout_s),
-    }
+    homes = None if show_local_paths else home_pattern(home)
+    checks: dict[str, dict[str, Any]] = redact_obj(
+        {
+            "binaries": check_binaries(install_dir),
+            "claude_hooks": check_claude_hooks(home),
+            "claude_mcp": check_claude_mcp(home),
+            "manifest": check_manifest(manifest),
+        },
+        homes=homes,
+    )
+    # The probe redacts its response before applying the excerpt limit.
+    checks["daemon_probe"] = check_daemon_probe(probe_daemon_url, timeout_s=daemon_timeout_s, homes=homes)
 
     overall_pass = all(c["status"] in {"pass", "skipped"} for c in checks.values())
-    report = redact_obj(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "overall": "pass" if overall_pass else "fail",
-            "checks": checks,
-        },
-        homes=None if show_local_paths else home_pattern(home),
-    )
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "overall": "pass" if overall_pass else "fail",
+        "checks": checks,
+    }
     return report, (0 if overall_pass else 1)
 
 

@@ -249,6 +249,20 @@ class DoctorPathTests(unittest.TestCase):
                             self.assertEqual(doctor.redact_obj(text), masked)
                             self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
 
+    def test_curly_apostrophes_extend_a_shorter_configured_name(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            profile = root / "Maria d’Ávila"
+            for before, after in (('python "', '/hook.py"'), ('python "--home=', '/hook.py"'),
+                                  ('PATH="bin;', ';tools"'), ('PATH="/opt:', ':/bin"')):
+                command = f"{before}{profile}{after}"
+                expected = f"{before}~{after}"
+                for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected)),
+                                     (command.replace("’", r"\u2019"), expected)):
+                    with self.subTest(text=text):
+                        self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
+                        self.assertEqual(doctor.redact_obj(text), masked)
+
     def test_json_encoded_shell_apostrophes(self) -> None:
         for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PurePosixPath("/srv/profiles")):
             for name in ("O'Brien", "Mary d'Ávila"):
@@ -319,11 +333,26 @@ class DoctorPathTests(unittest.TestCase):
             for suffix in (" van Dyke", " d'Angelo", " de la Cruz"):
                 self.assertEqual(doctor.redact_obj(f'"{home}{suffix}/bin"', homes=known), '"~/bin"')
 
+    def test_quoted_error_suffixes_survive_without_an_exact_home_match(self) -> None:
+        for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PureWindowsPath("C:/Users")):
+            home = root / "Alice Smith"
+            for suffix in (" missing (ENOENT)", " (ENOENT)", " (EACCES)", " (WinError 2)", " not found"):
+                message = f'error: "{home}{suffix}"'
+                expected = f'error: "~{suffix}"'
+                for text, masked in ((message, expected), (json.dumps(message), json.dumps(expected))):
+                    with self.subTest(message=text):
+                        self.assertEqual(doctor.redact_obj(text), masked)
+                        for configured in (home, root / "Alice", root / "other"):
+                            self.assertEqual(doctor.redact_obj(text, homes=doctor.home_pattern(configured)), masked)
+            for suffix in (" (Work)", " (Lab)", " (Dev Team)", " (EAST)"):
+                self.assertEqual(doctor.redact_obj(f'"{home}{suffix}"'), '"~"')
+                self.assertEqual(doctor.redact_obj(f'"{home}{suffix}/bin"'), '"~/bin"')
+
     def test_raw_windows_u_directories_survive(self) -> None:
         root = PureWindowsPath("C:/Users")
         for name in ("alice", "Alice Smith"):
             home = root / name
-            for suffix in (r"\ubeef\hook.py", r"\u2024\file.py"):
+            for suffix in (r"\ubeef\hook.py", r"\u2024\file.py", r"\u2019\bin", r"\u2019Reports\bin"):
                 for prefix, quote in (("python ", '"'), ("python ", "'"), ("cannot open ", ""), ("", "")):
                     command = f"{prefix}{quote}{home}{suffix}{quote}"
                     expected = f"{prefix}{quote}~{suffix}{quote}"

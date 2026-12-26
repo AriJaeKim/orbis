@@ -491,6 +491,38 @@ class RustLiveDoctorTests(unittest.TestCase):
         self.assertEqual(len(body), doctor.MAX_PROBE_BODY_BYTES)
         self.assertEqual(self._probe(200, body)["status"], "pass")
 
+    def test_readiness_masks_home_before_cutting_the_excerpt(self) -> None:
+        limit = doctor.PROBE_EXCERPT_CHARS
+        for home, separator in (("/srv/profiles/Alice Smith", "/"), (r"D:\Profiles\Alice Smith", "\\")):
+            encoded = json.dumps(home)[1:-1]
+            start = '{"schema_version":1,"ready":true,"note":"Bearer abcdefghij","pad":"'
+            field = '","path":"'
+            padding = "x" * (limit - len(start + field + encoded) + 1)
+            prefix = start + padding + field
+            tail = json.dumps(separator + "cache" + separator + "diagnostic-details.json")[1:] + "}"
+            body = prefix + encoded + tail
+            self.assertTrue(body[:limit].endswith("Alice Smit"))
+            with _ReadyServer(200, body.encode("utf-8")) as srv:
+                for local in (False, True):
+                    with self.subTest(home=home, local=local):
+                        args = ["--home", home, "--probe-daemon", srv.url, "--json"]
+                        _, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                        self.assertEqual(err, "")
+                        probe = json.loads(out)["checks"]["daemon_probe"]
+                        self.assertEqual(probe["status"], "pass")
+                        expected = prefix.replace("abcdefghij", doctor.REDACTED) + (encoded if local else "~") + tail
+                        self.assertEqual(probe["body_excerpt"], expected[:limit])
+                        self.assertNotIn("abcdefghij", out)
+
+    def test_direct_probe_masks_a_failed_payload_but_validates_original_bytes(self) -> None:
+        profile = "/home/" + "Alice Smith"
+        payload = {"schema_version": 1, "ready": False, "api_key": "fixture-secret", "path": profile + "/bin"}
+        probe = self._probe(200, json.dumps(payload).encode("utf-8"))
+        self.assertEqual(probe["reason"], "readiness_not_ready")
+        self.assertIn('"~/bin"', probe["body_excerpt"])
+        self.assertIn(doctor.REDACTED, probe["body_excerpt"])
+        self.assertNotIn("fixture-secret", probe["body_excerpt"])
+
     def test_readiness_http_401_and_503_stay_http_status_failures(self) -> None:
         for code, body in (
             (401, b'{"schema_version":1,"error":{"code":"unauthorized"}}'),
