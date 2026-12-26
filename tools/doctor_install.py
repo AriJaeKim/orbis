@@ -11,10 +11,16 @@ from .doctor_common import (REQUIRED_BINARIES, MCP_SERVER_NAMES, _PYTHON_EXECUTA
 
 def _tokenize_command(cmd: str) -> list[str]:
     """Split a shell command string into tokens without executing anything."""
+    lexer = shlex.shlex(cmd, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if os.name == "nt":
+        # Keep Windows path separators while checking quotes even inside --arg="...".
+        lexer.escape = ""
     try:
-        return shlex.split(cmd, posix=(os.name != "nt"))
+        return list(lexer)
     except ValueError:
-        return cmd.strip().split()
+        return []
 
 
 def _token_basename(token: str) -> str:
@@ -41,10 +47,7 @@ def _is_python_command(tokens: list[str]) -> bool:
 
 def _references_binary(tokens: list[str], binary_stem: str) -> bool:
     targets = {binary_stem.lower(), f"{binary_stem.lower()}.exe"}
-    for tok in tokens:
-        if _token_basename(tok) in targets:
-            return True
-    return False
+    return bool(tokens) and _token_basename(tokens[0]) in targets
 
 
 def check_binaries(install_dir: Path) -> dict[str, Any]:

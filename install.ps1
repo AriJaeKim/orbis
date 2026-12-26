@@ -268,7 +268,7 @@ if ($DryRun) {
 }
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("orbis-install-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+[void][IO.Directory]::CreateDirectory($tempRoot)
 
 try {
     $archivePath = Join-Path $tempRoot $assetName
@@ -282,7 +282,7 @@ try {
     $expectedHash = $null
     try {
         Invoke-DownloadFile -Uri $checksumsUrl -OutFile $checksumPath
-        $expectedHash = Parse-ExpectedSha256 -Text (Get-Content -Path $checksumPath -Raw) -AssetName $assetName
+        $expectedHash = Parse-ExpectedSha256 -Text (Get-Content -LiteralPath $checksumPath -Raw) -AssetName $assetName
     } catch {
         # Fallback to per-asset .sha256 sidecar
     }
@@ -290,48 +290,70 @@ try {
     if ([string]::IsNullOrWhiteSpace($expectedHash)) {
         $sidecarPath = Join-Path $tempRoot "$assetName.sha256"
         Invoke-DownloadFile -Uri $sidecarUrl -OutFile $sidecarPath
-        $expectedHash = Parse-ExpectedSha256 -Text (Get-Content -Path $sidecarPath -Raw) -AssetName $assetName -AllowBare $true
+        $expectedHash = Parse-ExpectedSha256 -Text (Get-Content -LiteralPath $sidecarPath -Raw) -AssetName $assetName -AllowBare $true
     }
 
     if ([string]::IsNullOrWhiteSpace($expectedHash) -or $expectedHash.Length -ne $SHA256_HEX_LENGTH) {
         throw "Checksum verification failed: could not locate a valid SHA-256 hash for $assetName."
     }
 
-    $actualHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualHash -ne $expectedHash) {
         throw "SHA-256 mismatch for $assetName! Expected $expectedHash, got $actualHash. Aborting install."
     }
     Write-Host "SHA-256 verified: $actualHash"
 
-    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-    Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+    Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
 
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-
-    foreach ($binName in $REQUIRED_BINARIES) {
-        $found = Get-ChildItem -Path $extractDir -Filter $binName -Recurse -File | Select-Object -First 1
-        if ($null -eq $found -or $found.Length -lt $MIN_BINARY_BYTES) {
-            throw "Release archive is missing required binary '$binName'."
+    # Check the whole release before touching the installation.
+    $files = [ordered]@{}
+    foreach ($name in ($REQUIRED_BINARIES + $OPTIONAL_DOCS)) {
+        $found = Get-ChildItem -LiteralPath $extractDir -Filter $name -Recurse -File | Select-Object -First 1
+        if ($name -in $REQUIRED_BINARIES -and ($null -eq $found -or $found.Length -lt $MIN_BINARY_BYTES)) {
+            throw "Release archive is missing required binary '$name'."
         }
-        $destPath = Join-Path $InstallDir $binName
-        try {
-            Copy-Item -Path $found.FullName -Destination $destPath -Force
-        } catch {
-            $backupPath = "$destPath.old"
-            if (Test-Path $backupPath) { Remove-Item -Path $backupPath -Force -ErrorAction SilentlyContinue }
-            try {
-                Move-Item -Path $destPath -Destination $backupPath -Force
-                Copy-Item -Path $found.FullName -Destination $destPath -Force
-            } catch {
-                throw "Failed to replace '$destPath' (file may be in use). Stop running daemon with 'fw-daemon --stop' and retry. Details: $_"
-            }
-        }
+        if ($null -ne $found) { $files[$name] = $found.FullName }
     }
 
-    foreach ($docName in $OPTIONAL_DOCS) {
-        $docFound = Get-ChildItem -Path $extractDir -Filter $docName -Recurse -File | Select-Object -First 1
-        if ($null -ne $docFound) {
-            Copy-Item -Path $docFound.FullName -Destination (Join-Path $InstallDir $docName) -Force
+    # New-Item has no -LiteralPath on Windows PowerShell 5.1.
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    [void][IO.Directory]::CreateDirectory($InstallDir)
+    $changes = [Collections.Stack]::new()
+    $upgradeId = [Guid]::NewGuid().ToString("N")
+    try {
+        foreach ($name in $files.Keys) {
+            $destPath = Join-Path $InstallDir $name
+            $backupPath = $null
+            if (Test-Path -LiteralPath $destPath) {
+                if (-not (Test-Path -LiteralPath $destPath -PathType Leaf)) {
+                    throw "Expected a file at '$destPath'."
+                }
+                $backupPath = "$destPath.$upgradeId.old"
+                Move-Item -LiteralPath $destPath -Destination $backupPath
+            }
+            # Register before the copy, which may leave a partial file behind.
+            $changes.Push(@{ Path = $destPath; Backup = $backupPath })
+            Copy-Item -LiteralPath $files[$name] -Destination $destPath -Force
+        }
+    } catch {
+        $failure = $_
+        foreach ($change in $changes) {
+            try {
+                if ($change.Backup) {
+                    Move-Item -LiteralPath $change.Backup -Destination $change.Path -Force
+                } elseif (Test-Path -LiteralPath $change.Path -PathType Leaf) {
+                    Remove-Item -LiteralPath $change.Path -Force
+                }
+            } catch {
+                Write-Warning "Rollback failed for '$($change.Path)' (backup '$($change.Backup)'): $_"
+            }
+        }
+        throw "Failed to replace '$destPath'. Stop running daemon with 'fw-daemon --stop' and retry. Details: $failure"
+    }
+    foreach ($change in $changes) {
+        if ($change.Backup) {
+            # Windows can keep a running executable locked after the rename.
+            Remove-Item -LiteralPath $change.Backup -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -342,8 +364,9 @@ try {
         }
     }
 
-    $cliPath = Join-Path $InstallDir "fleet-watch.exe"
-    $daemonPath = Join-Path $InstallDir "fw-daemon.exe"
+    # PowerShell's call operator also expands brackets in executable paths.
+    $cliPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fleet-watch.exe"))
+    $daemonPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fw-daemon.exe"))
 
     Write-Host ""
     Write-Host "Orbis $tag installed to $InstallDir"
@@ -370,8 +393,8 @@ try {
         Write-Host "  3. Optional persistent startup    : fw-daemon --install-service"
     }
 } finally {
-    if (Test-Path $tempRoot) {
-        Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $tempRoot) {
+        Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 } -Version $Version -InstallDir $InstallDir -Repo $Repo -BaseUrl $BaseUrl -DryRun ([bool]$DryRun) -InstallService ([bool]$InstallService) -NoPath ([bool]$NoPath)

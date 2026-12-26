@@ -1,8 +1,12 @@
 """Loopback daemon and readiness response validation."""
 from __future__ import annotations
+import http.client
 import ipaddress
 import json
 import re
+import socket
+import threading
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -63,6 +67,35 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect blocked", headers, fp)
 
 
+class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Interrupt blocked header and body reads, even when bytes keep arriving."""
+
+    def __init__(self, deadline: float):
+        super().__init__()
+        self.deadline = deadline
+        self.timer: threading.Timer | None = None
+
+    def do_open(self, http_class, req, **kwargs):
+        def connect(host, **options):
+            conn = http_class(host, **options)
+            conn.connect()
+            # urllib detaches the socket after reading headers. Keep the socket
+            # itself so the deadline also interrupts a buffered or chunked read.
+            sock = conn.sock
+
+            def expire():
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # The response already closed.
+
+            self.timer = threading.Timer(max(0, self.deadline - time.monotonic()), expire)
+            self.timer.start()
+            return conn
+
+        return super().do_open(connect, req, **kwargs)
+
+
 def _readiness_excerpt(body: bytes, homes: re.Pattern[str] | None) -> str:
     """Mask decoded JSON fields before truncation, independently of validation."""
     try:
@@ -94,16 +127,20 @@ def check_daemon_probe(
         }
 
     ready_url = validate_loopback_daemon_url(probe_url)
-    if timeout_s <= 0 or timeout_s > MAX_DAEMON_TIMEOUT_S:
+    if not 0 < timeout_s <= MAX_DAEMON_TIMEOUT_S:
         raise ConfigError(f"daemon probe timeout must be in (0, {MAX_DAEMON_TIMEOUT_S}], got {timeout_s}")
 
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    deadline = time.monotonic() + timeout_s
+    handler = _DeadlineHandler(deadline)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler(), handler)
     req = urllib.request.Request(ready_url, method="GET", headers={"Accept": "application/json"})
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=max(0, deadline - time.monotonic())) as resp:
             http_status = int(getattr(resp, "status", resp.getcode()))
             # One byte past the ceiling tells "exactly at the limit" from "over it".
             body_bytes = resp.read(MAX_PROBE_BODY_BYTES + 1)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
     except urllib.error.HTTPError as exc:
         exc.close()
         return {
@@ -113,14 +150,18 @@ def check_daemon_probe(
             "failure_kind": PROBE_FAILURE_HTTP_STATUS,
             "reason": redact_text(f"http_error_{exc.code}"),
         }
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (http.client.HTTPException, OSError) as exc:
+        reason = "timed out" if time.monotonic() >= deadline else str(exc)
         return {
             "status": "fail",
             "url": ready_url,
             "http_status": None,
             "failure_kind": PROBE_FAILURE_CONNECTION,
-            "reason": redact_obj(f"connection_error: {exc}", homes=homes),
+            "reason": redact_obj(f"connection_error: {reason}", homes=homes),
         }
+    finally:
+        if handler.timer is not None:
+            handler.timer.cancel()
 
     oversized = len(body_bytes) > MAX_PROBE_BODY_BYTES
     body_bytes = body_bytes[:MAX_PROBE_BODY_BYTES]
