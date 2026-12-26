@@ -195,6 +195,58 @@ fn inline_turn_cannot_take_a_staggered_ml_batch_and_cancellation_releases_the_qu
 }
 
 #[test]
+fn approval_retry_uses_the_same_fingerprint_as_the_denied_prompt_with_history() {
+    let approval = |history: &str, retry: bool| {
+        let f = Fixture::new("auto", "auto", true);
+        let policy = f.ctx.auto_policy.as_ref().unwrap();
+        let approvals = ApprovalInboxStore::new(policy.state_dir());
+        let store = f.sessions.thread_store();
+        let append = |text: &str| {
+            store
+                .lock()
+                .unwrap()
+                .append_message(
+                    ID,
+                    crate::threads::NewMessage {
+                        id: None,
+                        role: "user".into(),
+                        content: text.into(),
+                        partial: false,
+                        finish_reason: None,
+                    },
+                    now(),
+                )
+                .unwrap();
+        };
+        append(history);
+        f.sensitive();
+        if retry {
+            let path = approvals.path();
+            fs::write(&path, "{bad").unwrap();
+            assert_eq!(
+                f.drain(&AccountWatchDrainer::new()),
+                DrainOutcome::Failed {
+                    status: 503,
+                    code: "approval_inbox_unavailable".into()
+                }
+            );
+            append("New context after the decision");
+            fs::rename(&path, path.with_extension("bad")).unwrap();
+        }
+        assert_eq!(
+            f.drain(&AccountWatchDrainer::new()),
+            DrainOutcome::Blocked("auto_delegate_requires_confirmation".into())
+        );
+        let mut records = approvals.list_pending().unwrap();
+        assert_eq!(records.len(), 1);
+        records.pop().unwrap().summary
+    };
+    let immediate = approval("Follow up on the first article", false);
+    assert_ne!(immediate, approval("Review the second article", false));
+    assert_eq!(immediate, approval("Follow up on the first article", true));
+}
+
+#[test]
 fn failed_approval_notification_retries_without_new_denials() {
     for full in [false, true] {
         let f = Fixture::new("auto", "auto", true);
@@ -202,7 +254,11 @@ fn failed_approval_notification_retries_without_new_denials() {
         let approvals = ApprovalInboxStore::new(policy.state_dir());
         let path = approvals.path();
         let seed = approvals
-            .request_delegate_review("other", "seed", f.ctx.now.timestamp_millis())
+            .request_delegate_review_digest(
+                "other",
+                &ApprovalInboxStore::review_digest("seed"),
+                f.ctx.now.timestamp_millis(),
+            )
             .unwrap();
         let original = fs::read(&path).unwrap();
         if full {

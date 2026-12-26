@@ -307,18 +307,18 @@ fn place_admitted_delegate(
                 .map_err(map_service_error)?;
         }
         let risk_text = task.risk_text(&input.prompt, input.task_packet.as_ref());
+        let context = crate::auto_policy::DelegatePolicyInput {
+            task: &task, risk_text: &risk_text, review: balance.review,
+        };
         let (mut route_policy, admitted, classification) = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some((&task, &risk_text)), || {
+            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some(context), || {
                 let parent = svc
                     .get_thread(&input.parent_thread_id)
                     .map_err(|err| match err {
                         ServiceError::NotFound(_) => (404, "not_found"),
                         _ => (503, "auto_policy_unavailable"),
                     })?;
-                if parent.archived {
-                    return Err((409, "thread_archived"));
-                }
-                Ok(())
+                if parent.archived { Err((409, "thread_archived")) } else { Ok(()) }
             })
             .map_err(|(status, code)| error(status, code))?;
         if input.task_kind.is_none() {

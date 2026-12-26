@@ -251,7 +251,7 @@ fn failed_placement_retries_the_same_wake_without_inline_fallback() {
     f.queue(1);
     let drainer = AccountWatchDrainer::new();
     let inbox = f.sessions.wake_inbox();
-    let seq = inbox.pending_for_prompt(ID)[0].sequence;
+    let post = inbox.pending_for_prompt(ID)[0].clone();
     f.ctx.delegation.as_mut().unwrap().live = None;
     assert_eq!(
         f.drain(&drainer),
@@ -266,9 +266,10 @@ fn failed_placement_retries_the_same_wake_without_inline_fallback() {
             .is_none()
     );
     assert_eq!(
-        inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0].sequence,
-        seq
+        inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0],
+        post
     );
+    assert!(inbox.pending_for_prompt(ID).contains(&post));
     assert!(f.runner.recorded_runs().is_empty());
     f.ctx.delegation.as_mut().unwrap().live = Some(delegate_guards::healthy());
     f.runner.set_behavior(StubBehavior::FailStart {
@@ -282,9 +283,10 @@ fn failed_placement_retries_the_same_wake_without_inline_fallback() {
         }
     );
     assert_eq!(
-        inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0].sequence,
-        seq
+        inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0],
+        post
     );
+    assert!(inbox.pending_for_prompt(ID).contains(&post));
     f.runner.set_behavior(StubBehavior::StayWorking);
     assert_eq!(f.drain(&drainer), DrainOutcome::Delivered { remaining: 0 });
     assert_eq!(f.drain(&drainer), DrainOutcome::NothingPending);

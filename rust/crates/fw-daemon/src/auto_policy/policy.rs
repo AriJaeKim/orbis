@@ -258,6 +258,19 @@ impl fmt::Display for AutoPolicyError {
 
 impl std::error::Error for AutoPolicyError {}
 
+/// A caller that can retry a notification needs the fingerprint of the exact
+/// packet denied by policy, including recorded history and project context.
+pub(crate) enum DelegateReview {
+    Requested,
+    NotificationPending(String),
+}
+
+pub(crate) struct DelegatePolicyInput<'a> {
+    pub task: &'a crate::dispatch_eval::DispatchEvalRequest,
+    pub risk_text: &'a str,
+    pub review: Option<&'a std::cell::OnceCell<DelegateReview>>,
+}
+
 /// Atomic, fail-closed store for `<state_dir>/auto-policy.json`.
 #[derive(Debug, Clone)]
 pub struct AutoPolicyStore {
@@ -300,7 +313,7 @@ impl AutoPolicyStore {
         &self,
         session: &str,
         prompt: &str,
-        task: Option<(&crate::dispatch_eval::DispatchEvalRequest, &str)>,
+        input: Option<DelegatePolicyInput<'_>>,
         verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
     ) -> Result<(AutoRoutePolicy, AutoPolicy, ClassifyPromptResponse), (u16, &'static str)> {
         let mut breaker = self
@@ -315,25 +328,34 @@ impl AutoPolicyStore {
         // with a decision that would put a removed session back into the table.
         verify_active_session()?;
         breaker.check(session, AUTO_DELEGATE_ACTOR)?;
-        let (paths, risk_text) = task.map_or((&[][..], prompt), |(t, text)| (t.paths(), text));
+        let (paths, risk_text) = input.as_ref()
+            .map_or((&[][..], prompt), |context| (context.task.paths(), context.risk_text));
         let launch_confirmation = self.security.requires_confirmation(risk_text, paths)?;
         let classified = policy.classify_for_dispatch(Some(self), prompt, risk_text, paths);
         let response = classified.response.clone();
         let mut routing = AutoRoutePolicy::from_classification(&policy, classified, None);
         routing.requires_action_confirmation |= launch_confirmation;
-        if let Some((task, _)) = task {
-            routing.apply_delegate_constraints(task.has_ml_context(), task);
+        if let Some(context) = &input {
+            routing.apply_delegate_constraints(context.task.has_ml_context(), context.task);
         }
         if self.security.forbid_unsafe_auto_approve() && routing.needs_delegate_approval() {
             breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
             drop(breaker);
             use crate::approval_inbox::{ApprovalError, ApprovalInboxStore};
-            ApprovalInboxStore::new(&self.state_dir)
-                .request_delegate_review(session, prompt, Utc::now().timestamp_millis())
-                .map_err(|err| match err {
-                    ApprovalError::QueueFull => (429, "approval_inbox_full"),
-                    _ => (503, "approval_inbox_unavailable"),
-                })?;
+            let digest = ApprovalInboxStore::review_digest(prompt);
+            let result = ApprovalInboxStore::new(&self.state_dir)
+                .request_delegate_review_digest(session, &digest, Utc::now().timestamp_millis());
+            if let Some(review) = input.and_then(|context| context.review) {
+                let _ = review.set(if result.is_ok() {
+                    DelegateReview::Requested
+                } else {
+                    DelegateReview::NotificationPending(digest)
+                });
+            }
+            result.map_err(|err| match err {
+                ApprovalError::QueueFull => (429, "approval_inbox_full"),
+                _ => (503, "approval_inbox_unavailable"),
+            })?;
             return Err((409, "auto_delegate_requires_confirmation"));
         }
         breaker.record_allow(session, AUTO_DELEGATE_ACTOR);

@@ -291,6 +291,9 @@ pub(super) fn delegate_turn<'a>(
     if config.is_some_and(estopped) {
         return error(503, crate::estop::BLOCKED);
     }
+    let Some(host) = &turn.delegation else {
+        return error(503, "sessions_unavailable");
+    };
     // Ordinary delegates get the raw task. Only a drain owns a batch, and its
     // receipt must be saved before those exact sequences can be acknowledged.
     let mut prompt = req.prompt;
@@ -301,13 +304,9 @@ pub(super) fn delegate_turn<'a>(
     }
     let augmentation = turn.account_watch
         .map(|batch| prompt_preparation::PromptAugmentation::account_watch(&mut prompt, batch));
-    let review = turn.account_watch.map(|_| crate::approval_inbox::ApprovalInboxStore::review_digest(&prompt));
     input["prompt"] = Value::String(prompt);
-    let Some(host) = &turn.delegation else {
-        return error(503, "sessions_unavailable");
-    };
     if let Some(Err(response)) = turn.durable.as_mut().map(durable_turn::Running::launch) {
-        return response;
+        return watch::launch_failed(turn.account_watch, config, None, response);
     }
     // Register the child before launch when its id is known. A completion that
     // lands before registration is recorded as a delivery and applied then.
@@ -316,9 +315,10 @@ pub(super) fn delegate_turn<'a>(
     if let (Some(running), Some(parent), Some(child)) = (turn.durable.as_ref(), &parent, &known_child)
         && let Err(err) = running.register_child(parent, child)
     {
-        return err.response();
+        return watch::launch_failed(turn.account_watch, config, None, err.response());
     }
     let started = Instant::now();
+    let review = std::cell::OnceCell::new();
     let (worker, remote) = match host.launch(
         input,
         &resolved.history,
@@ -327,10 +327,11 @@ pub(super) fn delegate_turn<'a>(
         snap,
         config.and_then(|c| c.task_routing_toggles.as_ref()),
         services.auto_policy,
+        turn.account_watch.map(|_| &review),
         now,
     ) {
         Ok(worker) => worker,
-        Err(response) => return watch::hold_confirmation(turn.account_watch, config, review, response),
+        Err(response) => return watch::launch_failed(turn.account_watch, config, review.into_inner(), response),
     };
     turn.dispatched = true;
     if remote.is_none() && known_child.is_none()

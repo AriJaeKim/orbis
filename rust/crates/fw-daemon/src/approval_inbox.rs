@@ -394,22 +394,13 @@ impl ApprovalInboxStore {
         self.enqueue(new, now_ms, false)
     }
 
-    /// Repeated guard denials for the same turn share one pending request. A
-    /// recorded decision never grants permission to execute a subsequent turn.
-    pub(crate) fn request_delegate_review(
-        &self,
-        session: &str,
-        prompt: &str,
-        now_ms: i64,
-    ) -> Result<ApprovalRecord, ApprovalError> {
-        self.request_delegate_review_digest(session, &Self::review_digest(prompt), now_ms)
-    }
-
     pub(crate) fn review_digest(prompt: &str) -> String {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(prompt.as_bytes()))
     }
 
+    /// Repeated guard denials for the same turn share one pending request. A
+    /// recorded decision never grants permission to execute a subsequent turn.
     pub(crate) fn request_delegate_review_digest(
         &self, session: &str, fingerprint: &str, now_ms: i64,
     ) -> Result<ApprovalRecord, ApprovalError> {

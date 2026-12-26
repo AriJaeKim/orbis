@@ -5,7 +5,8 @@
 use super::*;
 use crate::{
     approval_inbox::{ApprovalError, ApprovalInboxStore},
-    threads::{DelegateState, StoreError},
+    auto_policy::DelegateReview,
+    threads::{DelegateRun, DelegateState, StoreError, ThreadStore},
     wake_inbox::{AccountDispatch, InboxEvent},
 };
 
@@ -37,31 +38,63 @@ pub(super) fn claim(
         .map_err(|_| unavailable())
 }
 
-pub(super) fn hold_confirmation(
+/// Only absence or a verified launch rejection makes these posts available again.
+fn claimed_worker(
+    store: &ThreadStore,
+    id: &str,
+    thread: &str,
+    sequences: &[u64],
+) -> Result<Option<DelegateRun>, Response> {
+    let (worker, failed_to_start) = match store.delegate_launch_status(id) {
+        Ok(status) => status,
+        Err(StoreError::NotFound(_)) => return Ok(None),
+        Err(_) => return Err(unavailable()),
+    };
+    let expected = fingerprint(thread, sequences)?;
+    if worker.parent_thread_id != thread || worker.prompt_fingerprint.as_ref() != Some(&expected) {
+        return Err(unavailable());
+    }
+    Ok((!failed_to_start).then_some(worker))
+}
+
+pub(super) fn launch_failed(
     batch: Option<&[InboxEvent]>,
     config: Option<&WebHostConfig>,
-    review: Option<String>,
+    review: Option<DelegateReview>,
     response: Response,
 ) -> Response {
-    let Some(((batch, cfg), digest)) = batch.zip(config).zip(review) else {
+    let Some((batch, cfg)) = batch.zip(config) else {
         return response;
     };
-    let Ok(body) = serde_json::from_slice::<Value>(&response.body) else {
-        return response;
-    };
-    // The policy already counted the denial, even when its notification failed.
-    let hold = match (response.status, body["error"]["code"].as_str()) {
-        (409, Some(CONFIRMATION)) => AccountDispatch::AwaitingConfirmation,
-        (429, Some("approval_inbox_full")) | (503, Some("approval_inbox_unavailable")) => {
-            AccountDispatch::NotificationPending { digest }
+    let inbox = &cfg.prompt_wake_inbox;
+    let dispatch = match review {
+        Some(DelegateReview::Requested) => Some(AccountDispatch::AwaitingConfirmation),
+        Some(DelegateReview::NotificationPending(digest)) => {
+            Some(AccountDispatch::NotificationPending { digest })
         }
-        _ => return response,
+        None => {
+            // A transport error can arrive after the worker started. Preserve the
+            // claim unless the run store positively rules that out.
+            let Some(first) = batch.first() else {
+                return response;
+            };
+            let Some(AccountDispatch::Worker { id, sequences }) = inbox.account_dispatch(first)
+            else {
+                return response;
+            };
+            let Some(store) = cfg.prompt_threads.as_ref().and_then(|s| s.lock().ok()) else {
+                return response;
+            };
+            if !matches!(
+                claimed_worker(&store, &id, &first.thread_id, &sequences),
+                Ok(None)
+            ) {
+                return response;
+            }
+            None
+        }
     };
-    if cfg
-        .prompt_wake_inbox
-        .set_account_dispatch(batch, Some(hold))
-        .is_err()
-    {
+    if inbox.set_account_dispatch(batch, dispatch).is_err() {
         return unavailable();
     }
     response
@@ -140,34 +173,21 @@ pub(in crate::web_host_routes) fn resume(
     else {
         return Some(unavailable());
     };
-    let release = || {
-        let count = batch
-            .iter()
-            .take_while(|ev| sequences.contains(&ev.sequence))
-            .count();
-        inbox
-            .set_account_dispatch(&batch[..count], None)
-            .err()
-            .map(|_| unavailable())
-    };
-    let (worker, failed_to_start) = match store.delegate_launch_status(&id) {
-        Ok(status) => status,
-        Err(StoreError::NotFound(_)) => {
+    let worker = match claimed_worker(&store, &id, thread, &sequences) {
+        Ok(Some(worker)) => worker,
+        Ok(None) => {
             drop(store);
-            return release();
+            let count = batch
+                .iter()
+                .take_while(|ev| sequences.contains(&ev.sequence))
+                .count();
+            return inbox
+                .set_account_dispatch(&batch[..count], None)
+                .err()
+                .map(|_| unavailable());
         }
-        Err(_) => return Some(unavailable()),
+        Err(response) => return Some(response),
     };
-    let Ok(expected) = fingerprint(thread, &sequences) else {
-        return Some(unavailable());
-    };
-    if worker.parent_thread_id != *thread || worker.prompt_fingerprint.as_ref() != Some(&expected) {
-        return Some(unavailable());
-    }
-    if failed_to_start {
-        drop(store);
-        return release();
-    }
     let reply = match receipt(&worker) {
         Ok(reply) => reply,
         Err(response) => return Some(response),
