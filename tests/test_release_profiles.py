@@ -381,6 +381,64 @@ class ReleaseProfileTests(unittest.TestCase):
                     self.assertNotIn(stage.name + "/" + uu.BUILD_RECORD, names)
                 self.assertEqual(Path(str(archive) + ".sha256").read_text().split()[0], uu.sha256_file(archive))
 
+    def test_native_disk_full_leaves_no_partial_outputs_and_signing_can_retry(self):
+        import errno
+        import tarfile
+        import zipfile
+        uu = release.UU
+        with self.native_build(["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]) as stages:
+            seed = os.environ["ORBIS_GOLDEN_RELEASE_SEED"]
+            for cls, method in ((zipfile.ZipFile, "write"), (tarfile.TarFile, "add"), (Path, "write_text")):
+                original = getattr(cls, method)
+
+                def disk_full(obj, *args, **kwargs):
+                    original(obj, *args, **kwargs)
+                    raise OSError(errno.ENOSPC, "disk full")
+
+                with self.subTest(method=method), patch.object(cls, method, disk_full):
+                    os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
+                    with self.assertRaises(OSError) as error:
+                        uu.sign_native()
+                    self.assertEqual(error.exception.errno, errno.ENOSPC)
+                    self.assertEqual(list(Path("release-out").iterdir()), [])
+                    for stage in stages:
+                        self.assertFalse((stage / uu.GOLDEN_FILE).exists())
+                        self.assertFalse(any(p.is_dir() for p in stage.iterdir()))
+
+            os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
+            uu.sign_native()
+            self.assertEqual(len(list(Path("release-out").iterdir())), 4)
+            for stage in stages:
+                self.assertTrue((stage / uu.GOLDEN_FILE).is_file())
+
+    def test_native_promotion_rolls_back_only_its_own_outputs(self):
+        uu = release.UU
+        with self.native_build(["x86_64-pc-windows-msvc"]) as (stage,):
+            dest = Path("release-out") / (stage.name + ".zip")
+            dest.parent.mkdir()
+            dest.write_bytes(b"existing release")
+            with self.assertRaises(FileExistsError):
+                uu.sign_native()
+            self.assertEqual(dest.read_bytes(), b"existing release")
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+            self.assertFalse((stage / uu.GOLDEN_FILE).exists())
+
+    def test_native_readback_catches_executable_truncated_after_input_check(self):
+        uu = release.UU
+        with self.native_build(["x86_64-pc-windows-msvc"]) as (stage,):
+            sign = uu.sign_images
+
+            def truncate(*args):
+                sidecar = sign(*args)
+                (stage / "fleet-watch.exe").write_bytes(b"")
+                return sidecar
+
+            with patch.object(uu, "sign_images", side_effect=truncate):
+                with self.assertRaisesRegex(uu.Refused, "archived executable"):
+                    uu.sign_native()
+            self.assertEqual(list(Path("release-out").iterdir()), [])
+            self.assertFalse((stage / uu.GOLDEN_FILE).exists())
+
     def test_native_refuses_unverified_builds_before_signing(self):
         uu = release.UU
         target = "x86_64-unknown-linux-gnu"

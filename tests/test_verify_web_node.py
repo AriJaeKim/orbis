@@ -1,4 +1,4 @@
-"""CORE runs every node:test suite and reads its counts."""
+"""Suite discovery and streaming counts for node:test and unittest."""
 import importlib.util
 from pathlib import Path
 import sys
@@ -11,7 +11,7 @@ _spec.loader.exec_module(verify)
 
 
 def summary(*lines):
-    """A child process that prints node --test summary lines."""
+    """A child process that prints test summary lines."""
     code = "".join(f"print({line!r});" for line in lines)
     return [sys.executable, "-X", "utf8", "-c", code]
 
@@ -67,6 +67,26 @@ class WebNodeSuites(unittest.TestCase):
             self.assertEqual(verify.web_node_tests(root), [])
             result = verify.run_web_node(root)
             self.assertEqual((result["returncode"], result["ran"], result["failed"]), (1, 0, 1))
+
+
+class UnittestSummaries(unittest.TestCase):
+    def check_counts(self, total, result, *, skipped, failed, code):
+        command = summary(f"Ran {total} tests in 0.001s", "", result)
+        row = verify.run("python", command, emit=lambda line: None)
+        self.assertEqual((row["ran"], row["skipped"], row["failed"], row["returncode"]),
+                         (total, skipped, failed, code))
+
+    def test_expected_failures_do_not_cancel_passing_tests(self):
+        self.check_counts(2, "OK (expected failures=1)", skipped=1, failed=0, code=0)
+        self.check_counts(4, "OK (skipped=1, expected failures=2)", skipped=3, failed=0, code=0)
+
+    def test_no_passing_tests_still_fails_closed(self):
+        self.check_counts(2, "OK (expected failures=2)", skipped=2, failed=1, code=1)
+
+    def test_genuine_failures_are_counted_even_on_zero_exit(self):
+        self.check_counts(4, "FAILED (failures=2, expected failures=1)", skipped=1, failed=2, code=1)
+        self.check_counts(5, "FAILED (errors=1, expected failures=1, unexpected successes=1)",
+                          skipped=1, failed=2, code=1)
 
 
 if __name__ == "__main__":
