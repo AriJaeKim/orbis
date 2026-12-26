@@ -166,9 +166,9 @@
     cancelBtn.addEventListener("click", handleCancel);
     // Handle the top prompt before the script preview's document capture listener.
     window.addEventListener("keydown", (ev) => {
-      if (!activeRequest || ev.defaultPrevented || ev.isComposing ||
-          (ev.key !== "Tab" && ev.key !== "Escape") || window.__fwLayerOccluded?.(backdrop)) return;
+      if (!activeRequest || (ev.key !== "Tab" && ev.key !== "Escape") || window.__fwLayerOccluded?.(backdrop)) return;
       ev.stopImmediatePropagation();
+      if (ev.defaultPrevented || ev.isComposing) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         handleCancel();

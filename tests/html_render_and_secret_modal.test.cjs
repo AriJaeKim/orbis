@@ -280,20 +280,37 @@ for (const first of ["script preview", "secret prompt"]) {
     pending = [{ request_id: "current" }];
     await w.__fwPollPendingSecrets({ force: true });
     const prompt = w.document.getElementById("fwSecretPromptBackdrop");
-    assert.ok(prompt.contains(w.document.activeElement));
-    let otherEscapes = 0;
-    w.addEventListener("keydown", ev => { if (ev.key === "Escape") otherEscapes++; }, true);
+    const input = prompt.querySelector(".fw-secret-input");
+    assert.equal(w.document.activeElement, input);
+    const otherKeys = [];
+    w.addEventListener("keydown", ev => otherKeys.push(ev.key), true);
+    for (const guard of ["isComposing", "defaultPrevented"]) {
+      for (const key of ["Escape", "Tab"]) {
+        const event = new w.KeyboardEvent("keydown", {
+          key, bubbles: true, cancelable: true, shiftKey: key === "Tab", isComposing: guard === "isComposing",
+        });
+        if (guard === "defaultPrevented") event.preventDefault();
+        input.dispatchEvent(event);
+        await tick();
+        assert.ok(preview.isConnected, `${guard} ${key} must leave the preview open`);
+        assert.ok(prompt.classList.contains("is-open"));
+        assert.equal(w.document.activeElement, input);
+        assert.equal(event.defaultPrevented, guard === "defaultPrevented");
+        assert.deepEqual(otherKeys, [], `${guard} ${key} must not reach later listeners`);
+      }
+    }
+
     assert.equal(press(w, "Escape"), true);
     await tick();
     assert.equal(prompt.classList.contains("is-open"), false);
     assert.ok(preview.isConnected, "the underlying preview stays open");
     assert.equal(w.document.activeElement, close);
-    assert.equal(otherEscapes, 0, "later window listeners do not handle the same Escape");
+    assert.deepEqual(otherKeys, [], "later window listeners do not handle the same Escape");
 
     assert.equal(press(w, "Escape"), true);
     assert.equal(preview.isConnected, false);
     assert.equal(w.document.activeElement, view);
-    assert.equal(otherEscapes, 1);
+    assert.deepEqual(otherKeys, ["Escape"]);
   });
 }
 
