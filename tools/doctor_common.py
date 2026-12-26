@@ -40,12 +40,14 @@ _POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))
 # A shell apostrophe closes and reopens a quote, even inside an option.
 _APOSTROPHE = r"(?:'|\\u0027)"
 _SHELL_APOSTROPHE = rf"""{_APOSTROPHE}(?:\\?"{_APOSTROPHE}\\?"|\\{{1,2}}{_APOSTROPHE}){_APOSTROPHE}"""
-_POSIX_ESCAPE = r"\\{1,2}[' ]"
+_POSIX_ESCAPE = rf"\\{{1,2}}(?:{_APOSTROPHE}| )"
 _JSON_SEPARATOR = r"\\u00(?:2[fF]|5[cC])"
 # A closing quote and an encoded path separator belong to the surrounding text.
-_JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR}|\\u002[27](?!\w))\\u[0-9a-fA-F]{{4}}"
+_JSON_CODEPOINT = r"\\u[0-9a-fA-F]{4}"
+_JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR}|\\u002[27](?!\w|{_JSON_CODEPOINT})){_JSON_CODEPOINT}"
 _ESCAPED_CHAR = rf"(?:{_JSON_ESCAPE}|{_POSIX_ESCAPE})"
-_HOME_CHAR = rf"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{{}}]|(?<=\w)'(?=\w)|{_SHELL_APOSTROPHE})"""
+_NAME_LETTER = rf"(?:\w|{_JSON_ESCAPE})"
+_HOME_CHAR = rf"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{{}}]|(?<=\w)'(?={_NAME_LETTER})|{_SHELL_APOSTROPHE})"""
 _HOME_WORD = _HOME_CHAR + "+"
 _RAW_WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:\\users\\)"
 _WINDOWS_SEPARATOR = rf"(?:{_JSON_SEPARATOR}|[/\\]+)"
@@ -82,19 +84,26 @@ def _home_component(body: str, guard: str = "") -> str:
     )
 
 
-_QUOTED_END = rf"(?=[/\\:;=|<>?*]|\s*&&|\s-|(?!{_SHELL_APOSTROPHE})(?P=quote)(?!\w))"
+_QUOTED_END = rf"(?=[/\\:;=|<>?*]|\s*&&|\s-|(?!{_SHELL_APOSTROPHE})(?P=quote)(?!{_NAME_LETTER}))"
 _QUOTED_BODY = (
     rf"(?=(?P=quote)){_SHELL_APOSTROPHE}"
-    rf"|(?!(?P=quote)(?!\w)|{_COMMAND_BREAK})[^/\\\r\n:<>|?*;=]"
+    rf"|(?!(?P=quote)(?!{_NAME_LETTER})|{_COMMAND_BREAK})[^/\\\r\n:<>|?*;=]"
 )
 _QUOTED_NAME = _home_component(_QUOTED_BODY, rf"(?!{_PLAIN_WORDS}{_QUOTED_END})")
 # A quote may enclose an entire option or path list. Only continue past
 # spaces for a surname, allowing lowercase particles such as "de la".
-_SURNAME = rf"(?=(?:[a-z]+(?:{_APOSTROPHE}|{_SHELL_APOSTROPHE}|\\{{1,2}}'))?(?:[A-Z]|{_JSON_ESCAPE}))"
+# Accept initials outside ASCII, including scripts without case. Lowercase
+# ASCII words still need a following surname or an apostrophe.
+_INITIAL = rf"(?:[^\W\d_a-z]|{_JSON_ESCAPE})"
+_SURNAME = rf"(?=(?:[a-z]+(?:{_APOSTROPHE}|{_SHELL_APOSTROPHE}|{_POSIX_ESCAPE}))?{_INITIAL})"
 _MULTI_WORD = _home_component(rf"{_HOME_CHAR}|(?: +[a-z]+)* +{_SURNAME}")
+_QUOTED_OPTION = rf"""(?:(?<=['"])|{_AFTER_JSON_QUOTE})(?P<option>[\w.-]+=)"""
+# Within an option the opening quote precedes the flag. Otherwise require
+# a list separator or an encoded quote before extending a multiword name.
+_VALUE_START = rf"(?(option)|(?:(?<=[;:])|{_AFTER_JSON_QUOTE}))"
 _FULL_NAME = (
     rf"""(?<=(?P<quote>['"])){_QUOTED_NAME}(?<![\s&]){_QUOTED_END}"""
-    rf"""|(?:(?<=[=;:])|{_AFTER_JSON_QUOTE}){_MULTI_WORD}(?=[/\\'":;]|\Z)"""
+    rf"""|{_VALUE_START}{_MULTI_WORD}(?=[/\\'":;]|\Z)"""
     rf"|^{_PROFILE_ROOT}{_HOME_WORD} +[A-Z][\w-]*'[A-Z][\w-]*(?=[/\\]|\Z)"
 )
 # A standalone executable path can contain shell punctuation too. Leave
@@ -104,8 +113,19 @@ _BARE_NAME = _home_component(
     rf"(?!{_PLAIN_WORDS}[/\\])",
 )
 _BARE_PATH = rf"""^{_BARE_NAME}(?<![\s&])(?=[/\\][^\r\n:"<>|]+\Z)"""
-_UNQUOTED_HOME = rf"{_MULTI_WORD}(?=[/\\])|{_home_component(_HOME_CHAR)}"
-_STANDARD_HOME = re.compile(rf"{_URL}|{_FULL_NAME}|{_BARE_PATH}|{_UNQUOTED_HOME}")
+# An unescaped space in a shell command starts another argument. Only
+# extend an unquoted name in a standalone path or a diagnostic message.
+_DIAGNOSTIC_START = r"(?i:(?<=cannot open )|(?<=failed to open )|(?<=error: )|(?<=missing: ))"
+_UNQUOTED_HOME = rf"{_DIAGNOSTIC_START}{_MULTI_WORD}(?=[/\\])|{_home_component(_HOME_CHAR)}"
+
+
+def _compile_homes(priority: str = "", fallback: str = "") -> re.Pattern[str]:
+    # Keep configured paths ahead of the generic rules even in a quoted option.
+    choices = "|".join(filter(None, (priority, _FULL_NAME, _BARE_PATH, fallback, _UNQUOTED_HOME)))
+    return re.compile(rf"{_URL}|(?:{_QUOTED_OPTION})?(?:{choices})")
+
+
+_STANDARD_HOME = _compile_homes()
 _USER_ROUTE = re.compile(r"path:/users/[\w.-]+")
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -206,7 +226,9 @@ def _home_literal(home: PurePath, path: str) -> str:
             encoded.append("".join(f"%{byte:02X}" for byte in variant.encode("utf-8", "surrogateescape")))
             # JSON can escape ASCII too. Let json.dumps handle surrogate pairs.
             escaped = "".join(rf"\u{ord(c):04x}" if c.isascii() else json.dumps(c)[1:-1] for c in variant)
-            encoded.append(re.escape(escaped).replace(r"\\", r"\\{1,2}"))
+            # JSON can double a shell backslash and encode the apostrophe too.
+            slashes = r"\\{1,3}" if char == "'" and not windows else r"\\{1,2}"
+            encoded.append(re.escape(escaped).replace(r"\\", slashes))
         # Hex digits ignore case even when the literal path is case sensitive.
         parts.append(rf"(?:{raw}|(?i:{'|'.join(encoded)}))")
     literal = "".join(parts)
@@ -249,13 +271,12 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     if is_windows:
         raw = re.escape(path.replace("/", "\\"))
         raw_windows = rf"|{start}(?i:{raw})(?={_JSON_ESCAPE})"
-    return re.compile(
-        rf"{_URL}|{configured}(?!{_SHELL_APOSTROPHE}|{escape})"
-        r"""(?=$|[/\\":;=|<>?#*]|'(?!\w)|&&|\s+-|(?i:%2f|%5c)"""
-        rf"""|{_PROSE}(?=$|[/\\":;]|'(?!\w)))"""
-        rf"|{_FULL_NAME}|{_BARE_PATH}"
-        rf"|{configured}(?=[\s,&)\]}}]){raw_windows}|{_UNQUOTED_HOME}"
+    priority = (
+        rf"{configured}(?!{_SHELL_APOSTROPHE}|{escape})"
+        rf"""(?=$|[/\\":;=|<>?#*]|'(?!{_NAME_LETTER})|&&|\s+-|(?i:%2f|%5c)"""
+        rf"""|{_PROSE}(?=$|[^\w\s'-]|'(?!{_NAME_LETTER})))"""
     )
+    return _compile_homes(priority, rf"{configured}(?=[\s,&)\]}}]){raw_windows}")
 
 
 def _home_replacement(match: re.Match[str]) -> str:
@@ -264,7 +285,8 @@ def _home_replacement(match: re.Match[str]) -> str:
     start = match.start()
     if match.string[max(0, start - len(authority)):start].lower() == authority:
         return "/~"
-    return match.groupdict().get("scheme") or "~"
+    groups = match.groupdict()
+    return groups.get("scheme") or (groups.get("option") or "") + "~"
 
 
 def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> Any:

@@ -225,12 +225,14 @@ class DoctorPathTests(unittest.TestCase):
         for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PureWindowsPath("C:/Users")):
             masked_path = type(root)("~") / "hook.py"
             expected = f'python "--home={masked_path}"'
-            for name in ("Mary d'Angelo", "José Alvarez", "Alice van Dyke", "Anna Maria de Silva", "Ana de la Cruz"):
+            for name in ("Mary d'Angelo", "José Alvarez", "José Álvarez", "Maria d'Ávila", "Alice van Dyke",
+                         "Anna Maria de Silva", "Ana de la Cruz"):
                 path = root / name / "hook.py"
                 command = f'python "--home={path}"'
                 shorter = doctor.home_pattern(root / name.split()[0])
                 encoded = json.dumps(command).replace("'", r"\u0027")
-                for text, masked in ((command, expected), (encoded, json.dumps(expected))):
+                for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected)),
+                                     (encoded, json.dumps(expected))):
                     with self.subTest(text=text):
                         self.assertEqual(doctor.redact_obj(text), masked)
                         self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
@@ -247,13 +249,39 @@ class DoctorPathTests(unittest.TestCase):
                             self.assertEqual(doctor.redact_obj(text), masked)
                             self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
 
+    def test_json_encoded_shell_apostrophes(self) -> None:
+        for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PurePosixPath("/srv/profiles")):
+            for name in ("O'Brien", "Mary d'Ávila"):
+                home = root / name
+                argument = str(home / "hook.py").replace(" ", r"\ ").replace("'", r"\'")
+                encoded = json.dumps("python " + argument).replace("'", r"\u0027")
+                expected = '"python ~/hook.py"'
+                with self.subTest(encoded=encoded):
+                    self.assertEqual(doctor.redact_obj(encoded, homes=doctor.home_pattern(home)), expected)
+                    if root.name != "profiles":
+                        self.assertEqual(doctor.redact_obj(encoded), expected)
+                        shorter = doctor.home_pattern(root / name.split("'")[0])
+                        self.assertEqual(doctor.redact_obj(encoded, homes=shorter), expected)
+
+    def test_unquoted_commands_preserve_capitalized_relative_arguments(self) -> None:
+        for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PureWindowsPath("C:/Users")):
+            home = root / "ali"
+            for prefix in ("python runner.py ", "python runner.py --home="):
+                for suffix in (" Scripts/run.py", " Scripts/run.py --debug", " Build/Report.json --label 'test'"):
+                    command = f"{prefix}{home}{suffix}"
+                    expected = f"{prefix}~{suffix}"
+                    with self.subTest(command=command):
+                        self.assertEqual(doctor.redact_obj(command), expected)
+                        self.assertEqual(doctor.redact_obj(command, homes=doctor.home_pattern(home)), expected)
+                        self.assertEqual(doctor.redact_obj(json.dumps(command)), json.dumps(expected))
+
     def test_later_multiword_entries_in_quoted_path_lists(self) -> None:
         for root, before, after in (
             (PureWindowsPath("C:/Users"), "C:\\Windows;", r";%SystemRoot%\System32"),
             (PurePosixPath("/home"), "/opt/bin:", ":/usr/bin"),
             (PurePosixPath("/Users"), "/opt/bin:", ":/usr/bin"),
         ):
-            for name in ("Alice Smith", "Mary d'Angelo", "José Alvarez", "Alice van Dyke"):
+            for name in ("Alice Smith", "Mary d'Angelo", "José Alvarez", "José Álvarez", "Alice van Dyke"):
                 for tail in (after, ""):
                     text = f'PATH="{before}{root / name}{tail}"'
                     expected = f'PATH="{before}~{tail}"'
@@ -281,7 +309,8 @@ class DoctorPathTests(unittest.TestCase):
         for root in (PureWindowsPath("C:/Users"), PurePosixPath("/Users"), PurePosixPath("/home")):
             home = root / "Alice Smith"
             known = doctor.home_pattern(home)
-            for suffix in (" missing", " not found", " failed reading config/settings.json", " scripts/check.py"):
+            for suffix in (" missing", " not found", " failed reading config/settings.json", " scripts/check.py",
+                           " missing (ENOENT)", " missing, please retry", " unavailable!", " missing [Error 2]"):
                 message = f'error: "{home}{suffix}"'
                 expected = f'error: "~{suffix}"'
                 with self.subTest(message=message):
@@ -401,6 +430,8 @@ class DoctorPathTests(unittest.TestCase):
         for quote in ("'", '"'):
             command = f"python {quote}{home}\\hook.py{quote}"
             self.assertEqual(doctor.redact_obj(command, homes=homes), f"python {quote}~\\hook.py{quote}")
+            option = f"python {quote}--home={home}\\hook.py{quote}"
+            self.assertEqual(doctor.redact_obj(option, homes=homes), f"python {quote}--home=~\\hook.py{quote}")
 
     def test_bare_executable_masks_complete_profile_component(self) -> None:
         prefix = r"C:\Users\example"
