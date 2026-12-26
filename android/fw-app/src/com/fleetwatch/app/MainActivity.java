@@ -490,6 +490,10 @@ public final class MainActivity extends Activity {
                 ConnectionStateDecider.PageFinish page = connectionState.onPageFinished(
                         currentNavigationId, currentNavigationUrl, server, url, v.getUrl(),
                         !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this));
+                if (page.transportFailure != null) {
+                    renderOfflineError(server, page.transportFailure, null, "");
+                    return;
+                }
                 if (page.injectPhoneSettings) {
                     v.evaluateJavascript(PhoneSettingsBridge.script(
                             org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
@@ -1294,6 +1298,11 @@ public final class MainActivity extends Activity {
         ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
                 !url.isEmpty(), code, tlsFailure, url);
         if (!connectionState.onMainFrameFailure(currentNavigationId, decision)) return;
+        renderOfflineError(url, decision, failed, summary);
+    }
+
+    private void renderOfflineError(String url, ConnectionStateDecider.Decision decision,
+                                    Uri failed, CharSequence summary) {
         progress.animate().cancel();
         progress.setVisibility(View.GONE);
         if (webView != null) webView.setVisibility(View.INVISIBLE);

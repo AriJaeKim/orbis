@@ -33,10 +33,11 @@ public final class ConnectionStateDeciderTest {
         healthyEndpointCannotLoopFailedPage();
         alternateFailoverAndSwitchBack();
         vpnRoutesAndNetworkTransitions();
+        vpnLossDuringRecoveryRestoresRetry();
         liveAndNonTransportFailuresDoNotReload();
         unsafeHealthDoesNotRecover();
         pausedAndManualRetriesInvalidateWork();
-        System.out.println("PASS: 20 tests, " + assertions + " assertions");
+        System.out.println("PASS: 21 tests, " + assertions + " assertions");
     }
 
     private static ConnectionStateDecider foreground() {
@@ -153,6 +154,47 @@ public final class ConnectionStateDeciderTest {
         equal(true, state.onNetworkChanged(8, EnumSet.of(Transport.WIFI, Transport.VPN), true, false));
     }
 
+    private static void vpnLossDuringRecoveryRestoresRetry() {
+        String server = "http" + "://100.64.0.1:8444";
+        String page = server + "/index.html";
+        ServerHistory history = new ServerHistory(server, "", "");
+        EnumSet<Transport> vpn = EnumSet.of(Transport.WIFI, Transport.VPN, Transport.TAILSCALE);
+        for (boolean callback : new boolean[] {true, false}) {
+            ConnectionStateDecider state = foreground();
+            equal(false, state.onNetworkChanged(7, vpn, true, true));
+            long first = state.onNavigationStarted();
+            state.onMainFrameFailure(first, ConnectionStateDecider.decide(
+                    true, ConnectionStateDecider.ERROR_TIMEOUT, false, server));
+            Probe recovery = state.beginProbe(history, null, false);
+            recovery.check(url -> 200);
+            equal(ProbeAction.RETRY_CURRENT, recovery.finish(server, url -> true));
+            long retry = state.onNavigationStarted();
+            equal(false, state.onNetworkChanged(7, EnumSet.of(Transport.WIFI), true, true));
+            equal(null, state.onPageFinished(first, server, server, page, page, false).transportFailure);
+            equal(null, state.onPageFinished(retry, server, server, page, server, false).transportFailure);
+            equal(false, state.waitingForTransport());
+
+            ConnectionStateDecider.PageFinish lost =
+                    state.onPageFinished(retry, server, server, page, page, false);
+            equal(false, lost.clearOverlay);
+            equal(false, lost.injectPhoneSettings);
+            equal(false, lost.attachBubbles);
+            equal(ConnectionStateDecider.Action.RETRY_CONNECTION, lost.transportFailure.action);
+            equal(true, state.waitingForTransport());
+            equal(false, state.onPageFinished(retry, server, server, page, page, true).clearOverlay);
+            if (callback) {
+                equal(true, state.onNetworkChanged(7, vpn, true, true));
+            } else {
+                Probe restored = state.beginProbe(history, null, false);
+                restored.check(url -> 200);
+                equal(ProbeAction.RETRY_CURRENT, restored.finish(server, url -> true));
+            }
+            equal(false, state.waitingForTransport());
+            long live = state.onNavigationStarted();
+            equal(true, state.onPageFinished(live, server, server, page, page, true).clearOverlay);
+        }
+    }
+
     private static void liveAndNonTransportFailuresDoNotReload() {
         ConnectionStateDecider state = foreground();
         long live = state.onNavigationStarted();
@@ -167,6 +209,7 @@ public final class ConnectionStateDeciderTest {
             Probe pending = tick(state, "");
             pending.check(url -> 200);
             equal(true, state.onMainFrameFailure(id, ConnectionStateDecider.decide(true, code, false, SERVER)));
+            equal(null, state.onPageFinished(id, SERVER, SERVER, SERVER, SERVER, false).transportFailure);
             equal(ProbeAction.IGNORE, pending.finish(SERVER, url -> true));
             equal(false, state.onMainFrameFailure(id, ConnectionStateDecider.decide(
                     true, ConnectionStateDecider.ERROR_CONNECT, false, SERVER)));

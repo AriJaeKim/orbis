@@ -171,7 +171,7 @@
           "reserve_launch(\"backlog\""
         ],
         [
-          "android/fw-app/src/com/fleetwatch/app/MainActivity.java",
+          "android/fw-app/src/com/fleetwatch/app/ConnectionStateDecider.java",
           "history.firstHealthy("
         ],
         [

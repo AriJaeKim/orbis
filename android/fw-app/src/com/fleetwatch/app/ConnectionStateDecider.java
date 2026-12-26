@@ -244,25 +244,35 @@ final class ConnectionStateDecider {
         final boolean injectPhoneSettings;
         final boolean attachBubbles;
         final boolean clearOverlay;
+        final Decision transportFailure;
 
-        PageFinish(boolean injectPhoneSettings, boolean attachBubbles, boolean clearOverlay) {
+        PageFinish(boolean injectPhoneSettings, boolean attachBubbles, boolean clearOverlay,
+                   Decision transportFailure) {
             this.injectPhoneSettings = injectPhoneSettings;
             this.attachBubbles = attachBubbles;
             this.clearOverlay = clearOverlay;
+            this.transportFailure = transportFailure;
         }
     }
 
     PageFinish onPageFinished(long navigationId, String startedUrl, String server, String url,
                               String currentUrl, boolean transportAllowed) {
         // A successful same-origin redirect can finish at a different path than it started.
-        boolean clearOverlay = navigationId == currentNavigationId && navigationId > failedNavigationId
-                && transportAllowed && ApkUpdateVerifier.isSameOrigin(server, startedUrl)
+        boolean currentPage = !loadRequested && navigationId == currentNavigationId
+                && navigationId > failedNavigationId && ApkUpdateVerifier.isSameOrigin(server, startedUrl)
                 && ApkUpdateVerifier.isSameOrigin(server, url) && url.equals(currentUrl);
-        if (clearOverlay) {
+        if (currentPage && !transportAllowed) {
+            // The VPN can disappear after the document arrives without a WebView error.
+            Decision lostVpn = decide(true, ERROR_CONNECT, false, server);
+            onMainFrameFailure(navigationId, lostVpn);
+            retriedServer = null;
+            return new PageFinish(false, false, false, lostVpn);
+        }
+        if (currentPage) {
             failedOrigins.clear();
             retriedServer = null;
         }
         return new PageFinish(PhoneSettingsBridge.isAllowed(server, url, currentUrl, transportAllowed),
-                BubblePage.isDocument(server, url), clearOverlay);
+                transportAllowed && BubblePage.isDocument(server, url), currentPage, null);
     }
 }
