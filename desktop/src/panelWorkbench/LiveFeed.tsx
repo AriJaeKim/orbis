@@ -58,8 +58,8 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
     async function refresh() {
       try {
         const data = await load();
-        writeView(load, data);
         if (alive) {
+          writeView(load, data);
           const nextJson = serializeReading(data);
           const contentChanged = nextJson === null || nextJson !== lastJsonRef.current;
           lastJsonRef.current = nextJson;
@@ -73,9 +73,9 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
           setState({ kind: "ready", data, revision: revisionRef.current, refreshRevision: refreshRevRef.current });
         }
       } catch {
-        writeView(load, null);
-        // Only data this mount saw live may show as stale; an unverified cached reading fails closed.
         if (alive) {
+          writeView(load, null);
+          // Only data this mount saw live may show as stale; an unverified cached reading fails closed.
           setState((prev) => {
             if (prev.kind === "ready" || prev.kind === "stale") {
               return { kind: "stale", data: prev.data, revision: prev.revision, refreshRevision: prev.refreshRevision };
