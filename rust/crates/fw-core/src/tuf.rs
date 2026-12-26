@@ -446,6 +446,12 @@ fn latest_root(
             trusted.timestamp = 0;
             trusted.snapshot = 0;
         }
+        // A replayed root must never clear the targets rollback floor.
+        if next.version > trusted.root
+            && next.signer(Role::Targets).keys != root.signer(Role::Targets).keys
+        {
+            trusted.targets = 0;
+        }
         root = next;
     }
     not_older(Role::Root, trusted.root, root.version)?;

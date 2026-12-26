@@ -327,6 +327,10 @@ pub fn withheld(child: Child, env: &[(OsString, OsString)]) -> Vec<OsString> {
     env.iter()
         .filter(|(name, value)| {
             let name = name.to_string_lossy();
+            // Only the supervisor and daemon may notify the systemd unit.
+            if contains(&["NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"], &name) {
+                return true;
+            }
             if !is_secret_name(&name) && !is_secret_value(&name, value) {
                 return false;
             }
@@ -379,6 +383,29 @@ mod passthrough_tests {
 
     /// Not a real credential: only its length and its variable's name matter.
     const CANARY: &str = "canary-value-0123456789";
+
+    #[test]
+    fn systemd_notifications_never_pass_to_children() {
+        let names = ["NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"];
+        let mut env = names.map(|name| (OsString::from(name), OsString::from("1"))).to_vec();
+        env.push((PASSTHROUGH_ENV.into(), names.join(",").into()));
+        for child in [
+            Child::Claude,
+            Child::Codex,
+            Child::Agy,
+            Child::Github,
+            Child::LlamaServer,
+            Child::ModelRuntime,
+            Child::Operator,
+            Child::UserCommand,
+            Child::Tool,
+        ] {
+            let denied = withheld(child, &env);
+            for name in names {
+                assert!(denied.contains(&OsString::from(name)), "{child:?} inherited {name}");
+            }
+        }
+    }
 
     #[test]
     fn passthrough_denies_daemon_and_credential_names_whatever_the_value() {

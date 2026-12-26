@@ -99,6 +99,11 @@ fn a_damaged_slot_or_pointer_never_runs() {
     // One changed program disqualifies the whole slot.
     fs::write(three.with_file_name(file_name("fw-mcp")), "changed").unwrap();
     assert_eq!(next(dir), settled(&two));
+    assert_eq!(report(dir)["active"]["version"], "2.0.0");
+    assert_eq!(report(dir)["last_rollback"]["reason"], "damaged_or_superseded");
+    assert_eq!(install(dir, "4.0.0"), three);
+    roll_back(dir, "unhealthy").unwrap();
+    assert_eq!(next(dir), settled(&two));
     fs::write(&two, "changed").unwrap();
     assert_eq!(next(dir), None);
 

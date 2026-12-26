@@ -41,6 +41,7 @@ struct Script {
     stop_at: Option<Duration>,
     shut_downs: u32,
     keep_alives: u32,
+    probes: u32,
 }
 
 impl Script {
@@ -92,6 +93,7 @@ impl Host for Script {
         self.running = None;
     }
     fn probe(&mut self, _version: &str) -> Probe {
+        self.probes += 1;
         self.running.as_ref().expect("a child was started").1.probe
     }
     fn jitter(&mut self, low: Duration, high: Duration) -> Duration {
@@ -207,6 +209,20 @@ fn a_failed_health_probe_rolls_back_to_the_prior_slot_within_three_seconds() {
         verify_dir_no_reparse(exe.parent().unwrap()).unwrap();
         verify_file_no_reparse(exe).unwrap();
     }
+}
+
+#[test]
+fn a_crash_during_the_soak_rolls_back_after_three_healthy_probes() {
+    let root = TempDir::new("fw-supervise-soak-crash");
+    let dir = root.path();
+    let (good, bad) = slots_on_trial(dir);
+    let crash_at = Duration::from_millis(1500);
+    let mut host = Script::new([Child { end: Some((crash_at, Some(1))), probe: Probe::Healthy }]);
+    assert_eq!(host.supervise(dir), Outcome::Stopped);
+    assert_eq!(host.probes, 3);
+    assert_eq!(host.starts, [(Duration::ZERO, bad), (crash_at, good)]);
+    assert_eq!(last_rollback(dir), "exited");
+    assert_eq!(slots::report(dir)["active"]["version"], GOOD);
 }
 
 #[test]

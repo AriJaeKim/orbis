@@ -179,10 +179,13 @@ fn choose(dir: &Path, base_version: &Version) -> io::Result<Option<Launch>> {
         pointer.revert(reason);
         pointer.store(dir)?;
     }
-    Ok([&pointer.active, &pointer.previous]
-        .into_iter()
-        .flatten()
-        .find(|slot| usable(slot))
+    // Persist the fallback before launching it so stage() never overwrites a running slot.
+    while pointer.active.as_ref().is_some_and(|slot| !usable(slot)) {
+        pointer.revert("damaged_or_superseded");
+        pointer.store(dir)?;
+    }
+    Ok(pointer
+        .active
         .map(|slot| Launch { exe: slot.id.dir(dir).join(file_name(DAEMON)), trial: None }))
 }
 

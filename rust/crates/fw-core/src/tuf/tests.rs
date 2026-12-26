@@ -217,6 +217,21 @@ fn tuf_only_a_new_rotation_of_online_keys_resets_their_versions() {
 }
 
 #[test]
+fn tuf_only_a_new_targets_key_rotation_resets_the_targets_version() {
+    let mut root = root_signed(2, [1, 2, 3], 10, FRESH);
+    let replacement = key_id(&key(22));
+    root["keys"][&replacement] = key_object(&key(22));
+    root["roles"]["targets"]["keyids"][1] = json!(replacement);
+    let mut set = Repo { target_seeds: &[20, 22], ..Repo::default() }.build();
+    set.roots = vec![sign(root, &[1, 2])];
+    assert!(check(&set, trusted(1, 5, 4, 900)).is_ok());
+    let error = check(&set, trusted(2, 5, 4, 900)).unwrap_err();
+    assert!(matches!(error, TufError::Rollback { role: Role::Targets, .. }));
+    let error = check(&set, trusted(1, 5, 900, 3)).unwrap_err();
+    assert!(matches!(error, TufError::Rollback { role: Role::Snapshot, .. }));
+}
+
+#[test]
 fn tuf_refuses_ambiguous_or_unsupported_documents() {
     let resign = |edit: &dyn Fn(&mut Value)| {
         let mut signed = root_signed(1, [1, 2, 3], 10, FRESH);

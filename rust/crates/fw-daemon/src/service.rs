@@ -114,7 +114,7 @@ fn unit_text(exe: &Path, dir: &Path, staging: bool) -> io::Result<String> {
     // The daemon, a child of the supervisor, sends the notifications: `NotifyAccess=all`.
     Ok(format!(
         "[Unit]\nDescription=Fleet Watch headless daemon\n\
-         [Service]\nType=notify\nNotifyAccess=all\nWatchdogSec={}s\nExecStart={} --supervise --state-dir {}{}\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus={}\n\
+         [Service]\nType=notify\nNotifyAccess=all\nTimeoutStartSec=120\nWatchdogSec={}s\nExecStart={} --supervise --state-dir {}{}\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus={}\n\
          [Install]\nWantedBy=default.target\n",
         notify::WATCHDOG_SEC,
         unit_arg(exe)?,
@@ -662,6 +662,7 @@ mod tests {
         for line in [
             "Type=notify",
             "NotifyAccess=all",
+            "TimeoutStartSec=120",
             "WatchdogSec=30s",
             "Restart=on-failure",
             "RestartPreventExitStatus=75",
