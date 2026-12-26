@@ -147,6 +147,19 @@ class Web(unittest.TestCase):
                     files["web/assets/tests/b.js"] = ""
                     self.assertEqual(graph(files).seen, set(files))
 
+    def test_import_meta_worker_ignores_document_relative_decoy(self):
+        for worker in ("Worker", "SharedWorker"):
+            with self.subTest(worker=worker):
+                files = {"web/index.html": '<script type="module" src="assets/main.js"></script>',
+                         "web/assets/main.js": f'new {worker}(new URL("tests/w.js", import.meta.url))',
+                         "web/tests/w.js": "", "web/assets/tests/w.js": ""}
+                caps = graph(files).caps
+                self.assertEqual(caps["web/assets/tests/w.js"], 500)
+                self.assertEqual(caps["web/tests/w.js"], 1000)
+                del files["web/assets/tests/w.js"]
+                with self.assertRaisesRegex(ValueError, "unresolved worker"):
+                    graph(files)
+
     def test_workers_in_transitive_modules_share_all_document_bases(self):
         for worker in ("Worker", "SharedWorker"):
             files = {"web/index.html": '<script src="assets/main.js"></script>',

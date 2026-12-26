@@ -21,8 +21,12 @@ CORE = ["rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node"
 
 
 def success(name, argv, cwd, **kwargs):
-    return dict(name=name, argv=argv, ran=int(name not in ("docs", "desktop_npm_ci")),
-                skipped=0, failed=0, returncode=0, seconds=0.01)
+    check = dict(name=name, argv=argv, ran=int(name not in ("docs", "desktop_npm_ci")),
+                 skipped=0, failed=0, returncode=0, seconds=0.01)
+    if name == "mutation_spot_check":
+        check["report"] = dict(ok=True, enabled=True, status="MUTANT_KILLED",
+                               exit_code=0, baseline_exit_code=0, mutant_exit_code=1)
+    return check
 
 
 class VerifySuites(unittest.TestCase):
@@ -281,6 +285,53 @@ class VerifySuites(unittest.TestCase):
             self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
             guard.update(returncode=0, failed=0, ran=0, skipped=1)
             self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
+
+    def test_bound_guardrail_must_agree_with_its_nested_report(self):
+        guard = success("mutation_spot_check", [], self.root)
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        nested = report["checks"][-1].pop("report")
+        self.assert_invalid_bound_report(report, inspected)
+        for changes in (dict(ok=False, status="MUTANT_SURVIVED", exit_code=1), dict(ok=False),
+                        dict(enabled=False), dict(status="MUTANT_SURVIVED"), dict(exit_code=1),
+                        dict(mutant_exit_code=0), dict(baseline_exit_code=False), dict(blocked=True),
+                        dict(violations=["failure"])):
+            with self.subTest(changes=changes):
+                report["checks"][-1]["report"] = dict(nested, **changes)
+                self.assert_invalid_bound_report(report, inspected)
+
+    def test_bound_guardrail_declaration_requires_an_executed_guard(self):
+        guard = dict(success("protected_path_gate", [], self.root),
+                     report=dict(ok=True, enabled=True, violations=[]))
+        settings = {"protected_path_overlay_and_diff_gate": True}
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], settings)):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        report["checks"].pop()
+        report["checks"][CORE.index("python")]["ran"] += 1
+        self.assert_invalid_bound_report(report, inspected)
+
+    def test_signed_guard_uses_a_receipt_path_instead_of_a_nested_report(self):
+        guard = dict(success("signed_junit_receipt", [], self.root), receipt="signed.json")
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        del report["checks"][-1]["receipt"]
+        self.assert_invalid_bound_report(report, inspected)
+
+    def test_guardrail_diff_must_describe_the_tested_head(self):
+        diff = dict(ok=True, enabled=True, violations=[], base_sha=OTHER_HEAD, head_sha=HEAD)
+        guard = dict(success("sabotage_diff_gate", [], self.root), report=diff)
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        report["checks"][-1]["report"]["head_sha"] = OTHER_HEAD
+        self.assert_invalid_bound_report(report, inspected)
 
     def test_guardrail_skips_cannot_hide_an_all_skipped_core_check(self):
         guards = [success("mutation_spot_check", [], self.root),

@@ -281,7 +281,12 @@ def worker_script(g, name, origin, spec, *, imported=False, module_url=False):
     if imported and not workers:
         g.deferred_worker_imports.add(name)
         return
-    folders = workers if imported else workers | {origin} | g.document_bases.get(name, set())
+    if module_url:
+        folders = {origin}
+    elif imported:
+        folders = workers
+    else:
+        folders = workers | {origin} | g.document_bases.get(name, set())
     key = (name, origin, spec, imported, module_url)
     g.unresolved_workers.add(key)
     for folder in sorted(folders):

@@ -452,6 +452,18 @@ class Rust(unittest.TestCase):
                 self.assertEqual(caps["tests/live.rs"], 800)
                 self.assertEqual(caps["tests/decoy.rs"], 1000)
 
+    def test_module_examples_outside_module_declarations_do_not_change_caps(self):
+        for example in ('const DOC: &str = "#[cfg(test)] mod support;";',
+                        'const RAW: &str = r##"#[cfg(test)] #[path = r#"support.rs"#] mod example;"##;',
+                        '#[doc = r##"#[cfg(test)] #[path = r#"support.rs"#] mod example;"##] fn demo() {}'):
+            with self.subTest(example=example):
+                files = {"Cargo.toml": '[package]\nname="x"',
+                         "src/lib.rs": example + '\n#[path = "../tests/real.rs"] mod real;',
+                         "src/support.rs": "// production\n" * 801, "tests/real.rs": ""}
+                caps = graph(files).caps
+                self.assertEqual(caps["src/support.rs"], 800)
+                self.assertEqual(caps["tests/real.rs"], 800)
+
     def test_cfg_is_item_scoped(self):
         files = {"Cargo.toml": '[package]\nname="x"',
                  "src/lib.rs": '#[cfg(test)]\n#[path="a.rs"]\nmod tests;\npub mod regression;',

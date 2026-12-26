@@ -21,6 +21,7 @@ FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 QUOTE_PREFIX = re.compile(r"^(?:[ \t]*>[ \t]?)*")
 LIST_ITEM = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)")
+TABLE_DIVIDER = re.compile(r"\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*")
 BLOCK_RULE = re.compile(r"^[ \t]*(?:=+|-+|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})[ \t]*$")
 # Consume escaped backslashes and backticks before considering an opening run.
 INLINE_CODE = re.compile(r"\\[\\`]|(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
@@ -106,7 +107,8 @@ def code_spans(text, *, keep_text=False):
 def markdown_lines(text):
     """Keep original headings and line numbers while masking code spans within a paragraph."""
     block = []
-    quote_depth = 0
+    previous, quote_depth = 0, 0
+    table = False
 
     def scrub():
         paragraph = "\n".join(line for _, line in block)
@@ -119,12 +121,18 @@ def markdown_lines(text):
         depth = prefix.count(">")
         content = line[len(prefix):]
         standalone = HEADING.match(content) or BLOCK_RULE.match(content)
-        if block and (no != block[-1][0] + 1 or not content.strip() or standalone
-                      or depth != quote_depth or LIST_ITEM.match(content)):
+        boundary = (no != previous + 1 or not content.strip() or standalone
+                    or depth != quote_depth or LIST_ITEM.match(content))
+        if boundary:
+            table = False
+        elif block and "|" in content and TABLE_DIVIDER.fullmatch(content):
+            # A table row is its own inline context, even without outer pipes.
+            table = True
+        if block and (boundary or table):
             yield from scrub()
             block.clear()
-        quote_depth = depth
-        if standalone:
+        previous, quote_depth = no, depth
+        if standalone or table:
             yield no, line, code_spans(line)
         elif content.strip():
             block.append((no, line))

@@ -15,11 +15,11 @@ RUST_TEXT = re.compile(
     r'[bc]?r(?P<hash>#*)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"'
     r"|b?'(?:[^'\\\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'", re.S
 )
-# Consume each literal as a whole so a bracket in its contents cannot end the attribute.
+# Parse individual attributes on the original text, including quoted brackets.
 ATTRIBUTE = re.compile(r"#\s*\[(?:" + RUST_TEXT.pattern + r"|[^\]])*+\]", re.S)
 ATTRIBUTES = re.compile(
-    r"(?P<attrs>(?:" + ATTRIBUTE.pattern + r"\s*)*)"
-    r"(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*;", re.S
+    r"(?P<attrs>(?:#\s*\[[^\]]*\]\s*)*)"
+    r"(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*;"
 )
 COMMENT_OR_LITERAL = re.compile(r"//[^\n]*|/\*|" + RUST_TEXT.pattern, re.S)
 BLOCK_EDGE = re.compile(r"/\*|\*/")
@@ -104,10 +104,12 @@ def clean(text):
 def modules(filename, text, roots):
     folder = dirname(filename)
     local = folder if filename in roots or basename(filename) == "mod.rs" else splitext(filename)[0]
-    for item in ATTRIBUTES.finditer(text):
+    # Hide examples inside literals while preserving offsets for real #[path] values.
+    masked = RUST_TEXT.sub(lambda match: " " * len(match[0]), text)
+    for item in ATTRIBUTES.finditer(masked):
         name = item["name"]
         explicit, test = None, False
-        for attr in ATTRIBUTE.finditer(item["attrs"]):
+        for attr in ATTRIBUTE.finditer(text, *item.span("attrs")):
             if literal := MODULE_PATH.fullmatch(attr[0]):
                 explicit = literal
             elif re.fullmatch(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", attr[0]):

@@ -131,6 +131,15 @@ class CheckerTests(unittest.TestCase):
                 r = self.run_check({"README.md": f"{start}open `span\n{boundary}[real](missing.md) `end\n"})
                 self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
 
+    def test_code_spans_cannot_hide_a_link_in_another_table_row(self):
+        for edge in ("|", ""):
+            with self.subTest(edge=edge):
+                rows = ["Name | Link", ":--- | ---:", "one | `open",
+                        "two | [real](missing.md) `end", "three | `[example](ignored.md)`"]
+                r = self.run_check({"README.md": "\n".join(f"{edge}{row}{edge}" for row in rows)})
+                self.assertEqual(r["links"], 1)
+                self.assertEqual([(b["line"], b["target"]) for b in r["broken"]], [(4, "missing.md")])
+
     def test_json_cli_and_exit_code(self):
         tmp, root = make_repo({"README.md": "[x](gone.md)\n"})
         self.addCleanup(tmp.cleanup)
