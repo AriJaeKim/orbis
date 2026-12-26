@@ -234,8 +234,8 @@
   font-family: var(--font-sans);
   gap: 1rem;
 }
-#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md,
-#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md p {
+#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind|="user"]):not(.fw-subs-card) .fw-md,
+#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind|="user"]):not(.fw-subs-card) .fw-md p {
   font-family: var(--font-sans) !important;
   font-size: 0.9375rem !important;
   line-height: 1.6 !important;
@@ -243,15 +243,15 @@
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md p:not(:last-child) {
+#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind|="user"]):not(.fw-subs-card) .fw-md p:not(:last-child) {
   margin: 0 0 0.65em;
 }
-#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md :is(pre, code),
+#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind|="user"]):not(.fw-subs-card) .fw-md :is(pre, code),
 #fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main .orch-subtitle {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
-#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md pre {
+#fwChatsSidebar:where(.fw-main-console):not(#_._) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind|="user"]):not(.fw-subs-card) .fw-md pre {
   font-size: 0.8125rem;
   line-height: 1.5;
   overflow-x: auto;

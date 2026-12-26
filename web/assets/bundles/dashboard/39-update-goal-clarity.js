@@ -348,8 +348,9 @@
     route: JSON.stringify([window.__fwMainConsoleRoute?.get?.(), window.__fwMainConsoleRoute?.stayInConsole?.(),
       window.__fwPromptRouting, window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId)?.id,
       composerIntent(), $("composerEnv")?.value, $("orchDecision")?.value, state.delegation,
-      ...(followUp ? [getAskClarify(), state.mode, !!window.__fwSaveBacklogOn,
-        window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId)?.target] : [])]),
+      typeof getAskClarify === "function" && getAskClarify(),
+      ...(followUp ? [state.mode] : []), !!window.__fwSaveBacklogOn,
+      ...(followUp ? [window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId)?.target] : [])]),
     uploads: state.attachmentUploads,
     attachments: state.attachments.slice()
   });
