@@ -496,6 +496,70 @@ fn doctor_and_daemon_agree_on_thread_overrides_across_policy_saves() {
 }
 
 #[test]
+fn context_actions_auto_compact_replaces_recent_and_expired_reset_markers() {
+    use crate::threads::bookmark::{BookmarkInput, BookmarkSource};
+    use fw_core::context_precedence::SNAPSHOT_AND_RECEIPT_WINDOW_SECS;
+
+    for age in [1, SNAPSHOT_AND_RECEIPT_WINDOW_SECS + 1] {
+        let root = TempDir::new("compact-after-reset");
+        let store = ThreadStore::open(root.path()).unwrap();
+        let now = Utc::now();
+        let cleared_at = now - chrono::Duration::seconds(age);
+        let (_, thread) = store
+            .append_project_output_at("demo", "note", "old work", None, cleared_at)
+            .unwrap();
+        let key = ThreadKey::parse(&thread.id).unwrap();
+        store
+            .commit_auto_clear(thread.manual_clear(None, cleared_at).unwrap())
+            .unwrap();
+        let (profile, reset) = store.load_bookmark_with_profile(&key).unwrap();
+        let reset = reset.unwrap();
+        assert!(reset.is_context_reset());
+        let (msg, _) = store
+            .append_project_output_at("demo", "note", "new progress", None, now)
+            .unwrap();
+        store
+            .commit_projection_with_alert(
+                &thread.id,
+                profile.revision,
+                &store.context_policy().unwrap(),
+                Some(&msg.id),
+                Some(Projection {
+                    entries: 1,
+                    handoff_id: None,
+                    summarized: false,
+                }),
+                None,
+                false,
+                false,
+                None,
+                None,
+                Some(CompactSnapshotRequest {
+                    require_verified: true,
+                    input: Some(BookmarkInput::handoff(
+                        BookmarkSource::AutoCompact,
+                        &msg.content,
+                        &msg.id,
+                    )),
+                }),
+                now,
+            )
+            .unwrap();
+
+        let (profile, latest) = store.load_bookmark_with_profile(&key).unwrap();
+        let snapshot = latest.unwrap().bookmark;
+        assert_eq!(snapshot.source, BookmarkSource::AutoCompact);
+        assert_eq!(snapshot.summary, "new progress");
+        assert_ne!(snapshot.content_sha256, reset.bookmark.content_sha256);
+        assert_eq!(
+            profile.runtime.last_compact_snapshot_sha,
+            Some(snapshot.content_sha256)
+        );
+        assert_eq!(profile.runtime.last_compact_snapshot, Some(now));
+    }
+}
+
+#[test]
 fn backstop_compact_stages_verified_snapshot_reuses_fresh_and_alerts_on_failure() {
     use crate::threads::{
         MAIN_CONSOLE_THREAD_ID as ID, NewMessage,

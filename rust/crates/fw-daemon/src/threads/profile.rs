@@ -573,16 +573,20 @@ impl ThreadStore {
                     return None;
                 }
                 let on_disk = self.load_bookmark_locked(&key).ok().flatten()?;
-                (on_disk.bookmark.content_sha256 == sha).then(|| (bm_at, sha.to_owned()))
+                (on_disk.bookmark.content_sha256 == sha && !on_disk.is_context_reset())
+                    .then(|| (bm_at, sha.to_owned()))
             });
             if reused_snapshot.is_none() {
-                // A saved or clear-produced bookmark outranks a generated snapshot, which
-                // never replaces it. Its read-back at this time is the compaction receipt.
+                // Preserve a real handoff even outside the reuse window. A clean
+                // boundary contains no context and cannot serve as a snapshot.
                 reused_snapshot = self
                     .load_bookmark_locked(&key)
                     .ok()
                     .flatten()
-                    .filter(|v| v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact)
+                    .filter(|v| {
+                        v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact
+                            && !v.is_context_reset()
+                    })
                     .map(|v| (now, v.bookmark.content_sha256));
             }
             if reused_snapshot.is_none() {

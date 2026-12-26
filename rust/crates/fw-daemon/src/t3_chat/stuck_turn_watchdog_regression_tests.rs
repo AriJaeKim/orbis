@@ -355,6 +355,34 @@ fn active_run_without_started_at_or_work_started_at_is_skipped() {
 }
 
 #[test]
+fn context_actions_watchdog_treats_a_fresh_reset_as_missing_and_steers() {
+    let fix = Fixture::new("fresh-reset");
+    setup_stuck_pair(&fix, BASE_NOW_SECS, 40 * 60);
+    let key = ThreadKey::parse(&format!("t3:{THREAD_ID}")).unwrap();
+    let saved = Utc.timestamp_opt(BASE_NOW_SECS - 120, 0).unwrap();
+    fix.threads
+        .lock()
+        .unwrap()
+        .confirm_t3_clear(&key, None, None, saved)
+        .unwrap();
+    let report = run_pass_with(
+        &fix.live,
+        &fix.threads,
+        WatchdogConfig::default(),
+        BASE_NOW_SECS * MS_PER_SEC,
+        |_, _, plan, _| {
+            assert_eq!(plan.action, EscalationAction::Steer);
+            assert_eq!(plan.bookmark_label, "missing");
+            assert!(plan.bookmark_sha256.is_none());
+            assert!(!plan.message.contains("Context cleared."));
+            ok_receipt(plan)
+        },
+    );
+    assert_eq!(report.steered, 1);
+    assert_eq!(report.restarted, 0);
+}
+
+#[test]
 fn bookmark_staleness_forces_steer_for_restored_sha_auto_compact_and_pre_turn() {
     let now_secs = BASE_NOW_SECS;
     let key = ThreadKey::parse(&format!("t3:{THREAD_ID}")).unwrap();
