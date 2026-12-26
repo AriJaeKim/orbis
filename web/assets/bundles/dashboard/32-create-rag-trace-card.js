@@ -342,11 +342,10 @@
     const liveRunning = () => fwWorkingTurns.has(fwViewedTurnKey());
     // The shared trace store follows one turn at a time; this is the turn it currently shows.
     let fwStoreOwner = null;
-    // Both working-state announcements and poll snapshots read the store owner's prompt.
-    Object.defineProperty(window, "__fwLastPromptText", {
-      configurable: true,
-      get: () => fwStoreOwner?.promptText || ""
-    });
+    function fwSetStoreOwner(turn) {
+      fwStoreOwner = turn;
+      window.__fwLastPromptText = turn?.promptText || "";
+    }
 
     function fwBeginTurn(threadId, promptId, abortController = null) {
       const key = fwTurnKey(threadId);
@@ -369,11 +368,12 @@
     }
 
     // Re-seeds the shared trace store with a turn the user switched to, replaying what it already received.
-    function fwAdoptStore(turn) {
+    function fwAdoptStore(turn, mountedBubble) {
       if (!turn?.adoptStore || fwStoreOwner === turn) return;
-      fwStoreOwner = turn;
+      fwSetStoreOwner(turn);
       fwResolvedRoute = turn.route || null;
-      turn.adoptStore();
+      // Restoring the still-mounted turn must not replay its existing trace a second time.
+      if (turn.wrap !== mountedBubble) turn.adoptStore();
     }
     window.__fwAdoptWorkingTurn = fwAdoptStore;
 

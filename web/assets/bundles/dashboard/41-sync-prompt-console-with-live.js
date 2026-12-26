@@ -124,9 +124,10 @@
     });
   }
 
-  let orbitPromptRevision = 0;
   function initPromptConsoleUi() {
-    $("orbitPromptInput")?.addEventListener("input", () => { orbitPromptRevision++; });
+    $("orbitPromptInput")?.addEventListener("input", ({ currentTarget }) => {
+      currentTarget.fwRevision = (currentTarget.fwRevision || 0) + 1;
+    });
     const copyBtn = $("pcCopyBtn");
     if (copyBtn) {
       copyBtn.addEventListener("click", (e) => {
@@ -198,10 +199,10 @@
     const fromOrbit = typeof promptOverride === "string";
     // Project sends also pass a string override, but do not own the Orbit draft.
     const orbitInput = fromOrbit && !submitOpts?.skipEnsureThread ? $("orbitPromptInput") : null;
-    const submittedRevision = orbitInput && orbitPromptRevision;
+    const submittedRevision = orbitInput?.fwRevision;
     const clearSubmittedOrbit = () => {
       if (orbitInput && orbitInput === $("orbitPromptInput") && orbitInput.value === promptOverride
-          && submittedRevision === orbitPromptRevision) orbitInput.value = "";
+          && submittedRevision === orbitInput.fwRevision) orbitInput.value = "";
     };
     let prompt = (submitOpts?.livePrompt ?? submitOpts?.queuedPrompt ?? (fromOrbit ? promptOverride : ta.value)).trim();
     if (submitOpts?.sideChat && submitOpts.attachments?.length) {
