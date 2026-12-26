@@ -94,7 +94,7 @@ pub(super) fn rw_options_response(
             let Ok(patch) = serde_json::from_value(json!({
                 "provider_pacing": { (body.provider_id.clone()): { "mode": body.mode } }
             })) else { return error(400, "invalid_pacing_mode") };
-            match save_pacing_patch(&rw.skill_dir, store, &patch, chrono::Utc::now().timestamp_millis(), Some(&body.provider_id)) {
+            match save_pacing_patch(&rw.skill_dir, store, &patch, chrono::Utc::now().timestamp_millis(), Some(&body.provider_id), |_| Ok(())) {
                 Ok((_, modes)) => json_response(200, &json!({"provider_pacing_modes":modes})),
                 Err(resp) => resp,
             }
@@ -251,12 +251,16 @@ pub(crate) fn save_pacing_patch(
     patch: &crate::toggles::TogglePatch,
     now_ms: i64,
     registry_provider: Option<&str>,
+    mirror_context: impl FnOnce(&crate::toggles::ToggleState) -> Result<(), crate::toggles::ToggleError>,
 ) -> Result<(crate::toggles::ToggleState, Map<String, Value>), Response> {
     let changed: Vec<String> = patch.provider_pacing.iter().flatten()
         .filter(|(_, entry)| entry.as_ref().is_none_or(|p| p.mode.is_some()))
         .map(|(id, _)| id.clone()).collect();
     save_pacing_modes(dir, registry_provider, |mirror| {
-        store.apply_patch_with_mirror(patch, now_ms, |state| mirror(state, &changed))
+        store.apply_patch_with_mirror(patch, now_ms, |state| {
+            mirror(state, &changed)?;
+            mirror_context(state)
+        })
     })
 }
 

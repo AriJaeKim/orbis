@@ -1656,7 +1656,7 @@ pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
         .read_to_end(&mut stdin_buf);
     let parse = |bytes: &[u8], max| parse_strict(bytes, JsonLimits::strict(max, MAX_JSON_DEPTH)).ok();
     let event = match parse(&stdin_buf, MAX_STDIN_BYTES) {
-        Some(Value::Object(event)) => event,
+        Some(Value::Object(event)) => lifecycle::normalize_event(event),
         _ => Map::new(),
     };
     let mut reply = lifecycle::Reply::idle(lifecycle::event_name(&event));

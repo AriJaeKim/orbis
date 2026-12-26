@@ -665,3 +665,25 @@ fn estop_and_claude_ml_isolation_prevent_unsafe_escalation() {
     );
     assert_eq!(estop_report.scanned, 0);
 }
+
+#[test]
+fn restored_or_superseded_bookmark_cannot_restart() {
+    let fix = Fixture::new("superseded");
+    let now = BASE_NOW_SECS;
+    let saved = fix.save_bookmark("Recent checkpoint", now - 30);
+    let key = ThreadKey::parse(&format!("t3:{THREAD_ID}")).unwrap();
+    let profile = fix.threads.lock().unwrap().thread_profile(&key).unwrap();
+    let classify = |profile: &ThreadProfile| classify_bookmark(
+        &saved, profile, (now - 2400) * MS_PER_SEC, now * MS_PER_SEC, WatchdogConfig::default(),
+    );
+    assert!(matches!(classify(&profile), BookmarkStatus::Fresh { .. }));
+    let mut restored = profile.clone();
+    restored.runtime.restored_bookmark_sha = Some(saved.bookmark.content_sha256.clone());
+    assert!(matches!(classify(&restored), BookmarkStatus::Stale { .. }));
+    let mut newer = profile.clone();
+    newer.runtime.last_bookmark_sha = Some("a".repeat(64));
+    assert!(matches!(classify(&newer), BookmarkStatus::Stale { .. }));
+    let mut advanced = profile;
+    advanced.runtime.generation += 1;
+    assert!(matches!(classify(&advanced), BookmarkStatus::Stale { .. }));
+}

@@ -542,3 +542,23 @@ fn stop_keeps_its_reply_and_new_context_features_are_opt_in() {
     let out = host.send("SessionStart", json!({"source": "compact"}));
     assert_eq!(context(&out, "SessionStart"), None);
 }
+
+#[test]
+fn antigravity_invocation_and_idle_stop_reach_the_snapshot_handler() {
+    let host = Host::new("agy", json!({"manual_handoff":"replace_stale"}));
+    let send = |name, idle| {
+        let event = json!({"hookEventName": name, "sessionId": "agy-1", "cwd": host.0,
+            "fullyIdle": idle, "continuationActive": false, "provider":"antigravity"});
+        let out = host.send_raw(NOW, event.to_string().as_bytes());
+        assert!(out.status.success());
+    };
+    send("PreInvocation", false);
+    assert!(fs::read_dir(host.path("state")).unwrap().any(|file| {
+        let data = fs::read(file.unwrap().path()).unwrap();
+        serde_json::from_slice::<Value>(&data).is_ok_and(|state| state["turn_started_at"].is_number())
+    }));
+    send("Stop", false);
+    assert!(host.snapshot().is_none());
+    send("Stop", true);
+    assert!(host.snapshot().unwrap().contains("at an idle Stop"));
+}

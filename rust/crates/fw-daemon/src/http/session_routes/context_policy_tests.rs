@@ -163,3 +163,90 @@ fn put_context_policy_http_checks_skill_config_from_staging_state_dir() {
         assert_eq!(status, expected, "clear={clear}: {body}");
     }
 }
+
+#[test]
+fn toggles_context_policy_sync_preserves_other_fields_and_reloads_runtime_truth() {
+    use crate::http::{RouteServices, T3QuotaConfig, route_full};
+    use crate::toggles::ToggleStore;
+
+    let dir = TempDir::new("toggles-context-policy");
+    let svc = SessionService::without_runner(ThreadStore::open(dir.path()).unwrap());
+    let store = ToggleStore::new(dir.path());
+    let mut policy = crate::context_policy::ContextPolicy {
+        auto_bookmark_enabled: false,
+        auto_clear_threshold_pct: Some(55),
+        ..Default::default()
+    };
+    svc.set_context_policy(policy.clone()).unwrap();
+    let call = |method: &str, body: &str| {
+        let raw = format!(
+            "{method} /v1/toggles HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let response = route_full(
+            raw.as_bytes(),
+            &Snapshot { status: &json!({}), providers: &json!({}) },
+            RouteServices { sessions: Some(&svc), toggles: Some(&store), ..Default::default() },
+            Some(&BearerToken::new(TOKEN).unwrap()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        );
+        let result: Value = serde_json::from_slice(&response.body).unwrap();
+        (response.status, result["toggles"].clone())
+    };
+    assert_eq!(call("GET", "").1["auto_restore"], true);
+    let (status, state) = call("PATCH", r#"{"auto_clear":false}"#);
+    assert_eq!(status, 200);
+    assert_eq!(state["auto_clear"], false);
+    assert_eq!(state["auto_restore"], true);
+    policy.auto_clear_enabled = false;
+    assert_eq!(svc.context_policy().unwrap(), policy);
+    assert_eq!(call("PATCH", r#"{"auto_restore":false}"#).0, 200);
+    policy.auto_restore_enabled = false;
+    assert_eq!(ThreadStore::open(dir.path()).unwrap().context_policy().unwrap(), policy);
+
+    // A direct policy edit takes precedence over the old toggle projection.
+    policy.auto_clear_enabled = true;
+    svc.set_context_policy(policy.clone()).unwrap();
+    assert_eq!(call("GET", "").1["auto_clear"], true);
+    assert_eq!(call("PATCH", r#"{"air_gap_mode":true}"#).1["auto_clear"], true);
+    assert_eq!(call("POST", r#"{"auto_restore":true}"#).0, 200);
+    policy.auto_restore_enabled = true;
+    assert_eq!(svc.context_policy().unwrap(), policy);
+    assert_eq!(call("PATCH", r#"{"auto_clear":false,"invalid":true}"#).0, 400);
+    assert_eq!(svc.context_policy().unwrap(), policy);
+
+    let before = fs::read(store.path()).unwrap();
+    fs::write(dir.path().join("sessions/context-policy.json"), b"broken").unwrap();
+    assert_eq!(call("GET", "").0, 503);
+    assert_eq!(call("PATCH", r#"{"air_gap_mode":false}"#).0, 503);
+    assert_eq!(call("PATCH", r#"{"auto_clear":false}"#).0, 503);
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+}
+
+#[test]
+fn toggles_context_policy_and_pacing_mirrors_commit_together() {
+    use crate::toggles::{ToggleStore, respond_toggles};
+
+    let dir = TempDir::new("toggles-context-pacing");
+    let svc = SessionService::without_runner(ThreadStore::open(dir.path()).unwrap());
+    let store = ToggleStore::new(dir.path());
+    let path = dir.path().join("config.json");
+    let body = r#"{"auto_restore":false,"provider_pacing":{"codex":{"mode":"burn"}}}"#;
+    let raw = format!(
+        "PATCH /v1/toggles HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let head = crate::http::parse_head(raw.as_bytes()).unwrap();
+    let patch = || respond_toggles(&head, Some(&store), Some(&svc), Utc::now(), Some(dir.path()));
+    assert_eq!(patch().status, 503);
+    assert!(svc.context_policy().unwrap().auto_restore_enabled);
+    assert!(!store.path().exists());
+
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(patch().status, 200);
+    assert!(!svc.context_policy().unwrap().auto_restore_enabled);
+    assert!(!store.load().unwrap().auto_restore);
+    let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(config["provider_pacing_modes"]["codex"], "burn");
+}

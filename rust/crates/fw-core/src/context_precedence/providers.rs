@@ -180,8 +180,7 @@ fn antigravity_hook_files(paths: &ContextPrecedencePaths) -> Vec<PathBuf> {
     let Some(home) = paths.host_home.as_deref() else {
         return files;
     };
-    files.push(home.join(".gemini").join("antigravity").join("hooks.json"));
-    files.push(home.join(".gemini").join("hooks.json"));
+    files.push(home.join(".gemini/config/hooks.json"));
     let t3_root = home
         .join(".t3")
         .join("userdata")
@@ -204,6 +203,35 @@ fn antigravity_hook_files(paths: &ContextPrecedencePaths) -> Vec<PathBuf> {
     files
 }
 
+fn antigravity_snapshot_registered(path: &Path) -> bool {
+    let Ok(Some(packs)) = read_json_object(path) else {
+        return false;
+    };
+    // Antigravity dispatches flat Stop handlers inside enabled named packs.
+    // A Claude hooks wrapper or a disabled copy cannot save a snapshot.
+    packs.iter()
+        .filter(|(name, pack)| {
+            *name != "hooks" && pack.get("enabled").is_none_or(|v| v.as_bool() == Some(true))
+        })
+        .filter_map(|(_, pack)| pack["Stop"].as_array())
+        .flatten()
+        .flat_map(|entry| ["command", "commandWindows"].map(|field| &entry[field]))
+        .filter_map(Value::as_str)
+        .any(|cmd| {
+            let cmd = cmd.trim_start();
+            let parts = match cmd.chars().next() {
+                Some(quote @ ('"' | '\'')) => cmd[1..].split_once(quote),
+                _ => cmd.split_once(char::is_whitespace),
+            };
+            let Some((program, args)) = parts else {
+                return false;
+            };
+            let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+            (name.eq_ignore_ascii_case("fw-hook-shim") || name.eq_ignore_ascii_case("fw-hook-shim.exe"))
+                && args.split_ascii_whitespace().take(2).eq(["--module", "handoff_snapshot"])
+        })
+}
+
 fn any_handoff_snapshot_registered(paths: &ContextPrecedencePaths) -> bool {
     if let Some(dir) = paths.claude_config_dir.as_deref()
         && hook_file_has_handoff_snapshot(&dir.join("settings.json"))
@@ -217,7 +245,7 @@ fn any_handoff_snapshot_registered(paths: &ContextPrecedencePaths) -> bool {
     }
     antigravity_hook_files(paths)
         .iter()
-        .any(|p| hook_file_has_handoff_snapshot(p))
+        .any(|path| antigravity_snapshot_registered(path))
 }
 
 fn check_antigravity(

@@ -6,17 +6,17 @@ const MAX_USAGE_PCT: u128 = 100;
 
 /// Settings shared by the daemon and its context controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(remote = "Self", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ContextPolicy {
-    #[serde(default = "current_schema", deserialize_with = "read_schema")]
+    #[serde(default = "legacy_schema", deserialize_with = "read_schema")]
     pub schema_version: u8,
     pub auto_compact_enabled: bool,
     pub auto_compact_threshold_pct: u8,
     pub auto_clear_enabled: bool,
     pub auto_clear_trigger: AutoClearTrigger,
-    #[serde(default)]
+    #[serde(default = "lifecycle_enabled")]
     pub auto_bookmark_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "lifecycle_enabled")]
     pub auto_restore_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_bookmark_md_path: Option<String>,
@@ -144,35 +144,16 @@ pub enum ContextAction {
     ClearWithHandoff,
 }
 
-// Before v2, false flags were omitted. Keep those omissions off on read.
-// New settings always write both flags, including explicit opt-outs.
-impl Serialize for ContextPolicy {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ContextPolicy::serialize(self, serializer)
-    }
+// Unversioned files still need threshold migration. Only an explicit false
+// opts out of either lifecycle step, regardless of the policy version.
+fn legacy_schema() -> u8 {
+    1
 }
 
-impl<'de> Deserialize<'de> for ContextPolicy {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
-        let raw_version = fields
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64);
-        if matches!(raw_version, Some(2) | Some(3)) {
-            for flag in ["auto_bookmark_enabled", "auto_restore_enabled"] {
-                fields.entry(flag).or_insert(serde_json::Value::Bool(true));
-            }
-        }
-        if raw_version.is_none() {
-            fields.insert("schema_version".into(), serde_json::Value::from(1u8));
-        }
-        Self::deserialize(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
-    }
+fn lifecycle_enabled() -> bool {
+    true
 }
 
-fn current_schema() -> u8 {
-    POLICY_SCHEMA
-}
 fn read_schema<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     match u8::deserialize(d)? {
         v @ (1 | 2 | POLICY_SCHEMA) => Ok(v),

@@ -165,6 +165,28 @@ fn hooks_toggle_registered_modules_scans_installer_output() {
 }
 
 #[test]
+fn hooks_toggle_registered_modules_reads_enabled_antigravity_packs() {
+    let snapshot = json!({"type":"command","command":"\"/opt/Orbis bin/fw-hook-shim\" --module handoff_snapshot --skill-dir /s"});
+    let found = registered_modules(&json!({
+        "fleet-watch:handoff_snapshot": {
+            "enabled":true, "PreInvocation":[snapshot], "SessionStart":[snapshot], "Stop":[snapshot]
+        },
+        "fleet-watch:guard_paths": {
+            "PreToolUse":[{"matcher":"*", "hooks":[{"type":"command","command":"fw-hook-shim --module guard_paths --config /s/hooks-config.json"}]}]
+        },
+        "fleet-watch:rag_inject": {
+            "enabled":false, "PreInvocation":[{"type":"command","command":"fw-hook-shim --module rag_inject --skill-dir /s"}]
+        }
+    }));
+    assert_eq!(found.len(), 2);
+    assert_eq!(
+        found["handoff_snapshot"],
+        BTreeSet::from(["PreInvocation", "SessionStart", "Stop"].map(String::from))
+    );
+    assert!(found["guard_paths"].contains(PRE_TOOL_USE));
+}
+
+#[test]
 fn hooks_toggle_registered_modules_handles_paths_exe_quotes_and_flag_order() {
     let doc = json!({
         "statusLine": {"type": "command", "command": "\"C:\\Program Files\\Orbis\\fw-hook-shim.Exe\" --module usage_statusline --skill-dir \"C:\\Users\\example-user\\.fleet-watch\""},

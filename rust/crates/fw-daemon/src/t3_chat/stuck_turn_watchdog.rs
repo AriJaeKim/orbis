@@ -220,6 +220,7 @@ pub(crate) struct PassReport {
 /// Non-overlapping background ticker for the stuck-turn watchdog.
 pub(crate) struct StuckTurnWatchdog {
     config: WatchdogConfig,
+    cursor: Arc<Mutex<scan::Cursor>>,
     running: Arc<AtomicBool>,
     next_due: Arc<Mutex<Option<Instant>>>,
 }
@@ -250,6 +251,7 @@ impl StuckTurnWatchdog {
     pub(crate) fn with_config(config: WatchdogConfig) -> Self {
         Self {
             config,
+            cursor: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
             next_due: Arc::new(Mutex::new(None)),
         }
@@ -268,8 +270,17 @@ impl StuckTurnWatchdog {
         }
         let live = live.clone();
         let config = self.config;
+        let cursor = Arc::clone(&self.cursor);
         self.spawn_worker_if_due(permit, move || {
-            let _ = run_pass(&live, &threads, config, chrono::Utc::now().timestamp_millis());
+            let _ = run_page_with(
+                &live, &threads, config, chrono::Utc::now().timestamp_millis(), &cursor,
+                |userdata, port, plan, recheck| {
+                    mcp::send_watchdog(
+                        userdata, port, &plan.thread_id, &plan.message,
+                        plan.action.as_watchdog_mode(), &plan.request_id, Some(recheck),
+                    )
+                },
+            );
         })
     }
 
@@ -413,36 +424,26 @@ pub(crate) fn decide_escalation(
     }
 }
 
-pub(crate) fn run_pass(
+#[cfg(test)]
+fn run_pass_with<F>(
     live: &LiveServices,
     threads: &Mutex<ThreadStore>,
     config: WatchdogConfig,
     now_ms: i64,
-) -> PassReport {
-    run_pass_with(
-        live,
-        threads,
-        config,
-        now_ms,
-        |userdata, port, plan, recheck| {
-            mcp::send_watchdog(
-                userdata,
-                port,
-                &plan.thread_id,
-                &plan.message,
-                plan.action.as_watchdog_mode(),
-                &plan.request_id,
-                Some(recheck),
-            )
-        },
-    )
+    send: F,
+) -> PassReport
+where
+    F: FnMut(&Path, u16, &EscalationPlan, &dyn Fn(bool) -> bool) -> Result<Value, DeliveryError>,
+{
+    run_page_with(live, threads, config, now_ms, &Mutex::default(), send)
 }
 
-pub(super) fn run_pass_with<F>(
+fn run_page_with<F>(
     live: &LiveServices,
     threads: &Mutex<ThreadStore>,
     config: WatchdogConfig,
     now_ms: i64,
+    cursor: &Mutex<scan::Cursor>,
     mut send: F,
 ) -> PassReport
 where
@@ -469,7 +470,8 @@ where
         let Ok(db) = open(userdata) else {
             return report;
         };
-        collect_candidates(&db, daemon_dir)
+        let mut cursor = cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        collect_candidates(&db, daemon_dir, &mut cursor)
     };
     report.scanned = candidates.len();
     let ml_isolation = crate::toggles::ml_isolation_enabled(daemon_dir);
@@ -556,6 +558,16 @@ where
                 return false;
             }
             drop(db);
+            // A restore or newer checkpoint may have landed while the MCP
+            // connection was opening. Only send the exact verified snapshot.
+            if let Some(expected) = &plan.bookmark_sha256 {
+                let current = load_bookmark_status(
+                    threads, &thread_id, candidate.active_started_at_ms, now_ms, config,
+                );
+                if !matches!(current, BookmarkStatus::Fresh { ref sha256, .. } if sha256 == expected) {
+                    return false;
+                }
+            }
             let restricted = ml_tainted_restart
                 || crate::wake_inbox::delivery_adapter::profile_excluded(
                     threads,
@@ -655,9 +667,13 @@ pub(super) fn classify_bookmark(
         return BookmarkStatus::Missing;
     }
     let age_secs = elapsed_secs(now_ms, saved_ms);
+    let runtime = &profile.runtime;
+    let sha = verified.bookmark.content_sha256.as_str();
     if age_secs > config.bookmark_freshness_secs
-        || profile.runtime.last_restore_sha.as_deref()
-            == Some(verified.bookmark.content_sha256.as_str())
+        || runtime.last_restore_sha.as_deref() == Some(sha)
+        || runtime.restored_bookmark_sha.as_deref() == Some(sha)
+        || runtime.last_bookmark_sha.as_deref().is_some_and(|latest| latest != sha)
+        || runtime.generation > verified.bookmark.generation
         || verified.bookmark.source == BookmarkSource::AutoCompact
         || saved_ms < active_started_at_ms
     {

@@ -211,6 +211,35 @@ fn handoff_snapshot_enabled_without_hook_registration_is_blocked() {
 }
 
 #[test]
+fn antigravity_registration_requires_an_active_named_pack_on_host_or_t3() {
+    for file in [
+        "home/.gemini/config/hooks.json",
+        "home/.t3/userdata/providers/antigravity/profile/config/hooks.json",
+        "home/.t3/userdata/providers/antigravity/profile/antigravity-acp/config/hooks.json",
+        "home/.t3/userdata/providers/antigravity/profile/antigravity-acp/hooks.json",
+    ] {
+        let fx = TempFixture::new("antigravity-registration");
+        fx.write("skill/hooks-config.json",
+            r#"{"enabled":true,"modules":{"handoff_snapshot":{"enabled":true}}}"#);
+        let command = json!({"type": "command",
+            "command": r#""/Orbis Bin/fw-hook-shim" --module handoff_snapshot --skill-dir "/skill""#});
+        let mut pack = json!({"enabled": false, "Stop": [command], "SessionStart": [command],
+            "PreInvocation": [command]});
+        let check = |doc: Value| {
+            fx.write(file, &doc.to_string());
+            evaluate_from_paths(&fx.paths(), fixed_now()).state
+        };
+        assert_eq!(check(json!({"hooks": {"Stop": [{"hooks": [command]}]}})), PrecedenceState::Blocked);
+        assert_eq!(check(json!({"fleet-watch:handoff_snapshot": pack})), PrecedenceState::Blocked);
+        let unrelated = json!({"enabled":true, "Stop":[{"type":"command",
+            "command":"other-tool --module handoff_snapshot --skill-dir /s"}]});
+        assert_eq!(check(json!({"fleet-watch:handoff_snapshot": unrelated})), PrecedenceState::Blocked);
+        pack["enabled"] = json!(true);
+        assert_eq!(check(json!({"fleet-watch:handoff_snapshot": pack})), PrecedenceState::Ok);
+    }
+}
+
+#[test]
 fn compaction_without_verified_snapshot_in_prior_10m_is_blocked() {
     let now = fixed_now();
     let fx = TempFixture::new("compact-no-snap");

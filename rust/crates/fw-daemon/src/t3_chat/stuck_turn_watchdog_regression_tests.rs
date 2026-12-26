@@ -162,7 +162,10 @@ fn open_subagent_and_unresolved_runtime_request_skip_candidate() {
 
 #[test]
 fn recheck_rejects_toctou_state_changes() {
-    for case in ["active-completed", "new-inflight-tool", "recent-activity", "queued-cancelled"] {
+    for case in [
+        "active-completed", "new-inflight-tool", "recent-activity", "queued-cancelled",
+        "bookmark-restored", "bookmark-replaced",
+    ] {
         let fix = Fixture::new(&format!("toctou-{case}"));
         let now_secs = BASE_NOW_SECS;
         setup_stuck_pair(&fix, now_secs, 40 * 60);
@@ -198,6 +201,15 @@ fn recheck_rejects_toctou_state_changes() {
                     "recent-activity" => {
                         fix.insert_turn_item("item-fresh", "run-active", 5, now_secs - 10);
                     }
+                    "bookmark-restored" => {
+                        let key = ThreadKey::parse(&format!("t3:{THREAD_ID}")).unwrap();
+                        fix.threads.lock().unwrap()
+                            .restore_bookmark(&key, None, Utc.timestamp_opt(now_secs, 0).unwrap())
+                            .unwrap();
+                    }
+                    "bookmark-replaced" => {
+                        fix.save_bookmark("Newer checkpoint", now_secs - 10);
+                    }
                     "queued-cancelled" => {
                         fix.db()
                             .execute(
@@ -209,6 +221,7 @@ fn recheck_rejects_toctou_state_changes() {
                     _ => unreachable!(),
                 }
                 assert!(!recheck(false), "{case}: recheck must reject after TOCTOU mutation");
+                assert!(!recheck(true), "{case}: final send must also be blocked");
                 Err(DeliveryError::NotSendable)
             },
         );

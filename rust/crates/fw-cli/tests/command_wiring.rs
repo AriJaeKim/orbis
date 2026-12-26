@@ -79,10 +79,13 @@ fn install_preview_backup_verify_and_repeat() {
         let bytes = fs::read(&file).unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(doc["other"], 123);
-        assert!(doc["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--module usage_hook"));
+        let handler = if client == "antigravity" {
+            assert!(doc.get("hooks").is_none());
+            &doc["fleet-watch:usage_hook"]["PreInvocation"][0]
+        } else {
+            &doc["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+        };
+        assert!(handler["command"].as_str().unwrap().contains("--module usage_hook"));
         assert!(run(false).status.success());
         assert_eq!(fs::read(&file).unwrap(), bytes);
         let backups: Vec<_> = fs::read_dir(dir)
@@ -176,7 +179,7 @@ mod hook_modes {
         (
             "antigravity",
             ".gemini/config/hooks.json",
-            &["SessionStart", "PreInvocation", "UserPromptSubmit", "PreToolUse", "Stop"],
+            &["SessionStart", "PreInvocation", "PreToolUse", "Stop"],
         ),
     ];
 
@@ -248,6 +251,23 @@ mod hook_modes {
                 found.push(("statusLine".to_owned(), cmd.to_owned()));
             }
         }
+        if let Some(pack) = doc.get(format!("fleet-watch:{module}")) {
+            assert_eq!(pack["enabled"], true);
+            assert!(doc.get("hooks").is_none());
+            for (event, entries) in pack.as_object().unwrap() {
+                if event == "enabled" {
+                    continue;
+                }
+                assert_eq!(entries.as_array().unwrap().len(), 1);
+                let handler = if event == "PreToolUse" {
+                    assert_eq!(entries[0]["matcher"], "*");
+                    &entries[0]["hooks"][0]
+                } else {
+                    &entries[0]
+                };
+                found.push((event.clone(), handler["command"].as_str().unwrap().into()));
+            }
+        }
         for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
             for group in groups.as_array().unwrap() {
                 for entry in group["hooks"].as_array().unwrap() {
@@ -269,7 +289,7 @@ mod hook_modes {
                 "tool_name":"Bash","tool_input":tool}),
             "PostToolUse" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "tool_name":"Bash","tool_input":tool,"tool_response":{}}),
-            "UserPromptSubmit" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+            "UserPromptSubmit" | "PreInvocation" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "prompt":"summarise the release notes"}),
             "PreCompact" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "trigger":"auto","custom_instructions":null}),
@@ -284,9 +304,16 @@ mod hook_modes {
 
     /// Run a registered `fw-hook-shim ... "<target>"` command with a fixture event.
     fn run_registered(command: &str, stdin: &Value, home: &Path) -> Output {
-        let rest = command.strip_prefix("fw-hook-shim ").unwrap();
+        let (program, rest) = if let Some(rest) = command.strip_prefix("fw-hook-shim ") {
+            (shim(), rest)
+        } else {
+            let (path, rest) = command.strip_prefix('"').unwrap().split_once("\" ").unwrap();
+            assert!(Path::new(path).is_absolute());
+            (Path::new(path), rest)
+        };
         let (flags, target) = rest.split_once(" \"").unwrap();
-        let mut child = Command::new(shim())
+        let mut child = Command::new(program)
+            .env_remove("PATH")
             .args(flags.split_whitespace())
             .arg(target.strip_suffix('"').unwrap())
             .env("HOME", home)
@@ -324,8 +351,10 @@ mod hook_modes {
     fn every_mode_registers_each_supported_event_and_its_command_runs() {
         let root = scratch("modes");
         for (client, rel, host_events) in CLIENTS {
-            let (home, skill) = (root.join(client), root.join(client).join("skill"));
-            fs::create_dir_all(&skill).unwrap();
+            let (home, skill) = (root.join(client), root.join(client).join("skill with spaces"));
+            fs::create_dir_all(skill.join("bin")).unwrap();
+            let installed = skill.join("bin").join(shim().file_name().unwrap());
+            fs::copy(shim(), &installed).unwrap();
             write_guard_config(&skill);
             let file = home.join(rel);
             for (module, events) in EXPECTED {
@@ -333,6 +362,12 @@ mod hook_modes {
                     module != NEEDS_POST_TOOL_USE || host_events.contains(&"PostToolUse");
                 let want: Vec<_> = events
                     .iter()
+                    .copied()
+                    .map(|e| if client == "antigravity" && e == "UserPromptSubmit" {
+                        "PreInvocation"
+                    } else {
+                        e
+                    })
                     .filter(|e| hosted && host_events.contains(e))
                     .collect();
                 let before = fs::read(&file).ok();
@@ -361,7 +396,7 @@ mod hook_modes {
                 let doc: Value = serde_json::from_slice(&bytes).unwrap();
                 let found = commands_for(&doc, module);
                 let mut got: Vec<_> = found.iter().map(|(e, _)| e.as_str()).collect();
-                let mut want_sorted: Vec<_> = want.iter().map(|e| **e).collect();
+                let mut want_sorted = want;
                 got.sort_unstable();
                 want_sorted.sort_unstable();
                 assert_eq!(got, want_sorted, "{client} {module}");
@@ -375,7 +410,8 @@ mod hook_modes {
                 };
                 let flag = if guard { "--config" } else { "--skill-dir" };
                 let expected = format!(
-                    "fw-hook-shim --module {module} {flag} \"{}\"",
+                    "\"{}\" --module {module} {flag} \"{}\"",
+                    installed.display(),
                     std::path::absolute(&target).unwrap().display()
                 );
                 assert!(found.iter().all(|(_, cmd)| *cmd == expected), "{found:?}");
@@ -408,6 +444,40 @@ mod hook_modes {
             assert!(backups > 0, "{client}: no backups");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_migrates_only_our_legacy_groups_and_refuses_custom_packs() {
+        let home = scratch("agy-migrate");
+        let skill = home.join("skill");
+        fs::create_dir_all(&skill).unwrap();
+        let file = home.join(".gemini/config/hooks.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let module = "handoff_snapshot";
+        let cmd = format!("fw-hook-shim --module {module} --skill-dir \"{}\"", skill.display());
+        let old = json!({"type":"command", "name":"fw-handoff_snapshot", "command":cmd});
+        let user = json!({"type":"command", "command":"keep-me"});
+        let doc = json!({"hooks":{
+            "UserPromptSubmit":[{"hooks":[old]}], "SessionStart":[{"hooks":[old]}],
+            "Stop":[{"hooks":[old, user]}]
+        }, "local:mine":{"enabled":false, "Stop":[user]}});
+        fs::write(&file, doc.to_string()).unwrap();
+        let apply = || install(&home, &skill, "antigravity", module, false);
+        assert!(apply().status.success());
+        let mut actual: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(actual["hooks"], json!({"Stop":[{"hooks":[user]}]}));
+        assert_eq!(actual["local:mine"], doc["local:mine"]);
+        let pack = &mut actual["fleet-watch:handoff_snapshot"];
+        assert!(pack.get("UserPromptSubmit").is_none());
+        assert_eq!(pack["enabled"], true);
+        for event in ["PreInvocation", "SessionStart", "Stop"] {
+            assert!(pack[event][0]["command"].as_str().unwrap().contains("--module handoff_snapshot "));
+        }
+        pack["Stop"] = json!([user]);
+        fs::write(&file, actual.to_string()).unwrap();
+        assert!(!apply().status.success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), actual.to_string());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

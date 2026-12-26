@@ -20,7 +20,7 @@ const HELP: &str = concat!(
     "missing targets, ephemeral paths or unreadable settings.\n",
     "Repair previews installed adapters, feature tools and shims.\n",
     "Use --apply to back up each file before writing changes.\n",
-    "Install fw-hook-shim on PATH before enabling."
+    "Install fw-hook-shim in the skill bin directory, beside the CLI, or on PATH."
 );
 const DEFAULT_MODULE: &str = "usage_hook";
 /// Upper bound on an existing client hook file read before editing (2 MB).
@@ -113,7 +113,31 @@ fn parse(args: &[String]) -> BoxResult<Request> {
     })
 }
 
-fn quoted_command(module: &str, flag: &str, target: &Path) -> BoxResult<String> {
+fn shim_command(skill: &Path) -> BoxResult<String> {
+    let name = format!("{SHIM_BINARY}{}", env::consts::EXE_SUFFIX);
+    let sibling = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned));
+    let path = env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(std::path::absolute(skill)?.join("bin"))
+        .chain(sibling)
+        .chain(env::split_paths(&path).filter(|p| p.is_absolute()));
+    for dir in dirs {
+        let shim = dir.join(&name);
+        if !shim.is_file() || registry::ephemeral_worktree_root(&shim).is_some() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(&shim)?.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return quoted_path(&shim);
+    }
+    Ok(SHIM_BINARY.into())
+}
+
+fn quoted_path(target: &Path) -> BoxResult<String> {
     let target = std::path::absolute(target)?;
     let target = target.to_str().ok_or("non-UTF8 path")?;
     if target
@@ -123,15 +147,15 @@ fn quoted_command(module: &str, flag: &str, target: &Path) -> BoxResult<String> 
     {
         return Err("unsafe command path".into());
     }
-    Ok(format!(
-        "{SHIM_BINARY} --module {module} {flag} \"{target}\""
-    ))
+    Ok(format!("\"{target}\""))
 }
 
 /// Commands this install manages for one module.
 struct Managed {
     /// The command to register.
     canonical: String,
+    /// The same registration before the shim was resolved to an absolute path.
+    bare: String,
     /// This installation's legacy `--config <skill>/hooks.json` command (guards only).
     legacy: Option<String>,
 }
@@ -155,9 +179,9 @@ fn register_event(
     module: &str,
 ) -> BoxResult<usize> {
     let marker = format!("--module {module} ");
-    let is_legacy = |cmd: Option<&str>| cmd.is_some() && cmd == managed.legacy.as_deref();
+    let is_legacy = |cmd: &str| Some(cmd) == managed.legacy.as_deref();
     if entry_commands(list)
-        .any(|c| c.contains(&marker) && c != managed.canonical && !is_legacy(Some(c)))
+        .any(|c| c.contains(&marker) && c != managed.canonical && c != managed.bare && !is_legacy(c))
     {
         return Err("conflicting module registration".into());
     }
@@ -169,10 +193,11 @@ fn register_event(
         };
         let before = entries.len();
         entries.retain_mut(|e| {
-            if !is_legacy(e["command"].as_str()) {
+            let Some(cmd) = e["command"].as_str() else { return true };
+            if cmd == managed.canonical || (cmd != managed.bare && !is_legacy(cmd)) {
                 return true;
             }
-            migrated += 1;
+            migrated += usize::from(is_legacy(cmd));
             // A second managed copy would run the module twice: drop it.
             if present {
                 return false;
@@ -194,6 +219,78 @@ fn register_event(
     Ok(migrated)
 }
 
+fn register_antigravity(
+    doc: &mut Value,
+    module: &str,
+    events: &[&str],
+    entry: &Value,
+    managed: &Managed,
+) -> BoxResult<usize> {
+    let root = doc.as_object_mut().ok_or("invalid client JSON")?;
+    let mut migrated = 0;
+    // Older CLI versions wrote a Claude group with a generated name. Remove
+    // only those entries, leaving custom commands and sibling groups alone.
+    let old_name = format!("fw-{module}");
+    if let Some(old) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+        for event in events {
+            let prior = if *event == registry::PRE_INVOCATION {
+                registry::USER_PROMPT_SUBMIT
+            } else {
+                *event
+            };
+            let Some(groups) = old.get_mut(prior).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            groups.retain_mut(|group| {
+                let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    return true;
+                };
+                let before = handlers.len();
+                handlers.retain(|handler| {
+                    if handler["name"] != old_name {
+                        return true;
+                    }
+                    let Some(cmd) = handler["command"].as_str() else { return true };
+                    let legacy = Some(cmd) == managed.legacy.as_deref();
+                    migrated += usize::from(legacy);
+                    !legacy && cmd != managed.bare && cmd != managed.canonical
+                });
+                before == 0 || !handlers.is_empty()
+            });
+            if groups.is_empty() {
+                old.remove(prior);
+            }
+        }
+        if old.is_empty() {
+            root.remove("hooks");
+        }
+    }
+    let pack = root.entry(format!("fleet-watch:{module}"))
+        .or_insert_with(|| json!({"enabled": true}))
+        .as_object_mut().ok_or("invalid Antigravity pack")?;
+    if !pack.entry("enabled").or_insert(json!(true)).is_boolean() {
+        return Err("invalid Antigravity enabled flag".into());
+    }
+    for event in events {
+        let handlers = |command: &Value| {
+            if *event == registry::PRE_TOOL_USE {
+                json!([{"matcher":"*", "hooks":[command]}])
+            } else {
+                json!([command])
+            }
+        };
+        let wanted = handlers(entry);
+        let slot = pack.entry(*event).or_insert_with(|| wanted.clone());
+        if *slot != wanted {
+            if *slot != handlers(&json!({"type":"command", "command":managed.bare})) {
+                return Err("conflicting Antigravity registration".into());
+            }
+            *slot = wanted;
+        }
+    }
+    Ok(migrated)
+}
+
 fn apply(
     doc: &mut Value,
     req: &Request,
@@ -202,11 +299,17 @@ fn apply(
 ) -> BoxResult<(Vec<&'static str>, usize)> {
     let events = req.mode.supported_events(req.client);
     if events == [STATUS_LINE] {
-        if doc.get(STATUS_LINE).is_some() && doc[STATUS_LINE] != *entry {
+        if doc.get(STATUS_LINE).is_some() && doc[STATUS_LINE] != *entry
+            && doc[STATUS_LINE] != json!({"type":"command", "command":managed.bare})
+        {
             return Err("statusLine already configured".into());
         }
         doc[STATUS_LINE] = entry.clone();
         return Ok((events, 0));
+    }
+    if req.client == Client::Antigravity {
+        let migrated = register_antigravity(doc, req.mode.name, &events, entry, managed)?;
+        return Ok((events, migrated));
     }
     let hooks = doc
         .as_object_mut()
@@ -215,10 +318,6 @@ fn apply(
         .or_insert(json!({}))
         .as_object_mut()
         .ok_or("invalid hooks")?;
-    let mut entry = entry.clone();
-    if req.client == Client::Antigravity {
-        entry["name"] = json!(format!("fw-{}", req.mode.name));
-    }
     let mut migrated = 0;
     for event in &events {
         let list = hooks
@@ -226,7 +325,7 @@ fn apply(
             .or_insert(json!([]))
             .as_array_mut()
             .ok_or("invalid event")?;
-        migrated += register_event(list, &entry, managed, req.mode.name)?;
+        migrated += register_event(list, entry, managed, req.mode.name)?;
     }
     Ok((events, migrated))
 }
@@ -291,18 +390,17 @@ fn install(args: &[String]) -> BoxResult<String> {
     );
     let target = req.mode.shim_target(&req.skill);
     let flag = req.mode.shim_arg.flag();
-    let command = quoted_command(req.mode.name, flag, &target)?;
+    let args = format!("--module {} {flag} {}", req.mode.name, quoted_path(&target)?);
+    let command = format!("{} {args}", shim_command(&req.skill)?);
     let managed = Managed {
-        legacy: (req.mode.shim_arg == ShimArg::Config)
-            .then(|| {
-                quoted_command(
-                    req.mode.name,
-                    flag,
-                    &registry::legacy_config_path(&req.skill),
-                )
-            })
-            .transpose()?,
         canonical: command.clone(),
+        bare: format!("{SHIM_BINARY} {args}"),
+        legacy: if req.mode.shim_arg == ShimArg::Config {
+            let old = quoted_path(&registry::legacy_config_path(&req.skill))?;
+            Some(format!("{SHIM_BINARY} --module {} {flag} {old}", req.mode.name))
+        } else {
+            None
+        },
     };
     let entry = json!({"type":"command","command":command});
     let (events, migrated) = apply(&mut doc, &req, &entry, &managed)?;

@@ -184,7 +184,16 @@ pub fn registered_modules(doc: &Value) -> BTreeMap<String, BTreeSet<String>> {
         hook_registry::STATUS_LINE,
         doc[hook_registry::STATUS_LINE]["command"].as_str(),
     );
-    for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
+    let packs = doc.as_object().into_iter().flatten().filter_map(|(name, pack)| {
+        if name.starts_with("fleet-watch:")
+            && pack.get("enabled").is_none_or(|flag| flag.as_bool() == Some(true))
+        {
+            pack.as_object()
+        } else {
+            None
+        }
+    });
+    for (event, groups) in doc["hooks"].as_object().into_iter().chain(packs).flatten() {
         for group in groups.as_array().into_iter().flatten() {
             record(event, group["command"].as_str());
             for entry in group["hooks"].as_array().into_iter().flatten() {
