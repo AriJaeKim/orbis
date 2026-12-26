@@ -585,9 +585,9 @@ mod hook_modes {
         let installed = skill.join("bin").join(shim().file_name().unwrap());
         fs::copy(shim(), &installed).unwrap();
         write_guard_config(&skill);
-        let rules = json!({"rules":[
+        let mut rules = json!({"rules":[
             {"id":"delegation","enabled":true,"action":"block",
-             "matchTools":["mcp__t3-code__delegate_task"],"patterns":["deny fixture"]},
+             "matchTools":["mcp__T3-Code__delegate_task"],"patterns":["deny fixture"]},
             {"id":"private","enabled":true,"action":"block",
              "matchTools":["Edit"],"protectedPaths":["glob:**/.env*"]},
             {"id":"warn","enabled":true,"action":"warn",
@@ -616,12 +616,20 @@ mod hook_modes {
         }});
         check(&event, "private");
         let args = json!({"title":"deny fixture"});
-        event["toolCall"] = json!({"name":"mcp_t3-code_delegate_task","args":args});
-        check(&event, "delegation");
-        event["toolCall"] = json!({"name":"call_mcp_tool","args":{
+        let eager = json!({"name":"mcp_t3-code_delegate_task","args":args});
+        let lazy = json!({"name":"call_mcp_tool","args":{
             "ServerName":"t3-code","ToolName":"delegate_task","Arguments":args
         }});
-        check(&event, "delegation");
+        for call in [&eager, &lazy] {
+            event["toolCall"] = call.clone();
+            check(&event, "delegation");
+        }
+        rules["rules"][0]["matchTools"] = json!(["MCP_T3-Code_Delegate_Task"]);
+        fs::write(skill.join("daemon/pretool_rules.json"), rules.to_string()).unwrap();
+        for call in [eager, lazy] {
+            event["toolCall"] = call;
+            check(&event, "delegation");
+        }
         event["toolCall"]["args"]["ServerName"] = json!("other");
         let reply = decision(&run_registered(&cmd, &event, &root));
         assert_eq!(reply["decision"], "allow", "{reply}");

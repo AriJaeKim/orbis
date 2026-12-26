@@ -225,7 +225,10 @@ pub(crate) fn once_per_prompt(
     module: &str,
     evaluate: impl FnOnce() -> Option<Value>,
 ) -> Option<Value> {
-    let Some(digest) = event.get(crate::event::PROMPT_DIGEST) else {
+    let Some(digest) = event
+        .get(crate::event::PROMPT_DIGEST)
+        .filter(|v| v.is_string())
+    else {
         return evaluate();
     };
     let conversation = event["conversation_id"].as_str()?.trim();

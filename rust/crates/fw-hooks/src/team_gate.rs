@@ -161,7 +161,7 @@ impl HookSettings {
     pub fn tool_kind(&self, tool: &str) -> Option<&str> {
         self.tools
             .iter()
-            .find(|(k, _)| k == tool || crate::event::eager_mcp_tool(k, tool))
+            .find(|(k, _)| k == tool || crate::event::mcp_tool_matches(k, tool))
             .map(|(_, v)| v.as_str())
     }
 

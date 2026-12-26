@@ -136,16 +136,19 @@ impl Host {
         fs::read_to_string(self.path("handoff.md")).ok()
     }
 
-    fn state(&self) -> Value {
-        let file = fs::read_dir(self.path("state"))
+    fn state_file(&self, prefix: &str) -> PathBuf {
+        fs::read_dir(self.path("state"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .find(|path| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                name.starts_with("lifecycle-") && name.ends_with(".json")
+                name.starts_with(prefix) && name.ends_with(".json")
             })
-            .unwrap();
-        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+            .unwrap()
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.state_file("lifecycle-")).unwrap()).unwrap()
     }
 }
 
@@ -595,7 +598,18 @@ fn antigravity_tool_loop_keeps_manual_handoff_until_the_next_prompt() {
         .set_modified(UNIX_EPOCH + Duration::from_secs(start + 1))
         .unwrap();
 
-    event["invocationNum"] = json!(4);
+    let stamp = host.state_file("snapshot-");
+    let initial = fs::read(&stamp).unwrap();
+    let mut missing = event.clone();
+    missing.as_object_mut().unwrap().shift_remove("lastUserInput");
+    missing["invocationNum"] = json!(4);
+    send("2026-12-22T12:00:05Z", &missing);
+    for value in [Value::Null, json!("  "), json!(false)] {
+        missing["lastUserInput"] = value;
+        send("2026-12-22T12:00:06Z", &missing);
+    }
+    assert_eq!(fs::read(&stamp).unwrap(), initial);
+    event["invocationNum"] = json!(5);
     send("2026-12-22T12:00:10Z", &event);
     let mut stop = event.clone();
     stop["hookEventName"] = json!("Stop");
@@ -604,9 +618,50 @@ fn antigravity_tool_loop_keeps_manual_handoff_until_the_next_prompt() {
     assert_eq!(host.snapshot().as_deref(), Some(manual));
 
     event["lastUserInput"] = json!("Start the next task");
-    event["invocationNum"] = json!(5);
+    event["invocationNum"] = json!(6);
     send("2026-12-22T12:00:20Z", &event);
     stop["lastUserInput"] = event["lastUserInput"].clone();
     send("2026-12-22T12:00:21Z", &stop);
     assert!(host.snapshot().unwrap().contains("at an idle Stop"));
+}
+
+#[test]
+fn antigravity_repeated_invocations_without_text_keep_the_first_turn_start() {
+    let host = Host::new("agy-no-text", json!({"manual_handoff":"replace_stale"}));
+    let mut event = json!({"hookEventName":"PreInvocation","conversationId":"no-text",
+        "cwd":host.0,"invocationNum":1});
+    let send = |now, input: &Value| {
+        let out = host.send_raw(now, input.to_string().as_bytes());
+        assert!(out.status.success(), "{out:?}");
+    };
+    send(NOW, &event);
+    let stamp = host.state_file("snapshot-");
+    let initial: Value = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+    assert!(initial["turn_started_at"].is_number());
+    event["invocationNum"] = json!(2);
+    send("2026-12-22T12:00:10Z", &event);
+    let next: Value = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+    assert_eq!(next, initial);
+}
+
+#[test]
+fn only_malformed_turn_stamps_can_be_rebuilt() {
+    let host = Host::new("stamp-repair", json!({
+        "manual_handoff":"replace_stale", "pre_compact_block_once":true,
+        "context_window_tokens":200_000
+    }));
+    host.transcript(&[reply(160_000)]);
+    host.send("UserPromptSubmit", json!({"prompt":"first"}));
+    let stamp = host.state_file("snapshot-");
+    assert_eq!(host.compact("auto").status.code(), Some(2));
+    let lifecycle = host.state_file("lifecycle-");
+    for bad in ["{", "[]"] {
+        fs::write(&stamp, bad).unwrap();
+        fs::write(&lifecycle, bad).unwrap();
+        host.send_at("2026-12-22T12:00:10Z", "UserPromptSubmit", json!({}));
+        let state: Value = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+        assert!(state["turn_started_at"].is_number());
+        assert_silent(&host.compact("auto"));
+        assert_eq!(fs::read_to_string(&lifecycle).unwrap(), bad);
+    }
 }

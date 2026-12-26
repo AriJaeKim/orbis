@@ -212,12 +212,15 @@ pub(super) fn record_turn_start(
 
     let mut state = SessionState::load(config, event, super::STATE_PREFIX)?;
     if let Some(digest) = event.get(PROMPT_DIGEST) {
-        if state.data.get(PROMPT_DIGEST) == Some(digest)
+        // Missing text is not evidence that the user started a new turn.
+        if (digest.is_null() || state.data.get(PROMPT_DIGEST) == Some(digest))
             && state.data.get("turn_started_at").is_some_and(Value::is_number)
         {
             return Ok(());
         }
-        state.data.insert(PROMPT_DIGEST.into(), digest.clone());
+        if digest.is_string() {
+            state.data.insert(PROMPT_DIGEST.into(), digest.clone());
+        }
     } else {
         state.data.shift_remove(PROMPT_DIGEST);
     }
@@ -257,6 +260,8 @@ impl SessionState {
             (Some(bytes), ReadState::Ok) => {
                 match parse_strict(&bytes, JsonLimits::strict(max_bytes, MAX_JSON_DEPTH)) {
                     Ok(Value::Object(map)) => map,
+                    // Turn stamps can be reconstructed. Spent blocks and cooldowns cannot.
+                    _ if prefix == super::STATE_PREFIX => Map::new(),
                     _ => return Err(invalid("malformed state")),
                 }
             }

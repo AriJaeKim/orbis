@@ -84,6 +84,7 @@ fn names(value: &Value, branches: bool) -> Checked<()> {
     let mut seen = HashSet::new();
     for value in values {
         let name = value.as_str().ok_or(Invalid)?;
+        let mcp = crate::event::mcp_tool_id(name).is_some();
         let mut chars = name.bytes();
         let first = chars.next().ok_or(Invalid)?;
         require(
@@ -91,7 +92,10 @@ fn names(value: &Value, branches: bool) -> Checked<()> {
                 && seen.insert(name)
                 && (first.is_ascii_alphabetic() || branches && first.is_ascii_digit())
                 && chars.all(|c| {
-                    c.is_ascii_alphanumeric() || c == b'_' || branches && b"./-".contains(&c)
+                    c.is_ascii_alphanumeric()
+                        || c == b'_'
+                        || mcp && c == b'-'
+                        || branches && b"./-".contains(&c)
                 }),
         )?;
     }
@@ -360,7 +364,12 @@ fn guarded(opts: &Value, tool: &str) -> bool {
         .as_array()
         .unwrap()
         .iter()
-        .any(|v| v == tool || v == crate::event::tool_alias(tool))
+        .filter_map(Value::as_str)
+        .any(|name| {
+            name == tool
+                || name == crate::event::tool_alias(tool)
+                || crate::event::mcp_tool_matches(name, tool)
+        })
 }
 
 enum Decision<'a> {

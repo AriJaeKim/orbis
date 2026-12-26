@@ -273,7 +273,7 @@ impl Overlay {
                 .any(|s| {
                     s == "*" || s.eq_ignore_ascii_case(tool)
                         || s.eq_ignore_ascii_case(crate::event::tool_alias(tool))
-                        || crate::event::eager_mcp_tool(s, tool)
+                        || crate::event::mcp_tool_matches(s, tool)
                 })
             {
                 continue;

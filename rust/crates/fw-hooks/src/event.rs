@@ -1,5 +1,6 @@
 use serde_json::{json, Map, Value};
 
+/// Native PreInvocation only. Null means the host did not supply usable text.
 pub(crate) const PROMPT_DIGEST: &str = "last_user_input_sha256";
 
 /// Remember which reply the host understands before folding aliases. Flat
@@ -148,18 +149,31 @@ pub(crate) fn tool_alias(name: &str) -> &str {
     }
 }
 
-/// A server configured for eager loading exposes mcp_<server>_<tool>.
-pub(crate) fn eager_mcp_tool(registered: &str, tool: &str) -> bool {
-    let Some((server, name)) = registered
-        .strip_prefix("mcp__")
-        .and_then(|id| id.split_once("__"))
-    else {
+pub(crate) fn mcp_tool_id(tool: &str) -> Option<&str> {
+    let (prefix, id) = tool.split_at_checked(4)?;
+    prefix.eq_ignore_ascii_case("mcp_").then_some(id)
+}
+
+/// Either the rule or the host can use mcp_<server>_<tool>. Take the
+/// server boundary from the lazy name, since both names can contain '_'.
+pub(crate) fn mcp_tool_matches(rule: &str, tool: &str) -> bool {
+    fn eager_mcp_tool(lazy: &str, eager: &str) -> bool {
+        let Some((server, name)) = lazy.strip_prefix('_').and_then(|s| s.split_once("__")) else {
+            return false;
+        };
+        let Some((prefix, rest)) = eager.split_at_checked(server.len()) else {
+            return false;
+        };
+        prefix.eq_ignore_ascii_case(server)
+            && rest
+                .strip_prefix('_')
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    }
+
+    let (Some(a), Some(b)) = (mcp_tool_id(rule), mcp_tool_id(tool)) else {
         return false;
     };
-    tool.strip_prefix("mcp_")
-        .and_then(|id| id.strip_prefix(server))
-        .and_then(|suffix| suffix.strip_prefix('_'))
-        == Some(name)
+    a.eq_ignore_ascii_case(b) || eager_mcp_tool(a, b) || eager_mcp_tool(b, a)
 }
 
 fn rename(fields: &mut Map<String, Value>, from: &str, to: &str) -> Option<()> {
@@ -227,10 +241,12 @@ pub(crate) fn normalize(mut payload: Value) -> Option<Value> {
         && event.get("hookEventName").and_then(Value::as_str)
             == Some(crate::registry::PRE_INVOCATION)
     {
-        if let Some(text) = event.get("lastUserInput").and_then(Value::as_str) {
-            let digest = crate::handoff_snapshot::sha256_hex(text.as_bytes());
-            event.insert(PROMPT_DIGEST.into(), Value::String(digest));
-        }
+        let digest = event
+            .get("lastUserInput")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|text| crate::handoff_snapshot::sha256_hex(text.as_bytes()));
+        event.insert(PROMPT_DIGEST.into(), Value::from(digest));
     }
     if event.contains_key("lastUserInput") && event.contains_key("user_prompt") {
         return None;
@@ -367,6 +383,39 @@ mod tests {
     }
 
     #[test]
+    fn native_mcp_path_rules_cover_eager_and_lazy_calls_in_both_directions() {
+        use crate::guards::{config, evaluate, PATHS};
+
+        let args = json!({"file_path":"/workspace/private/notes"});
+        let lazy = json!({"name":"call_mcp_tool","args":{
+            "ServerName":"my-srv_v2","ToolName":"read_file","Arguments":args
+        }});
+        let eager = json!({"name":"mcp_my-srv_v2_read_file","args":args});
+        for rule in ["mcp__My-Srv_v2__read_file", "MCP_my-srv_v2_READ_FILE"] {
+            let cfg = config(
+                &json!({"enabled":true,"modules":{"guard_paths":{"enabled":true,"rules":[{
+                    "id":"protected","tools":[rule],"prefixes":["/workspace/private"]
+                }]}}}),
+                PATHS,
+            )
+            .unwrap();
+            let decide = |call: &Value| {
+                let (wire, event) =
+                    decode(json!({"hookEventName":"PreToolUse","toolCall":call})).unwrap();
+                let output = wire.line(evaluate(PATHS, &cfg, &event).unwrap());
+                serde_json::from_str::<Value>(&output).unwrap()
+            };
+            for call in [&lazy, &eager] {
+                let reply = decide(call);
+                assert_eq!(reply["decision"], "deny", "{rule} {call}");
+                assert!(reply["reason"].as_str().unwrap().contains("protected"));
+            }
+            let other = json!({"name":"mcp_my-srv_v2_read_file_extra","args":args});
+            assert_eq!(decide(&other)["decision"], "allow");
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_native_arguments_and_prompt_fields() {
         let call = json!({"name":"run_command","args":{"CommandLine":"test","command":"other"}});
         assert!(normalize(json!({"hookEventName":"PreToolUse","toolCall":call})).is_none());
@@ -383,7 +432,9 @@ mod tests {
             "conversationId":"conversation", "threadId":"thread", "t3ThreadId":"t3"});
         let expected = json!({"hook_event_name":"UserPromptSubmit", "session_id":"session",
             "conversation_id":"conversation", "thread_id":"thread", "t3_thread_id":"t3"});
-        assert_eq!(normalize(event.clone()), Some(expected.clone()));
+        let mut native = expected.clone();
+        native[PROMPT_DIGEST] = Value::Null;
+        assert_eq!(normalize(event.clone()), Some(native));
         assert_eq!(normalize(expected.clone()), Some(expected.clone()));
         for key in expected.as_object().unwrap().keys() {
             let mut ambiguous = event.clone();
