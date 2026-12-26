@@ -6,9 +6,9 @@ const vm = require("node:vm");
 const asset = name => readFileSync("web/assets/" + name, "utf8");
 const asModule = text => "data:text/javascript;base64," + Buffer.from(text).toString("base64");
 const page = require("./support/web_page.cjs").rawPage();
+const dashboard = require("./support/web_page.cjs").dashboardPage();
 
 test("browser history truncates at a complete character and omits the pending prompt", () => {
-  const dashboard = require("./support/web_page.cjs").dashboardPage();
   const start = dashboard.indexOf("const historyPayload = submitOpts?.history");
   const end = dashboard.indexOf("window.chatContext?.begin(", start);
   assert.ok(start !== -1 && end > start);
@@ -55,6 +55,62 @@ async function setup(id, respond) {
   return { window, calls, restore: nodes.threadClearRestore, clear: nodes.threadClearContext,
     status: nodes.threadContextStatus, group: nodes.threadContextActions };
 }
+
+async function sendFromOrbit(ui, options) {
+  const start = dashboard.indexOf("async function submitComposer(");
+  const end = dashboard.indexOf("const onboardingDraft =", start);
+  assert.ok(start >= 0 && end > start);
+  const noop = () => {};
+  const element = { value: "", classList: { add: noop, remove: noop }, setAttribute: noop };
+  const rows = [{ dataset: { kind: "assistant", rawMessage: "visible before clear" }, querySelector: noop }];
+  const { window } = ui;
+  window.fwReplySettings = { projectFor: noop, notify: noop };
+  window.__fwEnsureConversationThread = async () => ({ threadId: window.__fwActiveChatThreadId });
+  const ctx = vm.createContext({
+    window, fetch: window.fetch, AbortController, activePromptAbort: null,
+    document: { documentElement: { getAttribute: noop }, querySelectorAll: () => rows },
+    $: () => element, state: { attachments: [] }, apiProfiles: new Map(),
+    getAskClarify: noop, getDelegationSummary: noop, showToast: noop, openPromptConsoleForSubmission: noop,
+    resolveComposerSelection: () => ({ provider: "Auto", model: "Auto", effort: "Auto" }),
+  });
+  vm.runInContext(dashboard.slice(start, end), ctx);
+  const result = await ctx.submitComposer("Continue", options);
+  assert.equal(result.ok, true, result.error);
+  const [method, path, body] = ui.calls.at(-1);
+  assert.equal(method, "POST");
+  assert.equal(path, "/v1/prompt");
+  return body;
+}
+
+for (const action of ["clear_context", "clear_and_restore"]) {
+  test("Orbit binds visible history to the native thread after " + action, async () => {
+    const active = action === "clear_context" ? "chat_1" : "orbis:chat_1";
+    const ui = await setup(active, body => body.action
+      ? { schema_version: 1, thread_key: "orbis:chat_1", action, bookmark_sha256: "a".repeat(64) }
+      : { ok: true, reply: "done" });
+    ui.window.confirm = () => true;
+    await (action === "clear_context" ? ui.clear : ui.restore).click();
+    assert.deepEqual(ui.calls[0], ["POST", "/v1/threads/orbis%3Achat_1/context", { action }]);
+    assert.match(ui.status.textContent, /Context cleared/);
+    const body = await sendFromOrbit(ui);
+    assert.equal(body.thread_id, "chat_1");
+    assert.deepEqual(body.history, [{ role: "assistant", content: "visible before clear" }]);
+    assert.equal(body.log_in_thread, undefined);
+  });
+}
+
+test("Orbit omits history without an active native thread, including explicit history", async () => {
+  for (const id of ["", "subs-console", "schedule:1", "t3:mcp:1"]) {
+    const ui = await setup(id, () => ({ ok: true, reply: "done" }));
+    const body = await sendFromOrbit(ui, id ? undefined : { history: [{ role: "user", content: "old" }] });
+    assert.equal(body.thread_id, undefined, id);
+    assert.equal(body.history, undefined, id);
+  }
+  const ui = await setup("chat_2", () => ({ ok: true, reply: "done" }));
+  const switched = await sendFromOrbit(ui, { skipEnsureThread: true, targetThreadId: "chat_1" });
+  assert.equal(switched.thread_id, undefined);
+  assert.equal(switched.history, undefined);
+});
 
 test("Clear & Restore sends once, locks both controls and verifies the handoff receipt", async () => {
   let finish;

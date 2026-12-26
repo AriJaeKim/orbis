@@ -46,14 +46,19 @@
       const outboundPrompt = window.fwComplexTechSpecFirst
         ? window.fwComplexTechSpecFirst.applyPrefix(prompt, activeMode)
         : prompt;
-      const promptThreadId = submitOpts?.livePrompt && replyThreadId ? replyThreadId : "";
+      let promptThreadId = submitOpts?.livePrompt && replyThreadId ? replyThreadId : "";
+      // Orbit reuses the visible transcript. The daemon needs its native ID to apply clear boundaries.
+      if (fromOrbit && !promptThreadId && !project?.mainThreadId && ownsView()) {
+        const id = String(replyThreadId || "").replace(/^orbis:/, "");
+        if (id !== "subs-console" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) promptThreadId = id;
+      }
       const savingEffort = window.fwThreadMainModel?.pendingEffort?.(promptThreadId);
       if (savingEffort) await savingEffort;
       const threadEffort = !project?.mainThreadId && window.fwThreadMainModel?.promptEffort?.(promptThreadId, sel.effort)
         || { effort: sel.effort, saved: false };
       const promptPayload = {
           prompt_id: activePromptId,
-          ...(submitOpts?.livePrompt && replyThreadId ? { thread_id: replyThreadId } : {}),
+          ...(promptThreadId ? { thread_id: promptThreadId } : {}),
           prompt: outboundPrompt,
           history: historyPayload,
           provider: (() => {
@@ -184,6 +189,7 @@
         const reason = await saveNewThread();
         if (reason) return { ok: false, error: reason };
       }
+      if (!promptPayload.thread_id) delete promptPayload.history;
       if (liveTurn) {
         const { provider, model, effort } = promptPayload;
         liveTurn.sentTarget = { provider, model, effort: effort === "Auto" ? "" : effort };
