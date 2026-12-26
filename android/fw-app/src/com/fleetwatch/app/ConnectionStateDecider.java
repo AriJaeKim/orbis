@@ -1,6 +1,10 @@
 package com.fleetwatch.app;
 
+import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.URI;
+import java.util.EnumSet;
+import java.util.function.Predicate;
 
 /** Pure connection guidance and WebView navigation state for JVM-side tests. */
 final class ConnectionStateDecider {
@@ -25,10 +29,12 @@ final class ConnectionStateDecider {
     static final class Decision {
         final Action action;
         final boolean showTailscaleGuidance;
+        final boolean retryTransport;
 
-        Decision(Action action, boolean showTailscaleGuidance) {
+        Decision(Action action, boolean showTailscaleGuidance, boolean retryTransport) {
             this.action = action;
             this.showTailscaleGuidance = showTailscaleGuidance;
+            this.retryTransport = retryTransport;
         }
     }
 
@@ -37,22 +43,14 @@ final class ConnectionStateDecider {
 
     static Decision decide(boolean hasServerUrl, int webErrorCode, boolean tlsFailure,
                            String configuredServerUrl) {
-        boolean tailscale = isTailscaleProfile(configuredServerUrl);
         if (!hasServerUrl) {
-            return new Decision(Action.SET_SERVER_URL, false);
+            return new Decision(Action.SET_SERVER_URL, false, false);
         }
         if (tlsFailure || webErrorCode == ERROR_FAILED_SSL_HANDSHAKE) {
-            return new Decision(Action.CHECK_SERVER_CERTIFICATE, false);
+            return new Decision(Action.CHECK_SERVER_CERTIFICATE, false, false);
         }
-        switch (webErrorCode) {
-            case ERROR_HOST_LOOKUP:
-            case ERROR_TIMEOUT:
-            case ERROR_CONNECT:
-            case ERROR_IO:
-                return new Decision(Action.RETRY_CONNECTION, tailscale);
-            default:
-                return new Decision(Action.RETRY_CONNECTION, tailscale);
-        }
+        return new Decision(Action.RETRY_CONNECTION, isTailscaleProfile(configuredServerUrl),
+                transportFailure(webErrorCode));
     }
 
     static boolean isTailscaleProfile(String configuredServerUrl) {
@@ -76,12 +74,6 @@ final class ConnectionStateDecider {
                 || code == ERROR_TIMEOUT;
     }
 
-    private volatile long probeGeneration;
-
-    boolean isCurrentProbe(long generation) {
-        return generation == probeGeneration;
-    }
-
     // UI thread only. A health response does not prove the page can load.
     private final java.util.List<String> failedOrigins = new java.util.ArrayList<>();
 
@@ -94,44 +86,158 @@ final class ConnectionStateDecider {
         if (canFailOverTo(departed)) failedOrigins.add(departed);
     }
 
-    private boolean probing;
+    private boolean foreground;
+    private boolean loadRequested;
+    private Decision failure;
+    // A green health endpoint can coexist with a broken page. Rearm on outage or page success.
+    private String retriedServer;
+    private volatile Probe activeProbe;
 
-    long beginProbe() {
-        if (probing) return -1;
-        probing = true;
-        return ++probeGeneration;
+    void setForeground(boolean resumed) {
+        foreground = resumed;
+        if (!resumed) cancelProbe();
     }
 
     void cancelProbe() {
-        probeGeneration++;
-        probing = false;
+        activeProbe = null;
     }
 
-    boolean finishProbe(long generation) {
-        if (!probing || !isCurrentProbe(generation)) return false;
-        probing = false;
-        return true;
+    boolean waitingForTransport() {
+        return failure != null && failure.retryTransport;
     }
 
-    private boolean waitingForNetwork;
-
-    boolean takeNetworkRetry(boolean transportAllowed) {
-        if (!waitingForNetwork || !transportAllowed) return false;
-        waitingForNetwork = false;
-        return true;
+    // Invalidate work at the button press, before WebView delivers onPageStarted.
+    void onLoadRequested() {
+        cancelProbe();
+        failure = null;
+        loadRequested = true;
     }
 
     long onNavigationStarted() {
         cancelProbe();
-        waitingForNetwork = false;
+        failure = null;
+        loadRequested = false;
         return ++currentNavigationId;
     }
 
-    void onMainFrameFailure(long navigationId, Action action) {
-        if (navigationId == currentNavigationId) {
-            failedNavigationId = navigationId;
-            waitingForNetwork = action == Action.RETRY_CONNECTION;
+    boolean onMainFrameFailure(long navigationId, Decision decision) {
+        if (navigationId != currentNavigationId) return false;
+        // A secondary WebView error must not turn a certificate or HTTP error into a retry.
+        if (failure != null && (failure.action == Action.CHECK_SERVER_CERTIFICATE
+                || (!failure.retryTransport && decision.retryTransport))) return false;
+        cancelProbe();
+        loadRequested = false;
+        failedNavigationId = navigationId;
+        failure = decision;
+        return true;
+    }
+
+    interface HealthCheck {
+        int status(String server) throws IOException;
+    }
+
+    enum ProbeAction { IGNORE, RETRY_CURRENT, SWITCH, UNAVAILABLE }
+    private enum Health { UNKNOWN, HEALTHY, OFFLINE }
+
+    // Each probe is its own generation. Only the active one may act on its result.
+    Probe beginProbe(ServerHistory history, String switchBack, boolean disconnected) {
+        if (!foreground || history.current.isEmpty()) return null;
+        if (switchBack != null) {
+            if (switchBack.isEmpty()) return null;
+        } else {
+            if (loadRequested || (failure != null && failure.action == Action.CHECK_SERVER_CERTIFICATE)) return null;
+            history.recent.removeIf(url -> !canFailOverTo(url));
+            if (history.recent.isEmpty() && (disconnected || !waitingForTransport())) return null;
+            if (!disconnected && activeProbe != null) return null;
         }
+        activeProbe = new Probe(history, switchBack, disconnected);
+        return activeProbe;
+    }
+
+    final class Probe {
+        private final ServerHistory history;
+        private final String switchBack;
+        private final boolean disconnected;
+        private Health current = Health.UNKNOWN;
+        private String selected = "";
+
+        private Probe(ServerHistory history, String switchBack, boolean disconnected) {
+            this.history = history;
+            this.switchBack = switchBack;
+            this.disconnected = disconnected;
+        }
+
+        private boolean reachable(HealthCheck check, String url) {
+            if (activeProbe != this) return false;
+            try {
+                return check.status(url) == HttpURLConnection.HTTP_OK;
+            } catch (IOException | RuntimeException unavailable) {
+                return false;
+            }
+        }
+
+        // Health worker only. The UI receives the completed result via its handler.
+        void check(HealthCheck check) {
+            if (activeProbe != this) return;
+            if (switchBack != null) {
+                if (reachable(check, switchBack)) selected = switchBack;
+                return;
+            }
+            if (!disconnected) {
+                try {
+                    int status = check.status(history.current);
+                    if (status == HttpURLConnection.HTTP_UNAUTHORIZED
+                            || status == HttpURLConnection.HTTP_FORBIDDEN) return;
+                    current = status == HttpURLConnection.HTTP_OK ? Health.HEALTHY : Health.OFFLINE;
+                } catch (javax.net.ssl.SSLException | RuntimeException unsafe) {
+                    return;
+                } catch (IOException offline) {
+                    current = Health.OFFLINE;
+                }
+                if (current == Health.HEALTHY) return;
+            }
+            selected = history.firstHealthy(url -> reachable(check, url));
+        }
+
+        ProbeAction finish(String saved, Predicate<String> allowed) {
+            if (activeProbe != this) return ProbeAction.IGNORE;
+            cancelProbe();
+            if (!foreground || !history.current.equals(saved)) return ProbeAction.IGNORE;
+            if (current == Health.OFFLINE) retriedServer = null;
+            if (current == Health.HEALTHY && waitingForTransport()
+                    && !saved.equals(retriedServer) && allowed.test(saved)) {
+                retriedServer = saved;
+                onLoadRequested();
+                return ProbeAction.RETRY_CURRENT;
+            }
+            if (selected.isEmpty() || !allowed.test(selected)) return ProbeAction.UNAVAILABLE;
+            if (switchBack == null) recordFailover(saved);
+            retriedServer = null;
+            onLoadRequested();
+            return ProbeAction.SWITCH;
+        }
+
+        String selected() {
+            return selected;
+        }
+    }
+
+    // Compare fresh snapshots, never the network named in a possibly delayed callback.
+    enum Transport { WIFI, CELLULAR, VPN, TAILSCALE }
+    private long network;
+    private EnumSet<Transport> transports = EnumSet.noneOf(Transport.class);
+    private boolean validated;
+
+    boolean onNetworkChanged(long handle, EnumSet<Transport> active, boolean ready, boolean requiresVpn) {
+        if (!foreground) return false;
+        boolean changed = handle != network || !active.equals(transports) || (ready && !validated);
+        network = handle;
+        transports = active;
+        validated = ready;
+        if (!changed || !waitingForTransport()) return false;
+        if ((requiresVpn || handle == 0) && !active.contains(Transport.TAILSCALE)) return false;
+        onLoadRequested();
+        return true;
     }
 
     static final class PageFinish {
@@ -152,7 +258,10 @@ final class ConnectionStateDecider {
         boolean clearOverlay = navigationId == currentNavigationId && navigationId > failedNavigationId
                 && transportAllowed && ApkUpdateVerifier.isSameOrigin(server, startedUrl)
                 && ApkUpdateVerifier.isSameOrigin(server, url) && url.equals(currentUrl);
-        if (clearOverlay) failedOrigins.clear();
+        if (clearOverlay) {
+            failedOrigins.clear();
+            retriedServer = null;
+        }
         return new PageFinish(PhoneSettingsBridge.isAllowed(server, url, currentUrl, transportAllowed),
                 BubblePage.isDocument(server, url), clearOverlay);
     }
