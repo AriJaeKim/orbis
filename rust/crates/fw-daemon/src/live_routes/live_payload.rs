@@ -143,12 +143,13 @@ impl LiveInputs<'_> {
             .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
             .unwrap_or(Value::Null);
 
+        let rag_root = live.map_or(effective_fw_dir, LiveServices::rag_root);
         let (rag_report, rag_db_path) = if let Some(rag) = live.and_then(|s| s.rag.as_ref()) {
             (
                 Some(rag.contents(refresh)),
                 rag.sync_path().map(Path::to_path_buf),
             )
-        } else if let Some(fdir) = effective_fw_dir {
+        } else if let Some(fdir) = rag_root {
             let candidate = fdir.join("index").join("symbols.sqlite3");
             let report = LocalRagBackend::new(&candidate).contents(refresh);
             (report.available.then_some(report), Some(candidate))
@@ -156,16 +157,11 @@ impl LiveInputs<'_> {
             (None, None)
         };
 
-        let vector_fw_dir = if live.and_then(|s| s.rag.as_ref()).is_some() {
-            live.and_then(|s| s.fw_dir.as_deref())
-        } else {
-            effective_fw_dir
-        };
         let toggle_dir = toggles.and_then(|t| t.path().parent().map(Path::to_path_buf));
         let effective_policy_dir = policy_dir.or(effective_daemon_dir).or(toggle_dir.as_deref());
         let (rag, rag_contents, rag_server) = match rag_report {
             Some(mut report) if report.available => {
-                populate_vector_stats(&mut report, vector_fw_dir);
+                populate_vector_stats(&mut report, rag_root);
                 if let Some(policy) =
                     crate::file_policy::Disclosure::current(effective_policy_dir, rag_db_path.as_deref())
                 {

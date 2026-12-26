@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::path::{Component, Path};
+use std::path::Path;
 #[cfg(feature = "inference")]
 use std::{
     path::PathBuf,
@@ -23,9 +23,28 @@ const MAX_BGE_MODEL_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum `tokenizer.json` file size (16 MiB).
 #[cfg(feature = "inference")]
 const MAX_BGE_TOKENIZER_BYTES: usize = 16 * 1024 * 1024;
+/// Lexical check only. Always verify individual files before accessing them.
 pub fn is_safe_model_path(path: &Path) -> bool {
-    !path.as_os_str().is_empty() && !path.components().any(|c| matches!(c, Component::ParentDir))
+    #[cfg(feature = "inference")]
+    return crate::runtime::local_path(path);
+    #[cfg(not(feature = "inference"))]
+    {
+        let _ = path;
+        false
+    }
 }
+
+/// Only probe artifacts when the inference runtime can enforce its local-file policy.
+pub fn verified_model_file(path: &Path) -> bool {
+    #[cfg(feature = "inference")]
+    return crate::runtime::verified_file(path).is_some();
+    #[cfg(not(feature = "inference"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// L2-normalize an embedding vector in place; returns `false` if zero-norm or non-finite.
 pub fn l2_normalize(vector: &mut [f32]) -> bool {
     if vector.is_empty() || vector.iter().any(|v| !v.is_finite()) {
@@ -76,13 +95,12 @@ pub mod onnx_impl {
             if !is_safe_model_path(model_dir) || !is_safe_model_path(&runtime_path) {
                 return None;
             }
-            storage::verify_file_no_reparse(&runtime_path).ok()?;
             let tokenizer_path = model_dir.join("tokenizer.json");
             let model_path = model_dir.join("model.onnx");
-            storage::verify_file_no_reparse(&tokenizer_path).ok()?;
-            storage::verify_file_no_reparse(&model_path).ok()?;
+            let tokenizer_path = crate::runtime::verified_file(&tokenizer_path)?;
+            let model_path = crate::runtime::verified_file(&model_path)?;
 
-            let tok_bytes = storage::read(&tokenizer_path, MAX_BGE_TOKENIZER_BYTES).ok()?;
+            let tok_bytes = storage::read(tokenizer_path, MAX_BGE_TOKENIZER_BYTES).ok()?;
             let mut tokenizer = Tokenizer::from_bytes(tok_bytes).ok()?;
             let _ = tokenizer.with_truncation(Some(tokenizers::TruncationParams {
                 max_length: MAX_SEQ_LEN,
@@ -90,8 +108,9 @@ pub mod onnx_impl {
             }));
             tokenizer.with_padding(None);
 
-            let model_bytes = storage::read(&model_path, MAX_BGE_MODEL_BYTES).ok()?;
-            crate::runtime::init_ort_runtime(&runtime_path)?;
+            let model_bytes = storage::read(model_path, MAX_BGE_MODEL_BYTES).ok()?;
+            let runtime_path = crate::runtime::verified_file(&runtime_path)?;
+            crate::runtime::init_ort_runtime(runtime_path)?;
             let session = Session::builder()
                 .ok()?
                 .with_intra_threads(1)
@@ -186,6 +205,33 @@ pub mod onnx_impl {
             } else {
                 Err(EmbedError::Unavailable)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bge_rejects_relative_and_redirected_artifacts() {
+        let f = fw_core::daemon_fs::tests::RedirectFixture::new("bge-local");
+        for path in [
+            "relative",
+            "../models",
+            "//host/share",
+            r"\\host\share",
+            r"\\?\C:\models",
+        ] {
+            assert!(!is_safe_model_path(Path::new(path)));
+        }
+        assert!(!verified_model_file(Path::new("Cargo.toml")));
+        for name in ["model.onnx", "tokenizer.json", "onnxruntime.dll"] {
+            let file = f.target.join(name);
+            std::fs::write(&file, b"fixture").unwrap();
+            assert_eq!(verified_model_file(&file), cfg!(feature = "inference"));
+            assert!(!verified_model_file(&f.link.join(name)));
+            assert!(!verified_model_file(&f.target.join("sub/../").join(name)));
         }
     }
 }

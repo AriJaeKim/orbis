@@ -1,7 +1,7 @@
 use super::{
     LicenseConfig, Options, RunOutcome, WORKTREES_CONFIG_KEY,
     admission::WorkKind,
-    paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
+    paths::{default_runtime_fw_dir, default_skills_dirs},
     phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
     shutdown,
@@ -135,10 +135,9 @@ where
     let startup_skill_dir = skill_dir.clone();
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
     let mut mailbox_live = None;
-    // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
     let x_watcher = crate::x_watch::XWatcher::new(fw_dir.clone(), Arc::new(crate::x_watch::CurlFetch));
     let account_watch_drainer = crate::x_watch::AccountWatchDrainer::new();
-    let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
+    let (rag_path, rag_root) = crate::rag_admin::profile_rag_index(dir, &skill_dir, &fw_dir);
     let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let frozen = crate::frozen_context::Store::new(rules.clone());
     let harness_service = http.as_ref().and_then(|server| {
@@ -274,6 +273,7 @@ where
         live_services.coach = coach.clone();
         live_services.bridge_userdata.clone_from(&options.bridge_userdata);
         live_services = live_services.with_fw_dir(&fw_dir);
+        live_services.rag_root = Some(rag_root.clone());
         mailbox_live = Some(live_services.clone());
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
             rag_path.clone().map(|rag_index| {
@@ -318,21 +318,20 @@ where
             );
             Arc::new(crate::rag_vector_provider::UnavailableEmbedder)
         });
-        if let Some(provider) =
-            crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
-                &fw_dir,
-                query_embedder,
-                local_rag_backend
-                    .as_deref()
-                    .and_then(crate::live_routes::RagBackend::symbol_rebuild_path),
+        let vectors = rag_root.join(crate::rag_vector_provider::VECTORS_SUBDIR);
+        if crate::storage::verify_dir_no_reparse(&vectors).is_ok()
+            && let Some(provider) = crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
+                &rag_root, query_embedder, rag_path.as_deref(),
             )
         {
             composite_rag = composite_rag.with_vectors(Arc::new(provider));
         }
-        let dynamic_rag_stage = Arc::new(crate::dynamic_rag::DynamicRagStage::with_policy_store(
+        let mut stage = crate::dynamic_rag::DynamicRagStage::with_policy_store(
             crate::dynamic_rag::RagPolicyStore::new(dir),
             Some(Arc::new(composite_rag)),
-        ));
+        );
+        stage.rag_root = Some(rag_root.clone());
+        let dynamic_rag_stage = Arc::new(stage);
         // One durable steer queue for every web host config: they share the file.
         let steer_queue = Arc::new(crate::web_host_routes::PromptSteerQueue::durable(dir));
         if !options.shared_state
@@ -454,7 +453,7 @@ where
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,
-                fw_dir,
+                rag_root,
                 crate::dynamic_rag::RagPolicyStore::new(dir),
                 || crate::host::sample_memory().map(|snap| snap.used_percent),
             )

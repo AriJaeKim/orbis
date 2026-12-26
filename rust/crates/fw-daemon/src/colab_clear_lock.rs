@@ -2,8 +2,8 @@
 //!
 //! A crashed runner can leave the shared admission lock (`admission.lock`, JSON with the
 //! owner's `pid`) or the teardown marker (`<fw_dir>/.colab-run-unverified`) behind, blocking
-//! every later start. Clearing is refused (`409`) while the pid recorded in the admission lock
-//! is still alive or a start/stop runner is in flight, so a live runner is never unlocked.
+//! every later start. Clearing is refused (409) unless an existing lock has a verifiably
+//! dead owner and no start/stop runner is in flight.
 
 #![forbid(unsafe_code)]
 
@@ -26,7 +26,7 @@ use std::{
 /// Teardown marker left by a runner whose cleanup was never verified.
 const TEARDOWN_MARKER: &str = ".colab-run-unverified";
 /// Largest admission lock file we will read (it only holds a small JSON record).
-const MAX_ADMISSION_LOCK_BYTES: u64 = 64 * 1024;
+const MAX_ADMISSION_LOCK_BYTES: usize = 64 * 1024;
 
 /// Request payload for `POST /v1/colab/clear-lock` (the body must still be a JSON object, e.g. `{}`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +42,7 @@ pub(crate) fn default_admission_lock_path() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let base = std::env::var_os("LOCALAPPDATA")?;
+    let base = std::env::var_os("LOCALAPPDATA").filter(|p| Path::new(p).is_absolute())?;
     Some(
         PathBuf::from(base)
             .join("Colab-Qwen-Pilot")
@@ -62,15 +62,38 @@ fn regular_file_present(path: &Path) -> Result<bool, ColabError> {
     }
 }
 
-/// Pid of the admission lock holder; `None` when the record is unreadable or has no pid.
-fn admission_holder_pid(path: &Path) -> Option<u32> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_ADMISSION_LOCK_BYTES {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum AdmissionHolder {
+    Absent,
+    VerifiedDead(u32),
+    LiveOrUnverifiable,
+}
+
+fn admission_holder_pid(path: &Path, is_alive: &dyn Fn(u32) -> bool) -> AdmissionHolder {
+    match regular_file_present(path) {
+        Ok(false) => return AdmissionHolder::Absent,
+        Err(_) => return AdmissionHolder::LiveOrUnverifiable,
+        Ok(true) => {}
     }
-    let bytes = fs::read(path).ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    u32::try_from(value.get("pid")?.as_u64()?).ok()
+    let limits = Limits {
+        max_bytes: MAX_ADMISSION_LOCK_BYTES,
+        ..Limits::default()
+    };
+    let pid = storage::read(path, MAX_ADMISSION_LOCK_BYTES)
+        .ok()
+        .and_then(|bytes| parse_strict(&bytes, limits).ok())
+        .and_then(|value| value.get("pid")?.as_u64())
+        .and_then(|pid| u32::try_from(pid).ok());
+    // A negative liveness probe can mean access denied. Require positive exit evidence.
+    if let Some(pid) = pid
+        && pid > 1
+        && !is_alive(pid)
+        // Unix cannot have a live process outside positive pid_t range.
+        && ((cfg!(unix) && pid > i32::MAX as u32) || fw_core::storage::process_dead(pid))
+    {
+        return AdmissionHolder::VerifiedDead(pid);
+    }
+    AdmissionHolder::LiveOrUnverifiable
 }
 
 /// Fail closed unless every ancestor of `path` is a real directory (no symlink, junction or other
@@ -139,28 +162,35 @@ pub(crate) fn prepare_cleared_receipts(fw_dir: &Path) -> Result<(), ColabError> 
     Ok(())
 }
 
-/// Remove the admission lock and teardown marker unless a live runner still owns them.
-///
-/// `Conflict` when the admission lock's pid is alive; nothing is removed in that case.
+/// Only clear state when admission is absent or its owner is verifiably dead.
 pub(crate) fn clear_stale_locks(
     admission: Option<&Path>,
     fw_dir: &Path,
     is_alive: &dyn Fn(u32) -> bool,
 ) -> Result<(), ColabError> {
-    let admission = match admission {
-        Some(path) if regular_file_present(path)? => Some(path),
-        _ => None,
-    };
-    if let Some(pid) = admission.and_then(admission_holder_pid)
-        && is_alive(pid)
+    if let Some(path) = admission
+        && regular_file_present(path)?
     {
-        return Err(ColabError::Conflict(format!(
-            "a local Colab runner (pid {pid}) is still running; stop it before clearing the lock"
-        )));
+        verify_lock_parent_untouched(path)?;
     }
+    let holder = || match admission {
+        Some(path) => admission_holder_pid(path, is_alive),
+        // An explicit opt-out is distinct from a missing Windows profile.
+        None if cfg!(windows) && default_admission_lock_path().is_none() => {
+            AdmissionHolder::LiveOrUnverifiable
+        }
+        None => AdmissionHolder::Absent,
+    };
+    let initial = holder();
+    let conflict =
+        || ColabError::Conflict("Colab runner is live or its exit cannot be verified".into());
+    if initial == AdmissionHolder::LiveOrUnverifiable {
+        return Err(conflict());
+    }
+    let admission = admission.filter(|_| matches!(initial, AdmissionHolder::VerifiedDead(_)));
     let marker = fw_dir.join(TEARDOWN_MARKER);
     let marker = regular_file_present(&marker)?.then_some(marker);
-    for path in admission.into_iter().chain(marker.as_deref()) {
+    if let Some(path) = marker.as_deref() {
         verify_lock_parent_untouched(path)?;
     }
 
@@ -194,6 +224,10 @@ pub(crate) fn clear_stale_locks(
             verify_lock_parent_untouched(&error)?;
             errors.push(error);
         }
+    }
+    // Admission may have changed while acquiring the service locks.
+    if holder() != initial {
+        return Err(conflict());
     }
     for (path, doc) in updates {
         write_state(&path, &doc)?;
@@ -263,7 +297,7 @@ mod tests {
         let lock = root.join("admission.lock");
         fs::write(
             &lock,
-            r#"{"token":"t","owner":"o","pid":4242,"session":"s"}"#,
+            r#"{"token":"t","owner":"o","pid":2147483647,"session":"s"}"#,
         )
         .unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
@@ -300,13 +334,87 @@ mod tests {
         assert!(lock.exists() && f.target.join(TEARDOWN_MARKER).exists());
     }
 
+    #[cfg(windows)]
     #[test]
-    fn unreadable_lock_record_is_treated_as_stale() {
+    fn missing_localappdata_cannot_clear_admission() {
+        // Remove the variable only for this test in a child, never in the parallel test process.
+        if std::env::var_os("LOCALAPPDATA").is_some() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_remove("LOCALAPPDATA")
+                .arg("colab_clear_lock::tests::missing_localappdata_cannot_clear_admission")
+                .arg("--exact")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = crate::storage::tests::TempDir::new("fw-colab-missing-profile");
+        let marker = dir.path().join(TEARDOWN_MARKER);
+        fs::write(&marker, "unverified").unwrap();
+        let path = default_admission_lock_path();
+        assert!(path.is_none());
+        let result = clear_stale_locks(path.as_deref(), dir.path(), &|_| false);
+        assert!(matches!(result, Err(ColabError::Conflict(_))));
+        assert!(marker.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sharing_violation_preserves_admission_and_marker() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::storage::tests::TempDir::new("fw-colab-clear-exclusive");
+        let lock = dir.path().join("admission.lock");
+        let marker = dir.path().join(TEARDOWN_MARKER);
+        fs::write(&lock, r#"{"pid":2147483647}"#).unwrap();
+        fs::write(&marker, "unverified").unwrap();
+        let _guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&lock)
+            .unwrap();
+        assert!(clear_stale_locks(Some(&lock), dir.path(), &|_| false).is_err());
+        assert!(lock.exists() && marker.exists());
+    }
+
+    #[test]
+    fn unverifiable_admission_keeps_all_warm_state() {
         let root = temp("fw-colab-clear-garbage");
         let lock = root.join("admission.lock");
-        fs::write(&lock, "not json").unwrap();
-        clear_stale_locks(Some(&lock), &root, &|_| true).unwrap();
-        assert!(!lock.exists());
+        let dir = warm_dirs(&root).next().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let files = [
+            (dir.join("budget.json"), r#"{"active":{"tier":"test"}}"#),
+            (dir.join("last-result.json"), r#"{"status":"unverified"}"#),
+            (dir.join("last-error.txt"), "error"),
+            (root.join(TEARDOWN_MARKER), "marker"),
+        ];
+        for (path, data) in &files {
+            fs::write(path, data).unwrap();
+        }
+        let oversized = format!(
+            r#"{{"pid":2147483647,"padding":"{}"}}"#,
+            "x".repeat(MAX_ADMISSION_LOCK_BYTES)
+        );
+        let live = format!(r#"{{"pid":{}}}"#, std::process::id());
+        for record in [
+            "not json",
+            "{}",
+            r#"{"pid":0}"#,
+            r#"{"pid":1}"#,
+            r#"{"pid":"42"}"#,
+            r#"{"pid":4294967296}"#,
+            r#"{"pid":22,"pid":2147483647}"#,
+            &oversized,
+            &live,
+        ] {
+            fs::write(&lock, record).unwrap();
+            let result = clear_stale_locks(Some(&lock), &root, &|_| false);
+            assert!(matches!(result, Err(ColabError::Conflict(_))));
+            assert_eq!(fs::read_to_string(&lock).unwrap(), record);
+            for (path, data) in &files {
+                assert_eq!(fs::read_to_string(path).unwrap(), *data);
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

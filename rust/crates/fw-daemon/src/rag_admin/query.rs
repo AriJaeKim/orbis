@@ -40,11 +40,7 @@ pub(crate) fn respond_query(
             let Some(cfg) = engine_cfg.as_ref() else {
                 return error(503, "rag_settings_unavailable");
             };
-            let home = default_home_dir();
-            let safe_query = fw_core::secrets::redact_rule(&scrub_rag_probe_field(
-                query,
-                home.as_deref().and_then(|p| p.to_str()),
-            ));
+            let safe_query = external_query(query);
             let query_vec = choices.and_then(|s| {
                 let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
                     s.state_dir(),
@@ -102,8 +98,8 @@ pub(crate) fn respond_query(
             let semantic = query_bge_semantic_hits(
                 choices,
                 engine_cfg.as_ref(),
-                services,
-                index.symbol_rebuild_path(),
+                services.and_then(|s| s.rag_root.as_deref()),
+                index.sync_path(),
                 query,
                 project_id,
                 input.limit,

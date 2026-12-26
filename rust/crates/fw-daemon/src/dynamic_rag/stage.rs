@@ -5,7 +5,7 @@ use super::{
     attach_rag_context_to_user_tail, elapsed_ms,
     tail::{dedup_hits, format_hits_for_tail},
 };
-use crate::personal_rag;
+use crate::{modular_choices::RagEngineType, personal_rag};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -118,6 +118,7 @@ enum PolicySource {
 /// Pre-execution Dynamic RAG pipeline stage wired into `POST /v1/prompt` and `POST /v1/adhoc`.
 #[derive(Clone)]
 pub struct DynamicRagStage {
+    pub(crate) rag_root: Option<std::path::PathBuf>,
     policy: PolicySource,
     retriever: Option<Arc<dyn RagRetriever>>,
 }
@@ -145,6 +146,7 @@ impl DynamicRagStage {
         retriever: Option<Arc<dyn RagRetriever>>,
     ) -> Self {
         Self {
+            rag_root: None,
             policy: PolicySource::Static(config),
             retriever,
         }
@@ -157,6 +159,7 @@ impl DynamicRagStage {
         retriever: Option<Arc<dyn RagRetriever>>,
     ) -> Self {
         Self {
+            rag_root: None,
             policy: PolicySource::Store(store),
             retriever,
         }
@@ -236,7 +239,7 @@ impl DynamicRagStage {
         let (selection, active_engine_cfg) = match &self.policy {
             PolicySource::Static(_) => (None, None),
             PolicySource::Store(store) => {
-                use crate::modular_choices::{ModularChoicesStore, RagEngineType};
+                use crate::modular_choices::ModularChoicesStore;
                 let choices = ModularChoicesStore::new(store.state_dir());
                 match choices.load_rag_engine() {
                     Ok(cfg) => {
@@ -293,13 +296,16 @@ impl DynamicRagStage {
                 decision.engine,
                 RagEngineKind::Federated | RagEngineKind::TreeIndex
             );
-        let external_engine_active = active_engine_cfg
-            .as_ref()
-            .is_some_and(|c| c.engine == crate::modular_choices::RagEngineType::ExternalHttp);
-        let binary_engine_active = active_engine_cfg
-            .as_ref()
-            .is_some_and(|c| c.engine == crate::modular_choices::RagEngineType::BinaryCompact1Bit);
-        if retriever.is_none() && !personal_enabled && !external_engine_active && !binary_engine_active {
+        // A global endpoint cannot replace a project, peer or metadata-only route.
+        let active_engine_cfg = active_engine_cfg.filter(|cfg| {
+            decision.engine != RagEngineKind::Federated
+                && (!decision.metadata_only || cfg.engine != RagEngineType::ExternalHttp)
+                && !router.project_override(input).is_some_and(|o| o.forced_engine.is_some())
+        });
+        let standalone = active_engine_cfg.as_ref().is_some_and(|cfg| {
+            matches!(cfg.engine, RagEngineType::ExternalHttp | RagEngineType::BinaryCompact1Bit)
+        });
+        if retriever.is_none() && !personal_enabled && !standalone {
             return RagStageResult {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
@@ -324,6 +330,7 @@ impl DynamicRagStage {
         let max_hits = decision.max_hits;
         let metadata_only = decision.metadata_only;
 
+        let rag_root = self.rag_root.clone();
         let policy_dir = match &self.policy {
             PolicySource::Static(_) => None,
             PolicySource::Store(store) => Some(store.state_dir().to_owned()),
@@ -331,11 +338,12 @@ impl DynamicRagStage {
         let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, interrupted, move |times| {
             let retrieval_started = Instant::now();
             if let (Some(cfg), Some(state_dir)) = (active_engine_cfg.as_ref(), policy_dir.as_deref())
-                && cfg.engine == crate::modular_choices::RagEngineType::ExternalHttp
+                && cfg.engine == RagEngineType::ExternalHttp
             {
                 return crate::rag_admin::stage_retrieve_engine(
                     cfg,
                     state_dir,
+                    rag_root.as_deref(),
                     None,
                     &query,
                     project.as_deref(),
@@ -344,6 +352,7 @@ impl DynamicRagStage {
                     RagRetrievalOutcome::Unavailable,
                 );
             }
+            let symbols_db = retriever.as_ref().and_then(|r| r.index_path());
             let mut existing =
                 retriever
                     .as_ref()
@@ -360,16 +369,13 @@ impl DynamicRagStage {
                         result
                     });
             if let (Some(cfg), Some(state_dir)) = (active_engine_cfg.as_ref(), policy_dir.as_deref())
-                && matches!(
-                    cfg.engine,
-                    crate::modular_choices::RagEngineType::BinaryCompact1Bit
-                        | crate::modular_choices::RagEngineType::HybridBgeSmall
-                )
+                && matches!(cfg.engine, RagEngineType::BinaryCompact1Bit | RagEngineType::HybridBgeSmall)
             {
                 existing = crate::rag_admin::stage_retrieve_engine(
                     cfg,
                     state_dir,
-                    retriever.as_ref().and_then(|r| r.index_path()),
+                    rag_root.as_deref(),
+                    symbols_db,
                     &query,
                     project.as_deref(),
                     max_hits,
@@ -444,10 +450,9 @@ impl DynamicRagStage {
                 return RagRetrievalOutcome::Unavailable;
             }
             if let RagRetrievalOutcome::Hits(hits) = &mut outcome {
-                let db = retriever.as_ref().and_then(|r| r.index_path());
                 if times
                     .retrieval
-                    .filter(hits, policy_dir.as_deref(), db, router.config(), visibility)
+                    .filter(hits, policy_dir.as_deref(), symbols_db, router.config(), visibility)
                     .is_none()
                 {
                     return RagRetrievalOutcome::Unavailable;

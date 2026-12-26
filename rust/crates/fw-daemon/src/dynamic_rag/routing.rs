@@ -259,6 +259,13 @@ impl DynamicRagRouter {
         self.route_with_selection(input, None)
     }
 
+    pub(super) fn project_override(&self, input: &RagRouteInput<'_>) -> Option<&ProjectRagOverride> {
+        input.project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| self.config.project_overrides.get(pid))
+    }
+
     pub(super) fn route_with_selection(
         &self,
         input: &RagRouteInput<'_>,
@@ -268,11 +275,7 @@ impl DynamicRagRouter {
             .mode
             .and_then(RagUiMode::parse)
             .unwrap_or(RagUiMode::Default);
-        let project_override = input
-            .project
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|pid| self.config.project_overrides.get(pid));
+        let project_override = self.project_override(input);
 
         let device_tier = input
             .device_tier_override
@@ -389,51 +392,18 @@ impl DynamicRagRouter {
             };
         }
 
-        // Project policy takes priority over the global choice and auto heuristics.
+        // Explicit off remains off. A thin device with a peer must never run a local
+        // content engine with metadata_only=false, even under a project override.
         let project_engine = project_override.and_then(|o| o.forced_engine);
-        if let Some(forced) = project_engine.or(selection) {
-            let active = forced.is_active();
-            return RagRouteDecision {
-                engine: forced,
-                token_budget: if active { token_budget } else { 0 },
-                max_inject_bytes: if active { max_inject_bytes } else { 0 },
-                max_hits: if active { max_hits } else { 0 },
-                timeout_ms,
-                metadata_only,
-                device_tier,
-                mode,
-                reason: if project_engine.is_some() {
-                    "project_override"
-                } else {
-                    "rag_engine_selection"
-                }
-                .to_owned(),
-                custom_source_ids: if active {
-                    custom_source_ids
-                } else {
-                    Vec::new()
-                },
-            };
-        }
-
-        // Thin / wearable / low-RAM device prefers Federated Tailscale Peer RAG when available.
-        if device_tier == DeviceTier::ThinWearable && self.config.federated_peer_available {
-            return RagRouteDecision {
-                engine: RagEngineKind::Federated,
-                token_budget,
-                max_inject_bytes,
-                max_hits,
-                timeout_ms,
-                metadata_only: false,
-                device_tier,
-                mode,
-                reason: "thin_device_federated".to_owned(),
-                custom_source_ids,
-            };
-        }
-
-        // Task-aware engine selection when auto_select is enabled; otherwise mode default.
-        let (engine, reason) = if mode_defaults.auto_select {
+        let (engine, reason) = if project_engine == Some(RagEngineKind::None) {
+            (RagEngineKind::None, "project_override")
+        } else if device_tier == DeviceTier::ThinWearable && self.config.federated_peer_available {
+            (RagEngineKind::Federated, "thin_device_federated")
+        } else if let Some(forced) = project_engine {
+            (forced, "project_override")
+        } else if let Some(selected) = selection {
+            (selected, "rag_engine_selection")
+        } else if mode_defaults.auto_select {
             select_engine_for_task(
                 trimmed,
                 &prompt_lower,
@@ -645,4 +615,152 @@ fn phrase_matches_boundary(haystack_lower: &str, needle: &str) -> bool {
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    fn policy(forced_engine: Option<RagEngineKind>) -> RagPolicyConfig {
+        let mut config = RagPolicyConfig {
+            rag_auto_inject: true,
+            ..Default::default()
+        };
+        config.project_overrides.insert(
+            "demo".into(),
+            ProjectRagOverride {
+                forced_engine,
+                max_tokens: Some(800),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn thin_device_enforces_federation_or_metadata_and_respects_off() {
+        let input = RagRouteInput {
+            project: Some("demo"),
+            device_tier_override: Some(DeviceTier::ThinWearable),
+            ..RagRouteInput::for_prompt("Explain the architecture of the daemon router")
+        };
+        let mut config = policy(Some(RagEngineKind::SymbolAst));
+        let local = DynamicRagRouter::new(config.clone()).route(&input);
+        assert_eq!(local.engine, RagEngineKind::SymbolAst);
+        assert!(local.metadata_only);
+        config.federated_peer_available = true;
+        let router = DynamicRagRouter::new(config);
+        let peer = router.route_with_selection(&input, Some(RagEngineKind::Hybrid));
+        assert_eq!(peer.engine, RagEngineKind::Federated);
+        assert!(!peer.metadata_only);
+        assert_eq!(peer.token_budget, THIN_WEARABLE_TOKEN_BUDGET);
+        assert_eq!(
+            router
+                .route_with_selection(&input, Some(RagEngineKind::None))
+                .engine,
+            RagEngineKind::None
+        );
+        let mut off = policy(Some(RagEngineKind::None));
+        off.federated_peer_available = true;
+        assert_eq!(
+            DynamicRagRouter::new(off).route(&input).engine,
+            RagEngineKind::None
+        );
+    }
+
+    #[test]
+    fn budget_only_override_preserves_intent() {
+        let router = DynamicRagRouter::new(policy(None));
+        for (prompt, engine) in [
+            (
+                "Explain the architecture of the daemon router",
+                RagEngineKind::Hybrid,
+            ),
+            (
+                "What did we decide in the earlier thread about UI layout spec?",
+                RagEngineKind::DocThread,
+            ),
+        ] {
+            let decision = router.route(&RagRouteInput {
+                project: Some("demo"),
+                ..RagRouteInput::for_prompt(prompt)
+            });
+            assert_eq!(decision.engine, engine);
+            assert_eq!(decision.token_budget, 800);
+        }
+    }
+
+    #[test]
+    fn persisted_external_backend_cannot_replace_project_or_wearable_retrieval() {
+        use crate::dynamic_rag::{
+            DynamicRagStage, RagPolicyStore, RagRetrievalOutcome, RagRetriever,
+        };
+        use crate::modular_choices::{ModularChoicesStore, RagEngineUpdate};
+        use std::{
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<(RagEngineKind, bool)>>);
+        impl RagRetriever for Recorder {
+            fn retrieve(
+                &self,
+                engine: RagEngineKind,
+                _: &str,
+                _: Option<&str>,
+                _: usize,
+                metadata_only: bool,
+                _: Duration,
+            ) -> RagRetrievalOutcome {
+                self.0.lock().unwrap().push((engine, metadata_only));
+                RagRetrievalOutcome::Hits(vec![])
+            }
+        }
+
+        let dir = crate::storage::tests::TempDir::new("rag-project-route");
+        let store = RagPolicyStore::new(dir.path());
+        let mut config = policy(Some(RagEngineKind::Hybrid));
+        let policy_path = store.policy_path();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        ModularChoicesStore::new(dir.path())
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some(format!("http://{}/query", listener.local_addr().unwrap())),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let stage = DynamicRagStage::with_policy_store(store, Some(recorder.clone()));
+        for (project, tier, peer) in [
+            (Some("demo"), DeviceTier::Desktop, true),
+            (None, DeviceTier::ThinWearable, true),
+            (None, DeviceTier::ThinWearable, false),
+        ] {
+            config.federated_peer_available = peer;
+            std::fs::write(&policy_path, serde_json::to_vec(&config).unwrap()).unwrap();
+            let input = RagRouteInput {
+                project,
+                device_tier_override: Some(tier),
+                ..RagRouteInput::for_prompt("Explain the architecture of the daemon router")
+            };
+            let _ = stage.execute(&input, input.prompt);
+        }
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [
+                (RagEngineKind::Hybrid, false),
+                (RagEngineKind::Federated, false),
+                (RagEngineKind::Hybrid, true),
+            ]
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
