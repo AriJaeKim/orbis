@@ -1,6 +1,7 @@
 import { listDaemonThreadSummaries, type DaemonThreadPage, type DaemonThreadRecord, type DaemonThreadSummary, type ParsedSseEvent } from "./daemonApi";
 import { applyDaemonLiveEvent, applyPromptThreadUpdate, formatDaemonError, type DaemonWorkspaceState } from "./prompterShell";
 import { isChildLinkId, type ThreadChildLink } from "./threadChildLinks";
+import { historyRefreshNeeded } from "./components/orchestrator-page/recordedTurn";
 
 export function expiredCursor(error: unknown): boolean {
   if (typeof error === "object" && error !== null) {
@@ -177,11 +178,20 @@ export interface WorkspaceHistory {
   recent: string[];
 }
 
+function requireHistoryRefresh(state: WorkspaceHistory, id: string): WorkspaceHistory {
+  return { ...state, pages: { ...state.pages, [id]: {
+    ...(state.pages[id] ?? { cursor: null, hasMore: false }), loading: false, refreshNeeded: true,
+  } } };
+}
+
 // Receipt-based appends extend the caller's loaded window. They do not
 // supply a new cursor. A legacy full response starts at the thread origin.
 export function applyHistoryAppend(state: WorkspaceHistory, thread: DaemonThreadRecord): WorkspaceHistory {
   if (isChildLinkId(thread.id)) return state;
   const existing = state.workspace.threads[thread.id];
+  if (historyRefreshNeeded in thread) {
+    return existing?.created_at === thread.created_at ? requireHistoryRefresh(state, thread.id) : state;
+  }
   const boundary = existing?.messages[0]?.id === thread.messages[0]?.id ? state.pages[thread.id] : undefined;
   return applyHistoryPage(state, {
     thread, older_cursor: boundary?.cursor ?? null, has_more: boundary?.hasMore ?? false,
@@ -195,11 +205,7 @@ export function applyHistoryPage(state: WorkspaceHistory, page: DaemonThreadPage
   const existing = workspace.threads[id];
   if (!existing && workspace.selectedThreadId !== id) return state;
   const result = refreshLoadedThreadPage(replace ? undefined : existing, pages[id], page);
-  if (result.kind === "gap") {
-    return { ...state, pages: { ...pages, [id]: {
-      ...(pages[id] ?? { cursor: null, hasMore: false }), loading: false, refreshNeeded: true,
-    } } };
-  }
+  if (result.kind === "gap") return requireHistoryRefresh(state, id);
 
   const thread = {
     ...existing, ...result.thread,

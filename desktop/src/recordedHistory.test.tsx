@@ -30,9 +30,10 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   localStorage.clear();
+  sessionStorage.clear();
 });
 
-function serve(scan: (cursor: unknown) => unknown) {
+function serve(scan: (cursor: unknown) => unknown, afterSend = () => page(32, 51)) {
   let sent = false;
   const reads: unknown[] = [];
   invoke.mockImplementation(async (cmd, args) => {
@@ -51,7 +52,7 @@ function serve(scan: (cursor: unknown) => unknown) {
         reads.push(args?.cursor);
         if (args?.cursor === "before-30") return page(2, 29);
         if (args?.cursor === "before-2") return page(1, 1);
-        return sent ? page(32, 51) : page(30, 49);
+        return sent ? afterSend() : page(30, 49);
       default: return null;
     }
   });
@@ -74,6 +75,30 @@ it("reconciles a recorded completion once with 48 loaded messages and continues 
   expect(await screen.findByText("History 1")).toBeTruthy();
   expect(reads).toEqual([null, "before-30", null, "before-2"]);
   expect(invoke.mock.calls.some(([cmd]) => cmd === "daemon_get_thread")).toBe(false);
+});
+
+it("keeps a confirmed send and retries only the history read without disturbing the next draft", async () => {
+  const afterSend = vi.fn(() => page(32, 51)).mockImplementationOnce(() => { throw new Error("offline"); });
+  const reads = serve(() => summaries("one"), afterSend);
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+  await screen.findByText("History 49", {}, { timeout: 4000 });
+  const draft = screen.getByLabelText("Prompt");
+  fireEvent.change(draft, { target: { value: "Run once" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  const refresh = await screen.findByRole("button", { name: "Refresh thread history" });
+  expect(screen.getByText("Prompt accepted.")).toBeTruthy();
+  expect(screen.getByText("History 49")).toBeTruthy();
+  expect(draft).toHaveProperty("value", "");
+  expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
+  expect(Object.keys(sessionStorage).filter(key => key.startsWith("orbis.pendingTurn."))).toEqual([]);
+  fireEvent.change(draft, { target: { value: "Next draft" } });
+  fireEvent.click(refresh);
+  expect(await screen.findByText("History 51")).toBeTruthy();
+  expect(draft).toHaveProperty("value", "Next draft");
+  expect(screen.queryByRole("button", { name: "Refresh thread history" })).toBeNull();
+  expect(reads).toEqual([null, null, null]);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "daemon_web_prompt")).toHaveLength(1);
 });
 
 it("restarts from the beginning once and only trusts the complete replacement scan", async () => {

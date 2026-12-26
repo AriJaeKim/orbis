@@ -343,6 +343,85 @@ it("keeps a queued repeat distinct and uses request IDs to match late same-text 
   expect(web).toHaveBeenCalledTimes(2);
 });
 
+it("retires a completed turn when history takes ownership, even with a draft and another active turn", async () => {
+  const first = deferred<typeof done>();
+  const second = deferred<typeof done>();
+  const web = vi.spyOn(daemon, "sendDaemonWebPrompt")
+    .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const handler = vi.fn(send);
+  const view = render(chat("alpha", [], handler));
+  submit("First");
+  const createdAt = new Date().toISOString();
+  const echo: ChatMessage = { id: "saved", role: "user", text: "First", createdAt,
+    clientRequestId: handler.mock.calls[0][0].clientRequestId };
+  const reply: ChatMessage = { id: "answer", role: "assistant", text: "Done", createdAt };
+  view.rerender(chat("alpha", [echo, reply]));
+  expect(screen.getByText("Pending")).toBeTruthy();
+  await act(async () => first.resolve(done));
+  expect(screen.getAllByText("Done")).toHaveLength(1);
+  submit("Second");
+  type("Keep my draft");
+  attach("draft.png");
+  const later: ChatMessage = { ...reply, id: "later", text: "Latest history" };
+  view.rerender(chat("alpha", [later]));
+  expect(screen.queryByText("First")).toBeNull();
+  expect(screen.queryByText("Done")).toBeNull();
+  expect(screen.getByText("Second")).toBeTruthy();
+  expect(screen.getByText("Streaming")).toBeTruthy();
+  view.rerender(chat("beta"));
+  await act(async () => second.resolve({ ok: true, reply: "New reply" }));
+  view.rerender(chat("alpha", [later]));
+  expect(screen.getByText("New reply")).toBeTruthy();
+  expect(screen.queryByText("First")).toBeNull();
+  expect(draft().value).toBe("Keep my draft");
+  expect(screen.getByLabelText("Remove draft.png")).toBeTruthy();
+  expect(web).toHaveBeenCalledTimes(2);
+});
+
+it("remembers a saved pair that leaves the page before the send settles", async () => {
+  const turn = deferred<typeof done>();
+  vi.spyOn(daemon, "sendDaemonWebPrompt").mockReturnValue(turn.promise);
+  const handler = vi.fn(send);
+  const view = render(chat("alpha", [], handler));
+  submit("Early echo");
+  const createdAt = new Date().toISOString();
+  const clientRequestId = handler.mock.calls[0][0].clientRequestId;
+  view.rerender(chat("alpha", [
+    { id: "u", role: "user", text: "Early echo", createdAt, clientRequestId },
+    { id: "a", role: "assistant", text: "Done", createdAt },
+  ]));
+  view.rerender(chat("alpha", [{ id: "later", role: "assistant", text: "Later", createdAt }]));
+  expect(screen.getByText("Pending")).toBeTruthy();
+  await act(async () => turn.resolve(done));
+  expect(screen.queryByText("Early echo")).toBeNull();
+  expect(screen.queryByText("Done")).toBeNull();
+  expect(screen.getByText("Later")).toBeTruthy();
+});
+
+it("releases only the matched pair's links and retains incomplete, uncertain and text-only matches", () => {
+  const createdAt = new Date().toISOString();
+  const user: ChatMessage = { id: "local", role: "user", text: "Same", createdAt,
+    delivery: "accepted", clientRequestId: "mine" };
+  const answer: ChatMessage = { id: "answer", role: "assistant", text: "Done", createdAt };
+  const echo: ChatMessage = { id: "recorded", role: "user", text: "Edited", createdAt, clientRequestId: "mine" };
+  const reply = { ...answer, id: "reply" };
+  const local = [user, answer];
+  const links = new Map([["other", "other-recorded"]]);
+  const active = reconcileWorkbenchMessages([echo, reply], [user, { ...answer, streaming: true }], links);
+  expect(active.retired.size).toBe(0);
+  expect(active.links.get(user.id)).toBe(echo.id);
+  expect(active.links.get(answer.id)).toBe(reply.id);
+  const complete = reconcileWorkbenchMessages([echo, reply], local, active.links);
+  expect(complete.retired).toEqual(new Set([user.id, answer.id]));
+  expect(complete.links).toEqual(links);
+  expect(complete.messages).toEqual([echo, reply]);
+  expect(reconcileWorkbenchMessages([echo], local, active.links).retired.size).toBe(0);
+  expect(reconcileWorkbenchMessages([echo, { ...reply, streaming: true }], local, active.links).retired.size).toBe(0);
+  expect(reconcileWorkbenchMessages([echo, reply], [{ ...user, delivery: "unknown" }], links).retired.size).toBe(0);
+  const weak = { ...echo, text: user.text, clientRequestId: undefined };
+  expect(reconcileWorkbenchMessages([weak, reply], local, links).retired.size).toBe(0);
+});
+
 it("keeps the composer live while a turn runs and labels each explicit send honestly", async () => {
   const turn = deferred<typeof done>();
   vi.spyOn(daemon, "sendDaemonWebPrompt").mockResolvedValue(done).mockReturnValueOnce(turn.promise);

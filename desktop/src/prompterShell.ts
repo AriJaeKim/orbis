@@ -1,6 +1,6 @@
 import { providerDefaults, resolveThreadRoute } from "./threadRoute";
 import { ATTACHMENT_ONLY_PROMPT, uploadComposerFiles } from "./composerUploads";
-import { sendRecordedTurn } from "./components/orchestrator-page/recordedTurn";
+import { historyRefreshNeeded, sendRecordedTurn, type RecordedTurnReceipt } from "./components/orchestrator-page/recordedTurn";
 import { isTokenLimitFinishReason } from "./prompterStream";
 export * from "./prompterStream";
 /** Shell-side model and daemon orchestration helpers for the Prompter (OrchestratorPage) and Threads workspace. */
@@ -379,6 +379,8 @@ export interface SendPromptResult {
   accepted: boolean;
   thread: DaemonThreadRecord;
   reply?: HarnessPromptResponse;
+  receipt?: RecordedTurnReceipt;
+  refreshNeeded?: boolean;
   error?: string;
 }
 
@@ -434,18 +436,16 @@ export async function sendPromptToDaemonThread(
   const { onRequestId } = request;
   if (automatic || effort || saved || attachments.length || request.clarify || request.delegate.mode !== "off" || onRequestId) {
     const pinnedProvider = automatic ? undefined : thread.provider;
-    // Do not release queued steering for a draft that went stale during hashing.
-    const guardedRequest = onRequestId && options.isCurrent
-      ? { ...request, onRequestId: (id: string) => { requireCurrent(); onRequestId(id); } }
-      : request;
     const webPrompt: typeof sendDaemonWebPrompt = (body) => {
       // Recorded admission hashes the draft asynchronously before calling the transport.
       requireCurrent();
       return (deps.webPrompt ?? sendDaemonWebPrompt)(pinnedProvider ? { ...body, provider: pinnedProvider } : body);
     };
-    thread = await sendRecordedTurn(thread, guardedRequest, { ...deps, webPrompt }, attachments, selected, effort);
-    options.onThreadUpdated?.(thread, "updated");
-    return { accepted: true, thread };
+    const result = await sendRecordedTurn(thread, request, { ...deps, webPrompt, requireCurrent }, attachments, selected, effort);
+    // Send an empty delta on a missing page. The cached thread is not a fresh append.
+    const update = result.refreshNeeded ? { ...thread, messages: [], [historyRefreshNeeded]: true } : result.thread;
+    options.onThreadUpdated?.(update, "updated");
+    return { accepted: true, ...result };
   }
 
   const afterUser = await deps.appendMessage(thread.id, {

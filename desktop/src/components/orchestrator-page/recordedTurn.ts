@@ -9,11 +9,16 @@ const pendingTurns = new Map<string, string>();
 type Route = { model?: string; effort?: string };
 const pendingRoutes = new WeakMap<File, Map<string, Route>>();
 
+export type RecordedTurnReceipt = { clientRequestId: string; reply: Record<string, unknown> };
+// Only a local update can signal a missing page. Never interpret wire data as this flag.
+export const historyRefreshNeeded = Symbol("historyRefreshNeeded");
+
 function fingerprint(value: unknown) {
   return sha256Hex(new TextEncoder().encode(JSON.stringify(value)));
 }
 
-export async function sendRecordedTurn(thread: DaemonThreadRecord, request: PromptRequest, deps: DaemonClientDeps,
+export async function sendRecordedTurn(thread: DaemonThreadRecord, request: PromptRequest,
+  deps: DaemonClientDeps & { requireCurrent?: () => void },
   attachments: { upload_id: string }[], model?: string, effort?: string) {
   const turn = {
     thread_id: thread.id, record_in_thread: true, prompt: request.text,
@@ -47,19 +52,28 @@ export async function sendRecordedTurn(thread: DaemonThreadRecord, request: Prom
   id ??= crypto.randomUUID();
   pendingTurns.set(key, id);
   try { sessionStorage.setItem(key, id); } catch { /* memory only */ }
+  // Hashing is asynchronous. Never release queued steers for a stale draft.
+  deps.requireCurrent?.();
   request.onRequestId?.(id);
   const reply = await (deps.webPrompt ?? sendDaemonWebPrompt)({ ...body, client_request_id: id });
   if (reply.ok !== true && !(reply.replayed === true && reply.phase === "confirmed")) {
     throw Object.assign(new Error("Turn pending. Check the thread before retrying."), { next_action: "verify_outcome" });
   }
-  let saved = await deps.getThread(thread.id);
-  // A launch may have succeeded before the daemon could append its receipt.
-  if (reply.replayed === true && typeof reply.run_id === "string" && typeof reply.reply === "string"
-      && !saved.messages.some(m => m.role === "assistant" && m.content === reply.reply)) {
-    saved = (await deps.appendMessage(thread.id, { id, role: "assistant", content: reply.reply }, saved)).thread;
-  }
+  // Confirmation ends the idempotency window, even if the history read fails.
   pendingTurns.delete(key);
   routes?.delete(draftKey);
   try { sessionStorage.removeItem(key); } catch { /* memory only */ }
-  return saved;
+  const receipt = { clientRequestId: id, reply };
+  request.onRecorded?.();
+  try {
+    let saved = await deps.getThread(thread.id);
+    // A launch may have succeeded before the daemon could append its receipt.
+    if (reply.replayed === true && typeof reply.run_id === "string" && typeof reply.reply === "string"
+        && !saved.messages.some(m => m.role === "assistant" && m.content === reply.reply)) {
+      saved = (await deps.appendMessage(thread.id, { id, role: "assistant", content: reply.reply }, saved)).thread;
+    }
+    return { thread: saved, receipt };
+  } catch {
+    return { thread, receipt, refreshNeeded: true };
+  }
 }

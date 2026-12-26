@@ -117,6 +117,8 @@ export interface PromptRequest {
   onThreadCreated?: (threadId: string) => void;
   /** Stable client_request_id immediately before the recorded prompt is posted. */
   onRequestId?: (id: string) => void;
+  /** The host accepted the turn. Only history synchronization remains. */
+  onRecorded?: () => void;
   model?: string;
   effort?: string;
   text: string;

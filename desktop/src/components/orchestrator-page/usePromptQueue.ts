@@ -6,7 +6,7 @@ import { canSend, loadDraft, saveDraft, type PromptRequest, type SendPromptHandl
 
 const MAX_WAITING = 16;
 type Target = string | null;
-type Turn = { requestId?: string; interrupted?: boolean };
+type Turn = { requestId?: string; interrupted?: boolean; recorded?: boolean };
 type Pending = {
   request: PromptRequest;
   draft: string;
@@ -127,6 +127,14 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
         // Allow webPrompt to start before dispatching any waiting correction.
         queueMicrotask(() => drain(session));
       },
+      onRecorded() {
+        turn.recorded = true;
+        // A slow history read must not allow a steer into a finished turn.
+        turn.requestId = undefined;
+        if (writable.current === null || session.running !== turn) return;
+        session.notice ??= "Prompt accepted.";
+        refresh();
+      },
       ...(session.id ? { targetThreadId: session.id }
         : canCreate || item.request.files ? { onThreadCreated: (id: string) => bind(session, id) } : {}),
     };
@@ -139,7 +147,7 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
     }
     if (writable.current === null) return;
     session.running = undefined;
-    if (failure) {
+    if (failure && !turn.recorded) {
       // A failed POST may already have run. Never feed it back into drain.
       if (!session.text && !session.files.length && !session.waiting.length) {
         edit(session, item.draft, item.request.files ?? []);
@@ -233,7 +241,7 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
   const queued = current.waiting.filter(item => !item.steering && !item.failure).length;
   const running = current.running;
   return {
-    draft: current.text, files: current.files, sending: !!current.running, error: current.error,
+    draft: current.text, files: current.files, sending: !!running && !running.recorded, error: current.error,
     onDraftChange: (text: string) => edit(current, text, current.files),
     onFilesChange: changeFiles, submit,
     resume: current.paused ? () => {

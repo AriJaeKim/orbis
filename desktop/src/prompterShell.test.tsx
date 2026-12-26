@@ -333,7 +333,7 @@ describe("prompter shell state", () => {
   });
 });
 
-it("honors a thread pin despite stale always and reuses the daemon key on receipt failure", async () => {
+it("honors a thread pin and keeps a confirmed launch when repairing its receipt fails", async () => {
   const thread = { id: "parent", title: "Main", provider: "codex", model: "auto",
     created_at: "", updated_at: "", messages: [] };
   const webPrompt = vi.fn().mockResolvedValue({ ok: true, replayed: true, run_id: "worker", reply: "Run worker" });
@@ -352,21 +352,24 @@ it("honors a thread pin despite stale always and reuses the daemon key on receip
   appendMessage.mockRejectedValueOnce(new Error("receipt failed"));
   const send = () => sendPromptToDaemonThread({ thread, request: { ...request,
     delegate: { ...request.delegate, always: false } } }, deps);
-  await expect(send()).rejects.toThrow("receipt failed");
-  await send();
+  const result = await send();
   const first = webPrompt.mock.calls[0][0];
   expect(first).toMatchObject({ thread_id: "parent", record_in_thread: true, client_request_id: expect.any(String) });
   expect(first).not.toHaveProperty("provider");
-  expect(webPrompt.mock.calls[1][0]).toEqual(first);
+  expect(result).toMatchObject({
+    accepted: true, refreshNeeded: true,
+    receipt: { clientRequestId: first.client_request_id, reply: { run_id: "worker", reply: "Run worker" } },
+  });
+  expect(webPrompt).toHaveBeenCalledOnce();
   expect(appendMessage).toHaveBeenLastCalledWith(thread.id, {
     id: first.client_request_id, role: "assistant", content: "Run worker",
   }, thread);
   expect(deps.createDelegate).not.toHaveBeenCalled();
   await send();
-  expect(webPrompt.mock.calls[2][0].client_request_id).not.toBe(first.client_request_id);
+  expect(webPrompt.mock.calls[1][0].client_request_id).not.toBe(first.client_request_id);
   await sendPromptToDaemonThread({ thread, request: { ...request, clarify: true,
     delegate: { mode: "smart", streams: 4 } } }, deps);
-  expect(webPrompt.mock.calls[3][0]).toMatchObject({ clarify: true, max_agents: "4" });
+  expect(webPrompt.mock.calls[2][0]).toMatchObject({ clarify: true, max_agents: "4" });
 });
 
 it.each(["auto", "unavailable"])("keeps the harness send when default effort is %s", async (mode) => {
@@ -474,7 +477,10 @@ describe("pinned prompt admission", () => {
     const result = await sendPromptToDaemonThread({
       thread, request: { ...request, clarify: true }, isCurrent: () => current,
     }, deps);
-    expect(result).toEqual({ accepted: true, thread });
+    expect(result).toEqual({
+      accepted: true, thread,
+      receipt: { clientRequestId: deps.webPrompt.mock.calls[0][0].client_request_id, reply: { ok: true } },
+    });
     expect(deps.getThread).toHaveBeenCalledWith(thread.id);
     expect(deps.webPrompt).toHaveBeenCalledTimes(1);
   });
@@ -531,19 +537,23 @@ it("records pinned image-only turns without effort, preserving receipts across u
     await expect(sendPromptToDaemonThread({ thread: null, request }, deps)).rejects.toThrow("timeout");
     expect(request.onThreadCreated).toHaveBeenCalledWith("photos");
     await expect(retry()).rejects.toThrow("Turn pending");
-    await expect(retry()).rejects.toThrow("refresh failed");
     const result = await retry();
-    expect(result.thread).toBe(saved);
     const first = webPrompt.mock.calls[0][0];
+    expect(result).toMatchObject({
+      accepted: true, thread, refreshNeeded: true,
+      receipt: { clientRequestId: first.client_request_id, reply: { replayed: true, phase: "confirmed" } },
+    });
+    expect(webPrompt).toHaveBeenCalledTimes(3);
     expect(first).toEqual({
       thread_id: "photos", record_in_thread: true, prompt: "Review the attached files.",
       provider: "codex", model: "gpt-6-luna", delegate_mode: "full", max_agents: "4", clarify: true,
       attachments: [{ upload_id: "att-a.png" }], client_request_id: expect.any(String),
     });
     for (const [body] of webPrompt.mock.calls) expect(body).toEqual(first);
-    await retry();
-    expect(webPrompt.mock.calls[4][0].client_request_id).not.toBe(first.client_request_id);
-    expect(webPrompt.mock.calls[4][0]).not.toHaveProperty("model");
+    // A new, intentional submission of the same file should use today's route and a fresh key.
+    expect((await retry()).thread).toBe(saved);
+    expect(webPrompt.mock.calls[3][0].client_request_id).not.toBe(first.client_request_id);
+    expect(webPrompt.mock.calls[3][0]).not.toHaveProperty("model");
     expect(deps.appendMessage).not.toHaveBeenCalled();
     expect(deps.harnessPrompt).not.toHaveBeenCalled();
   } finally {
