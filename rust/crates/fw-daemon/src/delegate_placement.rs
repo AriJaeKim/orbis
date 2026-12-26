@@ -341,7 +341,7 @@ fn place_admitted_delegate(
         let (services, ram) = delegate_guards::admit_placement(&admitted, &classification, svc, live, now,
             mode == PermissionMode::ReadOnly,
             mode == PermissionMode::ReadOnly && balance.portable.is_some())?;
-        peers_only = balance.portable.is_some() && ram >= admitted.resource_guards.max_ram_pct;
+        peers_only = balance.refill_peer.is_some() || (balance.portable.is_some() && ram >= admitted.resource_guards.max_ram_pct);
         link_policy = Some((admitted, classification.suggested_category));
         guarded = services;
         ram_pct = Some(ram);
@@ -391,7 +391,8 @@ fn place_admitted_delegate(
     // Portable requests require linked sessions with a result channel.
     let peer_live = if balance.portable.is_some() { None } else { live };
     let supports = |name: &str, report: &crate::workload_balancer::linked::Report| {
-        link_allowed(name) && (balance.portable.is_none() || report.results)
+        balance.refill_peer.is_none_or(|target| target == name)
+            && link_allowed(name) && (balance.portable.is_none() || report.results)
     };
     let mut attempted = Vec::new();
     let mut preferred_peer = None;
@@ -714,6 +715,9 @@ fn place_admitted_delegate(
     if input.prompt.len() > balance.scheduled_request_bytes.unwrap_or(packet_prompt.len()) + supplement_limit {
         return Err(error(413,"protected_context_too_large"));
     }
+    let _write_slot = balance.balancer
+        .filter(|_| mode != PermissionMode::ReadOnly)
+        .map(|b| b.reserve_write(svc, balance.telemetry)).transpose()?;
     match svc.create_prepared_delegate(
         StartDelegateRequest {
             id: input.id,

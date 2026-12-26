@@ -7,6 +7,7 @@ use crate::{
 };
 
 pub(super) struct Selection {
+    pub category: String,
     pub model: String,
     pub effort: Option<crate::dispatch_eval::EffortLevel>,
     pub revision: String,
@@ -41,7 +42,7 @@ pub(super) struct Routes<'a> {
     pub resting: pools::Resting,
 }
 
-fn canonical_burn_provider(provider: &str) -> &str {
+pub(super) fn canonical_burn_provider(provider: &str) -> &str {
     match provider.trim() {
         "agy" | "gemini" => "antigravity",
         "anthropic" => "claude",
@@ -308,6 +309,7 @@ impl<'a> Routes<'a> {
         self.selected.insert(
             id.to_owned(),
             Selection {
+                category: policy.category,
                 model,
                 effort,
                 revision,

@@ -412,6 +412,12 @@ pub(super) fn respond_dispatch_evaluate(
                 }
             }
             let mut response = json!(plan);
+            let plan_for_provider = plan.decision.provider
+                .filter(|_| matches!(plan.action, Action::Delegate))
+                .and_then(|kind| snap.status["burn_plan"].get(kind.as_str()));
+            response["burn_plan"] = plan_for_provider.cloned().unwrap_or_else(||
+                json!(fw_core::pacing::burn_plan::BurnPlan::hold("dispatch_unavailable")));
+
             if let Some(endpoint) = plan.loopback_endpoint {
                 // Colab shares a Qwen family but has its own launch id and budget.
                 response["provider"] = json!(endpoint);
@@ -449,6 +455,12 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
         assert_eq!(resp.status, 200);
         serde_json::from_slice::<Value>(&resp.body).unwrap()
     };
+    let result = evaluate(r#""stall_count":0"#);
+    let plan = serde_json::from_value::<fw_core::pacing::burn_plan::BurnPlan>(
+        result["burn_plan"].clone(),
+    ).unwrap();
+    assert_eq!(json!(plan), result["burn_plan"]);
+    assert_eq!(plan.new_admissions, 0);
     let codex_reason = || {
         evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
             .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()

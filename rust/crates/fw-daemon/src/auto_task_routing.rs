@@ -220,7 +220,12 @@ impl AutoRoutingRule {
         if self.model != AUTO_MODEL && self.pinned_provider().is_none() {
             return Err("invalid_auto_routing_model_for_tier");
         }
-        if effort_rank(self.effort) > effort_rank(self.tier.default_effort()) {
+        let ceiling = match (self.tier, self.pinned_provider()) {
+            (TaskTier::Complex, Some(ProviderKind::Codex | ProviderKind::Claude)) => EffortLevel::Max,
+            (TaskTier::Complex, Some(ProviderKind::Antigravity)) => EffortLevel::Xhigh,
+            _ => self.tier.default_effort(),
+        };
+        if effort_rank(self.effort) > effort_rank(ceiling) {
             return Err("invalid_auto_routing_effort_for_tier");
         }
         Ok(())
@@ -232,6 +237,8 @@ fn effort_rank(effort: EffortLevel) -> u8 {
         EffortLevel::Low => 0,
         EffortLevel::Medium => 1,
         EffortLevel::High => 2,
+        EffortLevel::Xhigh => 3,
+        EffortLevel::Max => 4,
     }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::slot_refill_publisher::live::burn;
 use crate::runner::{ServiceError, SessionService, StartDelegateRequest};
 use crate::threads::NewThread;
 
@@ -80,8 +81,25 @@ impl Ledger {
         self.refill_checked(checks, id, |load, _| admit(load), svc, provider, (model, effort), revision, None, |_, _| true)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refill_checked(
+        &mut self,
+        checks: &mut crate::worktrees::RefillChecks,
+        id: &str,
+        admit: impl FnMut(usize, Option<&crate::toggles::ToggleState>) -> std::result::Result<(), &'static str>,
+        svc: &SessionService,
+        provider: &str,
+        (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
+        revision: &str,
+        failover: Option<&crate::workload_balancer::WorkloadBalancer>,
+        approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
+    ) -> Result<&'static str> {
+        self.refill_planned(checks,id,admit,svc,provider,(model,effort),revision,failover,None,approve_prompt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refill_planned(
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
         id: &str,
@@ -91,7 +109,8 @@ impl Ledger {
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
         failover: Option<&crate::workload_balancer::WorkloadBalancer>,
-        approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
+        peer: Option<&dyn crate::slot_refill_publisher::live::peer::PeerLaunch>,
+        mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
     ) -> Result<&'static str> {
         if svc.check_estop().is_err() {
             return Ok(crate::estop::BLOCKED);
@@ -123,6 +142,7 @@ impl Ledger {
             return Ok("conflict");
         }
         let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
+            _ if peer.is_some() => (None, None),
             Some(p) => {
                 let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
                 if imported && !checks.repos.matches_checkout(
@@ -130,11 +150,11 @@ impl Ledger {
                 ) {
                     return Ok("conflict");
                 }
-                (verified, None)
+                (Some(verified), None)
             }
             None => {
                 let Some(plan) = checks.repos.plan(&repo, id, old_branch.as_deref(), head.as_deref(), pr) else { return Ok("conflict") };
-                (plan.path.clone(), Some(plan))
+                (Some(plan.path.clone()), Some(plan))
             }
         };
         let stamp = now.to_rfc3339();
@@ -152,9 +172,9 @@ impl Ledger {
                 denied = Some("not_backlog_main");
                 return Ok(None);
             }
-            {
+            if let Some(worktree) = &worktree {
                 use crate::workspace_lease::{workspace_key, workspace_keys_overlap};
-                let key = workspace_key(Path::new(&worktree));
+                let key = workspace_key(Path::new(worktree));
                 let mut active = tx.prepare(
                     "SELECT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL"
                 )?;
@@ -186,7 +206,7 @@ impl Ledger {
                 return Ok(None);
             }
             let task = tx.query_row(
-                "SELECT repo,title,coalesce(notes,''),coalesce(branch,''),coalesce(queue_id,id)
+                "SELECT repo,title,coalesce(notes,''),coalesce(branch,''),coalesce(queue_id,id),file_scope
                  FROM backlog_items LEFT JOIN queue_links ON item_id=id WHERE id=?",
                 [id],
                 |r| {
@@ -194,7 +214,10 @@ impl Ledger {
                     let title: String = r.get(1)?;
                     let notes: String = r.get(2)?;
                     let branch: String = r.get(3)?;
-                    Ok(refill_prompt(&r.get::<_, String>(4)?, &repo, &branch, &title, &notes))
+                    let mut prompt=refill_prompt(&r.get::<_, String>(4)?, &repo, &branch, &title, &notes);
+                    let scope:Option<String>=r.get(5)?;
+                    if let Some(scope)=scope {prompt.push_str(&format!("\nFile scope (only these paths): {scope}"));}
+                    Ok((prompt,burn::light_task(&title),burn::portable(&title)))
                 },
             )?;
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
@@ -202,7 +225,7 @@ impl Ledger {
             event(tx, id, &stamp, "auto_refill_claimed")?;
             Ok(Some(task))
         })?;
-        let Some(prompt) = claim else {
+        let Some((prompt,light,portable)) = claim else {
             return Ok(denied.unwrap_or("conflict"));
         };
         let mut parent_id = None;
@@ -231,6 +254,22 @@ impl Ledger {
                     denied = Some("lease_fenced");
                     return Err(ServiceError::Unavailable("lease_fenced"));
                 }
+                if let Some(peer)=peer {
+                    let Some(b)=failover.filter(|b|b.can_dispatch() && portable) else {
+                        return Err(ServiceError::Unavailable("lease_fenced"));
+                    };
+                    let settings=crate::toggles::ToggleStore::new(self.0.path().and_then(|p|Path::new(p).parent())
+                        .ok_or(ServiceError::Unavailable("refill_store"))?).load()
+                        .map_err(|_|ServiceError::Unavailable("refill_store"))?;
+                    if !approve_prompt(&prompt,&settings) {return Err(ServiceError::Unavailable("refill_requires_approval"));}
+                    let count=svc.refill_delegate_count(Some(id)).ok_or(ServiceError::Unavailable("occupancy_unavailable"))?;
+                    admit(count,Some(&settings)).map_err(ServiceError::Unavailable)?;
+                    return peer.start(b,svc,serde_json::json!({
+                        "id":run_id,"parent_thread_id":parent.id,"target_node":"auto","prompt":prompt,
+                        "task_kind":light.ok_or(ServiceError::Unavailable("not_portable"))?,
+                        "provider":provider,"model":model,"permission_mode":"read_only","effort":effort,
+                    }));
+                }
                 svc.create_refill_delegate(
                     StartDelegateRequest {
                         id: Some(run_id.clone()),
@@ -238,7 +277,8 @@ impl Ledger {
                         provider: provider.into(),
                         model: model.into(),
                         prompt,
-                        worktree: Some(worktree),
+                        permission_mode: light.map(|_|crate::runner::PermissionMode::ReadOnly),
+                        worktree,
                         ..Default::default()
                     },
                     effort,
@@ -256,7 +296,7 @@ impl Ledger {
                         })
                     },
                     now,
-                ).map_err(|failure| {
+                ).map(|_|()).map_err(|failure| {
                     persisted = failure.persisted;
                     failure.error
                 })
@@ -323,5 +363,28 @@ impl Ledger {
             return Ok("cleanup_failed");
         }
         outcome
+    }
+}
+
+impl Ledger {
+    pub(crate) fn peer_progress(&mut self,run:&str,finished:Option<bool>)->Result<bool> {
+        self.write(|tx|{
+            let Some((item,stamp))=tx.query_row("SELECT item_id,claimed_at FROM refill_claims JOIN refill_launching USING(run_id)
+                WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",params![run,std::process::id()],
+                |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(true)};
+            let now=Utc::now();
+            let Some(ok)=finished else {
+                tx.execute("UPDATE refill_claims SET heartbeat_ms=? WHERE run_id=?",params![now.timestamp_millis(),run])?;
+                return Ok(false)
+            };
+            let at=now.to_rfc3339();
+            if tx.execute("UPDATE backlog_items SET status=?,updated_at=? WHERE id=? AND status='in_progress'
+                AND updated_at=? AND terminal_receipt_json IS NULL",
+                params![if ok{"in_review"}else{"blocked"},at,item,stamp])?==1 {
+                event(tx,&item,&at,if ok{"auto_refill_completed"}else{"auto_refill_uncertain"})?;
+            }
+            tx.execute("DELETE FROM refill_claims WHERE run_id=?",[run])?;
+            Ok(true)
+        })
     }
 }

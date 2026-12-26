@@ -191,6 +191,7 @@ pub(super) struct ControlState {
 }
 
 pub(super) struct ActiveRun {
+    pub(super) write: bool,
     pub(super) seq: u64,
     pub(super) provider: AgentProvider,
     pub(super) has_session_id: bool,

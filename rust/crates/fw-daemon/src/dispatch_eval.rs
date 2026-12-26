@@ -243,7 +243,7 @@ fn valid_pct(v: &Value) -> Option<f64> {
 
 /// Parses a timestamp encoded as an RFC3339 string or a finite positive Unix epoch
 /// (in seconds) and returns seconds since the Unix epoch.
-fn parse_timestamp_s(raw: &Value) -> Option<f64> {
+pub(crate) fn parse_timestamp_s(raw: &Value) -> Option<f64> {
     match raw {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -274,9 +274,9 @@ enum WindowReading {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct QuotaWindow {
-    pct: f64,
-    reset_in_s: Option<f64>,
+pub(crate) struct QuotaWindow {
+    pub(crate) pct: f64,
+    pub(crate) reset_in_s: Option<f64>,
 }
 
 impl QuotaWindow {
@@ -329,7 +329,7 @@ fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowR
 }
 
 /// Conflicting timestamps leave the percentage usable for normal pacing.
-fn window_reset_s(window: &Value) -> Option<f64> {
+pub(crate) fn window_reset_s(window: &Value) -> Option<f64> {
     let epoch = window["resets_at_epoch"].as_f64();
     let timestamp = parse_timestamp_s(&window["resets_at"]);
     match (epoch, timestamp) {
@@ -442,7 +442,7 @@ pub(crate) fn provider_is_disabled(providers: &Value, provider: ProviderKind) ->
         .is_some_and(|v| v == &Value::Bool(false))
 }
 
-fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Option<f64>) {
+pub(crate) fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Option<f64>) {
     let Some(caps) = provider_entry(providers, provider).and_then(|e| e.get("caps")) else {
         return (None, None);
     };
@@ -452,7 +452,7 @@ fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Opt
     )
 }
 
-enum MeterReading {
+pub(crate) enum MeterReading {
     Known {
         session: Option<QuotaWindow>,
         weekly: Option<QuotaWindow>,
@@ -559,7 +559,7 @@ fn reset_ms(reset_s: Option<f64>) -> Option<i64> {
         .map(|reset| (reset * MILLIS_PER_SECOND).ceil() as i64)
 }
 
-fn cloud_meter(status: &Value, provider: ProviderKind) -> Option<&Value> {
+pub(crate) fn cloud_meter(status: &Value, provider: ProviderKind) -> Option<&Value> {
     let meters = &status["meters"];
     match provider {
         ProviderKind::Antigravity => meters
@@ -645,7 +645,7 @@ fn select_quota_windows(
     })
 }
 
-fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {
+pub(crate) fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {
     if provider == ProviderKind::Claude && !status["meters"].is_object() {
         // Minimal legacy status without `meters` map: accept top-level Claude
         // `session_pct` only when status has no error, is not stale, and is not demo.

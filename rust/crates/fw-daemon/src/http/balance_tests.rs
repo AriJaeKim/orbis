@@ -150,7 +150,7 @@ fn auto_delegate_scales_effective_heavy_jobs_with_host_headroom() {
     let (root, svc, _stub) = session_harness();
     let svc = Arc::new(svc);
     let mut server = LoopbackServer::bind(0, Some(bearer())).unwrap().with_workload_balancer(root.clone());
-    // Low load (32% RAM, 17% CPU vs 85%/85%): base 1 scales up to effective 3 (+2 headroom).
+    // Low load (32% RAM, 17% CPU vs 85%/85%): base 1 scales up to the two-build cap.
     server.resource_telemetry = Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32.0, 17.0)));
     let (header, send) = (auth(&format!("Bearer {TOKEN}")), |raw: &[u8]| balance_request(&server, &svc, raw));
     let mut policy = serde_json::to_value(crate::workload_balancer::BalancePolicy::default()).unwrap();
@@ -158,15 +158,15 @@ fn auto_delegate_scales_effective_heavy_jobs_with_host_headroom() {
     let put = json_request("PUT", "/v1/delegation/balance/policy", &header, policy.to_string().as_bytes());
     assert_eq!(send(&put).0, 200);
     let bal = send(&get("/v1/delegation/balance", &header));
-    assert_eq!((bal.0, &bal.1["policy"]["max_heavy_jobs"], &bal.1["effective_max_heavy_jobs"]), (200, &json!(1), &json!(3)));
-    assert_eq!((&bal.1["resource_headroom_slots"], &bal.1["nodes"][0]["effective_max_heavy_jobs"]), (&json!(2), &json!(3)));
+    assert_eq!((bal.0, &bal.1["policy"]["max_heavy_jobs"], &bal.1["effective_max_heavy_jobs"]), (200, &json!(1), &json!(2)));
+    assert_eq!((&bal.1["resource_headroom_slots"], &bal.1["nodes"][0]["effective_max_heavy_jobs"]), (&json!(1), &json!(2)));
     assert_eq!(send(&post("/v1/threads", &header, br#"{"id":"thr_scale","title":"Scale","provider":"codex","model":"gpt-6.2-sol"}"#)).0, 201);
     let run = |id| {
         let body = json!({"id": id, "parent_thread_id": "thr_scale", "provider": "codex",
             "model": "gpt-6.2-sol", "prompt": "Run tests", "target_node": "auto"}).to_string();
         send(&post("/v1/delegates", &header, body.as_bytes()))
     };
-    for id in ["del_s1", "del_s2", "del_s3"] { assert_eq!(run(id).0, 201, "admit {id}"); }
+    for id in ["del_s1", "del_s2"] { assert_eq!(run(id).0, 201, "admit {id}"); }
     let saturated = run("del_s4");
     assert_eq!((saturated.0, &saturated.1["error"]["code"]), (503, &json!("delegation_saturated")));
     let _ = std::fs::remove_dir_all(root);
@@ -578,7 +578,8 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     assert_eq!(send(&post("/v1/delegates", &header, local)).0, 201);
     let (status, report) = send(&get("/v1/peers?scope=local", &peer));
     assert_eq!(status, 200, "{report}");
-    assert_eq!(report["capacity"]["active_heavy_jobs"], 2);
+    // Only the private write consumes a slot. del_peer is read-only.
+    assert_eq!(report["capacity"]["active_heavy_jobs"], 1);
     assert_eq!(report["agents"].as_array().unwrap().len(), 1);
     assert_eq!(report["agents"][0]["id"], "del_peer");
     assert!(!report.to_string().contains("Summarize"));

@@ -522,7 +522,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             json!({"codex":{"enabled":enabled}}),
         );
         runtime.sample_heavy = || Some(0);
-        runtime.sample_cpu = || None;
+        runtime.sample_cpu = || Some(20.);
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
             Some(&svc), || Some(40.)).unwrap();
         assert_eq!(runner.recorded_runs().len(), usize::from(enabled));
@@ -669,4 +669,40 @@ fn slot_refill_route_and_live_allow_gemini_helium_and_honor_disabled_ml_isolatio
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[1].provider.as_str(), "claude");
     assert_eq!(runs[1].model, "claude-opus-5-5");
+}
+
+#[test]
+fn slot_refill_ram_stop_precedes_disabled_and_missing_sample_returns() {
+    for enabled in [false, true] {
+        let root = crate::storage::tests::TempDir::new("refill-ram-stop");
+        let dir = root.path().join("daemon");
+        let _queue = queued(&dir);
+        set(&dir, true);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let run = |at, ram| tick(&dir, &normal(), at, || Some(0), Some(&svc), || Some(ram)).unwrap();
+        run(Some(epoch_now()), 40.);
+        assert_eq!(runner.active_write_count(), Some(1));
+        set(&dir, enabled);
+        let at = (!enabled).then_some(epoch_now());
+        assert_eq!(run(at, 90.), Outcome::Cleared);
+        assert_eq!(runner.active_write_count(), Some(1));
+        assert_eq!(run(at, 90.1), Outcome::Cleared);
+        assert_eq!(runner.active_write_count(), Some(0));
+    }
+}
+
+#[test]
+fn slot_refill_heavy_recheck_rejects_missing_cpu() {
+    let root = crate::storage::tests::TempDir::new("refill-no-cpu");
+    let dir = root.path().join("daemon");
+    let _queue = queued(&dir);
+    set(&dir, true);
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let mut rt = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    rt.sample_cpu = || None;
+    super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    assert!(runner.recorded_runs().is_empty());
+    assert_eq!(summary(&dir)["dispatch_status"], "cpu_guard");
 }

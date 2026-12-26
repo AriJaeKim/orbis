@@ -77,7 +77,7 @@ impl Launch {
 
     /// Returns the delegate as `starting` and launches it after `wait`. It keeps its slot
     /// meanwhile, so a full runner refuses new work instead of queueing it here.
-    fn start_after(self, wait: Duration, watch: CancelWatch, now: DateTime<Utc>) -> Result<Launched, ServiceError> {
+    fn start_after(self, wait: Duration, watch: CancelWatch, now: DateTime<Utc>, pending_write: Option<Arc<()>>) -> Result<Launched, ServiceError> {
         let id = self.created.id.clone();
         // A cancel that is already recorded stops the launch itself.
         let Ok(flag) = watch.begin(&id) else {
@@ -88,6 +88,7 @@ impl Launch {
         let ending = watch.clone();
         let due = Instant::now() + wait;
         let waiter = std::thread::Builder::new().name("delegate-prefix-wait".into()).spawn(move || {
+            let _slot = pending_write;
             watch.wait_while(&flag, || Instant::now() < due);
             let ours = watch.end(&self.created.id);
             let stopping = watch.stopping();
@@ -167,7 +168,9 @@ impl SessionService {
         if wait.is_zero() || refilled {
             launch.start(now)
         } else {
-            launch.start_after(wait, watch, now)
+            let pending = (launch.request.permission_mode != crate::runner::PermissionMode::ReadOnly)
+                .then(|| self.pending_writes.clone());
+            launch.start_after(wait, watch, now, pending)
         }
     }
 

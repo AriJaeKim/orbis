@@ -350,6 +350,7 @@ impl ToggleStore {
                         if let Some(pct) = pacing_patch.reserve_5h_pct {
                             entry.reserve_5h_pct = pct.map(normalize_zero);
                         }
+                        if let Some(at) = pacing_patch.burn_deadline_at { entry.burn_deadline_at = at; }
                         if let Some(pct) = pacing_patch.hard_cap_pct {
                             entry.hard_cap_pct = pct.map(normalize_zero);
                         }

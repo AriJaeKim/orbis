@@ -7,7 +7,11 @@ use fw_core::slot_refill::{ProviderGateDecision, SlotRefillPolicy, plan_refills}
 use rusqlite::Connection;
 
 #[path = "slot_refill_jobs.rs"]
-mod jobs;
+pub(crate) mod jobs;
+#[path = "slot_refill_burn_plan.rs"]
+pub(crate) mod burn;
+#[path = "slot_refill_peer.rs"]
+pub(crate) mod peer;
 #[path = "slot_refill_summary.rs"]
 mod cached;
 pub(crate) use cached::summary;
@@ -182,8 +186,10 @@ fn backlog(
             let head: Option<String> = row.get(10)?;
             let pr: bool = row.get(11)?;
             let mut path = row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty());
+            let light = burn::light_task(&title).is_some();
+            let portable = light && burn::portable(&title);
             let provision = path.is_none();
-            if provision && automatic && let Some(plan) = repos.plan(&repo, &id, branch.as_deref().filter(|s| !s.is_empty()), head.as_deref(), pr) {
+            if !portable && provision && automatic && let Some(plan) = repos.plan(&repo, &id, branch.as_deref().filter(|s| !s.is_empty()), head.as_deref(), pr) {
                 branch = Some(plan.branch);
                 path = Some(plan.path);
             }
@@ -199,11 +205,10 @@ fn backlog(
                 },
                 required_pool: LOCAL_POOL.into(),
                 provider: String::new(),
-                // Backlog rows have no trusted task kind or resource declaration.
-                // Every automatic local worker can launch builds or tests.
-                is_heavy_local: true,
-                remote_eligible: false,
-                conflict_key: path,
+                // Light work must also run under the runner's read-only ceiling.
+                is_heavy_local: !light,
+                remote_eligible: portable,
+                conflict_key: if portable { None } else { path },
             }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?), project, refill_mode)))
         }).ok()?;
     let mut skipped_for_capacity = false;
@@ -222,20 +227,23 @@ fn backlog(
         };
         routes.rows_left -= 1;
         last_position = Some(position.clone());
-        let Some(path) = candidate.conflict_key.as_deref() else { continue };
-        let Some(normalized) = normalize_conflict_key(path) else {
-            continue;
-        };
-        if planner_keys.contains(&normalized)
-            || !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()?
-        {
+        if !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()? {
             continue;
         }
-        let path = Path::new(path);
-        if !busy.is_empty() {
-            let key = workspace_key(path);
-            if busy.iter().any(|other| workspace_keys_overlap(&key, other)) {
+        // A portable task takes no local lease unless placement selects this
+        // host. The claim revalidates the checkout in that case.
+        let path = candidate.conflict_key.as_deref().map(Path::new);
+        if !candidate.remote_eligible {
+            let Some(path) = path else { continue };
+            let Some(normalized) = normalize_conflict_key(path.to_str()?) else { continue };
+            if planner_keys.contains(&normalized) {
                 continue;
+            }
+            if !busy.is_empty() {
+                let key = workspace_key(path);
+                if busy.iter().any(|other| workspace_keys_overlap(&key, other)) {
+                    continue;
+                }
             }
         }
         // Revalidate at claim time too, since a checkout can disappear after planning.
@@ -251,7 +259,7 @@ fn backlog(
             routes.selected.remove(&candidate.task_id);
             continue;
         }
-        let checkout = provision || routes.checks.checkout(path).is_some_and(|verified| {
+        let checkout = candidate.remote_eligible || provision || path.and_then(|p| routes.checks.checkout(p)).is_some_and(|verified| {
             imported.is_none_or(|(repo, branch, head, pr)| {
                 repos.matches_checkout(&repo, Path::new(&verified), branch.as_deref(), head.as_deref(), pr)
             })
@@ -389,6 +397,8 @@ impl HeldCursor {
 }
 
 pub(crate) struct SlotRefillRuntime {
+    controller: burn::Controller,
+    peers: peer::Pending,
     pub failover: Option<std::sync::Arc<crate::workload_balancer::WorkloadBalancer>>,
     sample_heavy: fn() -> Option<usize>,
     /// Resets the process-wide CPU delta baseline, so `tick` calls it at most once.
@@ -408,12 +418,14 @@ pub(crate) struct SlotRefillRuntime {
 impl SlotRefillRuntime {
     #[cfg(test)]
     pub(crate) fn new(store: crate::auto_policy::AutoPolicyStore) -> Self {
-        // Cargo and concurrent host builds must not occupy fixture slots.
-        Self { sample_heavy: || Some(0), sample_cpu: || None, ..Self::with_providers(store, Value::Null) }
+        // Use known CPU in the steady band so the fixture keeps its base slot count.
+        Self { sample_heavy: || Some(0), sample_cpu: || Some(72.0), ..Self::with_providers(store, Value::Null) }
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
         Self {
+            controller: Default::default(),
+            peers: Default::default(),
             failover: None,
             sample_heavy: jobs::sample,
             sample_cpu: crate::host::sample_cpu_pct,
@@ -439,7 +451,10 @@ pub(crate) fn tick(
     mut sample_ram: impl FnMut() -> Option<f64>,
 ) -> io::Result<Outcome> {
     let dir = runtime.store.state_dir();
+    let mut ram = sample_ram();
+    burn::stop_overloaded(dir, sessions, ram);
     crate::execution_journal::reconcile(dir)?;
+    runtime.peers.refresh(dir, runtime.failover.as_deref(), sessions)?;
     if let Some(svc) = sessions {
         let store = svc.thread_store().lock().map_err(|_| io::Error::other("store poisoned"))?.clone();
         if crate::backlog::reconcile_refills(&store)?.interrupted {
@@ -452,11 +467,11 @@ pub(crate) fn tick(
         clear(dir)?;
         return Ok(Outcome::Cleared);
     };
-    let mut ram = sample_ram();
     let telemetry = runtime.telemetry.clone();
     let cached_cpu = || telemetry.as_ref().and_then(|t| t.host_load().1);
     let mut cpu = cached_cpu().or_else(runtime.sample_cpu);
-    let active = sample_prompts().and_then(|count| match sessions {
+    let pending = runtime.peers.len();
+    let active = sample_prompts().and_then(|n| n.checked_add(pending)).and_then(|count| match sessions {
         Some(svc) => count.checked_add(svc.refill_delegate_count(None)?),
         None => Some(count),
     });
@@ -500,14 +515,20 @@ pub(crate) fn tick(
     let active =
         (!counts.is_empty()).then(|| counts.values().copied().fold(0usize, usize::saturating_add));
     let stopped = crate::estop::active(dir);
-    let candidates = if stopped { Vec::new() } else { candidates };
+    let mut candidates = if stopped { Vec::new() } else { candidates };
+    // Peer selection, demand and admission must use the same priority order.
+    candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.task_id.cmp(&b.task_id)));
+    let hosts = peer::hosts(runtime.failover.as_deref(), &t, &mut candidates, &runtime.store, &routes);
+    let mut batch = burn::prepare(dir, &mut runtime.controller, &t, &config, &policy, status,
+        &runtime.providers, &snapshot, &candidates, sessions, active, &hosts, &runtime.peers);
+    let candidates: Vec<_> = candidates.into_iter().filter(|c| batch.permits(c)).collect();
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
     let cap = crate::engine_limits_gate::refill_capacity(
         &t, &policy, automatic && burn_mode, snapshot.current_ram_pct, snapshot.current_cpu_pct,
     );
-    let planned = active.map(|n| assignments.len().min(cap.saturating_sub(n)));
+    let planned = active.map(|n| assignments.len().min(cap.saturating_sub(n)).min(batch.available(&candidates)));
     let mut current = active;
     let mut launched = 0;
     let dispatch_status = match (automatic, sessions, active, planned) {
@@ -522,13 +543,11 @@ pub(crate) fn tick(
             if let Ok(mut db) = crate::backlog::Ledger::open(dir) {
                 // A ledger conflict must not spend a slot. Check policy independently
                 // in planner order, then let the transaction check earlier claims.
-                let mut queue: Vec<_> = candidates.iter().collect();
-                queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
                 let mut checks = crate::worktrees::RefillChecks::default();
                 checks.repos = runtime.repos.clone();
                 let mut held = HeldCursor::default();
                 let mut stopped_early = false;
-                for candidate in queue {
+                for candidate in &candidates {
                     if checks.exhausted() || launched >= planned {
                         break;
                     }
@@ -545,12 +564,15 @@ pub(crate) fn tick(
                     let Some(route) = routes.selected.get(&candidate.task_id) else {
                         continue;
                     };
-                    if !routes.available(&candidate.provider) {
+                    if !batch.permits(candidate) || !routes.available(&candidate.provider) {
                         continue;
                     }
+                    let _write_slot = if candidate.is_heavy_local {
+                        Some(svc.write_placement.lock().map_err(|_| io::Error::other("placement lock"))?)
+                    } else { None };
                     let mut approval_held = false;
                     outcome = db
-                        .refill_checked(
+                        .refill_planned(
                             &mut checks,
                             &candidate.task_id,
                             |delegates, locked_settings| {
@@ -585,7 +607,9 @@ pub(crate) fn tick(
                                         status, &modes, routes.providers, Some(settings), &candidate.provider,
                                         host_constrained(&fresh, ram, cpu), chrono::Utc::now(),
                                     );
-                                    let burn = concurrency == StreamConcurrency::Parallel;
+                                    let burn = concurrency == StreamConcurrency::Parallel
+                                        || (batch.controlled.contains(&candidate.provider)
+                                        && snapshot.burn_mode_providers.contains(&candidate.provider));
                                     let cap = crate::engine_limits_gate::refill_capacity(
                                         settings, &fresh, burn, ram, cpu,
                                     );
@@ -600,20 +624,25 @@ pub(crate) fn tick(
                                     let slow = snapshot.serial_providers.contains(&candidate.provider);
                                     (&policy, if slow { live_cap.min(1) } else { live_cap }, slow)
                                 };
-                                current = sample_prompts().and_then(|n| n.checked_add(delegates));
+                                current = sample_prompts().and_then(|n| n.checked_add(delegates))
+                                    .and_then(|n| n.checked_add(runtime.peers.len()));
                                 if slow {
                                     current = current.and_then(|n| {
                                         let workers = crate::execution_journal::worker::active_count(dir).ok()?;
                                         n.checked_add(workers)
                                     });
                                 }
-                                crate::engine_limits_gate::admit_refill(limits, cap, current, ram, cpu)
+                                crate::engine_limits_gate::admit_refill(limits, cap, current, ram, cpu)?;
+                                batch.recheck(candidate, &t, locked_settings, ram, cpu, || {
+                                    (runtime.sample_heavy)()?.checked_add(svc.active_write_count()?)
+                                })
                             },
                             svc,
                             &candidate.provider,
-                            (&route.model, route.effort),
+                            (&route.model, batch.effort(&candidate.provider, route.effort)),
                             &route.revision,
                             runtime.failover.as_deref(),
+                            peer::Launch::new(&batch, candidate, runtime, status).as_ref().map(|p| p as &dyn peer::PeerLaunch),
                             |prompt, settings| {
                                 approval_held = !routes.admission(settings, prompt).is_some_and(|policy| {
                                     policy.allows_endpoint(&candidate.provider)
@@ -632,6 +661,7 @@ pub(crate) fn tick(
                         routes.resting.rest_task(&candidate.task_id);
                     }
                     if outcome == "launched" {
+                        batch.consume(candidate, &mut runtime.controller);
                         launched += 1;
                         current = current.map(|n| n.saturating_add(1));
                     } else if outcome == "stream_limit" && current.is_some_and(|n| n < cap) {
@@ -697,6 +727,9 @@ pub(crate) fn tick(
         "effective_slots":effective_slots,"effective_target_slots":effective_slots,"resource_headroom_slots":headroom_slots,
         "active_slots":active,"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
         "open_slots":active.map(|n|final_cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
+    if !estop_blocked && automatic {
+        summary["burn_plan"] = json!(batch.plans);
+    }
     summary["burn_active"] = json!(burn_active);
     summary["empty_backlog_paused"] = json!(dispatch_status == "empty_backlog_paused");
     summary["parallel_providers"] = json!(allowed_providers(&snapshot, &snapshot.burn_mode_providers));

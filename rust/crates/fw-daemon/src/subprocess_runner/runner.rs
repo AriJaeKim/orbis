@@ -157,6 +157,11 @@ impl AgentRunner for SubprocessAgentRunner {
         self.request_cancel_all();
     }
 
+    fn active_write_count(&self) -> Option<usize> {
+        let runs = self.runs.lock().ok()?;
+        Some(super::capture::count_matching(&runs, true))
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(count_in_flight(&runs) + runs.reserved_slots)
@@ -287,6 +292,7 @@ impl AgentRunner for SubprocessAgentRunner {
             let seq = runs.next_seq;
             runs.next_seq = runs.next_seq.wrapping_add(1);
             let entry = Arc::new(ActiveRun {
+                write: request.permission_mode != crate::runner::PermissionMode::ReadOnly,
                 seq,
                 provider: request.provider,
                 has_session_id: has_persisted_session_id(plan),

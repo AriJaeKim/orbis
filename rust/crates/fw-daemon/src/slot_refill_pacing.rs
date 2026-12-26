@@ -1,8 +1,12 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
-use crate::slot_refill_concurrency::{burn_raises_quota_cap, burn_requests_parallel};
+use crate::slot_refill_concurrency::{burn_deadline, burn_raises_quota_cap, burn_requests_parallel};
 use fw_core::maximize_usage::GlidePathPosture;
 use std::collections::BTreeSet;
+
+pub(super) fn raises_cap(modes: &Value, t: &ToggleState, key: &str) -> bool {
+    burn_raises_quota_cap(modes, Some(t), key)
+}
 
 /// Returns true when a provider may admit `RefillMode::BurnUntilOnPace` work.
 /// Fails closed when the gate is not `Allow` or when posture is `Even`, `StepDown`,
@@ -65,7 +69,8 @@ pub(crate) fn provider_burn_until_on_pace_eligible(
     let gate = pacing_gate_with_toggles(status, modes, toggles, provider);
     let explicit_burn = burn_requests_parallel(modes, toggles, provider);
     let pace = crate::dispatch_eval::usage::provider_pace(status, providers, toggles, provider, now);
-    burn_until_on_pace_eligible(gate, explicit_burn, pace.weekly_posture)
+    let deadline = burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now);
+    burn_until_on_pace_eligible(gate, explicit_burn || deadline, pace.weekly_posture)
 }
 
 pub(super) struct ProviderStreams {
@@ -112,7 +117,16 @@ impl ProviderStreams {
         for (provider, &gate) in &gates {
             let explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
             let pace = crate::dispatch_eval::usage::provider_pace(status, providers, Some(t), provider, now);
-            if burn_until_on_pace_eligible(gate, explicit_burn, pace.weekly_posture) {
+            let deadline = burn_deadline(status, Some(t), provider, now)
+                .is_some_and(|at| at > now);
+            let adaptive = gate == ProviderGateDecision::Allow && !constrained
+                && !serial.contains(provider) && burn::auto(status, &modes, t, provider, now)
+                && (deadline || pace.weekly_posture == Some(GlidePathPosture::CatchUp)
+                    || modes["provider_pacing_modes"][provider] == "catch_up");
+            if adaptive {
+                parallel.insert(provider.clone());
+            }
+            if adaptive || burn_until_on_pace_eligible(gate, explicit_burn, pace.weekly_posture) {
                 burn_eligible.insert(provider.clone());
                 burn_weights.insert(
                     provider.clone(),

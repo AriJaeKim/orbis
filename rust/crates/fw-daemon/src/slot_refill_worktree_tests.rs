@@ -512,3 +512,34 @@ fn slot_refill_resumes_after_mismatched_imported_checkouts() {
         1
     );
 }
+
+#[test]
+fn slot_refill_peer_launch_never_provisions_a_local_checkout() {
+    struct Peer;
+    impl peer::PeerLaunch for Peer {
+        fn start(&self, _: &crate::workload_balancer::WorkloadBalancer, _: &SessionService, body: Value)
+            -> Result<(), crate::runner::ServiceError> {
+            assert_eq!(body["permission_mode"], "read_only");
+            assert!(body.get("worktree").is_none());
+            Ok(())
+        }
+    }
+    let mut f = Fixture::new();
+    run_test_git(&f.git.repo, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+    f.queue("[portable read-only] Review documentation", "todo");
+    assert_eq!(f.run(99.)["launched"], 0);
+    let (id, rev): (String, String) = f.db.query_row(
+        "SELECT id,updated_at FROM backlog_items", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let dir = f.git.base.join("daemon");
+    let b = crate::workload_balancer::WorkloadBalancer::new(dir.clone());
+    let mut checks = crate::worktrees::RefillChecks::default();
+    checks.repos = f.runtime.repos.clone();
+    let before = run_test_git(&f.git.repo, &["worktree", "list", "--porcelain"]);
+    let outcome = crate::backlog::Ledger::open(&dir).unwrap().refill_planned(
+        &mut checks, &id, |_, _| Ok(()), &f.svc, "codex", ("gpt-6.3-astra", None),
+        &rev, Some(&b), Some(&Peer), |_, _| true).unwrap();
+    assert_eq!(outcome, "launched");
+    assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='in_progress' AND worktree IS NULL AND branch IS NULL"), 1);
+    assert_eq!(before, run_test_git(&f.git.repo, &["worktree", "list", "--porcelain"]));
+    assert!(f.runner.recorded_runs().is_empty());
+}

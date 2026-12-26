@@ -307,6 +307,7 @@ use schedule_dispatch::respond_schedules;
 
 #[derive(Default)]
 struct BalanceContext<'a> {
+    refill_peer: Option<&'a str>,
     portable: Option<crate::toggles::FleetCapability>,
     // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
     inherited_auto: bool,
@@ -338,7 +339,7 @@ enum DelegatePlacement {
 
 include!("delegate_placement.rs");
 mod peer_dispatch;
-mod portable;
+pub(crate) mod portable;
 pub(crate) mod delegate_guards;
 mod delegate_lineage;
 

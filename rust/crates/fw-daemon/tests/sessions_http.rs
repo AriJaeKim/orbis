@@ -277,6 +277,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
         "parent_thread_id": thread_id,
         "provider": "claude",
         "model": "claude-opus-4-6",
+        "permission_mode": "read_only",
         "prompt": "Check schema",
         "worktree": "C:/wt/check"
     })
@@ -303,6 +304,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
         "parent_thread_id": thread_id,
         "provider": "codex",
         "model": "gpt-5.3-codex",
+        "permission_mode": "read_only",
         "prompt": "Long running task"
     })
     .to_string();
@@ -524,6 +526,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
     );
     assert_eq!(status, 201, "{created}");
 
+    // These stubs stay active together. Test CLI dispatch independently of host write slots.
     for (provider, model, expected_program, uses_stdin) in [
         ("claude", "claude-opus-4-6", "claude", true),
         ("codex", "gpt-5.3-codex", "codex", true),
@@ -533,6 +536,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
             "parent_thread_id": "thr_providers",
             "provider": provider,
             "model": model,
+            "permission_mode": "read_only",
             "prompt": format!("Task for {provider}")
         })
         .to_string();
@@ -558,7 +562,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         assert!(packet.contains("Return a receipt"));
     }
     for (provider, model, mode, expected, code) in [
-        ("freehand", "claude-opus-4-6", "supervised", 400, "invalid_request"),
+        ("freehand", "claude-opus-4-6", "read_only", 400, "invalid_request"),
         ("bonsai", "bonsai-2.5-27b", "supervised", 400, "invalid_text_only"),
         ("bonsai", "bonsai-2.5-27b", "read_only", 503, "bonsai_unavailable"),
     ] {
@@ -586,6 +590,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         "parent_thread_id": "thr_providers",
         "provider": "claude",
         "model": "claude-opus-4-6",
+        "permission_mode": "read_only",
         "prompt": "Will fail start"
     })
     .to_string();

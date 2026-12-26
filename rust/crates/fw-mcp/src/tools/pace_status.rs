@@ -376,6 +376,24 @@ fn select_candidate<'a>(
     by_provider.get(spec.provider).copied().flatten()
 }
 
+/// Read only the daemon's bounded, typed projection. A missing or old tick
+/// cannot turn the balance file itself into a launch recommendation.
+fn burn_plans(doc: &Value, now: f64) -> Value {
+    use fw_core::pacing::burn_plan::BurnPlan;
+    const MAX_TICK_AGE_S: f64 = 60.0;
+    let current = doc["observed_at"].as_f64()
+        .is_some_and(|at| (0.0..=MAX_TICK_AGE_S).contains(&(now - at)));
+    let mut result = json!({});
+    for key in ["codex", "claude", "antigravity"] {
+        let plan = current.then_some(&doc["summary"]["burn_plan"][key])
+            .and_then(|p| serde_json::from_value::<BurnPlan>(p.clone()).ok())
+            .filter(|p| p.state == fw_core::pacing::burn_plan::State::Hold || p.fresh_epoch(now))
+            .unwrap_or_else(|| BurnPlan::hold("no_current_plan"));
+        result[key] = json!(plan);
+    }
+    result
+}
+
 pub fn handle_call(
     skill_dir: &Path,
     args: &Map<String, Value>,
@@ -385,9 +403,14 @@ pub fn handle_call(
         return Err(BadArguments("pace_status has no arguments".to_owned()));
     }
 
+    let mut tick = None;
     let (doc_opt, mut reason): (Option<Value>, Option<&'static str>) = match resolve_skill_root(skill_dir) {
         None => (None, Some("unreadable")),
         Some(root) => {
+            let saved = read_json_object(&root.join("daemon/slot_refill.json"), Some(&root));
+            if saved.state == SourceState::Ok {
+                tick = saved.value;
+            }
             let read = read_json_object(&root.join("daemon").join(FILE_NAME), Some(&root));
             if read.state == SourceState::Ok {
                 (read.value, None)
@@ -490,8 +513,39 @@ pub fn handle_call(
     Ok(ToolOutput {
         payload: json!({
             "available": known,
+            "burn_plan": burn_plans(tick.as_ref().unwrap_or(&Value::Null), now),
             "lines": lines
         }),
         is_error: !known,
     })
+}
+
+#[test]
+fn pace_status_burn_plan_round_trip_requires_current_tick() {
+    use fw_core::pacing::burn_plan::{BurnPlan, State};
+    let plan = BurnPlan {
+        observed_at: Some("2026-01-01T00:00:00Z".parse().unwrap()),
+        effective_reset_at: Some("2026-01-01T01:00:00Z".parse().unwrap()),
+        meter_reset_at: Some("2026-01-01T01:00:00Z".parse().unwrap()),
+        state: State::Burn,
+        new_admissions: 1,
+        ..Default::default()
+    };
+    let now = plan.observed_at.unwrap().timestamp() as f64;
+    let tick = json!({"observed_at":now,"summary":{"burn_plan":{"codex":plan}}});
+    let plans = burn_plans(&tick, now);
+    assert_eq!(serde_json::from_value::<BurnPlan>(plans["codex"].clone()).unwrap(), plan);
+    assert_eq!(plans["claude"]["state"], "hold");
+    assert_eq!(burn_plans(&tick, now + 61.0)["codex"]["state"], "hold");
+}
+
+#[test]
+fn pace_status_preserves_current_hold_reasons_without_meter_timestamps() {
+    use fw_core::pacing::burn_plan::BurnPlan;
+    for reason in ["weekly_cap", "five_hour_cap", "deadline_passed"] {
+        let plan = BurnPlan::hold(reason);
+        let tick = json!({"observed_at":100.,"summary":{"burn_plan":{"codex":plan}}});
+        assert_eq!(burn_plans(&tick, 101.)["codex"], json!(plan));
+        assert_eq!(burn_plans(&tick, 161.)["codex"], json!(BurnPlan::hold("no_current_plan")));
+    }
 }

@@ -140,6 +140,11 @@ pub(super) fn respond_preflighted(
             &Value::Null,
             Some(&state),
         );
+        if matches!(res, Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate) {
+            pacing_status["burn_plan"] = crate::slot_refill_publisher::live::burn::published(
+                store.state_dir(), &pacing_status, snap.providers, &state, now,
+            );
+        }
         if matches!(res, Resource::Pacing | Resource::DashboardSnapshot) {
             crate::dispatch_eval::usage::overlay(&mut pacing_status, snap.providers, &state, now);
         }

@@ -181,6 +181,7 @@ pub(super) fn derived_pacing(snap: &Snapshot, now: DateTime<Utc>) -> Value {
             view[key] = value.clone();
         }
     }
+    view["burn_plan"] = snap.status.get("burn_plan").cloned().unwrap_or_else(|| json!({}));
     view["pre_reset_burn"] =
         crate::dispatch_eval::pre_reset_burn_status(snap.status, snap.providers, now);
     sanitize(&view)

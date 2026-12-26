@@ -50,7 +50,7 @@ impl Fixture {
             .upsert(&Entry {
                 repo: repo.into(),
                 worktree: Some(path.to_string_lossy().into_owned()),
-                title: format!("Improve documentation {i}"),
+                title: format!("[read-only] Review documentation {i}"),
                 branch: Some(format!("{repo}-{i}")),
                 ..Default::default()
             })

@@ -138,78 +138,22 @@ fn policy_patch_preserves_disabled_peer_sharing_on_ram_edit() {
 }
 
 #[test]
-fn dynamic_effective_heavy_jobs_scales_up_steady_steps_down_and_fails_closed() {
-    let policy = BalancePolicy {
-        max_ram_pct: 90.0,
-        max_cpu_pct: 85.0,
-        max_heavy_jobs: 3,
-        ..BalancePolicy::default()
-    };
-
-    // Low load (RAM 55.8%, CPU 25%): scales base 3 -> 4 (+1 headroom bonus)
-    let low = policy.effective_max_heavy_jobs(Some(55.8), Some(25.0), true, true);
-    assert!(!low.gated);
-    assert_eq!(low.effective_slots, 4);
-    assert_eq!(low.headroom_bonus_slots, 1);
-    let scaled_node = NodeCapacitySample {
-        ram_pct: Some(55.8),
-        cpu_pct: Some(25.0),
-        active_heavy_jobs: 3,
-        ..node("scaled")
-    };
-    assert!(matches!(
-        select_balanced_node(&policy, &[scaled_node], &[]),
-        BalanceDecision::Selected { node_id, .. } if node_id == "scaled"
-    ));
-
-    // Mid load (RAM 72%, CPU 68%): steady at configured base 3
-    let steady = policy.effective_max_heavy_jobs(Some(72.0), Some(68.0), true, true);
-    assert_eq!(steady.effective_slots, 3);
-    assert_eq!(steady.headroom_bonus_slots, 0);
-
-    // High load (RAM 86% vs 90%): steps down base 3 -> 1 and rejects at 1 active heavy job
-    let pressured = NodeCapacitySample {
-        ram_pct: Some(86.0),
-        cpu_pct: Some(20.0),
-        active_heavy_jobs: 1,
-        ..node("pressured")
-    };
-    assert_eq!(
-        policy
-            .effective_max_heavy_jobs(Some(86.0), Some(20.0), true, true)
-            .effective_slots,
-        1
-    );
-    assert!(matches!(
-        select_balanced_node(&policy, &[pressured], &[]),
-        BalanceDecision::Saturated { .. }
-    ));
-
-    // Unknown telemetry fails closed (no scale-up when CPU optional; gated when required)
-    let opt_cpu = policy.effective_max_heavy_jobs(Some(20.0), None, true, false);
-    assert!(!opt_cpu.gated);
-    assert_eq!(opt_cpu.effective_slots, 3);
-    assert_eq!(opt_cpu.headroom_bonus_slots, 0);
-    assert!(policy.effective_max_heavy_jobs(Some(20.0), None, true, true).gated);
-    assert!(policy.effective_max_heavy_jobs(None, Some(20.0), true, true).gated);
-
-    // Scale-up stops at 16, and a base above 16 never scales past itself.
-    for (base, expected) in [(12, 16), (16, 16), (20, 20)] {
-        let policy = BalancePolicy { max_heavy_jobs: base, ..policy.clone() };
-        let scaled = policy.effective_max_heavy_jobs(Some(5.0), Some(5.0), true, true);
-        assert_eq!(scaled.effective_slots, expected, "base {base}");
+fn heavy_slots_are_bounded_even_with_large_legacy_values_and_dynamic_scaling() {
+    for base in [1, 2, 7, MAX_HEAVY_JOBS_PER_NODE] {
+        let policy = BalancePolicy { max_heavy_jobs: base, max_ram_pct: 90.0, ..Default::default() };
+        for scale in [false, true] {
+            let slots = |ram, cpu| policy.effective_max_heavy_jobs(ram, cpu, scale, true);
+            let low = slots(Some(10.0), Some(10.0));
+            assert_eq!(low.effective_slots, if scale { 2 } else { base.min(2) });
+            assert_eq!(low.headroom_bonus_slots, low.effective_slots.saturating_sub(base));
+            assert_eq!(slots(Some(81.0), Some(20.0)).effective_slots, 1);
+            assert!(slots(Some(86.0), Some(20.0)).gated);
+            assert!(slots(None, Some(20.0)).gated);
+            assert!(slots(Some(20.0), None).gated);
+        }
+        let busy = NodeCapacitySample { active_heavy_jobs: 2, ..node("busy") };
+        assert!(matches!(select_balanced_node(&policy, &[busy], &[]), BalanceDecision::Saturated { .. }));
     }
-
-    // Hard cap MAX_HEAVY_JOBS_PER_NODE is never exceeded
-    let huge = BalancePolicy {
-        max_heavy_jobs: MAX_HEAVY_JOBS_PER_NODE,
-        ..policy
-    };
-    assert_eq!(
-        huge.effective_max_heavy_jobs(Some(10.0), Some(10.0), true, true)
-            .effective_slots,
-        MAX_HEAVY_JOBS_PER_NODE
-    );
 }
 
 #[test]
@@ -222,12 +166,9 @@ fn implicit_local_needs_a_cpu_reading_when_a_cpu_guard_is_set() {
             "slot_refill":{"enabled":false,"min_active_streams":1,"host_guards":guards}
         }})).unwrap();
         crate::toggles::ToggleStore::new(&root).apply_patch(&patch, 1).unwrap();
-        let runner = std::sync::Arc::new(crate::runner::StubAgentRunner::new());
-        let sessions = SessionService::new(crate::threads::ThreadStore::open(&root).unwrap(), runner);
-        let telemetry = ResourceTelemetry::with_host_sample_for_test(20.0, cpu);
-        WorkloadBalancer::new(root)
-            .allows_implicit_local("codex", &sessions, Some(&telemetry), None)
-            .unwrap_or_else(|_| panic!("the balance policy is readable"))
+        let balancer = WorkloadBalancer::new(root);
+        let capacity = Capacity { ram_pct: Some(20.0), cpu_pct: cpu, active_heavy_jobs: Some(0), capabilities: vec![] };
+        balancer.local_allowed("codex", &balancer.policy().unwrap(), &capacity, None)
     };
     let guard = json!([{"host":"local","max_cpu_pct":90}]);
     assert!(allowed(json!([]), None));

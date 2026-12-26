@@ -271,6 +271,11 @@ pub trait AgentRunner: Send + Sync {
         None
     }
 
+    /// Runners without mode information conservatively count every live slot.
+    fn active_write_count(&self) -> Option<usize> {
+        self.active_delegate_count()
+    }
+
     /// Gap between launches that share a provider route, in milliseconds. `0` is off.
     fn prefix_stagger_ms(&self) -> u64 {
         0

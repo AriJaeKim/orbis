@@ -144,7 +144,7 @@ fn slot_refill_auto_uses_worker_model_and_respects_off_and_quota() {
             "auto_delegation":{"enabled":enabled, "mode":if enabled {"smart"} else {"off"}}
         })).unwrap();
         ToggleStore::new(&dir).apply_patch(&patch, 456).unwrap();
-        let status = json!({"meters":{"claude":{"ok":true,"stale":false,
+        let status = json!({"provider_pacing_modes":{"claude":"normal"},"meters":{"claude":{"ok":true,"stale":false,
             "as_of":chrono::Utc::now().to_rfc3339(), "five_hour":{"pct":pct},"seven_day":{"pct":15.0}}}});
         tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
     };
@@ -644,7 +644,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
     use crate::threads::ThreadStore;
     use std::sync::Arc;
 
-    let healthy = json!({
+    let healthy = json!({"provider_pacing_modes":{"codex":"normal"},
         "meters": {
             "codex": {
                 "ok": true,

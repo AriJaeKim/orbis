@@ -259,7 +259,8 @@ fn pacing_projects_known_fields_and_keeps_missing_as_null() {
     assert_eq!(p["weekly_pct"], 45.1);
     assert!(p["session_left_m"].is_null());
     assert!(p.get("pid").is_none() && p.get("token").is_none());
-    assert_eq!(p.as_object().unwrap().len(), PACING_FIELDS.len() + 1);
+    assert!(p["burn_plan"].is_object());
+    assert_eq!(p.as_object().unwrap().len(), PACING_FIELDS.len() + 2);
     let claude = &p["pre_reset_burn"]["providers"]["claude"];
     assert_eq!(
         claude["pre_reset_burn_window_mins"],
