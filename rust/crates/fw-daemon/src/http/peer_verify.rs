@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! Signature check for peer traffic: peer sessions, non-loopback or forwarded/Tailscale
+//! Signature check for peer traffic: peer scopes and sessions, non-loopback or forwarded/Tailscale
 //! `Authorization: Bearer` requests, and any request that carries `x-orbis-peer-*` headers.
-//! Direct loopback API bearer clients and browser cookie sessions are not peer traffic.
+//! Local operator routes and browser cookie sessions remain outside peer scopes.
 
 use super::*;
 use crate::peer_identity::{
@@ -145,7 +145,14 @@ pub(super) fn guard(
     let bearer_peer = remote_or_forwarded
         && has_bearer_auth(head)
         && !is_scoped_browser_bearer(res, head, token);
-    if matches!(envelope, Ok(None)) && auth::peer_id(head).is_none() && !bearer_peer {
+    // A peer operation requires a signature even over loopback, independently
+    // of the credential preflight accepted. Owner and local-transfer routes do not.
+    let peer_scope = res == Some(Resource::Peers) && peers::peer_scope(head);
+    if matches!(envelope, Ok(None))
+        && auth::peer_id(head).is_none()
+        && !bearer_peer
+        && !peer_scope
+    {
         return Ok(None);
     }
     let root = store.state_dir();
@@ -268,6 +275,10 @@ pub(super) fn check_sender(
     head: &Head<'_>,
 ) -> Result<(), Response> {
     let Some(peer) = verified else {
+        // A linked peer must never be authorized by its session alone in Require.
+        if verify_mode(toggles) == PeerVerifyMode::Require {
+            return Err(error(403, "peer_signature_missing"));
+        }
         return Ok(());
     };
     if peer.sender_peer_id.eq_ignore_ascii_case(expected_peer) {

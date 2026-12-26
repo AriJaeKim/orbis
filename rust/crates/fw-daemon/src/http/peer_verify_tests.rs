@@ -125,6 +125,46 @@ fn peer_observe_serves_unsigned_requests_and_records_the_failure() {
 }
 
 #[test]
+fn peer_require_checks_loopback_peer_scopes_independently_of_bearer_preflight() {
+    let mesh = PeerMesh::new();
+    let guard = |raw: &[u8]| {
+        let head = parse_head(raw).unwrap();
+        peer_verify::guard(
+            mesh.server.toggles.as_ref(), Some(Resource::Peers), &head, raw, false, Some(&bearer()),
+        )
+    };
+    let unsigned = get(PEER_SYNC, &mesh.owner);
+    let head = parse_head(&unsigned).unwrap();
+    let linked = |verified| peer_verify::check_sender(
+        mesh.server.toggles.as_ref(), verified, SENDER_ID, &head,
+    );
+    assert!(matches!(guard(&unsigned), Ok(None)), "observe");
+    assert!(linked(None).is_ok());
+    mesh.set_mode("require");
+    assert_eq!(linked(None).unwrap_err().status, 403);
+    for raw in [&unsigned, &post("/v1/peers?scope=delegate", &mesh.owner, b"{}")] {
+        let rejection = guard(raw).unwrap_err();
+        let body: Value = serde_json::from_slice(&rejection.body).unwrap();
+        assert_eq!(rejection.status, 403);
+        assert_eq!(body["error"]["code"], "peer_signature_missing");
+    }
+    // The socket still requires a peer session as well as the signature.
+    assert_eq!(mesh.send(&unsigned), (403, "peer_session_required".into()));
+    assert_eq!(mesh.send(&mesh.signed("GET", b"")).0, 200);
+    assert_eq!(mesh.send(&get("/v1/peers", &mesh.owner)).0, 200);
+    assert!(matches!(guard(&post("/v1/peers?scope=t3_resume", &mesh.owner, b"{}")), Ok(None)));
+
+    let env = mesh.envelope("GET", PEER_SYNC, b"", RECEIVER_ID, epoch_secs());
+    let mut signed = mesh.owner.clone();
+    for (name, value) in crate::peer_identity::headers::encode(&env) {
+        signed.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let verified = guard(&get(PEER_SYNC, &signed)).unwrap().unwrap();
+    assert_eq!(verified.sender_peer_id, SENDER_ID);
+    assert!(linked(Some(&verified)).is_ok());
+}
+
+#[test]
 fn peer_require_names_why_each_request_was_refused() {
     let mesh = PeerMesh::new();
     mesh.set_mode("require");
