@@ -2,11 +2,12 @@
 
 use crate::pacing::{
     evaluate_pacing, format_one_decimal_trimmed, format_span, json_finite, round_ties_even,
-    PacingMeterInput, RESERVE_CEILING, SPEND_FLOOR_PP, SPEND_SHARE, WINDOWS,
+    PacingMeterInput, RESERVE_CEILING, SPEND_FLOOR_PP, SPEND_SHARE,
 };
 use crate::sources::{read_json_object, resolve_skill_root, SourceState};
 use crate::tools::team_gate::{burn_providers, load_config};
 use crate::tools::{read_only_annotations, BadArguments, ToolOutput};
+use fw_core::pacing::quota::has_valid_plan_windows;
 use jiff::Timestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -60,23 +61,6 @@ pub fn descriptor() -> Value {
     })
 }
 
-fn plan_windows(
-    provider: &str,
-    plan: &str,
-    five_hour: Option<bool>,
-) -> Option<&'static [(&'static str, f64)]> {
-    const WEEKLY_ONLY: &[(&str, f64)] = &[("weekly", fw_core::maximize_usage::WEEKLY_WINDOW_MINUTES)];
-    match (provider, plan) {
-        ("openai", "pro" | "prolite") if five_hour == Some(false) => Some(WEEKLY_ONLY),
-        ("openai", _) if five_hour == Some(false) => None,
-        ("openai", "prolite") if five_hour.is_none() => Some(WEEKLY_ONLY),
-        ("anthropic", "pro" | "team-premium")
-        | ("openai", "plus" | "pro")
-        | ("gemini" | "antigravity_claude", "antigravity") => Some(&WINDOWS),
-        _ => None,
-    }
-}
-
 fn format_age(seconds: f64) -> String {
     let secs = seconds.max(0.0).floor() as u64;
     if secs < 90 {
@@ -89,52 +73,6 @@ fn format_age(seconds: f64) -> String {
             format!("{}h{:02}m", mins / 60, mins % 60)
         }
     }
-}
-
-fn has_valid_plan_windows(candidate: &Map<String, Value>, required_provider: &str) -> bool {
-    if candidate.get("provider").and_then(Value::as_str) != Some(required_provider) {
-        return false;
-    }
-    let Some(plan) = candidate.get("plan").and_then(Value::as_str) else {
-        return false;
-    };
-    let five_hour = candidate.get("five_hour_applicable").and_then(Value::as_bool);
-    let Some(expected) = plan_windows(required_provider, plan, five_hour) else {
-        return false;
-    };
-    let Some(meters) = candidate.get("meters").and_then(Value::as_array) else {
-        return false;
-    };
-    if meters.len() != expected.len() {
-        return false;
-    }
-    let mut remaining: Vec<(&str, f64)> = expected.to_vec();
-    for m in meters {
-        let Some(obj) = m.as_object() else {
-            return false;
-        };
-        if obj.get("provider").and_then(Value::as_str) != Some(required_provider) {
-            return false;
-        }
-        if obj.get("window_is_fixed").and_then(Value::as_bool) != Some(true) {
-            return false;
-        }
-        let Some(win) = obj.get("window").and_then(Value::as_str) else {
-            return false;
-        };
-        let Some(mins) = json_finite(obj.get("window_minutes")) else {
-            return false;
-        };
-        if let Some(pos) = remaining
-            .iter()
-            .position(|(w, d)| *w == win && (*d - mins).abs() < 1e-9)
-        {
-            remaining.remove(pos);
-        } else {
-            return false;
-        }
-    }
-    remaining.is_empty()
 }
 
 struct PaceReading {

@@ -1,0 +1,101 @@
+use super::*;
+
+const NOW: f64 = 1_800_000_000.0;
+
+fn balance_meter(window: &str, minutes: u32) -> Value {
+    json!({
+        "provider": "openai", "account": "local", "meter": "codex", "window": window,
+        "usage_percent": 23, "usage_upper_pct": 24, "task_cost_upper_pct": 1,
+        "usage_state": "known", "freshness": "fresh", "observed_at": NOW,
+        "reset_at": NOW + 3600.0, "window_minutes": minutes, "window_is_fixed": true
+    })
+}
+
+fn balance_row(candidate: &Value) -> Value {
+    evaluate_candidate_row("openai", candidate.as_object(), NOW, 1800., false, false).0
+}
+
+#[test]
+fn complete_scope_requires_the_plans_actual_windows() {
+    let weekly = balance_meter("weekly", 10080);
+    let short = balance_meter("five_hour", 300);
+    let mut candidate = json!({
+        "provider": "openai", "plan": "plus", "scope_complete": true,
+        "meters": [weekly, short]
+    });
+    assert_eq!(balance_row(&candidate)["known"], true);
+    for meters in [
+        json!([weekly]),
+        json!([short]),
+        json!([weekly, short, short]),
+        json!([weekly, balance_meter("five_hour", 301)]),
+        json!([weekly, balance_meter("other", 300)]),
+        json!([weekly, weekly]),
+    ] {
+        candidate["meters"] = meters;
+        let row = balance_row(&candidate);
+        assert_eq!(row["known"], false, "{candidate}");
+        assert_eq!(row["reason"], "incomplete_data");
+        assert!(row["used_pct"].is_null());
+    }
+    candidate["meters"] = json!([weekly, short]);
+    for plan in [Value::Null, json!("unknown"), json!("prolite")] {
+        candidate["plan"] = plan;
+        assert_eq!(balance_row(&candidate)["state"], "unknown");
+    }
+}
+
+#[test]
+fn weekly_only_balance_requires_consistent_plan_evidence() {
+    let mut candidate = json!({
+        "provider": "openai", "plan": "pro", "scope_complete": true,
+        "meters": [balance_meter("weekly", 10080)]
+    });
+    assert_eq!(balance_row(&candidate)["known"], false);
+    candidate["five_hour_applicable"] = json!(false);
+    let row = balance_row(&candidate);
+    assert_eq!(row["known"], true);
+    assert_eq!(row["five_hour_applicable"], false);
+    assert!(row["line"]
+        .as_str()
+        .unwrap()
+        .contains("five_hour=not_applicable"));
+    candidate["plan"] = json!("plus");
+    assert_eq!(balance_row(&candidate)["known"], false);
+    candidate["plan"] = json!("prolite");
+    assert_eq!(balance_row(&candidate)["known"], true);
+    candidate["meters"]
+        .as_array_mut()
+        .unwrap()
+        .push(balance_meter("five_hour", 300));
+    assert_eq!(balance_row(&candidate)["known"], false);
+}
+
+#[test]
+fn live_weekly_only_needs_a_fresh_uncontradicted_boolean() {
+    let mut doc = json!({"updated_at": NOW, "meters": {"codex": {
+        "ok": true, "stale": false, "as_of": NOW, "checked_at": NOW,
+        "primary": {"window_min": 10080, "pct": 37, "resets_at_epoch": NOW + 86400.0}
+    }}});
+    let read = |doc: &Value| {
+        let candidates = live_candidates(doc.as_object().unwrap(), NOW);
+        let candidate = candidates.first().and_then(Value::as_object);
+        evaluate_candidate_row("openai", candidate, NOW, 1800., false, true).0
+    };
+    assert_eq!(read(&doc)["known"], false);
+    for flag in [json!(true), json!("false"), Value::Null] {
+        doc["meters"]["codex"]["five_hour_applicable"] = flag;
+        assert_eq!(read(&doc)["known"], false);
+    }
+    doc["meters"]["codex"]["five_hour_applicable"] = json!(false);
+    let row = read(&doc);
+    assert_eq!(row["used_pct"], 37.0);
+    assert_eq!(row["five_hour_applicable"], false);
+    assert!(crate::compact::pace_text(&json!({"ok": true, "providers": [row]})).contains("5h=n/a"));
+    doc["meters"]["codex"]["stale"] = json!(true);
+    assert_eq!(read(&doc)["known"], false);
+    doc["meters"]["codex"]["stale"] = json!(false);
+    doc["meters"]["codex"]["secondary"] =
+        json!({"window_min": 300, "pct": 1, "resets_at_epoch": NOW + 600.0});
+    assert_eq!(read(&doc)["known"], false);
+}
