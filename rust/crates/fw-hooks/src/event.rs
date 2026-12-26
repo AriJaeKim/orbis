@@ -176,6 +176,22 @@ impl<'a> ToolName<'a> {
         })
     }
 
+    /// Native calls retain their exact eager name. Only a flattened
+    /// mcp__server__tool can spend two extra characters on separators.
+    pub fn within_limit(self, limit: usize) -> bool {
+        let name = self.eager.unwrap_or(self.name);
+        let len = name.chars().count();
+        if len <= limit {
+            return len != 0;
+        }
+        self.eager.is_none()
+            && len - limit <= 2
+            && mcp_tool_id(name)
+                .and_then(|id| id.strip_prefix('_'))
+                // Require a nonempty server and tool on either side of "__".
+                .is_some_and(|pair| pair.as_bytes().windows(4).any(|w| &w[1..3] == b"__"))
+    }
+
     pub fn matches(self, rule: &str) -> bool {
         match self.eager {
             Some(eager) => rule.eq_ignore_ascii_case(self.name) || rule.eq_ignore_ascii_case(eager),
@@ -447,6 +463,65 @@ mod tests {
         assert_eq!(hook.kind_for(tool), Some("delegate"));
         event[NATIVE_EAGER_NAME] = json!("mcp_a_b__c");
         assert!(normalize(event).is_none());
+    }
+
+    #[test]
+    fn mcp_guard_limit_counts_the_eager_spelling_for_all_call_forms() {
+        use crate::guards::{config, envelope, evaluate, Failure, PATHS};
+
+        let server = "s".repeat(48);
+        let prefix = format!("mcp_{server}_");
+        let eager = |len: usize| format!("{prefix}{}", "t".repeat(len - prefix.len()));
+        let tools: Vec<_> = (98..=100).map(eager).collect();
+        let cfg = config(
+            &json!({"enabled":true,"modules":{"guard_paths":{
+                "enabled":true,"on_error":"allow","rules":[{"id":"protected",
+                    "tools":tools,"prefixes":["/private"]}]
+            }}}),
+            PATHS,
+        )
+        .unwrap();
+        let args = json!({"file_path":"/private/notes"});
+        for len in 98..=101 {
+            let name = eager(len);
+            let tool = &name[prefix.len()..];
+            let lazy = format!("mcp__{server}__{tool}");
+            let expected = if len <= 100 {
+                Ok(envelope(PATHS, "deny", "protected", ""))
+            } else {
+                Err(Failure::Invalid)
+            };
+            for event in [
+                json!({"hookEventName":"PreToolUse","toolCall":{"name":name,"args":args}}),
+                json!({"hookEventName":"PreToolUse","toolCall":{"name":"call_mcp_tool",
+                    "args":{"ServerName":server,"ToolName":tool,"Arguments":args}}}),
+                json!({"hook_event_name":"PreToolUse","tool_name":lazy,"tool_input":args}),
+            ] {
+                let normalized = normalize(event).unwrap();
+                assert_eq!(
+                    evaluate(PATHS, &cfg, &normalized),
+                    expected,
+                    "length {len}: {normalized}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guard_limit_does_not_grant_separator_space_to_other_names() {
+        for name in [
+            "x".repeat(101),
+            format!("mcp__{}", "a".repeat(96)),
+            format!("mcp__{}__", "a".repeat(94)),
+            format!("mcp____{}", "a".repeat(94)),
+        ] {
+            assert!(!ToolName::flat(&name).within_limit(100), "{name}");
+        }
+        // Even an eager spelling resembling a lazy one has a known native boundary.
+        let native = normalize(json!({"hookEventName":"PreToolUse","toolCall":{
+            "name":"call_mcp_tool","args":{"ServerName":"_a__b","ToolName":"t".repeat(91),"Arguments":{}}
+        }})).unwrap();
+        assert!(!ToolName::from_event(&native).unwrap().within_limit(100));
     }
 
     #[test]

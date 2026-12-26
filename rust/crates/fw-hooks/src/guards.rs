@@ -14,6 +14,7 @@ use std::path::PathBuf;
 pub const COMMANDS: &str = "guard_commands";
 pub const PATHS: &str = "guard_paths";
 pub const BRANCHES: &str = "guard_protected_branches";
+const MAX_NAME_CHARS: usize = 100;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_INPUT: usize = 1024 * 1024;
@@ -89,7 +90,7 @@ fn names(value: &Value, branches: bool) -> Checked<()> {
         let mut chars = name.bytes();
         let first = chars.next().ok_or(Invalid)?;
         require(
-            name.len() <= 100
+            name.len() <= MAX_NAME_CHARS
                 && seen.insert(name)
                 && (first.is_ascii_alphabetic() || branches && first.is_ascii_digit())
                 && chars.all(|c| {
@@ -537,7 +538,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     require(event["transcript_path"].is_null() || short(&event["transcript_path"], 4096))?;
     let tool = ToolName::from_event(event).ok_or(Invalid)?;
     let input = &event["tool_input"];
-    require(!tool.name.is_empty() && tool.name.chars().count() <= 100 && input.is_object())?;
+    require(tool.within_limit(MAX_NAME_CHARS) && input.is_object())?;
     if module == prompt_cache_guard::MODULE_NAME {
         return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
     }
