@@ -50,7 +50,9 @@
       // Orbit reuses the visible transcript. The daemon needs its native ID to apply clear boundaries.
       if (fromOrbit && !promptThreadId && !project?.mainThreadId && ownsView()) {
         const id = String(replyThreadId || "").replace(/^orbis:/, "");
-        if (id !== "subs-console" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) promptThreadId = id;
+        if (!/^(?:adhoc_|t3del_|subs-console$)/.test(id) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) {
+          promptThreadId = id;
+        }
       }
       const savingEffort = window.fwThreadMainModel?.pendingEffort?.(promptThreadId);
       if (savingEffort) await savingEffort;

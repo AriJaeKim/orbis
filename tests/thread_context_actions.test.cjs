@@ -112,6 +112,38 @@ test("Orbit omits history without an active native thread, including explicit hi
   assert.equal(switched.history, undefined);
 });
 
+test("Orbit drops the previous transcript while an ad-hoc or delegate view is loading", async () => {
+  const start = dashboard.indexOf("async function loadThread(");
+  const end = dashboard.indexOf("// Only local turns own a trace", start);
+  assert.ok(start >= 0 && end > start);
+  for (const [id, path] of [["adhoc_pending", "/v1/adhoc/"], ["t3del_pending", "/v1/delegates/"]]) {
+    const ui = await setup("chat_1", () => ({ ok: true, reply: "done" }));
+    const { window } = ui;
+    window.dispatchEvent = event => window[event.type]?.();
+    const noop = () => {};
+    const requested = Promise.withResolvers(), response = Promise.withResolvers();
+    const ctx = vm.createContext({
+      window, CustomEvent, AbortController, activeThreadId: "chat_1", MAIN_CONSOLE_ID: "main-console",
+      isDockedOrch: false, streamEl: {}, allThreads: [], setDrawerOpen: noop, renderThreadList: noop,
+      findSubagentById: () => ({ execution_role: "worker" }), renderSubagentThreadFallback: () => true,
+      loadV1Routes: async () => ({ getDelegatesId: "/v1/delegates/{id}" }),
+      fetch(url) { requested.resolve(url); return response.promise; },
+    });
+    vm.runInContext(require("./chat_thread_selection.cjs")(dashboard) + dashboard.slice(start, end), ctx);
+    const loading = ctx.loadThread(id);
+    assert.equal(await Promise.race([requested.promise, loading]), path + id);
+    assert.equal(window.__fwActiveChatThreadId, id);
+    const body = await sendFromOrbit(ui);
+    assert.equal(body.thread_id, undefined, id);
+    assert.equal(body.history, undefined, id);
+    assert.equal(ui.group.hidden, true, id);
+    assert.ok(ui.clear.disabled && ui.restore.disabled, id);
+    ctx.clearThreadLoad();
+    response.resolve({ ok: false, json: async () => null });
+    await loading;
+  }
+});
+
 test("Clear & Restore sends once, locks both controls and verifies the handoff receipt", async () => {
   let finish;
   const ui = await setup("chat_1", () => new Promise(resolve => { finish = resolve; }));

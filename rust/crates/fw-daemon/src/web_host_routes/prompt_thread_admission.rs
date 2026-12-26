@@ -397,15 +397,11 @@ pub(super) fn admit_thread<'a>(
                         req.project = thread_project_id.clone();
                         normalize_request_project(&mut req.project);
                     }
-                    let (history, active) = if !thread.archived {
-                        thread
-                            .verified_history()
-                            .map_err(|_| error(409, "invalid_handoff"))?
-                    } else {
-                        (&[][..], false)
-                    };
-                    if !thread.archived
-                        && !thread.clear_events.is_empty()
+                    // An archived transcript can still supply browser history to Orbit.
+                    let (history, active) = thread
+                        .verified_history()
+                        .map_err(|_| error(409, "invalid_handoff"))?;
+                    if !thread.clear_events.is_empty()
                         && let Some(client_history) = req.history.as_mut()
                     {
                         // A clean reset has no handoff to match. Rebuild solely

@@ -1,4 +1,47 @@
 #[test]
+fn context_actions_archived_orbit_prompts_respect_both_clear_boundaries() {
+    for handoff in [None, Some("Latest answer")] {
+        let (root, store) = saved_chat("codex", "gpt-6.3-astra");
+        append_thread_prompt_message(&store, "chat", "user", "Original notes", fixed_now())
+            .unwrap();
+        append_thread_prompt_message(&store, "chat", "assistant", "Latest answer", fixed_now())
+            .unwrap();
+        let plan = store
+            .get_thread("chat")
+            .unwrap()
+            .manual_clear(handoff, fixed_now())
+            .unwrap();
+        store.commit_auto_clear(plan).unwrap();
+        store
+            .patch_thread(
+                "chat",
+                crate::threads::ThreadPatch {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let reopened = ThreadStore::open(&root).unwrap();
+        let thread = reopened.get_thread("chat").unwrap();
+        assert!(thread.archived);
+        // Orbit supplies visible rows without recording or logging the prompt.
+        let body = json!({"thread_id":"chat", "provider":"auto", "prompt":"Continue",
+            "history":[{"role":"user","content":"Original notes"},
+                       {"role":"assistant","content":"Latest answer"}]});
+        let history = prompt_history(reopened, body);
+        assert_eq!(history.len(), usize::from(handoff.is_some()));
+        if handoff.is_some() {
+            assert_eq!(
+                history[0].content,
+                thread.verified_history().unwrap().0[0].content
+            );
+            assert!(history[0].verified_handoff && history[0].generated_snapshot);
+        }
+    }
+}
+
+#[test]
 fn context_actions_truncated_browser_snapshot_requires_the_full_verified_boundary() {
     let (store, _) = cleared_chat(false);
     let reply = format!("{} final result", "done ".repeat(270));

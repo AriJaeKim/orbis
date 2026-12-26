@@ -8,9 +8,10 @@ export function mountContextActions(host, actions, parseThreadKey, request) {
   const pending = new Set();
   let selected;
   function current() {
-    const raw = host.__fwActiveChatThreadId;
-    if (!raw || raw === "subs-console") return null;
-    try { return parseThreadKey(raw).key; } catch { return null; }
+    try {
+      const {key, nativeId} = parseThreadKey(host.__fwActiveChatThreadId);
+      return nativeId && /^(?:adhoc_|t3del_|subs-console$)/.test(nativeId) ? null : key;
+    } catch { return null; }
   }
   function sync() {
     const key = current();
