@@ -110,6 +110,8 @@ export interface DelegateSetting {
 export const DELEGATE_STREAM_OPTIONS: readonly DelegateStreams[] = ["auto", 2, 4, 6, 8, "unlimited"] as const;
 
 export interface PromptRequest {
+  /** Reconcile this confirmed request only. Never upload, create a thread, or post a prompt. */
+  refreshReceipt?: string;
   /** Pin follow-ups to the thread that received the original turn. */
   targetThreadId?: string;
   files?: readonly File[];

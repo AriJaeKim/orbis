@@ -337,7 +337,10 @@ it("honors a thread pin and keeps a confirmed launch when repairing its receipt 
   const thread = { id: "parent", title: "Main", provider: "codex", model: "auto",
     created_at: "", updated_at: "", messages: [] };
   const webPrompt = vi.fn().mockResolvedValue({ ok: true, replayed: true, run_id: "worker", reply: "Run worker" });
-  const appendMessage = vi.fn().mockResolvedValue({ thread });
+  const appendMessage = vi.fn<DaemonClientDeps["appendMessage"]>(async (_id, payload) => {
+    const message = { ...payload, id: payload.id!, created_at: "" };
+    return { message, thread: { ...thread, messages: [message] } };
+  });
   const deps: DaemonClientDeps = {
     listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
     appendMessage, getDelegate: vi.fn(), cancelDelegate: vi.fn(), webPrompt, createDelegate: vi.fn(),
@@ -365,6 +368,14 @@ it("honors a thread pin and keeps a confirmed launch when repairing its receipt 
     id: first.client_request_id, role: "assistant", content: "Run worker",
   }, thread);
   expect(deps.createDelegate).not.toHaveBeenCalled();
+  // An identical retry repairs the original message without launching another run.
+  const repaired = await send();
+  expect(repaired.refreshNeeded).toBeUndefined();
+  expect(repaired.receipt).toEqual(result.receipt);
+  expect(webPrompt).toHaveBeenCalledOnce();
+  expect(appendMessage).toHaveBeenLastCalledWith(thread.id, {
+    id: first.client_request_id, role: "assistant", content: "Run worker",
+  }, thread);
   await send();
   expect(webPrompt.mock.calls[1][0].client_request_id).not.toBe(first.client_request_id);
   await sendPromptToDaemonThread({ thread, request: { ...request, clarify: true,
@@ -550,6 +561,13 @@ it("records pinned image-only turns without effort, preserving receipts across u
       attachments: [{ upload_id: "att-a.png" }], client_request_id: expect.any(String),
     });
     for (const [body] of webPrompt.mock.calls) expect(body).toEqual(first);
+    const uploadsBeforeRefresh = upload.mock.calls.length;
+    const recovered = await sendPromptToDaemonThread({
+      thread, request: { ...request, refreshReceipt: first.client_request_id },
+    }, deps);
+    expect(recovered.thread).toBe(saved);
+    expect(upload).toHaveBeenCalledTimes(uploadsBeforeRefresh);
+    expect(webPrompt).toHaveBeenCalledTimes(3);
     // A new, intentional submission of the same file should use today's route and a fresh key.
     expect((await retry()).thread).toBe(saved);
     expect(webPrompt.mock.calls[3][0].client_request_id).not.toBe(first.client_request_id);

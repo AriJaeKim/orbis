@@ -193,7 +193,15 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
 
   function submit(controls: Pick<PromptRequest, "clarify" | "delegate" | "model" | "effort">, mode?: SendMode) {
     const { text, files, id } = current;
-    if (!handler || !writable.current || !canSend(text, false, false, files.length)) return;
+    if (!handler || !writable.current) return;
+    if (typeof mode === "object") {
+      if (id && (!current.running || current.running.recorded)) {
+        void handler({ ...controls, text: "", targetThreadId: id, refreshReceipt: mode.refreshReceipt })
+          .catch(() => { current.error = "Could not refresh history."; refresh(); });
+      }
+      return;
+    }
+    if (!canSend(text, false, false, files.length)) return;
     const replacing = current.waiting[0]?.restored;
     if (!replacing && current.waiting.length >= MAX_WAITING) {
       current.error = "Follow-up queue full. Draft kept.";

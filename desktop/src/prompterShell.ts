@@ -1,6 +1,6 @@
 import { providerDefaults, resolveThreadRoute } from "./threadRoute";
 import { ATTACHMENT_ONLY_PROMPT, uploadComposerFiles } from "./composerUploads";
-import { historyRefreshNeeded, sendRecordedTurn, type RecordedTurnReceipt } from "./components/orchestrator-page/recordedTurn";
+import { refreshRecordedTurn, sendRecordedTurn, type RecordedTurnReceipt } from "./components/orchestrator-page/recordedTurn";
 import { isTokenLimitFinishReason } from "./prompterStream";
 export * from "./prompterStream";
 /** Shell-side model and daemon orchestration helpers for the Prompter (OrchestratorPage) and Threads workspace. */
@@ -411,6 +411,13 @@ export async function sendPromptToDaemonThread(
   const requireCurrent = () => {
     if (options.isCurrent && !options.isCurrent()) throw new Error("Prompt not sent. Check the thread and connection.");
   };
+  if (options.request.refreshReceipt !== undefined) {
+    requireCurrent();
+    if (!options.thread) throw new Error("Select the original thread to refresh.");
+    const result = await refreshRecordedTurn(options.thread, options.request.refreshReceipt, { ...deps, requireCurrent });
+    if (!result.refreshNeeded) options.onThreadUpdated?.(result.thread, "updated");
+    return { accepted: true, ...result };
+  }
   const provider = options.thread?.provider || options.provider || DEFAULT_THREAD_PROVIDER;
   const model = options.thread?.model || options.model || DEFAULT_THREAD_MODEL;
   const files = options.request.files;
@@ -435,16 +442,9 @@ export async function sendPromptToDaemonThread(
   // The harness has no Clarify, delegation or parent request ID for steering.
   const { onRequestId } = request;
   if (automatic || effort || saved || attachments.length || request.clarify || request.delegate.mode !== "off" || onRequestId) {
-    const pinnedProvider = automatic ? undefined : thread.provider;
-    const webPrompt: typeof sendDaemonWebPrompt = (body) => {
-      // Recorded admission hashes the draft asynchronously before calling the transport.
-      requireCurrent();
-      return (deps.webPrompt ?? sendDaemonWebPrompt)(pinnedProvider ? { ...body, provider: pinnedProvider } : body);
-    };
-    const result = await sendRecordedTurn(thread, request, { ...deps, webPrompt, requireCurrent }, attachments, selected, effort);
-    // Send an empty delta on a missing page. The cached thread is not a fresh append.
-    const update = result.refreshNeeded ? { ...thread, messages: [], [historyRefreshNeeded]: true } : result.thread;
-    options.onThreadUpdated?.(update, "updated");
+    const result = await sendRecordedTurn(thread, request, { ...deps, requireCurrent,
+      pinnedProvider: automatic ? undefined : thread.provider }, attachments, selected, effort);
+    if (!result.refreshNeeded) options.onThreadUpdated?.(result.thread, "updated");
     return { accepted: true, ...result };
   }
 

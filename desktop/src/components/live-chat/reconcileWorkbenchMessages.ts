@@ -46,9 +46,20 @@ function findEcho(
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-// A controller has at most one active submission. Its durable echo can roll
-// off the page before the host acknowledges it.
-export type EarlyEcho = { requestId: string; replyText?: string };
+// A saved prompt can arrive before its reply. More than one accepted turn
+// may still be waiting for history when the next submission starts.
+export type EarlyEcho = ReadonlyMap<string, string | undefined>;
+
+function pinnedPair(user: ChatMessage, answer: ChatMessage | undefined, prompt: ChatMessage | undefined,
+  reply: ChatMessage | undefined, links: ReadonlyMap<string, string>) {
+  if (!prompt || prompt.clientRequestId || links.get(user.id) !== prompt.id ||
+      !answer || !reply || links.get(answer.id) !== reply.id || !reply.text || reply.interrupted ||
+      user.submissionEndedAtMs === undefined || (user.images?.length && !prompt.images?.length)) return false;
+  // The daemon normally omits request IDs. Only retire a unique match that
+  // findEcho already pinned inside this send's closed time window.
+  const stamp = Date.parse(prompt.createdAt);
+  return Date.parse(user.createdAt) <= stamp && stamp <= user.submissionEndedAtMs;
+}
 
 /** Keep persisted order and corrections, with local IDs for retry and stream actions. */
 export function reconcileWorkbenchMessages(
@@ -58,8 +69,8 @@ export function reconcileWorkbenchMessages(
   const byId = new Map(recorded.map(message => [message.id, message]));
   const rows = [...byId.values()];
   const retired = new Set<string>();
-  let earlyEcho: EarlyEcho | undefined;
-  if (!local.length) return { messages: rows, links, retired, earlyEcho };
+  let echoes: Map<string, string | undefined> | undefined;
+  if (!local.length) return { messages: rows, links, retired, earlyEcho: undefined };
   const positions = new Map<string, number>();
   const requests = new Map<string, ChatMessage>();
   const prompts = new Map<string, ChatMessage[]>();
@@ -96,22 +107,27 @@ export function reconcileWorkbenchMessages(
       // Pin strong identities immediately, even if the next page omits metadata.
       if (match && (match.clientRequestId || (match.images?.length && message.images?.length))) pending = false;
       reply = match && !overlays.has(match.id) ? replies.get(match.id) : undefined;
-      // Only a request ID proves ownership. Wait until both copies of the
-      // reply have settled, and never discard local output missing from history.
       const requestId = message.clientRequestId;
-      const prior = previousEcho?.requestId === requestId ? previousEcho : undefined;
-      if (requestId && !reply?.streaming && (prior || match?.clientRequestId === requestId)) {
+      if (requestId) {
         const next = local[index + 1];
         const answer = next?.role === "assistant" ? next : undefined;
-        const replyText = reply?.text ?? prior?.replyText;
-        if (message.delivery === "pending" || answer?.streaming) {
-          earlyEcho = prior && prior.replyText === replyText ? prior : { requestId, replyText };
-        } else if (message.delivery === "accepted" && (!answer || (!answer.interrupted && answer.text === replyText))) {
+        const prior = previousEcho?.has(requestId);
+        const identified = prior || match?.clientRequestId === requestId;
+        const replyText = reply?.streaming ? undefined : reply?.text ?? previousEcho?.get(requestId);
+        const settled = message.delivery === "accepted" && !reply?.streaming &&
+          (!answer || (!answer.streaming && !answer.interrupted && answer.text === replyText));
+        if (settled && (identified || pinnedPair(message, answer, match, reply, links))) {
           retired.add(message.id);
           if (answer) retired.add(answer.id);
           reply = undefined;
+          if (prior) (echoes ??= new Map(previousEcho)).delete(requestId);
           continue;
         }
+        if (identified && (message.delivery === "pending" || message.delivery === "accepted")) {
+          if (!prior || previousEcho?.get(requestId) !== replyText) {
+            (echoes ??= new Map(previousEcho)).set(requestId, replyText);
+          }
+        } else if (prior) (echoes ??= new Map(previousEcho)).delete(requestId);
       }
     } else if (message.role === "assistant") {
       if (!linkedId && reply && (!message.text || reply.text === message.text ||
@@ -143,5 +159,7 @@ export function reconcileWorkbenchMessages(
     newLinks ??= new Map(links);
     newLinks.delete(id);
   }
-  return { messages: [...rows.flatMap(row => overlays.get(row.id) ?? row), ...tail], links: newLinks ?? links, retired, earlyEcho };
+  const earlyEcho = echoes ?? previousEcho;
+  return { messages: [...rows.flatMap(row => overlays.get(row.id) ?? row), ...tail],
+    links: newLinks ?? links, retired, earlyEcho: earlyEcho?.size ? earlyEcho : undefined };
 }

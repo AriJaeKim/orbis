@@ -422,6 +422,50 @@ it("releases only the matched pair's links and retains incomplete, uncertain and
   expect(reconcileWorkbenchMessages([weak, reply], local, links).retired.size).toBe(0);
 });
 
+it("remembers several identified prompts across acceptance and delayed replies without metadata", () => {
+  const createdAt = "2026-12-19T00:00:00Z";
+  const users: ChatMessage[] = ["first", "second"].map(id => ({
+    id, clientRequestId: id, role: "user", text: id, delivery: "accepted", createdAt,
+  }));
+  const replies: ChatMessage[] = users.map(user => ({
+    id: user.id + "-a", role: "assistant", text: "answer " + user.text, createdAt,
+  }));
+  const local = users.flatMap((user, index) => [user, replies[index]]);
+  const echoes = users.map(user => ({ ...user, id: "saved-" + user.id, delivery: undefined }));
+  const first = reconcileWorkbenchMessages(echoes, local, new Map());
+  const withoutIds = echoes.map(row => ({ ...row, clientRequestId: undefined }));
+  const waiting = reconcileWorkbenchMessages(withoutIds, local, first.links, first.earlyEcho);
+  expect(waiting.retired.size).toBe(0);
+  const saved = withoutIds.flatMap((user, i) => [user, { ...replies[i], id: "saved-" + replies[i].id }]);
+  const completed = reconcileWorkbenchMessages(saved, local, waiting.links, waiting.earlyEcho);
+  expect(completed.retired).toEqual(new Set(local.map(message => message.id)));
+  expect(completed.earlyEcho).toBeUndefined();
+  expect(completed.links.size).toBe(0);
+});
+
+it("keeps ambiguous, unbounded and mismatched daemon pairs local", () => {
+  const createdAt = "2026-12-19T00:00:00Z";
+  const user: ChatMessage = { id: "local", role: "user", text: "Repeated", createdAt,
+    clientRequestId: "mine", delivery: "accepted", submissionEndedAtMs: Date.parse(createdAt) + 10 };
+  const answer: ChatMessage = { id: "local-a", role: "assistant", createdAt, text: "Done" };
+  const prompt: ChatMessage = { id: "u", role: "user", text: user.text, createdAt };
+  const reply = { ...answer, id: "a" };
+  const pair = [user, answer];
+  const ambiguous = [prompt, reply, { ...prompt, id: "u2" }, { ...reply, id: "a2" }];
+  const first = reconcileWorkbenchMessages(ambiguous, pair, new Map());
+  expect(first.links.size).toBe(0);
+  expect(first.messages).toHaveLength(6);
+  const pinned = reconcileWorkbenchMessages([prompt, reply], pair, new Map());
+  expect(pinned.retired.size).toBe(0);
+  expect(pinned.links.size).toBe(2);
+  expect(reconcileWorkbenchMessages([prompt, { ...reply, text: "Other" }], pair, pinned.links).retired.size).toBe(0);
+  const late = { ...prompt, createdAt: "2026-12-19T00:01:00Z" };
+  expect(reconcileWorkbenchMessages([late, reply], pair, pinned.links).retired.size).toBe(0);
+  const complete = reconcileWorkbenchMessages([prompt, reply], pair, pinned.links);
+  expect(complete.retired).toEqual(new Set(["local", "local-a"]));
+  expect(complete.links.size).toBe(0);
+});
+
 it("keeps the composer live while a turn runs and labels each explicit send honestly", async () => {
   const turn = deferred<typeof done>();
   vi.spyOn(daemon, "sendDaemonWebPrompt").mockResolvedValue(done).mockReturnValueOnce(turn.promise);

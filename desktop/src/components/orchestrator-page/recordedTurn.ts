@@ -10,15 +10,72 @@ type Route = { model?: string; effort?: string };
 const pendingRoutes = new WeakMap<File, Map<string, Route>>();
 
 export type RecordedTurnReceipt = { clientRequestId: string; reply: Record<string, unknown> };
-// Only a local update can signal a missing page. Never interpret wire data as this flag.
-export const historyRefreshNeeded = Symbol("historyRefreshNeeded");
+type Confirmation = {
+  threadId: string;
+  createdAt: string;
+  receipt: RecordedTurnReceipt;
+  key: string;
+  draftKey: string;
+  routes?: Map<string, Route>;
+  refreshing: boolean;
+};
+
+// Survive composer and App remounts without persisting reply contents or
+// retaining a File, a React callback, or a stale page of history.
+const confirmed = new Map<string, Confirmation>();
+const listeners = new Set<() => void>();
+export function subscribeToReceipts(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function pendingReceipt(threadId?: string | null) {
+  for (const turn of confirmed.values()) {
+    if (turn.threadId === threadId && !turn.refreshing) return turn.receipt.clientRequestId;
+  }
+}
+
+type RecordedDeps = DaemonClientDeps & { requireCurrent?: () => void; pinnedProvider?: string };
+
+/** Read the latest page and repair a missing launch receipt under its original message ID. */
+export async function refreshRecordedTurn(thread: DaemonThreadRecord, id: string, deps: RecordedDeps) {
+  const turn = confirmed.get(id);
+  if (!turn || turn.threadId !== thread.id || turn.createdAt !== thread.created_at) {
+    throw new Error("This confirmation no longer belongs to the selected thread.");
+  }
+  const { receipt, key } = turn;
+  const { reply } = receipt;
+  if (turn.refreshing) return { thread, receipt, refreshNeeded: true };
+  turn.refreshing = true;
+  try {
+    let saved = await deps.getThread(thread.id);
+    if (saved.id !== thread.id || saved.created_at !== turn.createdAt) throw new Error("Thread changed.");
+    if (reply.replayed === true && typeof reply.run_id === "string" && typeof reply.reply === "string"
+        && !saved.messages.some(m => m.role === "assistant" && m.content === reply.reply)) {
+      deps.requireCurrent?.();
+      const appended = await deps.appendMessage(thread.id, { id, role: "assistant", content: reply.reply }, saved);
+      if (appended.message.id !== id || appended.message.content !== reply.reply) throw new Error("Receipt mismatch.");
+      saved = appended.thread;
+    }
+    confirmed.delete(id);
+    pendingTurns.delete(key);
+    turn.routes?.delete(turn.draftKey);
+    try { sessionStorage.removeItem(key); } catch { /* memory only */ }
+    return { thread: saved, receipt };
+  } catch {
+    return { thread, receipt, refreshNeeded: true };
+  } finally {
+    turn.refreshing = false;
+    listeners.forEach(listener => listener());
+  }
+}
 
 function fingerprint(value: unknown) {
   return sha256Hex(new TextEncoder().encode(JSON.stringify(value)));
 }
 
 export async function sendRecordedTurn(thread: DaemonThreadRecord, request: PromptRequest,
-  deps: DaemonClientDeps & { requireCurrent?: () => void },
+  deps: RecordedDeps,
   attachments: { upload_id: string }[], model?: string, effort?: string) {
   const turn = {
     thread_id: thread.id, record_in_thread: true, prompt: request.text,
@@ -54,26 +111,24 @@ export async function sendRecordedTurn(thread: DaemonThreadRecord, request: Prom
   try { sessionStorage.setItem(key, id); } catch { /* memory only */ }
   // Hashing is asynchronous. Never release queued steers for a stale draft.
   deps.requireCurrent?.();
-  request.onRequestId?.(id);
-  const reply = await (deps.webPrompt ?? sendDaemonWebPrompt)({ ...body, client_request_id: id });
+  const existing = confirmed.get(id);
+  if (existing) {
+    if (existing.key !== key || existing.createdAt !== thread.created_at) throw new Error("Check the original thread.");
+    request.onRecorded?.();
+    return refreshRecordedTurn(thread, id, deps);
+  }
+  if (request.onRequestId) {
+    request.onRequestId(id);
+    deps.requireCurrent?.();
+  }
+  const reply = await (deps.webPrompt ?? sendDaemonWebPrompt)({
+    ...body, ...(deps.pinnedProvider ? { provider: deps.pinnedProvider } : {}), client_request_id: id,
+  });
   if (reply.ok !== true && !(reply.replayed === true && reply.phase === "confirmed")) {
     throw Object.assign(new Error("Turn pending. Check the thread before retrying."), { next_action: "verify_outcome" });
   }
-  // Confirmation ends the idempotency window, even if the history read fails.
-  pendingTurns.delete(key);
-  routes?.delete(draftKey);
-  try { sessionStorage.removeItem(key); } catch { /* memory only */ }
-  const receipt = { clientRequestId: id, reply };
+  confirmed.set(id, { threadId: thread.id, createdAt: thread.created_at, key, routes, draftKey,
+    receipt: { clientRequestId: id, reply }, refreshing: false });
   request.onRecorded?.();
-  try {
-    let saved = await deps.getThread(thread.id);
-    // A launch may have succeeded before the daemon could append its receipt.
-    if (reply.replayed === true && typeof reply.run_id === "string" && typeof reply.reply === "string"
-        && !saved.messages.some(m => m.role === "assistant" && m.content === reply.reply)) {
-      saved = (await deps.appendMessage(thread.id, { id, role: "assistant", content: reply.reply }, saved)).thread;
-    }
-    return { thread: saved, receipt };
-  } catch {
-    return { thread, receipt, refreshNeeded: true };
-  }
+  return refreshRecordedTurn(thread, id, deps);
 }

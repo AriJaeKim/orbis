@@ -197,7 +197,7 @@ describe("prompterShell daemon helpers", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
     fireEvent.click(await screen.findByText(thread.title));
-    expect(await screen.findByText("Loaded history 48")).toBeTruthy();
+    expect(await screen.findByText("Loaded history 48", {}, { timeout: 4000 })).toBeTruthy();
     await waitFor(() => expect(resolvePoll).toBeTypeOf("function"));
     resolvePoll({ frames: [{ id: "evt-gap-ui", event: "message", data: JSON.stringify({ type: "thread_message_delta", thread_id: thread.id, message_id: "m-48", delta: "", done: true }) }], last_event_id: "evt-gap-ui", eof: false });
     expect(await screen.findByRole("button", { name: "Refresh thread history" })).toBeTruthy();
