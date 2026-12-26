@@ -196,11 +196,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
                 return error(status, code);
             }
         }
-        // A drain can claim posts behind other inbox events. Classify the full
-        // batch before clipping notices or selecting a project provider.
         if req.touches_ml != Some(true)
-            && (turn.account_watch.is_some_and(|batch| batch.iter().any(batch_wake_notice::wake_is_ml_tainted))
-                || cfg.prompt_wake_inbox.has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT))
+            && cfg.prompt_wake_inbox.has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
         {
             req.touches_ml = Some(true);
         }
@@ -237,9 +234,17 @@ pub(super) fn respond_api_prompt_inner<'a>(
     };
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
-    if recovery.is_none() && admission.saved_route.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
+    if recovery.is_none() && admission.saved_route.is_none() && let Some(mut input) = prompt_dispatch::automatic_delegate(
         &req, &options, is_auto, toggle_state.as_ref(), services, turn,
     ) {
+        // Workers receive the claimed posts even behind other wakes. Inline turns
+        // only receive the mixed inbox window checked above.
+        if let prompt_dispatch::PromptRoute::Worker(worker) = &mut input
+            && turn.account_watch.is_some_and(|batch| batch.iter().any(batch_wake_notice::wake_is_ml_tainted))
+        {
+            worker["touches_ml"] = Value::Bool(true);
+            context_task.touches_ml = Some(true);
+        }
         // History assembly must authorize a concrete member of a restricted
         // project. Keep the worker request Auto so placement still applies its
         // own quotas, assignment checks and permitted fallbacks at launch.

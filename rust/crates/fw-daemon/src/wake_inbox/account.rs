@@ -4,6 +4,14 @@ use super::*;
 
 pub(super) const FILE: &str = "account-wake-events.json";
 
+/// Internal delivery state. Never put it in the post payload or the public inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AccountDispatch {
+    Worker { id: String, sequences: Vec<u64> },
+    AwaitingConfirmation,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Saved {
@@ -60,12 +68,22 @@ fn valid_context(value: &Value) -> bool {
 
 pub(super) fn valid_row(row: &RetainedEvent) -> bool {
     is_account(row) && valid_payload(&row.event.payload)
+        && match &row.account_dispatch {
+            Some(AccountDispatch::Worker { id, sequences }) => {
+                crate::threads::validate_id(id).is_ok()
+                    && sequences.len() <= crate::web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT
+                    && sequences.windows(2).all(|pair| pair[0] < pair[1])
+                    && sequences.contains(&row.event.sequence)
+            }
+            _ => true,
+        }
 }
 
 pub(super) fn apply_prompt_ack(state: &mut InboxState, sequences: &HashSet<u64>) {
     for record in &mut state.events {
         if sequences.contains(&record.event.sequence) {
             record.applied_to_prompt = true;
+            record.account_dispatch = None;
         }
     }
     for msg in &mut state.messages {
@@ -108,11 +126,46 @@ pub(crate) fn wake_queued_run(
 pub(crate) struct PendingAccountThread {
     pub thread_id: String,
     pub first_sequence: u64,
+    pub awaiting_confirmation: bool,
     pub last_sequence: u64,
     pub count: usize,
 }
 
 impl WakeInbox {
+    /// The caller holds the thread prompt lock and has just refreshed this batch.
+    pub(crate) fn account_dispatch(&self, first: &InboxEvent) -> Option<AccountDispatch> {
+        self.lock_state().events.iter()
+            .find(|row| row.event == *first && !row.applied_to_prompt)
+            .and_then(|row| row.account_dispatch.clone())
+    }
+
+    /// Commit the association before launch. Compare against the disk snapshot so
+    /// an evicted or consumed post cannot be claimed by a stale drain.
+    pub(crate) fn set_account_dispatch(
+        &self,
+        batch: &[InboxEvent],
+        dispatch: AccountDispatch,
+    ) -> std::io::Result<()> {
+        let Some(first) = batch.first() else {
+            return Err(crate::storage::invalid("empty account batch"));
+        };
+        self.update(&mut self.lock_state(), |state| {
+            let pending = state.events.iter().filter(|row| {
+                !row.applied_to_prompt && is_account(row)
+                    && row.event.thread_id == first.thread_id
+            });
+            if !pending.take(batch.len()).map(|row| &row.event).eq(batch) {
+                return Err(crate::storage::invalid("account batch changed"));
+            }
+            for row in &mut state.events {
+                if batch.iter().any(|event| event.sequence == row.event.sequence) {
+                    row.account_dispatch = Some(dispatch.clone());
+                }
+            }
+            Ok(())
+        })?
+    }
+
     /// Threads with unapplied `account_watch_item` wakes, ordered oldest-first by sequence.
     pub(crate) fn pending_account_watch_threads(&self) -> Vec<PendingAccountThread> {
         let state = self.ready_state();
@@ -132,6 +185,7 @@ impl WakeInbox {
                 .or_insert_with(|| PendingAccountThread {
                     thread_id: row.event.thread_id.clone(),
                     first_sequence: seq,
+                    awaiting_confirmation: row.account_dispatch == Some(AccountDispatch::AwaitingConfirmation),
                     last_sequence: seq,
                     count: 1,
                 });
@@ -529,6 +583,7 @@ mod tests {
             vec![PendingAccountThread {
                 thread_id: "link-investigation-triage".into(),
                 first_sequence: 1352,
+                awaiting_confirmation: false,
                 last_sequence: 1387,
                 count: 36,
             }]

@@ -407,9 +407,14 @@ An Auto thread can hand a batch of up to 16 posts to a read-only research worker
 when automatic delegation and `always_delegate` are enabled and policy permits it.
 The worker runs on the same computer and receives the same triage rules and
 untrusted-post labels. A saved provider or model pin keeps triage on the thread.
-If the worker cannot start, the posts stay queued for retry. After launch, the
-thread saves a receipt with the run ID before acknowledging the posts. Track the
-investigation in **Workers**.
+Posts stay queued while the worker waits to start. A failed start can retry.
+After launch the thread saves a receipt with the run ID before acknowledging
+the posts. If the receipt cannot be saved, the next drain checks that same run.
+Track the investigation in **Workers**.
+
+If policy requires confirmation, automatic triage pauses for that batch.
+Review the request and handle the queued posts in the thread. New posts wait
+behind the held batch until the thread consumes it.
 
 ### T3 Code sign-in
 

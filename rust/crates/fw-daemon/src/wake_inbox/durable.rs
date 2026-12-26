@@ -88,12 +88,13 @@ impl Disk {
         if let Some(bytes) = mailbox_bytes {
             storage::atomic_private(&self.mailbox_path(), &bytes)?;
         }
-        if previous.account != current.account || previous.last_batch != current.last_batch {
+        let dispatch_changed = previous.account_dispatch != current.account_dispatch;
+        if dispatch_changed || previous.account != current.account || previous.last_batch != current.last_batch {
             // Never gate a completion on compacting already-acknowledged account
             // history. New batches and acknowledgements still require a receipt.
             let pending = |rows: &[(u64, bool)]| rows.iter()
                 .filter_map(|&(seq, applied)| (!applied).then_some(seq)).collect::<Vec<_>>();
-            let required = previous.last_batch != current.last_batch
+            let required = dispatch_changed || previous.last_batch != current.last_batch
                 || pending(&previous.account) != pending(&current.account);
             let save = || {
                 if !previous.account_available {
@@ -131,6 +132,7 @@ impl Disk {
 struct Sidecars {
     pr: Vec<(u64, bool)>,
     account: Vec<(u64, bool)>,
+    account_dispatch: Vec<(u64, super::AccountDispatch)>,
     last_batch: Option<String>,
     mailbox_discarded_through: u64,
     /// Sequence, state and whether delivery stopped: all that changes after insertion.
@@ -156,6 +158,9 @@ impl Sidecars {
         Self {
             pr: keys(durable_pr),
             account: keys(account::is_account),
+            account_dispatch: state.events.iter().filter_map(|row| {
+                row.account_dispatch.clone().map(|dispatch| (row.event.sequence, dispatch))
+            }).collect(),
             last_batch: state.last_account_batch.clone(),
             mailbox_discarded_through: state.mailbox_discarded_through,
             mailbox: state.messages.iter().map(|m| (m.seq, m.state, m.delivery_stopped)).collect(),

@@ -4,6 +4,7 @@ use super::*;
 
 mod explicit;
 mod launch_gate;
+pub(super) mod watch;
 pub(super) use explicit::{check_explicit, explicit_policy};
 pub(super) use launch_gate::{estop_dir, estopped};
 
@@ -292,6 +293,11 @@ pub(super) fn delegate_turn<'a>(
     // Ordinary delegates get the raw task. Only a drain owns a batch, and its
     // receipt must be saved before those exact sequences can be acknowledged.
     let mut prompt = req.prompt;
+    if let Some(batch) = turn.account_watch
+        && let Err(response) = watch::claim(batch, config, &mut input, &mut turn.prompt_fingerprint)
+    {
+        return response;
+    }
     let augmentation = turn.account_watch
         .map(|batch| prompt_preparation::PromptAugmentation::account_watch(&mut prompt, batch));
     input["prompt"] = Value::String(prompt);
@@ -322,8 +328,12 @@ pub(super) fn delegate_turn<'a>(
         now,
     ) {
         Ok(worker) => worker,
-        Err(response) => return response,
+        Err(response) => return watch::hold_confirmation(turn.account_watch, config, response),
     };
+    turn.dispatched = true;
+    if turn.account_watch.is_some() && let Err(response) = watch::confirmed(worker.state) {
+        return response;
+    }
     if remote.is_none() && known_child.is_none()
         && let (Some(running), Some(parent)) = (turn.durable.as_ref(), &parent)
         && let Err(err) = running.register_child(parent, &worker.id)
@@ -331,7 +341,6 @@ pub(super) fn delegate_turn<'a>(
         // The child is already running; settlement then shows no wait for it.
         eprintln!("[orbis] dependency registration failed for {}: {err:?}", worker.id);
     }
-    turn.dispatched = true;
     let reply = if let Some(event) = remote {
         if !event.state.has_reply() {
             return error(502, "peer_worker_failed");
@@ -371,15 +380,7 @@ pub(super) fn delegate_turn<'a>(
         user_message,
         sent: None,
     };
-    execution_response(
-        execution,
-        options,
-        services,
-        snap,
-        admission.recording,
-        None,
-        turn,
-    )
+    execution_response(execution, options, services, snap, admission.recording, None, turn)
 }
 
 pub(super) fn dispatch(

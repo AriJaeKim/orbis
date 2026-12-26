@@ -167,7 +167,7 @@ impl AccountWatchDrainer {
         let active_threads: HashSet<String> = pending.iter().map(|t| t.thread_id.clone()).collect();
         let candidates: Vec<PendingAccountThread> = pending
             .into_iter()
-            .filter(|entry| eligible(&entry.thread_id))
+            .filter(|entry| !entry.awaiting_confirmation && eligible(&entry.thread_id))
             .collect();
         let mut state = self
             .state

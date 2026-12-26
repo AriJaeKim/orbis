@@ -122,6 +122,8 @@ struct BatchGroup {
 struct RetainedEvent {
     event: InboxEvent,
     applied_to_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_dispatch: Option<AccountDispatch>,
     completed_batch_runs: Vec<String>,
 }
 
@@ -175,6 +177,7 @@ impl InboxState {
                 payload,
             },
             applied_to_prompt: false,
+            account_dispatch: None,
             completed_batch_runs,
         });
     }
@@ -265,7 +268,7 @@ pub struct WakeInbox {
 }
 
 mod account;
-pub(crate) use account::{PendingAccountThread, wake_queued_run};
+pub(crate) use account::{AccountDispatch, PendingAccountThread, wake_queued_run};
 mod durable;
 pub mod loop_chain;
 pub mod mailbox;

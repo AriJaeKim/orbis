@@ -2,18 +2,66 @@ use super::*;
 use crate::{
     auto_policy::AutoPolicyStore,
     http::delegate_guards,
-    runner::{PermissionMode, StubAgentRunner, StubBehavior},
+    runner::{
+        AgentRunner, CancelOutcome, CommandPlan, CompletionSink, PermissionMode, RunHandle,
+        RunRequest, RunnerError, StubAgentRunner, StubBehavior,
+    },
+    threads::DelegateState,
     toggles::ToggleStore,
     x_watch::DrainDelegation,
 };
 use fw_contract::delegation_contract::CapabilityGrant;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 const ID: &str = DEFAULT_TARGET_THREAD;
+
+#[derive(Default)]
+struct TestRunner {
+    stub: Arc<StubAgentRunner>,
+    stagger: AtomicU64,
+    obstruct_reply: Mutex<Option<PathBuf>>,
+}
+
+impl AgentRunner for TestRunner {
+    fn supports_program(&self, program: &str) -> bool {
+        self.stub.supports_program(program)
+    }
+
+    fn active_delegate_count(&self) -> Option<usize> {
+        self.stub.active_delegate_count()
+    }
+
+    fn prefix_stagger_ms(&self) -> u64 {
+        self.stagger.load(Ordering::Relaxed)
+    }
+
+    fn start(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+    ) -> Result<RunHandle, RunnerError> {
+        let handle = self.stub.start(request, plan, sink)?;
+        if let Some(log) = self.obstruct_reply.lock().unwrap().take() {
+            fs::rename(&log, log.with_extension("saved")).unwrap();
+            fs::create_dir(&log).unwrap();
+        }
+        Ok(handle)
+    }
+
+    fn cancel(&self, id: &str) -> Result<CancelOutcome, RunnerError> {
+        self.stub.cancel(id)
+    }
+}
 
 struct Fixture {
     _tmp: TempDir,
     sessions: Arc<SessionService>,
     runner: Arc<StubAgentRunner>,
+    launch: Arc<TestRunner>,
     inline: Arc<RecordingExecutor>,
     ctx: DrainContext,
 }
@@ -24,8 +72,9 @@ impl Fixture {
         config["triage_instructions_path"] = json!("triage/rules.md");
         let (tmp, fw) = setup(config);
         let dir = tmp.path().join("daemon");
-        let runner = Arc::new(StubAgentRunner::new());
-        let mut sessions = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let launch = Arc::new(TestRunner::default());
+        let runner = launch.stub.clone();
+        let mut sessions = SessionService::new(ThreadStore::open(&dir).unwrap(), launch.clone());
         let policy = dir.join("managed.json");
         sessions.managed_policy_path = policy.clone();
         fs::write(
@@ -67,6 +116,7 @@ impl Fixture {
             _tmp: tmp,
             sessions,
             runner,
+            launch,
             inline,
             ctx,
         }
@@ -302,6 +352,166 @@ fn sensitive_post_still_requires_confirmation() {
     );
     assert!(f.runner.recorded_runs().is_empty() && f.inline.calls().is_empty());
     assert_eq!(inbox.pending_for_prompt(ID).len(), 1);
+    // A new drainer cannot trip the shared breaker by denying the same batch again.
+    for _ in 0..4 {
+        let drainer = AccountWatchDrainer::new();
+        assert!(
+            drainer
+                .try_claim_at(&inbox, Instant::now(), false)
+                .is_none()
+        );
+        assert_eq!(
+            f.drain(&drainer),
+            DrainOutcome::Blocked("auto_delegate_requires_confirmation".into())
+        );
+    }
+    let held = inbox.pending_for_prompt(ID)[0].sequence;
+    f.queue(1);
+    inbox.mark_applied_to_prompt(&[held].into_iter().collect());
+    assert_eq!(
+        f.drain(&AccountWatchDrainer::new()),
+        DrainOutcome::Delivered { remaining: 0 }
+    );
+    assert_eq!(f.runner.recorded_runs().len(), 1);
+}
+
+#[test]
+fn missing_receipt_recovers_the_same_worker_across_reopen_and_new_arrivals() {
+    let mut f = Fixture::new("auto", "auto", true);
+    let store = f.sessions.thread_store();
+    let log = store
+        .lock()
+        .unwrap()
+        .threads_dir()
+        .join(format!("{ID}.messages.jsonl"));
+    *f.launch.obstruct_reply.lock().unwrap() = Some(log.clone());
+    f.queue(2);
+    assert_eq!(
+        f.drain(&AccountWatchDrainer::new()),
+        DrainOutcome::Failed {
+            status: 500,
+            code: "thread_reply_save_failed".into(),
+        }
+    );
+    let run = &f.runner.recorded_runs()[0];
+    fs::rename(&log, log.with_extension("obstruction")).unwrap();
+    fs::rename(log.with_extension("saved"), &log).unwrap();
+    let inbox = f.sessions.wake_inbox();
+    let claimed: Vec<_> = inbox
+        .pending_for_prompt(ID)
+        .iter()
+        .map(|e| e.sequence)
+        .collect();
+    assert_eq!(claimed.len(), 2);
+    f.queue(1);
+    let dir = store.lock().unwrap().state_dir().to_owned();
+    let reopened = Arc::new(WakeInbox::open(&dir).unwrap());
+    f.ctx.web = f.ctx.web.clone().with_prompt_wake_inbox(reopened.clone());
+    assert_eq!(
+        AccountWatchDrainer::new().drain_thread_sync(ID, &store, &reopened, &f.ctx, Instant::now()),
+        DrainOutcome::Delivered { remaining: 1 }
+    );
+    assert_eq!(f.runner.recorded_runs().len(), 1);
+    let thread = f.sessions.get_thread(ID).unwrap();
+    let reply = thread.messages.last().unwrap();
+    assert!(reply.content.contains(&run.run_id));
+    assert_eq!(
+        reply.metadata.as_ref().unwrap()[APPLIED_WAKE_SEQUENCES_META_KEY],
+        json!(claimed)
+    );
+    assert_eq!(thread.messages.len(), 2);
+}
+
+#[test]
+fn staggered_worker_must_start_before_ack_and_failed_start_can_retry() {
+    let mut f = Fixture::new("auto", "auto", true);
+    for other in ["antigravity", "claude"] {
+        f.ctx.providers[other]["enabled"] = json!(false);
+        f.ctx.status["meters"][other]["enabled"] = json!(false);
+    }
+    f.launch.stagger.store(2400, Ordering::Relaxed);
+    f.queue(1);
+    let drainer = AccountWatchDrainer::new();
+    assert_eq!(f.drain(&drainer), DrainOutcome::Delivered { remaining: 0 });
+    let first = &f.runner.recorded_runs()[0];
+    f.runner.finish_success(&first.run_id, "Done").unwrap();
+    f.runner.set_behavior(StubBehavior::FailStart {
+        message: "offline".into(),
+    });
+    f.queue(1);
+    let inbox = f.sessions.wake_inbox();
+    let pending = inbox.pending_account_watch_for_thread_fresh(ID).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            f.drain(&drainer),
+            DrainOutcome::Failed {
+                status: 503,
+                code: "account_watch_delegate_starting".into(),
+            }
+        );
+        assert_eq!(
+            inbox.pending_account_watch_for_thread_fresh(ID).unwrap(),
+            pending
+        );
+    }
+    let Some(crate::wake_inbox::AccountDispatch::Worker { id, .. }) =
+        inbox.account_dispatch(&pending[0])
+    else {
+        panic!("missing durable worker id")
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while f.sessions.get_delegate(&id).unwrap().state == DelegateState::Starting
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        f.sessions.get_delegate(&id).unwrap().state,
+        DelegateState::Failed
+    );
+    assert_eq!(f.sessions.list_delegates(10).unwrap().len(), 2);
+    f.launch.stagger.store(0, Ordering::Relaxed);
+    f.runner.set_behavior(StubBehavior::StayWorking);
+    assert_eq!(f.drain(&drainer), DrainOutcome::Delivered { remaining: 0 });
+    assert_eq!(f.runner.recorded_runs().len(), 2);
+}
+
+#[test]
+fn inline_ml_check_uses_only_the_mixed_delivery_window() {
+    let f = Fixture::new("claude", "claude-sonnet-5-5", true);
+    fs::write(
+        &f.sessions.managed_policy_path,
+        r#"{"schema_version":1,"organization":"Example","limits":{"max_runtime_mode":"auto"}}"#,
+    )
+    .unwrap();
+    let inbox = f.sessions.wake_inbox();
+    for i in 0..15 {
+        inbox.push(
+            ID,
+            crate::wake_inbox::KIND_PR_UPDATE,
+            json!({"number":i}),
+            "2026-12-18T02:00:00Z",
+        );
+    }
+    f.queue(1);
+    push_items(
+        &inbox,
+        ID,
+        vec![(
+            "example",
+            "ml".into(),
+            "Qwen embeddings",
+            "https://example.com/ml".into(),
+        )],
+    );
+    let drainer = AccountWatchDrainer::new();
+    assert_eq!(f.drain(&drainer), DrainOutcome::Delivered { remaining: 1 });
+    assert_eq!(f.inline.calls().len(), 1);
+    assert!(f.inline.calls()[0].prompt.contains("Review this article"));
+    assert!(!f.inline.calls()[0].prompt.contains("Qwen embeddings"));
+    assert!(matches!(f.drain(&drainer), DrainOutcome::Blocked(_)));
+    assert_eq!(f.inline.calls().len(), 1);
+    assert!(f.runner.recorded_runs().is_empty());
 }
 
 #[test]
