@@ -763,3 +763,33 @@ fn delivery_rechecks_bookmark_age_at_send_time() {
     assert_eq!(report.restarted, 0);
     assert_eq!(report.failed, 1);
 }
+
+#[test]
+fn bookmark_expiring_while_waiting_for_the_store_cannot_be_sent() {
+    let fix = Fixture::new("bookmark-read-expiry");
+    let now = BASE_NOW_SECS;
+    let config = WatchdogConfig::default();
+    setup_stuck_pair(&fix, now, 40 * 60);
+    fix.save_bookmark("Expires during read", now - config.bookmark_freshness_secs + 1);
+    let sending = std::cell::Cell::new(false);
+    // Simulate time passing only once the recheck has acquired the mutex.
+    // An early sample would still classify this bookmark as fresh.
+    let clock = || {
+        if sending.get() && fix.threads.try_lock().is_err() {
+            (now + 2) * MS_PER_SEC
+        } else {
+            now * MS_PER_SEC
+        }
+    };
+    let report = run_page_with(
+        &fix.live, &fix.threads, config, clock, &Mutex::default(),
+        |_, _, plan, recheck| {
+            assert_eq!(plan.action, EscalationAction::RestartFresh);
+            assert!(recheck(false));
+            sending.set(true);
+            assert!(!recheck(true));
+            Err(DeliveryError::NotSendable)
+        },
+    );
+    assert_eq!((report.scanned, report.failed, report.restarted), (1, 1, 0));
+}

@@ -484,7 +484,7 @@ where
             threads,
             &candidate.thread_id,
             candidate.active_started_at_ms,
-            now_ms,
+            &clock,
             config,
         );
         let profile_ml_excluded = crate::wake_inbox::delivery_adapter::profile_excluded(
@@ -564,7 +564,7 @@ where
             // connection was opening. Only send the exact verified snapshot.
             if let Some(expected) = &plan.bookmark_sha256 {
                 let current = load_bookmark_status(
-                    threads, &thread_id, candidate.active_started_at_ms, clock(), config,
+                    threads, &thread_id, candidate.active_started_at_ms, &clock, config,
                 );
                 if !matches!(current, BookmarkStatus::Fresh { ref sha256, .. } if sha256 == expected) {
                     return false;
@@ -638,7 +638,7 @@ fn load_bookmark_status(
     threads: &Mutex<ThreadStore>,
     thread_id: &str,
     active_started_at_ms: i64,
-    now_ms: i64,
+    clock: &impl Fn() -> i64,
     config: WatchdogConfig,
 ) -> BookmarkStatus {
     let Ok(key) = ThreadKey::parse(&format!("t3:{thread_id}")) else {
@@ -650,7 +650,9 @@ fn load_bookmark_status(
     let Ok((profile, Some(verified))) = store.load_bookmark_with_profile(&key) else {
         return BookmarkStatus::Missing;
     };
-    classify_bookmark(&verified, &profile, active_started_at_ms, now_ms, config)
+    // Waiting on either the session mutex or the file lock can exhaust the
+    // freshness budget. Sample only after the verified read is complete.
+    classify_bookmark(&verified, &profile, active_started_at_ms, clock(), config)
 }
 
 pub(super) fn classify_bookmark(

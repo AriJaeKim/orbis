@@ -142,6 +142,16 @@ pub fn effective_policy(
             auto_restore_enabled,
             custom_bookmark_md_path
         );
+        // Saved overrides survive temporary locks, but cannot change the
+        // effective value or appear as active overrides while locked.
+        if let Some(value) = global.managed_auto_clear {
+            effective_policy.auto_clear_enabled = value;
+            overridden_fields.retain(|name| *name != "auto_clear_enabled");
+        }
+        if let Some(value) = global.managed_auto_restore {
+            effective_policy.auto_restore_enabled = value;
+            overridden_fields.retain(|name| *name != "auto_restore_enabled");
+        }
         // A narrower thread override may invalidate inherited watermarks. Never
         // repair conflicting values explicitly supplied by the thread itself.
         let o = &profile.overrides;
@@ -422,8 +432,19 @@ impl ThreadStore {
             return Err(invalid("empty profile patch"));
         }
         self.edit_profile(key, now, |profile| {
+            let global = self.context_policy()?;
             match patch.overrides {
                 Some(Some(fields)) => {
+                    for (requested, locked) in [
+                        (fields.auto_clear_enabled, global.managed_auto_clear),
+                        (fields.auto_restore_enabled, global.managed_auto_restore),
+                    ] {
+                        if let (Some(Some(value)), Some(required)) = (requested, locked)
+                            && value != required
+                        {
+                            return Err(invalid("managed_setting_locked"));
+                        }
+                    }
                     if let Some(Some(path)) = &fields.custom_bookmark_md_path {
                         validate_bookmark_path(path).map_err(invalid)?;
                     }
@@ -437,7 +458,7 @@ impl ThreadStore {
                 Some(None) => profile.bindings = ThreadBindings::default(),
                 None => (),
             }
-            effective_policy(&self.context_policy()?, Some(profile))
+            effective_policy(&global, Some(profile))
                 .effective_policy
                 .validate_persisted()
                 .map_err(invalid)

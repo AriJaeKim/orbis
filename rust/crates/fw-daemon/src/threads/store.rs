@@ -156,10 +156,16 @@ impl ThreadStore {
     /// The effective global policy, and whether the saved one predates v3 or does not exist.
     /// Thread overrides saved before v3 are only upgraded while that is the case.
     pub(super) fn saved_context_policy(&self) -> Result<(ContextPolicy, bool), StoreError> {
+        let local = self.local_context_policy()?;
+        let missing = local.is_none();
+        let (mut policy, legacy) = local.unwrap_or_else(|| (ContextPolicy::default(), true));
+        self.manage_context_flags(&mut policy, missing, false)?;
+        Ok((policy, legacy))
+    }
+
+    fn local_context_policy(&self) -> Result<Option<(ContextPolicy, bool)>, StoreError> {
         let Some(bytes) = self.context_policy_bytes()? else {
-            let mut policy = ContextPolicy::default();
-            self.manage_context_flags(&mut policy, true, false)?;
-            return Ok((policy, true));
+            return Ok(None);
         };
         let stored: StoredContextPolicy =
             parse_strict_record(&bytes, Self::MAX_CONTEXT_POLICY_BYTES)?;
@@ -170,7 +176,7 @@ impl ThreadStore {
             )));
         }
         let legacy = stored.context_policy.is_legacy_schema();
-        let mut policy = if legacy {
+        let policy = if legacy {
             let (migrated, _) = stored.context_policy.migrate_legacy();
             migrated
         } else {
@@ -179,8 +185,7 @@ impl ThreadStore {
         policy
             .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
-        self.manage_context_flags(&mut policy, false, false)?;
-        Ok((policy, legacy))
+        Ok(Some((policy, legacy)))
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
@@ -190,23 +195,41 @@ impl ThreadStore {
 
     pub fn set_context_policy_checked(
         &self,
-        mut policy: ContextPolicy,
+        policy: ContextPolicy,
         host_home: Option<&Path>,
         explicit_home: bool,
     ) -> Result<ContextPolicy, StoreError> {
+        self.commit_context_policy_checked(policy, host_home, explicit_home)
+            .map(|(saved, _)| saved)
+    }
+
+    /// Return both the effective policy and the exact local bytes for rollback.
+    pub(crate) fn commit_context_policy_checked(
+        &self,
+        mut policy: ContextPolicy,
+        host_home: Option<&Path>,
+        explicit_home: bool,
+    ) -> Result<(ContextPolicy, Vec<u8>), StoreError> {
         self.manage_context_flags(&mut policy, false, true)?;
         crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, explicit_home, Utc::now())
             .map_err(StoreError::InvalidInput)?;
         policy.schema_version = crate::context_policy::POLICY_SCHEMA;
-        let bytes = Self::encoded_context_policy(&policy)?;
         let _guard = self.thread_lock()?;
+        let (local, legacy) = match self.local_context_policy() {
+            Ok(Some(saved)) => saved,
+            Err(err) if policy.managed_auto_clear.is_some() || policy.managed_auto_restore.is_some() => {
+                return Err(err);
+            }
+            _ => (ContextPolicy::default(), true),
+        };
+        let bytes = Self::encoded_context_policy(&policy, &local)?;
         // From here on, thread overrides are read exactly as saved. Upgrade the old ones first, so
         // a failure leaves the previous policy in place and the upgrade runs again next time.
-        if self.saved_context_policy().map_or(true, |(_, legacy)| legacy) {
+        if legacy {
             self.persist_legacy_override_migrations(&policy)?;
         }
         atomic(&self.context_policy_path, &bytes, None)?;
-        Ok(policy)
+        Ok((policy, bytes))
     }
 
     pub fn threads_dir(&self) -> &Path {

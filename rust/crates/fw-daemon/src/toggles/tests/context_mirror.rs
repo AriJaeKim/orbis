@@ -140,6 +140,98 @@ fn context_policy_managed_flags_control_get_runtime_and_locked_sibling() {
     assert!(!store.load().unwrap().auto_restore);
     let effective = svc.context_policy().unwrap();
     assert!(!effective.auto_clear_enabled && !effective.auto_restore_enabled);
+    fs::remove_file(&store.policy_path).unwrap();
+    assert!(svc.context_policy().unwrap().auto_restore_enabled);
+}
+
+#[test]
+fn context_policy_locked_sibling_preserves_legacy_opt_out_after_unlock() {
+    for (locked, initial_clear, change, expected_restore) in [
+        ("auto_restore", true, r#"{"auto_clear":false}"#, false),
+        ("auto_clear", false, r#"{"auto_restore":true}"#, true),
+    ] {
+        let dir = TempDir::new("context-mirror-legacy-lock");
+        let (store, svc) = services(&dir);
+        let path = dir.path().join("sessions/context-policy.json");
+        let old = json!({
+            "schema_version": 1,
+            "context_policy": {
+                "auto_compact_enabled": false, "auto_compact_threshold_pct": 85,
+                "auto_clear_enabled": initial_clear, "auto_clear_trigger": "after_task_handoff",
+                "context_window_k_tokens": null
+            }
+        });
+        fs::write(&path, old.to_string()).unwrap();
+        let managed = json!({
+            "schema_version": 1, "organization": "Example",
+            "settings": {(format!("toggles.{locked}")): {"value":true, "locked":true}}
+        });
+        fs::write(&store.policy_path, managed.to_string()).unwrap();
+        let result = call(&store, &svc, change);
+        assert_eq!(result.status, 200, "{:?}", parsed_body(&result));
+        let toggles = &parsed_body(&result)["toggles"];
+        assert_eq!(toggles["auto_clear"], locked == "auto_clear");
+        assert_eq!(toggles["auto_restore"], true);
+
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let local = &saved["context_policy"];
+        assert_eq!(local["auto_clear_enabled"], false);
+        assert_eq!(local["auto_restore_enabled"], expected_restore);
+        assert_eq!(local["auto_bookmark_enabled"], false);
+        assert!(local.get("managed_auto_restore").is_none());
+        assert!(local.get("managed_auto_clear").is_none());
+        fs::remove_file(&store.policy_path).unwrap();
+        let policy = svc.context_policy().unwrap();
+        assert!(!policy.auto_clear_enabled);
+        assert_eq!(policy.auto_restore_enabled, expected_restore);
+        let toggles = &parsed_body(&call(&store, &svc, ""))["toggles"];
+        assert_eq!(toggles["auto_clear"], false);
+        assert_eq!(toggles["auto_restore"], expected_restore);
+    }
+}
+
+#[test]
+fn context_policy_managed_locks_mask_thread_overrides_and_reject_conflicting_edits() {
+    use crate::threads::{StoreError, ThreadKey, profile::effective_policy};
+
+    let dir = TempDir::new("context-mirror-thread-lock");
+    let (store, svc) = services(&dir);
+    let threads = svc.thread_store();
+    let guard = threads.lock().unwrap();
+    let key = ThreadKey::parse("main-console").unwrap();
+    let patch = |overrides: Value| {
+        let update = serde_json::from_value(json!({"overrides": overrides})).unwrap();
+        guard.patch_thread_profile(&key, update, at_now())
+    };
+    let saved = patch(json!({"auto_clear_enabled":true, "auto_restore_enabled":false})).unwrap();
+    let managed = json!({
+        "schema_version": 1, "organization": "Example",
+        "settings": {
+            "toggles.auto_clear": {"value":false, "locked":true},
+            "toggles.auto_restore": {"value":true, "locked":true}
+        }
+    });
+    fs::write(&store.policy_path, managed.to_string()).unwrap();
+    let global = guard.context_policy().unwrap();
+    let resolved = effective_policy(&global, Some(&saved));
+    assert!(resolved.overridden_fields.is_empty());
+    let active = guard.thread_context_policy(key.as_str()).unwrap();
+    assert!(!active.auto_clear_enabled && active.auto_restore_enabled);
+    for change in [
+        json!({"auto_clear_enabled":true}),
+        json!({"auto_restore_enabled":false}),
+    ] {
+        assert!(matches!(
+            patch(change),
+            Err(StoreError::InvalidInput(message)) if message == "managed_setting_locked"
+        ));
+    }
+    assert_eq!(guard.thread_profile(&key).unwrap().revision, saved.revision);
+    patch(json!({"auto_bookmark_enabled":false})).unwrap();
+    fs::remove_file(&store.policy_path).unwrap();
+    let local = guard.thread_context_policy(key.as_str()).unwrap();
+    assert!(local.auto_clear_enabled && !local.auto_restore_enabled);
+    assert!(!local.auto_bookmark_enabled);
 }
 
 #[test]

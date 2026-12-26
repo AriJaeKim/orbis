@@ -1,10 +1,22 @@
 use super::{ContextPolicy, StoreError, ThreadStore, io, read};
 
 impl ThreadStore {
-    pub(crate) fn encoded_context_policy(policy: &ContextPolicy) -> Result<Vec<u8>, StoreError> {
+    // Persist local preferences, not temporary managed values. This also
+    // preserves a pre-v2 opt-out that was encoded by omitting the flag.
+    pub(super) fn encoded_context_policy(
+        policy: &ContextPolicy,
+        local: &ContextPolicy,
+    ) -> Result<Vec<u8>, StoreError> {
+        let mut context_policy = policy.clone();
+        if policy.managed_auto_clear.is_some() {
+            context_policy.auto_clear_enabled = local.auto_clear_enabled;
+        }
+        if policy.managed_auto_restore.is_some() {
+            context_policy.auto_restore_enabled = local.auto_restore_enabled;
+        }
         let envelope = super::StoredContextPolicy {
             schema_version: super::STORE_SCHEMA_VERSION,
-            context_policy: policy.clone(),
+            context_policy,
         };
         let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
         if bytes.len() > Self::MAX_CONTEXT_POLICY_BYTES {
@@ -23,15 +35,17 @@ impl ThreadStore {
         defaults: bool,
         writing: bool,
     ) -> Result<(), StoreError> {
+        policy.managed_auto_clear = None;
+        policy.managed_auto_restore = None;
         let Some(managed) =
             fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
                 .map_err(|_| StoreError::Corrupt("managed policy unavailable".into()))?
         else {
             return Ok(());
         };
-        for (key, flag) in [
-            ("toggles.auto_clear", &mut policy.auto_clear_enabled),
-            ("toggles.auto_restore", &mut policy.auto_restore_enabled),
+        for (key, flag, lock) in [
+            ("toggles.auto_clear", &mut policy.auto_clear_enabled, &mut policy.managed_auto_clear),
+            ("toggles.auto_restore", &mut policy.auto_restore_enabled, &mut policy.managed_auto_restore),
         ] {
             let Some(setting) = managed.settings.get(key).filter(|v| v.locked || defaults) else {
                 continue;
@@ -44,6 +58,7 @@ impl ThreadStore {
                 return Err(StoreError::InvalidInput("managed_setting_locked".into()));
             }
             *flag = value;
+            *lock = setting.locked.then_some(value);
         }
         Ok(())
     }

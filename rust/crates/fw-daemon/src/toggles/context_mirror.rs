@@ -45,10 +45,9 @@ impl<'a> ContextWrite<'a> {
         } else {
             policy.auto_clear_enabled = state.auto_clear;
             policy.auto_restore_enabled = state.auto_restore;
-            let bytes = ThreadStore::encoded_context_policy(&policy).map_err(map_error)?;
             let (home, explicit) = service.policy_write_home();
-            store
-                .set_context_policy_checked(policy, home.as_deref(), explicit)
+            let (_, bytes) = store
+                .commit_context_policy_checked(policy, home.as_deref(), explicit)
                 .map_err(map_error)?;
             Some(bytes)
         };

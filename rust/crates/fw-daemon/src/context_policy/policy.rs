@@ -18,6 +18,14 @@ pub struct ContextPolicy {
     pub auto_bookmark_enabled: bool,
     #[serde(default)]
     pub auto_restore_enabled: bool,
+    // Runtime-only constraints follow the policy into every thread resolver.
+    // Clients and persisted JSON can neither supply nor remove them.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub managed_auto_clear: Option<bool>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub managed_auto_restore: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_bookmark_md_path: Option<String>,
     /// None selects the model's maximum.
@@ -187,6 +195,8 @@ impl Default for ContextPolicy {
             auto_clear_trigger: AutoClearTrigger::AfterTaskHandoff,
             auto_bookmark_enabled: true,
             auto_restore_enabled: true,
+            managed_auto_clear: None,
+            managed_auto_restore: None,
             custom_bookmark_md_path: None,
             context_window_k_tokens: None,
             compact_rearm_pct: Some(60),

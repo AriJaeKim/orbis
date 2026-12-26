@@ -448,6 +448,14 @@ pub fn event_decision_with_limit(
         reject_out_of_range_ints: false,
     };
     let event = match parse_strict(&raw, limits) {
+        Ok(event @ Value::Object(_)) => match crate::event::normalize(event) {
+            Some(event) => event,
+            None => return unverifiable_input(
+                skill,
+                "ambiguous event fields",
+                "a hook event containing both camelCase and snake_case fields",
+            ),
+        },
         Ok(v) => v,
         Err(JsonError::DepthExceeded) => return too_deep_input(skill),
         Err(JsonError::TooLarge) => return oversized_input(skill, stdin_max),
@@ -502,6 +510,51 @@ pub fn run(skill: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_pre_tool_use_checks_the_destination_and_rejects_ambiguous_keys() {
+        let dir = std::env::temp_dir().join(format!("fw-dispatch-agy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("daemon")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"dispatch_gate":{"enabled":true,"enforce":true,
+                "pools":{"worker":{"agents":["Worker 1"],"meters":["openai/weekly"]}}}}"#,
+        )
+        .unwrap();
+        let decide = |event: &Value| {
+            event_decision_with_limit(
+                event.to_string().as_bytes(),
+                &dir,
+                2048,
+                Some(1_700_000_000.0),
+                Some(&[]),
+            )
+        };
+        let event = serde_json::json!({
+            "hookEventName":"PreToolUse",
+            "toolName":"mcp__t3-code__delegate_task",
+            "toolInput":{"title":"Worker 1: run"}
+        });
+        let deny = decide(&event).expect("missing meter must deny a dispatch");
+        let output = &deny["hookSpecificOutput"];
+        assert_eq!(output["permissionDecision"], "deny");
+        assert!(output["permissionDecisionReason"].as_str().unwrap().contains("pool worker"));
+        for (key, value) in [
+            ("tool_name", serde_json::json!("unrelated")),
+            ("tool_input", serde_json::json!({})),
+            ("hook_event_name", serde_json::json!("Stop")),
+        ] {
+            let mut ambiguous = event.clone();
+            ambiguous[key] = value;
+            let denial = decide(&ambiguous).expect("ambiguous event must be unverifiable");
+            let output = &denial["hookSpecificOutput"];
+            assert_eq!(output["permissionDecision"], "deny");
+            assert!(output["permissionDecisionReason"].as_str().unwrap().contains("cannot verify"));
+        }
+        assert_eq!(decide(&Value::Null), None);
+        assert_eq!(decide(&serde_json::json!([])), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unresolved_config_only_maps_not_found_to_missing() {
