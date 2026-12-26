@@ -159,10 +159,10 @@ impl HookSettings {
     }
 
     pub fn tool_kind(&self, tool: &str) -> Option<&str> {
-        self.tools
-            .iter()
-            .find(|(k, _)| k == tool || crate::event::mcp_tool_matches(k, tool))
-            .map(|(_, v)| v.as_str())
+        self.kind_for(crate::event::ToolName::flat(tool))
+    }
+    pub(crate) fn kind_for(&self, tool: crate::event::ToolName<'_>) -> Option<&str> {
+        self.tools.iter().find(|(k, _)| tool.matches(k)).map(|(_, v)| v.as_str())
     }
 
     pub fn has_shell_tool(&self, tool: &str) -> bool {

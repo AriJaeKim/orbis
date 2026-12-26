@@ -154,20 +154,51 @@ pub(crate) fn mcp_tool_id(tool: &str) -> Option<&str> {
     prefix.eq_ignore_ascii_case("mcp_").then_some(id)
 }
 
-/// Either the rule or the host can use mcp_<server>_<tool>. Take the
-/// server boundary from the lazy name, since both names can contain '_'.
-pub(crate) fn mcp_tool_matches(rule: &str, tool: &str) -> bool {
+// A native call supplies the server and tool separately. Keep both exact
+// spellings so an underscore in either component cannot move the boundary.
+const NATIVE_EAGER_NAME: &str = "native_mcp_eager_name";
+
+#[derive(Clone, Copy)]
+pub(crate) struct ToolName<'a> {
+    pub name: &'a str,
+    eager: Option<&'a str>,
+}
+
+impl<'a> ToolName<'a> {
+    pub fn flat(name: &'a str) -> Self {
+        Self { name, eager: None }
+    }
+
+    pub fn from_event(event: &'a Value) -> Option<Self> {
+        Some(Self {
+            name: event.get("tool_name")?.as_str()?,
+            eager: event.get(NATIVE_EAGER_NAME).and_then(Value::as_str),
+        })
+    }
+
+    pub fn matches(self, rule: &str) -> bool {
+        match self.eager {
+            Some(eager) => rule.eq_ignore_ascii_case(self.name) || rule.eq_ignore_ascii_case(eager),
+            None => rule == self.name || mcp_tool_matches(rule, self.name),
+        }
+    }
+}
+
+/// A flattened lazy name has no authoritative server boundary. Each "__"
+/// may be the separator. Collapsing any pair within one run gives the same name.
+fn mcp_tool_matches(rule: &str, tool: &str) -> bool {
     fn eager_mcp_tool(lazy: &str, eager: &str) -> bool {
-        let Some((server, name)) = lazy.strip_prefix('_').and_then(|s| s.split_once("__")) else {
+        let Some(lazy) = lazy.strip_prefix('_') else {
             return false;
         };
-        let Some((prefix, rest)) = eager.split_at_checked(server.len()) else {
+        if lazy.len() != eager.len() + 1 {
             return false;
-        };
-        prefix.eq_ignore_ascii_case(server)
-            && rest
-                .strip_prefix('_')
-                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        }
+        let eager = eager.as_bytes();
+        lazy.match_indices("__").any(|(i, _)| {
+            lazy.as_bytes()[..i].eq_ignore_ascii_case(&eager[..i])
+                && lazy.as_bytes()[i + 1..].eq_ignore_ascii_case(&eager[i..])
+        })
     }
 
     let (Some(a), Some(b)) = (mcp_tool_id(rule), mcp_tool_id(tool)) else {
@@ -218,6 +249,10 @@ fn tool_call(event: &mut Map<String, Value>, mut call: Value) -> Option<()> {
             let server = fields.get("ServerName")?.as_str()?;
             let tool = fields.get("ToolName")?.as_str()?;
             name = format!("mcp__{server}__{tool}");
+            event.insert(
+                NATIVE_EAGER_NAME.into(),
+                Value::String(format!("mcp_{server}_{tool}")),
+            );
             args = fields.remove("Arguments")?;
             args.as_object()?;
         }
@@ -233,8 +268,8 @@ fn tool_call(event: &mut Map<String, Value>, mut call: Value) -> Option<()> {
 pub(crate) fn normalize(mut payload: Value) -> Option<Value> {
     let event = payload.as_object_mut()?;
     let native_conversation = event.contains_key("conversationId");
-    // Only the host's original input can establish the turn fingerprint.
-    if event.contains_key(PROMPT_DIGEST) {
+    // Only the original host fields may establish derived identity.
+    if event.contains_key(PROMPT_DIGEST) || event.contains_key(NATIVE_EAGER_NAME) {
         return None;
     }
     if native_conversation
@@ -383,15 +418,50 @@ mod tests {
     }
 
     #[test]
+    fn flat_mcp_names_try_every_separator_in_both_directions() {
+        let lazy = "mcp__a__b__c";
+        for eager in ["mcp_a__b_c", "MCP_A_B__C"] {
+            assert!(mcp_tool_matches(lazy, eager));
+            assert!(mcp_tool_matches(eager, lazy));
+        }
+        assert!(mcp_tool_matches("mcp__a___b__c", "mcp_a___b_c"));
+        assert!(!mcp_tool_matches(lazy, "mcp_a__b_d"));
+        assert!(!mcp_tool_matches(lazy, "mcp_a_b_c"));
+    }
+
+    #[test]
+    fn native_mcp_calls_keep_the_supplied_server_boundary() {
+        let mut event = json!({"hookEventName":"PreToolUse","toolCall":{
+            "name":"call_mcp_tool","args":{"ServerName":"a__b","ToolName":"c","Arguments":{}}
+        }});
+        let normalized = normalize(event.clone()).unwrap();
+        let tool = ToolName::from_event(&normalized).unwrap();
+        assert!(tool.matches("mcp__a__b__c"));
+        assert!(tool.matches("mcp_a__b_c"));
+        assert!(!tool.matches("mcp_a_b__c"));
+        let mut hook = crate::team_gate::HookSettings::defaults();
+        hook.tools = vec![
+            ("mcp_a_b__c".into(), "thread".into()),
+            ("mcp_a__b_c".into(), "delegate".into()),
+        ];
+        assert_eq!(hook.kind_for(tool), Some("delegate"));
+        event[NATIVE_EAGER_NAME] = json!("mcp_a_b__c");
+        assert!(normalize(event).is_none());
+    }
+
+    #[test]
     fn native_mcp_path_rules_cover_eager_and_lazy_calls_in_both_directions() {
         use crate::guards::{config, evaluate, PATHS};
 
         let args = json!({"file_path":"/workspace/private/notes"});
         let lazy = json!({"name":"call_mcp_tool","args":{
-            "ServerName":"my-srv_v2","ToolName":"read_file","Arguments":args
+            "ServerName":"my-srv_v2.dev__lab","ToolName":"read_file","Arguments":args
         }});
-        let eager = json!({"name":"mcp_my-srv_v2_read_file","args":args});
-        for rule in ["mcp__My-Srv_v2__read_file", "MCP_my-srv_v2_READ_FILE"] {
+        let eager = json!({"name":"mcp_my-srv_v2.dev__lab_read_file","args":args});
+        for rule in [
+            "mcp__My-Srv_v2.DEV__lab__read_file",
+            "MCP_my-srv_v2.dev__lab_READ_FILE",
+        ] {
             let cfg = config(
                 &json!({"enabled":true,"modules":{"guard_paths":{"enabled":true,"rules":[{
                     "id":"protected","tools":[rule],"prefixes":["/workspace/private"]
@@ -410,7 +480,14 @@ mod tests {
                 assert_eq!(reply["decision"], "deny", "{rule} {call}");
                 assert!(reply["reason"].as_str().unwrap().contains("protected"));
             }
-            let other = json!({"name":"mcp_my-srv_v2_read_file_extra","args":args});
+            if rule.starts_with("MCP_") {
+                // Same flattened lazy string, but the actual server is different.
+                let other_pair = json!({"name":"call_mcp_tool","args":{
+                    "ServerName":"my-srv_v2.dev","ToolName":"lab__read_file","Arguments":args
+                }});
+                assert_eq!(decide(&other_pair)["decision"], "allow");
+            }
+            let other = json!({"name":"mcp_my-srv_v2.dev__lab_read_file_extra","args":args});
             assert_eq!(decide(&other)["decision"], "allow");
         }
     }

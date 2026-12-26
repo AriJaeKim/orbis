@@ -111,11 +111,23 @@ pub fn identify(
     policy: &GateSettings,
     config: &Map<String, Value>,
 ) -> (Option<Destination>, &'static str) {
+    identify_tool(tool, hook.tool_kind(tool), args, hook, pools, policy, config)
+}
+
+fn identify_tool(
+    tool: &str,
+    kind: Option<&str>,
+    args: Option<&Value>,
+    hook: &HookSettings,
+    pools: &BTreeMap<String, PoolConfig>,
+    policy: &GateSettings,
+    config: &Map<String, Value>,
+) -> (Option<Destination>, &'static str) {
     let empty_map = Map::new();
     let args_map = args.and_then(Value::as_object).unwrap_or(&empty_map);
     let roster = tg::dispatch_roster(config, policy);
 
-    if let Some(kind) = hook.tool_kind(tool) {
+    if let Some(kind) = kind {
         if kind == "thread" {
             let tids: Vec<String> = args_map
                 .get("threadId")
@@ -282,17 +294,19 @@ pub fn decide(
     rows_override: Option<&[ProjectedWindow]>,
 ) -> Option<Value> {
     let obj = event.as_object()?;
-    let tool = obj.get("tool_name").and_then(Value::as_str)?;
+    let call = crate::event::ToolName::from_event(event)?;
+    let tool = call.name;
 
     let (config, errors) = load_config(skill);
     let (s, setting_errors) = tg::settings(&config);
     let hook = &s.hook;
-    if hook.tool_kind(tool).is_none() && !hook.has_shell_tool(tool) {
+    let kind = hook.kind_for(call);
+    if kind.is_none() && !hook.has_shell_tool(tool) {
         return None;
     }
 
     let (pools, pool_errors) = tg::load_pools(&config);
-    let (dest_opt, why) = identify(tool, obj.get("tool_input"), hook, &pools, &s, &config);
+    let (dest_opt, why) = identify_tool(tool, kind, obj.get("tool_input"), hook, &pools, &s, &config);
     let destination = dest_opt?;
 
     let any_unreadable = errors
@@ -314,7 +328,7 @@ pub fn decide(
         return None;
     }
 
-    let is_launch = matches!(hook.tool_kind(tool), Some("delegate" | "launch"));
+    let is_launch = matches!(kind, Some("delegate" | "launch"));
     let clock = match now {
         Some(t) if t.is_finite() => t,
         Some(_) => {

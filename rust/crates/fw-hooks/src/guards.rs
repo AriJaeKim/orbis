@@ -3,6 +3,7 @@
 use crate::core_compat::json::{
     parse_strict, to_python_json_string_literal, JsonLimits, NonFinitePolicy,
 };
+use crate::event::ToolName;
 use crate::{prompt_cache_guard, registry, surgical_read_guard, write_security_scan};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -94,7 +95,7 @@ fn names(value: &Value, branches: bool) -> Checked<()> {
                 && chars.all(|c| {
                     c.is_ascii_alphanumeric()
                         || c == b'_'
-                        || mcp && c == b'-'
+                        || mcp && b".-".contains(&c)
                         || branches && b"./-".contains(&c)
                 }),
         )?;
@@ -359,17 +360,19 @@ pub fn candidate(path: &str, cwd: Option<&str>, windows: bool) -> Checked<Option
     absolute(&joined, windows).map(Some).ok_or(Invalid)
 }
 
-fn guarded(opts: &Value, tool: &str) -> bool {
+fn guarded(opts: &Value, tool: ToolName<'_>) -> bool {
     opts["tools"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
-        .any(|name| {
-            name == tool
-                || name == crate::event::tool_alias(tool)
-                || crate::event::mcp_tool_matches(name, tool)
-        })
+        .any(|name| tool.matches(name) || name == crate::event::tool_alias(tool.name))
+}
+
+fn guarded_command(opts: &Value, tool: ToolName<'_>) -> bool {
+    guarded(opts, tool)
+        || tool.name == "Monitor"
+            && (guarded(opts, ToolName::flat("Bash")) || guarded(opts, ToolName::flat("PowerShell")))
 }
 
 enum Decision<'a> {
@@ -379,7 +382,7 @@ enum Decision<'a> {
 
 fn paths<'a>(
     opts: &'a Value,
-    tool: &str,
+    tool: ToolName<'_>,
     input: &Value,
     cwd: Option<&str>,
 ) -> Checked<Decision<'a>> {
@@ -390,8 +393,8 @@ fn paths<'a>(
         .iter()
         .filter(|r| guarded(r, tool))
     {
-        let path = match tool {
-            "read_file" | "write_file" | "edit_file" => tool_path(tool, input).ok(),
+        let path = match tool.name {
+            "read_file" | "write_file" | "edit_file" => tool_path(tool.name, input).ok(),
             _ => input["file_path"]
                 .as_str()
                 .or_else(|| input["notebook_path"].as_str()),
@@ -532,17 +535,17 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     }
     let short = |v: &Value, limit| v.as_str().is_some_and(|s| s.chars().count() <= limit);
     require(event["transcript_path"].is_null() || short(&event["transcript_path"], 4096))?;
-    let tool = event["tool_name"].as_str().ok_or(Invalid)?;
+    let tool = ToolName::from_event(event).ok_or(Invalid)?;
     let input = &event["tool_input"];
-    require(!tool.is_empty() && tool.chars().count() <= 100 && input.is_object())?;
+    require(!tool.name.is_empty() && tool.name.chars().count() <= 100 && input.is_object())?;
     if module == prompt_cache_guard::MODULE_NAME {
         return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
     }
     if module == surgical_read_guard::MODULE_NAME {
-        return surgical_read_guard::evaluate(tool, input, event);
+        return surgical_read_guard::evaluate(tool.name, input, event);
     }
     if module == write_security_scan::MODULE_NAME {
-        return write_security_scan::evaluate(tool, input, event, cfg);
+        return write_security_scan::evaluate(tool.name, input, event, cfg);
     }
     for key in ["command", "file_path", "notebook_path"] {
         let field = &input[key];
@@ -554,9 +557,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         return commands::evaluate(cfg, tool, input, event["cwd"].as_str());
     }
     if module == BRANCHES {
-        if guarded(&cfg.opts, tool)
-            || tool == "Monitor" && (guarded(&cfg.opts, "Bash") || guarded(&cfg.opts, "PowerShell"))
-        {
+        if guarded_command(&cfg.opts, tool) {
             let cmd = input["command"].as_str().ok_or(Invalid)?;
             return protected_branches::evaluate(cmd, &cfg.opts);
         }
@@ -731,4 +732,36 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Err(_) => ask(&cli.module),
     };
     wire.line(with_warning(output, warning))
+}
+
+#[test]
+fn guard_tool_names_match_the_example_schema() {
+    let schema: Value = serde_json::from_str(include_str!("../../../../examples/hooks/schema.json"))
+        .unwrap();
+    let modules = &schema["properties"]["modules"]["properties"];
+    let limit = format!("mcp_{}", "a".repeat(96));
+    let too_long = format!("{limit}b");
+    for module in [COMMANDS, BRANCHES, PATHS] {
+        let properties = &modules[module]["properties"];
+        let owner = if module == BRANCHES {
+            properties
+        } else {
+            &properties["rules"]["items"]["properties"]
+        };
+        let pattern = owner["tools"]["items"]["pattern"].as_str().unwrap();
+        let re = regex::Regex::new(pattern).unwrap();
+        for (name, valid) in [
+            ("Bash", true),
+            ("mcp__a.b-c__read_file", true),
+            ("McP_a.b-c_read.file", true),
+            (&limit, true),
+            (&too_long, false),
+            ("ordinary.name", false),
+            ("ordinary-name", false),
+            ("mcp__a/b__c", false),
+        ] {
+            assert_eq!(re.is_match(name), valid, "{module} schema: {name}");
+            assert_eq!(names(&serde_json::json!([name]), false).is_ok(), valid, "{name}");
+        }
+    }
 }

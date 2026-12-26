@@ -252,13 +252,14 @@ impl Overlay {
         if self.rules.is_empty() || event["hook_event_name"] != "PreToolUse" {
             return Ok(Verdict::Allow);
         }
-        let tool = event["tool_name"].as_str().ok_or(Invalid)?.trim();
+        let mut tool = ToolName::from_event(event).ok_or(Invalid)?;
+        tool.name = tool.name.trim();
         let input = &event["tool_input"];
         object(input)?;
         let mut values = Vec::new();
         strings(input, &mut values);
         let mut paths = Vec::new();
-        if let Ok(p) = tool_path(tool, input) {
+        if let Ok(p) = tool_path(tool.name, input) {
             paths.push(p);
         }
         if let Some(p) = input["notebook_path"].as_str() {
@@ -271,9 +272,9 @@ impl Overlay {
                 .match_tools
                 .iter()
                 .any(|s| {
-                    s == "*" || s.eq_ignore_ascii_case(tool)
-                        || s.eq_ignore_ascii_case(crate::event::tool_alias(tool))
-                        || crate::event::mcp_tool_matches(s, tool)
+                    s == "*" || s.eq_ignore_ascii_case(tool.name)
+                        || s.eq_ignore_ascii_case(crate::event::tool_alias(tool.name))
+                        || tool.matches(s)
                 })
             {
                 continue;
