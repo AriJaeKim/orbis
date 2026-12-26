@@ -235,6 +235,39 @@ fn binary_add_edit_and_delete_are_omitted_from_review_coverage() {
 }
 
 #[test]
+fn review_packet_keeps_utf8_paths_and_receipt_reports_both_coverage_gaps() {
+    let fix = TempGitFixture::new("fw-review-utf8-coverage");
+    let git = |args: &[&str]| run_test_git(&fix.repo, args).trim_end().to_owned();
+    git(&["config", "core.quotepath", "true"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    let asset = "画像 📝.bin";
+    fs::write(fix.repo.join(asset), b"bin\0ary").unwrap();
+    git(&["add", asset]);
+    // Windows forbids literal tabs in paths. Raw byte fixtures cover them on every OS.
+    let sub = if cfg!(windows) { "sub dir" } else { "sub\tdir" };
+    git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{base},{sub}"),
+    ]);
+    git(&["commit", "-m", "add binary and gitlink"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let svc = WorktreeService::new(fix.worktree_root.clone(), fix.repo.clone()).unwrap();
+    let input = request("default", &base, &head);
+    let diff = svc.review_diff(&input).unwrap();
+    assert!(
+        diff.packet
+            .contains(&format!("diff --git a/{asset} b/{asset}"))
+    );
+    assert!(!diff.coverage_metadata_incomplete);
+    let receipt = ReviewReceipts::default().create(&svc, input, 0).unwrap();
+    assert!(receipt.binary_contents_unreviewed);
+    assert!(receipt.submodule_contents_unreviewed);
+    assert!(!receipt.coverage_complete);
+}
+
+#[test]
 fn text_only_review_has_complete_binary_coverage() {
     let fix = TempGitFixture::new("fw-review-text-coverage");
     let git = |args: &[&str]| run_test_git(&fix.repo, args).trim_end().to_owned();

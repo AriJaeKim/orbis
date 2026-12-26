@@ -666,6 +666,8 @@ impl WorktreeService {
         let mut cmd = command();
         cmd.args([
             "-c",
+            "core.quotepath=false",
+            "-c",
             "diff.submodule=short",
             "-c",
             "diff.ignoreSubmodules=dirty",
