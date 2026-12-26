@@ -322,9 +322,11 @@ pub struct MeterPace {
 // Formatting rounds the exact binary value to decimal, ties to even. Scaling
 // by 10 first can introduce a second rounding (e.g. Python round(2.55, 1)).
 pub(crate) fn round_decimal(x: f64, places: usize) -> f64 {
-    format!("{x:.places$}")
+    let rounded: f64 = format!("{x:.places$}")
         .parse()
-        .expect("formatted finite float")
+        .expect("formatted finite float");
+    // Keep equal gaps tied under total_cmp and consistently formatted in output.
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 pub const PACE_START_SLACK_S: f64 = 60.0;
 pub const PACE_UNDER_BY: f64 = 10.0;

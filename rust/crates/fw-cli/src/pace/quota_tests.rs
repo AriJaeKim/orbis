@@ -112,6 +112,29 @@ fn live_weekly_only_needs_a_fresh_uncontradicted_boolean() {
 }
 
 #[test]
+fn live_weekly_only_rejects_unexpected_slots_in_either_order() {
+    let mut doc = live_codex();
+    let weekly = doc["meters"]["codex"]["primary"].clone();
+    doc["meters"]["codex"]["plan_type"] = json!("pro");
+    doc["meters"]["codex"]["five_hour_applicable"] = json!(false);
+    for (slot, other) in [("primary", "secondary"), ("secondary", "primary")] {
+        doc["meters"]["codex"][slot] = weekly.clone();
+        doc["meters"]["codex"][other] = Value::Null;
+        assert_eq!(live_row(&doc)["used_pct"], 37.0);
+        for unexpected in [
+            json!({"window_min": 2880, "pct": 10, "resets_at_epoch": NOW + 600.0}),
+            json!({}),
+            weekly.clone(),
+        ] {
+            doc["meters"]["codex"][other] = unexpected;
+            let row = live_row(&doc);
+            assert_eq!(row["known"], false, "{doc}");
+            assert!(row["used_pct"].is_null());
+        }
+    }
+}
+
+#[test]
 fn live_codex_checks_plan_metadata_against_observed_windows() {
     let mut doc = live_codex();
     doc["meters"]["codex"]["plan_type"] = json!("prolite");

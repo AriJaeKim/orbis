@@ -552,6 +552,8 @@ mod tests {
             ("five_hour_applicable", json!("false")),
             ("five_hour", json!({"pct": 1})),
             ("secondary", json!({"window_min": 300, "pct": 1})),
+            ("secondary", json!({"window_min": 2880, "pct": 1})),
+            ("secondary", json!({"window_min": 10080, "pct": 1})),
             ("advertised_min", json!([300, 10080])),
         ] {
             let mut bad = entry.clone();

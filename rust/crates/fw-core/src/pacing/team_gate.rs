@@ -64,17 +64,11 @@ pub fn evaluate_meter(
     auto_burn: bool,
 ) -> MeterDecision {
     let burn_mode = manual_burn || auto_burn;
-    let cap = if auto_burn && hold_at == DEFAULT_HOLD_AT_PCT {
-        QUOTA_EXHAUSTED_PCT
-    } else if manual_burn && !auto_burn {
-        hold_at.min(DEFAULT_HOLD_AT_PCT)
-    } else {
-        hold_at
-    };
-    let (Some(used), Some(gap), Some(elapsed)) = (
+    let (Some(used), Some(gap), Some(elapsed), true) = (
         usage_percent.filter(|u| (0.0..=QUOTA_EXHAUSTED_PCT).contains(u)),
         gap_pts.filter(|g| g.is_finite()),
         elapsed_pct.filter(|e| (0.0..=100.0).contains(e)),
+        hold_at.is_finite(),
     ) else {
         return MeterDecision {
             state: "hold",
@@ -84,6 +78,13 @@ pub fn evaluate_meter(
             elapsed_pct: None,
             burn_mode,
         };
+    };
+    let cap = if auto_burn && hold_at == DEFAULT_HOLD_AT_PCT {
+        QUOTA_EXHAUSTED_PCT
+    } else if manual_burn && !auto_burn {
+        hold_at.min(DEFAULT_HOLD_AT_PCT)
+    } else {
+        hold_at
     };
     let (state, reason) = if used >= cap {
         ("hold", "at_cap")
@@ -130,6 +131,27 @@ mod tests {
             assert_eq!(decision.elapsed_pct, Some(elapsed));
             assert_eq!(decision.gap_pts, Some(gap));
             assert_eq!(decision.state, state);
+        }
+    }
+
+    #[test]
+    fn small_negative_pace_gap_serializes_and_sorts_as_positive_zero() {
+        let pace = meter_pace(2.49, 459., 18000., 300., 459.);
+        assert_eq!(pace.level, "on");
+        let gap = pace.gap_pts.unwrap();
+        assert!(gap.total_cmp(&0.0).is_eq());
+        assert_eq!(serde_json::to_string(&gap).unwrap(), "0.0");
+    }
+
+    #[test]
+    fn non_finite_thresholds_hold_even_during_burn() {
+        for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (manual, auto) in [(false, false), (true, false), (false, true), (true, true)] {
+                let decision = evaluate_meter(Some(1.), Some(0.), Some(1.), threshold, manual, auto);
+                assert_eq!(decision.state, "hold");
+                assert_eq!(decision.reason, "unknown");
+                assert!(decision.gap_pts.is_none());
+            }
         }
     }
 

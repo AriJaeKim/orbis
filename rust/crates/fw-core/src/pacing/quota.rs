@@ -32,6 +32,16 @@ pub fn codex_five_hour(entry: &Map<String, Value>) -> CodexFiveHour {
     if entry.get("five_hour_applicable") != Some(&Value::Bool(false)) {
         return CodexFiveHour::Expected;
     }
+    // Inspect both raw slots before projection can discard an unexpected duration.
+    let mut slots = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|key| entry.get(key))
+        .filter(|w| !w.is_null());
+    if let Some(window) = slots.next()
+        && (window["window_min"].as_f64() != Some(WEEKLY_WINDOW_MINUTES) || slots.next().is_some())
+    {
+        return CodexFiveHour::Conflicting;
+    }
     if entry.get("plan_type").is_some_and(|v| {
         !v.as_str().is_some_and(|plan| {
             let plan = plan.trim();
@@ -40,9 +50,6 @@ pub fn codex_five_hour(entry: &Map<String, Value>) -> CodexFiveHour {
     })
         || entry.get("five_hour").is_some_and(|v| !v.is_null())
         || entry.get("session_pct").is_some_and(|v| !v.is_null())
-        || ["primary", "secondary"].iter().any(|key| {
-            entry.get(*key).is_some_and(|w| w["window_min"].as_f64() == Some(FIVE_HOUR_WINDOW_MINUTES))
-        })
         || entry.get("advertised_min").is_some_and(|v| {
             !matches!(v.as_array().map(Vec::as_slice), Some([minutes]) if minutes.as_f64() == Some(WEEKLY_WINDOW_MINUTES))
         })
