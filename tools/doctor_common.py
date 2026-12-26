@@ -35,15 +35,24 @@ REDACTED = "[REDACTED]"
 # inside a URL, or a drive-like suffix of a longer word, isn't a path start.
 _DRIVE_START = r"(?<![\w.%~-])"
 _PATH_START = r"(?<![\w.%~/\\-])"
-_HOME_WORD = r"""(?:[^\s/\\'";:,()\[\]{}]|(?<=\w)'(?=\w))+"""
+_POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://)))"
+_HOME_WORD = r"""(?:[^\s/\\'";:,=()\[\]{}]|(?<=\w)'(?=\w))+"""
+_PROFILE_ROOT = (
+    rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users[/\\]+)"
+    rf"|{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/))"
+)
+# Preserve a standalone route like path:/users/example. A path list, a file
+# URI or a path with another component must still go through redaction.
+_USER_ROUTE = re.compile(r"(?!(?i:file):)[a-zA-Z][a-zA-Z0-9+.-]+:/users/[\w.-]+")
 _STANDARD_HOME = re.compile(
-    # Keep a scheme and its slashes together. A colon alone can separate
-    # two home paths in PATH, so it cannot simply disqualify the next match.
-    rf"(?P<scheme>{_PATH_START}[a-zA-Z][a-zA-Z0-9+.-]+:[/\\]+)|"
-    rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users)"
-    rf"|{_PATH_START}(?:[/\\]+home|(?i:(?:/mnt/[a-z])?[/\\]+users)))[/\\]+"
-    # Only extend an unknown name across spaces before a separator or quote.
-    rf"""{_HOME_WORD}(?:(?: +(?!-){_HOME_WORD})+(?=[/\\'"]))?"""
+    # Leave the third slash of file:/// for the absolute path. A lone colon
+    # can separate paths, including a relative entry followed by /home.
+    rf"(?P<scheme>{_PATH_START}[a-zA-Z][a-zA-Z0-9+.-]+://)"
+    rf"|{_POSIX_START}/home/{_HOME_WORD}"
+    # Only infer multi-word profiles in standalone or quoted paths. In a
+    # command, a space can introduce another argument with its own slashes.
+    rf"""|(?:^|(?<=['"])){_PROFILE_ROOT}{_HOME_WORD}(?: +(?!-){_HOME_WORD})+(?=[/\\'"])"""
+    rf"|{_PROFILE_ROOT}{_HOME_WORD}"
 )
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -132,10 +141,14 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     if home == home.parent and not home.drive.startswith("\\\\"):
         return _STANDARD_HOME
     path = home.as_posix().rstrip("/")
-    literal = re.escape(path).replace("/", r"[/\\]{1,2}")
-    if isinstance(home, PureWindowsPath) or path.casefold().startswith("/users/"):
+    literal = re.escape(path)
+    if isinstance(home, PureWindowsPath) or not home.anchor:
+        literal = literal.replace("/", r"[/\\]{1,2}")
+    if isinstance(home, PureWindowsPath) or re.match(r"(?i)/(?:mnt/[a-z]/)?users/", path):
         literal = f"(?i:{literal})"
-    start = _DRIVE_START if home.drive else _PATH_START
+    start = _DRIVE_START if home.drive else _POSIX_START
+    if not home.anchor:
+        start = _PATH_START + r"(?:\.[/\\]{1,2})?"
     end = r"""(?=$|[/\\\s'",;:)\]}])"""
     if not home.anchor and len(home.parts) == 1:
         # A single relative name like "pass" can also be a check status.
@@ -158,7 +171,9 @@ def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> A
         return [redact_obj(item, homes=homes) for item in obj]
     if isinstance(obj, str):
         text = redact_text(obj)
-        return homes.sub(lambda match: match["scheme"] or "~", text) if homes is not None else text
+        if homes is None or _USER_ROUTE.fullmatch(text):
+            return text
+        return homes.sub(lambda match: match.groupdict().get("scheme") or "~", text)
     return obj
 
 

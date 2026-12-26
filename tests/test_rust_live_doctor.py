@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import shutil
 import socket
 import sys
@@ -598,6 +599,7 @@ class RustLiveDoctorTests(unittest.TestCase):
 
     def test_home_boundaries_preserve_urls_commands_and_delimiters(self) -> None:
         linux_home = "/home/example"
+        mac_home = "/Users/example"
         for value in (
             "/opt/bin/fw-mcp", "https://example.org/home/index", "src/Users/example",
             "https://users/example/profile", "path:/users/example", r"dir:\users\example",
@@ -606,6 +608,9 @@ class RustLiveDoctorTests(unittest.TestCase):
                 self.assertEqual(doctor.redact_obj(value), value)
         for value, expected in (
             ("file:///C:/Users/example/file", "file:///~/file"),
+            ("file:///home/example/report.txt", "file://~/report.txt"),
+            ("file:///Users/example/report.txt", "file://~/report.txt"),
+            ("file:/users/example", "file:~"),
             (r"\\?\C:\Users\example\file", r"\\?\~\file"),
             ("/users/example/file", "~/file"),
             ("/UsErS/example/file", "~/file"),
@@ -614,8 +619,16 @@ class RustLiveDoctorTests(unittest.TestCase):
             ("{'path': '/home/example'}", "{'path': '~'}"),
             (r"PATH=C:\Users\example;C:\Windows\System32", r"PATH=~;C:\Windows\System32"),
             ("PATH=/home/example:/usr/bin", "PATH=~:/usr/bin"),
+            ("PATH=bin:/home/example/bin", "PATH=bin:~/bin"),
+            ("PATH=bin:/Users/example/bin", "PATH=bin:~/bin"),
+            ("bin:/users/example/bin", "bin:~/bin"),
             ("PATH=/home/example:/Users/example/bin", "PATH=~:~/bin"),
             (f"python {linux_home} script.py", "python ~ script.py"),
+            (f"python {linux_home} scripts/check.py --flag", "python ~ scripts/check.py --flag"),
+            (f"error in {linux_home} reading .claude/settings.json", "error in ~ reading .claude/settings.json"),
+            (f'python {linux_home} env="prod"', 'python ~ env="prod"'),
+            (f"{linux_home}=home", "~=home"),
+            (f"python {mac_home} scripts/check.py", "python ~ scripts/check.py"),
             ("(/home/example), [/Users/example]", "(~), [~]"),
         ):
             with self.subTest(value=value):
@@ -623,13 +636,19 @@ class RustLiveDoctorTests(unittest.TestCase):
 
     def test_configured_home_boundaries(self) -> None:
         mac_home = PurePosixPath("/Users") / "Example Person"
+        wsl_home = PurePosixPath("/mnt/c/Users") / "Example Person"
         for home, value, expected in (
             (PureWindowsPath(r"\\server\Example$"), r"\\SERVER\example$\bin", r"~\bin"),
             (PureWindowsPath(r"\\server\Example$"), r"\\server\Example$", "~"),
             (PureWindowsPath(r"D:\Profiles\Example"), r"PATH=D:\Profiles\example;C:\Windows", r"PATH=~;C:\Windows"),
             (PureWindowsPath(r"D:\Profiles\Example"), r"error (D:\Profiles\example)", "error (~)"),
             (mac_home, str(mac_home).lower(), "~"),
+            (wsl_home, str(wsl_home).upper(), "~"),
+            (PurePosixPath("/srv/work/me"), "file:///srv/work/me/file", "file://~/file"),
+            (PurePosixPath("profiles/example"), "python ./profiles/example/hook.py", "python ~/hook.py"),
+            (PureWindowsPath("profiles/example"), r"python .\profiles\example\hook.py", r"python ~\hook.py"),
             (PurePosixPath("/Users/example"), "path:/users/example", "path:/users/example"),
+            (PurePosixPath("/Users/example"), r"dir:\users\example", r"dir:\users\example"),
             (PurePosixPath("pass"), "pass", "pass"),
             (PurePosixPath("pass"), "pass/bin", "~/bin"),
             (PurePosixPath("/srv/work/me"), "/srv/work/me2/file", "/srv/work/me2/file"),
@@ -638,6 +657,9 @@ class RustLiveDoctorTests(unittest.TestCase):
         ):
             with self.subTest(value=value):
                 self.assertEqual(doctor.redact_obj(value, homes=doctor.home_pattern(home)), expected)
+
+    def test_custom_pattern_without_scheme_group(self) -> None:
+        self.assertEqual(doctor.redact_obj("/custom/bin", homes=re.compile("/custom")), "~/bin")
 
     def test_relative_home_in_cli_json(self) -> None:
         home = Path("profiles") / "example-user"
