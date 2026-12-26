@@ -120,7 +120,7 @@ mod schedule_admission_tests {
             for (name, model) in [("antigravity_claude", "claude-opus-5-5"),
                 ("agy", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")] {
                 let result = schedule_runner::admission::admit_pin(
-                    &Snapshot { status: &status, providers: &providers }, name, Some(model),
+                    &Snapshot { status: &status, providers: &providers }, name, Some(model), None,
                     &policy, store.load().ok().as_ref(), phase == "corrupt", ComputeContext::default(), false, None, fixed_now());
                 if phase == "off" {
                     result.unwrap();
@@ -185,6 +185,7 @@ mod schedule_admission_tests {
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
                 None,
+                None,
                 &AutoRoutePolicy::default(),
                 None,
                 false,
@@ -216,7 +217,7 @@ mod schedule_admission_tests {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let admit = |author| schedule_runner::admission::admit_pin(
             &Snapshot { status: &status, providers: &providers },
-            "claude", None, &AutoRoutePolicy::default(), None, false,
+            "claude", None, None, &AutoRoutePolicy::default(), None, false,
             ComputeContext { blind_review: true, author_provider: Some(author), ..Default::default() },
             false, None, fixed_now(),
         );
@@ -432,6 +433,7 @@ mod schedule_admission_tests {
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
                 None,
+                None,
                 &AutoRoutePolicy::default(),
                 Some(&state),
                 false,
@@ -485,6 +487,7 @@ mod schedule_admission_tests {
         schedule_runner::admission::admit_pin(
             &Snapshot { status: &stale_held, providers: &providers },
             "codex",
+            None,
             None,
             &AutoRoutePolicy::default(),
             Some(&burn_state),
@@ -660,6 +663,7 @@ mod schedule_admission_tests {
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
                 None,
+                None,
                 &AutoRoutePolicy::default(),
                 None,
                 true,
@@ -674,6 +678,7 @@ mod schedule_admission_tests {
         schedule_runner::admission::admit_pin(
             &Snapshot { status: &status, providers: &providers },
             "codex",
+            None,
             None,
             &AutoRoutePolicy::default(),
             None,

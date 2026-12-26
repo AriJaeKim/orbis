@@ -240,6 +240,7 @@ impl PromptExecutorScheduleDispatcher {
                 &Snapshot { status, providers },
                 &req.provider,
                 req.model.as_deref(),
+                req.effort.as_deref(),
                 &admission::schedule_policy(&req, toggle_state.as_ref()),
                 toggle_state.as_ref(),
                 toggle_unavailable,

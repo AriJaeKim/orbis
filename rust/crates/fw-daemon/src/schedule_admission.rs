@@ -1,7 +1,7 @@
 //! Private scheduler admission. Only the scheduler supplies the role. A pacing
 //! exemption never manufactures a healthy meter or an enabled endpoint.
 use super::*;
-use crate::dispatch_eval::{self, ModelTier};
+use crate::dispatch_eval;
 use crate::host::{MemoryPressure, MemorySnapshot};
 use fw_core::policy_eval::compute::{ComputeContext, LOCAL_RAM_CEILING_PCT};
 
@@ -194,11 +194,45 @@ pub(in crate::web_host_routes) fn schedule_policy(
     policy
 }
 
+/// A scheduled target is already chosen. A different model's eligibility says
+/// nothing about this pin, even when it uses the same quota meter.
+pub(super) fn check_cloud_pin(
+    snap: &Snapshot<'_>,
+    kind: ProviderKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+    policy: &AutoRoutePolicy,
+    context: ComputeContext,
+    now: DateTime<Utc>,
+) -> Result<(), &'static str> {
+    if context.blind_review {
+        let author = context.author_provider.ok_or("missing_author_provider")?;
+        if author == kind {
+            return Err("blind_review_same_provider");
+        }
+    }
+    let name = kind.as_str();
+    if dispatch_eval::provider_is_disabled(snap.providers, kind)
+        || !crate::managed::allows(policy.managed.as_ref(), name)
+    {
+        return Err("provider_disabled");
+    }
+    if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto"))
+        && (!dispatch_eval::catalog_allows(snap.providers, kind, id, effort)
+            || !policy.is_candidate_capable(name, id))
+    {
+        return Err("scheduled_model_unavailable");
+    }
+    let reading = dispatch_eval::read_cloud_meter(snap.status, kind, now);
+    dispatch_eval::check_cloud_quota(snap.providers, kind, &reading)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_pin(
     snap: &Snapshot<'_>,
     name: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     policy: &AutoRoutePolicy,
     toggle_state: Option<&ToggleState>,
     toggle_unavailable: bool,
@@ -234,33 +268,27 @@ pub(crate) fn admit_pin(
         return Err("scheduled_thread_provider_unavailable".into());
     }
     if let Some(kind) = cloud_kind(name) {
-        let decision = evaluate_for_tier(
-            &request(context, kind),
-            status,
-            snap.providers,
-            memory,
+        check_cloud_pin(
+            &Snapshot { status, providers: snap.providers },
+            kind,
+            model,
+            effort,
+            policy,
+            context,
             now,
-            TierSelection {
-                is_orchestrator,
-                tier: Some(ModelTier::MidWeight),
-                rule: None,
-                policy: Some(policy),
-            },
-            |candidate| candidate == kind,
-        );
-        if !decision.allowed || decision.provider != Some(kind) {
-            return Err(decision
-                .considered_providers
-                .iter()
-                .find(|c| c.provider == kind)
-                .map_or(decision.reason, |c| c.reason.clone()));
-        }
+        )?;
     } else {
         // An unclassified endpoint cannot establish independent authorship.
         if context.blind_review {
             return Err("blind_review_provider_unverified".into());
         }
         let id = crate::threads::project_assignment::canonical(name)?;
+        if let Some(kind) = ProviderKind::ALL.into_iter().find(|k| k.as_str() == id)
+            && let Some(model) = model.filter(|m| !matches!(*m, "" | "auto"))
+            && !dispatch_eval::catalog_allows(snap.providers, kind, model, None)
+        {
+            return Err("scheduled_model_unavailable".into());
+        }
         if !matches!(id.as_str(), "qwen4" | "bonsai" | "colab")
             && snap.providers[name]["available"] != true
         {

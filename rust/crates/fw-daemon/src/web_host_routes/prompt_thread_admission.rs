@@ -291,6 +291,7 @@ pub(super) fn admit_thread<'a>(
                         &admit_snap,
                         provider,
                         req.model.as_deref(),
+                        req.effort.as_deref(),
                         &policy,
                         state.as_ref(),
                         toggle_unavailable,

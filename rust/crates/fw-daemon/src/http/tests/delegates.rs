@@ -134,6 +134,26 @@ fn auto_delegate_live_guards_prevent_creation() {
 }
 
 #[test]
+fn dispatch_eval_unpinned_local_respects_catalog_and_disabled_rows() {
+    let (_root, mut svc, _) = session_harness();
+    svc.loopback_executor = Some(crate::web_host_routes::tests::text_executor(true, false, false));
+    let policy = crate::auto_router::AutoRoutePolicy {
+        task: Some(crate::dispatch_eval::DispatchEvalRequest::inferred("", &[])),
+        ..Default::default()
+    };
+    let rule = crate::auto_task_routing::default_rules().remove(0);
+    let status = json!({});
+    let select = |providers: &Value| dispatch_evaluate::preferred_loopback(
+        &svc, &Snapshot { status: &status, providers }, &policy, &rule,
+        Some(40.), at(NOW), false, |_| true,
+    ).map(|(_, _, model)| model);
+    let model = select(&json!({})).unwrap();
+    assert_eq!(select(&json!({"qwen4":{"models":["other"]}})), None);
+    assert_eq!(select(&json!({"qwen4":{"models":[{"id":model,"enabled":false}]}})), None);
+    assert_eq!(select(&json!({"qwen4":{"models":[model]}})), Some(model));
+}
+
+#[test]
 fn dispatch_eval_local_pin_requires_the_exact_live_text_endpoint() {
     use crate::auto_router::AutoRoutePolicy;
     let (_root, mut svc, _) = session_harness();

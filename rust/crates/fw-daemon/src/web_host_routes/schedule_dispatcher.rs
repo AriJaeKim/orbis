@@ -204,7 +204,7 @@ impl PromptExecutorScheduleDispatcher {
         let mut preferred = preferred.filter(|(provider, model)| {
             let admitted = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
-                provider, model.as_deref(), &policy, state.as_ref(), toggle_unavailable,
+                provider, model.as_deref(), req.effort.as_deref(), &policy, state.as_ref(), toggle_unavailable,
                 Default::default(), is_orchestrator, memory, (self.now_fn)(),
             ).is_ok();
             if !admitted {

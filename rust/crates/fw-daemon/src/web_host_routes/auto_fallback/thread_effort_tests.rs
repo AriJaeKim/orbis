@@ -4,6 +4,36 @@ use super::*;
 const LIGHT: usize = 0;
 const COMPLEX: usize = 2;
 
+#[test]
+fn light_retry_never_reclassifies_an_exhausted_rule_as_standard() {
+    for has_luna in [false, true] {
+        let exec = Runner {
+            tool: false,
+            failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
+            calls: Mutex::default(),
+        };
+        let mut ctx = context(true);
+        ctx.providers["claude"]["enabled"] = json!(true);
+        ctx.providers["codex"]["models"] = json!([
+            "gpt-6.2-sol", {"id":"gpt-6-luna", "enabled":has_luna}
+        ]);
+        ctx.status["model_burn_modes"] = json!({"gpt-6.2-sol":true});
+        ctx.task_rule = Some(crate::auto_task_routing::default_rules().remove(LIGHT));
+        let mut req = request();
+        req.provider = "claude".into();
+        req.model = Some("claude-haiku-5-5".into());
+        req.effort = Some("low".into());
+        let result = dispatch_auto(&exec, &req, None, ctx, &mut || {});
+        assert_eq!(result.is_ok(), has_luna);
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1 + usize::from(has_luna));
+        if has_luna {
+            assert_eq!(calls[1].model.as_deref(), Some("gpt-6-luna"));
+            assert_eq!(calls[1].effort.as_deref(), Some("low"));
+        }
+    }
+}
+
 /// The first provider fails and the task rule moves the prompt to Codex.
 #[test]
 fn a_failover_keeps_the_thread_level_the_next_model_supports() {

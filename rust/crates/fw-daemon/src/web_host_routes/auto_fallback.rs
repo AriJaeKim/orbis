@@ -70,7 +70,6 @@ pub(crate) fn dispatch_auto(
     let mut capacity_refused = false;
     let mut cloud_capacity = false;
     let mut tried_loopback = initial_request.provider == "auto";
-    let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
     let mut last_err: Option<PromptError> = None;
     let mut no_eligible_provider = false;
@@ -368,10 +367,10 @@ pub(crate) fn dispatch_auto(
                     } else {
                         let mut picked: Option<(String, Option<String>, Option<String>, bool)> =
                             None;
-                        if !task_fallback_exhausted
-                            && let Some(ref rule) = ctx.task_rule
-                        {
-                            match select_task_route_from_providers(
+                        // A resolved rule owns the tier for the whole retry chain.
+                        // Reclassifying after exhaustion can promote a Light task to Sol.
+                        if let Some(ref rule) = ctx.task_rule {
+                            if !task_fallback_exhausted && let Ok(route) = select_task_route_from_providers(
                                 &Snapshot { status: &ctx.status, providers: &remaining_providers },
                                 rule,
                                 Some(&ctx.policy),
@@ -380,20 +379,14 @@ pub(crate) fn dispatch_auto(
                                 false,
                                 ctx.now,
                             ) {
-                                Ok(route) => {
-                                    picked = Some((
-                                        route.provider,
-                                        Some(route.model),
-                                        Some(route.effort.as_str().to_owned()),
-                                        false,
-                                    ));
-                                }
-                                Err(_) => {
-                                    task_fallback_exhausted = true;
-                                }
+                                picked = Some((
+                                    route.provider,
+                                    Some(route.model),
+                                    Some(route.effort.as_str().to_owned()),
+                                    false,
+                                ));
                             }
-                        }
-                        if picked.is_none() && !ctx.task_rule.as_ref().is_some_and(|r|r.is_pro()) && ctx.policy.allows_tier(AutoRouteTier::Cloud) {
+                        } else if ctx.policy.allows_tier(AutoRouteTier::Cloud) {
                             match select_cloud_candidate(
                                 &ctx.status,
                                 &remaining_providers,
@@ -419,7 +412,7 @@ pub(crate) fn dispatch_auto(
                                 Err(_) => {}
                             }
                         }
-                        if picked.is_none() && !ctx.task_rule.as_ref().is_some_and(|r|r.is_pro()) && !cloud_capacity
+                        if picked.is_none() && ctx.task_rule.is_none() && !cloud_capacity
                             && !matches!(last_err, Some(PromptError::ForbiddenModel(_)))
                             && !tried_loopback
                             && ctx.local_auto_fallback

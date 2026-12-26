@@ -164,6 +164,7 @@ pub(super) fn preferred_loopback(
                 let local = if name == "bonsai" { ProviderKind::Bonsai } else { ProviderKind::Qwen4 };
                 let ceiling = f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT);
                 if crate::dispatch_eval::provider_is_disabled(snap.providers, local)
+                    || !crate::dispatch_eval::catalog_allows(snap.providers, local, model, None)
                     || ram.is_none_or(|pct| pct >= ceiling)
                     || ((snap.status["meters"][name].is_object() || snap.status[name].is_object())
                         && crate::dispatch_eval::check_local_online(

@@ -31,7 +31,7 @@ mod ml_isolation_tests;
 mod quota_tests;
 mod request;
 pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier};
-pub(crate) use models::{model_for, select_tier, tier_models};
+pub(crate) use models::{catalog_allows, model_for, select_tier, tier_models};
 use models::{RankedChoice, Selector};
 
 use crate::{
@@ -733,14 +733,9 @@ fn worker_caps(providers: &Value, provider: ProviderKind, saved: (f64, f64)) -> 
 pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: DateTime<Utc>) -> bool {
     ProviderKind::ALL.into_iter().filter(|p| p.has_weekly_quota())
         .find(|p| crate::web_host_routes::provider_name_aliases(p.as_str()).contains(&name))
-        .is_some_and(|kind| is_demo_object(status) || match read_cloud_meter(status, kind, now) {
-            MeterReading::Unusable(_) => true,
-            MeterReading::Known { session, weekly, limit_reached } => {
-                let (five_cap, week_cap) =
-                    worker_caps(providers, kind, usage::saved_worker_caps(status, None, kind));
-                limit_reached || session.is_some_and(|w| w.pct >= five_cap)
-                    || weekly.is_some_and(|w| w.pct >= week_cap)
-            }
+        .is_some_and(|kind| {
+            is_demo_object(status)
+                || check_cloud_quota(providers, kind, &read_cloud_meter(status, kind, now)).is_err()
         })
 }
 
@@ -985,6 +980,25 @@ pub(crate) fn check_local_online(
     Err(offline)
 }
 
+/// Exact schedule pins and ranked candidates share the same meter gates.
+pub(crate) fn check_cloud_quota(
+    providers: &Value,
+    provider: ProviderKind,
+    reading: &MeterReading,
+) -> Result<(), &'static str> {
+    let (session, weekly, limit_reached) = match reading {
+        MeterReading::Unusable(why) => return Err(why),
+        MeterReading::Known { session, weekly, limit_reached } => {
+            (session, weekly.ok_or("unknown_telemetry")?, *limit_reached)
+        }
+    };
+    let (hard_session, hard_week) = worker_caps(providers, provider);
+    if limit_reached || session.is_some_and(|w| w.pct >= hard_session) || weekly.pct >= hard_week {
+        return Err("hard_cap");
+    }
+    Ok(())
+}
+
 /// Evaluates a dispatch request deterministically at `now` with an optional
 /// live [`MemorySnapshot`] (takes precedence over host memory embedded in `status`).
 #[must_use]
@@ -1104,37 +1118,17 @@ pub(crate) fn evaluate_for_tier(
             within_budget = false;
             reject_reason = Some("local_ram_unavailable");
         } else if let Some(reading) = reading {
-            match reading {
-                MeterReading::Unusable(why) => {
+            if let MeterReading::Known { session, weekly, .. } = &reading {
+                session_pct = session.map(|w| w.pct);
+                weekly_pct = weekly.map(|w| w.pct);
+            }
+            if let Err(why) = check_cloud_quota(providers, provider, &reading) {
+                if why == "hard_cap" {
+                    within_quota = false;
+                } else {
                     login_valid = false;
-                    reject_reason = Some(why);
                 }
-                MeterReading::Known {
-                    session,
-                    weekly,
-                    limit_reached,
-                } => {
-                    session_pct = session.map(|w| w.pct);
-                    weekly_pct = weekly.map(|w| w.pct);
-                    // Saved caps and reserves are worker pacing, which orchestrators bypass.
-                    let saved = if selection.is_orchestrator {
-                        (WORKER_CAP_PCT, WORKER_CAP_PCT)
-                    } else {
-                        usage::saved_worker_caps(status, None, provider)
-                    };
-                    let (hard_session, hard_week) = worker_caps(providers, provider, saved);
-
-                    if weekly_pct.is_none() {
-                        login_valid = false;
-                        reject_reason = Some("unknown_telemetry");
-                    } else if limit_reached
-                        || session_pct.is_some_and(|s| s >= hard_session)
-                        || weekly_pct.is_some_and(|w| w >= hard_week)
-                    {
-                        within_quota = false;
-                        reject_reason = Some("hard_cap");
-                    }
-                }
+                reject_reason = Some(why);
             }
         } else if let Err(why) = check_local_online(provider, status, providers, now) {
             installed = false;

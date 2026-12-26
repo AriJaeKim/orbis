@@ -3,7 +3,7 @@
 use crate::dispatch_eval::{EffortLevel, ModelTier, ProviderKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_RULES: usize = 24;
 const MAX_PRO_RULES: usize = 50;
@@ -64,6 +64,19 @@ impl TaskTier {
     pub(crate) fn models(self, providers: &Value) -> impl Iterator<Item = (ProviderKind, &str)> {
         crate::dispatch_eval::tier_models(self.model_tier(), providers)
     }
+
+    // Rules persist a model ID without a provider. Only advertise IDs that can
+    // resolve to a single provider, even when discovery repeats a row.
+    fn pins(self, providers: &Value) -> BTreeMap<&str, Option<ProviderKind>> {
+        let mut pins = BTreeMap::new();
+        for (provider, id) in self.models(providers) {
+            let owner = pins.entry(id).or_insert(Some(provider));
+            if *owner != Some(provider) {
+                *owner = None;
+            }
+        }
+        pins
+    }
 }
 
 pub(crate) fn model_choices(providers: &Value) -> impl Serialize + '_ {
@@ -77,12 +90,12 @@ pub(crate) fn model_choices(providers: &Value) -> impl Serialize + '_ {
     ]
         .map(|tier| {
             let models: Vec<_> = std::iter::once(AUTO_MODEL)
-                .chain(tier.models(providers).map(|(_, model)| model).collect::<BTreeSet<_>>())
+                .chain(tier.pins(providers).into_iter().filter_map(|(id, owner)| owner.map(|_| id)))
                 .collect();
             (tier, models)
         })
         .into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>()
+        .collect::<BTreeMap<_, _>>()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,11 +210,8 @@ impl AutoRoutingRule {
         if !self.is_pinned() {
             return None;
         }
-        let mut matches = self.tier.models(providers)
-            .filter(|(_, model)| *model == self.model)
-            .map(|(provider, _)| provider);
-        let provider = matches.next()?;
-        matches.all(|other| other == provider).then_some((provider, self.model.as_str()))
+        let provider = self.tier.pins(providers).get(self.model.as_str()).copied().flatten()?;
+        Some((provider, self.model.as_str()))
     }
 
     fn validate(&self) -> Result<(), &'static str> {

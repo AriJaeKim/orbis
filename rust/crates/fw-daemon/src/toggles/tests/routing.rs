@@ -5,7 +5,8 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     let root = temp_root("toggles-auto-routing");
     let store = ToggleStore::new(&root);
     let (status, mut providers) = snap_values();
-    providers["codex"] = json!({"models":["gpt-6-luna", "next-standard", "gpt-6.2-sol"]});
+    providers["codex"] = json!({"models":["gpt-6-luna", "next-standard", "gpt-6.2-sol", "shared-id"]});
+    providers["claude"] = json!({"models":["shared-id", "claude-sonnet-5-5"]});
     let snap = Snapshot {
         status: &status,
         providers: &providers,
@@ -38,6 +39,7 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     });
     fs::write(store.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
     let initial = parsed_body(&route("GET", TOGGLES_PATH, None));
+    assert!(!initial["auto_routing_models"]["standard"].as_array().unwrap().contains(&json!("shared-id")));
     let key = "prefer_local_colab_mesh_delegates";
     assert_eq!(initial["toggles"][key], false);
     for (method, enabled) in [("POST", true), ("PATCH", false)] {
@@ -85,6 +87,8 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     wrong_model[3]["model"] = json!("claude-opus-5-5");
     let mut missing_model = rules.clone();
     missing_model[1]["model"] = json!("absent-standard");
+    let mut ambiguous = rules.clone();
+    ambiguous[1]["model"] = json!("shared-id");
     let mut wrong_effort = rules.clone();
     wrong_effort[3]["effort"] = json!("high");
     let mut duplicate_id = rules.clone();
@@ -92,6 +96,7 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     for bad in [
         json!(wrong_model),
         json!(missing_model),
+        json!(ambiguous),
         json!(wrong_effort),
         json!(duplicate_id),
         json!([]),

@@ -38,7 +38,9 @@ Each entry under `"providers": { "<id>": { ... } }` also accepts an optional `"s
 
 The daemon checks each configured model against task tier, capability, ML isolation, burn mode, remaining quota and supported effort. Equal candidates sort by model ID, then provider ID. The provider's best eligible model represents it in the fallback list. The settings menu lists models by tier and includes compatible saved pins.
 
-Built-in models retain their tier when configured by ID. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. Burn mode cannot promote a Light task to Sol, bypass a quota hold or override ML isolation. A saved Complex Sol pin remains valid when the provider offers Sol.
+Built-in models retain their tier when configured by ID. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. If multiple providers offer the same ID in one tier, automatic selection can still use it. Settings omit that ID from the tier's pin menu because saved rules identify the model alone.
+
+Retries keep the resolved task tier. If no eligible model remains in that tier, the task stops. Burn mode cannot promote a Light task to Sol, bypass a quota hold or override ML isolation. A saved Complex Sol pin remains valid when the provider offers Sol. Configured model lists also constrain local text delegates and scheduled pins. A scheduled Astra trigger requires Astra at the requested effort, including Low for a pre-stall retry.
 
 ### Fail-Closed Security Rules
 

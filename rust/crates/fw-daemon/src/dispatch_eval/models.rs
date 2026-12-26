@@ -80,12 +80,19 @@ fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
     Some(Candidate { model, efforts })
 }
 
+fn configured_models(provider: ProviderKind, providers: &Value) -> Option<&Value> {
+    provider_entry(providers, provider)
+        .and_then(|p| p.get("models"))
+        .filter(|rows| !rows.as_array().is_some_and(Vec::is_empty))
+}
+
 fn candidates(provider: ProviderKind, providers: &Value) -> impl Iterator<Item = Candidate<'_>> {
-    let rows = provider_entry(providers, provider).and_then(|p| p.get("models"));
-    let defaults = rows.is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
+    let rows = configured_models(provider, providers);
     CATALOG
         .iter()
-        .filter(move |m| defaults && m.provider == provider && !FORBIDDEN_MODELS.contains(&m.id))
+        .filter(move |m| {
+            rows.is_none() && m.provider == provider && !FORBIDDEN_MODELS.contains(&m.id)
+        })
         .map(|&model| Candidate {
             model,
             efforts: None,
@@ -96,6 +103,26 @@ fn candidates(provider: ProviderKind, providers: &Value) -> impl Iterator<Item =
                 .flatten()
                 .filter_map(move |row| configured(provider, row)),
         )
+}
+
+/// A live endpoint or an explicit schedule may name a custom model without a
+/// discovery list. A configured list, however, constrains that exact target.
+pub(crate) fn catalog_allows(
+    providers: &Value,
+    provider: ProviderKind,
+    model: &str,
+    effort: Option<&str>,
+) -> bool {
+    if configured_models(provider, providers).is_none() {
+        return true;
+    }
+    candidates(provider, providers).any(|c| {
+        c.model.id.eq_ignore_ascii_case(model)
+            && effort.is_none_or(|level| {
+                c.efforts
+                    .is_none_or(|levels| levels.iter().any(|v| v == level))
+            })
+    })
 }
 
 pub(crate) fn tier_models(
