@@ -88,6 +88,9 @@ pub(crate) fn checkpoint(root_dir: &Path, dir: &Path, node: &str, id: &str) -> O
 pub(crate) fn prefer_bookmark(root: &Path, dir: &Path, c: &mut Checkpoint) -> Option<()> {
     let store = crate::threads::ThreadStore::open(root).ok()?;
     let key = crate::threads::ThreadKey::parse(&format!("t3:{}", c.source_thread_id)).ok()?;
+    // Dispatch publishes the snapshot before it can record a receipt. A refusal
+    // can still roll it back, so defer the checkpoint until dispatch releases it.
+    let _prompt = store.try_lock_thread_prompt(key.reservation_id()).ok()??;
     if !crate::t3_handoff::profile_ready(root, &c.source_thread_id).ok()? {
         return None;
     }

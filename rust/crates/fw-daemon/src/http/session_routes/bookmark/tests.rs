@@ -313,41 +313,47 @@ fn manual_restore_returns_409_while_restore_lock_held_and_succeeds_after_release
         "source": "external_hook",
         "summary": "Lock-guarded manual restore"
     });
-    let saved = request(
-        root,
-        "POST",
-        "main-console",
-        "bookmark",
-        &payload.to_string(),
-        200,
-    );
-    let sha = saved["content_sha256"].as_str().unwrap().to_owned();
-
     let store = ThreadStore::open(root).unwrap();
-    let restore_lock = store
-        .try_lock_thread_restore("main-console")
-        .unwrap()
-        .expect("acquire restore lock");
+    let cases: [(&str, &[&str]); 3] = [
+        ("main-console", &["main-console", "orbis%3Amain-console"]),
+        ("t3:mcp:1", &["t3%3Amcp%3A1"]),
+        (
+            "t3:thread:delegated-task:x%3A1",
+            &["t3%3Athread%3Adelegated-task%3Ax%253A1"],
+        ),
+    ];
+    for (target, aliases) in cases {
+        let id = aliases[0];
+        let saved = request(root, "POST", id, "bookmark", &payload.to_string(), 200);
+        let sha = saved["content_sha256"].as_str().unwrap();
+        let restore_lock = store.try_lock_thread_restore(target).unwrap().unwrap();
+        let key = ThreadKey::parse(target).unwrap();
+        let staged = target.starts_with("t3:").then(|| {
+            store
+                .stage_t3_snapshot(&key, "unconfirmed handoff", Utc::now(), |_, _| Some(()))
+                .unwrap()
+                .unwrap()
+                .0
+        });
+        for alias in aliases {
+            let conflict = request(root, "POST", alias, "restore", "", 409);
+            assert_eq!(conflict["error"]["code"], "restore_already_in_flight");
+        }
+        if let Some(tx) = staged {
+            store.rollback_t3_snapshot(&key, tx).unwrap();
+        }
+        let profile_before = request(root, "GET", id, "profile", "", 200);
+        assert!(profile_before["runtime"]["last_restore_sha"].is_null());
+        drop(restore_lock);
 
-    for id in ["main-console", "orbis%3Amain-console"] {
-        let conflict = request(root, "POST", id, "restore", "", 409);
-        assert_eq!(conflict["error"]["code"], "restore_already_in_flight");
+        let restored = request(root, "POST", id, "restore", "", 200);
+        assert_eq!(restored["content_sha256"], sha);
+        assert_eq!(restored["last_restore_sha"], sha);
+        let profile_after = request(root, "GET", id, "profile", "", 200);
+        assert_eq!(profile_after["runtime"]["last_restore_sha"], sha);
+        assert!(
+            store.try_lock_thread_restore(target).unwrap().is_some(),
+            "manual restore must release restore lock on completion"
+        );
     }
-    let profile_before = request(root, "GET", "main-console", "profile", "", 200);
-    assert!(profile_before["runtime"]["last_restore_sha"].is_null());
-
-    drop(restore_lock);
-
-    let restored = request(root, "POST", "main-console", "restore", "", 200);
-    assert_eq!(restored["content_sha256"], sha);
-    assert_eq!(restored["last_restore_sha"], sha);
-    let profile_after = request(root, "GET", "main-console", "profile", "", 200);
-    assert_eq!(profile_after["runtime"]["last_restore_sha"], sha);
-    assert!(
-        store
-            .try_lock_thread_restore("main-console")
-            .unwrap()
-            .is_some(),
-        "manual restore must release restore lock on completion"
-    );
 }

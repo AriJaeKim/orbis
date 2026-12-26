@@ -30,7 +30,7 @@ pub(super) fn respond(
     };
     let threads = svc.thread_store();
     let native = key.as_str().strip_prefix("orbis:");
-    let target = native.unwrap_or(key.as_str());
+    let target = key.reservation_id();
     // Reserve across the whole operation, but never hold the store mutex across T3 I/O.
     let (_prompt, _restore) = {
         let Ok(store) = threads.lock() else {

@@ -272,6 +272,36 @@ fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
 }
 
 #[test]
+fn context_actions_transfer_defers_staged_snapshot_until_dispatch_rolls_back() {
+    let dir = TempDir::new("transfer-staged-snapshot");
+    let root = dir.path();
+    let store = ThreadStore::open(root).unwrap();
+    let key = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    let now = chrono::Utc::now();
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(serde_json::json!({"summary":"original notes"})).unwrap();
+    let original = store.save_bookmark(&key, input.into(), now).unwrap();
+    let prompt = store.try_lock_thread_prompt(key.as_str()).unwrap().unwrap();
+    let (tx, _) = store.stage_t3_snapshot(&key, "unconfirmed handoff", now, |_, _| Some(()))
+        .unwrap().unwrap();
+    let (profile, staged) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.pending_t3_context.is_none());
+    assert_eq!(staged.unwrap(), tx.verified);
+
+    let mut checkpoint = release().checkpoint;
+    let before = checkpoint.clone();
+    assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
+    assert!(checkpoint == before);
+    store.rollback_t3_snapshot(&key, tx).unwrap();
+    drop(prompt);
+
+    prefer_bookmark(root, root, &mut checkpoint).unwrap();
+    assert_eq!(checkpoint.handoff_summary, "original notes");
+    assert_eq!(checkpoint.bookmark_sha256, Some(original.bookmark.content_sha256));
+    assert!(store.try_lock_thread_prompt(key.as_str()).unwrap().is_some());
+}
+
+#[test]
 fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text() {
     let dir = TempDir::new("transfer-queued-reset");
     let root = dir.path();
@@ -289,6 +319,10 @@ fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text()
     assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
     db.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES
         ('mcp:launch:example','queued','completed')").unwrap();
+    let prompt = store.try_lock_thread_prompt(key.as_str()).unwrap().unwrap();
+    assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
+    assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_some());
+    drop(prompt);
     prefer_bookmark(root, root, &mut checkpoint).unwrap();
     checkpoint.sanitize().unwrap();
     let (profile, verified) = store.load_bookmark_with_profile(&key).unwrap();

@@ -31,6 +31,11 @@ impl ThreadKey {
         &self.0
     }
 
+    /// Native prompt locks predate surface prefixes. T3 uses the full canonical key.
+    pub(crate) fn reservation_id(&self) -> &str {
+        self.0.strip_prefix("orbis:").unwrap_or(&self.0)
+    }
+
     pub fn storage_key(&self) -> String {
         let (surface, raw) = self.0.split_once(':').expect("validated thread key");
         let digest = format!("{:x}", Sha256::digest(raw));
