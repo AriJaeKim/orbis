@@ -18,8 +18,7 @@ function ModalFailure({ name, children, onDismiss }: Props & { onDismiss: () => 
     focusModalOnOpen(dialog.current);
     const keyDown = (event: KeyboardEvent) => {
       const handled = handleModalKeyDown(event, dialog.current, document.activeElement, onDismiss);
-      // Keep shortcuts from opening another overlay above the recovery actions.
-      if (handled !== "none" || event.ctrlKey || event.metaKey) event.stopPropagation();
+      if (handled !== "none") event.stopPropagation();
     };
     document.addEventListener("keydown", keyDown);
     return () => document.removeEventListener("keydown", keyDown);

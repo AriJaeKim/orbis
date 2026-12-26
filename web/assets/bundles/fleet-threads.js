@@ -38,8 +38,9 @@
 
   function cancel() {
     clearTimeout(timer);
-    pending?.abort();
+    const controller = pending;
     pending = null;
+    controller?.abort();
   }
 
   function pause() {

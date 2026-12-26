@@ -16,13 +16,18 @@ vi.mock("@tauri-apps/api/core", () => ({
 /// Stands in for a modal chunk that cannot load: it fails whether the modal is open or closed.
 const broken = vi.hoisted(() => ({
   modals: false,
+  loadProject: vi.fn(() => Promise.reject(new Error("project chunk missing"))),
   loadSettings: vi.fn<() => Promise<{ default: typeof import("./OnboardingModal").OnboardingModal }>>(),
 }));
 
 vi.mock("./lazyPanels", async (importOriginal) => {
   const real = await importOriginal<typeof import("./lazyPanels")>();
   const settings = real.lazyPanel(broken.loadSettings);
-  return { ...real, OnboardingModal: settings.Panel, preloadOnboarding: settings.preload };
+  const project = real.lazyPanel(broken.loadProject);
+  return {
+    ...real, OnboardingModal: settings.Panel, preloadOnboarding: settings.preload,
+    NewProjectModal: project.Panel, preloadNewProject: project.preload,
+  };
 });
 
 vi.mock("./components/add-provider/AddProviderModal", async (importOriginal) => {
@@ -30,13 +35,6 @@ vi.mock("./components/add-provider/AddProviderModal", async (importOriginal) => 
   return { ...real, AddProviderModal: (props: ComponentProps<typeof real.AddProviderModal>) => {
     if (broken.modals) throw new Error("chunk missing");
     return <real.AddProviderModal {...props} />;
-  } };
-});
-vi.mock("./components/project-create/NewProjectModal", async (importOriginal) => {
-  const real = await importOriginal<typeof import("./components/project-create/NewProjectModal")>();
-  return { ...real, NewProjectModal: (props: ComponentProps<typeof real.NewProjectModal>) => {
-    if (broken.modals) throw new Error("chunk missing");
-    return <real.NewProjectModal {...props} />;
   } };
 });
 
@@ -134,6 +132,7 @@ const poll = (frames: unknown[] = []) => new Promise((resolve) => {
 beforeEach(() => {
   hidden = false;
   broken.modals = false;
+  broken.loadProject.mockClear();
   localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify({ completed: true }));
   tauriMocks.invoke.mockReset();
   vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
@@ -286,15 +285,17 @@ describe("desktop shell wiring", () => {
 
 describe("cold lazy load", () => {
   it.each([
-    ["Add provider", "+ Add Provider"],
-    ["New project", "+ New Project"],
-  ])("dismisses the %s alert when its modal cannot load", async (name, opener) => {
+    ["Add provider", "+ Add Provider", "providers"],
+    ["New project", "+ New Project", "providers"],
+    ["New project", "+ New Project", "overview"],
+  ] as const)("dismisses the %s alert from %s in %s without reloading the failed chunk", async (name, opener, initialView) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     broken.modals = true;
     serveDaemon();
-    render(<App initialView="providers" />);
+    render(<App initialView={initialView} />);
     const trigger = await screen.findByRole("button", { name: opener });
     trigger.focus();
+    if (name === "New project") expect(broken.loadProject).toHaveBeenCalledTimes(1);
     const close = () => screen.queryByRole("button", { name: `Close ${name}` });
 
     fireEvent.click(trigger);
@@ -309,17 +310,20 @@ describe("cold lazy load", () => {
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(close()).toBeNull();
     expect(document.activeElement).toBe(trigger);
+    if (name === "New project") expect(broken.loadProject).toHaveBeenCalledTimes(1);
 
     fireEvent.click(trigger);
     fireEvent.click(await screen.findByRole("button", { name: `Close ${name}` }));
     await nextTask();
     expect(close()).toBeNull();
     expect(document.activeElement).toBe(trigger);
+    if (name === "New project") expect(broken.loadProject).toHaveBeenCalledTimes(2);
   });
 
-  it("retries a missing Settings chunk only on demand and releases the shell on dismissal", async () => {
+  it("keeps the palette closed through a pending Settings import and only retries on demand", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    broken.loadSettings.mockRejectedValueOnce(new Error("chunk missing"))
+    let rejectLoad!: (error: Error) => void;
+    broken.loadSettings.mockImplementationOnce(() => new Promise((_, reject) => { rejectLoad = reject; }))
       .mockRejectedValueOnce(new Error("still missing"))
       .mockImplementationOnce(async () => ({ default: (await import("./OnboardingModal")).OnboardingModal }));
     serveDaemon();
@@ -328,6 +332,12 @@ describe("cold lazy load", () => {
     const shell = trigger.closest<HTMLElement>(".shell-main")!;
     trigger.focus();
     fireEvent.click(trigger);
+    expect(broken.loadSettings).toHaveBeenCalledTimes(1);
+    for (const modifier of ["ctrlKey", "metaKey"]) {
+      fireEvent.keyDown(window, { key: "k", [modifier]: true });
+      expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
+    }
+    await act(async () => { rejectLoad(new Error("chunk missing")); });
     const retry = await screen.findByRole("button", { name: "Retry Settings" });
     expect(shell.inert).toBe(true);
     expect(document.activeElement).toBe(retry);
@@ -345,9 +355,12 @@ describe("cold lazy load", () => {
     expect(document.activeElement).toBe(trigger);
 
     fireEvent.click(trigger);
-    const dialog = await screen.findByRole("dialog");
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const dialog = screen.getByRole("dialog");
     expect(broken.loadSettings).toHaveBeenCalledTimes(3);
     expect(within(dialog).queryByRole("button", { name: "Retry Settings" })).toBeNull();
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(document.activeElement).toBe(trigger);
   });

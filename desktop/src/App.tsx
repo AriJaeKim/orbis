@@ -12,6 +12,7 @@ import {
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
 import { DaemonRecoveryCard } from "./components/DaemonRecoveryCard";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
+import { restoreModalFocus } from "./modalFocus";
 import type { CreatedProjectPayload } from "./components/project-create";
 import { firstProjectPayload } from "./components/onboarding/readinessModel";
 import {
@@ -311,7 +312,8 @@ export function App(
     setOnboardingOpen(false);
   }, []);
 
-  const shellInert = onboardingOpen || addProviderOpen || newProjectOpen || cmdkOpen;
+  const modalOpen = onboardingOpen || addProviderOpen || newProjectOpen;
+  const shellInert = modalOpen || cmdkOpen;
   useIsomorphicLayoutEffect(() => {
     const shell = shellBgRef.current;
     if (!shell) return;
@@ -321,16 +323,21 @@ export function App(
       modalOpener.current = opener instanceof HTMLElement && shell.contains(opener) ? opener : modeSwitcherBtnRef.current;
     }
     shell.inert = shellInert;
-    if (!shellInert) {
-      modalOpener.current?.focus();
+    if (!shellInert && modalOpener.current) {
+      restoreModalFocus(modalOpener.current, modeSwitcherBtnRef.current);
       modalOpener.current = null;
     }
   }, [shellInert]);
 
+  const onNewProjectIntent = useCallback(() => {
+    // Restoring focus fires onFocus synchronously, before the opener ref is cleared.
+    if (!modalOpener.current) preloadNewProject();
+  }, []);
+
   const toggleCommandPalette = useCallback(() => {
-    if (addProviderOpen || newProjectOpen) return;
+    if (modalOpen) return;
     setCmdkOpen((open) => !open);
-  }, [addProviderOpen, newProjectOpen]);
+  }, [modalOpen]);
   useCommandPaletteShortcut(toggleCommandPalette);
 
   const describeCreatedProject = useCallback((project: CreatedProjectPayload) =>
@@ -1339,6 +1346,7 @@ export function App(
               tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
               onNewProject={() => setNewProjectOpen(true)}
+              onNewProjectIntent={onNewProjectIntent}
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
               createdProjects={createdProjects}
@@ -1354,7 +1362,7 @@ export function App(
                   data-testid="new-project-btn"
                   data-prominent={isDefaultUiMode(mode) ? "true" : "false"}
                   onClick={() => setNewProjectOpen(true)}
-                  {...intentProps(preloadNewProject)}
+                  {...intentProps(onNewProjectIntent)}
                 >
                   + New Project
                 </button>
@@ -1582,6 +1590,7 @@ export function Overview(props: {
   /// Epoch ms when a localStorage-cached live snapshot was saved (null when live or uncached).
   cachedSnapshotAtMs?: number | null;
   onNewProject?: () => void;
+  onNewProjectIntent?: () => void;
   projectNotice?: string | null;
   onDismissProjectNotice?: () => void;
   createdProjects?: readonly CreatedProjectPayload[];
@@ -1604,6 +1613,7 @@ export function Overview(props: {
     tokenEconomics = null,
     cachedSnapshotAtMs = null,
     onNewProject,
+    onNewProjectIntent = preloadNewProject,
     projectNotice = null,
     onDismissProjectNotice,
     createdProjects = [],
@@ -1649,7 +1659,7 @@ export function Overview(props: {
               data-testid="new-project-btn"
               data-prominent={isDefaultUiMode(mode) ? "true" : "false"}
               onClick={onNewProject}
-              {...intentProps(preloadNewProject)}
+              {...intentProps(onNewProjectIntent)}
             >
               + New Project
             </button>

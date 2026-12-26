@@ -79,10 +79,14 @@ test("a timed-out request releases the next Fleet poll even if fetch ignores abo
   await flush();
   await tick();
   assert.equal(signals.length, 1);
+  // Abort listeners run synchronously. A replacement poll must own its own slot immediately.
+  let resumed;
+  signals[0].addEventListener("abort", () => { resumed = tick(); });
   t.mock.timers.tick(10000);
   assert.equal(signals[0].aborted, true);
   assert.match(root.textContent, /unavailable/);
-  await tick();
+  await resumed;
+  assert.equal(signals.length, 2);
   stalled.reject(new Error("late failure"));
   await flush();
   assert.match(root.textContent, /Recovered/);
