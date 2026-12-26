@@ -201,7 +201,7 @@
     let failed = false;
     paint(state);
     try {
-      const snapshot = state.opts, requestedAtMs = Date.now();
+      const snapshot = state.opts;
       const page = await snapshot.older(state.next);
       if (state.retired) return;
       if (!Array.isArray(page?.agents)) throw new Error("Invalid subthread page");
@@ -210,7 +210,8 @@
       // A live update or new history snapshot replaces opts while the page is in flight.
       if (state.opts === snapshot && !state.removedWhileLoading.size) {
         state.opts = { ...snapshot, total: page.total ?? snapshot.total, running: page.running ?? snapshot.running };
-        if (Number.isFinite(page.total)) state.snapshotAtMs = requestedAtMs;
+        // The returned total can include workers born while this page was in flight.
+        if (Number.isFinite(page.total)) state.snapshotAtMs = Date.now();
       }
       for (const agent of page.agents) {
         const key = agentId(agent) || Symbol();
@@ -275,6 +276,10 @@
     text(state.more, state.loading ? "Loading older subthreads\u2026" : "Load older subthreads");
   }
 
+  function needsFreshTray(stream, state) {
+    return !state || (state.el.parentNode !== stream && (state.paged || state.loading));
+  }
+
   function replaceTray(stream, tid, previous) {
     if (previous) previous.retired = true;
     const state = create(stream.ownerDocument, tid);
@@ -288,8 +293,10 @@
     if (!stream?.ownerDocument) return null;
     const list = Array.isArray(agents) ? agents : [];
     let state = trays.get(stream);
-    if (opts.reset || !state || state.tid !== String(tid ?? "")) state = replaceTray(stream, tid, state);
-    state.snapshotAtMs = opts.snapshotAtMs ?? Date.now();
+    if (opts.reset || needsFreshTray(stream, state) || state.tid !== String(tid ?? "")) {
+      state = replaceTray(stream, tid, state);
+    }
+    state.snapshotAtMs = Date.now();
     const doc = stream.ownerDocument;
     state.refocus = doc.activeElement === state.search
       ? [state.search.selectionStart, state.search.selectionEnd] : null;
@@ -336,10 +343,7 @@
     const threadKey = String(tid ?? "");
     let state = trays.get(stream);
     if (state && state.tid !== threadKey) return false;
-    // A live change can arrive before history returns. Never remount a detached tray's old pages.
-    if (!state || (state.el.parentNode !== stream && (state.paged || state.loading))) {
-      state = replaceTray(stream, threadKey, state);
-    }
+    if (needsFreshTray(stream, state)) state = replaceTray(stream, threadKey, state);
     const key = agentId(agent);
     const previous = state.agents.get(key);
     const before = state.opts;
@@ -360,7 +364,8 @@
     // New workers were never included in the snapshot, even if they finished before the first event.
     // Legacy rows without a start time can only be distinguished when every runner was already visible.
     const created = !previous && (root.fwThreadTranscript?.time || Date.parse)(agent.created_at ?? agent.started_at);
-    const spawned = !previous && (Number.isFinite(created) ? created > state.snapshotAtMs : !state.unlisted && next.info.running);
+    const snapshotAtMs = opts?.snapshotAtMs ?? state.snapshotAtMs;
+    const spawned = !previous && (Number.isFinite(created) ? created > snapshotAtMs : !state.unlisted && next.info.running);
     state.opts.total = Math.max((Number(before.total) || 0) + (spawned ? 1 : 0), state.agents.size);
     if (!previous && !spawned && state.unlisted) state.unlisted--;
     state.unlisted = Math.min(state.unlisted, state.opts.total - state.agents.size);

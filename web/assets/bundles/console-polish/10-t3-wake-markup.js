@@ -284,7 +284,7 @@
       if (!missing && (!delegate || delegate.parent_thread_id !== tid ||
           (delegate.id || delegate.task_id || delegate.delegate_id) !== taskId)) return false;
       stream._fwDelegateEpoch = Symbol();
-      const paint = () => {
+      const paint = snapshotAtMs => {
         if (missing) {
           window.fwThreadTranscript.removeSubagentCard(stream, taskId);
           window.fwSubthreadsTray?.remove?.(stream, tid, taskId);
@@ -296,7 +296,7 @@
         const added = isInlineSubagent(delegate)
           ? window.fwThreadTranscript.upsertSubagentCard(stream, card)
           : (window.fwThreadTranscript.removeSubagentCard(stream, card.dataset.subagentId), false);
-        window.fwSubthreadsTray?.upsert(stream, tid, delegate, subthreadTrayOptions(false));
+        window.fwSubthreadsTray?.upsert(stream, tid, delegate, subthreadTrayOptions(false, { snapshotAtMs }));
         if (added && follow) stream.scrollTop = stream.scrollHeight;
       };
       // A thread switch may still be waiting for its first tray. Keep only the latest change per child.

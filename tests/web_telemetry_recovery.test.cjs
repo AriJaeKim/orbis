@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const { section, fixture, tick, response, worker, streamFixture, historyFixture, switchingThread } = require("./support/web_telemetry.cjs");
+const { section, fixture, tick, response, worker, streamFixture, historyFixture, switchingThread, returningToPagedThread } = require("./support/web_telemetry.cjs");
 
 test("a gap holds the resume cursor through a failed inline read and rejects the pre-gap poll", async t => {
   const { win, lists, cards, published, cursor, gap, fire } = await streamFixture(t);
@@ -396,25 +396,32 @@ for (const failure of ["timeout", "HTTP error", "malformed response"]) {
   });
 }
 
+for (const late of [false, true]) for (const reread of [false, true]) {
+  const kind = late ? "an outstanding older page" : "cached older pages";
+  test((reread ? "a successful gap reread" : "valid history") + " discards " + kind + " from a detached tray", async t => {
+    const { requests, message, thread, find, gap, page, older, returning } = await returningToPagedThread(t, late);
+    if (reread) {
+      gap();
+      requests[1].resolve(response({ thread, messages: [message], delegates: older.agents }));
+      await tick();
+    }
+    requests.at(-1).resolve(response({ thread, messages: [message], delegates: [worker("completed")],
+      subthread_total: 1, subthread_running: 0 }));
+    await returning;
+    if (late) { page.resolve(older); await tick(); }
+    assert.equal(requests.length, reread ? 3 : 2);
+    assert.equal(find(".fw-delegates-unavailable"), null);
+    assert.equal(find(".fw-subthreads-count").textContent, "1");
+    assert.equal(find(".fw-subthreads-running").hidden, true);
+    assert.equal(find('[data-subagent-id="pre-gap"]'), null);
+    assert.ok(find('.fw-subthreads-row[data-subagent-id="worker"]'));
+  });
+}
+
 for (const late of [false, true]) for (const live of [false, true]) {
   const kind = late ? "an outstanding older page" : "cached older pages";
   test("returning across a gap discards " + kind + (live ? " with a verified child" : " with no live children"), async t => {
-    const { win, gap, fire, lists, cards, requests, message, thread, find, cursor } = await historyFixture(t);
-    const page = Promise.withResolvers();
-    const older = { agents: [{ ...worker("running"), id: "pre-gap" }], total: 2, running: 1 };
-    win.renderConversation("parent", thread, [message], [worker("completed")], false, [], null,
-      { total: 2, running: 1, next: "older", older: () => page.promise });
-    find(".fw-subthreads-toggle").click();
-    find(".fw-subthreads-more").click();
-    if (!late) {
-      page.resolve(older);
-      await tick();
-      assert.ok(find('[data-subagent-id="pre-gap"]'));
-    }
-    const leaving = win.loadThread("away");
-    const returning = win.loadThread("parent");
-    requests[0].resolve(response({ thread: { id: "away" }, messages: [message] }));
-    await leaving;
+    const { win, gap, fire, lists, cards, requests, message, thread, find, cursor, page, older, returning } = await returningToPagedThread(t, late);
     gap();
     requests[1].resolve(response({ thread, messages: [message] }));
     await tick();

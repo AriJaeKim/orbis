@@ -139,4 +139,25 @@ async function switchingThread(t) {
   return { ...client, loading, child, change };
 }
 
-module.exports = { section, fixture, tick, response, worker, streamFixture, historyFixture, switchingThread };
+async function returningToPagedThread(t, late) {
+  const client = await historyFixture(t);
+  const { win, requests, message, thread, find } = client;
+  const page = Promise.withResolvers();
+  const older = { agents: [{ ...worker("running"), id: "pre-gap" }], total: 2, running: 1 };
+  win.renderConversation("parent", thread, [message], [worker("completed")], false, [], null,
+    { total: 2, running: 1, next: "older", older: () => page.promise });
+  find(".fw-subthreads-toggle").click();
+  find(".fw-subthreads-more").click();
+  if (!late) {
+    page.resolve(older);
+    await tick();
+    assert.ok(find('[data-subagent-id="pre-gap"]'));
+  }
+  const leaving = win.loadThread("away");
+  const returning = win.loadThread("parent");
+  requests[0].resolve(response({ thread: { id: "away" }, messages: [message] }));
+  await leaving;
+  return { ...client, page, older, returning };
+}
+
+module.exports = { section, fixture, tick, response, worker, streamFixture, historyFixture, switchingThread, returningToPagedThread };

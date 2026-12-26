@@ -382,12 +382,13 @@
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, superseded || unavailable ? [] : delegates || [], false, data.traces || thread.traces,
         null, superseded ? { keepDelegates: true } : { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
-          snapshotAtMs, next: data.subthreads_next_cursor,
+          next: data.subthreads_next_cursor,
           older: subCursor => fetchChatList(threadsRouteBase() + "/" + encodeURIComponent(tid)
             + "?preview=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(subCursor), null)
             .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor,
               total: page.subthread_total, running: page.subthread_running })) });
-      for (const paint of changes.values()) paint();
+      // Only events verified during the read need its start time. Later events use the applied counts.
+      for (const paint of changes.values()) paint(snapshotAtMs);
       const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
       if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
         const olderBar = document.createElement("div");
