@@ -114,6 +114,13 @@ impl ScheduleAccess {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RecoveryLogs {
+    cleanup: LogThrottle,
+    orphans: LogThrottle,
+    progress: LogThrottle,
+}
+
 impl ScheduleService {
     pub(crate) fn state_dir(&self) -> Option<&Path> {
         self.store.state_dir()
@@ -209,24 +216,34 @@ impl ScheduleService {
         }
         let before = orphans.clone();
         let now = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
-        match crate::threads::ThreadStore::reconcile_orphaned_schedule_runs_in_dir(
+        let recovery = crate::threads::ThreadStore::reconcile_orphaned_schedule_runs_in_dir(
             state_dir, &mut orphans, now,
-        ) {
-            Ok(retry) => orphans.retain(|root, orphan| {
+        );
+        self.recovery_logs.orphans.report(
+            "warning: orphaned schedule thread/delegate recovery",
+            recovery.as_ref().err(),
+        );
+        if let Ok(retry) = recovery {
+            // Report once per pass so a successful sibling cannot rearm a failing claim.
+            let mut cleanup_error = None;
+            orphans.retain(|root, orphan| {
                 if retry.contains(root) {
                     return true;
                 }
                 if let Err(err) = self.store.finish_deleted_claim(orphan) {
-                    eprintln!("warning: deleted schedule claim cleanup failed: {err}");
+                    cleanup_error.get_or_insert(err);
                     return true;
                 }
                 false
-            }),
-            Err(err) => eprintln!("warning: orphaned schedule thread/delegate recovery failed: {err}"),
+            });
+            self.recovery_logs
+                .cleanup
+                .report("warning: deleted schedule claim cleanup", cleanup_error);
         }
-        if let Err(err) = self.store.save_recovery_progress(&before, &orphans) {
-            eprintln!("warning: failed to persist schedule recovery progress: {err}");
-        }
+        self.recovery_logs.progress.report(
+            "warning: persisting schedule recovery progress",
+            self.store.save_recovery_progress(&before, &orphans).err(),
+        );
         self.lock_retries().orphan_retries.extend(orphans);
     }
 
@@ -478,15 +495,16 @@ impl SchedulerWorker {
         let handle = thread::Builder::new()
             .name(SCHEDULER_THREAD_NAME.into())
             .spawn(move || {
+                let store_log = LogThrottle::default();
+                let panic_log = LogThrottle::default();
                 let run_guarded =
                     |f: &dyn Fn() -> ScheduleTickReport| match catch_unwind(AssertUnwindSafe(f)) {
                         Ok(report) => {
-                            if let Some(err) = &report.store_error {
-                                eprintln!("fw-daemon: scheduler tick store error: {err}");
-                            }
+                            panic_log.report("fw-daemon: scheduler tick", None::<&str>);
+                            store_log.report("fw-daemon: scheduler tick store", report.store_error);
                         }
                         Err(_) => {
-                            eprintln!("fw-daemon: scheduler tick panicked");
+                            panic_log.report("fw-daemon: scheduler tick", Some("panicked"));
                             // The unwound tick may have drained queues or persisted a batch.
                             worker_service.lock_retries().recover_orphans = true;
                             worker_service.record_last_tick(ScheduleTickReport {
@@ -554,16 +572,20 @@ impl SchedulerWorker {
         let handle = thread::Builder::new()
             .name(SCHEDULER_THREAD_NAME.into())
             .spawn(move || {
+                let store_log = LogThrottle::default();
+                let panic_log = LogThrottle::default();
                 let run_guarded =
                     |f: &dyn Fn() -> ScheduleTickReport| match catch_unwind(AssertUnwindSafe(f)) {
                         Ok(report) => {
-                            if let Some(err) = &report.store_error {
-                                eprintln!("fw-daemon: manual schedule run store error: {err}");
-                            }
+                            panic_log.report("fw-daemon: manual schedule run", None::<&str>);
+                            store_log.report(
+                                "fw-daemon: manual schedule run store",
+                                report.store_error.as_ref(),
+                            );
                             Some(report)
                         }
                         Err(_) => {
-                            eprintln!("fw-daemon: manual schedule run panicked");
+                            panic_log.report("fw-daemon: manual schedule run", Some("panicked"));
                             worker_service.lock_retries().recover_orphans = true;
                             None
                         }

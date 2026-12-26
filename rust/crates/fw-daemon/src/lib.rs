@@ -91,6 +91,7 @@ mod license;
 pub mod live_routes;
 pub mod live_stream_coalescer;
 mod local_llm;
+mod logging;
 mod mcp_manager;
 pub mod memory_files;
 pub mod merge_train;
