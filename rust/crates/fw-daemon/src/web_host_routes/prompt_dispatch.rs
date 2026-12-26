@@ -84,11 +84,13 @@ fn worker_input(
     let settings = state.auto_delegation.as_ref()?;
     let parent = options.thread_id.as_deref()?;
     let host = turn.delegation.as_ref()?;
+    let watch = turn.account_watch.is_some();
+    let read_only = watch || req.read_only == Some(true);
     if !settings.enabled
         || (!settings.always_delegate && req.target_node.is_none())
         || !is_auto
         || options.delegate_mode == Some("off")
-        || services.config?.scheduled_turn
+        || (services.config?.scheduled_turn && !watch)
         || req
             .effort
             .as_deref()
@@ -109,17 +111,16 @@ fn worker_input(
     }
     let store = services.auto_policy?;
     let policy = store.load().ok()?;
-    // Read-only turns need the isolated text-only worker even at PR capacity.
-    // Normal chats fall back inline at either cap. All launches still go through admission.
+    // Read-only work doesn't open PRs. All launches still go through admission.
     if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off
-        || (req.read_only != Some(true) && host.at_pr_limit(&policy, state, services.now))
+        || (!read_only && host.at_pr_limit(&policy, state, services.now))
     {
         return None;
     }
     // Placement checks the whole outbound packet. If only older conversation
     // triggers a guard, keep this chat inline instead of asking to delegate it.
     // Never strip history or weaken a worker's launch checks.
-    if req.read_only != Some(true) && req.task_packet.is_none() && req.touched_paths.is_empty()
+    if !read_only && req.task_packet.is_none() && req.touched_paths.is_empty()
         && let Some(history) = req.history.as_ref()
     {
         let protected = |text: &str| {
@@ -135,9 +136,10 @@ fn worker_input(
     Some(json!({
         "id":turn.delegate_id, "parent_thread_id":parent, "provider":"auto", "touched_paths":req.touched_paths,
         "touches_ml":req.touches_ml, "prompt_context":req.prompt_context, "task_packet":req.task_packet,
-        "permission_mode":if req.read_only == Some(true) { "read_only" } else { "supervised" },
+        "permission_mode":if read_only { "read_only" } else { "supervised" },
+        "capability_grant":watch.then(|| json!({"read":true})),
         "target_node":req.target_node,
-        "task_kind":req.target_node.as_ref().map(|_| "research"),
+        "task_kind":(watch || req.target_node.is_some()).then_some("research"),
         "text_only":req.read_only == Some(true) && req.target_node.is_none(),
     }))
 }
@@ -287,8 +289,12 @@ pub(super) fn delegate_turn<'a>(
     if config.is_some_and(estopped) {
         return error(503, crate::estop::BLOCKED);
     }
-    // Placement owns prompt preparation. Never consume queued steers or wakes for a raw packet.
-    input["prompt"] = Value::String(req.prompt);
+    // Ordinary delegates get the raw task. Only a drain owns a batch, and its
+    // receipt must be saved before those exact sequences can be acknowledged.
+    let mut prompt = req.prompt;
+    let augmentation = turn.account_watch
+        .map(|batch| prompt_preparation::PromptAugmentation::account_watch(&mut prompt, batch));
+    input["prompt"] = Value::String(prompt);
     let Some(host) = &turn.delegation else {
         return error(503, "sessions_unavailable");
     };
@@ -357,7 +363,7 @@ pub(super) fn delegate_turn<'a>(
         }),
         attempts: vec![],
         resolved,
-        augmentation: None,
+        augmentation,
         auto_route_policy: None,
         started,
         evidence: false,

@@ -189,6 +189,7 @@ fn drain_claim_and_thread_read_failure_maintain_acyclic_lock_order() {
         .with_prompt_threads(Arc::clone(&store))
         .with_prompt_wake_inbox(Arc::clone(&inbox));
     let ctx = DrainContext {
+        delegation: None,
         web: web.clone(),
         fw_dir: None,
         auto_policy: None,
