@@ -163,18 +163,23 @@ test("switching projects isolates prompts, in-flight sends, statuses and unsaved
   assert.equal(input.value, "Next draft B");
 });
 
-test("a conflict copy during submission unlocks the original ID and previews its current thread", async () => {
+async function beginConflictCopy() {
   const post = Promise.withResolvers(), release = Promise.withResolvers();
-  const { open, type, send, status, pending, previews, api } = prompter(async (_, { method }) => {
+  const patch = Promise.withResolvers(), finish = Promise.withResolvers();
+  const fixture = prompter(async (_, { method }) => {
     if (method === "GET") return { ok: true, json: async () => ({
       projects: [{ id: "a", revision: 2, mainThreadId: "t3:remote" }]
     }) };
     if (method === "POST") {
       post.resolve();
       await release.promise;
+    } else if (method === "PATCH") {
+      patch.resolve();
+      if (!await finish.promise) return { ok: false, status: 503 };
     }
     return { ok: true, json: async () => ({ project: { revision: 1, mainThreadId: "t3:copy" } }) };
   });
+  const { type, send, api } = fixture;
   const local = api.list()[0];
   type("Send to original");
   const sent = send.click();
@@ -182,8 +187,41 @@ test("a conflict copy during submission unlocks the original ID and previews its
   await post.promise;
   local.goal = "Edited during conflict resolution";
   release.resolve();
-  await sync;
+  await patch.promise;
   assert.equal(local.id, "proj-copy");
+  return { ...fixture, sent, sync, finish: finish.resolve };
+}
+
+test("a conflict copy keeps a prompt typed during its follow-up save", async () => {
+  const { type, input, send, pending, sent, sync, finish } = await beginConflictCopy();
+  type("Draft for copy");
+  finish(true);
+  await sync;
+  pending.get("a").resolve({ accepted: true });
+  await sent;
+  assert.equal(input.value, "Draft for copy");
+  assert.equal(send.disabled, false);
+});
+
+test("a failed conflict-copy save leaves Send available on the copy", async () => {
+  const { type, send, status, pending, sent, sync, finish } = await beginConflictCopy();
+  finish(false);
+  await assert.rejects(sync, /Project sync failed/);
+  pending.get("a").resolve({ accepted: true });
+  await sent;
+  assert.equal(send.disabled, false);
+  assert.equal(status.textContent, "Ready");
+  type("Ask copy");
+  const next = send.click();
+  assert.equal(pending.get("proj-copy").text, "Ask copy");
+  pending.get("proj-copy").resolve({ accepted: true });
+  await next;
+});
+
+test("a conflict copy during submission unlocks the original ID and previews its current thread", async () => {
+  const { open, send, status, pending, previews, sent, sync, finish } = await beginConflictCopy();
+  finish(true);
+  await sync;
   open("a");
   assert.equal(send.disabled, true);
   const count = previews.length;

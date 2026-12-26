@@ -177,6 +177,8 @@
             if (!payload || typeof payload !== "object") return;
             const list = Array.isArray(payload) ? payload : ("events" in payload ? payload.events : [payload]);
             if (!Array.isArray(list) || list.some(item => !item || typeof item !== "object" || Array.isArray(item))) return;
+            const done = ev.type === "done" || payload.done === true;
+            if (!done && list.length === 0) return;
             sseSawEvent = true;
             if (cLiveStatus.textContent !== "Trace: Live SSE") cLiveStatus.textContent = "Trace: Live SSE";
             if ((payload.rag_trace || payload.rag) && latestWorkSnapshot) {
@@ -195,7 +197,7 @@
               }
               acceptTrace(item, ev.type === "trace" ? Number(String(ev.lastEventId).split("-").pop()) : 0);
             });
-            if (ev.type === "done" || payload.done === true) {
+            if (done) {
               window.fwChatViewport?.flush();
               traceDone = true;
               try { es.close(); } catch (_) {}

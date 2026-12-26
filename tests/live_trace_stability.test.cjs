@@ -127,6 +127,24 @@ test("invalid trace data cannot suppress fallback on the first connection error"
   assert.equal(status.textContent, "Trace: Polling fallback");
 });
 
+test("empty trace batches allow initial fallback unless they signal completion", () => {
+  for (const [type, data, done] of [
+    ["trace", "[]", false], ["prompt_trace", '{"events":[]}', false],
+    ["done", "[]", true], ["prompt_trace", '{"events":[],"done":true}', true]
+  ]) {
+    const { window } = harness();
+    const turn = window.__fwWorkingTurn;
+    window.source.dispatchEvent(new MessageEvent(type, { data }));
+    if (!done) {
+      window.source.readyState = window.EventSource.CONNECTING;
+      window.source.dispatchEvent(new Event("error"));
+      assert.equal(turn.wrap.querySelector(".fw-work-meta").children.at(-1).textContent, "Trace: Polling fallback");
+    }
+    assert.equal(window.source.readyState, window.EventSource.CLOSED);
+    assert.equal(turn.traceSource, null);
+  }
+});
+
 test("valid trace batches still deliver their events", () => {
   const { window, store } = harness();
   const events = [{ kind: "status", title: "Running" }, { kind: "tool_call", title: "Check" }];
