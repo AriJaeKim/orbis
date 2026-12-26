@@ -110,11 +110,19 @@ _TEXT_SUFFIX = (
 _COMMAND_BREAK = rf"&&|{_FLAG}|&(?=[a-zA-Z]:[/\\])"
 # Capture the context before trying either the configured or standard home.
 # In an unquoted PATH assignment, require a list delimiter beyond any drive.
+_OPTION_SPACE = r"(?:[ \t]|\\t|\\u00(?:09|20))"
 _OPTION_OR_LIST = (
     rf"""(?P<option>(?:(?<=['"])|{_AFTER_JSON_QUOTE})[\w.-]+="""
-    r"""|(?:(?<=[=;:])|(?<=--home ))(?:\\?['"]|\\u002[27])"""
+    rf"""|(?:(?<=[=;:])|(?<![\w.-])--?[\w.-]+{_OPTION_SPACE}+)(?:\\?['"]|\\u002[27])"""
     r"""|(?<![\w.-])(?i:PATH=)(?=[^'"=\r\n]*(?:;|(?<!=[a-zA-Z]):))|(?<=[;:]))"""
 )
+# The final unquoted entry before a command is a shell argument. Keep any
+# preceding entries together, without splitting a Windows drive at its colon.
+_PATH_ASSIGNMENT = (
+    r"""(?P<assignment>(?<![\w.-])(?i:PATH=))(?!\\?['"]|\\u002[27])"""
+    r"""(?P<entries>[^\s'"=]*(?:;|(?<![;:=][a-zA-Z]):))?"""
+)
+_PATH_COMMAND = rf"""(?={_OPTION_SPACE}+[^\s-])(?![^'"\\=\r\n]*[:;]\S)"""
 _DIAGNOSTIC_START = r"(?i:(?<=cannot open )|(?<=failed to open )|(?<=error: )|(?<=missing: ))"
 
 # In quoted arguments, path lists, standalone paths and diagnostics the
@@ -140,8 +148,11 @@ _UNQUOTED_HOME = _home_component(_HOME_CHAR)
 def _compile_homes(priority: str = "", fallback: str = "") -> re.Pattern[str]:
     # Exact configured homes win. At ambiguous boundaries try the complete
     # standard directory before falling back to a shorter configured prefix.
-    choices = "|".join(filter(None, (priority, _FULL_HOME, fallback, _UNQUOTED_HOME)))
-    return re.compile(rf"(?:{_OPTION_OR_LIST})?(?:{_FILE_AUTHORITY})?(?:{_URL}|{choices})")
+    choices = "|".join(filter(None, (priority, rf"(?(assignment)(?!)){_FULL_HOME}", fallback, _UNQUOTED_HOME)))
+    return re.compile(
+        rf"(?:{_PATH_ASSIGNMENT}|{_OPTION_OR_LIST})?(?:{_FILE_AUTHORITY})?(?:(?(assignment)(?!)){_URL}|{choices})"
+        rf"(?(assignment){_PATH_COMMAND})"
+    )
 
 
 _STANDARD_HOME = _compile_homes()
@@ -302,7 +313,10 @@ def _home_replacement(match: re.Match[str]) -> str:
     groups = match.groupdict()
     if groups.get("scheme"):
         return match.group()
-    prefix = (groups.get("option") or "") + (groups.get("file") or "")
+    prefix = groups.get("option") or groups.get("assignment") or ""
+    if groups.get("entries"):
+        prefix += match.re.sub(_home_replacement, groups["entries"])
+    prefix += groups.get("file") or ""
     return prefix + (groups.get("separator") or "") + "~"
 
 

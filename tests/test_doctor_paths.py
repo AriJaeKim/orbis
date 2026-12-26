@@ -352,6 +352,51 @@ class DoctorPathTests(unittest.TestCase):
             assignment = f"PATH={root / 'Maria'} python --verbose"
             self.assertEqual(doctor.redact_obj(assignment, homes=shorter), "PATH=~ python --verbose")
 
+    def test_quoted_option_values_after_whitespace(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for option in ("--config ", "--install-dir ", "--home   ", "--profile\t", "-C  "):
+                for quote in ('"', "'"):
+                    for name, tail in (("Maria -A Lyon", "/settings.json"), ("Maria -Lyon", "")):
+                        prefix = f"python hook.py {option}{quote}"
+                        suffix = f"{tail}{quote} --verbose"
+                        command = f"{prefix}{root / name}{suffix}"
+                        expected = f"{prefix}~{suffix}"
+                        for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected))):
+                            with self.subTest(text=text):
+                                self.assertEqual(doctor.redact_obj(text), masked)
+                                self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
+
+    def test_unquoted_path_assignment_keeps_the_following_command(self) -> None:
+        for root, path in ((PurePosixPath("/Users"), "/usr/bin:"), (PurePosixPath("/home"), "bin:"),
+                           (PureWindowsPath("C:/Users"), "bin;")):
+            home = root / "Maria"
+            known = doctor.home_pattern(home)
+            for before in ("PATH=", "PATH=" + path, "env PATH=" + path):
+                for after in (" python -m pip --version", " tool --verbose", " python", " python --config=dev"):
+                    command = f"{before}{home}{after}"
+                    expected = f"{before}~{after}"
+                    for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected))):
+                        with self.subTest(text=text):
+                            self.assertEqual(doctor.redact_obj(text), masked)
+                            self.assertEqual(doctor.redact_obj(text, homes=known), masked)
+
+    def test_path_entries_and_following_quoted_option_are_masked_independently(self) -> None:
+        for root, sep in ((PurePosixPath("/Users"), ":"), (PureWindowsPath("C:/Users"), ";")):
+            home = root / "Maria Smith"
+            known = doctor.home_pattern(home)
+            path = f"PATH={root / 'first'}{sep}{home}"
+            option = f'--config "{root / "Morgan -A Lyon"}/settings.json"'
+            command = f"{path} python {option}"
+            expected = f'PATH=~{sep}~ python --config "~/settings.json"'
+            for space in (" ", "\t"):
+                text = command.replace(" python", space + "python")
+                masked = expected.replace(" python", space + "python")
+                encoded = json.dumps(text).replace(r'\"', r"\u0022")
+                with self.subTest(text=text):
+                    self.assertEqual(doctor.redact_obj(text, homes=known), masked)
+                    self.assertEqual(doctor.redact_obj(encoded, homes=known), json.dumps(masked).replace(r'\"', r"\u0022"))
+
     def test_mixed_json_separators_in_windows_file_urls(self) -> None:
         for home, prefix, path in (
             (r"D:\Profiles\Alice Smith", r"file:\/\u002F\u002f", r"D:\/Profiles\u002fAlice%20Smith"),
