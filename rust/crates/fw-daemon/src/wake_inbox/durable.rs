@@ -546,9 +546,8 @@ impl WakeInbox {
         state.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         Ok(Self {
             state: Mutex::new(state),
-            adapter: Default::default(),
             disk: Some(disk),
-            unavailable: false,
+            ..Self::default()
         })
     }
 

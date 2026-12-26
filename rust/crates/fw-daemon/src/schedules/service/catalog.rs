@@ -107,3 +107,27 @@ fn dispatch_prompt(store: &ModularChoicesStore, entry: &LoopCatalogEntry) -> Str
     }
     format!("{header}{body} {tail}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modular_choices::{LOOPS_CONFIG_FILE_NAME, LoopsConfig};
+
+    #[test]
+    fn broken_catalog_still_reports_each_tick_and_rearms_after_repair() {
+        let dir = crate::storage::tests::TempDir::new("catalog-log");
+        let path = dir.path().join(LOOPS_CONFIG_FILE_NAME);
+        let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(RecordOnlyDispatcher))
+            .with_modular_choices(ModularChoicesStore::new(dir.path()));
+        std::fs::write(&path, b"{").unwrap();
+        for tick in 0..3 {
+            assert!(service.tick(tick).loops_error.is_some());
+        }
+        assert_eq!(service.catalog_log.suppressed(), 2);
+        std::fs::write(&path, serde_json::to_vec(&LoopsConfig::default()).unwrap()).unwrap();
+        assert!(service.tick(3).loops_error.is_none());
+        std::fs::write(&path, b"{").unwrap();
+        assert!(service.tick(4).loops_error.is_some());
+        assert_eq!(service.catalog_log.suppressed(), 0);
+    }
+}

@@ -10,6 +10,7 @@
 //! (tools/delegate_task_tool.py, MIT). See NOTICE.
 #![forbid(unsafe_code)]
 
+use crate::logging::LogThrottle;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -260,6 +261,8 @@ impl InboxState {
 pub struct WakeInbox {
     disk: Option<durable::Disk>,
     unavailable: bool,
+    refresh_log: LogThrottle,
+    batch_log: LogThrottle,
     state: Mutex<InboxState>,
     adapter: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
@@ -293,14 +296,17 @@ impl WakeInbox {
 
     fn ready_state(&self) -> MutexGuard<'_, InboxState> {
         let mut state = self.lock_state();
-        if let Err(e) = self.refresh_if_changed(&mut state) {
-            eprintln!("wake inbox refresh failed: {e}");
-        }
+        self.refresh_log
+            .report("wake inbox refresh", self.refresh_if_changed(&mut state).err());
         let now = Instant::now();
-        if state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now))
-            && let Err(e) = self.update(&mut state, |_| ()) {
-            eprintln!("completion batch persistence failed: {e}");
-        }
+        // Another producer can also flush the expired batch between polls.
+        let expired = state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now));
+        let error = if expired {
+            self.update(&mut state, |_| ()).err()
+        } else {
+            None
+        };
+        self.batch_log.report("completion batch persistence", error);
         state
     }
 

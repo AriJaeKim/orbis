@@ -1,6 +1,7 @@
 //! Manual backlog, retries, built-in loops and tick orchestration.
 
 use super::*;
+use crate::logging::LogThrottle;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -30,6 +31,9 @@ pub struct ScheduleService {
     last_tick: Mutex<Option<ScheduleTickReport>>,
     modular_choices: Option<crate::modular_choices::ModularChoicesStore>,
     loop_states: Mutex<BTreeMap<String, LoopScheduleState>>,
+    catalog_log: LogThrottle,
+    loop_logs: [LogThrottle; crate::modular_choices::LOOP_CATALOG.len()],
+    recovery_logs: worker::RecoveryLogs,
     loop_counts: Mutex<BTreeMap<String, u64>>,
     pub(super) keep_awake: Option<Arc<crate::keep_awake::KeepAwake>>,
     limits: ScheduleResourceLimits,
@@ -98,6 +102,9 @@ impl ScheduleService {
             last_tick: Mutex::new(None),
             modular_choices: None,
             loop_states: Mutex::new(BTreeMap::new()),
+            catalog_log: Default::default(),
+            loop_logs: std::array::from_fn(|_| LogThrottle::default()),
+            recovery_logs: Default::default(),
             loop_counts: Mutex::new(BTreeMap::new()),
             keep_awake: None,
             limits: ScheduleResourceLimits::default(),
@@ -484,37 +491,47 @@ impl ScheduleService {
         ram_blocked: &dyn Fn() -> bool,
         report: &mut ScheduleTickReport,
     ) -> Result<Vec<DueScheduleRun>, String> {
-        let catalog = modular_choices.resolved_catalog(None).map_err(|err| {
-            let msg = format!("failed to load loops-config.json: {err}");
-            eprintln!("fw-daemon: {msg}; skipping built-in loops");
-            msg
-        })?;
+        let catalog = modular_choices.resolved_catalog(None);
+        self.catalog_log
+            .report("fw-daemon: loading loops-config.json", catalog.as_ref().err());
+        let catalog = catalog.map_err(|err| format!("failed to load loops-config.json: {err}"))?;
         let mut states = self
             .loop_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut due = Vec::new();
-        for entry in catalog.loops {
+        // The unfiltered catalog always follows the fixed LOOP_CATALOG order.
+        for (index, entry) in catalog.loops.into_iter().enumerate() {
+            let log = &self.loop_logs[index];
             // Opt-in gate: only dispatch built-in loops explicitly opted in via
             // `loops-config.json` (`entry.opted_in == true`), matching `/v1/loops/catalog`.
             if !entry.opted_in || !entry.enabled {
+                log.report(&entry.id, None::<&str>);
                 states.remove(&entry.id);
                 continue;
             }
             let cadence = match crate::modular_choices::parse_loop_cadence(&entry.cadence) {
                 Ok(cadence) => cadence,
                 Err(err) => {
-                    eprintln!(
-                        "fw-daemon: invalid cadence {:?} for loop {}: {err}; skipping",
-                        entry.cadence, entry.id
+                    log.report(
+                        format_args!("fw-daemon: loop {}", entry.id),
+                        Some(format_args!("invalid cadence {:?}: {err}; skipping", entry.cadence)),
                     );
                     states.remove(&entry.id);
                     continue;
                 }
             };
+            let next_run = |cadence: &ScheduleCadence| {
+                let next = compute_next_run_ms(cadence, now_ms);
+                log.report(
+                    format_args!("fw-daemon: next run for loop {}", entry.id),
+                    next.as_ref().err(),
+                );
+                next
+            };
             match states.get_mut(&entry.id) {
-                None => match compute_next_run_ms(&cadence, now_ms) {
-                    Ok(next_run_at_ms) => {
+                None => {
+                    if let Ok(next_run_at_ms) = next_run(&cadence) {
                         states.insert(
                             entry.id,
                             LoopScheduleState {
@@ -524,25 +541,15 @@ impl ScheduleService {
                             },
                         );
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "fw-daemon: failed to compute next run for loop {}: {err}; skipping",
-                            entry.id
-                        );
-                    }
-                },
+                }
                 Some(state) if state.cadence_str != entry.cadence => {
-                    match compute_next_run_ms(&cadence, now_ms) {
+                    match next_run(&cadence) {
                         Ok(next_run_at_ms) => {
                             state.cadence_str = entry.cadence;
                             state.cadence = cadence;
                             state.next_run_at_ms = next_run_at_ms;
                         }
-                        Err(err) => {
-                            eprintln!(
-                                "fw-daemon: failed to recompute cadence for loop {}: {err}; skipping",
-                                entry.id
-                            );
+                        Err(_) => {
                             states.remove(&entry.id);
                         }
                     }
@@ -572,13 +579,9 @@ impl ScheduleService {
                         state.next_run_at_ms = recovery_ms;
                         continue;
                     }
-                    let next_run_at_ms = match compute_next_run_ms(&state.cadence, now_ms) {
+                    let next_run_at_ms = match next_run(&state.cadence) {
                         Ok(next_ms) => next_ms,
-                        Err(err) => {
-                            eprintln!(
-                                "fw-daemon: failed to advance next run for loop {}: {err}; skipping",
-                                entry.id
-                            );
+                        Err(_) => {
                             states.remove(&entry.id);
                             continue;
                         }
