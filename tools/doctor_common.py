@@ -4,7 +4,6 @@ import json
 from pathlib import Path, PurePath, PureWindowsPath
 import re
 from typing import Any
-from urllib.parse import quote
 
 
 SCHEMA_VERSION = 1
@@ -37,27 +36,33 @@ REDACTED = "[REDACTED]"
 _DRIVE_START = r"(?<![\w.%~-])"
 _PATH_START = r"(?<![\w.%~/\\-])"
 _POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))"
-_HOME_WORD = r"""(?:[^\s/\\'";:,=|?#()\[\]{}]|(?<=\w)'(?=\w))+"""
+_HOME_WORD = r"""(?:[^\s/\\'";:,=|&<>?#()\[\]{}]|(?<=\w)'(?=\w))+"""
 _PROFILE_ROOT = (
     rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users[/\\]+)"
     rf"|{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/))"
 )
 _HOME_ROOT = rf"(?:{_PROFILE_ROOT}|{_POSIX_START}/home/)"
-# Preserve web URLs as a unit after masking secrets. For file URLs leave
-# the authority and path available for configured UNC and local homes.
+# Shell operators end unquoted web URLs. Keep single query ampersands and
+# internal apostrophes. File URLs still need their path checked for homes.
 _URL = (
-    rf"""(?P<scheme>{_PATH_START}(?:(?i:https?://)(?:[^\s"'<>|]|(?<=\w)'(?=\w))*"""
+    rf"(?P<scheme>{_PATH_START}(?:"
+    r'(?<=")(?i:https?://)[^\s"]*(?=")'
+    r"|(?<=')(?i:https?://)(?:[^\s']|(?<=\w)'(?=\w))*(?=')"
+    r"""|(?i:https?://)(?:[^\s"'<>|;&]|&(?!&)|(?<=\w)'(?=\w))*"""
     r"|[a-zA-Z][a-zA-Z0-9+.-]+://))"
 )
 # Limit inferred names to a second word and further capitalized parts so
 # error messages survive. Configured names need no such guess.
 _NAME_TAIL = rf" +(?=\w){_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})*"
-_QUOTED_HOME = rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_HOME_WORD}{_NAME_TAIL}(?=[/\\]|(?P=quote)(?!\w))"""
+_FULL_NAME = (
+    rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_HOME_WORD}{_NAME_TAIL}(?=[/\\]|(?P=quote)(?!\w))"""
+    rf"|^{_PROFILE_ROOT}{_HOME_WORD} +[A-Z][\w-]*'[A-Z][\w-]*(?=[/\\]|\Z)"
+)
 _UNQUOTED_HOME = (
-    rf"^{_PROFILE_ROOT}{_HOME_WORD}(?:{_NAME_TAIL}(?=[/\\])| +[A-Z][\w-]*'[A-Z][\w-]*\Z)"
+    rf"^{_PROFILE_ROOT}{_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})+(?=[/\\])"
     rf"|{_HOME_ROOT}{_HOME_WORD}"
 )
-_STANDARD_HOME = re.compile(rf"{_URL}|{_QUOTED_HOME}|{_UNQUOTED_HOME}")
+_STANDARD_HOME = re.compile(rf"{_URL}|{_FULL_NAME}|{_UNQUOTED_HOME}")
 _USER_ROUTE = re.compile(r"path:/users/[\w.-]+")
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -136,6 +141,28 @@ def _is_sensitive_key(key: str) -> bool:
     return any(tok in norm for tok in _SENSITIVE_KEY_TOKENS)
 
 
+def _home_literal(home: PurePath, path: str) -> str:
+    """Match mixed literal and percent-encoded characters without decoding the report."""
+    windows = isinstance(home, PureWindowsPath)
+    insensitive = windows or re.match(r"(?i)/(?:mnt/[a-z]/)?users/", path) is not None
+    parts = []
+    for char in path:
+        raw = re.escape(char)
+        if char == "/" and (windows or not home.anchor):
+            raw = r"[/\\]{1,2}"
+        elif char == " " and not windows:
+            raw = r"\\{0,2} "  # Shell-escaped space, possibly inside a JSON excerpt.
+        variants = (char, char.swapcase()) if insensitive and char.isalpha() else (char,)
+        encoded = "|".join(
+            "".join(f"%{byte:02X}" for byte in variant.encode("utf-8", "surrogateescape"))
+            for variant in variants
+        )
+        # Hex digits ignore case even when the literal path is case sensitive.
+        parts.append(rf"(?:{raw}|(?i:{encoded}))")
+    literal = "".join(parts)
+    return f"(?i:{literal})" if insensitive else literal
+
+
 def home_pattern(home: PurePath) -> re.Pattern[str]:
     """Prefer the full configured home, including nonstandard profile locations."""
     windows = PureWindowsPath(home)
@@ -159,23 +186,14 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     path = path.rstrip("/")
     if not path:
         return _STANDARD_HOME
-    literal = re.escape(path)
-    if isinstance(home, PureWindowsPath) or not home.anchor:
-        literal = literal.replace("/", r"[/\\]{1,2}")
-    # Path.as_uri() encodes spaces and hidden share names but keeps drive colons.
-    encoded = quote(path, safe="/:" if home.drive and not unc else "/", errors="surrogateescape")
-    if encoded != path:
-        literal = rf"(?:{literal}|{re.escape(encoded)})"
-    if isinstance(home, PureWindowsPath) or re.match(r"(?i)/(?:mnt/[a-z]/)?users/", path):
-        literal = f"(?i:{literal})"
-    configured = start + literal
+    configured = start + _home_literal(home, path)
     if not home.anchor and len(home.parts) == 1:
         # A single relative name like "pass" can also be a check status.
         configured += r"(?=[/\\])"
-    # Prefer the configured path, except when a space starts another word
-    # in a longer quoted profile (e.g. "Example Smith" versus "Example").
-    end = r"""(?=$|[/\\",;:=|?#)\]}]|'(?!\w))"""
-    return re.compile(rf"{_URL}|{configured}{end}|{_QUOTED_HOME}|{configured}(?=\s)|{_UNQUOTED_HOME}")
+    # A full name may extend a configured prefix. Otherwise whitespace
+    # after a known home starts a separate argument or diagnostic text.
+    end = r"""(?=$|[/\\",;:=|&<>?#)\]}]|'(?!\w)|(?i:%2f|%5c))"""
+    return re.compile(rf"{_URL}|{configured}{end}|{_FULL_NAME}|{configured}(?=\s)|{_UNQUOTED_HOME}")
 
 
 def _home_replacement(match: re.Match[str]) -> str:
