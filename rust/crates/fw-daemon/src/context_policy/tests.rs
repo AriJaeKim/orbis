@@ -12,6 +12,7 @@ fn versioned_policy_writes_flags_and_migrates_legacy_omissions() {
     assert_eq!(value["auto_clear_threshold_pct"], 60);
     assert_eq!(value["auto_compact_threshold_pct"], 85);
     for schema in [None, Some(1), Some(2), Some(super::POLICY_SCHEMA)] {
+        let omitted = schema.unwrap_or(1) >= 2;
         for bookmark in [None, Some(false), Some(true)] {
             for restore in [None, Some(false), Some(true)] {
                 let mut doc = serde_json::json!({
@@ -29,11 +30,11 @@ fn versioned_policy_writes_flags_and_migrates_legacy_omissions() {
                 }
                 let parsed: super::ContextPolicy = serde_json::from_value(doc).unwrap();
                 assert_eq!(parsed.schema_version, schema.unwrap_or(1));
-                assert_eq!(parsed.auto_bookmark_enabled, bookmark.unwrap_or(true));
-                assert_eq!(parsed.auto_restore_enabled, restore.unwrap_or(true));
+                assert_eq!(parsed.auto_bookmark_enabled, bookmark.unwrap_or(omitted));
+                assert_eq!(parsed.auto_restore_enabled, restore.unwrap_or(omitted));
                 let saved = serde_json::to_value(&parsed).unwrap();
-                assert_eq!(saved["auto_bookmark_enabled"], bookmark.unwrap_or(true));
-                assert_eq!(saved["auto_restore_enabled"], restore.unwrap_or(true));
+                assert_eq!(saved["auto_bookmark_enabled"], bookmark.unwrap_or(omitted));
+                assert_eq!(saved["auto_restore_enabled"], restore.unwrap_or(omitted));
             }
         }
     }
@@ -93,7 +94,7 @@ fn legacy_saved_policy_migrates_deterministically_and_loads_cleanly() {
     assert_eq!(migrated_tok.auto_compact_threshold_tokens, Some(175_000));
     assert_eq!(migrated_tok.validate(), Ok(()));
 
-    // 3. An unversioned policy loads from the store with both lifecycle steps enabled.
+    // 3. An unversioned policy preserves omitted opt-outs during threshold migration.
     let dir = crate::storage::tests::TempDir::new("legacy-policy-load");
     let store = crate::threads::ThreadStore::open(dir.path()).unwrap();
     let legacy_disk = serde_json::json!({
@@ -117,7 +118,7 @@ fn legacy_saved_policy_migrates_deterministically_and_loads_cleanly() {
     .unwrap();
     let loaded = store.context_policy().unwrap();
     assert_eq!(loaded.schema_version, super::POLICY_SCHEMA);
-    assert!(loaded.auto_bookmark_enabled && loaded.auto_restore_enabled);
+    assert!(!loaded.auto_bookmark_enabled && !loaded.auto_restore_enabled);
     assert_eq!(loaded.auto_clear_threshold_tokens, Some(150_000));
     assert_eq!(loaded.auto_compact_threshold_tokens, Some(190_000));
     assert_eq!(loaded.auto_clear_threshold_pct, Some(60));
@@ -305,4 +306,16 @@ fn policy_writes_check_the_given_home_and_tests_never_read_the_real_one() {
             .is_ok()
     );
     assert!(store.set_context_policy(policy).is_ok());
+}
+
+#[test]
+fn pre_v2_wire_format_preserves_skipped_false_on_upgrade() {
+    // Serialized by the pre-v2 ContextPolicy with clear enabled and both
+    // skip_serializing_if = "std::ops::Not::not" switches turned off.
+    let old = r#"{"auto_compact_enabled":false,"auto_compact_threshold_pct":85,"auto_clear_enabled":true,"auto_clear_trigger":"after_task_handoff","context_window_k_tokens":null}"#;
+    let policy: super::ContextPolicy = serde_json::from_str(old).unwrap();
+    let (upgraded, _) = policy.migrate_legacy();
+    let saved = serde_json::to_value(upgraded).unwrap();
+    assert_eq!(saved["auto_bookmark_enabled"], false);
+    assert_eq!(saved["auto_restore_enabled"], false);
 }

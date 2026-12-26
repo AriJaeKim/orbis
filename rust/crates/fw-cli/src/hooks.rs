@@ -154,10 +154,18 @@ fn quoted_path(target: &Path) -> BoxResult<String> {
 struct Managed {
     /// The command to register.
     canonical: String,
-    /// The same registration before the shim was resolved to an absolute path.
-    bare: String,
     /// This installation's legacy `--config <skill>/hooks.json` command (guards only).
     legacy: Option<String>,
+}
+
+// The shim can move during upgrades. Only the executable may change, never
+// the module, target file, flag order or other arguments.
+fn same_shim_args(command: &str, expected: &str) -> bool {
+    use fw_core::context_precedence::hook_command::arguments;
+    match (arguments(command), arguments(expected)) {
+        (Some(old), Some(new)) => old.eq(new),
+        _ => false,
+    }
 }
 
 fn entry_commands(list: &[Value]) -> impl Iterator<Item = &str> {
@@ -179,9 +187,9 @@ fn register_event(
     module: &str,
 ) -> BoxResult<usize> {
     let marker = format!("--module {module} ");
-    let is_legacy = |cmd: &str| Some(cmd) == managed.legacy.as_deref();
+    let is_legacy = |cmd: &str| managed.legacy.as_deref().is_some_and(|old| same_shim_args(cmd, old));
     if entry_commands(list)
-        .any(|c| c.contains(&marker) && c != managed.canonical && c != managed.bare && !is_legacy(c))
+        .any(|c| c.contains(&marker) && !same_shim_args(c, &managed.canonical) && !is_legacy(c))
     {
         return Err("conflicting module registration".into());
     }
@@ -194,7 +202,7 @@ fn register_event(
         let before = entries.len();
         entries.retain_mut(|e| {
             let Some(cmd) = e["command"].as_str() else { return true };
-            if cmd == managed.canonical || (cmd != managed.bare && !is_legacy(cmd)) {
+            if cmd == managed.canonical || (!same_shim_args(cmd, &managed.canonical) && !is_legacy(cmd)) {
                 return true;
             }
             migrated += usize::from(is_legacy(cmd));
@@ -251,9 +259,9 @@ fn register_antigravity(
                         return true;
                     }
                     let Some(cmd) = handler["command"].as_str() else { return true };
-                    let legacy = Some(cmd) == managed.legacy.as_deref();
+                    let legacy = managed.legacy.as_deref().is_some_and(|old| same_shim_args(cmd, old));
                     migrated += usize::from(legacy);
-                    !legacy && cmd != managed.bare && cmd != managed.canonical
+                    !legacy && !same_shim_args(cmd, &managed.canonical)
                 });
                 before == 0 || !handlers.is_empty()
             });
@@ -282,7 +290,15 @@ fn register_antigravity(
         let wanted = handlers(entry);
         let slot = pack.entry(*event).or_insert_with(|| wanted.clone());
         if *slot != wanted {
-            if *slot != handlers(&json!({"type":"command", "command":managed.bare})) {
+            let old = if *event == registry::PRE_TOOL_USE {
+                &slot[0]["hooks"][0]
+            } else {
+                &slot[0]
+            };
+            let cmd = old["command"].as_str().unwrap_or_default();
+            if !same_shim_args(cmd, &managed.canonical)
+                || *slot != handlers(&json!({"type":"command", "command":cmd}))
+            {
                 return Err("conflicting Antigravity registration".into());
             }
             *slot = wanted;
@@ -299,10 +315,11 @@ fn apply(
 ) -> BoxResult<(Vec<&'static str>, usize)> {
     let events = req.mode.supported_events(req.client);
     if events == [STATUS_LINE] {
-        if doc.get(STATUS_LINE).is_some() && doc[STATUS_LINE] != *entry
-            && doc[STATUS_LINE] != json!({"type":"command", "command":managed.bare})
-        {
-            return Err("statusLine already configured".into());
+        if let Some(old) = doc.get(STATUS_LINE) {
+            let cmd = old["command"].as_str().unwrap_or_default();
+            if !same_shim_args(cmd, &managed.canonical) || *old != json!({"type":"command", "command":cmd}) {
+                return Err("statusLine already configured".into());
+            }
         }
         doc[STATUS_LINE] = entry.clone();
         return Ok((events, 0));
@@ -394,7 +411,6 @@ fn install(args: &[String]) -> BoxResult<String> {
     let command = format!("{} {args}", shim_command(&req.skill)?);
     let managed = Managed {
         canonical: command.clone(),
-        bare: format!("{SHIM_BINARY} {args}"),
         legacy: if req.mode.shim_arg == ShimArg::Config {
             let old = quoted_path(&registry::legacy_config_path(&req.skill))?;
             Some(format!("{SHIM_BINARY} --module {} {flag} {old}", req.mode.name))

@@ -481,6 +481,40 @@ mod hook_modes {
     }
 
     #[test]
+    fn reinstall_upgrades_moved_shims_but_keeps_arguments_and_user_commands() {
+        let home = scratch("moved-shim");
+        let skill = home.join("skill with spaces");
+        fs::create_dir_all(skill.join("bin")).unwrap();
+        let installed = skill.join("bin").join(shim().file_name().unwrap());
+        fs::copy(shim(), &installed).unwrap();
+        for (client, rel, module) in [
+            ("claude", ".claude/settings.json", "handoff_snapshot"),
+            ("claude", ".claude/settings.json", "usage_statusline"),
+            ("codex", ".codex/hooks.json", "guard_paths"),
+            ("antigravity", ".gemini/config/hooks.json", "guard_paths"),
+            ("antigravity", ".gemini/config/hooks.json", "handoff_snapshot"),
+        ] {
+            let apply = || install(&home, &skill, client, module, false);
+            assert!(apply().status.success());
+            let file = home.join(rel);
+            let expected = fs::read_to_string(&file).unwrap();
+            let program = serde_json::to_string(&installed).unwrap();
+            let pattern = format!(r#"{}\" --module {module}"#, program.trim_matches('"'));
+            let old = expected.replace(&pattern, &format!(r#"/old bin/fw-hook-shim.exe\" --module {module}"#));
+            assert_ne!(old, expected);
+            fs::write(&file, old).unwrap();
+            assert!(apply().status.success());
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+            let custom = expected.replace(&pattern, &format!(r#"/old bin/other-tool\" --module {module}"#));
+            fs::write(&file, &custom).unwrap();
+            assert!(!apply().status.success());
+            assert_eq!(fs::read_to_string(&file).unwrap(), custom);
+            fs::write(&file, expected).unwrap();
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn installed_guard_honours_the_safety_overlay_switch() {
         let root = scratch("overlay");
         let skill = root.join("skill");

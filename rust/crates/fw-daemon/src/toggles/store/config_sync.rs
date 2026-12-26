@@ -154,7 +154,9 @@ impl ToggleStore {
         let mut next = self.load_with_policy(policy.as_ref())?;
         let changed = snapshot.changed_modes(&next);
         snapshot.apply(&mut next);
-        self.commit(&guard, next, policy.as_ref(), now_ms, |state| mirror(state, &changed))
+        self.commit(&guard, next, policy.as_ref(), now_ms, |state| {
+            mirror(state, &changed).map(|()| None)
+        })
     }
 }
 

@@ -74,7 +74,7 @@ impl Fixture {
                 provider TEXT NOT NULL,
                 provider_instance_id TEXT,
                 status TEXT NOT NULL,
-                requested_at TEXT NOT NULL,
+                requested_at TEXT,
                 completed_at TEXT,
                 payload_json TEXT NOT NULL
              );

@@ -6,7 +6,7 @@ const MAX_USAGE_PCT: u128 = 100;
 
 /// Settings shared by the daemon and its context controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ContextPolicy {
     #[serde(default = "legacy_schema", deserialize_with = "read_schema")]
     pub schema_version: u8,
@@ -14,9 +14,9 @@ pub struct ContextPolicy {
     pub auto_compact_threshold_pct: u8,
     pub auto_clear_enabled: bool,
     pub auto_clear_trigger: AutoClearTrigger,
-    #[serde(default = "lifecycle_enabled")]
+    #[serde(default)]
     pub auto_bookmark_enabled: bool,
-    #[serde(default = "lifecycle_enabled")]
+    #[serde(default)]
     pub auto_restore_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_bookmark_md_path: Option<String>,
@@ -144,14 +144,28 @@ pub enum ContextAction {
     ClearWithHandoff,
 }
 
-// Unversioned files still need threshold migration. Only an explicit false
-// opts out of either lifecycle step, regardless of the policy version.
+// The pre-v2 serializer skipped false values. Treat an absent version as
+// v1 so that upgrading never turns a saved opt-out into permission to restore.
 fn legacy_schema() -> u8 {
     1
 }
 
-fn lifecycle_enabled() -> bool {
-    true
+impl Serialize for ContextPolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ContextPolicy::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        if fields.get("schema_version").and_then(serde_json::Value::as_u64).is_some_and(|v| v >= 2) {
+            for flag in ["auto_bookmark_enabled", "auto_restore_enabled"] {
+                fields.entry(flag).or_insert(serde_json::Value::Bool(true));
+            }
+        }
+        Self::deserialize(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
+    }
 }
 
 fn read_schema<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {

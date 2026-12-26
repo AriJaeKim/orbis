@@ -740,3 +740,26 @@ fn concurrent_ml_claude_excluded_flip_before_recheck_blocks_clean_restart() {
     assert_eq!(report.restarted, 0);
     assert_eq!(report.failed, 1);
 }
+
+#[test]
+fn delivery_rechecks_bookmark_age_at_send_time() {
+    let fix = Fixture::new("bookmark-expired");
+    let now = BASE_NOW_SECS;
+    let config = WatchdogConfig::default();
+    setup_stuck_pair(&fix, now, 40 * 60);
+    fix.save_bookmark("Expires during delivery", now - config.bookmark_freshness_secs + 1);
+    let time = std::cell::Cell::new(now * MS_PER_SEC);
+    let report = run_page_with(
+        &fix.live, &fix.threads, config, || time.get(), &Mutex::default(),
+        |_, _, plan, recheck| {
+            assert_eq!(plan.action, EscalationAction::RestartFresh);
+            assert!(recheck(false));
+            time.set((now + 2) * MS_PER_SEC);
+            assert!(!recheck(true));
+            Err(DeliveryError::NotSendable)
+        },
+    );
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.restarted, 0);
+    assert_eq!(report.failed, 1);
+}

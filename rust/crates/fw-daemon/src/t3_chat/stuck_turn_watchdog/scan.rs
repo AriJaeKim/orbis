@@ -33,14 +33,16 @@ pub(super) fn collect_candidates(
            AND json_extract(r.payload_json, '$.freshContext') = 1 \
            AND t.archived_at IS NULL AND t.deleted_at IS NULL \
            AND p.archived_at IS NULL AND p.deleted_at IS NULL \
-           AND (?1 IS NULL OR (r.requested_at, r.ordinal, r.run_id) > (?1, ?2, ?3)) \
+           AND (NOT ?1 OR r.requested_at > ?2 OR (?2 IS NULL AND r.requested_at IS NOT NULL) \
+                OR (r.requested_at IS ?2 AND (r.ordinal, r.run_id) > (?3, ?4))) \
          ORDER BY r.requested_at, r.ordinal, r.run_id \
-         LIMIT ?4";
+         LIMIT ?5";
     let Ok(mut stmt) = db.prepare(sql) else {
         return Vec::new();
     };
+    let has_cursor = cursor.is_some();
     let (at, ordinal, id) = cursor.take().unwrap_or((SqlValue::Null, 0, String::new()));
-    let args = rusqlite::params![at, ordinal, id, MAX_QUEUED_ROWS_PER_SCAN + 1];
+    let args = rusqlite::params![has_cursor, at, ordinal, id, MAX_QUEUED_ROWS_PER_SCAN + 1];
     let Ok(mut rows) = stmt.query(args) else {
         return Vec::new();
     };
@@ -422,7 +424,7 @@ mod tests {
         let db = fix.db();
         let dir = fix._daemon_dir.path();
         // The first page has no active runs. The next page fills the candidate
-        // budget. All requests have the same timestamp and ordinal.
+        // budget. All requests start with the same timestamp and ordinal.
         let count = MAX_QUEUED_ROWS_PER_SCAN + MAX_CANDIDATE_THREADS_PER_TICK as i64 + 1;
         db.execute(
             "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?1)
@@ -444,9 +446,16 @@ mod tests {
             [iso(BASE_NOW_SECS - 2400), json!({"startedAt": iso(BASE_NOW_SECS - 2400)}).to_string(),
              format!("mcp:launch:page-{MAX_QUEUED_ROWS_PER_SCAN:03}")],
         ).unwrap();
+        // SQLite puts NULL timestamps first. Both page boundaries fall
+        // within that tie, with one non-null timestamp on the last page.
+        db.execute(
+            "UPDATE orchestration_v2_projection_runs SET requested_at = NULL
+             WHERE status = 'queued' AND thread_id < ?1",
+            [format!("mcp:launch:page-{count:03}")],
+        ).unwrap();
         let mut cursor = None;
         assert!(collect_candidates(&db, dir, &mut cursor).is_empty());
-        assert!(cursor.is_some());
+        assert!(matches!(cursor, Some((SqlValue::Null, _, _))));
         assert_eq!(collect_candidates(&db, dir, &mut cursor).len(), MAX_CANDIDATE_THREADS_PER_TICK);
         // Removing the preceding row must not skip the last request.
         db.execute("UPDATE orchestration_v2_projection_runs SET status = 'cancelled' WHERE run_id = ?1",

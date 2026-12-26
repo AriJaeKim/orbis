@@ -1319,7 +1319,10 @@ pub fn run_io(
     if !raw.iter().any(|b| !b.is_ascii_whitespace()) {
         return;
     }
-    let Ok(event) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)) else {
+    let Some(event) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES))
+        .ok()
+        .and_then(crate::event::normalize)
+    else {
         return;
     };
     if let Some(envelope) = evaluate_event(&event, &cfg) {

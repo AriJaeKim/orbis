@@ -150,7 +150,7 @@ fn hooks_toggle_registered_modules_scans_installer_output() {
             ]}]
         }
     });
-    let found = registered_modules(&doc);
+    let found = registered_modules(&doc, false);
     assert_eq!(
         found.keys().map(String::as_str).collect::<Vec<_>>(),
         ["guard_paths", "prompt_cache_guard", "usage_statusline"]
@@ -168,7 +168,8 @@ fn hooks_toggle_registered_modules_scans_installer_output() {
 fn hooks_toggle_registered_modules_reads_enabled_antigravity_packs() {
     let snapshot = json!({"type":"command","command":"\"/opt/Orbis bin/fw-hook-shim\" --module handoff_snapshot --skill-dir /s"});
     let found = registered_modules(&json!({
-        "fleet-watch:handoff_snapshot": {
+        "hooks": {"SessionStart":[{"hooks":[{"command":"fw-hook-shim --module usage_hook --skill-dir /s"}]}]},
+        "local:handoff": {
             "enabled":true, "PreInvocation":[snapshot], "SessionStart":[snapshot], "Stop":[snapshot]
         },
         "fleet-watch:guard_paths": {
@@ -176,9 +177,14 @@ fn hooks_toggle_registered_modules_reads_enabled_antigravity_packs() {
         },
         "fleet-watch:rag_inject": {
             "enabled":false, "PreInvocation":[{"type":"command","command":"fw-hook-shim --module rag_inject --skill-dir /s"}]
+        },
+        "custom:windows": {
+            "PreInvocation":[{"commandWindows":"fw-hook-shim.exe --config /s/config.json --module lesson_prompt_inject"}]
         }
-    }));
-    assert_eq!(found.len(), 2);
+    }), true);
+    assert!(found["lesson_prompt_inject"].contains("PreInvocation"));
+    assert!(!found.contains_key("rag_inject"));
+    assert_eq!(found.len(), 3);
     assert_eq!(
         found["handoff_snapshot"],
         BTreeSet::from(["PreInvocation", "SessionStart", "Stop"].map(String::from))
@@ -205,7 +211,7 @@ fn hooks_toggle_registered_modules_handles_paths_exe_quotes_and_flag_order() {
             ]
         }
     });
-    let found = registered_modules(&doc);
+    let found = registered_modules(&doc, false);
     assert_eq!(
         found.keys().map(String::as_str).collect::<Vec<_>>(),
         [
@@ -586,4 +592,23 @@ fn write_scan_waivers_round_trip_and_a_corrupt_store_is_kept() {
     assert_eq!(list().status, 503);
     assert_eq!(put(&json!({"waivers":[]})).status, 503);
     assert_eq!(fs::read(store).unwrap(), b"[]");
+}
+
+#[test]
+fn hooks_toggle_antigravity_file_ignores_wrappers_and_incomplete_commands() {
+    let home = scratch("agy-host");
+    let path = home.join(".gemini/config/hooks.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let cmd = "fw-hook-shim --skill-dir /s --module handoff_snapshot";
+    let mut doc = json!({
+        "hooks":{"Stop":[{"hooks":[{"command":cmd}]}]},
+        "custom":{"Stop":[{"command":"fw-hook-shim --module handoff_snapshot"}]},
+        "disabled":{"enabled":false,"Stop":[{"commandWindows":cmd}]}
+    });
+    fs::write(&path, doc.to_string()).unwrap();
+    assert_eq!(read_host_registrations(std::slice::from_ref(&path)), Some(BTreeMap::new()));
+    doc["custom"]["Stop"][0] = json!({"commandWindows":cmd});
+    fs::write(&path, doc.to_string()).unwrap();
+    assert!(read_host_registrations(&[path]).unwrap()["handoff_snapshot"].contains("Stop"));
+    let _ = fs::remove_dir_all(home);
 }

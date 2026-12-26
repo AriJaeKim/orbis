@@ -400,7 +400,8 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
         .expect("spawn fw-hook-shim");
 
     let input = json!({
-        "hook_event_name": HOOK_EVENT_USER_PROMPT_SUBMIT,
+        "hookEventName": "PreInvocation",
+        "sessionId": "agy-rag",
         "prompt": "How does Fleet Watch attach RAG context without busting KV cache?"
     })
     .to_string();

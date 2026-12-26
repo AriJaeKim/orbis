@@ -207,29 +207,11 @@ fn antigravity_snapshot_registered(path: &Path) -> bool {
     let Ok(Some(packs)) = read_json_object(path) else {
         return false;
     };
-    // Antigravity dispatches flat Stop handlers inside enabled named packs.
-    // A Claude hooks wrapper or a disabled copy cannot save a snapshot.
-    packs.iter()
-        .filter(|(name, pack)| {
-            *name != "hooks" && pack.get("enabled").is_none_or(|v| v.as_bool() == Some(true))
-        })
-        .filter_map(|(_, pack)| pack["Stop"].as_array())
-        .flatten()
-        .flat_map(|entry| ["command", "commandWindows"].map(|field| &entry[field]))
-        .filter_map(Value::as_str)
-        .any(|cmd| {
-            let cmd = cmd.trim_start();
-            let parts = match cmd.chars().next() {
-                Some(quote @ ('"' | '\'')) => cmd[1..].split_once(quote),
-                _ => cmd.split_once(char::is_whitespace),
-            };
-            let Some((program, args)) = parts else {
-                return false;
-            };
-            let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
-            (name.eq_ignore_ascii_case("fw-hook-shim") || name.eq_ignore_ascii_case("fw-hook-shim.exe"))
-                && args.split_ascii_whitespace().take(2).eq(["--module", "handoff_snapshot"])
-        })
+    use super::hook_command::{antigravity_handlers, arguments, parse_flags};
+    antigravity_handlers(&Value::Object(packs))
+        .filter(|(event, _)| *event == "Stop")
+        .filter_map(|(_, cmd)| parse_flags(arguments(cmd)?))
+        .any(|args| args.module == "handoff_snapshot")
 }
 
 fn any_handoff_snapshot_registered(paths: &ContextPrecedencePaths) -> bool {

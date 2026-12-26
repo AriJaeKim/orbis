@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod context;
+
 use super::{
     model::{
         CLEAR_EVENTS_DIR, DELEGATES_DIR, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
@@ -53,6 +55,7 @@ pub struct ThreadStore {
         std::sync::Mutex<Option<std::sync::Arc<crate::web_host_routes::durable_turn::Lineage>>>,
     >,
     pub(super) context_policy_path: PathBuf,
+    pub(crate) managed_policy_path: PathBuf,
 }
 
 impl ThreadStore {
@@ -93,6 +96,9 @@ impl ThreadStore {
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
             context_policy_path: sessions.join("context-policy.json"),
+            managed_policy_path: fw_core::managed_policy::managed_policy_path(
+                fw_core::managed_policy::PolicyPlatform::current(),
+            ),
         };
         store.ensure_main_console()?;
         crate::t3_handoff::reconcile_profiles(state_dir, &store);
@@ -150,15 +156,10 @@ impl ThreadStore {
     /// The effective global policy, and whether the saved one predates v3 or does not exist.
     /// Thread overrides saved before v3 are only upgraded while that is the case.
     pub(super) fn saved_context_policy(&self) -> Result<(ContextPolicy, bool), StoreError> {
-        let bytes = match read(&self.context_policy_path, Self::MAX_CONTEXT_POLICY_BYTES) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok((ContextPolicy::default(), true));
-            }
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                return Err(StoreError::Corrupt(err.to_string()));
-            }
-            Err(err) => return Err(err.into()),
+        let Some(bytes) = self.context_policy_bytes()? else {
+            let mut policy = ContextPolicy::default();
+            self.manage_context_flags(&mut policy, true, false)?;
+            return Ok((policy, true));
         };
         let stored: StoredContextPolicy =
             parse_strict_record(&bytes, Self::MAX_CONTEXT_POLICY_BYTES)?;
@@ -169,7 +170,7 @@ impl ThreadStore {
             )));
         }
         let legacy = stored.context_policy.is_legacy_schema();
-        let policy = if legacy {
+        let mut policy = if legacy {
             let (migrated, _) = stored.context_policy.migrate_legacy();
             migrated
         } else {
@@ -178,6 +179,7 @@ impl ThreadStore {
         policy
             .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
+        self.manage_context_flags(&mut policy, false, false)?;
         Ok((policy, legacy))
     }
 
@@ -192,22 +194,19 @@ impl ThreadStore {
         host_home: Option<&Path>,
         explicit_home: bool,
     ) -> Result<ContextPolicy, StoreError> {
+        self.manage_context_flags(&mut policy, false, true)?;
         crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, explicit_home, Utc::now())
             .map_err(StoreError::InvalidInput)?;
         policy.schema_version = crate::context_policy::POLICY_SCHEMA;
-        let envelope = StoredContextPolicy { schema_version: STORE_SCHEMA_VERSION, context_policy: policy };
-        let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
-        if bytes.len() > Self::MAX_CONTEXT_POLICY_BYTES {
-            return Err(StoreError::InvalidInput("context policy exceeds maximum serialized size".into()));
-        }
+        let bytes = Self::encoded_context_policy(&policy)?;
         let _guard = self.thread_lock()?;
         // From here on, thread overrides are read exactly as saved. Upgrade the old ones first, so
         // a failure leaves the previous policy in place and the upgrade runs again next time.
         if self.saved_context_policy().map_or(true, |(_, legacy)| legacy) {
-            self.persist_legacy_override_migrations(&envelope.context_policy)?;
+            self.persist_legacy_override_migrations(&policy)?;
         }
         atomic(&self.context_policy_path, &bytes, None)?;
-        Ok(envelope.context_policy)
+        Ok(policy)
     }
 
     pub fn threads_dir(&self) -> &Path {

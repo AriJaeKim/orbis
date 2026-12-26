@@ -234,6 +234,19 @@ fn antigravity_registration_requires_an_active_named_pack_on_host_or_t3() {
         let unrelated = json!({"enabled":true, "Stop":[{"type":"command",
             "command":"other-tool --module handoff_snapshot --skill-dir /s"}]});
         assert_eq!(check(json!({"fleet-watch:handoff_snapshot": unrelated})), PrecedenceState::Blocked);
+        for cmd in [
+            "fw-hook-shim --module handoff_snapshot",
+            "fw-hook-shim --module handoff_snapshot --config",
+            "fw-hook-shim --module handoff_snapshot --config /x --quiet",
+            "fw-hook-shim --config /x --module handoff_snapshot --module handoff_snapshot",
+            "fw-hook-shim --module handoff_snapshot --skill-dir \"unterminated",
+        ] {
+            let invalid = json!({"Stop":[{"command":cmd}]});
+            assert_eq!(check(json!({"custom":invalid})), PrecedenceState::Blocked, "{cmd}");
+        }
+        let windows = json!({"Stop":[{"commandWindows":
+            r#""C:\Orbis bin\fw-hook-shim.exe" --config "C:\path with spaces\hooks-config.json" --module handoff_snapshot"#}]});
+        assert_eq!(check(json!({"custom":windows})), PrecedenceState::Ok);
         pack["enabled"] = json!(true);
         assert_eq!(check(json!({"fleet-watch:handoff_snapshot": pack})), PrecedenceState::Ok);
     }

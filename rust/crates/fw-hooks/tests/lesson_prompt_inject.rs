@@ -1,0 +1,146 @@
+use super::*;
+
+#[test]
+fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
+    let dir = TempDir::new("lpi-shim");
+    let skill = dir.path();
+    let daemon = skill.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+
+    fs::write(
+        daemon.join("coach-lessons.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "available": true,
+            "lessons": [
+                {
+                    "id": "L000001",
+                    "claim": "Always run targeted cargo clippy checks before opening a PR",
+                    "category": "engineering",
+                    "op": "add_check_step",
+                    "state": "active",
+                    "nodes": ["clippy-gate"]
+                },
+                {
+                    "id": "L000002",
+                    "claim": "Proposed draft clippy reminder should never be injected",
+                    "category": "engineering",
+                    "state": "proposed",
+                    "nodes": ["clippy-gate"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hooks_cfg = skill.join("hooks-config.json");
+    fs::write(
+        &hooks_cfg,
+        serde_json::to_vec(&json!({
+            "enabled": true,
+            "modules": {
+                "lesson_prompt_inject": {
+                    "enabled": true,
+                    "skill_dir": skill.to_string_lossy()
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let prompt_event = serde_json::to_vec(&json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Run cargo clippy checks on this engineering PR"
+    }))
+    .unwrap();
+
+    // 1) --module lesson_prompt_inject --skill-dir DIR emits compact JSON + newline.
+    let (code, out, err) = run_shim(
+        &[
+            "--module",
+            "lesson_prompt_inject",
+            "--skill-dir",
+            skill.to_str().unwrap(),
+        ],
+        &prompt_event,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.ends_with(b"\n"));
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+    let ctx = doc["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("L000001"));
+    assert!(!ctx.contains("L000002"));
+
+    let args = ["--module", "lesson_prompt_inject", "--skill-dir", skill.to_str().unwrap()];
+    let agy = json!({"hookEventName":"PreInvocation","sessionId":"agy-lesson",
+        "prompt":"Run cargo clippy checks on this engineering PR"}).to_string();
+    let (_, out, _) = run_shim(&args, agy.as_bytes());
+    assert!(String::from_utf8(out).unwrap().contains("L000001"));
+    assert!(run_shim(&args, agy.as_bytes()).1.is_empty(), "deduplicate by host session");
+
+    // 2) --module lesson_prompt_inject --config PATH also dispatches cleanly.
+    let (cfg_code, cfg_out, cfg_err) = run_shim(
+        &[
+            "--module",
+            "lesson_prompt_inject",
+            "--config",
+            hooks_cfg.to_str().unwrap(),
+        ],
+        &prompt_event,
+    );
+    assert_eq!(cfg_code, 0, "stderr: {}", String::from_utf8_lossy(&cfg_err));
+    let cfg_doc: Value = serde_json::from_slice(&cfg_out).unwrap();
+    assert!(cfg_doc["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("L000001"));
+
+    // 3) Invalid JSON stdin fails closed with exit 0 and zero bytes on stdout.
+    let (bad_code, bad_out, _) = run_shim(
+        &[
+            "--module",
+            "lesson_prompt_inject",
+            "--skill-dir",
+            skill.to_str().unwrap(),
+        ],
+        b"{invalid json",
+    );
+    assert_eq!(bad_code, 0);
+    assert!(bad_out.is_empty());
+
+    // 4) Missing --config and --skill-dir fails CLI validation with exit 2.
+    let (usage_code, _, _) = run_shim(&["--module", "lesson_prompt_inject"], &prompt_event);
+    assert_eq!(usage_code, 2);
+
+    // 5) Broken stdout pipe must exit 0 without panic.
+    let mut child = Command::new(shim_bin())
+        .args([
+            "--module",
+            "lesson_prompt_inject",
+            "--skill-dir",
+            skill.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fw-hook-shim");
+    drop(child.stdout.take());
+    {
+        use std::io::Write;
+        let mut s = child.stdin.take().unwrap();
+        let _ = s.write_all(&prompt_event);
+    }
+    let broken_out = child.wait_with_output().expect("wait fw-hook-shim");
+    assert_eq!(
+        broken_out.status.code(),
+        Some(0),
+        "broken stdout pipe must exit 0, stderr: {}",
+        String::from_utf8_lossy(&broken_out.stderr)
+    );
+}

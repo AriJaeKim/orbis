@@ -146,8 +146,9 @@ pub(crate) fn respond_toggles(
         state
     };
     if matches!(head.method, "GET" | "HEAD") {
+        let snapshot = store.load().map(project);
         drop(guard);
-        return match store.load().map(project) {
+        return match snapshot {
             Ok(toggles) => json_response(
                 200,
                 &json!({
@@ -170,8 +171,7 @@ pub(crate) fn respond_toggles(
         entries.values().any(|entry| entry.as_ref().is_none_or(|p| p.mode.is_some()))
     });
     let changes_context = patch.auto_clear.is_some() || patch.auto_restore.is_some();
-    let guard = guard.filter(|_| changes_context);
-    let mut undo = None;
+
     // Never import the sibling flag from stale toggles.json.
     if changes_context && let Some((clear, restore)) = flags {
         patch.auto_clear.get_or_insert(clear);
@@ -179,16 +179,12 @@ pub(crate) fn respond_toggles(
     }
     // The store calls the mirror only after validation and managed-policy checks.
     let mirror = |state: &ToggleState| {
-        if let (Some(threads), Some(old)) = (guard.as_deref(), previous) {
-            let mut next = old.clone();
-            next.auto_clear_enabled = state.auto_clear;
-            next.auto_restore_enabled = state.auto_restore;
-            if next != old {
-                threads.set_context_policy(next).map_err(|_| ToggleError::StoreUnavailable)?;
-                undo = Some(old);
+        match (guard.as_deref(), sessions, previous) {
+            (Some(store), Some(service), Some(old)) if changes_context => {
+                ContextWrite::apply(store, service, old, state).map(Some)
             }
+            _ => Ok(None),
         }
-        Ok(())
     };
     let result = if let Some(dir) = skill_dir.filter(|_| changes_mode) {
         crate::http::save_pacing_patch(dir, store, &patch, now.timestamp_millis(), None, mirror)
@@ -196,11 +192,6 @@ pub(crate) fn respond_toggles(
     } else {
         store.apply_patch_with_mirror(&patch, now.timestamp_millis(), mirror).map_err(map_toggle_error)
     };
-    if result.is_err() && let (Some(threads), Some(old)) = (guard.as_deref(), undo)
-        && threads.set_context_policy(old).is_err()
-    {
-        return error(503, "context_policy_unavailable");
-    }
     drop(guard);
     let result = if changes_context { result } else { result.map(project) };
     match result {

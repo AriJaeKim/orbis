@@ -167,31 +167,6 @@ impl Context<'_> {
     }
 }
 
-/// Antigravity uses camelCase and sends PreInvocation at the prompt boundary.
-/// Reject ambiguous copies of a field, especially the idle and subagent guards.
-pub(super) fn normalize_event(mut event: Map<String, Value>) -> Map<String, Value> {
-    for (host, native) in [
-        ("hookEventName", "hook_event_name"),
-        ("sessionId", "session_id"),
-        ("agentId", "agent_id"),
-        ("transcriptPath", "transcript_path"),
-        ("stopHookActive", "stop_hook_active"),
-        ("continuationActive", "continuation_active"),
-        ("fullyIdle", "fully_idle"),
-        ("lastAssistantMessage", "last_assistant_message"),
-    ] {
-        if let Some(value) = event.remove(host) {
-            if event.insert(native.to_owned(), value).is_some() {
-                return Map::new();
-            }
-        }
-    }
-    if event_name(&event) == crate::registry::PRE_INVOCATION {
-        event.insert("hook_event_name".into(), json!(crate::registry::USER_PROMPT_SUBMIT));
-    }
-    event
-}
-
 pub(super) fn event_name(event: &Map<String, Value>) -> &str {
     event
         .get("hook_event_name")

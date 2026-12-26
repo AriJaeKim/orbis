@@ -540,7 +540,10 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
     let data = if raw.iter().any(|b| !b.is_ascii_whitespace()) {
         match parse_strict(&raw, strict_limits()) {
-            Ok(Value::Object(map)) => map,
+            Ok(value @ Value::Object(_)) => match crate::event::normalize(value) {
+                Some(Value::Object(map)) => map,
+                _ => return,
+            },
             _ => Map::new(),
         }
     } else {

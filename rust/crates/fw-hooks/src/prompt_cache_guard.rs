@@ -126,11 +126,13 @@ pub(crate) fn is_prompt_submit(data: &[u8]) -> bool {
             let mut seen_name = false;
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
-                    "hook_event_name" if !seen_name => {
+                    "hook_event_name" | "hookEventName" if !seen_name => {
                         seen_name = true;
-                        *self.0 = map.next_value::<String>()? == "UserPromptSubmit";
+                        *self.0 = matches!(map.next_value::<String>()?.as_str(),
+                            "UserPromptSubmit" | "PreInvocation");
                     }
-                    "hook_event_name" | "tool_name" | "tool_input" => {
+                    "hook_event_name" | "hookEventName" | "tool_name" | "tool_input"
+                    | "toolName" | "toolInput" => {
                         *self.0 = false;
                         return Ok(());
                     }

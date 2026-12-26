@@ -690,6 +690,9 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
             input_error(&data)
         };
     };
+    let Some(event) = crate::event::normalize(event) else {
+        return input_error(&data);
+    };
     let warning = match overlay.evaluate(&event) {
         Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
         Ok(desktop::Verdict::Warn(id)) => {

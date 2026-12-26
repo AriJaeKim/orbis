@@ -273,7 +273,7 @@ impl StuckTurnWatchdog {
         let cursor = Arc::clone(&self.cursor);
         self.spawn_worker_if_due(permit, move || {
             let _ = run_page_with(
-                &live, &threads, config, chrono::Utc::now().timestamp_millis(), &cursor,
+                &live, &threads, config, || chrono::Utc::now().timestamp_millis(), &cursor,
                 |userdata, port, plan, recheck| {
                     mcp::send_watchdog(
                         userdata, port, &plan.thread_id, &plan.message,
@@ -435,20 +435,21 @@ fn run_pass_with<F>(
 where
     F: FnMut(&Path, u16, &EscalationPlan, &dyn Fn(bool) -> bool) -> Result<Value, DeliveryError>,
 {
-    run_page_with(live, threads, config, now_ms, &Mutex::default(), send)
+    run_page_with(live, threads, config, || now_ms, &Mutex::default(), send)
 }
 
 fn run_page_with<F>(
     live: &LiveServices,
     threads: &Mutex<ThreadStore>,
     config: WatchdogConfig,
-    now_ms: i64,
+    clock: impl Fn() -> i64,
     cursor: &Mutex<scan::Cursor>,
     mut send: F,
 ) -> PassReport
 where
     F: FnMut(&Path, u16, &EscalationPlan, &dyn Fn(bool) -> bool) -> Result<Value, DeliveryError>,
 {
+    let now_ms = clock();
     let mut report = PassReport::default();
     let (Some(daemon_dir), Some(userdata)) = (
         live.daemon_dir.as_deref(),
@@ -547,6 +548,7 @@ where
             let Ok(db) = open(userdata) else {
                 return false;
             };
+            let now_ms = clock();
             if !scan::verify_candidate_still_stuck(
                 &db,
                 &thread_id,
@@ -562,7 +564,7 @@ where
             // connection was opening. Only send the exact verified snapshot.
             if let Some(expected) = &plan.bookmark_sha256 {
                 let current = load_bookmark_status(
-                    threads, &thread_id, candidate.active_started_at_ms, now_ms, config,
+                    threads, &thread_id, candidate.active_started_at_ms, clock(), config,
                 );
                 if !matches!(current, BookmarkStatus::Fresh { ref sha256, .. } if sha256 == expected) {
                     return false;

@@ -89,8 +89,15 @@ class HookLoopProofTests(unittest.TestCase):
         self.assertEqual(result["guard_paths"], reality.LIVE, reasons)
         for file, remove, reason, isolated in (
             ("fw-hooks/src/cli", "| COMMANDS", "shim", True),
+            ("fw-hooks/src/cli", "parse_flags(args)?", "shim", False),
+            ("fw-core/src/context_precedence/hook_command", '"--config"', "shim", False),
             (main, "parse_cli(args)", "shim", False),
             (main, "guards::run(&cli)", "shim", False),
+            (cli, "shim_command(&req.skill)?", "CLI event", False),
+            (cli, "quoted_path(&target)?", "CLI event", False),
+            (cli, "register_event(list, entry, managed, req.mode.name)", "CLI event", False),
+            (cli, "register_antigravity(doc, req.mode.name, &events, entry, managed)", "CLI event", False),
+            (cli, 'format!("fleet-watch:{module}")', "CLI event", False),
             ("fw-hooks/src/registry", "guards::COMMANDS,", "CLI event", True),
             ("fw-hooks/src/registry", "events: &[PRE_TOOL_USE],", "CLI event", False),
             (guards, "COMMANDS => {", "config consumer", True),
