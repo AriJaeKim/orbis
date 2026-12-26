@@ -3,7 +3,7 @@ pub use crate::provider_capabilities::{
     ProviderCapabilities, QuotaLimitError, classify_usage_limit, known_reset_at,
 };
 use crate::{
-    json::{Limits, parse_strict},
+    json::{Limits, parse_config},
     pacing::{BurnModelPolicy, round_decimal},
     redact::secret,
     storage::VerifiedDir,
@@ -680,7 +680,7 @@ pub fn inspect<'a>(
     })();
     out.source = Some("error");
     match read {
-        Ok(bytes) => match parse_strict(&bytes, limits) {
+        Ok(bytes) => match parse_config(&bytes, limits) {
             Ok(v) if v.is_object() => {
                 out = validate(&v, env_present);
                 out.source = Some("present")

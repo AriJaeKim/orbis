@@ -140,7 +140,7 @@ fn parse_config(bytes: &[u8]) -> Result<Config, &'static str> {
 
 fn load_config(path: &Path) -> Result<Config, &'static str> {
     match read(path, MAX_CONFIG_BYTES) {
-        Ok(bytes) => parse_config(&bytes).map_err(
+        Ok(bytes) => parse_config(fw_core::json::strip_utf8_bom(&bytes)).map_err(
             |_| "local-llm.json is invalid. Open Configuration and save corrected values.",
         ),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Config::default()),

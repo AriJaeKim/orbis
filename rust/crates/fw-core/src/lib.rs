@@ -16,6 +16,7 @@ pub mod diagnostics;
 pub mod diff_helpers;
 pub mod direct_cli_runner;
 pub mod elastic_pools;
+pub mod env_bool;
 pub mod family_adapter;
 pub mod feedback_scrub;
 pub mod file_policy;

@@ -36,11 +36,8 @@ impl LicenseConfig {
     /// Relative paths are resolved against the installed skill directory.
     pub(crate) fn load(skill: &Path) -> Self {
         let mut options = Self::for_skill_dir(skill);
-        let limits = fw_core::json::Limits::default();
-        let config = read(&skill.join("config.json"), limits.max_bytes)
-            .ok()
-            .and_then(|bytes| fw_core::json::parse_strict(&bytes, limits).ok());
-        if let Some(config) = config {
+        let config = crate::storage::load_skill_config(skill);
+        if !config.is_null() {
             let section = &config["license"];
             if let Some(setting) = section.get("path") {
                 let path = setting

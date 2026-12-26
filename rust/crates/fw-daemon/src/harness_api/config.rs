@@ -1,7 +1,6 @@
 use super::*;
 
 const LOOPBACK_SCHEME: &str = "http://";
-const CONFIG_FILE: &str = "config.json";
 
 /// Kind of loopback inference server a configured target points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,14 +247,36 @@ impl HarnessConfig {
 
     /// Load from `<skill_dir>/config.json`. A missing or unreadable file leaves it off.
     pub fn load(skill_dir: &Path) -> io::Result<Self> {
-        let limits = Limits::default();
-        let parsed = verify_dir_no_reparse(skill_dir)
-            .and_then(|()| read(&skill_dir.join(CONFIG_FILE), limits.max_bytes))
-            .ok()
-            .and_then(|b| parse_strict(&b, limits).ok());
-        match parsed {
-            Some(config) => Self::from_config(&config),
-            None => Ok(Self::default()),
-        }
+        Self::from_config(&crate::storage::load_skill_config(skill_dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::TempDir;
+    use std::fs;
+
+    #[test]
+    fn harness_loads_bom_and_defaults_off_for_absent_or_invalid_config() {
+        let dir = TempDir::new("harness-config");
+        let path = dir.path().join("config.json");
+        assert_eq!(
+            HarnessConfig::load(dir.path()).unwrap(),
+            HarnessConfig::default()
+        );
+        fs::write(&path, "\u{feff}{\"native_harness\":{\"enabled\":true}}").unwrap();
+        assert!(HarnessConfig::load(dir.path()).unwrap().enabled);
+        fs::write(&path, "\u{feff}{malformed").unwrap();
+        assert_eq!(
+            HarnessConfig::load(dir.path()).unwrap(),
+            HarnessConfig::default()
+        );
+        fs::write(
+            &path,
+            r#"{"native_harness":{"enabled":true,"max_concurrent":0}}"#,
+        )
+        .unwrap();
+        assert!(HarnessConfig::load(dir.path()).is_err());
     }
 }

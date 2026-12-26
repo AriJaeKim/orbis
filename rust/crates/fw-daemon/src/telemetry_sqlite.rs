@@ -122,7 +122,7 @@ fn heartbeat_spans(elapsed: Duration, poll: Duration, failed: bool) -> Option<[S
 
 impl Store {
     pub(crate) fn from_env(dir: &Path) -> Option<Recorder> {
-        if std::env::var_os("ORBIS_LOCAL_TRACE").as_deref() != Some("1".as_ref()) {
+        if !fw_core::env_bool::enabled("ORBIS_LOCAL_TRACE") {
             return None;
         }
         Recorder::start(Self::open(dir).ok()?)

@@ -9,7 +9,6 @@
 //! with a valid future reset timestamp are preserved.
 #![forbid(unsafe_code)]
 
-use crate::storage::{read, verify_dir_no_reparse};
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 pub use fw_core::t3_instances::{
     DEFAULT_CLAUDE_PROVIDER_INSTANCE_ID, DEFAULT_CODEX_PROVIDER_INSTANCE_ID,
@@ -28,6 +27,7 @@ use std::{collections::BTreeMap, io, path::Path};
 /// T3 HTTP quota-source payload version.
 pub const T3_QUOTA_VERSION: u8 = 1;
 
+#[cfg(test)]
 const CONFIG_FILE: &str = "config.json";
 const PROVIDERS: [&str; 3] = ["claude", "codex", "gemini"];
 const DEFAULT_INTERVAL_S: f64 = 30.0;
@@ -84,15 +84,7 @@ impl T3QuotaConfig {
     /// the built-in defaults; a readable file with malformed `t3_provider_instance_ids`
     /// fails closed.
     pub fn load(skill_dir: &Path) -> io::Result<Self> {
-        let limits = fw_core::json::Limits::default();
-        let parsed = verify_dir_no_reparse(skill_dir)
-            .and_then(|()| read(&skill_dir.join(CONFIG_FILE), limits.max_bytes))
-            .ok()
-            .and_then(|b| fw_core::json::parse_strict(&b, limits).ok());
-        match parsed {
-            Some(config) => Self::from_config(&config),
-            None => Ok(Self::default()),
-        }
+        Self::from_config(&crate::storage::load_skill_config(skill_dir))
     }
 
     // A subscription instance must never opt a prompt into API billing.

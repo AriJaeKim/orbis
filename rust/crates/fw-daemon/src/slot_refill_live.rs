@@ -31,11 +31,9 @@ const LOCAL_POOL: &str = "local";
 
 fn read_config(dir: &Path) -> Option<Value> {
     let root = dir.parent()?;
-    verify_dir_no_reparse(root).ok()?;
-    let limits = fw_core::json::Limits::default();
-    match read(&root.join("config.json"), limits.max_bytes) {
-        Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).ok(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(json!({})),
+    match crate::storage::read_skill_config(root, fw_core::json::Limits::default()) {
+        Ok(Some(config)) => Some(config),
+        Ok(None) => Some(json!({})),
         Err(_) => None,
     }
 }

@@ -1,4 +1,6 @@
 pub(crate) use fw_core::daemon_fs::*;
+mod skill_config;
+pub(crate) use skill_config::{load_skill_config, read_skill_config};
 mod file_stamp;
 pub(crate) use file_stamp::{FileStamp, dir_stamp, file_stamp};
 mod local_paths;

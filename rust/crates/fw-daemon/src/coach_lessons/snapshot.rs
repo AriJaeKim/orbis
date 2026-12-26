@@ -4,7 +4,7 @@ use super::*;
 use crate::storage::{
     invalid, read, regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse,
 };
-use fw_core::json::{Limits, parse_strict};
+use fw_core::json::{Limits, parse_config};
 use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -256,7 +256,7 @@ pub(super) fn configured_snapshot_path(skill_dir: &Path) -> io::Result<Option<Pa
     }
     let limits = Limits::default();
     let bytes = read(&config_path, limits.max_bytes)?;
-    let config = parse_strict(&bytes, limits).map_err(|_| invalid("invalid skill config.json"))?;
+    let config = parse_config(&bytes, limits).map_err(|_| invalid("invalid skill config.json"))?;
     let raw = [
         config
             .get("coach_lessons")

@@ -29,6 +29,7 @@ pub mod path_safety;
 pub mod providers;
 pub mod ready;
 pub mod redact;
+mod skill_config;
 pub mod status;
 pub mod update;
 pub mod watch;

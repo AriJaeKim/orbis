@@ -193,7 +193,7 @@ impl Options {
         let mut config = if let Some(path) = &args.config {
             let limits = fw_core::json::Limits::default();
             let bytes = read(path, limits.max_bytes)?;
-            let value = fw_core::json::parse_strict(&bytes, limits)
+            let value = fw_core::json::parse_config(&bytes, limits)
                 .map_err(|e| invalid(format!("--config: {e}")))?;
             if !value.is_object() {
                 return Err(invalid("--config must contain a JSON object"));

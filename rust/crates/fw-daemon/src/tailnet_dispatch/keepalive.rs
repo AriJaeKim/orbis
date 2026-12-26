@@ -22,9 +22,7 @@ const IDLE_TTL: Duration = Duration::from_secs(30);
 
 /// Return `true` when opt-in HTTP/1.1 peer keep-alive is enabled via `FW_TAILNET_KEEPALIVE`.
 pub(super) fn keepalive_enabled() -> bool {
-    std::env::var(KEEPALIVE_ENV)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    fw_core::env_bool::enabled(KEEPALIVE_ENV)
 }
 
 /// Adaptive RPC timeout: `1.5 s` for lease checks, DERP-scaled for probes and POST dispatches.

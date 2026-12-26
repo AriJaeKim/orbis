@@ -489,9 +489,7 @@ pub fn default_key_path() -> Option<PathBuf> {
 }
 
 pub fn require_bloom_from_env() -> bool {
-    std::env::var(ENV_PRIVACY_REQUIRE_BLOOM).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    crate::env_bool::enabled(ENV_PRIVACY_REQUIRE_BLOOM)
 }
 
 pub fn canonicalize_token(raw: &str) -> Option<String> {

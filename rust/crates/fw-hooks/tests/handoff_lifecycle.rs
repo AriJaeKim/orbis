@@ -372,8 +372,16 @@ fn compaction_is_never_blocked_without_proof_of_headroom() {
     // CLAUDE_CODE_DISABLE_1M_CONTEXT caps even native-1M models to 200K in fallback mode.
     let host_disabled = Host::new("proof-1m-disabled", on_1m.clone());
     host_disabled.transcript(&[reply_for("m", "claude-opus-5-6", 190_000)]);
-    assert_silent(&host_disabled.compact_with_env("auto", &[("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")]));
-    assert!(host_disabled.snapshot().is_some());
+    for on in ["1", " YeS ", "ON"] {
+        assert_silent(&host_disabled.compact_with_env("auto", &[("CLAUDE_CODE_DISABLE_1M_CONTEXT", on)]));
+        assert!(host_disabled.snapshot().is_some());
+    }
+    for off in ["0", " false ", " NO ", "oFf"] {
+        let host = Host::new(&format!("proof-1m-{}", off.trim()), on_1m.clone());
+        host.transcript(&[reply_for("m", "claude-opus-5-6", 190_000)]);
+        let reply = host.compact_with_env("auto", &[("CLAUDE_CODE_DISABLE_1M_CONTEXT", off)]);
+        assert_eq!(reply.status.code(), Some(2), "{off}");
+    }
 
     // Native-1M model with 1M fallback setting still blocks once when well within headroom.
     let host_1m = Host::new("proof-1m-known-ok", on_1m);

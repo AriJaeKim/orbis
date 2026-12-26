@@ -1,7 +1,6 @@
-use super::config::CONFIG_FILE;
 use crate::{
     runner::AgentRunner,
-    storage::{invalid, read, verify_dir_no_reparse},
+    storage::invalid,
     subprocess_runner::{
         DEFAULT_ALLOWED_PROGRAMS, SubprocessAgentRunner, SubprocessRunnerConfig,
         canonicalize_allowed_executable, is_forbidden_shell_script,
@@ -192,15 +191,8 @@ impl DelegateRunnerConfig {
     /// Load from `<skill_dir>/config.json`. A missing or unreadable file leaves the
     /// live delegate runner disabled. The hook settings are read from the same directory.
     pub fn load(skill_dir: &Path) -> io::Result<Self> {
-        let limits = fw_core::json::Limits::default();
-        let parsed = verify_dir_no_reparse(skill_dir)
-            .and_then(|()| read(&skill_dir.join(CONFIG_FILE), limits.max_bytes))
-            .ok()
-            .and_then(|b| fw_core::json::parse_strict(&b, limits).ok());
-        match parsed {
-            Some(config) => Ok(Self::from_config(&config)?.follow_hook(&config, skill_dir)),
-            None => Ok(Self::default()),
-        }
+        let config = crate::storage::load_skill_config(skill_dir);
+        Ok(Self::from_config(&config)?.follow_hook(&config, skill_dir))
     }
 
     /// Construct a live [`SubprocessAgentRunner`] when `enabled` is `true`, or return

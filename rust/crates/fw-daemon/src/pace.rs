@@ -6,7 +6,7 @@
 use crate::{
     clock::{DAY_ABBR, Zone, weekday_of},
     ledger::{self, History, Reading as LedgerReading},
-    storage::{read, verify_dir_no_reparse},
+    storage::load_skill_config,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -34,7 +34,6 @@ pub(crate) const PRIOR_WEEK_DRIFT_THRESHOLD_PTS: f64 = 5.0;
 const DEFAULT_WINDOW_BUDGET_M: f64 = 47.7;
 const CONFIG_BUDGET_SRC: &str = "config window_budget_m";
 const ALL_DAYS: [u8; 7] = [0, 1, 2, 3, 4, 5, 6];
-const CONFIG_FILE: &str = "config.json";
 
 /// The config.json keys the projection reads, with the ledger's defaults.
 #[derive(Clone, Debug)]
@@ -182,16 +181,11 @@ impl Config {
 
     /// Load `<skill_dir>/config.json`; a missing or unreadable file gives the defaults.
     pub(crate) fn load(skill_dir: Option<&Path>) -> Self {
-        let limits = fw_core::json::Limits::default();
-        let parsed = skill_dir
+        let config = skill_dir
             .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|skill| {
-                verify_dir_no_reparse(skill)
-                    .and_then(|()| read(&skill.join(CONFIG_FILE), limits.max_bytes))
-                    .ok()
-            })
-            .and_then(|bytes| fw_core::json::parse_strict(&bytes, limits).ok());
-        Self::from_value(parsed.as_ref().unwrap_or(&Value::Null))
+            .map(load_skill_config)
+            .unwrap_or_default();
+        Self::from_value(&config)
     }
 
     fn all_days(&self) -> bool {

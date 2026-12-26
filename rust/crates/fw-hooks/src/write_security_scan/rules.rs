@@ -413,9 +413,10 @@ pub(super) const PRIVACY_BLOOM_RULE: Rule = Rule {
 const MAX_FIXTURE_ANCESTOR_HOPS: usize = 8;
 
 pub(super) fn require_bloom_enabled(env_get: &impl Fn(&str) -> Option<String>) -> bool {
-    env_get(ENV_PRIVACY_REQUIRE_BLOOM).is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    env_get(ENV_PRIVACY_REQUIRE_BLOOM)
+        .as_deref()
+        .and_then(fw_core::env_bool::parse)
+        == Some(true)
 }
 
 fn resolve_bloom_fixture_path(

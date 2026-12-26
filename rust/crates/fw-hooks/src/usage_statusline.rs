@@ -395,10 +395,7 @@ const LIMIT_WINDOWS: [(&str, &str, &str); 3] = [
 
 /// True when `value` is an affirmative switch (`1`, `true`, `yes`, `on`; case-insensitive).
 pub fn env_flag_truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    fw_core::env_bool::parse(value) == Some(true)
 }
 
 /// Resolve compact mode: the CLI flag wins; otherwise `FW_COMPACT_STATUSLINE` decides.

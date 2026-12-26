@@ -610,3 +610,21 @@ fn purge_thread_clears_rows_without_blocking_future_records() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].run_id, "run-2");
 }
+
+#[test]
+fn only_explicit_false_overrides_the_saved_history_policy() {
+    let dir = TempDir::new("trace-history-env");
+    let history = history(&dir);
+    for enabled in [true, false] {
+        history.set_policy(TraceRetentionPolicy {
+            enabled,
+            ..Default::default()
+        });
+        for off in [" 0 ", "False", " NO ", "off"] {
+            assert!(!history.policy_with_env(Some(off)).enabled, "{off}");
+        }
+        for other in [None, Some(""), Some("unknown"), Some(" TrUE "), Some("ON")] {
+            assert_eq!(history.policy_with_env(other).enabled, enabled, "{other:?}");
+        }
+    }
+}

@@ -208,13 +208,7 @@ fn round1(v: f64) -> f64 {
 
 fn read_burn_providers(skill_root: &Path) -> BTreeSet<String> {
     let mut burning = BTreeSet::new();
-    let cfg_path = skill_root.join("config.json");
-    let Ok(bytes) = path_safety::read_bytes_safe(&cfg_path, Some(skill_root), MAX_CONFIG_BYTES) else {
-        return burning;
-    };
-    let Ok(cfg) = json_strict::parse_object_strict(&bytes) else {
-        return burning;
-    };
+    let cfg = crate::skill_config::load(skill_root, Some(skill_root), MAX_CONFIG_BYTES);
     if let Some(Value::Object(legacy)) = cfg.get("burn_mode") {
         for (k, v) in legacy {
             if v.as_bool() == Some(true) {

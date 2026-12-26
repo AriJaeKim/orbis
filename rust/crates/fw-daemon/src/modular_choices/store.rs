@@ -60,8 +60,8 @@ impl ModularChoicesStore {
             max_bytes: MAX_RAG_ENGINE_FILE_BYTES,
             ..Limits::default()
         };
-        let value =
-            parse_strict(&bytes, limits).map_err(|_| ModularChoicesError::StoreUnavailable)?;
+        let value = fw_core::json::parse_config(&bytes, limits)
+            .map_err(|_| ModularChoicesError::StoreUnavailable)?;
         let config: RagEngineConfig =
             serde_json::from_value(value).map_err(|_| ModularChoicesError::StoreUnavailable)?;
         config
@@ -202,8 +202,8 @@ impl ModularChoicesStore {
             max_bytes: MAX_LOOPS_CONFIG_FILE_BYTES,
             ..Limits::default()
         };
-        let value =
-            parse_strict(&bytes, limits).map_err(|_| ModularChoicesError::StoreUnavailable)?;
+        let value = fw_core::json::parse_config(&bytes, limits)
+            .map_err(|_| ModularChoicesError::StoreUnavailable)?;
         let config: LoopsConfig =
             serde_json::from_value(value).map_err(|_| ModularChoicesError::StoreUnavailable)?;
         config
