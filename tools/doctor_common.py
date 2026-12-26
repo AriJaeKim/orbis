@@ -70,13 +70,13 @@ _URL = (
 )
 # A lowercase continuation can be prose ("failed reading"). A following
 # capitalized name can also complete a surname such as "van Dyke".
-_PROSE = rf" +[a-z.](?:(?!{_SHELL_APOSTROPHE})[a-z0-9_.' -])*(?!{_ESCAPED_CHAR}|{_SHELL_APOSTROPHE})"
+_PROSE = rf" +(?![a-z]'[a-z])[a-z.](?:(?!{_SHELL_APOSTROPHE})[a-z0-9_.' -])*(?!{_ESCAPED_CHAR}|{_SHELL_APOSTROPHE})"
 _PLAIN_WORDS = rf"(?:[\w.'-]|{_ESCAPED_CHAR}|{_SHELL_APOSTROPHE})+{_PROSE}"
 _COMMAND_BREAK = r"&&|\s-"
 # In raw Windows paths keep directories like u2019 intact. A backslash
 # escape joining a surname particle to an initial is part of the name.
 _LETTER_INITIAL = r"[^\W\d_a-z]"
-_PARTICLE_JOINER = rf"(?<= [a-z])\\u2019(?={_LETTER_INITIAL})"
+_PARTICLE_JOINER = r"(?<= [^\W\d_])\\u2019(?=[^\W\d_])"
 
 
 def _home_component(body: str, guard: str = "") -> str:
@@ -94,7 +94,7 @@ def _home_component(body: str, guard: str = "") -> str:
 _ERRNO_NAMES = "|".join(sorted(errno.errorcode.values()))
 _ERROR_SUFFIX = (
     rf"(?<!\s) +(?:missing|not found|permission denied|unavailable|\((?:{_ERRNO_NAMES}|(?:WinError|Errno) \d+)\))"
-    r"""(?=$|\\?["']|[.,:;!?]| +[\[(])"""
+    r"""(?=$|\\?["']|\\u002[27]|[.,:;!?]| +[\[(])"""
 )
 _QUOTED_END = (
     rf"(?=[/\\:;=|<>?*]|\s*&&|\s-|{_ERROR_SUFFIX}"
@@ -110,8 +110,10 @@ _QUOTED_NAME = _home_component(_QUOTED_BODY, rf"(?!{_PLAIN_WORDS}{_QUOTED_END})"
 # Accept initials outside ASCII, including scripts without case. Lowercase
 # ASCII words still need a following surname or an apostrophe.
 _INITIAL = rf"(?:{_LETTER_INITIAL}|{_JSON_ESCAPE})"
-_SURNAME = rf"(?=(?:[a-z]+(?:’|\\u2019|{_APOSTROPHE}|{_SHELL_APOSTROPHE}|{_POSIX_ESCAPE}))?{_INITIAL})"
-_MULTI_WORD = _home_component(rf"{_HOME_CHAR}|(?: +[a-z]+)* +{_SURNAME}")
+_JOINER = rf"(?:’|\\u2019|{_APOSTROPHE}|{_SHELL_APOSTROPHE}|{_POSIX_ESCAPE})"
+_SURNAME = rf"(?=(?:[a-z]+{_JOINER})?{_INITIAL}|[a-z]{_JOINER}[a-z])"
+_PROFILE_LABEL = rf"""(?!{_ERROR_SUFFIX}) +\([^()/\\\r\n":;|<>?*]+\)"""
+_MULTI_WORD = _home_component(rf"{_HOME_CHAR}|(?: +[a-z]+)* +{_SURNAME}|{_PROFILE_LABEL}")
 _QUOTED_OPTION = rf"""(?:(?<=['"])|{_AFTER_JSON_QUOTE})(?P<option>[\w.-]+=)"""
 # Within an option the opening quote precedes the flag. Otherwise require
 # a list separator or an encoded quote before extending a multiword name.

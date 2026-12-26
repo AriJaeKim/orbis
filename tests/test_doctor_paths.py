@@ -263,6 +263,31 @@ class DoctorPathTests(unittest.TestCase):
                         self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
                         self.assertEqual(doctor.redact_obj(text), masked)
 
+    def test_lowercase_surnames_and_profile_labels_in_options_and_path_lists(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for suffix in (" d’avila", " d'avila", " d’Ávila (Work)", " d’avila (Dev Team)", " (Work)"):
+                profile = root / ("Maria" + suffix)
+                for prefix, tail in (('python "--home=', '/hook.py"'), ('PATH="bin;', ';tools"'),
+                                     ('PATH="/bin:', ':/usr/bin"')):
+                    command = f"{prefix}{profile}{tail}"
+                    expected = f"{prefix}~{tail}"
+                    for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected))):
+                        with self.subTest(text=text):
+                            self.assertEqual(doctor.redact_obj(text), masked)
+                            self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
+
+    def test_escaped_curly_apostrophe_after_windows_initial(self) -> None:
+        root = PureWindowsPath("C:/Users")
+        shorter = doctor.home_pattern(root / "Maria")
+        for name in (r"Maria O\u2019Neil", r"Maria d\u2019avila"):
+            for prefix, end in (("", ""), ('python "', '"'), ('python "--home=', '"')):
+                text = f"{prefix}{root / name}\\hook.py{end}"
+                expected = f"{prefix}~\\hook.py{end}"
+                with self.subTest(text=text):
+                    self.assertEqual(doctor.redact_obj(text), expected)
+                    self.assertEqual(doctor.redact_obj(text, homes=shorter), expected)
+
     def test_json_encoded_shell_apostrophes(self) -> None:
         for root in (PurePosixPath("/home"), PurePosixPath("/Users"), PurePosixPath("/srv/profiles")):
             for name in ("O'Brien", "Mary d'Ávila"):
@@ -359,6 +384,18 @@ class DoctorPathTests(unittest.TestCase):
                     with self.subTest(command=command):
                         self.assertEqual(doctor.redact_obj(command), expected)
                         self.assertEqual(doctor.redact_obj(command, homes=doctor.home_pattern(home)), expected)
+
+    def test_encoded_closing_quotes_preserve_diagnostic_suffixes(self) -> None:
+        root = PurePosixPath("/Users")
+        for quote in (r"\u0022", r"\u0027"):
+            for suffix in (" (ENOENT)", " missing (EACCES)", " (WinError 2)", " not found"):
+                message = f"error: {quote}{root / 'Alice Smith'}{suffix}{quote}"
+                expected = f"error: {quote}~{suffix}{quote}"
+                with self.subTest(message=message):
+                    self.assertEqual(doctor.redact_obj(message), expected)
+                    for name in ("Alice", "Alice Smith", "other"):
+                        homes = doctor.home_pattern(root / name)
+                        self.assertEqual(doctor.redact_obj(message, homes=homes), expected)
 
     def test_encoded_homes_preserve_unicode_separators_and_unrelated_names(self) -> None:
         win = doctor.home_pattern(PureWindowsPath("D:/Profiles/José Alvarez"))
