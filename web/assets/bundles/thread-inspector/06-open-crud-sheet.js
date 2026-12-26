@@ -398,15 +398,13 @@
           presetsRow.querySelectorAll("button").forEach(b => b.classList.toggle("is-active", Number(b.dataset.cuVal) === cap));
         };
         const saveCuCap = async (val) => {
-          if (window.__fwColabSettingsSaving) return;
+          if (window.fwColabSettings.pending) return;
           const n = Number(val);
           if (!Number.isFinite(n) || n < 1 || n > 3000) {
             if (typeof showToast === "function") showToast("Enter a CU/day limit between 1 and 3000");
             return;
           }
           const submitted = Math.round(n);
-          window.__fwColabSettingsSaving = true;
-          window.__fwInvalidateColabStatus?.();
           clearTimeout(savedTimer);
           cuInput.value = String(submitted);
           const controls = [cuInput, cuSaveBtn, ...presetsRow.querySelectorAll("button")];
@@ -416,12 +414,7 @@
           let savedOk = false;
           let errMsg = "";
           try {
-            const r = await fetch("/v1/colab/settings", {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ daily_cu_cap: submitted })
-            });
-            const j = await r.json().catch(() => ({}));
+            const { res: r, data: j } = await window.fwColabSettings.patch({ daily_cu_cap: submitted });
             if (r.ok && j?.daily_cu_cap === submitted) {
               savedOk = true;
               window.__fwColabRuntime = {...window.__fwColabRuntime, ...j};
@@ -432,7 +425,6 @@
           } catch (e) {
             errMsg = String(e && e.message || "network");
           } finally {
-            window.__fwColabSettingsSaving = false;
             controls.forEach(control => { control.disabled = false; });
           }
           cuSaveBtn.textContent = savedOk ? "Saved" : "Save";
@@ -456,12 +448,20 @@
         cuInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveCuCap(cuInput.value); } });
         cuCard.append(cuTop, presetsRow);
         puBody.appendChild(cuCard);
-        const initialStatus = window.__fwRefreshColabStatus?.(true);
-        const generation = window.__fwColabStatusGen;
-        initialStatus?.then(status => {
+        const refreshCap = async () => {
+          const pending = window.fwColabSettings.pending;
+          if (pending) {
+            const saved = await pending.catch(() => null);
+            if (cuInput.value !== String(curCu)) return;
+            if (saved?.res.ok && Number.isFinite(saved.data?.daily_cu_cap)) setConfirmedCap(saved.data.daily_cu_cap);
+          }
+          const initialStatus = window.__fwRefreshColabStatus?.(true);
+          const generation = window.__fwColabStatusGen;
+          const status = await initialStatus;
           if (generation !== window.__fwColabStatusGen || cuInput.value !== String(curCu)) return;
           if (Number.isFinite(status?.daily_cu_cap)) setConfirmedCap(status.daily_cu_cap);
-        });
+        };
+        void refreshCap();
       }
 
       // 2. Active Projects & Start Work launcher

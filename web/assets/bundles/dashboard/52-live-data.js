@@ -28,15 +28,10 @@
           }; const text = message || hints[code] || code || (status ? "fw-daemon returned no error details" : "no response from fw-daemon");
           const tail = (code && text.indexOf(code) < 0 ? [code] : []).concat(status ? ["HTTP " + status] : []); return tail.length ? text + " [" + tail.join(", ") + "]" : text;
         };
-        window.__fwInvalidateColabStatus = () => {
-          window.__fwColabStatusGen = (window.__fwColabStatusGen || 0) + 1;
-          window.__fwColabStatusPromise = null;
-          window.__fwColabStatusFetching = false;
-        };
         // A superseded poll (newer fetch or failed guard()) never commits; each fetch aborts after __fwColabFetchTimeoutMs.
         window.__fwRefreshColabStatus = function(force, guard) {
           // A GET issued during a PATCH can return the pre-save settings even after confirmation.
-          if (window.__fwColabSettingsSaving) return Promise.resolve(null);
+          if (window.fwColabSettings?.pending) return Promise.resolve(null);
           if (window.__fwColabStatusPromise && !force) return window.__fwColabStatusPromise; const fresh = window.__fwColabStatusAt && (Date.now() - window.__fwColabStatusAt) < 15000;
           if (!force && fresh) return Promise.resolve(window.__fwColabRuntime); window.__fwColabStatusFetching = true;
           const gen = window.__fwColabStatusGen = (window.__fwColabStatusGen || 0) + 1; const stale = () => gen !== window.__fwColabStatusGen || (typeof guard === "function" && !guard());
@@ -60,7 +55,13 @@
               }
             });
           window.__fwColabStatusPromise = p; return p;
-        }; window.__fwStopColabWatch = function() {
+        };
+        window.__fwRefreshColabStatus.invalidate = () => {
+          window.__fwColabStatusGen = (window.__fwColabStatusGen || 0) + 1;
+          window.__fwColabStatusPromise = null;
+          window.__fwColabStatusFetching = false;
+        };
+        window.__fwStopColabWatch = function() {
           if (window.__fwColabWatchTimer) window.clearTimeout(window.__fwColabWatchTimer); window.__fwColabWatchTimer = null;
           window.__fwColabWatchToken = (window.__fwColabWatchToken || 0) + 1; if (window.__fwColabActionBusy === "watch") window.__fwColabActionBusy = false;
         }; window.__fwWatchColabStart = function(tier) {
@@ -187,23 +188,41 @@
           if (body) Object.assign(init, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return fetch(path, init)
             .then(async (res) => ({ res: res, data: await res.json().catch(() => null) }), () => ({ res: null, data: null }));
         };
+        // Runtime actions and settings can finish in either order. Roll back the
+        // action's status without rolling back a setting confirmed in the meantime.
+        function preserveColabSettings() {
+          const revision = window.fwColabSettings?.revision;
+          return next => {
+            if (revision === window.fwColabSettings?.revision) return next;
+            const current = window.__fwColabRuntime;
+            for (const key of ["daily_cu_cap", "always_active", "max_concurrent_runtimes"]) {
+              if (key in current) next[key] = current[key];
+            }
+            if (current.fleet?.max_concurrent_runtimes != null) {
+              next.fleet = { ...next.fleet, max_concurrent_runtimes: current.fleet.max_concurrent_runtimes };
+            }
+            return next;
+          };
+        }
         const colabFail = function(verb, what, path, base, res, data) {
           if (res && res.ok) return false; const msg = res ? window.__fwFormatColabErr(data, res.status) : "";
           colabSetRuntime(Object.assign(base, { action_error: res ? verb + " refused: " + msg : verb + " failed: could not reach fw-daemon at " + path }));
           colabToast(res ? "Could not " + what + ": " + msg : "Could not reach " + path + "; is fw-daemon running?"); return true;
         }; window.__fwColabStartAction = async function(tier) {
           if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "start"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
+          const preserve = preserveColabSettings();
           // A rejected start restores the pre-click state; it never leaves "starting" behind.
           const restored = Object.assign({}, prev, { busy: false }, colabStatusOf(prev) === "starting" ? { status: "unknown" } : {});
           const pending = Object.assign({}, prev, { status: "starting", busy: "starting", gpu_tier: tier, status_error: null, action_error: null });
           delete pending.last_error; colabSetRuntime(pending); colabToast("Starting Colab (" + tier.toUpperCase() + ")…");
           let watch = false; const { res, data } = await request("/v1/colab/start", { tier: tier });
           window.__fwColabActionBusy = false; // a status poll started below re-takes the lock until it ends
-          if (!colabFail("Start", "start Colab", "/v1/colab/start", restored, res, data) && !colabHasStatus(data)) {
+          if (!colabFail("Start", "start Colab", "/v1/colab/start", preserve(restored), res, data) && !colabHasStatus(data)) {
             const why = "Colab start returned no status (HTTP " + res.status + "); checking /v1/colab/status";
             colabSetRuntime(Object.assign({}, restored, { status: "unknown", status_error: why })); colabToast("Colab start sent, but fw-daemon returned no status; checking…"); watch = true;
           } else if (res && res.ok) {
-            const next = colabMerge(prev, data, { busy: false, status_error: null }); const st = colabStatusOf(next), label = "Colab (" + String(next.gpu_tier || tier).toUpperCase() + ")";
+            const next = preserve(colabMerge(prev, data, { busy: false, status_error: null }));
+            const st = colabStatusOf(next), label = "Colab (" + String(next.gpu_tier || tier).toUpperCase() + ")";
             window.__fwColabStatusAt = Date.now(); colabSetRuntime(next); watch = !next.last_error && st !== "running";
             colabToast(label + (next.last_error ? " did not start: " + next.last_error : (st === "running" ? " is running"
               : (st === "starting" ? " is starting; warm-up can take a few minutes" : " start returned status \"" + st + "\"; checking…"))));
@@ -212,14 +231,16 @@
           else await window.__fwRefreshColabStatus(true); return true;
         }; window.__fwColabStopAction = async function(target) {
           if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "stop"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
+          const preserve = preserveColabSettings();
           colabSetRuntime(Object.assign({}, prev, { busy: "stopping", action_error: null })); colabToast(target ? "Stopping worker..." : "Stopping Colab\u2026");
           const { res, data } = await request("/v1/colab/stop", target);
-          window.__fwColabActionBusy = false; const after = Object.assign({}, prev, { busy: false });
+          window.__fwColabActionBusy = false; const after = preserve(Object.assign({}, prev, { busy: false }));
           if (!colabFail("Stop", "stop Colab", "/v1/colab/stop", after, res, data) && !colabHasStatus(data)) {
             const why = "Colab stop returned no status (HTTP " + res.status + "); checking /v1/colab/status"; colabSetRuntime(Object.assign(after, { status: "unknown", status_error: why }));
             colabToast("Colab stop sent, but fw-daemon returned no status; checking…");
           } else if (res && res.ok) {
-            const next = colabMerge(prev, data, { busy: false, status_error: null }), st = colabStatusOf(next); window.__fwColabStatusAt = Date.now(); colabSetRuntime(next);
+            const next = preserve(colabMerge(prev, data, { busy: false, status_error: null })), st = colabStatusOf(next);
+            window.__fwColabStatusAt = Date.now(); colabSetRuntime(next);
             colabToast(st === "stopped" ? "Colab stopped" : (st === "stopping" ? "Colab is stopping…" : "Colab stop returned status \"" + st + "\""));
             // "stopping" until teardown is verified: poll (lock held) until it settles.
             for (let t0 = Date.now(), n = st; n === "stopping" && Date.now() - t0 < window.__fwColabWatchMaxMs; n = colabStatusOf(window.__fwColabRuntime)) {
@@ -231,27 +252,22 @@
         };
         window.__fwColabClearLockAction = async function() {
           if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "clear-lock"; const prev = Object.assign({}, window.__fwColabRuntime || {});
+          const preserve = preserveColabSettings();
           const { res, data } = await request("/v1/colab/clear-lock", {}); window.__fwColabActionBusy = false;
-          if (!colabFail("Clear lock", "clear the Colab lock", "/v1/colab/clear-lock", Object.assign({}, prev, { busy: false }), res, data)) {
-            window.__fwColabStatusAt = Date.now(); colabSetRuntime(colabMerge(prev, data, { busy: false, status_error: null, action_error: null })); colabToast("Colab lock cleared");
+          if (!colabFail("Clear lock", "clear the Colab lock", "/v1/colab/clear-lock", preserve({ ...prev, busy: false }), res, data)) {
+            window.__fwColabStatusAt = Date.now();
+            colabSetRuntime(preserve(colabMerge(prev, data, { busy: false, status_error: null, action_error: null })));
+            colabToast("Colab lock cleared");
           }
           await window.__fwRefreshColabStatus(true); return true;
         };
-        const saveColabSettings = async patch => {
-          window.__fwColabSettingsSaving = true;
-          window.__fwInvalidateColabStatus();
-          try {
-            return await request("/v1/colab/settings", patch, "PATCH");
-          } finally {
-            window.__fwColabSettingsSaving = false;
-          }
-        };
+        const saveColabSettings = patch => window.fwColabSettings.patch(patch).catch(() => ({ res: null, data: null }));
         window.__fwBindColabControls = function(root) {
           if (!root) return; root.querySelectorAll("[data-colab-always-active]").forEach((cb) => {
             cb.addEventListener("click", (e) => e.stopPropagation()); cb.addEventListener("change", async (e) => {
               e.stopPropagation(); const nextVal = Boolean(cb.checked), prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
-              if (window.__fwColabSettingsSaving) { cb.checked = prevVal; return; }
-              cb.disabled = true; window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
+              if (window.fwColabSettings.pending) { cb.checked = prevVal; return; }
+              cb.disabled = true;
               const { res, data } = await saveColabSettings({ always_active: nextVal });
               const body = data || {};
               if (res && res.ok && body.always_active === nextVal) {
@@ -259,7 +275,7 @@
                 window.__fwColabStatusAt = Date.now();
                 colabToast("Colab 24/7 " + (nextVal ? "enabled" : "disabled"));
               } else {
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal }); cb.checked = prevVal;
+                cb.checked = window.__fwColabRuntime?.always_active ?? prevVal;
                 colabToast(res ? "Could not update Colab 24/7: " + window.__fwFormatColabErr(data, res.status)
                   : "Could not reach /v1/colab/settings; is fw-daemon running?");
               }
@@ -272,7 +288,7 @@
           }); root.querySelectorAll("[data-colab-limit]").forEach(sel => {
             sel.addEventListener("change", async e => {
               e.stopPropagation();
-              if (window.__fwColabSettingsSaving) {
+              if (window.fwColabSettings.pending) {
                 sel.value = String(window.__fwColabRuntime?.fleet?.max_concurrent_runtimes ?? "");
                 return;
               }

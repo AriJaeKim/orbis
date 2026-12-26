@@ -142,6 +142,20 @@
       const method = String(init?.method ?? input?.method ?? "GET").toUpperCase();
       if (!SAFE_METHODS.has(method)) {
         const sameOrigin = new URL(input?.url ?? input, base).origin === origin;
+        // Standalone panels (notably the model catalog) use fetch directly. Route
+        // their settings writes through the dashboard lock too. Its own request
+        // already carries the deadline signal, including on an auth retry.
+        const settings = root.fwColabSettings;
+        if (method === "PATCH" && input === "/v1/colab/settings" && settings && (!settings.signal || init.signal !== settings.signal)) {
+          if (init.signal?.aborted) throw abortReason(init.signal);
+          let response;
+          await settings.run(async signal => {
+            if (init.signal) signal = AbortSignal.any([init.signal, signal]);
+            response = await mutate(input, { ...init, signal });
+            return response.clone();
+          });
+          return response;
+        }
         return sameOrigin ? mutate(input, init) : send(input, init);
       }
       const request = method === "GET" ? sharedRequest(input, init) : null;

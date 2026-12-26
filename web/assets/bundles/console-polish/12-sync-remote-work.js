@@ -319,6 +319,12 @@
     return out;
   }
   const threadPolls = new Map();
+  if (window.fwDelegateEvents) {
+    window.fwDelegateEvents.onList = items => {
+      allDelegates = items;
+      delegatesLoadedOnce = true;
+    };
+  }
   const threadErrors = new Set();
   const threadError = document.getElementById("chatsThreadError");
 
@@ -378,6 +384,7 @@
       return;
     }
     const poll = { force, epoch: window.__fwLivePollEpoch, followUp: reason === "followUp", queued: false };
+    const claim = key === "delegates" && window.fwDelegateEvents?.beginListRead?.();
     threadPolls.set(key, poll);
     try {
       if (resync) fwPanelReadsInvalidate(url);
@@ -407,13 +414,20 @@
         }
       }
       if (key === "delegates") {
-        allDelegates = items;
-        window.__fwAllDelegates = items;
-        delegatesLoadedOnce = true;
-        window.__fwRefreshSidebarWorkers?.();
-        window.__fwRefreshSubsConsole?.();
+        if (!claim || claim()) {
+          allDelegates = items;
+          window.__fwAllDelegates = items;
+          delegatesLoadedOnce = true;
+          window.__fwRefreshSidebarWorkers?.();
+          window.__fwRefreshSubsConsole?.();
+        } else {
+          // A newer inspector read already updated both lists. Complete any
+          // waiting recovery and forced repaint with that result instead.
+          items = window.__fwAllDelegates;
+        }
         if (resync) {
           threadErrors.delete(key);
+          if (poll.force) renderChatPoll();
           return items;
         }
         if (!mainConsoleDefaultApplied) return;

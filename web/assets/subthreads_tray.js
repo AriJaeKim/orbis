@@ -194,6 +194,8 @@
   async function loadOlder(state) {
     if (state.loading || !state.next || !state.opts.older) return;
     state.loading = true;
+    // A late page must not reinsert a child removed by a live 404 or 410.
+    state.removedWhileLoading = new Set();
     let failed = false;
     paint(state);
     try {
@@ -203,11 +205,12 @@
       state.next = page.next || null;
       for (const agent of page.agents) {
         const key = agentId(agent) || Symbol();
-        if (!state.agents.has(key)) put(state, key, agent, null);
+        if (!state.agents.has(key) && !state.removedWhileLoading.has(key)) put(state, key, agent, null);
       }
       countUnlisted(state);
     } catch { failed = true; }
     state.loading = false;
+    state.removedWhileLoading = null;
     paint(state);
     if (failed) text(state.more, "Older subthreads unavailable. Retry");
   }
@@ -346,5 +349,21 @@
     return true;
   }
 
-  root.fwSubthreadsTray = { render, mount, upsert, FILTER_MIN_ROWS };
+  function remove(stream, tid, id) {
+    const state = trays.get(stream);
+    if (!state || state.tid !== String(tid)) return false;
+    const key = String(id);
+    state.removedWhileLoading?.add(key);
+    const entry = state.agents.get(key);
+    if (!entry) return false;
+    state.agents.delete(key);
+    state.live.delete(key);
+    entry.view?.item.remove();
+    state.opts = { ...state.opts, total: Math.max(state.agents.size, (Number(state.opts.total) || 0) - 1),
+      running: state.live.size + state.unlisted };
+    paint(state);
+    return true;
+  }
+
+  root.fwSubthreadsTray = { render, mount, upsert, remove, FILTER_MIN_ROWS };
 })(globalThis);

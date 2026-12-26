@@ -178,7 +178,8 @@
       saveMainConsoleSnapshot();
     }
     clearThreadLoad();
-    setActiveChatThread(tid);
+    // Loading another page preserves this view and its pending delegate recovery.
+    if (prevTid !== tid || !opts?.cursor) setActiveChatThread(tid);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(known);
     if (tid === "subs-console") {
@@ -296,6 +297,7 @@
       }
     }
     try {
+      const delegateEpoch = tsDirect?._fwDelegateEpoch;
       const threadUrl = threadHistoryUrl(tid, maxBytes, cursor);
       const fetchInit = ctrl ? { credentials: "same-origin", signal: ctrl.signal } : { credentials: "same-origin" };
       let resp = await fetch(cursor ? threadUrl + "&include_delegates=0" : threadUrl, fetchInit);
@@ -340,6 +342,8 @@
         (window.__fwThreadClearEpoch = window.__fwThreadClearEpoch || new Map()).set(String(tid), marker);
         if (!msgs.length && known) { known.snippet = ""; known.preview = ""; }
       }
+      // Still accept the messages, but never undo card or tray changes made since this read began.
+      const superseded = delegateEpoch !== tsDirect?._fwDelegateEpoch;
       const unavailable = data.delegates_unavailable === true || data.subagents_unavailable === true;
       const delegates = Array.isArray(data.delegates) ? data.delegates
         : Array.isArray(data.subagents) ? data.subagents : null;
@@ -347,8 +351,8 @@
       const keepDelegates = prevTid === tid && (unavailable || (!!cursor && !delegates));
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
-      renderConversation(tid, thread, msgs, unavailable ? [] : delegates || [], false, data.traces || thread.traces,
-        null, { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
+      renderConversation(tid, thread, msgs, superseded || unavailable ? [] : delegates || [], false, data.traces || thread.traces,
+        null, superseded ? { keepDelegates: true } : { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
           next: data.subthreads_next_cursor,
           older: subCursor => fetchChatList(threadsRouteBase() + "/" + encodeURIComponent(tid)
             + "?preview=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(subCursor), null)

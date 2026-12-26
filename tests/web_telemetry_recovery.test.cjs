@@ -20,8 +20,8 @@ function fixture(t, html) {
   const dom = new JSDOM(html, { url: "https://orbis.test", runScripts: "outside-only" });
   t.after(() => dom.window.close());
   const win = dom.window;
-  const run = source => vm.runInContext(source, dom.getInternalVMContext(), {
-    filename: path.resolve(__dirname, "../web/index.html"),
+  const run = (source, file = "index.html") => vm.runInContext(source, dom.getInternalVMContext(), {
+    filename: path.resolve(__dirname, "../web", file),
     importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   return { win, run };
@@ -88,7 +88,7 @@ async function streamFixture(t) {
     timers.delete(timer);
     timer.fn();
   }
-  return { win, gap, fire, lists, cards, published, timers, cursor: () => win.sessionStorage.getItem(key) };
+  return { win, run, gap, fire, lists, cards, published, timers, cursor: () => win.sessionStorage.getItem(key) };
 }
 
 test("a gap holds the resume cursor through a failed inline read and rejects the pre-gap poll", async t => {
@@ -239,7 +239,7 @@ test("successful status heartbeats cannot hide live failures or change snapshot 
     now += 15000;
     await win.pollLiveWorkActivity();
     assert.equal(win.__fwLastOrchStatus.url, "/v1/status");
-    assert.equal(win.__fwLastOrchStatusAt, now);
+    assert.equal(win.__fwMarkLiveHeartbeat.at, now);
     await win.fetchLive(false);
     assert.equal(win.__fwTailscaleOffline, i === 2);
     assert.equal(win.$("liveRefreshAge").textContent, i * 15 + "s");
@@ -249,7 +249,7 @@ test("successful status heartbeats cannot hide live failures or change snapshot 
   run(section("    const CHAT_STATUS_TIMEOUT_MS =", "    fwOnReconnect(() => refreshOrchLiveStatus"));
   now += 100;
   await win.refreshOrchLiveStatus("reconnect");
-  assert.equal(win.__fwLastOrchStatusAt, now);
+  assert.equal(win.__fwMarkLiveHeartbeat.at, now);
   assert.deepEqual(events, ["fw:live-connected", "fw:live-disconnected"]);
   assert.equal(win.$("fwTailscaleReconnectAge").textContent, "Cached 30s ago");
   assert.equal(win.$("demoBrandBadge").textContent, "CACHED");
@@ -268,16 +268,27 @@ function colab(t) {
     __fwColabRuntime: { daily_cu_cap: 50, always_active: false, fleet: { max_concurrent_runtimes: 1 } },
     pid: "colab", puBody: win.document.querySelector("main"), showToast: msg => toasts.push(msg),
     fetch(url, init) {
+      if (url === "/v1/colab/probe") return Promise.resolve(response({ status: "running", always_active: false }));
+      if (url === "/v1/colab/pacing" || url === "/v1/local-llm/status") return Promise.resolve(response({}));
       const call = { ...Promise.withResolvers(), url, init };
       (init.method === "PATCH" ? saves : reads).push(call);
       return call.promise;
     }
   });
-  run(section("/* fw-colab-controls:begin */", "/* fw-colab-controls:end */") +
+  const boot = "assets/boot_requests.js";
+  run(fs.readFileSync(path.resolve(__dirname, "../web", boot), "utf8"), boot);
+  run(section("async function fwTimedRequest(", "const HTTP_UNAUTHORIZED =") +
+    section("  window.fwColabSettings = {", "  let swimlaneZoom =") +
+    section("/* fw-colab-controls:begin */", "/* fw-colab-controls:end */") +
     section("// Show the daily cap confirmed by the daemon.", "// 2. Active Projects"));
   win.__fwBindColabControls(win.document);
   const find = selector => win.document.querySelector(selector);
-  return { win, reads, saves, toasts, input: find("main input"), save: find("main button"),
+  function reopen() {
+    win.puBody.replaceChildren();
+    run(section("// Show the daily cap confirmed by the daemon.", "// 2. Active Projects"));
+    return win.puBody;
+  }
+  return { win, run, reads, saves, toasts, reopen, input: find("main input"), save: find("main button"),
     preset: n => find('[data-cu-val="' + n + '"]'), always: find("[data-colab-always-active]"), limit: find("[data-colab-limit]") };
 }
 
@@ -347,4 +358,284 @@ test("dashboard setting changes invalidate older status reads and exclude concur
   await fresh;
   assert.equal(win.__fwColabRuntime.fleet.max_concurrent_runtimes, 2);
   assert.equal(win.__fwColabStatusFetching, false);
+});
+
+async function historyFixture(t) {
+  const client = await streamFixture(t);
+  const { win, run } = client;
+  const history = Promise.withResolvers();
+  const get = win.fetch;
+  Object.assign(win, {
+    titleEl: null, orchTitleEl: null, srcTagEl: null, MAIN_CONSOLE_ID: "main-console", nativeT3: null,
+    allThreads: [], allSchedules: [], localThreadsCache: new Map(),
+    setDrawerOpen() {}, saveMainConsoleSnapshot() {}, renderThreadList() {}, reattachWorkingTurn() {},
+    budgetConfirmedHistory() {}, isMainConsoleThread: () => false, openInspector() {},
+    fwPickThreadMessages: rows => rows, fwSyncThreadCache: (cache, id, rows) => cache.set(id, rows),
+    fwThreadMessageKind: role => role, bindT3WakeLinks() {}, t3WakeMarkup() {}, esc: s => s,
+    __fwCreateChatEntry: (_, kind, label, text) => Object.assign(win.document.createElement("article"), { textContent: text }),
+    fetch: url => url.startsWith("/v1/threads/") ? history.promise : get(url)
+  });
+  run(fs.readFileSync(path.resolve(__dirname, "../web/assets/subthreads_tray.js"), "utf8") +
+    require("./chat_thread_selection.cjs")(page) +
+    section("function classifySubStatus(", "// Aliases bridge") +
+    section("const historyId = m =>", "async function loadMainHistory(") +
+    section("async function loadThread(", "// Only local turns own a trace") +
+    section("function renderConversation(", "window.__fwLoadChatThread ="));
+  const thread = { id: "parent" };
+  const message = { id: "recent", role: "assistant", content: "Recent" };
+  win.renderConversation("parent", thread, [message], [worker("running")]);
+  const find = selector => win.streamEl.querySelector(selector);
+  assert.equal(find(".fw-subthreads-running").textContent, "1 running");
+  return { ...client, history, thread, message, find };
+}
+
+test("same-thread pagination retains ownership of a failed recovery and its retry", async t => {
+  const { win, gap, lists, cards, fire, history, thread, message, find, cursor } = await historyFixture(t);
+  gap();
+  fire(250);
+  lists[0].resolve({ data: [worker("completed")] });
+  await tick();
+  const loading = win.loadThread("parent", null, null, { silent: true, cursor: "older", prependTo: [message] });
+  history.resolve(response({ thread, messages: [{ ...message, id: "old", content: "Older" }] }));
+  await loading;
+  assert.equal(find("article").textContent, "Older");
+  cards[0].resolve(response(null, 503));
+  await tick();
+  assert.equal(cursor(), "a-1");
+  fire(5000);
+  lists[1].resolve({ data: [worker("completed")] });
+  await tick();
+  cards[1].resolve(response({ delegate: worker("completed") }));
+  await tick();
+  assert.equal(find(".fw-chat-subagent-card"), null);
+  assert.equal(find(".fw-subthreads-running").hidden, true);
+  assert.equal(cursor(), "a-9");
+});
+
+test("late pre-gap history can update messages but cannot resurrect a recovered running child", async t => {
+  const { win, gap, lists, cards, fire, history, thread, message, find, cursor } = await historyFixture(t);
+  const loading = win.loadThread("parent", null, null, { silent: true });
+  gap();
+  fire(250);
+  lists[0].resolve({ data: [worker("completed")] });
+  await tick();
+  cards[0].resolve(response({ delegate: worker("completed") }));
+  await tick();
+  assert.equal(cursor(), "a-9");
+  history.resolve(response({ thread, messages: [{ ...message, content: "Updated history" }],
+    delegates: [worker("running")], subthread_total: 7, subthread_running: 7 }));
+  await loading;
+  assert.equal(find("article").textContent, "Updated history");
+  assert.equal(find(".fw-chat-subagent-card"), null);
+  assert.equal(find(".fw-subthreads-count").textContent, "1");
+  assert.equal(find(".fw-subthreads-running").hidden, true);
+  find(".fw-subthreads-toggle").click();
+  assert.match(find(".fw-subthreads-group-head").textContent, /Completed/);
+});
+
+for (const status of [404, 410]) {
+  test("HTTP " + status + " clears the running card and the matching tray entry before commit", async t => {
+    const { gap, lists, cards, fire, find, cursor } = await historyFixture(t);
+    if (status === 410) find(".fw-subthreads-toggle").click();
+    gap();
+    fire(250);
+    lists[0].resolve({ data: [] });
+    await tick();
+    cards[0].resolve(response(null, status));
+    await tick();
+    assert.equal(cursor(), "a-9");
+    assert.equal(find(".fw-chat-subagent-card"), null);
+    assert.equal(find(".fw-subthreads-row"), null);
+    assert.equal(find(".fw-subthreads-count").textContent, "0");
+    assert.equal(find(".fw-subthreads-running").hidden, true);
+    assert.equal(find(".fw-subthreads-tray").hidden, true);
+  });
+}
+
+test("a forced caller joining resync gets one chat repaint", async t => {
+  const { win, lists, fire, gap } = await streamFixture(t);
+  let paints = 0;
+  win.renderChatPoll = () => paints++;
+  gap();
+  fire(250);
+  await win.pollDelegateList(true);
+  lists[0].resolve({ data: [worker("completed")] });
+  await tick();
+  assert.equal(paints, 1);
+});
+
+test("a delayed inspector cannot republish running after the console published completed, or vice versa", async t => {
+  const { win, run, lists } = await streamFixture(t);
+  const adhoc = Promise.withResolvers();
+  const read = win.fwPanelRead;
+  Object.assign(win, {
+    DELEGATE_LIST_URL: "/v1/delegates?limit=100", orchSubStrip: null, orchFloatAgents: null, orchFloatQueue: null,
+    orchThreadsLastActive: 0, orchThreadsLastCount: 0, adhocSnapshot: null,
+    fwReadAdhoc: () => adhoc.promise,
+    fwPanelRead: url => url.includes("delegates") ? read(url) : Promise.resolve({ data: { threads: [] } })
+  });
+  run(section("function classifySubStatus", "</script>") + section("let stripRequest =", "const orchOpenBtn ="));
+  const slow = win.refreshOrchSubagentStrip();
+  lists[0].resolve({ data: [worker("running")] });
+  await tick();
+  const fresh = win.pollDelegateList(false);
+  lists[1].resolve({ data: [worker("completed")] });
+  await fresh;
+  win.adhocSnapshot = { data: { threads: [] } };
+  adhoc.resolve(win.adhocSnapshot.data);
+  await slow;
+  assert.equal(win.__fwAllDelegates[0].state, "completed");
+  assert.equal(win.__fwOrchSubagents.runningCount, 0);
+  const stale = win.pollDelegateList(false);
+  win.fwPanelReadsInvalidate("/v1/delegates");
+  const newer = win.refreshOrchSubagentStrip();
+  lists[3].resolve({ data: [worker("completed")] });
+  await newer;
+  lists[2].resolve({ data: [worker("running")] });
+  await stale;
+  assert.equal(win.allDelegates[0].state, "completed");
+  assert.equal(win.__fwAllDelegates, win.allDelegates);
+});
+
+test("reopening the inspector waits for the saving cap and refreshes the new input and presets", async t => {
+  const { win, reads, saves, preset, reopen } = colab(t);
+  preset(200).click();
+  const sheet = reopen();
+  assert.equal(reads.length, 1);
+  saves[0].resolve(response({ daily_cu_cap: 200 }));
+  await tick();
+  assert.equal(reads.length, 2);
+  assert.equal(sheet.querySelector("input").value, "200");
+  assert.equal(sheet.querySelector(".is-active").dataset.cuVal, "200");
+  reads[1].resolve(response({ daily_cu_cap: 200 }));
+  reads[0].resolve(response({ daily_cu_cap: 50 }));
+  await tick();
+  assert.equal(sheet.querySelector("input").value, "200");
+  assert.equal(win.__fwColabRuntime.daily_cu_cap, 200);
+});
+
+for (const action of ["Start", "Stop", "ClearLock"]) {
+  test("a delayed " + action + " failure and a failed status read preserve a confirmed cap", async t => {
+    const { win, reads, saves, preset } = colab(t);
+    const pending = win["__fwColab" + action + "Action"](action === "Start" ? "t4" : undefined);
+    preset(200).click();
+    saves[0].resolve(response({ daily_cu_cap: 200 }));
+    await tick();
+    assert.equal(win.__fwColabRuntime.daily_cu_cap, 200);
+    reads[1].resolve(response({ error: "busy" }, 409));
+    await tick();
+    assert.equal(reads[2].url, "/v1/colab/status");
+    reads[2].reject(new Error("offline"));
+    await pending;
+    assert.equal(win.__fwColabRuntime.daily_cu_cap, 200);
+    assert.equal(win.__fwColabRuntime.busy, false);
+    assert.match(win.__fwColabRuntime.status_error, /unavailable/);
+  });
+}
+
+async function catalog(t) {
+  const h = colab(t);
+  const { win, run } = h;
+  const file = "assets/model_catalog_panel.js";
+  run(fs.readFileSync(path.resolve(__dirname, "../web", file), "utf8"), file);
+  const root = win.document.createElement("section");
+  win.document.body.append(root);
+  win.FWModelPanel.mount(root, () => {});
+  const button = label => [...root.querySelectorAll("button")].find(b => b.textContent === label);
+  await button("Check notebook runtime").onclick();
+  return { ...h, warm: button("24/7 off"), notice: root.querySelector('[role="status"]') };
+}
+
+test("the unmodified model catalog participates in the dashboard and inspector save lock in both directions", async t => {
+  const { win, saves, reads, warm, notice, preset, always } = await catalog(t);
+  preset(200).click();
+  await warm.onclick();
+  assert.equal(saves.length, 1);
+  assert.match(notice.textContent, /in progress/);
+  saves[0].resolve(response({ daily_cu_cap: 200 }));
+  await tick();
+  const saving = warm.onclick();
+  assert.equal(saves.length, 2);
+  assert.deepEqual(JSON.parse(saves[1].init.body), { always_active: true });
+  preset(500).click();
+  always.click();
+  assert.equal(saves.length, 2);
+  saves[1].resolve(Response.json({ always_active: true }));
+  await tick();
+  assert.equal(win.fwColabSettings.pending, null);
+  reads[1].resolve(response({ always_active: true, daily_cu_cap: 200 }));
+  await saving;
+  assert.equal(warm.textContent, "24/7 on");
+  assert.equal(win.__fwColabRuntime.daily_cu_cap, 200);
+});
+
+for (const caller of ["cap", "always", "limit", "catalog"]) {
+  for (const phase of ["fetch", "body"]) {
+    test(caller + " stalled " + phase + " unlocks settings, forces a status read and ignores late completion", async t => {
+      const { win, saves, reads, warm, preset, always, limit, save } = caller === "catalog" ? await catalog(t) : colab(t);
+      reads[0].resolve(response({ daily_cu_cap: 50, always_active: false }));
+      await tick();
+      win.__fwColabFetchTimeoutMs = 12345;
+      let expire;
+      const timer = win.setTimeout;
+      win.setTimeout = (fn, ms) => {
+        if (ms === 12345 && !expire) { expire = fn; return 12345; }
+        return timer(fn, ms);
+      };
+      if (caller === "cap") preset(200).click();
+      if (caller === "always") always.click();
+      if (caller === "limit") limit.dispatchEvent(new win.Event("change"));
+      if (caller === "catalog") void warm.onclick();
+      assert.equal(saves.length, 1);
+      const body = Promise.withResolvers();
+      if (phase === "body") {
+        const stalled = { ok: true, status: 200, json: () => body.promise, clone() { return this; } };
+        saves[0].resolve(stalled);
+        await tick();
+      }
+      assert.ok(win.fwColabSettings.pending);
+      expire();
+      await tick();
+      assert.ok(saves[0].init.signal.aborted);
+      assert.equal(win.fwColabSettings.pending, null);
+      assert.equal(save.disabled || limit.disabled || always.disabled, false);
+      assert.equal(reads[1].url, "/v1/colab/status");
+      reads[1].resolve(response({ daily_cu_cap: 50, always_active: false }));
+      await tick();
+      const late = { daily_cu_cap: 200, always_active: true };
+      if (phase === "body") body.resolve(late);
+      else saves[0].resolve(Response.json(late));
+      await tick();
+      assert.equal(win.__fwColabRuntime.daily_cu_cap, 50);
+      assert.equal(win.__fwColabRuntime.always_active, false);
+      preset(500).click();
+      assert.equal(saves.length, 2);
+      saves[1].resolve(response({ daily_cu_cap: 500 }));
+      await tick();
+      assert.equal(win.__fwColabRuntime.daily_cu_cap, 500);
+    });
+  }
+}
+
+test("a late subthread page cannot restore a removed worker or inflate truncated totals", async t => {
+  const { win, find, gap, lists, cards, fire, cursor } = await historyFixture(t);
+  const page = Promise.withResolvers();
+  const opts = win.subthreadTrayOptions(false, { total: 4, running: 2, next: "older", older: () => page.promise });
+  const tray = win.fwSubthreadsTray;
+  tray.render(win.streamEl, "parent", [worker("running"), { ...worker("completed"), id: "keep" }], opts);
+  find(".fw-subthreads-toggle").click();
+  find(".fw-subthreads-more").click();
+  gap();
+  fire(250);
+  lists[0].resolve({ data: [] });
+  await tick();
+  cards[0].resolve(response(null, 410));
+  await tick();
+  assert.equal(cursor(), "a-9");
+  page.resolve({ agents: [worker("running"), { ...worker("running"), id: "other" }] });
+  await tick();
+  assert.equal(find('[data-subagent-id="worker"]'), null);
+  assert.ok(find('[data-subagent-id="other"]'));
+  assert.equal(find(".fw-subthreads-count").textContent, "3");
+  assert.equal(find(".fw-subthreads-running").textContent, "1 running");
 });

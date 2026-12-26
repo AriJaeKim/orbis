@@ -92,7 +92,7 @@
           return res.json();
         });
         window.__fwLastOrchStatus = data;
-        window.__fwLastOrchStatusAt = Date.now();
+        window.__fwMarkLiveHeartbeat?.();
         const ctx = Number.isFinite(data.context_pct) ? data.context_pct + "%" : "";
         const isConnected = !!(data && (data.connected === true || (data.connected !== false && (data.status || data.schema_version != null))));
         setStatus(isConnected ? "Connected" : "Offline", isConnected ? "ok" : "blocked", "", ctx);

@@ -278,13 +278,16 @@
         return { response, delegate: response.ok ? (await response.json()).delegate : null };
       });
       if (nativeDelegateRequests.get(taskId) !== request || activeThreadId !== tid || currentT3()) return false;
+      const stream = activeChatStream();
       if (response.status === 404 || response.status === 410) {
-        window.fwThreadTranscript.removeSubagentCard(activeChatStream(), taskId);
+        stream._fwDelegateEpoch = Symbol();
+        window.fwThreadTranscript.removeSubagentCard(stream, taskId);
+        window.fwSubthreadsTray?.remove?.(stream, tid, taskId);
         return true;
       }
       if (!delegate || delegate.parent_thread_id !== tid ||
           (delegate.id || delegate.task_id || delegate.delegate_id) !== taskId) return false;
-      const stream = activeChatStream();
+      stream._fwDelegateEpoch = Symbol();
       const follow = stream.scrollTop + stream.clientHeight >= stream.scrollHeight;
       // Only running subthreads stay inline; finished ones live in the Subthreads tray alone.
       const card = chatSubagentCard(delegate, false);
@@ -324,7 +327,7 @@
   async function onStreamResync(delegatesRoute) {
     window.fwEstopBanner?.refresh?.({ preserveError: true }).catch?.(() => {});
     const url = delegatesRoute + "?limit=" + DELEGATE_LIST_LIMIT;
-    const items = await pollChatList("delegates", url, true, "resync");
+    const items = await pollChatList("delegates", url, false, "resync");
     if (!items) throw new Error("Delegate resync superseded");
     window.__fwRefreshOrchSubagentStrip?.();
     const chat = currentT3();
@@ -382,6 +385,7 @@
             onGap: () => {
               threadPolls.delete("delegates");
               nativeDelegateRequests.clear();
+              activeChatStream()._fwDelegateEpoch = Symbol();
               fwPanelReadsInvalidate(V1_ROUTES.getDelegates + "?");
             },
             onResync: () => onStreamResync(V1_ROUTES.getDelegates),

@@ -358,6 +358,8 @@
     return false;
   }
   window.__fwIsSlowConnection = isSlowNetworkConnection;
+  // Status heartbeats describe reachability, independent of the last telemetry snapshot.
+  window.__fwMarkLiveHeartbeat = () => { window.__fwMarkLiveHeartbeat.at = Date.now(); };
   let liveCachedSavedAtMs = 0;
   let liveLiveSyncedOnce = false;
 
@@ -428,6 +430,40 @@
       ageEl.textContent = refMs ? formatCachedAgeLabel(refMs) : "Retrying";
     }
   }
+  // All Colab settings writers share a deadline, including the response body.
+  window.fwColabSettings = {
+    pending: null, signal: null, revision: 0,
+    async run(send) {
+      if (this.pending) throw new Error("A Colab settings save is already in progress.");
+      window.__fwRefreshColabStatus?.invalidate?.();
+      let refresh = false;
+      const pending = fwTimedRequest(window.__fwColabFetchTimeoutMs || 15000, async signal => {
+        this.signal = signal;
+        const res = await send(signal);
+        const data = await res.json().catch(() => null);
+        return { res, data };
+      });
+      this.pending = pending;
+      try {
+        const result = await pending;
+        if (result.res.ok && result.data && !result.data.error) this.revision++;
+        return result;
+      } catch (error) {
+        refresh = true;
+        throw error;
+      } finally {
+        this.pending = this.signal = null;
+        if (refresh) void window.__fwRefreshColabStatus?.(true);
+      }
+    },
+    patch(patch) {
+      return this.run(signal => fetch("/v1/colab/settings", {
+        method: "PATCH", credentials: "same-origin", signal,
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch)
+      }));
+    }
+  };
+
   let swimlaneZoom = 1.0;
   let swimlaneGroupMode = "project";
   let pinchStartDist = 0;
