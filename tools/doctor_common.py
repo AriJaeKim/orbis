@@ -33,22 +33,26 @@ REDACTED = "[REDACTED]"
 # Errors and commands can contain foreign paths and doubled backslashes.
 # A drive can follow a file URL or an extended Windows path prefix. A slash
 # inside a URL, or a drive-like suffix of a longer word, isn't a path start.
-_DRIVE_START = r"(?<![\w.%~-])"
-_PATH_START = r"(?<![\w.%~/\\-])"
+_AFTER_JSON_QUOTE = r"(?<=\\u002[27])"
+_DRIVE_START = rf"(?:(?<![\w.%~-])|{_AFTER_JSON_QUOTE})"
+_PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_JSON_QUOTE})"
 _POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))"
 # A shell apostrophe closes and reopens a quote, even inside an option.
-_SHELL_APOSTROPHE = r"""'(?:\\?"'\\?"|\\{1,2}')'"""
+_APOSTROPHE = r"(?:'|\\u0027)"
+_SHELL_APOSTROPHE = rf"""{_APOSTROPHE}(?:\\?"{_APOSTROPHE}\\?"|\\{{1,2}}{_APOSTROPHE}){_APOSTROPHE}"""
+_POSIX_ESCAPE = r"\\{1,2}[' ]"
 _JSON_SEPARATOR = r"\\u00(?:2[fF]|5[cC])"
-_JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR})\\u[0-9a-fA-F]{{4}}"
+# A closing quote and an encoded path separator belong to the surrounding text.
+_JSON_ESCAPE = rf"(?<!\\)(?!{_JSON_SEPARATOR}|\\u002[27](?!\w))\\u[0-9a-fA-F]{{4}}"
+_ESCAPED_CHAR = rf"(?:{_JSON_ESCAPE}|{_POSIX_ESCAPE})"
 _HOME_CHAR = rf"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{{}}]|(?<=\w)'(?=\w)|{_SHELL_APOSTROPHE})"""
 _HOME_WORD = _HOME_CHAR + "+"
 _RAW_WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:\\users\\)"
 _WINDOWS_SEPARATOR = rf"(?:{_JSON_SEPARATOR}|[/\\]+)"
-_PROFILE_ROOT = (
-    rf"(?:{_DRIVE_START}(?i:[a-z]:{_WINDOWS_SEPARATOR}users{_WINDOWS_SEPARATOR})"
-    rf"|{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/))"
-)
-_HOME_ROOT = rf"(?:{_PROFILE_ROOT}|{_POSIX_START}/home/)"
+_WINDOWS_ROOT = rf"{_DRIVE_START}(?i:[a-z]:{_WINDOWS_SEPARATOR}users{_WINDOWS_SEPARATOR})"
+_USERS_ROOT = rf"{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/)"
+_POSIX_ROOT = rf"(?:{_USERS_ROOT}|{_POSIX_START}/home/)"
+_PROFILE_ROOT = rf"(?:{_WINDOWS_ROOT}|{_USERS_ROOT})"
 # Outside quotes, a single ampersand separates parameters only in the
 # query. A shell operator after the path or fragment starts a new command.
 _URL_CHAR = r"""(?:[^\s"'<>|;&?#]|(?<=\w)'(?=\w))"""
@@ -63,10 +67,8 @@ _URL = (
 )
 # A lowercase continuation can be prose ("failed reading"). A following
 # capitalized name can also complete a surname such as "van Dyke".
-_PLAIN_WORDS = (
-    rf"(?:[\w.'-]|{_JSON_ESCAPE}|{_SHELL_APOSTROPHE})+ +[a-z.]"
-    rf"(?:(?!{_SHELL_APOSTROPHE})[a-z0-9_.' -])*"
-)
+_PROSE = rf" +[a-z.](?:(?!{_SHELL_APOSTROPHE})[a-z0-9_.' -])*(?!{_ESCAPED_CHAR}|{_SHELL_APOSTROPHE})"
+_PLAIN_WORDS = rf"(?:[\w.'-]|{_ESCAPED_CHAR}|{_SHELL_APOSTROPHE})+{_PROSE}"
 _COMMAND_BREAK = r"&&|\s-"
 
 
@@ -75,7 +77,8 @@ def _home_component(body: str, guard: str = "") -> str:
     # Elsewhere, never backtrack into the middle of an escaped name.
     return (
         rf"(?:{_RAW_WINDOWS_ROOT}{guard}(?:{body})+"
-        rf"|{_HOME_ROOT}{guard}(?:{body}|{_JSON_ESCAPE})+(?!{_JSON_ESCAPE}))"
+        rf"|{_WINDOWS_ROOT}{guard}(?:{body}|{_JSON_ESCAPE})+(?!{_JSON_ESCAPE})"
+        rf"|{_POSIX_ROOT}{guard}(?:{body}|{_ESCAPED_CHAR})+(?!{_ESCAPED_CHAR}))"
     )
 
 
@@ -85,12 +88,13 @@ _QUOTED_BODY = (
     rf"|(?!(?P=quote)(?!\w)|{_COMMAND_BREAK})[^/\\\r\n:<>|?*;=]"
 )
 _QUOTED_NAME = _home_component(_QUOTED_BODY, rf"(?!{_PLAIN_WORDS}{_QUOTED_END})")
-# When the shell quotes an entire --home=... argument, the quote is not
-# adjacent to the root. Require a capital or a quoted apostrophe in surnames.
-_MULTI_WORD = rf"{_HOME_WORD}(?: +(?=[A-Z]|[a-z]+{_SHELL_APOSTROPHE}){_HOME_WORD})+"
+# A quote may enclose an entire option or path list. Only continue past
+# spaces for a surname, allowing lowercase particles such as "de la".
+_SURNAME = rf"(?=(?:[a-z]+(?:{_APOSTROPHE}|{_SHELL_APOSTROPHE}|\\{{1,2}}'))?(?:[A-Z]|{_JSON_ESCAPE}))"
+_MULTI_WORD = _home_component(rf"{_HOME_CHAR}|(?: +[a-z]+)* +{_SURNAME}")
 _FULL_NAME = (
     rf"""(?<=(?P<quote>['"])){_QUOTED_NAME}(?<![\s&]){_QUOTED_END}"""
-    rf"""|(?<==){_HOME_ROOT}{_MULTI_WORD}(?=[/\\'"])"""
+    rf"""|(?:(?<=[=;:])|{_AFTER_JSON_QUOTE}){_MULTI_WORD}(?=[/\\'":;]|\Z)"""
     rf"|^{_PROFILE_ROOT}{_HOME_WORD} +[A-Z][\w-]*'[A-Z][\w-]*(?=[/\\]|\Z)"
 )
 # A standalone executable path can contain shell punctuation too. Leave
@@ -100,7 +104,7 @@ _BARE_NAME = _home_component(
     rf"(?!{_PLAIN_WORDS}[/\\])",
 )
 _BARE_PATH = rf"""^{_BARE_NAME}(?<![\s&])(?=[/\\][^\r\n:"<>|]+\Z)"""
-_UNQUOTED_HOME = rf"{_PROFILE_ROOT}{_MULTI_WORD}(?=[/\\])|{_home_component(_HOME_CHAR)}"
+_UNQUOTED_HOME = rf"{_MULTI_WORD}(?=[/\\])|{_home_component(_HOME_CHAR)}"
 _STANDARD_HOME = re.compile(rf"{_URL}|{_FULL_NAME}|{_BARE_PATH}|{_UNQUOTED_HOME}")
 _USER_ROUTE = re.compile(r"path:/users/[\w.-]+")
 
@@ -238,13 +242,19 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
         configured += r"(?=[/\\])"
     # Resolve a known home before punctuation can absorb a command or error.
     # A shell quote or JSON escape can extend a shorter configured name.
-    # Keep a fallback for a real Windows separator before a name like ubeef.
-    windows_fallback = rf"|{_JSON_ESCAPE}" if isinstance(home, PureWindowsPath) else ""
+    # Only a raw Windows path can treat a JSON-looking escape as a directory.
+    is_windows = isinstance(home, PureWindowsPath)
+    escape = _JSON_ESCAPE if is_windows else _ESCAPED_CHAR
+    raw_windows = ""
+    if is_windows:
+        raw = re.escape(path.replace("/", "\\"))
+        raw_windows = rf"|{start}(?i:{raw})(?={_JSON_ESCAPE})"
     return re.compile(
-        rf"{_URL}|{configured}(?!{_SHELL_APOSTROPHE}|{_JSON_ESCAPE})"
-        r"""(?=$|[/\\":;=|<>?#*]|'(?!\w)|&&|\s+-|(?i:%2f|%5c))"""
+        rf"{_URL}|{configured}(?!{_SHELL_APOSTROPHE}|{escape})"
+        r"""(?=$|[/\\":;=|<>?#*]|'(?!\w)|&&|\s+-|(?i:%2f|%5c)"""
+        rf"""|{_PROSE}(?=$|[/\\":;]|'(?!\w)))"""
         rf"|{_FULL_NAME}|{_BARE_PATH}"
-        rf"|{configured}(?=[\s,&)\]}}]{windows_fallback})|{_UNQUOTED_HOME}"
+        rf"|{configured}(?=[\s,&)\]}}]){raw_windows}|{_UNQUOTED_HOME}"
     )
 
 
