@@ -342,6 +342,11 @@
     const liveRunning = () => fwWorkingTurns.has(fwViewedTurnKey());
     // The shared trace store follows one turn at a time; this is the turn it currently shows.
     let fwStoreOwner = null;
+    // Both working-state announcements and poll snapshots read the store owner's prompt.
+    Object.defineProperty(window, "__fwLastPromptText", {
+      configurable: true,
+      get: () => fwStoreOwner?.promptText || ""
+    });
 
     function fwBeginTurn(threadId, promptId, abortController = null) {
       const key = fwTurnKey(threadId);

@@ -61,7 +61,6 @@
       const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject &&
         (destination === null || (!window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive()));
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
-      window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
       const sendThreadKey = String(createdProject?.mainThreadId || initialThread);
       const isSameComposerThread = () => String(window.__fwActiveChatThreadId || "") === sendThreadKey;
@@ -326,10 +325,11 @@
       window.__fwOrchRunningThreadId = originThreadId;
       let turnOutcome = null;
       setOrchSendRunning(true, promptId, originThreadId);
+      const liveTurn = window.__fwWorkingTurns?.get(_fwTurnKey(originThreadId)) || null;
+      if (liveTurn?.promptId === promptId) liveTurn.promptText = promptText;
       // Turn is now tracked in __fwWorkingTurns under originThreadId; release the pre-turn
       // dispatch lock so Main Console (e.g. Stay in Console) is never blocked for the full turn.
       opts?.onDispatched?.();
-      const liveTurn = window.__fwWorkingTurns?.get(_fwTurnKey(originThreadId)) || null;
       const onOrigin = () => {
         const v = String(window.__fwActiveChatThreadId || "");
         return v === originThreadId || (stayInConsole && v === "main-console");

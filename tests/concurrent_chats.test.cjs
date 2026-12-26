@@ -170,6 +170,52 @@ test("the trace store follows the thread on screen and replays what it missed", 
   assert.deepEqual(Array.from(store.getSnapshot().events, (e) => e.title), ["Get-ChildItem", "Get-Date"]);
 });
 
+test("delayed paints, adoption and polling keep each turn's own prompt", async () => {
+  const { ctx, window, store, turns, advance } = harness();
+  const paints = [], starts = [], polls = [];
+  const replies = Promise.withResolvers();
+  const dispatch = window.dispatchEvent.bind(window);
+  window.dispatchEvent = event => {
+    if (event.type === "fw:orch-working-state" && event.detail.active) {
+      starts.push([event.detail.promptId, event.detail.prompt]);
+    }
+    if (event.type === "fw:orch-poll-snapshot") polls.push([event.detail.promptId, event.detail.prompt]);
+    dispatch(event);
+  };
+  Object.assign(ctx, {
+    draft: {}, inline: {}, state: { attachments: [] }, demoRunning: false,
+    addEntry: () => ({ row: element() }), jumpToLatest() {}, setStatus() {},
+    updateGoalClarity() {}, syncRunningComposerButtons() {}, afterSendPaint: fn => paints.push(fn),
+    fwReadThread: async () => ({ ok: false }), submitComposer: () => replies.promise
+  });
+  vm.runInContext(section("function setOrchSendRunning(", "window.__fwSyncComposerButtons =") +
+    section("const liveDispatchKeys = new Set();", "const STEER_STATE_WAITING"), ctx);
+  const send = (threadId, promptId, text) => {
+    window.__fwActiveChatThreadId = threadId;
+    return window.__fwOrchDispatchPrompt(text, { targetThreadId: threadId, promptId, skipEnsureThread: true });
+  };
+  const a = send("a", "pa", "First prompt");
+  const b = send("b", "pb", "Second prompt");
+  for (const paint of paints) paint();
+  await new Promise(setImmediate);
+  assert.deepEqual(starts, [["pa", "First prompt"], ["pb", "Second prompt"]]);
+  assert.equal(store.getSnapshot().prompt, "Second prompt");
+  await ctx.loadThread("a");
+  assert.equal(store.getSnapshot().prompt, "First prompt");
+  // An idle thread has no working turn. The trace store still follows A.
+  await ctx.loadThread("c");
+  ctx.document.hidden = false;
+  advance();
+  await new Promise(setImmediate);
+  assert.deepEqual(polls, [["pb", "Second prompt"], ["pa", "First prompt"]]);
+  await ctx.loadThread("b");
+  assert.equal(store.getSnapshot().prompt, "Second prompt");
+  replies.resolve({ ok: true });
+  assert.equal((await a).ok, true);
+  assert.equal((await b).ok, true);
+  assert.equal(turns.size, 0);
+});
+
 test("stopping B aborts only B while A keeps streaming and completes cleanly", async () => {
   const { ctx, window, turns, sources, timers, start, emit } = harness();
   start("a", "pa");
