@@ -94,7 +94,7 @@ impl PromptExecutorScheduleDispatcher {
                 SchedulePromptExecutor::Harness(exec)
                     if context.permits_loopback() && exec.supports_local_auto_fallback() =>
                 {
-                    exec.preferred_text_delegate(&policy, |name| {
+                    exec.preferred_text_delegate(&policy, |name, _| {
                         enabled(name)
                             && match name {
                                 LOCAL_PROVIDER_QWEN4 => !skip_qwen,

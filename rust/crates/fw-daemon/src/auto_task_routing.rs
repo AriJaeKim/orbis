@@ -1,7 +1,8 @@
 //! Task complexity rules for automatic model and effort selection.
 
-use crate::dispatch_eval::{EffortLevel, ModelTier, ProviderKind, model_for};
+use crate::dispatch_eval::{EffortLevel, ModelTier, ProviderKind};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 const MAX_RULES: usize = 24;
@@ -30,9 +31,9 @@ pub enum TaskTier {
 }
 
 impl TaskTier {
-    const ALL: [Self; 3] = [Self::Light, Self::Standard, Self::Complex];
+    pub(crate) const ALL: [Self; 3] = [Self::Light, Self::Standard, Self::Complex];
 
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Trivial => "trivial",
             Self::Deep => "deep",
@@ -60,46 +61,12 @@ impl TaskTier {
         }
     }
 
-    fn models(self) -> impl Iterator<Item = (ProviderKind, &'static str)> {
-        [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-        ]
-        .into_iter()
-        .filter_map(move |provider| {
-            model_for(provider, self.model_tier()).map(|(model, _)| (provider, model))
-        })
-        .chain(
-            crate::dispatch_eval::effort_matrix::MODELS
-                .iter()
-                .copied()
-                .filter(move |&(provider, id)| {
-                    model_for(provider, self.model_tier()).is_none_or(|(m, _)| m != id)
-                        && crate::dispatch_eval::effort_matrix::target(id, self).is_some()
-                        && match self.model_tier() {
-                            ModelTier::Lightweight => matches!(
-                                id,
-                                "gemini-4-hydrogen"
-                                    | "gemini-4-carbon"
-                                    | "gemini-helium"
-                                    | "gpt-5.6-luna"
-                            ),
-                            ModelTier::MidWeight => !matches!(
-                                id,
-                                "gpt-6.3-astra"
-                                    | "claude-opus-5-6"
-                                    | "gpt-6-luna"
-                                    | "claude-haiku-5-5"
-                            ),
-                            ModelTier::Flagship => true,
-                        }
-                }),
-        )
+    pub(crate) fn models(self, providers: &Value) -> impl Iterator<Item = (ProviderKind, &str)> {
+        crate::dispatch_eval::tier_models(self.model_tier(), providers)
     }
 }
 
-pub(crate) fn model_choices() -> impl Serialize {
+pub(crate) fn model_choices(providers: &Value) -> impl Serialize + '_ {
     [
         TaskTier::Trivial,
         TaskTier::Light,
@@ -108,14 +75,14 @@ pub(crate) fn model_choices() -> impl Serialize {
         TaskTier::Deep,
         TaskTier::Critical,
     ]
-    .map(|tier| {
-        let models: Vec<_> = std::iter::once(AUTO_MODEL)
-            .chain(tier.models().map(|(_, model)| model))
-            .collect();
-        (tier, models)
-    })
-    .into_iter()
-    .collect::<std::collections::BTreeMap<_, _>>()
+        .map(|tier| {
+            let models: Vec<_> = std::iter::once(AUTO_MODEL)
+                .chain(tier.models(providers).map(|(_, model)| model).collect::<BTreeSet<_>>())
+                .collect();
+            (tier, models)
+        })
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,12 +185,23 @@ impl AutoRoutingRule {
         self.pro.is_some()
     }
 
-    pub(crate) fn pinned_provider(&self) -> Option<ProviderKind> {
-        self.pinned_model().map(|(provider, _)| provider)
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.model != AUTO_MODEL
     }
 
-    pub(crate) fn pinned_model(&self) -> Option<(ProviderKind, &'static str)> {
-        self.tier.models().find(|(_, model)| *model == self.model)
+    pub(crate) fn pinned_provider(&self, providers: &Value) -> Option<ProviderKind> {
+        self.pin(providers).map(|(provider, _)| provider)
+    }
+
+    pub(crate) fn pin(&self, providers: &Value) -> Option<(ProviderKind, &str)> {
+        if !self.is_pinned() {
+            return None;
+        }
+        let mut matches = self.tier.models(providers)
+            .filter(|(_, model)| *model == self.model)
+            .map(|(provider, _)| provider);
+        let provider = matches.next()?;
+        matches.all(|other| other == provider).then_some((provider, self.model.as_str()))
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -253,10 +231,17 @@ impl AutoRoutingRule {
                 return Err("invalid_auto_routing_keyword");
             }
         }
-        if self.model != AUTO_MODEL && self.pinned_provider().is_none() {
+        // Persisted rules can outlive a discovered model. Check the live catalog
+        // on write and again at dispatch, even after a valid store reload.
+        let builtin = self.pinned_provider(&Value::Null);
+        if self.is_pinned() && builtin.is_none()
+            && (crate::ports::models::CATALOG.iter().any(|m| m.id.eq_ignore_ascii_case(&self.model))
+                || !crate::model_registry::valid_id(&self.model)
+                || crate::model_catalog_routes::is_denied_model(&self.model))
+        {
             return Err("invalid_auto_routing_model_for_tier");
         }
-        let ceiling = match (self.tier, self.pinned_provider()) {
+        let ceiling = match (self.tier, builtin) {
             (
                 TaskTier::Complex | TaskTier::Deep | TaskTier::Critical,
                 Some(ProviderKind::Codex | ProviderKind::Claude),
@@ -648,7 +633,7 @@ mod tests {
             let mut rule = default_rule(tier);
             rule.model = model.into();
             rule.validate().unwrap();
-            assert_eq!(rule.pinned_provider(), Some(provider));
+            assert_eq!(rule.pinned_provider(&Value::Null), Some(provider));
         }
     }
 

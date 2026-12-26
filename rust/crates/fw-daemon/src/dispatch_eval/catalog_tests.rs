@@ -1,0 +1,262 @@
+use super::tests::{healthy_meters, now, req};
+use super::*;
+use crate::auto_task_routing::{TaskTier, default_rules, model_choices, validate_rules};
+use crate::ports::models::CATALOG;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+#[test]
+fn every_catalog_entry_is_selectable_and_every_tier_choice_round_trips() {
+    let mut ids = BTreeSet::new();
+    let mut status = healthy_meters(50., 50., 50.);
+    status["ram_used_pct"] = json!(40);
+    for local in ["bonsai", "qwen4"] {
+        status["meters"][local] = json!({"online":true, "as_of":now()});
+    }
+    let choices = json!(model_choices(&Value::Null));
+    for tier in TaskTier::ALL {
+        let models = choices[tier.id()].as_array().unwrap();
+        assert_eq!(models[0], "auto");
+        assert!(
+            models[1..]
+                .windows(2)
+                .all(|pair| pair[0].as_str() < pair[1].as_str())
+        );
+        let expected: BTreeSet<_> = CATALOG
+            .iter()
+            .filter(|m| {
+                m.tiers.contains(&tier.model_tier()) || m.legacy_pin == Some(tier.model_tier())
+            })
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(json!(expected), json!(&models[1..]));
+        for id in expected {
+            let mut rules = default_rules();
+            rules.iter_mut().find(|r| r.tier == tier).unwrap().model = id.into();
+            validate_rules(&rules).unwrap();
+            let rule = rules.iter().find(|r| r.tier == tier).unwrap();
+            let provider = rule.pinned_provider(&Value::Null).unwrap();
+            let decision = evaluate_for_tier(
+                &req(TaskKind::Implementation, RiskLevel::Medium),
+                &status,
+                &Value::Null,
+                None,
+                now(),
+                TierSelection {
+                    tier: Some(tier.model_tier()),
+                    rule: Some(rule),
+                    ..Default::default()
+                },
+                |kind| kind == provider,
+            );
+            assert_eq!(decision.model.as_deref(), Some(id), "{decision:?}");
+        }
+    }
+    for model in CATALOG {
+        assert!(ids.insert(model.id), "duplicate {}", model.id);
+        let providers = json!({(model.provider.as_str()): {"models":[model.id]}});
+        for &tier in model.tiers {
+            let decision = evaluate_for_tier(
+                &req(TaskKind::Implementation, RiskLevel::Medium),
+                &status,
+                &providers,
+                None,
+                now(),
+                TierSelection {
+                    tier: Some(tier),
+                    ..Default::default()
+                },
+                |kind| kind == model.provider,
+            );
+            assert_eq!(decision.model.as_deref(), Some(model.id), "{decision:?}");
+            assert_eq!(decision.effort, Some(tier.default_effort()));
+        }
+    }
+    for id in [
+        "claude-sonnet-5-6",
+        "claude-opus-5-6",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "bonsai-2.5-27b",
+    ] {
+        assert!(ids.contains(id), "{id}");
+    }
+}
+
+fn shuffled_catalog(mut seed: u32) -> Value {
+    let mut catalog = json!({});
+    for provider in ProviderKind::ALL {
+        let mut models: Vec<_> = CATALOG
+            .iter()
+            .filter(|m| m.provider == provider)
+            .map(|m| m.id)
+            .collect();
+        for i in (1..models.len()).rev() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            models.swap(i, (seed as usize) % (i + 1));
+        }
+        catalog[provider.as_str()] = json!({"enabled":true, "models":models});
+    }
+    catalog
+}
+
+#[test]
+fn every_tier_burn_and_isolation_combination_is_order_independent() {
+    let catalogs: Vec<_> = (0..32).map(shuffled_catalog).collect();
+    for rule in default_rules() {
+        let (ordinary, burned) = match rule.tier {
+            TaskTier::Light => ("claude-haiku-5-5", "gemini-4-hydrogen"),
+            TaskTier::Standard => ("claude-sonnet-5-5", "gemini-4-carbon"),
+            TaskTier::Complex => ("claude-opus-5-5", "gpt-6.2-astra"),
+        };
+        for burn in [false, true] {
+            let mut status = healthy_meters(10., 50., 70.);
+            for ml in [false, true] {
+                status["model_burn_modes"] = json!({(burned):burn, "gemini-4-neon":ml && burn});
+                let mut task = req(TaskKind::Implementation, RiskLevel::Medium);
+                task.touches_ml = Some(ml);
+                let evaluate = |providers| {
+                    evaluate_for_tier(
+                        &task,
+                        &status,
+                        providers,
+                        None,
+                        now(),
+                        TierSelection {
+                            tier: Some(rule.tier.model_tier()),
+                            rule: Some(&rule),
+                            ..Default::default()
+                        },
+                        |_| true,
+                    )
+                };
+                let baseline = evaluate(&catalogs[0]);
+                let expected = match (ml, burn) {
+                    (true, true) => "gemini-4-neon",
+                    (true, false) => ASTRA_MODEL,
+                    (false, true) => burned,
+                    (false, false) => ordinary,
+                };
+                assert_eq!(baseline.model.as_deref(), Some(expected), "{baseline:?}");
+                assert_eq!(baseline.effort, Some(rule.effort));
+                if ml {
+                    assert!(baseline.eligible_fallbacks.iter().all(|f| {
+                        crate::runner::targets::ml_target(f.provider.as_str(), &f.model)
+                    }));
+                }
+                for providers in &catalogs[1..] {
+                    assert_eq!(evaluate(providers), baseline);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn capability_then_burn_then_headroom_then_effort_then_canonical_id() {
+    let mut status = healthy_meters(50., 40., 80.);
+    status["model_burn_modes"] = json!({"claude-sonnet-5-6":true, "disabled":true});
+    let providers = json!({
+        "claudeAgent":{"models":["claude-sonnet-5-5","claude-sonnet-5-6"]},
+        "codex":{"models":[
+            {"id":"disabled","enabled":false}, {"id":"wrong-effort","supported_effort_levels":["high"]},
+            "gpt-6.2-sol", {"id":"new-z","tier":"standard","supported_effort_levels":["medium"]},
+            {"id":"new-a","tier":"standard","supported_effort_levels":["medium"]},
+            "gemini-4-blocked", "bad id"
+        ]},
+        "antigravity":{"enabled":false, "burn_mode":true}
+    });
+    let task = req(TaskKind::Implementation, RiskLevel::Medium);
+    let evaluate = |policy: &crate::auto_router::AutoRoutePolicy| {
+        evaluate_for_tier(
+            &task,
+            &status,
+            &providers,
+            None,
+            now(),
+            TierSelection {
+                policy: Some(policy),
+                ..Default::default()
+            },
+            |_| true,
+        )
+    };
+    let mut policy = crate::auto_router::AutoRoutePolicy::default();
+    let decision = evaluate(&policy);
+    assert_eq!(decision.model.as_deref(), Some("claude-sonnet-5-6"));
+    assert_eq!(decision.fallback.unwrap().model, "new-a");
+    policy
+        .capability_scores
+        .insert(("codex".into(), "new-z".into()), 0.95);
+    assert_eq!(evaluate(&policy).model.as_deref(), Some("new-z"));
+    policy
+        .capability_scores
+        .insert(("codex".into(), "new-z".into()), 0.1);
+    policy
+        .capability_scores
+        .insert(("claude".into(), "claude-sonnet-5-6".into()), 0.1);
+    assert_eq!(evaluate(&policy).model.as_deref(), Some("new-a"));
+}
+
+#[test]
+fn burn_can_choose_a_sibling_but_never_override_caps_or_an_explicit_pin() {
+    let mut state = ToggleState::default();
+    state
+        .burn_mode_models
+        .insert("CLAUDE-SONNET-5-6".into(), true);
+    let mut status = healthy_meters(70., 20., 55.);
+    overlay_pre_reset_burn_windows(&mut status, &state);
+    let providers = json!({"codex":{"burn_mode":true}});
+    let task = req(TaskKind::Implementation, RiskLevel::Medium);
+    let mut rule = default_rules().remove(1);
+    let decide = |status: &Value, rule: &crate::auto_task_routing::AutoRoutingRule| {
+        evaluate_for_tier(
+            &task,
+            status,
+            &providers,
+            None,
+            now(),
+            TierSelection {
+                rule: Some(rule),
+                ..Default::default()
+            },
+            |_| true,
+        )
+    };
+    assert_eq!(
+        decide(&status, &rule).model.as_deref(),
+        Some("claude-sonnet-5-6")
+    );
+    rule.model = "claude-fable-5-2".into();
+    assert_eq!(
+        decide(&status, &rule).model.as_deref(),
+        Some("claude-fable-5-2")
+    );
+    status["meters"]["claude"]["five_hour"]["pct"] = json!(85.);
+    let capped = decide(&status, &rule);
+    assert_eq!(capped.provider, Some(ProviderKind::Codex));
+    assert!(
+        !capped
+            .eligible_fallbacks
+            .iter()
+            .any(|f| f.provider == ProviderKind::Claude)
+    );
+}
+
+#[test]
+fn light_never_promotes_sol_even_under_burn_or_missing_siblings() {
+    let mut status = healthy_meters(90., 5., 90.);
+    status["model_burn_modes"] = json!({"gpt-6.2-sol":true});
+    let task = req(TaskKind::Mechanical, RiskLevel::Low);
+    let mut providers = json!({"codex":{"models":["gpt-6.2-sol","gpt-6-luna"]}});
+    assert_eq!(
+        evaluate_at(&task, &status, &providers, None, now())
+            .model
+            .as_deref(),
+        Some("gpt-6-luna")
+    );
+    providers["codex"]["models"] = json!(["gpt-6.2-sol", {"id":"gpt-6-luna","enabled":false}]);
+    assert!(!evaluate_at(&task, &status, &providers, None, now()).allowed);
+}

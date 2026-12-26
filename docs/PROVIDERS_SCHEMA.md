@@ -29,10 +29,16 @@ Each entry under `"providers": { "<id>": { ... } }` also accepts an optional `"s
 | `protocol` | Yes | `string` | — | `"anthropic"` \| `"openai"` \| `"gemini"` \| `"cli"` \| `"custom"`. |
 | `base_url` | For `local` | `string \| null` | `null` | Remote (`subscription`/`api_key`): `https://` only. Local (`local`): `http://` or `https://` on `127.0.0.1`, `localhost`, or `[::1]` only. No userinfo (`user:pass@`), query strings (`?...`), or fragments (`#...`). Trailing slash stripped on normalization. |
 | `api_key_env` | For `api_key` | `string \| null` | `null` | Uppercase env var name `^[A-Z][A-Z0-9_]{1,127}$`. Disallowed for `subscription`; optional for `local`. Raw keys fail closed. |
-| `models` | No | `string[]` | `[]` | Ordered model tier list (max 64 unique entries, case-insensitive deduped). |
+| `models` | No | `string[]` | `[]` | Up to 64 unique model IDs, compared case-insensitively. For automatic worker routing an empty list uses the built-in catalog. A nonempty list limits selection to those IDs, independent of list order. |
 | `burn_mode` | No | `boolean` | `false` (or legacy `burn_mode[id]`) | Strict boolean per-provider burn toggle. |
 | `burn_model_policy` | No | `string` | `"task_aligned"` | `"task_aligned"` \| `"higher_effort"` \| `"highest"`. |
 | `caps` | No | `object \| null` | `{all null}` | Optional `{ "weekly_pct": (0, 100], "five_hour_pct": (0, 100], "monthly_usd": [0, 1000000] }`. Non-finite numbers and unknown keys fail closed. |
+
+### Automatic worker routing
+
+The daemon checks each configured model against task tier, capability, ML isolation, burn mode, remaining quota and supported effort. Equal candidates sort by model ID, then provider ID. The provider's best eligible model represents it in the fallback list. The settings menu lists models by tier and includes compatible saved pins.
+
+Built-in models retain their tier when configured by ID. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. Burn mode cannot promote a Light task to Sol, bypass a quota hold or override ML isolation. A saved Complex Sol pin remains valid when the provider offers Sol.
 
 ### Fail-Closed Security Rules
 

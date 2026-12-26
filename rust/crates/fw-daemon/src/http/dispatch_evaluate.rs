@@ -151,9 +151,15 @@ pub(super) fn preferred_loopback(
     {
         return None;
     }
+    let pin = rule.pinned_provider(snap.providers);
     svc.loopback_executor
         .as_ref()?
-        .preferred_text_delegate(policy, |name| {
+        .preferred_text_delegate(policy, |name, model| {
+            if rule.is_pinned()
+                && (pin.is_none_or(|p| p.as_str() != name) || rule.model != model)
+            {
+                return false;
+            }
             if matches!(name, "qwen4" | "bonsai") {
                 let local = if name == "bonsai" { ProviderKind::Bonsai } else { ProviderKind::Qwen4 };
                 let ceiling = f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT);

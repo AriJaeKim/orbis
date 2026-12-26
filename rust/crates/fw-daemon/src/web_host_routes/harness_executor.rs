@@ -312,11 +312,11 @@ impl HarnessPromptExecutor {
     pub(crate) fn preferred_text_delegate(
         &self,
         policy: &AutoRoutePolicy,
-        eligible: impl Fn(&str) -> bool,
+        eligible: impl Fn(&str, &str) -> bool,
     ) -> Option<(&'static str, Self, String)> {
         self.ordered_loopback_candidates("auto", None, Some(policy))
             .into_iter()
-            .filter(|ep| eligible(&ep.provider))
+            .filter(|ep| eligible(&ep.provider, &ep.model))
             .find_map(|ep| {
                 let provider = match ep.provider.as_str() {
                     "qwen4" | "bonsai" if self.local_concurrency.is_available_with_limit(
