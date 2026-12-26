@@ -179,11 +179,10 @@ resolve_release_tag() {
 
   if [ -z "$tag" ]; then
     api_url="https://api.github.com/repos/${REPO}/releases/latest"
-    api_tmp="$(mktemp "${TMPDIR:-/tmp}/orbis-tag.XXXXXXXX")"
-    if download_file "$api_url" "$api_tmp" 2>/dev/null; then
-      tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$api_tmp" | head -n 1)"
+    # Both curl -o - and wget -O - write to stdout, including during dry runs.
+    if api_response="$(download_file "$api_url" - 2>/dev/null)"; then
+      tag="$(printf '%s\n' "$api_response" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     fi
-    rm -f "$api_tmp"
   fi
 
   if [ -z "$tag" ] || ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
@@ -262,14 +261,41 @@ fi
 need_cmd tar
 need_cmd mktemp
 
-TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orbis-install.XXXXXXXX")"
+TEMP_DIR=""
+STAGE_DIR=""
+rollback_files=""
 cleanup() {
-  rm -rf "$TEMP_DIR"
+  status=$?
+  trap '' HUP INT TERM
+  trap - EXIT
+  restore_failed=0
+  for name in $rollback_files; do
+    # A successful rename consumes its source, even if interrupted immediately afterwards.
+    [ ! -e "$STAGE_DIR/$name" ] || continue
+    backup="$STAGE_DIR/old/$name"
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      mv -f "$backup" "$INSTALL_DIR/$name" || restore_failed=1
+    else
+      rm -f "$INSTALL_DIR/$name" || restore_failed=1
+    fi
+  done
+  if [ "$restore_failed" -ne 0 ]; then
+    printf 'orbis-install: rollback incomplete. Recovery files kept in %s\n' "$STAGE_DIR" >&2
+    status=1
+  elif [ -n "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR" || status=1
+  fi
+  if [ -n "$TEMP_DIR" ]; then
+    rm -rf "$TEMP_DIR" || status=1
+  fi
+  exit "$status"
 }
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orbis-install.XXXXXXXX")"
 ARCHIVE_PATH="${TEMP_DIR}/${ASSET_NAME}"
 CHECKSUMS_PATH="${TEMP_DIR}/${CHECKSUMS_FILENAME}"
 EXTRACT_DIR="${TEMP_DIR}/extract"
@@ -302,26 +328,46 @@ printf 'SHA-256 verified: %s\n' "$ACTUAL_HASH"
 mkdir -p "$EXTRACT_DIR" "$INSTALL_DIR"
 tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
 
+# Stage on the destination filesystem so each promotion is a rename.
+STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.orbis-install.XXXXXXXX")"
+mkdir "$STAGE_DIR/old"
+files="$REQUIRED_BINARIES"
 for bin_name in $REQUIRED_BINARIES; do
   src_bin="$(find "$EXTRACT_DIR" -type f -name "$bin_name" | head -n 1)"
   [ -n "$src_bin" ] && [ -s "$src_bin" ] || die "release archive is missing required binary '${bin_name}'."
-  tmp_dest="${INSTALL_DIR}/.${bin_name}.tmp.$$"
-  cp "$src_bin" "$tmp_dest"
-  chmod "$BINARY_FILE_MODE" "$tmp_dest"
-  mv -f "$tmp_dest" "${INSTALL_DIR}/${bin_name}"
+  cp "$src_bin" "$STAGE_DIR/$bin_name"
+  chmod "$BINARY_FILE_MODE" "$STAGE_DIR/$bin_name"
 done
 
 for doc_name in $OPTIONAL_DOCS; do
   src_doc="$(find "$EXTRACT_DIR" -type f -name "$doc_name" | head -n 1)"
   if [ -n "$src_doc" ]; then
-    cp "$src_doc" "${INSTALL_DIR}/${doc_name}"
+    cp "$src_doc" "$STAGE_DIR/$doc_name"
+    files="$files $doc_name"
   fi
 done
 
+for name in $files; do
+  dest="$INSTALL_DIR/$name"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    # mv treats a directory (even through a symlink) as a container.
+    if [ -d "$dest" ] || { [ ! -f "$dest" ] && [ ! -L "$dest" ]; }; then
+      die "cannot replace '$dest'."
+    fi
+    # -R makes -P portable to BSD cp. Copy the link itself, even if dangling.
+    cp -pRP "$dest" "$STAGE_DIR/old/$name"
+  fi
+done
+
+rollback_files="$files"
+for name in $files; do
+  mv -f "$STAGE_DIR/$name" "$INSTALL_DIR/$name"
+done
+cli_ver="$("$INSTALL_DIR/fleet-watch" --version)" || die "installed fleet-watch --version failed."
+rollback_files=""
+
 printf '\nOrbis %s installed to %s\n' "$TAG" "$INSTALL_DIR"
-if cli_ver="$("${INSTALL_DIR}/fleet-watch" --version 2>/dev/null)"; then
-  printf '  CLI    : %s\n' "$cli_ver"
-fi
+printf '  CLI    : %s\n' "$cli_ver"
 
 if ! is_truthy "$NO_PATH"; then
   case ":${PATH}:" in
