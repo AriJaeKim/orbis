@@ -264,20 +264,26 @@ def static_path(expr):
     return literal(expr)
 
 
-def worker_script(g, name, origin, spec, *, imported=False):
+def worker_script(g, name, origin, spec, *, imported=False, module_url=False):
     if spec is None:
         g.dynamic("JS dependency")
         return
     if re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", spec):
         return
-    # Constructors can be document- or script-relative. importScripts always
-    # uses the worker entry URL, even inside a script in another directory.
-    folders = (g.worker_bases.get(name, {origin}) if imported
-               else {origin} | g.document_bases.get(name, set()))
+    # Both importScripts and string constructors inherit the worker entry URL.
+    # A URL relative to import.meta.url still uses the module's own directory.
+    workers = set() if module_url else g.worker_bases.get(name, set())
+    if imported and not workers:
+        g.deferred_worker_imports.add(name)
+        return
+    folders = workers if imported else workers | {origin} | g.document_bases.get(name, set())
     key = (name, origin, spec, imported)
     g.unresolved_workers.add(key)
     for folder in sorted(folders):
-        for script in g.blobs.keys() & set(local_candidates(g, folder, spec)):
+        hits = g.blobs.keys() & set(local_candidates(g, folder, spec))
+        # Each known worker executes the call. A hit in one cannot cover another.
+        require(hits or folder not in workers, f"{name}: unresolved worker {spec} from {folder}")
+        for script in hits:
             g.unresolved_workers.discard(key)
             g.promote(script)
             base = folder if imported else dirname(script)
@@ -304,9 +310,12 @@ def javascript(g, name, source, cwd=None):
         if word in {"Worker", "SharedWorker"} and following[:1] == ["("]:
             args, _ = group(ts, i + 1)
             expr = args[0]
+            module_url = False
             if expr[:3] == ["new", "URL", "("]:
-                expr = group(expr, 2)[0][0]
-            worker_script(g, name, cwd or dirname(name), literal(expr))
+                url_args, _ = group(expr, 2)
+                expr = url_args[0]
+                module_url = url_args[1:2] == [["import", ".", "meta", ".", "url"]]
+            worker_script(g, name, cwd or dirname(name), literal(expr), module_url=module_url)
         elif word == "importScripts" and following[:1] == ["("]:
             args, _ = group(ts, i + 1)
             for expr in args:

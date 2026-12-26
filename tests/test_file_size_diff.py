@@ -228,6 +228,16 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "live.js: 501 exceeds 500"):
             verify(new, self.tree({helper: "x\n" * 501}), NOW)
 
+    def test_worker_in_imported_script_uses_the_parent_worker_url(self):
+        old = self.tree({"tests/live.js": "x\n" * 501})
+        new = self.tree({"app.js": 'new Worker("tests/parent.js")',
+                         "tests/parent.js": 'importScripts("../shared/loader.js")',
+                         "shared/loader.js": 'new Worker("child.js")',
+                         "shared/child.js": "",
+                         "tests/child.js": 'importScripts("live.js")'})
+        with self.assertRaisesRegex(ValueError, "live.js: 501 exceeds 500"):
+            verify(old, new, NOW)
+
     def run_gate(self, candidate, *mode):
         command = [
             sys.executable, "-I", "-B", "-X", "utf8", "-c",

@@ -433,6 +433,14 @@ class Rust(unittest.TestCase):
             with self.subTest(literal=literal):
                 self.assertEqual(graph(files).caps["tests/live.rs"], 800)
 
+    def test_module_path_can_contain_a_closing_bracket(self):
+        for literal in ('"../tests/[v2]/live.rs"', 'r"../tests/[v2]/live.rs"', 'r#"../tests/[v2]/live.rs"#'):
+            files = {"Cargo.toml": '[package]\nname="x"\n',
+                     "src/lib.rs": f'#[path = {literal}] pub mod live;',
+                     "src/live.rs": "", "tests/[v2]/live.rs": "fn f() {}\n" * 801}
+            with self.subTest(literal=literal):
+                self.assertEqual(graph(files).caps["tests/[v2]/live.rs"], 800)
+
     def test_cfg_is_item_scoped(self):
         files = {"Cargo.toml": '[package]\nname="x"',
                  "src/lib.rs": '#[cfg(test)]\n#[path="a.rs"]\nmod tests;\npub mod regression;',

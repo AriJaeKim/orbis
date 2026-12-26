@@ -91,6 +91,31 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(r["links"], 4)
         self.assertEqual([b["target"] for b in r["broken"]], ["docs/missing(a(b)).md"])
 
+    def test_escaped_parentheses_are_part_of_the_destination(self):
+        r = self.run_check({
+            "README.md": r"[a](docs/missing\(.md) [b](docs/end\).md) [c](docs/v(2\)).md)"
+                         "\n" r"[ref]: docs/ref\(v2\).md" "\n",
+            "docs/end).md": "# End\n",
+            "docs/v(2)).md": "# Nested\n",
+            "docs/ref(v2).md": "# Reference\n",
+        })
+        self.assertEqual(r["links"], 4)
+        self.assertEqual([b["target"] for b in r["broken"]], ["docs/missing(.md"])
+
+    def test_multiline_code_spans_hide_examples_but_preserve_real_anchors(self):
+        r = self.run_check({
+            "README.md": '[fake](#example) [real](#real)\n'
+                         'Show ``code with ` inside\n'
+                         '<a id="example"></a> [ignored](missing.md)\n'
+                         'end`` <a id="real"></a> [missing](other.md)\n',
+        })
+        self.assertEqual(r["links"], 3)
+        self.assertEqual([(b["line"], b["target"]) for b in r["broken"]], [(1, "#example"), (4, "other.md")])
+
+    def test_unmatched_ticks_do_not_mask_links_in_other_paragraphs(self):
+        r = self.run_check({"README.md": "unclosed `span\n\n[real](missing.md) `end\n"})
+        self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
+
     def test_json_cli_and_exit_code(self):
         tmp, root = make_repo({"README.md": "[x](gone.md)\n"})
         self.addCleanup(tmp.cleanup)

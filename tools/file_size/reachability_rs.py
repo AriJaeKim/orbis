@@ -11,12 +11,14 @@ from .globs import path, matches
 TARGETS = {
     "bin": "src/bin", "bench": "benches", "test": "tests", "example": "examples",
 }
-ATTRIBUTES = re.compile(
-    r"((?:#\s*\[[^\]]+\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;"
-)
 RUST_TEXT = re.compile(
     r'[bc]?r(?P<hash>#*)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"'
     r"|b?'(?:[^'\\\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'", re.S
+)
+# Consume each literal as a whole so a bracket in its contents cannot end the attribute.
+ATTRIBUTES = re.compile(
+    r"(?P<attrs>(?:#\s*\[(?:" + RUST_TEXT.pattern + r"|[^\]])*+\]\s*)*)"
+    r"(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*;", re.S
 )
 COMMENT_OR_LITERAL = re.compile(r"//[^\n]*|/\*|" + RUST_TEXT.pattern, re.S)
 BLOCK_EDGE = re.compile(r"/\*|\*/")
@@ -101,7 +103,8 @@ def clean(text):
 def modules(filename, text, roots):
     folder = dirname(filename)
     local = folder if filename in roots or basename(filename) == "mod.rs" else splitext(filename)[0]
-    for attrs, name in ATTRIBUTES.findall(text):
+    for item in ATTRIBUTES.finditer(text):
+        attrs, name = item["attrs"], item["name"]
         explicit = MODULE_PATH.search(attrs)
         test = re.search(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", attrs)
         if explicit:

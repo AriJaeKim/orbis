@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from file_size_support import graph
+from file_size_support import Graph, POLICY_DATA, blobs, graph
 
 
 class Web(unittest.TestCase):
@@ -174,6 +174,39 @@ class Web(unittest.TestCase):
                  "tests/b/run.js": 'importScripts("../shared.js")',
                  "tests/shared.js": 'self.importScripts("live.js")',
                  "tests/a/live.js": "", "tests/b/live.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+        del files["tests/b/live.js"]
+        with self.assertRaisesRegex(ValueError, "unresolved worker.*live.js from tests/b"):
+            graph(files)
+
+    def test_import_scripts_fallback_waits_for_worker_discovery(self):
+        shared = "lib/shared.js"
+        files = {"app.js": 'new Worker("jobs/start.js")',
+                 "jobs/start.js": 'importScripts("../lib/shared.js")',
+                 shared: 'importScripts("tests/live.js")',
+                 "jobs/tests/live.js": "", "lib/tests/live.js": ""}
+
+        class Pending(set):
+            def pop(self):
+                name = min(self, key=lambda item: (item == shared) != shared_first)
+                self.remove(name)
+                return name
+
+        for shared_first in (True, False):
+            with self.subTest(shared_first=shared_first):
+                g = Graph(blobs(files), POLICY_DATA)
+                g.pending = Pending(g.pending)
+                g.walk()
+                self.assertEqual(g.caps["jobs/tests/live.js"], 500)
+                self.assertEqual(g.caps["lib/tests/live.js"], 1000)
+        standalone = graph({shared: files[shared], "lib/tests/live.js": ""})
+        self.assertEqual(standalone.caps["lib/tests/live.js"], 500)
+
+    def test_worker_location_in_an_imported_script_uses_the_worker_base(self):
+        files = {"app.js": 'new Worker("tests/start.js")',
+                 "tests/start.js": 'importScripts("lib/shared.js")',
+                 "tests/lib/shared.js": 'new Worker(new URL("child.js", self.location.href))',
+                 "tests/child.js": ""}
         self.assertEqual(graph(files).seen, set(files))
 
     def test_worker_import_scripts_rejects_dynamic_arguments(self):

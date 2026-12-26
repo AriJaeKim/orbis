@@ -21,6 +21,7 @@ class Graph:
         self.importmaps = {}
         self.document_bases = {}
         self.worker_bases = {}
+        self.deferred_worker_imports = set()
         self.unresolved_workers = set()
         self.python_roots = {}
         self.source = "manifest"
@@ -71,7 +72,15 @@ class Graph:
                 js.manifest(self, name, decode(self.blobs[name]))
             if basename(name).startswith("vite.config.") and name.endswith(JS):
                 js.vite(self, name, decode(self.blobs[name]))
-        while self.pending:
+        while self.pending or self.deferred_worker_imports:
+            if not self.pending:
+                # Only standalone classic scripts need a script-relative fallback.
+                # A worker may have reached a previously scanned helper in the meantime.
+                for name in self.deferred_worker_imports - self.worker_bases.keys():
+                    self.worker_bases[name] = {dirname(name)}
+                    self.pending.add(name)
+                self.deferred_worker_imports.clear()
+                continue
             name = self.source = self.pending.pop()
             self.seen.add(name)
             if name not in self.vendored:

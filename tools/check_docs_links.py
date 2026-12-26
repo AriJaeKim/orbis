@@ -10,6 +10,7 @@ must resolve. Exit status 1 when any link is broken.
 import argparse
 import json
 import re
+import string
 import sys
 from pathlib import Path
 from urllib.parse import unquote
@@ -18,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TOP_LEVEL = ("README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-INLINE_CODE = re.compile(r"(`+)(.+?)\1")
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
 INLINE_LINK = re.compile(r"!?\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*")
 LINK_END = re.compile(r"""(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)""")
 REF_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)")
@@ -88,6 +90,29 @@ def strip_code(lines):
         yield no, line
 
 
+def markdown_lines(text):
+    """Keep original headings and line numbers while masking code spans within a paragraph."""
+    block = []
+
+    def scrub():
+        paragraph = "\n".join(line for _, line in block)
+        clean = INLINE_CODE.sub(lambda m: "\n" * m[0].count("\n"), paragraph)
+        for (no, line), visible in zip(block, clean.split("\n")):
+            yield no, line, visible
+
+    for no, line in strip_code(text.splitlines()):
+        heading = HEADING.match(line)
+        if block and (no != block[-1][0] + 1 or not line.strip() or heading):
+            yield from scrub()
+            block.clear()
+        if heading:
+            yield no, line, INLINE_CODE.sub("", line)
+        elif line.strip():
+            block.append((no, line))
+    if block:
+        yield from scrub()
+
+
 def inline_links(line):
     """Yield the opening match, end offset and complete destination of each link or image."""
     pos = 0
@@ -101,6 +126,9 @@ def inline_links(line):
             depth = 0
             end = start
             while end < len(line) and not line[end].isspace():
+                if escape := ESCAPE.match(line, end):
+                    end = escape.end()
+                    continue
                 if line[end] == "(":
                     depth += 1
                 elif line[end] == ")":
@@ -139,14 +167,14 @@ def anchors_of(path, cache):
         cache[path] = None
         return None
     seen, found = {}, set()
-    for _, line in strip_code(text.splitlines()):
+    for _, line, visible in markdown_lines(text):
         m = HEADING.match(line)
         if m:
             slug = slugify(m.group(2))
             n = seen.get(slug, 0)
             seen[slug] = n + 1
             found.add(slug if n == 0 else f"{slug}-{n}")
-        found.update(HTML_ANCHOR.findall(INLINE_CODE.sub("", line)))
+        found.update(HTML_ANCHOR.findall(visible))
     cache[path] = found
     return found
 
@@ -154,14 +182,15 @@ def anchors_of(path, cache):
 def extract_links(path):
     out = []
     text = path.read_text(encoding="utf-8")
-    for no, line in strip_code(text.splitlines()):
-        scrubbed = INLINE_CODE.sub("", line)
+    for no, _, scrubbed in markdown_lines(text):
         targets = [target for _, _, target in inline_links(scrubbed)]
         ref = REF_DEF.match(scrubbed)
         if ref:
             targets.append(ref.group(1))
         for t in targets:
-            out.append((no, t.strip("<>")))
+            if t.startswith("<") and t.endswith(">"):
+                t = t[1:-1]
+            out.append((no, ESCAPE.sub(r"\1", t)))
     return out
 
 
