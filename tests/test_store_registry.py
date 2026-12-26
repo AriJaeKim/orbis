@@ -241,6 +241,14 @@ class StoreRegistry(unittest.TestCase):
              "LockOrLog", "service::relaunch"),
             ("restart_result", "restart-result.json",
              "LockOrLog", "service::relaunch"),
+            # Written by `fw-daemon --supervise` only.
+            ("supervisor_lock", "supervisor.lock",
+             "LockOrLog", "service::supervisor"),
+            # Written by `fw-daemon --apply-slot` and the trial that follows only.
+            ("active_slot", "active-slot.json", "CanonicalJson", "service::slots"),
+            ("program_slots", "slots/slot-*/*", "StagedMedia", "service::slots"),
+            # Written when a bundle with TUF metadata is verified only.
+            ("tuf_trust", "tuf-trust.json", "CanonicalJson", "service::tuf_trust"),
             # Written only when a version 1 capability store is upgraded.
             ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
             # Written when 1-Bit Binary Compact RAG indexes or queries symbols.

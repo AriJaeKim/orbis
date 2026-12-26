@@ -73,6 +73,7 @@ where
     if options.demo_mode {
         return crate::demo::run(interval, stop, options);
     }
+    let heartbeat = crate::service::notify::LoopHeartbeat::start();
     if options.harness.enabled && !options.http.enabled {
         return Err(invalid(
             "native_harness.enabled requires daemon_http.enabled",
@@ -614,10 +615,7 @@ where
                 .map(|service| service.clone() as Arc<dyn crate::worktrees::VerifyBackend>)
         });
         Some(server.start_dispatch(
-            &Snapshot {
-                status: &status,
-                providers: &options.providers,
-            },
+            &Snapshot { status: &status, providers: &options.providers },
             sessions.clone(),
             worktrees,
             verifier,
@@ -653,7 +651,9 @@ where
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
     let mut restarting = false;
+    heartbeat.ready();
     while !stop.load(Ordering::Relaxed) {
+        heartbeat.tick();
         if stop_check_due(&mut stop_check, Instant::now()) {
             if regular_exists_no_follow(&stopped)? { break; }
             if let Some(server) = &http {
@@ -731,10 +731,7 @@ where
                     && let Ok(_permit) = gate.try_enter(WorkKind::Prompt)
                 {
                     server.tick_usage_limit_recovery(
-                        &Snapshot {
-                            status: &status,
-                            providers: &options.providers,
-                        },
+                        &Snapshot { status: &status, providers: &options.providers },
                         sessions,
                         Utc::now(),
                     );

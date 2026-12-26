@@ -110,6 +110,10 @@ pub const STORES: &[StoreSpec] = &[
     store!("delegation_placement_claims", "delegation-placement-claims.json", CanonicalJson, "workload_balancer::claims", None),
     store!("restart_intent", "restart-intent.json", LockOrLog, "service::relaunch", None),
     store!("restart_result", "restart-result.json", LockOrLog, "service::relaunch", None),
+    store!("supervisor_lock", "supervisor.lock", LockOrLog, "service::supervisor", None),
+    store!("active_slot", "active-slot.json", CanonicalJson, "service::slots", None),
+    store!("program_slots", "slots/slot-*/*", StagedMedia, "service::slots", None),
+    store!("tuf_trust", "tuf-trust.json", CanonicalJson, "service::tuf_trust", None),
     // Written once, before the first version 2 write replaces a version 1 capability store.
     store!("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", CanonicalJson, "provider_eval::migration", None),
     store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),

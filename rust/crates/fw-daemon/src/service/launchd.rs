@@ -2,6 +2,11 @@
 //! explicit start loads the job in the current graphical session.
 use super::*;
 
+/// Shortest time between two starts of the job.
+const THROTTLE_INTERVAL_SEC: u32 = 10;
+/// Time between `SIGTERM` and `SIGKILL`. The supervisor gives the daemon 20 s of it.
+const EXIT_TIMEOUT_SEC: u32 = 30;
+
 fn plist(id: &str, runner: &Path, dir: &Path, staging: bool) -> io::Result<String> {
     fn escape(path: &Path) -> io::Result<String> {
         let s = path
@@ -27,12 +32,14 @@ fn plist(id: &str, runner: &Path, dir: &Path, staging: bool) -> io::Result<Strin
   <key>ProgramArguments</key>
   <array>
     <string>{runner}</string>
-    <string>--run</string>
+    <string>--supervise</string>
     <string>--state-dir</string>
     <string>{dir}</string>{mode}
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>{THROTTLE_INTERVAL_SEC}</integer>
+  <key>ExitTimeOut</key><integer>{EXIT_TIMEOUT_SEC}</integer>
 </dict>
 </plist>
 "#
@@ -181,12 +188,14 @@ mod tests {
             args,
             [
                 "/Applications/Orbis &amp; Tools/fw-daemon",
-                "--run",
+                "--supervise",
                 "--state-dir",
                 "/state/&lt;local&gt;",
                 "--staging"
             ]
         );
+        assert!(text.contains("<key>ThrottleInterval</key><integer>10</integer>"));
+        assert!(text.contains("<key>ExitTimeOut</key><integer>30</integer>"));
         assert!(
             !plist("fleet-watch-abc", exe, dir, false)
                 .unwrap()
