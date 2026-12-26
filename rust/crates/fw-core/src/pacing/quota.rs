@@ -29,8 +29,10 @@ pub enum CodexFiveHour {
 /// Absence alone never establishes a weekly-only account. Callers also check
 /// freshness before displaying the exemption.
 pub fn codex_five_hour(entry: &Map<String, Value>) -> CodexFiveHour {
-    if entry.get("five_hour_applicable") != Some(&Value::Bool(false)) {
-        return CodexFiveHour::Expected;
+    match entry.get("five_hour_applicable") {
+        None | Some(Value::Bool(true)) => return CodexFiveHour::Expected,
+        Some(Value::Bool(false)) => {}
+        Some(_) => return CodexFiveHour::Conflicting,
     }
     // Inspect both raw slots before projection can discard an unexpected duration.
     let mut slots = ["primary", "secondary"]
@@ -94,6 +96,22 @@ pub fn has_valid_plan_windows(candidate: &Map<String, Value>, provider: &str) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codex_applicability_rejects_non_booleans_with_both_windows() {
+        let mut entry = json!({
+            "primary": {"window_min": 300, "pct": 10, "resets_at_epoch": 1800009000},
+            "secondary": {"window_min": 10080, "pct": 20, "resets_at_epoch": 1800302400}
+        });
+        let entry = entry.as_object_mut().unwrap();
+        assert_eq!(codex_five_hour(entry), CodexFiveHour::Expected);
+        entry.insert("five_hour_applicable".into(), json!(true));
+        assert_eq!(codex_five_hour(entry), CodexFiveHour::Expected);
+        for flag in [json!("false"), json!("true"), json!(0), Value::Null, json!([]), json!({})] {
+            entry.insert("five_hour_applicable".into(), flag);
+            assert_eq!(codex_five_hour(entry), CodexFiveHour::Conflicting);
+        }
+    }
 
     #[test]
     fn weekly_only_codex_rejects_any_non_null_session_reading() {

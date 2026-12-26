@@ -987,6 +987,34 @@ fn gate_checks_decimal_gap_and_rejects_explicit_empty_limits() {
 }
 
 #[test]
+fn codex_applicability_holds_the_pool_on_malformed_flags() {
+    let tmp = TempDir::new("codex_applicability");
+    write_fresh_usage_fixtures(&tmp, FIXED_NOW, 20.0, 20.0);
+    let config = json!({"dispatch_gate": {"enabled": true, "pools": {
+        "workers": {"agents": ["Worker"], "meters": ["openai/five_hour", "openai/weekly"]}
+    }}});
+    tmp.write("config.json", &config.to_string());
+    let args = json!({"pool": "workers"});
+    let check = || {
+        fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap()
+            .payload
+    };
+    assert_eq!(check()["state"], "open");
+    let raw = fs::read(tmp.path.join("daemon/status.json")).unwrap();
+    let mut status: Value = serde_json::from_slice(&raw).unwrap();
+    for flag in [json!("false"), json!(0), Value::Null] {
+        status["meters"]["codex"]["five_hour_applicable"] = flag;
+        tmp.write("daemon/status.json", &status.to_string());
+        let result = check();
+        assert_eq!(result["state"], "hold");
+        assert_eq!(result["reason"], "unknown");
+        assert_eq!(result["admitted"], false);
+        assert_eq!(result["pools"][0]["meter"], "openai/five_hour");
+    }
+}
+
+#[test]
 fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
     let tmp = TempDir::new("team_gate");
     // claude weekly at 80% with 3 days left (elapsed ~57.1%) -> over_pace (+22.9) -> step_down

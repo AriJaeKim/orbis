@@ -530,6 +530,38 @@ mod tests {
     }
 
     #[test]
+    fn codex_applicability_holds_the_pool_on_malformed_flags() {
+        use crate::team_gate;
+
+        let config = json!({"dispatch_gate": {"enabled": true, "pools": {
+            "workers": {"agents": ["Worker"], "meters": ["openai/five_hour", "openai/weekly"]}
+        }}});
+        let config = config.as_object().unwrap();
+        let (settings, settings_errors) = team_gate::settings(config);
+        let (pools, pool_errors) = team_gate::load_pools(config);
+        assert!(settings_errors.is_empty() && pool_errors.is_empty());
+        let decide = |entry: &Value| {
+            team_gate::decide(&codex(entry.clone()), &pools, &settings, NOW, None, &[])
+        };
+        let mut entry = json!({
+            "ok": true, "stale": false, "as_of": NOW, "checked_at": NOW,
+            "primary": {"window_min": 300, "pct": 10, "resets_at_epoch": NOW + 9000.0},
+            "secondary": {"window_min": 10080, "pct": 20, "resets_at_epoch": NOW + 302400.0}
+        });
+        assert_eq!(decide(&entry).pools["workers"].state, "open");
+        entry["five_hour_applicable"] = json!(true);
+        assert_eq!(decide(&entry).pools["workers"].state, "open");
+        for flag in [json!("false"), json!(0), Value::Null] {
+            entry["five_hour_applicable"] = flag;
+            let gate = decide(&entry);
+            let pool = &gate.pools["workers"];
+            assert_eq!(pool.state, "hold");
+            assert_eq!(pool.reason, "unknown");
+            assert_eq!(pool.meter.as_deref(), Some("openai/five_hour"));
+        }
+    }
+
+    #[test]
     fn explicit_current_weekly_only_codex_preserves_the_weekly_reading() {
         let mut entry = json!({
             "ok": true, "stale": false, "as_of": NOW, "checked_at": NOW,
