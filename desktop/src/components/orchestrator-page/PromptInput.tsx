@@ -1,8 +1,9 @@
-import { useEffect, useRef, type HTMLAttributes, type KeyboardEvent } from "react";
+import { useEffect, useRef, useSyncExternalStore, type HTMLAttributes, type KeyboardEvent } from "react";
 import { isLiveTauri } from "../../api";
 import { COMPOSER_FILE_ACCEPT, composerFileType, readComposerFile } from "../../composerUploads";
 import type { OrchestratorPageViewProps } from "./OrchestratorPage";
 import { canSend, shouldSendOnKey } from "./orchestratorPageModel";
+import { pendingReceipt, subscribeToReceipts } from "./recordedTurn";
 
 export function attachmentEvents(p: OrchestratorPageViewProps): HTMLAttributes<HTMLElement> {
   function receive(event: { preventDefault(): void }, files: FileList) {
@@ -37,12 +38,19 @@ function Preview({ file }: { file: File }) {
 }
 
 export function PromptInput(p: Pick<OrchestratorPageViewProps,
-  "draft" | "sending" | "readOnly" | "onSend" | "onDraftChange" | "files" | "onFilesChange">) {
+  "activeSideChatId" | "draft" | "sending" | "readOnly" | "onSend" | "onDraftChange" | "files" | "onFilesChange">) {
   const picker = useRef<HTMLInputElement>(null);
+  const refreshReceipt = useSyncExternalStore(subscribeToReceipts,
+    () => pendingReceipt(p.activeSideChatId), () => undefined);
   const files = p.files ?? [];
   const locked = p.readOnly;
   const enabled = canSend(p.draft, p.readOnly, false, files.length);
   return <>
+    {refreshReceipt && <div className="orch-queue" role="status">
+      The sent prompt may be missing from this view.
+      <button type="button" className="orch-pill-btn" disabled={locked || p.sending}
+        onClick={() => p.onSend?.({ refreshReceipt })}>Refresh thread history</button>
+    </div>}
     {files.length > 0 && <ul className="orch-files" aria-label="Attachments">
       {files.map((file, index) => (
         <li key={index}>

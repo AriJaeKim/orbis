@@ -72,6 +72,29 @@ it("hydrates during a pending send and reconciles the recorded turn across page 
   expect(web).toHaveBeenCalledTimes(1);
 });
 
+it("retires a uniquely pinned daemon turn without request metadata when the workbench page rolls", async () => {
+  let resolve!: (reply: { ok: boolean; reply: string }) => void;
+  const web = vi.spyOn(daemon, "sendDaemonWebPrompt").mockImplementation(() => new Promise(done => { resolve = done; }));
+  const view = render(chat("alpha"));
+  fireEvent.change(await screen.findByLabelText("Prompt"), { target: { value: "Question" } });
+  send();
+  const created_at = new Date().toISOString();
+  const prompt: daemon.DaemonThreadMessage = { id: "saved", role: "user", content: "Question", created_at };
+  const answer: daemon.DaemonThreadMessage = { id: "reply", role: "assistant", content: "Saved answer", created_at };
+  await act(async () => resolve({ ok: true, reply: answer.content }));
+  fireEvent.change(draft(), { target: { value: "Draft" } });
+  view.rerender(chat("alpha", true, false, [prompt]));
+  expect(screen.getByText(answer.content)).toBeTruthy();
+  view.rerender(chat("alpha", true, false, [prompt, answer]));
+  expect(screen.getAllByText(answer.content)).toHaveLength(1);
+  view.rerender(chat("alpha", true, false, [{ ...answer, id: "later", content: "Later" }]));
+  expect(screen.getByText("Later")).toBeTruthy();
+  expect(screen.queryByText(prompt.content)).toBeNull();
+  expect(screen.queryByText(answer.content)).toBeNull();
+  expect(draft().value).toBe("Draft");
+  expect(web).toHaveBeenCalledOnce();
+});
+
 it("keeps the original image and file chip when an attachment-only turn is hydrated", async () => {
   vi.spyOn(daemon, "uploadDaemonAttachment").mockResolvedValue({ ...receipt, upload_id: "att-photo.png" });
   const read = vi.spyOn(daemon, "readDaemonImage").mockResolvedValue("data:image/png;base64,aW1hZ2U=");

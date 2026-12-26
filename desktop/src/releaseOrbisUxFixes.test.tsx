@@ -373,6 +373,7 @@ describe("Release Blocker 2(d) — Orchestrator defaults and locks to Automatic 
       clarify: false,
       delegate: { mode: "smart", streams: "auto" },
       onRequestId: expect.any(Function),
+      onRecorded: expect.any(Function),
     });
 
     // 3. LiveChatComposerPanel

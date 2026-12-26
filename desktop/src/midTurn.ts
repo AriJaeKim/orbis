@@ -11,8 +11,8 @@ const MAX_MESSAGE_BYTES = 4096;
 const MAX_BODY_BYTES = 8192;
 const MAX_QUEUED_STEERS = 16;
 
-/** An explicit choice while a turn runs. Absent means Auto. */
-export type SendMode = "steer" | "queue";
+/** The composer may also request history recovery without sending its draft. */
+export type SendMode = "steer" | "queue" | { refreshReceipt: string };
 
 /** Auto only. An explicit steer can be longer or span multiple lines. */
 export function shouldSteer(text: string, hasAttachments: boolean): boolean {

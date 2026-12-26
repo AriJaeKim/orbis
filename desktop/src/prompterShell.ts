@@ -1,6 +1,6 @@
 import { providerDefaults, resolveThreadRoute } from "./threadRoute";
 import { ATTACHMENT_ONLY_PROMPT, uploadComposerFiles } from "./composerUploads";
-import { sendRecordedTurn } from "./components/orchestrator-page/recordedTurn";
+import { refreshRecordedTurn, sendRecordedTurn, type RecordedTurnReceipt } from "./components/orchestrator-page/recordedTurn";
 import { isTokenLimitFinishReason } from "./prompterStream";
 export * from "./prompterStream";
 /** Shell-side model and daemon orchestration helpers for the Prompter (OrchestratorPage) and Threads workspace. */
@@ -379,6 +379,8 @@ export interface SendPromptResult {
   accepted: boolean;
   thread: DaemonThreadRecord;
   reply?: HarnessPromptResponse;
+  receipt?: RecordedTurnReceipt;
+  refreshNeeded?: boolean;
   error?: string;
 }
 
@@ -409,6 +411,13 @@ export async function sendPromptToDaemonThread(
   const requireCurrent = () => {
     if (options.isCurrent && !options.isCurrent()) throw new Error("Prompt not sent. Check the thread and connection.");
   };
+  const onHistory = (saved: DaemonThreadRecord) => options.onThreadUpdated?.(saved, "updated");
+  if (options.request.refreshReceipt !== undefined) {
+    requireCurrent();
+    if (!options.thread) throw new Error("Select the original thread to refresh.");
+    const result = await refreshRecordedTurn(options.thread, options.request.refreshReceipt, { ...deps, requireCurrent, onHistory });
+    return { accepted: true, ...result };
+  }
   const provider = options.thread?.provider || options.provider || DEFAULT_THREAD_PROVIDER;
   const model = options.thread?.model || options.model || DEFAULT_THREAD_MODEL;
   const files = options.request.files;
@@ -433,19 +442,9 @@ export async function sendPromptToDaemonThread(
   // The harness has no Clarify, delegation or parent request ID for steering.
   const { onRequestId } = request;
   if (automatic || effort || saved || attachments.length || request.clarify || request.delegate.mode !== "off" || onRequestId) {
-    const pinnedProvider = automatic ? undefined : thread.provider;
-    // Do not release queued steering for a draft that went stale during hashing.
-    const guardedRequest = onRequestId && options.isCurrent
-      ? { ...request, onRequestId: (id: string) => { requireCurrent(); onRequestId(id); } }
-      : request;
-    const webPrompt: typeof sendDaemonWebPrompt = (body) => {
-      // Recorded admission hashes the draft asynchronously before calling the transport.
-      requireCurrent();
-      return (deps.webPrompt ?? sendDaemonWebPrompt)(pinnedProvider ? { ...body, provider: pinnedProvider } : body);
-    };
-    thread = await sendRecordedTurn(thread, guardedRequest, { ...deps, webPrompt }, attachments, selected, effort);
-    options.onThreadUpdated?.(thread, "updated");
-    return { accepted: true, thread };
+    const result = await sendRecordedTurn(thread, request, { ...deps, requireCurrent, onHistory,
+      pinnedProvider: automatic ? undefined : thread.provider }, attachments, selected, effort);
+    return { accepted: true, ...result };
   }
 
   const afterUser = await deps.appendMessage(thread.id, {

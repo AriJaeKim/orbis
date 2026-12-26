@@ -173,6 +173,7 @@ export function shouldSendOnKeyDown(key: string, shiftKey: boolean, isComposing 
 }
 
 export type LiveChatAction =
+  | { type: "RETIRE_RECORDED_MESSAGES"; ids: ReadonlySet<string> }
   | { type: "SET_DRAFT"; draft: string }
   | { type: "SET_FAMILY"; family: ProviderFamily }
   | { type: "SET_MODEL"; model: string }
@@ -221,6 +222,9 @@ export type LiveChatAction =
 
 export function liveChatReducer(state: LiveChatState, action: LiveChatAction): LiveChatState {
   switch (action.type) {
+    case "RETIRE_RECORDED_MESSAGES":
+      return { ...state, messages: state.messages.filter(message => !action.ids.has(message.id)) };
+
     case "SET_DRAFT":
       return { ...state, draft: action.draft, error: null };
 
