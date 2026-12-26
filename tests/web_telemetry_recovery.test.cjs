@@ -277,7 +277,8 @@ function colab(t) {
   });
   const boot = "assets/boot_requests.js";
   run(fs.readFileSync(path.resolve(__dirname, "../web", boot), "utf8"), boot);
-  run(section("async function fwTimedRequest(", "const HTTP_UNAUTHORIZED =") +
+  run(section("  function escapeHtml(val) {", "  const state = {") +
+    section("async function fwTimedRequest(", "const HTTP_UNAUTHORIZED =") +
     section("  window.fwColabSettings = {", "  let swimlaneZoom =") +
     section("/* fw-colab-controls:begin */", "/* fw-colab-controls:end */") +
     section("// Show the daily cap confirmed by the daemon.", "// 2. Active Projects"));
@@ -363,7 +364,7 @@ test("dashboard setting changes invalidate older status reads and exclude concur
 async function historyFixture(t) {
   const client = await streamFixture(t);
   const { win, run } = client;
-  const history = Promise.withResolvers();
+  const history = Promise.withResolvers(), requests = [];
   const get = win.fetch;
   Object.assign(win, {
     titleEl: null, orchTitleEl: null, srcTagEl: null, MAIN_CONSOLE_ID: "main-console", nativeT3: null,
@@ -373,7 +374,12 @@ async function historyFixture(t) {
     fwPickThreadMessages: rows => rows, fwSyncThreadCache: (cache, id, rows) => cache.set(id, rows),
     fwThreadMessageKind: role => role, bindT3WakeLinks() {}, t3WakeMarkup() {}, esc: s => s,
     __fwCreateChatEntry: (_, kind, label, text) => Object.assign(win.document.createElement("article"), { textContent: text }),
-    fetch: url => url.startsWith("/v1/threads/") ? history.promise : get(url)
+    fetch(url, init) {
+      if (!url.startsWith("/v1/threads/")) return get(url, init);
+      const read = requests.length ? Promise.withResolvers() : history;
+      requests.push({ url, signal: init.signal, ...read });
+      return read.promise;
+    }
   });
   run(fs.readFileSync(path.resolve(__dirname, "../web/assets/subthreads_tray.js"), "utf8") +
     require("./chat_thread_selection.cjs")(page) +
@@ -386,7 +392,7 @@ async function historyFixture(t) {
   win.renderConversation("parent", thread, [message], [worker("running")]);
   const find = selector => win.streamEl.querySelector(selector);
   assert.equal(find(".fw-subthreads-running").textContent, "1 running");
-  return { ...client, history, thread, message, find };
+  return { ...client, history, requests, thread, message, find };
 }
 
 test("same-thread pagination retains ownership of a failed recovery and its retry", async t => {
@@ -410,6 +416,107 @@ test("same-thread pagination retains ownership of a failed recovery and its retr
   assert.equal(find(".fw-chat-subagent-card"), null);
   assert.equal(find(".fw-subthreads-running").hidden, true);
   assert.equal(cursor(), "a-9");
+});
+
+test("an expired page reloads the latest messages without releasing a failed gap recovery", async t => {
+  const { win, gap, lists, cards, fire, requests, thread, message, find, cursor } = await historyFixture(t);
+  gap();
+  fire(250);
+  lists[0].resolve({ data: [worker("completed")] });
+  await tick();
+  const loading = win.loadThread("parent", null, null, { cursor: "expired", prependTo: [message] });
+  requests[0].resolve(response(null, 409));
+  await tick();
+  assert.equal(requests[1].url, "/v1/threads/parent?max_bytes=786432");
+  requests[1].resolve(response({ thread, messages: [{ ...message, content: "Latest" }] }));
+  await loading;
+  assert.equal(find("article").textContent, "Latest");
+  cards[0].resolve(response(null, 503));
+  await tick();
+  assert.equal(cursor(), "a-1");
+  assert.equal(requests[0].signal, requests[1].signal);
+  fire(5000);
+  lists[1].resolve({ data: [worker("completed")] });
+  await tick();
+  cards[1].resolve(response({ delegate: worker("completed") }));
+  await tick();
+  assert.equal(find(".fw-chat-subagent-card"), null);
+  assert.equal(find(".fw-subthreads-running").hidden, true);
+  assert.equal(cursor(), "a-9");
+});
+
+for (const change of ["child event", "gap"]) {
+  test("a " + change + " while switching threads loads a complete, current tray under the original deadline", async t => {
+    const { win, gap, lists, cards, fire, requests, message, find } = await historyFixture(t);
+    const child = { ...worker("running"), id: "new-child", parent_thread_id: "next" };
+    const sibling = { ...child, id: "sibling", state: "completed" };
+    const loading = win.loadThread("next");
+    if (change === "gap") {
+      gap();
+      fire(250);
+      lists[0].resolve({ data: [] });
+    } else {
+      win.__fwOnDelegateEvents([{ task_id: child.id, parent_thread_id: "next" }]);
+      await tick();
+      cards[0].resolve(response({ delegate: child }));
+    }
+    await tick();
+    const snapshot = { thread: { id: "next" }, messages: [message] };
+    requests[0].resolve(response({ ...snapshot, delegates: [sibling] }));
+    await tick();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].url, requests[0].url);
+    assert.equal(requests[1].signal, requests[0].signal);
+    requests[1].resolve(response({ ...snapshot, delegates: [child, sibling], subthread_total: 2, subthread_running: 1 }));
+    await loading;
+    assert.equal(find(".fw-chat-subagent-card").dataset.subagentId, "new-child");
+    assert.equal(find(".fw-subthreads-tray").dataset.threadId, "next");
+    assert.equal(find(".fw-subthreads-tray").hidden, false);
+    assert.equal(find(".fw-subthreads-count").textContent, "2");
+    assert.equal(find(".fw-subthreads-running").textContent, "1 running");
+    find(".fw-subthreads-toggle").click();
+    assert.ok(find('.fw-subthreads-row[data-subagent-id="sibling"]'));
+    assert.equal(find('[data-subagent-id="worker"]'), null);
+  });
+}
+
+test("switching again aborts a superseded history reread and ignores its late response", async t => {
+  const { win, gap, requests, message, find } = await historyFixture(t);
+  const first = win.loadThread("next");
+  gap();
+  requests[0].resolve(response({ thread: { id: "next" }, messages: [message] }));
+  await tick();
+  const second = win.loadThread("final");
+  assert.equal(requests[1].signal.aborted, true);
+  requests[2].resolve(response({ thread: { id: "final" }, messages: [{ ...message, content: "Final" }] }));
+  await second;
+  requests[1].resolve(response({ thread: { id: "next" }, messages: [message], delegates: [worker("running")] }));
+  await first;
+  assert.equal(find("article").textContent, "Final");
+  assert.equal(find(".fw-subthreads-tray").dataset.threadId, "final");
+  assert.equal(find(".fw-chat-subagent-card"), null);
+});
+
+test("live upsert of an off-list child keeps the older subthreads button and cursor", async t => {
+  const { win, find, cards } = await historyFixture(t);
+  const cursors = [];
+  const opts = win.subthreadTrayOptions(false, { total: 2, next: "page-2", older: async cursor => {
+    cursors.push(cursor);
+    return { agents: [{ ...worker("completed"), id: "older" }] };
+  } });
+  win.fwSubthreadsTray.render(win.streamEl, "parent", [worker("running")], opts);
+  find(".fw-subthreads-toggle").click();
+  win.__fwOnDelegateEvents([{ task_id: "new", parent_thread_id: "parent" }]);
+  await tick();
+  cards[0].resolve(response({ delegate: { ...worker("running"), id: "new" } }));
+  await tick();
+  const more = find(".fw-subthreads-more");
+  assert.equal(more.hidden, false);
+  more.click();
+  await tick();
+  assert.deepEqual(cursors, ["page-2"]);
+  assert.ok(find('[data-subagent-id="older"]'));
+  assert.equal(more.hidden, true);
 });
 
 test("late pre-gap history can update messages but cannot resurrect a recovered running child", async t => {
@@ -569,19 +676,79 @@ test("the unmodified model catalog participates in the dashboard and inspector s
   assert.equal(win.__fwColabRuntime.daily_cu_cap, 200);
 });
 
+test("catalog confirmation reaches shared state before unlock even if its status refresh fails", async t => {
+  const { win, saves, reads, warm, preset } = await catalog(t);
+  const saving = warm.onclick();
+  const atUnlock = win.fwColabSettings.pending.then(() => win.__fwColabRuntime.always_active);
+  saves[0].resolve(Response.json({ always_active: true }));
+  assert.equal(await atUnlock, true);
+  await tick();
+  preset(200).click();
+  saves[1].resolve(response({ daily_cu_cap: 200 }));
+  await tick();
+  reads[1].reject(new Error("offline"));
+  await saving;
+  assert.equal(warm.textContent, "24/7 on");
+  assert.equal(win.__fwColabRuntime.always_active, true);
+  assert.equal(win.__fwColabRuntime.daily_cu_cap, 200);
+  const controls = win.document.createElement("div");
+  controls.innerHTML = win.__fwRenderColabControlsHtml();
+  assert.equal(controls.querySelector("[data-colab-always-active]").checked, true);
+});
+
+test("an unconfirmed catalog toggle cannot publish a new setting", async t => {
+  const { win, saves, warm, notice } = await catalog(t);
+  const saving = warm.onclick();
+  saves[0].resolve(Response.json({ always_active: "true" }));
+  await saving;
+  assert.equal(win.__fwColabRuntime.always_active, false);
+  assert.equal(warm.textContent, "24/7 off");
+  assert.match(notice.textContent, /not confirmed/);
+});
+
+function captureDeadline(win) {
+  win.__fwColabFetchTimeoutMs = 12345;
+  let expire;
+  const timer = win.setTimeout;
+  win.setTimeout = (fn, ms) => {
+    if (ms === 12345 && !expire) { expire = fn; return 12345; }
+    return timer(fn, ms);
+  };
+  return () => expire();
+}
+
+for (const later of ["no change", "edit", "save"]) {
+  test("cap timeout reconciles the active sheet after " + later + " without overwriting newer intent", async t => {
+    const { win, reads, saves, input, preset } = colab(t);
+    const expire = captureDeadline(win);
+    preset(200).click();
+    expire();
+    await tick();
+    assert.equal(input.disabled, false);
+    if (later === "edit") {
+      input.value = "300";
+      input.dispatchEvent(new win.Event("input"));
+    }
+    if (later === "save") {
+      preset(500).click();
+      saves[1].resolve(response({ daily_cu_cap: 500 }));
+      await tick();
+    }
+    reads[1].resolve(response({ daily_cu_cap: 100 }));
+    await tick();
+    assert.equal(input.value, later === "save" ? "500" : later === "edit" ? "300" : "100");
+    assert.equal(win.__fwColabRuntime.daily_cu_cap, later === "save" ? 500 : 100);
+    if (later !== "edit") assert.ok(preset(Number(input.value)).classList.contains("is-active"));
+  });
+}
+
 for (const caller of ["cap", "always", "limit", "catalog"]) {
   for (const phase of ["fetch", "body"]) {
     test(caller + " stalled " + phase + " unlocks settings, forces a status read and ignores late completion", async t => {
       const { win, saves, reads, warm, preset, always, limit, save } = caller === "catalog" ? await catalog(t) : colab(t);
       reads[0].resolve(response({ daily_cu_cap: 50, always_active: false }));
       await tick();
-      win.__fwColabFetchTimeoutMs = 12345;
-      let expire;
-      const timer = win.setTimeout;
-      win.setTimeout = (fn, ms) => {
-        if (ms === 12345 && !expire) { expire = fn; return 12345; }
-        return timer(fn, ms);
-      };
+      const expire = captureDeadline(win);
       if (caller === "cap") preset(200).click();
       if (caller === "always") always.click();
       if (caller === "limit") limit.dispatchEvent(new win.Event("change"));

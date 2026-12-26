@@ -432,8 +432,9 @@
   }
   // All Colab settings writers share a deadline, including the response body.
   window.fwColabSettings = {
+    path: "/v1/colab/settings",
     pending: null, signal: null, revision: 0,
-    async run(send) {
+    async run(send, submitted) {
       if (this.pending) throw new Error("A Colab settings save is already in progress.");
       window.__fwRefreshColabStatus?.invalidate?.();
       let refresh = false;
@@ -446,7 +447,14 @@
       this.pending = pending;
       try {
         const result = await pending;
-        if (result.res.ok && result.data && !result.data.error) this.revision++;
+        if (result.res.ok && result.data && !result.data.error) {
+          // A standalone catalog save can lose its follow-up GET to the next writer.
+          // Publish the confirmed toggle before releasing the lock.
+          if (typeof submitted?.always_active === "boolean" && result.data.always_active === submitted.always_active) {
+            window.__fwColabRuntime = { ...window.__fwColabRuntime, always_active: submitted.always_active };
+          }
+          this.revision++;
+        }
         return result;
       } catch (error) {
         refresh = true;
@@ -457,10 +465,10 @@
       }
     },
     patch(patch) {
-      return this.run(signal => fetch("/v1/colab/settings", {
+      return this.run(signal => fetch(this.path, {
         method: "PATCH", credentials: "same-origin", signal,
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch)
-      }));
+      }), patch);
     }
   };
 

@@ -397,6 +397,14 @@
           cuInput.value = String(cap);
           presetsRow.querySelectorAll("button").forEach(b => b.classList.toggle("is-active", Number(b.dataset.cuVal) === cap));
         };
+        let edits = 0;
+        cuInput.addEventListener("input", () => { edits++; });
+        const applyRefreshedCap = async request => {
+          const generation = window.__fwColabStatusGen, edit = edits, value = cuInput.value;
+          const status = await request;
+          if (generation !== window.__fwColabStatusGen || edits !== edit || cuInput.value !== value) return;
+          if (Number.isFinite(status?.daily_cu_cap)) setConfirmedCap(status.daily_cu_cap);
+        };
         const saveCuCap = async (val) => {
           if (window.fwColabSettings.pending) return;
           const n = Number(val);
@@ -424,6 +432,8 @@
             }
           } catch (e) {
             errMsg = String(e && e.message || "network");
+            // Join the status read started when the save guard released its lock.
+            void applyRefreshedCap(window.__fwColabStatusPromise);
           } finally {
             controls.forEach(control => { control.disabled = false; });
           }
@@ -455,11 +465,7 @@
             if (cuInput.value !== String(curCu)) return;
             if (saved?.res.ok && Number.isFinite(saved.data?.daily_cu_cap)) setConfirmedCap(saved.data.daily_cu_cap);
           }
-          const initialStatus = window.__fwRefreshColabStatus?.(true);
-          const generation = window.__fwColabStatusGen;
-          const status = await initialStatus;
-          if (generation !== window.__fwColabStatusGen || cuInput.value !== String(curCu)) return;
-          if (Number.isFinite(status?.daily_cu_cap)) setConfirmedCap(status.daily_cu_cap);
+          await applyRefreshedCap(window.__fwRefreshColabStatus?.(true));
         };
         void refreshCap();
       }

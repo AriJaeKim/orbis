@@ -331,7 +331,9 @@
     const total = (Number(before.total) || 0) + (previous ? 0 : 1);
     state.opts = {
       ...before,
-      ...opts,
+      // Live rows supply display rules only. Paging belongs to the history snapshot.
+      describe: opts?.describe ?? before.describe,
+      open: opts?.open ?? before.open,
       total: Math.max(total, state.agents.size + (previous ? 0 : 1)),
       truncated: opts?.truncated === true || before.truncated === true,
     };
@@ -342,6 +344,7 @@
       }
     }
     const next = put(state, key, agent, previous);
+    state.opts.running = state.live.size + state.unlisted;
     const patch = sameRules && previous && bucket(next.info) === bucket(previous.info)
       && before.truncated === state.opts.truncated;
     if (!patch || !state.body.hidden) paint(state, patch ? next : null);

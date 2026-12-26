@@ -146,14 +146,17 @@
         // their settings writes through the dashboard lock too. Its own request
         // already carries the deadline signal, including on an auth retry.
         const settings = root.fwColabSettings;
-        if (method === "PATCH" && input === "/v1/colab/settings" && settings && (!settings.signal || init.signal !== settings.signal)) {
+        if (method === "PATCH" && settings && input === settings.path && (!settings.signal || init.signal !== settings.signal)) {
           if (init.signal?.aborted) throw abortReason(init.signal);
-          let response;
+          let response, submitted;
+          if (typeof init.body === "string") {
+            try { submitted = JSON.parse(init.body); } catch { /* Let the daemon validate the request. */ }
+          }
           await settings.run(async signal => {
             if (init.signal) signal = AbortSignal.any([init.signal, signal]);
             response = await mutate(input, { ...init, signal });
             return response.clone();
-          });
+          }, submitted);
           return response;
         }
         return sameOrigin ? mutate(input, init) : send(input, init);

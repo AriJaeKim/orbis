@@ -277,7 +277,7 @@
     let work = known, last = localThreadsCache.get(tid)?.at(-1) || known?.messages?.at(-1);
     const THREAD_LOAD_MAX_BYTES = 768 * 1024;
     const THREAD_LOAD_TIMEOUT_MS = 15_000;
-    const cursor = opts && typeof opts.cursor === "string" && opts.cursor ? opts.cursor : null;
+    let cursor = opts && typeof opts.cursor === "string" && opts.cursor ? opts.cursor : null;
     const maxBytes = (opts && Number(opts.maxBytes) > 0) ? Math.floor(Number(opts.maxBytes)) : THREAD_LOAD_MAX_BYTES;
     const timeoutMs = (opts && Number(opts.timeoutMs) > 0) ? Number(opts.timeoutMs) : THREAD_LOAD_TIMEOUT_MS;
     if (prevTid !== tid) window.fwChatViewport?.reset(tsDirect);
@@ -297,30 +297,39 @@
       }
     }
     try {
-      const delegateEpoch = tsDirect?._fwDelegateEpoch;
-      const threadUrl = threadHistoryUrl(tid, maxBytes, cursor);
+      const tray = tsDirect?.querySelector?.(":scope > .fw-subthreads-tray");
       const fetchInit = ctrl ? { credentials: "same-origin", signal: ctrl.signal } : { credentials: "same-origin" };
-      let resp = await fetch(cursor ? threadUrl + "&include_delegates=0" : threadUrl, fetchInit);
-      if (cursor && resp.status === 400) {
-        // Older daemons reject unknown keys. Retry only that error with the same page and deadline.
-        const problem = await resp.json().catch(() => null);
-        if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
-        if (timedOut) throw new Error("timeout");
-        if (problem?.error?.code === "unknown_query_parameter") resp = await fetch(threadUrl, fetchInit);
-      }
-      if (ctrl && loadThread._abort !== ctrl) return;
-      if (!resp.ok) {
-        if (cursor && resp.status === 409) {
-          if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);
-          if (ctrl && loadThread._abort === ctrl) loadThread._abort = null;
-          return loadThread(tid, null, null, { silent: true, maxBytes, timeoutMs });
+      const current = () => activeThreadId === tid && (!ctrl || loadThread._abort === ctrl);
+      let data, superseded;
+      for (;;) {
+        const delegateEpoch = tsDirect?._fwDelegateEpoch;
+        const threadUrl = threadHistoryUrl(tid, maxBytes, cursor);
+        let resp = await fetch(cursor ? threadUrl + "&include_delegates=0" : threadUrl, fetchInit);
+        if (cursor && resp.status === 400) {
+          // Older daemons reject unknown keys. Retry only that error with the same page and deadline.
+          const problem = await resp.json().catch(() => null);
+          if (!current()) return;
+          if (timedOut) throw new Error("timeout");
+          if (problem?.error?.code === "unknown_query_parameter") resp = await fetch(threadUrl, fetchInit);
         }
-        const err = new Error(resp.status === 413 ? "Message exceeds page size limit (HTTP 413)" : ("HTTP " + resp.status));
-        err.status = resp.status;
-        throw err;
+        if (!current()) return;
+        if (timedOut) throw new Error("timeout");
+        // Expired pagination is still the same view. Keep its recovery, signal and deadline.
+        if (cursor && resp.status === 409) { cursor = null; continue; }
+        if (!resp.ok) {
+          const err = new Error(resp.status === 413 ? "Message exceeds page size limit (HTTP 413)" : ("HTTP " + resp.status));
+          err.status = resp.status;
+          throw err;
+        }
+        data = await resp.json();
+        if (!current()) return;
+        if (timedOut) throw new Error("timeout");
+        superseded = delegateEpoch !== tsDirect?._fwDelegateEpoch;
+        if (!superseded || (tray?.dataset?.threadId === String(tid) && tray.parentNode === tsDirect)) break;
+        // A live child alone cannot initialize a new thread's siblings or paging metadata.
+        // Read a fresh full snapshot under this load's deadline.
+        cursor = null;
       }
-      const data = await resp.json();
-      if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
       const thread = data.thread || data;
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
       window.chatContext?.refresh(thread);
@@ -342,13 +351,11 @@
         (window.__fwThreadClearEpoch = window.__fwThreadClearEpoch || new Map()).set(String(tid), marker);
         if (!msgs.length && known) { known.snippet = ""; known.preview = ""; }
       }
-      // Still accept the messages, but never undo card or tray changes made since this read began.
-      const superseded = delegateEpoch !== tsDirect?._fwDelegateEpoch;
       const unavailable = data.delegates_unavailable === true || data.subagents_unavailable === true;
       const delegates = Array.isArray(data.delegates) ? data.delegates
         : Array.isArray(data.subagents) ? data.subagents : null;
       // A cursor page can omit the parent snapshot. An explicit [] is authoritative.
-      const keepDelegates = prevTid === tid && (unavailable || (!!cursor && !delegates));
+      const keepDelegates = prevTid === tid && (unavailable || (!!opts?.cursor && !delegates));
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, superseded || unavailable ? [] : delegates || [], false, data.traces || thread.traces,

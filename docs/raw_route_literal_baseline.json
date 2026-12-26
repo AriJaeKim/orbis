@@ -286,7 +286,7 @@
     "/v1/coach/tick": 1,
     "/v1/colab/clear-lock": 2,
     "/v1/colab/pacing": 1,
-    "/v1/colab/settings": 2,
+    "/v1/colab/settings": 1,
     "/v1/colab/settings; is fw-daemon running?": 1,
     "/v1/colab/start": 2,
     "/v1/colab/status": 4,
