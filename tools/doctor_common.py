@@ -36,7 +36,7 @@ REDACTED = "[REDACTED]"
 _DRIVE_START = r"(?<![\w.%~-])"
 _PATH_START = r"(?<![\w.%~/\\-])"
 _POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))"
-_HOME_CHAR = r"""(?:[^\s/\\'";:,=|&<>?#()\[\]{}]|(?<=\w)'(?=\w))"""
+_HOME_CHAR = r"""(?:[^\s/\\'";:,=|&<>?#*()\[\]{}]|(?<=\w)'(?=\w))"""
 _HOME_WORD = _HOME_CHAR + "+"
 _PROFILE_ROOT = (
     rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users[/\\]+)"
@@ -55,12 +55,13 @@ _URL = (
     rf"(?:#(?:{_URL_CHAR}|[?#])*)?"
     r"|[a-zA-Z][a-zA-Z0-9+.-]+://))"
 )
-# A path component ends at the separator or its matching quote. Keep the
-# conservative word rules for ambiguous plain text such as "failed reading".
-_PLAIN_WORDS = r"[\w.'-]+ +[a-z.][\w.' -]*"
+# A lowercase continuation can be prose ("failed reading"). A following
+# capitalized name can also complete a surname such as "van Dyke".
+_PLAIN_WORDS = r"[\w.'-]+ +[a-z.][a-z0-9_.' -]*"
+_COMMAND_BREAK = r"&&|;\s|\s-"
 _QUOTED_NAME = (
     rf"(?![\w.'-]+ +{_PLAIN_WORDS}(?=[/\\]|(?P=quote)))"
-    r"(?:(?!(?P=quote)(?!\w))[^/\\\r\n])+"
+    rf"(?:(?!(?P=quote)(?!\w)|{_COMMAND_BREAK})[^/\\\r\n:<>|?*=])+(?<![\s;&])"
 )
 _FULL_NAME = (
     rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_QUOTED_NAME}(?=[/\\]|(?P=quote)(?!\w))"""
@@ -70,7 +71,8 @@ _FULL_NAME = (
 # relative arguments, path lists and command operators for the text rules.
 _BARE_PATH = (
     rf"^{_HOME_ROOT}(?!{_PLAIN_WORDS}[/\\])"
-    r"""[^/\\\r\n:"<>|?*]+(?<![\s;&])(?=[/\\][^\r\n:"<>|]+\Z)"""
+    rf"""(?:(?!{_COMMAND_BREAK}|\s&\s+[a-z.])[^/\\\r\n:"<>|?*;=])+(?<![\s;&])"""
+    r"""(?=[/\\][^\r\n:"<>|]+\Z)"""
 )
 _UNQUOTED_HOME = (
     rf"^{_PROFILE_ROOT}{_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})+(?=[/\\])"
@@ -167,13 +169,19 @@ def _home_literal(home: PurePath, path: str) -> str:
         elif not windows and not char.isalnum() and char != "/":
             # JSON doubles shell escapes and also escapes quotes and backslashes.
             raw = (r"\\{0,3}" if char in {'"', "\\"} else r"\\{0,2}") + raw
+            if char == "'":
+                # shlex.join quotes a literal apostrophe between single-quoted spans.
+                raw = r"""'\\?"'\\?"'|""" + raw
         variants = (char, char.swapcase()) if insensitive and char.isalpha() else (char,)
-        encoded = "|".join(
-            "".join(f"%{byte:02X}" for byte in variant.encode("utf-8", "surrogateescape"))
-            for variant in variants
-        )
+        encoded = []
+        for variant in variants:
+            encoded.append("".join(f"%{byte:02X}" for byte in variant.encode("utf-8", "surrogateescape")))
+            if not variant.isascii():
+                # Let JSON spell supplementary characters as surrogate pairs.
+                escaped = json.dumps(variant, ensure_ascii=True)[1:-1]
+                encoded.append(re.escape(escaped).replace(r"\\", r"\\{1,2}"))
         # Hex digits ignore case even when the literal path is case sensitive.
-        parts.append(rf"(?:{raw}|(?i:{encoded}))")
+        parts.append(rf"(?:{raw}|(?i:{'|'.join(encoded)}))")
     literal = "".join(parts)
     return f"(?i:{literal})" if insensitive else literal
 
@@ -205,11 +213,12 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     if not home.anchor and len(home.parts) == 1:
         # A single relative name like "pass" can also be a check status.
         configured += r"(?=[/\\])"
-    # Prefer the configured directory at a path boundary. Check complete
-    # components before interpreting punctuation as a command delimiter.
+    # Resolve a known home before punctuation can absorb a command or error.
+    # An ambiguous space or single ampersand can still extend a quoted name.
     return re.compile(
-        rf"{_URL}|{configured}(?=$|[/\\]|(?i:%2f|%5c))|{_FULL_NAME}|{_BARE_PATH}"
-        rf"""|{configured}(?=[\s",;:=|&<>?#)\]}}]|'(?!\w))|{_UNQUOTED_HOME}"""
+        rf"{_URL}|{configured}(?=$|[/\\:=|<>?#*]|&&|;\s|\s+-|(?i:%2f|%5c))"
+        rf"|{_FULL_NAME}|{_BARE_PATH}"
+        rf"""|{configured}(?=[\s",;&)\]}}]|'(?!\w))|{_UNQUOTED_HOME}"""
     )
 
 
