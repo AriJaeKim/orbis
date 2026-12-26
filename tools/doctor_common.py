@@ -42,7 +42,8 @@ _PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_JSON_QUOTE})"
 _APOSTROPHE = r"(?:'|\\u0027)"
 _SHELL_APOSTROPHE = rf"""{_APOSTROPHE}(?:\\?"{_APOSTROPHE}\\?"|\\{{1,2}}{_APOSTROPHE}){_APOSTROPHE}"""
 _JSON_BACKSLASH = r"(?:\\\\|\\u005[cC])"
-_POSIX_ESCAPE = rf"(?:{_JSON_BACKSLASH}|\\)(?:{_APOSTROPHE}| )"
+_SHELL_BACKSLASH = rf"(?:{_JSON_BACKSLASH}|\\)"
+_POSIX_ESCAPE = rf"{_SHELL_BACKSLASH}(?:{_APOSTROPHE}| )"
 _JSON_SEPARATOR = rf"(?:{_JSON_SLASH}|\\u005[cC])"
 _FORWARD_SLASH = rf"(?:\\?/|{_JSON_SLASH})"
 # Keep the exact spelling of a local file URL, including mixed JSON escapes.
@@ -96,7 +97,7 @@ _ERRNO_NAMES = "|".join(sorted(errno.errorcode.values()))
 # A token like "-m" can take a separate argument. Inside a quoted option,
 # PATH entry or parenthesized profile label it is part of the name.
 _FLAG = (
-    r"(?(option)(?!))(?<!\s)\s+"
+    r"(?(value)(?!))(?(key)(?!))(?(list)(?!))(?<!\s)\s+"
     r"""(?:--?\w[\w.-]*(?=$|=|\\?['"]|\\u002[27])"""
     rf"""|(?:-\w|--\w[\w.-]*)(?=\s)(?!(?:[^/\\()\r\n";:]|{_JSON_ESCAPE})*\)))"""
 )
@@ -115,11 +116,13 @@ _OPTION_SPACE = r"(?:[ \t]|\\t|\\u00(?:09|20))"
 _VALUE_START = rf"(?:(?<=[=;:])|(?<![\w.-])--?[\w.-]+{_OPTION_SPACE}+)"
 _JSON_DOUBLE = r'(?:\\"|\\u0022)'
 _JSON_INNER_DOUBLE = rf"{_JSON_BACKSLASH}{_JSON_DOUBLE}"
-# Both "--home=..." and --home "..." must close with their own quote.
+# Read the opening quote once for positional paths, "--home=..." and --home "...".
+# Only options and PATH entries suppress flag boundaries.
 _OPTION_OR_LIST = (
-    rf'''(?P<option>(?P<double>(?:(?<=")|(?<=\\u0022))[\w.-]+=|{_VALUE_START}(?:(?P<raw_double>")|{_JSON_DOUBLE}))'''
-    rf"""|(?P<single>(?:(?<=')|(?<=\\u0027))[\w.-]+=|{_VALUE_START}(?:\\?'|\\u0027))"""
-    r"""|(?<![\w.-])(?i:PATH=)(?=[^'"=\r\n]*(?:;|(?<!=[a-zA-Z]):))|(?<=[;:]))"""
+    rf"""(?P<argument>(?P<value>{_VALUE_START}(?:\\?['"]|\\u002[27]))?"""
+    r'''(?:(?P<double>(?P<raw_double>(?<=")(?<!\\"))|(?<=\\")|(?<=\\u0022))'''
+    r"""|(?P<single>(?<=')|(?<=\\u0027)))(?P<key>[\w.-]+=)?"""
+    r"""|(?P<list>(?<![\w.-])(?i:PATH=)(?=[^'"=\r\n]*(?:;|(?<!=[a-zA-Z]):))|(?<=[;:])))"""
 )
 # In plain shell text \" is an inner quote. In JSON it can end the span,
 # unless a separately encoded shell backslash escapes it.
@@ -129,15 +132,18 @@ _JSON_DOUBLE_CHAR = (
     rf"{_JSON_BACKSLASH}(?:{_JSON_SPECIAL}|(?!{_JSON_SPECIAL}))"
     rf"|(?!{_JSON_SPECIAL})[^\r\n]"
 )
+_JSON_QUOTED_SPAN = rf"{_JSON_DOUBLE}(?:{_JSON_DOUBLE_CHAR})*{_JSON_DOUBLE}"
 # A surname apostrophe or a shell quote escape does not end the span.
 _SINGLE_END = rf"(?!{_SHELL_APOSTROPHE}){_APOSTROPHE}(?!{_NAME_LETTER})"
 _SINGLE_CHAR = rf"{_SHELL_APOSTROPHE}|(?!{_SHELL_APOSTROPHE}|{_SINGLE_END})[^\r\n]"
 _PATH_QUOTED = (
     r'"(?:\\[^\r\n]|[^"\\\r\n])*"'
-    rf"|{_JSON_DOUBLE}(?:{_JSON_DOUBLE_CHAR})*{_JSON_DOUBLE}"
+    rf"|{_JSON_QUOTED_SPAN}"
     rf"|{_APOSTROPHE}(?:{_SINGLE_CHAR})*{_SINGLE_END}"
 )
-_PATH_PLAIN = rf"""(?:{_POSIX_ESCAPE}|(?!{_DOUBLE}|{_APOSTROPHE}|{_POSIX_ESCAPE})[^\s'"=])"""
+# A lone \" in an unquoted entry is literal, even at the start of the entry.
+_PATH_ESCAPE = rf'''(?:{_POSIX_ESCAPE}|{_JSON_INNER_DOUBLE}|(?!{_JSON_QUOTED_SPAN})\\")'''
+_PATH_PLAIN = rf"""(?:{_PATH_ESCAPE}|(?!{_DOUBLE}|{_APOSTROPHE}|{_PATH_ESCAPE})[^\s'"=])"""
 _PATH_SPANS = re.compile(rf"(?P<quoted>{_PATH_QUOTED})|{_PATH_PLAIN}+")
 _PATH_OPEN = re.compile(rf"{_DOUBLE}|{_APOSTROPHE}")
 # The final unquoted entry before a command is a shell argument. Keep any
@@ -152,12 +158,9 @@ _DIAGNOSTIC_START = r"(?i:(?<=cannot open )|(?<=failed to open )|(?<=error: )|(?
 
 # In quoted arguments, path lists, standalone paths and diagnostics the
 # directory boundaries determine the entire name, regardless of spelling.
-_SEGMENT_START = (
-    rf"""(?(option)|(?(file)|(?:(?<=(?P<quote>['"]))|{_AFTER_JSON_QUOTE}"""
-    rf"|(?P<bare>^|{_DIAGNOSTIC_START}))))"
-)
+_SEGMENT_START = rf"(?(argument)|(?(file)|(?P<bare>^|{_DIAGNOSTIC_START})))"
 _OPTION_END = r"""(?(double)"|(?(single)'|['"]))"""
-_CLOSING_QUOTE = rf"""(?(quote)(?P=quote)|{_OPTION_END})(?!{_NAME_LETTER})"""
+_CLOSING_QUOTE = rf"{_OPTION_END}(?!{_NAME_LETTER})"
 _ESCAPED_INNER_QUOTE = (
     rf'(?(double)(?:\\u0027|(?(raw_double)\\"|{_JSON_INNER_DOUBLE}))'
     rf'|(?(single){_JSON_DOUBLE}|(?!)))'
@@ -272,8 +275,11 @@ def _home_literal(home: PurePath, path: str) -> str:
     parts = []
     for char in path:
         raw = re.escape(char)
+        shell_escape = char in (" ", "'") and not home.drive
         if char == "/":
             raw = r"[/\\]{1,2}" if windows or not home.anchor else r"\\?/"
+        elif shell_escape:
+            raw = rf"{_SHELL_BACKSLASH}?{raw}"
         elif not windows and not char.isalnum():
             # JSON doubles shell escapes and also escapes quotes and backslashes.
             raw = (r"\\{0,3}" if char in {'"', "\\"} else r"\\{0,2}") + raw
@@ -290,7 +296,7 @@ def _home_literal(home: PurePath, path: str) -> str:
             # JSON can escape ASCII too. Let json.dumps handle surrogate pairs.
             escaped = "".join(rf"\u{ord(c):04x}" if c.isascii() else json.dumps(c)[1:-1] for c in variant)
             # JSON can double a shell backslash and encode the apostrophe too.
-            slashes = r"\\{1,3}" if char == "'" and not windows else r"\\{1,2}"
+            slashes = rf"{_SHELL_BACKSLASH}?\\" if shell_escape else r"\\{1,2}"
             encoded.append(re.escape(escaped).replace(r"\\", slashes))
         # Hex digits ignore case even when the literal path is case sensitive.
         parts.append(rf"(?:{raw}|(?i:{'|'.join(encoded)}))")
@@ -349,7 +355,7 @@ def _redact_quoted_list(quoted: str, homes: re.Pattern[str]) -> str:
     prefix = "=" + opening
     value = quoted[len(opening):]
     starts = [0]
-    starts.extend(m.start() for m in homes.finditer(value) if m.group("option") == "")
+    starts.extend(m.start() for m in homes.finditer(value) if m.group("list") == "")
     starts.append(len(value))
     return opening + "".join(
         homes.sub(_home_replacement, prefix + value[a:b])[len(prefix):]
@@ -361,7 +367,7 @@ def _home_replacement(match: re.Match[str]) -> str:
     groups = match.groupdict()
     if groups.get("scheme"):
         return match.group()
-    prefix = groups.get("option") or groups.get("assignment") or ""
+    prefix = groups.get("argument") or groups.get("assignment") or ""
     if groups.get("entries"):
         for span in _PATH_SPANS.finditer(groups["entries"]):
             if span["quoted"]:

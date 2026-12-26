@@ -514,6 +514,48 @@ class DoctorPathTests(unittest.TestCase):
                         self.assertEqual(doctor.redact_obj(value), expected)
                         self.assertEqual(doctor.redact_obj(value, homes=known), expected)
 
+    def test_json_backslash_in_shell_escaped_configured_homes(self) -> None:
+        for name in ("Maria Smith", "O'Neil", "Maria O'Neil"):
+            home = PurePosixPath("/srv/profiles") / name
+            escaped = str(home).replace(" ", r"\ ").replace("'", r"\'")
+            text = f"PATH={escaped}/bin python --version"
+            expected = "PATH=~/bin python --version"
+            for slash in (r"\\", r"\u005c", r"\u005C"):
+                for apostrophe in ("'", r"\u0027"):
+                    encoded = json.dumps(text).replace(r"\\", slash).replace("'", apostrophe)
+                    with self.subTest(encoded=encoded):
+                        self.assertEqual(doctor.redact_obj(encoded, homes=doctor.home_pattern(home)),
+                                         json.dumps(expected))
+
+    def test_escaped_double_quotes_in_whole_arguments_and_positional_paths(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for prefix in ('python "--home=', 'python "', 'python --config "'):
+                tail = '/hook.py" --verbose'
+                text = prefix + str(root / "Maria") + r' \"MJ\" Lyon' + tail
+                expected = prefix + "~" + tail
+                for value, masked in ((text, expected), (json.dumps(text), json.dumps(expected)),
+                                      (json.dumps(text).replace(r'\"', r"\u0022"),
+                                       json.dumps(expected).replace(r'\"', r"\u0022"))):
+                    with self.subTest(value=value):
+                        self.assertEqual(doctor.redact_obj(value), masked)
+                        self.assertEqual(doctor.redact_obj(value, homes=shorter), masked)
+
+    def test_escaped_double_quotes_in_unquoted_path_entries(self) -> None:
+        for root, sep in ((PurePosixPath("/Users"), ":"), (PureWindowsPath("C:/Users"), ";")):
+            home = root / "Maria"
+            known = doctor.home_pattern(home)
+            for before in (r'/opt/24\"/bin', r'/opt/\"My\ Tools\"/bin', r'\"tools/bin', '/opt/"My Tools"/bin'):
+                args = " python -m pip install https://example.org/pkg.whl"
+                text = f"PATH={before}{sep}{home}{args}"
+                expected = f"PATH={before}{sep}~{args}"
+                for value, masked in ((text, expected), (json.dumps(text), json.dumps(expected)),
+                                      (json.dumps(text).replace(r'\"', r"\u0022"),
+                                       json.dumps(expected).replace(r'\"', r"\u0022"))):
+                    with self.subTest(value=value):
+                        self.assertEqual(doctor.redact_obj(value), masked)
+                        self.assertEqual(doctor.redact_obj(value, homes=known), masked)
+
     def test_mixed_json_separators_in_windows_file_urls(self) -> None:
         for home, prefix, path in (
             (r"D:\Profiles\Alice Smith", r"file:\/\u002F\u002f", r"D:\/Profiles\u002fAlice%20Smith"),
