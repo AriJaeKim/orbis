@@ -1,6 +1,6 @@
 use super::*;
 use crate::slot_refill_publisher::live::burn;
-use crate::runner::{PermissionMode, ServiceError, SessionService, StartDelegateRequest};
+use crate::runner::{PermissionMode, PermissionModeExt, ServiceError, SessionService, StartDelegateRequest};
 use crate::threads::{NewThread, ThreadPatch};
 
 /// Lets a headless worker edit its checkout. It cannot answer approval requests.
