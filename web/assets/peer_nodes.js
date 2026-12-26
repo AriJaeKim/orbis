@@ -59,7 +59,12 @@
   const routes = () => import("./generated/v1-routes.js");
   const intervalMs = 10000;
   let busy = false;
-  let generation = 0;
+  // Each refresh owns its controller until completion or invalidation.
+  let peerRequest = null;
+  function cancelRefresh() {
+    peerRequest?.abort();
+    peerRequest = null;
+  }
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -121,7 +126,7 @@
         const prompt = task.value.trim();
         if (!prompt) { task.focus(); return; }
         busy = true;
-        generation++;
+        cancelRefresh();
         const parent_thread_id = window.__fwActiveChatThreadId || "main-console";
         status.textContent = "Sending read-only task…";
         try {
@@ -142,14 +147,17 @@
     }
   }
 
-  async function transfer(scope, body) {
+  async function transfer(scope, body, submittedInput) {
     if (busy) return;
+    const submitted = submittedInput?.value;
     busy = true;
-    generation++;
+    cancelRefresh();
     status.textContent = "Updating T3 transfer...";
     try {
       const { V1_ROUTES } = await routes();
       const {result} = await request(V1_ROUTES.postPeers + "?scope=t3_" + scope, body);
+      if (submittedInput && submittedInput.value === submitted) submittedInput.value = "";
+      else submittedInput = null;
       if (scope === "forget") {
         status.textContent = result?.peer_notified === false ?
           "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
@@ -157,10 +165,11 @@
         status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
       }
     } catch {
+      submittedInput = null;
       status.textContent = "Transfer unconfirmed. Check the peer link, T3 and local project before retrying.";
     } finally {
       busy = false;
-      await refresh(true);
+      await refresh(true, submittedInput);
     }
   }
 
@@ -212,7 +221,7 @@
           if (released && !pending_project) row.append(project);
           const resume = button("Resume in T3 here", () => {
             const project_id = project.value?.trim();
-            return transfer("resume", project_id ? {...body, project_id} : body);
+            return transfer("resume", project_id ? {...body, project_id} : body, project);
           });
           resume.disabled = !released || !source || source.status === "login_required";
           if (pending_project) row.append(element("span", "Launch unconfirmed. Retry uses the same request.", "lane-sub"));
@@ -329,8 +338,8 @@
     }
     threads(t3, peers);
   }
-  async function request(url, body, method = "POST") {
-    const options = {credentials: "same-origin", cache: "no-store", redirect: "error"};
+  async function request(url, body, method = "POST", signal) {
+    const options = {credentials: "same-origin", cache: "no-store", redirect: "error", signal};
     if (body) Object.assign(options, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const response = await fetch(url, options);
     if (!response.ok) throw new Error("HTTP " + response.status);
@@ -339,7 +348,7 @@
   async function change(body) {
     if (busy) return;
     busy = true;
-    generation++;
+    cancelRefresh();
     viewing++;
     if (output) { output.hidden = true; output.textContent = ""; }
     const configChange = body.action === "set_role" || body.action === "sync_config";
@@ -370,16 +379,31 @@
     password.value = "";
     return change(body);
   };
-  async function refresh(force = false) {
-    if (busy || !section.open || document.hidden || (!force && (list.contains?.(document.activeElement) || configArea?.contains?.(document.activeElement)))
-        || (!force && Array.from(list.querySelectorAll?.("textarea, input[type=text]") || []).some(t => t.value))) return;
-    const current = ++generation;
+  function canRefresh(force, ignore) {
+    if (busy || !section.open || document.hidden) return false;
+    const focused = document.activeElement;
+    if (configArea?.contains?.(focused)) return false;
+    if (focused !== ignore && list.contains?.(focused) && !(force && focused.matches?.("button, input[type=checkbox]"))) return false;
+    return !Array.from(list.querySelectorAll?.("textarea, input[type=text]") || []).some(t => t.value);
+  }
+  async function refresh(force = false, submittedInput) {
+    if (peerRequest || !canRefresh(force, submittedInput)) return;
+    const controller = new AbortController();
+    peerRequest = controller;
+    const current = () => peerRequest === controller && canRefresh(force, submittedInput);
+    const timer = window.setTimeout(() => {
+      if (peerRequest === controller) cancelRefresh();
+    }, intervalMs);
     try {
-      const { V1_ROUTES } = await import("./generated/v1-routes.js");
-      const result = await request(V1_ROUTES.getPeers);
-      if (current === generation) render(result.peers, result.t3, result.config_sync);
+      const { V1_ROUTES } = await routes();
+      if (!current()) return;
+      const result = await request(V1_ROUTES.getPeers, null, "GET", controller.signal);
+      if (current()) render(result.peers, result.t3, result.config_sync);
     } catch {
-      if (current === generation) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
+      if (current()) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
+    } finally {
+      window.clearTimeout(timer);
+      if (peerRequest === controller) peerRequest = null;
     }
   }
   share.onsubmit = async event => {
@@ -431,41 +455,22 @@
   const stopVisibleInterval = typeof window.fwStopInterval === "function"
     ? window.fwStopInterval
     : (typeof fwStopInterval === "function" ? fwStopInterval : null); // eslint-disable-line no-undef
-  let polling = false;
-  let pollHandle = null;
-  let pollUsesVisible = false;
+  let stopInterval = null;
   function stopPolling() {
-    if (!polling) return;
-    polling = false;
-    const handle = pollHandle;
-    pollHandle = null;
-    if (pollUsesVisible && stopVisibleInterval) {
-      stopVisibleInterval(handle);
-    } else if (handle != null && typeof window.clearInterval === "function") {
-      window.clearInterval(handle);
-    }
-    pollUsesVisible = false;
+    cancelRefresh();
+    stopInterval?.();
+    stopInterval = null;
   }
   function syncPolling() {
-    if (!section.open || document.hidden) {
-      stopPolling();
-      return;
-    }
-    if (polling) return;
-    polling = true;
-    const tick = () => {
-      if (!section.open || document.hidden) {
-        stopPolling();
-        return;
-      }
-      return refresh();
-    };
-    if (startVisibleInterval) {
-      pollUsesVisible = true;
-      pollHandle = startVisibleInterval(tick, intervalMs);
+    if (!section.open || document.hidden) return stopPolling();
+    if (stopInterval) return;
+    const tick = () => !section.open || document.hidden ? stopPolling() : refresh();
+    if (startVisibleInterval && stopVisibleInterval) {
+      const handle = startVisibleInterval(tick, intervalMs);
+      stopInterval = () => stopVisibleInterval(handle);
     } else {
-      pollUsesVisible = false;
-      pollHandle = window.setInterval(tick, intervalMs);
+      const handle = window.setInterval(tick, intervalMs);
+      stopInterval = () => window.clearInterval?.(handle);
     }
   }
   section.ontoggle = async () => {

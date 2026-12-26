@@ -28,6 +28,7 @@ function mount(hasBackdrop = true) {
     "[data-share]":share, "[data-linked]":list, "[data-config-sync]":configArea};
   const section = {querySelector: key => selectors[key], open:true};
   const document = {
+    addEventListener(type, fn) { this[type] = fn; },
     getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
     createElement: tag => tag === "details" ? section : {...make(),querySelector:key=>({button,output})[key]}
   };
@@ -36,9 +37,20 @@ function mount(hasBackdrop = true) {
     addEventListener(){}, clearTimeout(){},
     setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; }
   };
-  let peers = [], t3, config_sync, ok = true;
+  let peers = [], t3, config_sync, ok = true, nextPeer;
+  function deferPeer() {
+    const started = Promise.withResolvers(), response = Promise.withResolvers();
+    nextPeer = { started, response };
+    return { started: started.promise, resolve: response.resolve, reject: response.reject };
+  }
   const fetch = async (url, opts) => {
     calls.push({url,opts});
+    if (url === "/v1/peers" && (opts.method ?? "GET") === "GET" && nextPeer) {
+      const {started, response} = nextPeer;
+      nextPeer = null;
+      started.resolve(opts);
+      return response.promise; // Deliberately allow late completion after abort.
+    }
     return {ok, json:async () => ({
       pairing_code:"a".repeat(32), expires_in_s:300,
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
@@ -47,11 +59,11 @@ function mount(hasBackdrop = true) {
       peers, t3, config_sync, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
-  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, MutationObserver}, {
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, AbortController, MutationObserver}, {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   assert.equal(panel.children[0],section);
-  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea,
+  return {document, deferPeer, button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea,
     fail: () => {ok = false;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
 }
 test("settings without a backdrop skip the close observer", () => {
@@ -218,6 +230,76 @@ test("receiver explicitly selects active projects and can revoke all", async () 
   assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {fleet_sharing:{shared_project_ids:[]}});
 });
 
+const emptyPeers = {ok: true, json: async () => ({peers: []})};
+
+for (const outcome of ["success", "failure"]) {
+  test("in-flight peer " + outcome + " preserves a newly focused or dirty handoff", async () => {
+    const { document, window, list, set, deferPeer } = mount();
+    set([{ node_id: "office", status: "online", models: { codex: ["model-a"] },
+      capacity: { capabilities: ["provider:codex"] }, projects: [{ id: "one", name: "Library" }] }]);
+    await window.poll();
+    const row = list.children[0];
+    const task = row.children.find(el => el.placeholder);
+    list.contains = node => node === task;
+    list.querySelectorAll = () => [task];
+    for (const mode of ["focused", "dirty", "both"]) {
+      const request = deferPeer();
+      const poll = window.poll();
+      await request.started;
+      document.activeElement = mode === "dirty" ? null : task;
+      task.value = mode === "focused" ? "" : "Unsent draft";
+      if (outcome === "success") request.resolve(emptyPeers);
+      else request.reject(new Error("Offline"));
+      await poll;
+      assert.equal(list.children[0], row, mode);
+      assert.equal(task.value, mode === "focused" ? "" : "Unsent draft");
+      document.activeElement = null;
+      task.value = "";
+    }
+  });
+}
+
+test("a stalled peer GET cannot overlap ticks or outlive collapse, hide or its deadline", async () => {
+  const { window, document, calls, section, list, deferPeer } = mount();
+  const first = deferPeer();
+  const pending = window.poll();
+  const options = await first.started;
+  await window.poll();
+  assert.equal(calls.length, 1);
+  assert.equal(options.signal.aborted, false);
+  section.open = false;
+  await section.ontoggle();
+  assert.equal(options.signal.aborted, true);
+  const second = deferPeer();
+  section.open = true;
+  await section.ontoggle();
+  const next = await second.started;
+  first.resolve(emptyPeers);
+  await pending;
+  assert.equal(list.children.length, 0, "collapsed generation cannot render after reopening");
+  await window.poll();
+  assert.equal(calls.filter(c => c.url === "/v1/peers").length, 2);
+  document.hidden = true;
+  document.visibilitychange();
+  assert.equal(next.signal.aborted, true);
+  document.hidden = false;
+  document.visibilitychange();
+  second.reject(new Error("Late failure"));
+  await new Promise(setImmediate);
+  assert.equal(list.children.length, 0);
+  const third = deferPeer();
+  const timed = window.poll();
+  const last = await third.started;
+  assert.ok(window.ttl > 0 && window.ttl <= 10000);
+  window.expire();
+  assert.equal(last.signal.aborted, true);
+  third.resolve(emptyPeers);
+  await timed;
+  assert.equal(list.children.length, 0);
+  await window.poll();
+  assert.equal(list.children[0].textContent, "No computers linked.");
+});
+
 test("polling stops when Peer Nodes is collapsed or the tab is hidden", async () => {
   const calls = [];
   const docListeners = {};
@@ -247,6 +329,7 @@ test("polling stops when Peer Nodes is collapsed or the tab is hidden", async ()
   const window = {
     addEventListener() {},
     clearTimeout() {},
+    setTimeout() {},
     fwVisibleInterval(fn) { started++; activeTick = fn; return {fn}; },
     fwStopInterval() { stopped++; activeTick = null; },
   };
@@ -255,7 +338,7 @@ test("polling stops when Peer Nodes is collapsed or the tab is hidden", async ()
     return {ok: true, json: async () => ({peers: [], projects: [], toggles: {fleet_sharing: {shared_project_ids: []}}, policy: {local_capabilities: []}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
-  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch}, {
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, AbortController}, {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
   });
   assert.equal(started, 0, "collapsed section must not start polling on mount");
@@ -316,6 +399,59 @@ test("offline T3 mirror requires explicit release, local opt-in and epoch-pinned
   row().at(-2).value = "project-override";
   await row().at(-1).onclick();
   assert.equal(JSON.parse(lastPost().opts.body).project_id, "project-override");
+});
+
+test("resuming with a project ID clears only the submitted value and refreshes the transfer", async () => {
+  const { window, document, list, calls, set } = mount();
+  const checkpoint = { ...mirror, tombstone_target_node: standby };
+  set([{ node_id: primary, status: "offline" }], { local_node: standby, checkpoints: [{ standby, checkpoint }] });
+  await window.poll();
+  const row = list.children.at(-1).children[1];
+  const project = row.children.at(-2), resume = row.children.at(-1);
+  assert.equal(resume.textContent, "Resume in T3 here");
+  list.querySelectorAll = () => [project];
+  list.contains = node => node === project;
+  document.activeElement = project;
+  project.value = " project-override ";
+  checkpoint.resumed_thread_id = "new-thread";
+  await resume.onclick();
+  assert.equal(project.value, "");
+  assert.equal(calls.at(-1).url, "/v1/peers");
+  assert.ok(flat(list).includes("Transferred to " + standby + " · new-thread"));
+  document.activeElement = null;
+  await window.poll();
+  assert.equal(calls.filter(c => c.url === "/v1/peers").length, 3);
+});
+
+test("resume preserves new edits, unrelated handoffs and unconfirmed project IDs", async () => {
+  for (const mode of ["edit", "handoff", "failure", "after"]) {
+    const { window, list, set, fail, deferPeer } = mount();
+    const checkpoint = { ...mirror, tombstone_target_node: standby };
+    set([{ node_id: primary, status: "online", models: { codex: ["one"] },
+      capacity: { capabilities: ["provider:codex"] }, projects: [{ id: "one", name: "Library" }] }],
+      { local_node: standby, checkpoints: [{ standby, checkpoint }] });
+    await window.poll();
+    const row = list.children.at(-1).children[1];
+    const project = row.children.at(-2), resume = row.children.at(-1);
+    const task = list.children[0].children.find(el => el.placeholder);
+    list.querySelectorAll = () => [project, task];
+    project.value = "submitted";
+    if (mode === "failure") fail();
+    const refresh = mode === "after" && deferPeer();
+    const sent = resume.onclick();
+    if (refresh) {
+      await refresh.started;
+      assert.equal(project.value, "");
+      project.value = "new draft";
+      refresh.resolve(emptyPeers);
+    }
+    if (mode === "edit") project.value = "new draft";
+    if (mode === "handoff") task.value = "Unsent handoff";
+    await sent;
+    assert.equal(list.children.at(-1).children[1], row, mode);
+    assert.equal(project.value, { edit: "new draft", after: "new draft", handoff: "", failure: "submitted" }[mode]);
+    if (mode === "handoff") assert.equal(task.value, "Unsent handoff");
+  }
 });
 
 test("T3 source drain and tombstone use only the selected linked computer", async () => {

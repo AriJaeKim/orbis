@@ -31,10 +31,13 @@ function harness(initial = {}) {
   const stream = element();
   const window = {
     ...initial, __fwActiveChatThreadId: "a", __fwOrchRunningThreadId: "a",
-    EventSource: class {
+    EventSource: class extends EventTarget {
+      static CONNECTING = 0;
       static OPEN = 1;
-      constructor() { window.source = this; this.readyState = 1; }
-      addEventListener(name, fn) { this[name] = fn; }
+      static CLOSED = 2;
+      constructor() { super(); window.source = this; this.readyState = 1; }
+      addEventListener(name, fn) { super.addEventListener(name, fn); this[name] = fn; }
+      set onerror(fn) { super.addEventListener("error", fn); }
       close() { this.readyState = 2; }
     },
     fwOrbitEmitRealTrace() {},
@@ -89,6 +92,73 @@ test("native navigation keeps the original bubble, timer and detached live subsc
   ctx.syncOrchWorkingBubble(false);
   await ctx.loadThread("a");
   assert.ok(!stream.children.includes(bubble));
+});
+
+test("an initial EventSource transport error closes the stream and falls back to trace polling", async () => {
+  const { ctx, window, store } = harness();
+  await new Promise(setImmediate);
+  const turn = window.__fwWorkingTurn;
+  const status = turn.wrap.querySelector(".fw-work-meta").children.at(-1);
+  window.source.readyState = window.EventSource.CONNECTING;
+  window.source.dispatchEvent(new Event("error"));
+  assert.equal(window.source.readyState, window.EventSource.CLOSED);
+  assert.equal(turn.traceSource, null);
+  assert.equal(status.textContent, "Trace: Polling fallback");
+  assert.equal(store.getSnapshot().events.length, 0);
+  ctx.fetch = async url => url === "/v1/prompt/trace?id=p&after=0"
+    ? { ok: true, json: async () => ({ prompt_id: "p", found: true, next_index: 1,
+        events: [{ kind: "status", title: "From polling" }] }) }
+    : { ok: false };
+  ctx.document.hidden = false;
+  window.tick();
+  await new Promise(setImmediate);
+  assert.equal(store.getSnapshot().events[0].title, "From polling");
+});
+
+test("invalid trace data cannot suppress fallback on the first connection error", () => {
+  const { window } = harness();
+  const status = window.__fwWorkingTurn.wrap.querySelector(".fw-work-meta").children.at(-1);
+  for (const data of ["{", "null", "42", '{"events":[42]}', '[{"kind":"status"},null]', '{"events":[[]]}', '{"events":false}']) {
+    window.source.dispatchEvent(new MessageEvent("trace", { data }));
+    assert.notEqual(status.textContent, "Trace: Live SSE");
+  }
+  window.source.readyState = window.EventSource.CONNECTING;
+  window.source.dispatchEvent(new Event("error"));
+  assert.equal(status.textContent, "Trace: Polling fallback");
+});
+
+test("empty trace batches allow initial fallback unless they signal completion", () => {
+  for (const [type, data, done] of [
+    ["trace", "[]", false], ["prompt_trace", '{"events":[]}', false],
+    ["done", "[]", true], ["prompt_trace", '{"events":[],"done":true}', true]
+  ]) {
+    const { window } = harness();
+    const turn = window.__fwWorkingTurn;
+    window.source.dispatchEvent(new MessageEvent(type, { data }));
+    if (!done) {
+      window.source.readyState = window.EventSource.CONNECTING;
+      window.source.dispatchEvent(new Event("error"));
+      assert.equal(turn.wrap.querySelector(".fw-work-meta").children.at(-1).textContent, "Trace: Polling fallback");
+    }
+    assert.equal(window.source.readyState, window.EventSource.CLOSED);
+    assert.equal(turn.traceSource, null);
+  }
+});
+
+test("valid trace batches still deliver their events", () => {
+  const { window, store } = harness();
+  const events = [{ kind: "status", title: "Running" }, { kind: "tool_call", title: "Check" }];
+  window.source.dispatchEvent(new MessageEvent("prompt_trace", { data: JSON.stringify({ events }) }));
+  assert.deepEqual(Array.from(store.getSnapshot().events, row => row.title), ["Running", "Check"]);
+});
+
+test("a named SSE error with trace data remains an application event", () => {
+  const { window, store } = harness();
+  const turn = window.__fwWorkingTurn;
+  window.source.dispatchEvent(new MessageEvent("error", { data: JSON.stringify({ title: "Task failed" }) }));
+  assert.equal(store.getSnapshot().events[0].kind, "error");
+  assert.equal(turn.traceSource, window.source);
+  assert.equal(turn.wrap.querySelector(".fw-work-meta").children.at(-1).textContent, "Trace: Live SSE");
 });
 
 test("SSE and snapshot replay share one cursor and keep the original start", async () => {
