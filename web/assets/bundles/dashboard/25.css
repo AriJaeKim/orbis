@@ -488,7 +488,7 @@
   gap: 20px;
   overflow-y: auto;
 }
-#orchPage.is-docked-main .orch-entry[data-kind="user"] {
+#orchPage.is-docked-main .orch-entry[data-kind|="user"] {
   align-self: flex-end;
   max-width: min(82%, 620px);
   background: color-mix(in srgb, var(--bg-raised, #282a2c) 92%, #ffffff 8%);
@@ -496,10 +496,10 @@
   border-radius: 22px 22px 6px 22px;
   padding: 12px 18px;
 }
-#orchPage.is-docked-main .orch-entry[data-kind="user"] > strong {
+#orchPage.is-docked-main .orch-entry[data-kind|="user"] > strong {
   display: none;
 }
-#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) {
+#orchPage.is-docked-main .orch-entry:not([data-kind|="user"]) {
   align-self: flex-start;
   max-width: min(86%, 680px);
   background: color-mix(in srgb, var(--bg-card, #1d1f24) 90%, #ffffff 4%);
@@ -507,8 +507,8 @@
   border-radius: 22px 22px 22px 6px;
   padding: 12px 16px;
 }
-#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong,
-#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > .orch-entry-head > strong {
+#orchPage.is-docked-main .orch-entry:not([data-kind|="user"]) > strong,
+#orchPage.is-docked-main .orch-entry:not([data-kind|="user"]) > .orch-entry-head > strong {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -517,8 +517,8 @@
   color: var(--ink-2);
   margin-bottom: 6px;
 }
-#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong::before,
-#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > .orch-entry-head > strong::before {
+#orchPage.is-docked-main .orch-entry:not([data-kind|="user"]) > strong::before,
+#orchPage.is-docked-main .orch-entry:not([data-kind|="user"]) > .orch-entry-head > strong::before {
   content: "";
   display: inline-block;
   width: 18px;

@@ -340,7 +340,7 @@
     overflow-wrap: anywhere;
   }
 
-  .orch-entry[data-kind="user"] {
+  .orch-entry[data-kind|="user"] {
     align-self: flex-end;
     background: var(--accent-soft);
     border-color: var(--accent-line);

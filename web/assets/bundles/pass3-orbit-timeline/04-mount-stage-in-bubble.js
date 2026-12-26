@@ -414,8 +414,9 @@
     const id = "offline_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
     const createdAt = Date.now();
     const pendingTime = new Date(createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    // Only acknowledged user turns belong in outgoing conversation history.
     const entry = typeof window.__fwOrchAddEntry === "function"
-      ? window.__fwOrchAddEntry("user", "You", clean, { pendingConnection: true, pendingTime: pendingTime })
+      ? window.__fwOrchAddEntry("user-pending", "You", clean, { pendingConnection: true, pendingTime: pendingTime })
       : null;
     const item = { id, text: clean, createdAt, entry, thread, route };
     offlineQueue.push(item);
@@ -430,6 +431,7 @@
 
   function markEntryFlushed(entry) {
     if (!entry || !entry.row) return;
+    entry.row.dataset.kind = "user";
     const footer = entry.row.querySelector(".fw-pending-conn-status");
     if (!footer) return;
     footer.classList.add("is-sent");
