@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import socket
 import sys
@@ -556,6 +556,21 @@ class RustLiveDoctorTests(unittest.TestCase):
                                 self.assertEqual(probe["status"], "pass")
                                 excerpt = json.loads(probe["body_excerpt"])
                                 self.assertEqual(excerpt["command"], prefix + "~" + suffix)
+
+    def test_readiness_preserves_escaped_windows_file_url_prefixes(self) -> None:
+        with _ReadyServer() as server:
+            for home, url, masked in (
+                (r"D:\Profiles\Alice Smith", "file:///D:/Profiles/Alice%20Smith/hook.py", "file:///~/hook.py"),
+                (r"\\server\staff\Alice Smith", "file://server/staff/Alice%20Smith/hook.py", "file://~/hook.py"),
+            ):
+                homes = doctor.home_pattern(PureWindowsPath(home))
+                payload = json.dumps({"schema_version": 1, "ready": True, "url": url})
+                for slash in ("/", r"\/", r"\u002f", r"\u002F"):
+                    server.body = payload.replace("/", slash).encode()
+                    with self.subTest(url=url, slash=slash):
+                        probe = doctor.check_daemon_probe(server.url, homes=homes)
+                        self.assertEqual(probe["status"], "pass")
+                        self.assertEqual(probe["body_excerpt"], payload.replace(url, masked).replace("/", slash))
 
     def test_readiness_http_401_and_503_stay_http_status_failures(self) -> None:
         for code, body in (

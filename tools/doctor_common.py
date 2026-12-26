@@ -35,19 +35,19 @@ REDACTED = "[REDACTED]"
 # A drive can follow a file URL or an extended Windows path prefix. A slash
 # inside a URL, or a drive-like suffix of a longer word, isn't a path start.
 _AFTER_JSON_QUOTE = r"(?<=\\u002[27])"
-_DRIVE_START = rf"(?:(?<![\w.%~-])|{_AFTER_JSON_QUOTE})"
+_JSON_SLASH = r"\\u002[fF]"
+_DRIVE_START = rf"(?:(?<![\w.%~-])|{_AFTER_JSON_QUOTE}|(?<={_JSON_SLASH}))"
 _PATH_START = rf"(?:(?<![\w.%~/\\-])|{_AFTER_JSON_QUOTE})"
 # A shell apostrophe closes and reopens a quote, even inside an option.
 _APOSTROPHE = r"(?:'|\\u0027)"
 _SHELL_APOSTROPHE = rf"""{_APOSTROPHE}(?:\\?"{_APOSTROPHE}\\?"|\\{{1,2}}{_APOSTROPHE}){_APOSTROPHE}"""
 _POSIX_ESCAPE = rf"\\{{1,2}}(?:{_APOSTROPHE}| )"
-_JSON_SLASH = r"\\u002[fF]"
 _JSON_SEPARATOR = rf"(?:{_JSON_SLASH}|\\u005[cC])"
 _FORWARD_SLASH = rf"(?:\\?/|{_JSON_SLASH})"
 # Keep the exact spelling of a local file URL, including mixed JSON escapes.
 _FILE_AUTHORITY = (
-    rf"(?P<file>{_PATH_START}(?i:file:){_FORWARD_SLASH}{{2}}(?P<localhost>(?i:localhost))?)"
-    rf"(?=(?P<separator>{_FORWARD_SLASH}))"
+    rf"(?P<file>{_PATH_START}(?i:file:){_FORWARD_SLASH}{{2}}"
+    rf"(?:(?i:localhost)(?=(?P<separator>{_FORWARD_SLASH})))?)"
 )
 _POSIX_START = rf"(?(file)|{_PATH_START})"
 # A closing quote and an encoded path separator belong to the surrounding text.
@@ -92,11 +92,12 @@ def _home_component(body: str) -> str:
 # Stop before a diagnostic without treating profile labels like "(Work)"
 # as errors. A JSON excerpt can escape the closing quote.
 _ERRNO_NAMES = "|".join(sorted(errno.errorcode.values()))
-# A token like "-m" can take a separate argument. Inside a profile label
-# such as "(Team -A Lyon)" it remains part of the directory name.
+# A token like "-m" can take a separate argument. Inside a quoted option,
+# PATH entry or parenthesized profile label it is part of the name.
 _FLAG = (
-    r"""(?<!\s)\s+--?\w[\w.-]*(?=$|=|\\?['"]|\\u002[27])"""
-    rf"""|(?<!\s)\s+(?:-\w|--\w[\w.-]*)(?=\s)(?!(?:[^/\\()\r\n";:]|{_JSON_ESCAPE})*\))"""
+    r"(?(option)(?!))(?<!\s)\s+"
+    r"""(?:--?\w[\w.-]*(?=$|=|\\?['"]|\\u002[27])"""
+    rf"""|(?:-\w|--\w[\w.-]*)(?=\s)(?!(?:[^/\\()\r\n";:]|{_JSON_ESCAPE})*\)))"""
 )
 _ERROR_SUFFIX = (
     rf"(?<!\s) +(?:missing|not found|permission denied|unavailable|\((?:{_ERRNO_NAMES}|(?:WinError|Errno) \d+)\))"
@@ -107,13 +108,19 @@ _TEXT_SUFFIX = (
     r"""(?=\s|$|\\?["']|\\u002[27]|[.,:;!?])|(?:reading +)?(?:\.[\w.-]*|scripts?)[/\\])"""
 )
 _COMMAND_BREAK = rf"&&|{_FLAG}|&(?=[a-zA-Z]:[/\\])"
-_QUOTED_OPTION = rf"""(?:(?<=['"])|{_AFTER_JSON_QUOTE})(?P<option>[\w.-]+=)"""
+# Capture the context before trying either the configured or standard home.
+# In an unquoted PATH assignment, require a list delimiter beyond any drive.
+_OPTION_OR_LIST = (
+    rf"""(?P<option>(?:(?<=['"])|{_AFTER_JSON_QUOTE})[\w.-]+="""
+    r"""|(?:(?<=[=;:])|(?<=--home ))(?:\\?['"]|\\u002[27])"""
+    r"""|(?<![\w.-])(?i:PATH=)(?=[^'"=\r\n]*(?:;|(?<!=[a-zA-Z]):))|(?<=[;:]))"""
+)
 _DIAGNOSTIC_START = r"(?i:(?<=cannot open )|(?<=failed to open )|(?<=error: )|(?<=missing: ))"
 
 # In quoted arguments, path lists, standalone paths and diagnostics the
 # directory boundaries determine the entire name, regardless of spelling.
 _SEGMENT_START = (
-    rf"""(?(option)|(?(file)|(?:(?<=(?P<quote>['"]))|{_AFTER_JSON_QUOTE}|(?<=[;:])"""
+    rf"""(?(option)|(?(file)|(?:(?<=(?P<quote>['"]))|{_AFTER_JSON_QUOTE}"""
     rf"|(?P<bare>^|{_DIAGNOSTIC_START}))))"
 )
 _CLOSING_QUOTE = rf"""(?(quote)(?P=quote)|['"])(?!{_NAME_LETTER})"""
@@ -134,7 +141,7 @@ def _compile_homes(priority: str = "", fallback: str = "") -> re.Pattern[str]:
     # Exact configured homes win. At ambiguous boundaries try the complete
     # standard directory before falling back to a shorter configured prefix.
     choices = "|".join(filter(None, (priority, _FULL_HOME, fallback, _UNQUOTED_HOME)))
-    return re.compile(rf"(?:{_QUOTED_OPTION})?(?:{_FILE_AUTHORITY})?(?:{_URL}|{choices})")
+    return re.compile(rf"(?:{_OPTION_OR_LIST})?(?:{_FILE_AUTHORITY})?(?:{_URL}|{choices})")
 
 
 _STANDARD_HOME = _compile_homes()
@@ -263,7 +270,7 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
         path = path[unc.end():]
         start = (
             r"(?i:[/\\]{2,4}(?:\?[/\\]{1,2}unc[/\\]{1,2})?"
-            r"|(?<=file://)(?:%3f/unc/)?)"
+            rf"|(?(file)(?:%3f{_FORWARD_SLASH}unc{_FORWARD_SLASH})?|(?!)))"
         )
     elif not home.anchor:
         start = _PATH_START + r"(?:\.[/\\]{1,2})?"
@@ -296,9 +303,7 @@ def _home_replacement(match: re.Match[str]) -> str:
     if groups.get("scheme"):
         return match.group()
     prefix = (groups.get("option") or "") + (groups.get("file") or "")
-    if groups.get("localhost"):
-        prefix += groups["separator"]
-    return prefix + "~"
+    return prefix + (groups.get("separator") or "") + "~"
 
 
 def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> Any:

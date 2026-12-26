@@ -336,6 +336,35 @@ class DoctorPathTests(unittest.TestCase):
                 with self.subTest(flag=flag):
                     self.assertEqual(doctor.redact_obj(command, homes=shorter), f'python "~{flag}"')
 
+    def test_flag_like_names_in_quoted_options_and_path_entries(self) -> None:
+        for root in (PurePosixPath("/Users"), PurePosixPath("/home"), PureWindowsPath("C:/Users")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for name in ("Maria -Lyon", "Maria -A Lyon"):
+                for start, end in (('python "--home=', '" --verbose'), ('python --home="', '"'),
+                                   ("python --home '", "' -m script"), ('PATH="', ':/tools"'),
+                                   ('PATH="bin;', '"'), ('PATH="/opt:', '"'), ("PATH=", ";tools")):
+                    command = f"{start}{root / name}{end}"
+                    expected = f"{start}~{end}"
+                    for text, masked in ((command, expected), (json.dumps(command), json.dumps(expected))):
+                        with self.subTest(text=text):
+                            self.assertEqual(doctor.redact_obj(text), masked)
+                            self.assertEqual(doctor.redact_obj(text, homes=shorter), masked)
+            assignment = f"PATH={root / 'Maria'} python --verbose"
+            self.assertEqual(doctor.redact_obj(assignment, homes=shorter), "PATH=~ python --verbose")
+
+    def test_mixed_json_separators_in_windows_file_urls(self) -> None:
+        for home, prefix, path in (
+            (r"D:\Profiles\Alice Smith", r"file:\/\u002F\u002f", r"D:\/Profiles\u002fAlice%20Smith"),
+            (r"\\server\staff\Alice Smith", r"file:\u002f\/", r"server/staff\u002FAlice%20Smith"),
+            (r"\\server\staff\Alice Smith", r"file:\u002F/", r"%3F\/UNC\u002fserver\/staff/Alice%20Smith"),
+        ):
+            homes = doctor.home_pattern(PureWindowsPath(home))
+            text = prefix + path + r"\/hook.py"
+            with self.subTest(text=text):
+                self.assertEqual(doctor.redact_obj(text, homes=homes), prefix + r"~\/hook.py")
+                url = text.replace("file:", "https:")
+                self.assertEqual(doctor.redact_obj(url, homes=homes), url)
+
     def test_json_forward_slashes_in_standard_and_configured_homes(self) -> None:
         for root in ("/Users", "/home", "/mnt/c/Users", "/srv/profiles"):
             home = PurePosixPath(root) / "Maria d’Ávila (Équipe)"
