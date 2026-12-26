@@ -4,7 +4,7 @@ pub mod burn_plan;
 
 use caseless::Caseless;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_PRE_RESET_BURN_WINDOW_MINS: u64 = 30;
@@ -12,6 +12,60 @@ pub const MIN_PRE_RESET_BURN_WINDOW_MINS: u64 = 0;
 pub const MAX_PRE_RESET_BURN_WINDOW_MINS: u64 = 180;
 pub const QUOTA_EXHAUSTED_PCT: f64 = 100.0;
 const SECONDS_PER_MINUTE: u64 = 60;
+
+/// The legacy top-level usage fields only cover Claude. This specific error
+/// leaves independent provider readings available in an otherwise valid poll.
+pub const NO_CLAUDE_USAGE: &str = "no current Claude usage reading";
+
+pub fn poll_has_usable_meters(status: &Map<String, Value>) -> bool {
+    status.get("stale").is_none_or(|v| v.is_null() || v == false)
+        && status.get("error").is_none_or(|v| v.is_null() || v == NO_CLAUDE_USAGE)
+}
+
+/// A heartbeat or a failed check can disprove freshness after a clock rollback.
+/// Neither can replace the original observation or extend its lifetime.
+pub fn meter_observation_s(
+    status: &Map<String, Value>,
+    meter: &Map<String, Value>,
+    provider: &str,
+    now_s: f64,
+    parse: impl Fn(&Value) -> Option<f64>,
+) -> Option<f64> {
+    if !poll_has_usable_meters(status)
+        || (matches!(provider, "claude" | "anthropic")
+            && status.get("error").is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    for stamp in [
+        status.get("updated_at"),
+        status.get("snapshot_at"),
+        meter.get("checked_at"),
+        meter.get("last_error").and_then(|error| error.get("checked_at")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        if parse(stamp)? > now_s {
+            return None;
+        }
+    }
+    let observed_s = parse(meter.get("as_of")?)?;
+    let age_s = now_s - observed_s;
+    if !age_s.is_finite() || age_s < 0.0 {
+        return None;
+    }
+    // age_min is rounded to tenths of a minute when the snapshot is taken.
+    if let Some(raw) = meter.get("age_min").filter(|v| !v.is_null()) {
+        const AGE_ROUNDING_S: f64 = SECONDS_PER_MINUTE as f64 * 0.05;
+        let reported_s = raw.as_f64()? * SECONDS_PER_MINUTE as f64;
+        if reported_s < 0.0 || reported_s > age_s + AGE_ROUNDING_S {
+            return None;
+        }
+    }
+    Some(observed_s)
+}
 
 /// Resolve the saved setting for a provider, accepting the meter and dashboard aliases.
 pub fn provider_pre_reset_burn_window_mins(profiles: &Value, provider: &str) -> u64 {
@@ -43,11 +97,32 @@ pub fn provider_pre_reset_burn_window_mins(profiles: &Value, provider: &str) -> 
     }
 }
 
-/// Both standard gate meters must be fresh, below exhaustion, and have a future reset.
+/// A wall-clock step must not move a cached observation into the burn window.
+/// Require a fresh observation already inside it, and a countdown that has only
+/// decreased since then. An impossible window makes the whole decision unknown.
+pub fn pre_reset_burn_window_state(
+    reset_in_s: f64,
+    age_s: f64,
+    duration_mins: f64,
+    window_mins: u64,
+) -> Option<bool> {
+    let observed_left_s = reset_in_s + age_s;
+    if !(0.0..=crate::maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S).contains(&age_s)
+        || !reset_in_s.is_finite()
+        || reset_in_s <= 0.0
+        || !duration_mins.is_finite()
+        || observed_left_s > duration_mins * SECONDS_PER_MINUTE as f64
+    {
+        return None;
+    }
+    Some(in_pre_reset_burn_window(observed_left_s, window_mins))
+}
+
+/// Both standard gate meters must supply fresh (usage, observation, reset) readings.
 pub fn gate_pre_reset_burn_active(
     profiles: &Value,
     provider: &str,
-    mut fresh_meter: impl FnMut(&str) -> Option<(f64, f64)>,
+    mut fresh_meter: impl FnMut(&str) -> Option<(f64, f64, f64)>,
     now_s: f64,
 ) -> bool {
     let window_mins = provider_pre_reset_burn_window_mins(profiles, provider);
@@ -55,18 +130,23 @@ pub fn gate_pre_reset_burn_active(
         return false;
     }
     let mut in_window = false;
-    for window in ["five_hour", "weekly"] {
-        let Some((used_pct, reset_s)) = fresh_meter(window) else {
+    use crate::maximize_usage::{FIVE_HOUR_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES};
+    for (window, minutes) in [
+        ("five_hour", FIVE_HOUR_WINDOW_MINUTES),
+        ("weekly", WEEKLY_WINDOW_MINUTES),
+    ] {
+        let Some((used_pct, observed_s, reset_s)) = fresh_meter(window) else {
             return false;
         };
-        let reset_in_s = reset_s - now_s;
-        if !(0.0..QUOTA_EXHAUSTED_PCT).contains(&used_pct)
-            || !reset_in_s.is_finite()
-            || reset_in_s <= 0.0
-        {
+        if !(0.0..QUOTA_EXHAUSTED_PCT).contains(&used_pct) {
             return false;
         }
-        in_window |= in_pre_reset_burn_window(reset_in_s, window_mins);
+        let Some(active) =
+            pre_reset_burn_window_state(reset_s - now_s, now_s - observed_s, minutes, window_mins)
+        else {
+            return false;
+        };
+        in_window |= active;
     }
     in_window
 }
@@ -345,9 +425,9 @@ mod pre_reset_tests {
         let meters = |week_pct, week_reset: Option<f64>| {
             move |window: &str| {
                 if window == "five_hour" {
-                    Some((99.5, reset))
+                    Some((99.5, now, reset))
                 } else {
-                    week_reset.map(|reset| (week_pct, reset))
+                    week_reset.map(|reset| (week_pct, now, reset))
                 }
             }
         };
@@ -385,6 +465,32 @@ mod pre_reset_tests {
             0.0,
             DEFAULT_PRE_RESET_BURN_WINDOW_MINS
         ));
+    }
+
+    #[test]
+    fn gate_pre_reset_burn_requires_an_in_window_observation() {
+        let now = 1_000_000.0;
+        let reset = now + 1_800.0;
+        let active = |observed, at| {
+            gate_pre_reset_burn_active(&json!({}), "claude", |_| Some((50., observed, reset)), at)
+        };
+        assert!(!active(now - 1., now));
+        assert!(!active(now + 1., now));
+        assert!(active(now, now + 60.));
+        assert!(!active(now, reset));
+    }
+
+    #[test]
+    fn pre_reset_burn_rejects_stale_or_unbounded_countdowns() {
+        use crate::maximize_usage::{DEFAULT_MAX_TELEMETRY_AGE_S, FIVE_HOUR_WINDOW_MINUTES};
+        let state = |left, age| {
+            pre_reset_burn_window_state(left, age, FIVE_HOUR_WINDOW_MINUTES, 60)
+        };
+        assert_eq!(state(60., DEFAULT_MAX_TELEMETRY_AGE_S), Some(true));
+        assert_eq!(state(60., DEFAULT_MAX_TELEMETRY_AGE_S + 1.), None);
+        assert_eq!(state(18_000., 1.), None);
+        assert_eq!(state(f64::INFINITY, 0.), None);
+        assert_eq!(state(60., f64::NAN), None);
     }
 
     #[test]

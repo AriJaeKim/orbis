@@ -9,6 +9,7 @@ use crate::{
     tokens::{self, Events, Scanner},
     worker::Worker,
 };
+use fw_core::pacing::NO_CLAUDE_USAGE;
 use serde_json::{Value, json};
 use std::{
     io,
@@ -247,7 +248,7 @@ impl Poll {
             && fields["weekly_pct"].is_null()
             && fields["session_pct"].is_null()
         {
-            fields.insert("error".into(), json!("no current Claude usage reading"));
+            fields.insert("error".into(), json!(NO_CLAUDE_USAGE));
         }
         self.meter_view.record("claude", now, claude);
         if let Some((at, reply)) = self.codex.as_ref().and_then(Worker::latest)

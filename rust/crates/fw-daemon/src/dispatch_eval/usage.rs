@@ -102,6 +102,7 @@ pub(crate) fn provider_pace(
             toggles,
             kind,
             &read_cloud_meter(status, kind, now),
+            now,
         ),
         weekly_posture: glide.map(|(posture, _, _)| posture),
         weekly_gap_pct: glide.map(|(_, gap_pct, _)| gap_pct),
@@ -155,7 +156,7 @@ fn telemetry(
         five_hour: None,
         weekly: None,
     };
-    if is_demo_object(status) || !status["error"].is_null() || status["stale"] == true {
+    if is_demo_object(status) || !status.as_object().is_some_and(fw_core::pacing::poll_has_usable_meters) {
         return out;
     }
     if out.is_local_bonsai {
@@ -170,14 +171,9 @@ fn telemetry(
     else {
         return out;
     };
-    let meter = match provider {
-        ProviderKind::Antigravity => status["meters"]
-            .get("antigravity")
-            .or_else(|| status["meters"].get("gemini"))
-            .unwrap_or(&status["gemini_meter"]),
-        _ => &status["meters"][provider.as_str()],
+    let Some(observed_at) = meter_observation_s(status, provider, now_s) else {
+        return out;
     };
-    let observed_at = parse_timestamp_s(&meter["as_of"]);
     let (session_cap, weekly_cap) = provider_caps(providers, provider);
     if limit_reached
         || session.is_some_and(|w| w.pct >= session_cap.unwrap_or(HARD_CAP_PCT))
@@ -188,13 +184,14 @@ fn telemetry(
     }
     let window = |quota: QuotaWindow, minutes: u64| WindowTelemetry {
         used_pct: Some(quota.pct),
-        observed_at,
+        observed_at: Some(observed_at),
         reset_at: quota.reset_in_s.map(|s| now_s + s),
         window_minutes: Some(minutes as f64),
         elapsed_pct: None,
     };
     out.available = Some(true);
-    out.weekly_only = session.is_none() && is_confirmed_weekly_only_codex(meter);
+    out.weekly_only = session.is_none()
+        && cloud_meter(status, provider).is_some_and(is_confirmed_weekly_only_codex);
     out.five_hour = session.map(|w| window(w, SESSION_WINDOW_MINS));
     out.weekly = weekly.map(|w| window(w, WEEKLY_WINDOW_MINS));
     out

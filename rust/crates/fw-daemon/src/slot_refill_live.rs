@@ -446,6 +446,12 @@ impl SlotRefillRuntime {
     }
 }
 
+/// A bad poll can leave the previous meters in memory. The Claude-only usage
+/// error still permits independent meters, subject to their own gates.
+pub(crate) fn poll_observation(status: &Value, valid: bool, at: f64) -> Option<f64> {
+    (valid && fw_core::pacing::poll_has_usable_meters(status.as_object()?)).then_some(at)
+}
+
 pub(crate) fn tick(
     runtime: &mut SlotRefillRuntime,
     status: &Value,
@@ -501,7 +507,9 @@ pub(crate) fn tick(
         .and_then(|(raw, at)| Some((sanitize(raw)?, at, "external_input")))
         .or_else(|| {
             let at = status_observed_at?;
-            if !status["error"].is_null() || !(0.0..=MAX_INPUT_AGE_S).contains(&(now - at)) {
+            if !fw_core::pacing::poll_has_usable_meters(status.as_object()?)
+                || !(0.0..=MAX_INPUT_AGE_S).contains(&(now - at))
+            {
                 return None;
             }
             Some((

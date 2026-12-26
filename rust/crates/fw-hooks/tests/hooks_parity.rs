@@ -989,6 +989,41 @@ fn saved_view_projection_and_hysteresis_end_to_end() {
 }
 
 #[test]
+fn team_gate_pre_reset_burn_requires_a_valid_poll_and_no_future_failed_check() {
+    let cfg = json!({"dispatch_gate": {"pools": {"workers": {
+        "agents": ["Worker"], "dispatchers": ["Coordinator"], "meters": ["openai/weekly"]
+    }}}});
+    let (mut settings, _) = tg::settings(cfg.as_object().unwrap());
+    let (pools, errors) = tg::load_pools(cfg.as_object().unwrap());
+    assert!(errors.is_empty());
+    settings.provider_pacing = json!({"codex": {"pre_reset_burn_window_mins": 30}});
+    let mut status = json!({
+        "updated_at": NOW - 20.0, "interval_s": 120,
+        "meters": {"codex": {
+            "ok": true, "stale": false, "as_of": NOW - 50.0, "checked_at": NOW - 40.0,
+            "primary": {"pct": 15, "window_min": 300, "resets_at_epoch": NOW + 900.0},
+            "secondary": {"pct": 80, "window_min": 10080, "resets_at_epoch": NOW + 4.0 * 86400.0}
+        }}
+    });
+    let check = |status: &Value, burn: bool| {
+        let rows = saved_view::project_saved_windows(None, status.as_object(), NOW);
+        let gate = tg::decide(&rows, &pools, &settings, NOW, None, &[]);
+        assert_eq!(gate.meters["openai/weekly"].burn_mode, burn);
+        assert_eq!(gate.pools["workers"].state, if burn { tg::OPEN } else { tg::HOLD });
+    };
+    check(&status, true);
+    status["error"] = json!(fw_core::pacing::NO_CLAUDE_USAGE);
+    check(&status, true);
+    status["error"] = json!("poll failed");
+    check(&status, false);
+    status["error"] = Value::Null;
+    status["meters"]["codex"]["last_error"] = json!({"error": "timeout", "checked_at": NOW + 1.0});
+    check(&status, false);
+    status["meters"]["codex"]["last_error"]["checked_at"] = json!(NOW - 25.0);
+    check(&status, true);
+}
+
+#[test]
 fn team_gate_explicit_pools_hysteresis_and_deferred_latches() {
     // Commercial neutrality: empty config has zero built-in pools.
     let (empty_pools, errs) = tg::load_pools(&serde_json::Map::new());

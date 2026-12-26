@@ -2054,7 +2054,7 @@ pub fn decide_with_throttle(
                             if row.freshness != "fresh" || row.pace.level == "unknown" {
                                 return None;
                             }
-                            Some((row.usage_percent?, row.reset_at?))
+                            Some((row.usage_percent?, row.observed_at?, row.reset_at?))
                         },
                         now,
                     );

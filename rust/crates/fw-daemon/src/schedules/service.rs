@@ -44,8 +44,11 @@ pub struct ScheduleService {
 pub(super) struct RetryState {
     pub(super) waiting: Vec<RetryEntry>,
     pub(super) running: BTreeSet<String>,
-    /// First refused admission, preserved across repeated busy responses.
-    pub(super) busy_since: BTreeMap<String, i64>,
+    /// Boot milliseconds at first refusal. Zero marks an expired admission
+    /// awaiting settlement and is never a valid boot-clock reading.
+    pub(super) busy_since: BTreeMap<String, u64>,
+    #[cfg(test)]
+    pub(super) test_clock: Option<Arc<fw_core::boot_clock::FakeBootClock>>,
     /// Monitor result of a run refused as busy, so the next try reuses it.
     pub(super) monitor_seen: BTreeMap<String, super::prompt_context::Seen>,
     /// Occurrences refused as busy after this process reserved them. The replicated fence
@@ -69,6 +72,7 @@ pub(super) struct RetryState {
 pub(super) struct RetryEntry {
     pub(super) run: DueScheduleRun,
     pub(super) ready_at_ms: i64,
+    pub(super) admission_retry_boot_ms: Option<u64>,
 }
 
 /// A CLI process failure worth one automatic retry (resource spike, not a bad prompt).
@@ -171,6 +175,7 @@ impl ScheduleService {
         state.waiting.push(RetryEntry {
             run: run.clone(),
             ready_at_ms: failed_at_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(0)),
+            admission_retry_boot_ms: None,
         });
         true
     }
@@ -192,25 +197,24 @@ impl ScheduleService {
                 state.waiting.push(RetryEntry {
                     run,
                     ready_at_ms: now_ms,
+                    admission_retry_boot_ms: None,
                 });
             } else {
                 runs.push(run);
             }
         }
         drop(pending);
-        if !state.waiting.iter().any(|e| e.ready_at_ms <= now_ms) {
+        if state.waiting.is_empty() {
             return runs;
         }
+        let boot_ms = state.boot_ms();
         let mut catalog_slots = MAX_BUILTIN_LOOPS_PER_TICK;
         let config = OnceCell::new();
         state.waiting.sort_by_key(|entry| entry.ready_at_ms);
         for mut entry in std::mem::take(&mut state.waiting) {
             // A failed timeout commit leaves the expired run queued for settlement only.
-            if entry.ready_at_ms > now_ms
-                || state.busy_since.get(&entry.run.occurrence_id).is_some_and(|start| {
-                    now_ms.saturating_sub(*start)
-                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
-                })
+            if state.admission_expired_at(&entry.run.occurrence_id, boot_ms)
+                || entry.wait_ms(now_ms, boot_ms) > 0
             {
                 state.waiting.push(entry);
                 continue;
@@ -275,6 +279,7 @@ impl ScheduleService {
                 report.deferred_cap += 1;
             } else if let Some(recovery) = recovery {
                 entry.ready_at_ms = recovery;
+                entry.admission_retry_boot_ms = None;
             } else {
                 if catalog_id.is_some() {
                     catalog_slots -= 1;
@@ -603,14 +608,8 @@ impl ScheduleService {
         if !state.recover_orphans && state.busy_since.is_empty() && self.store.path.is_none() {
             return;
         }
-        let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
         state.forget_unqueued_busy();
-        let mut expired: BTreeSet<_> = state
-            .busy_since
-            .iter()
-            .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut expired = state.expired_admissions();
         let owned: BTreeSet<_> = pending
             .iter()
             .map(|run| &run.occurrence_id)

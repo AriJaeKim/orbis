@@ -174,11 +174,6 @@ impl Zone {
         Some(stamp.as_second() as f64 + f64::from(stamp.subsec_nanosecond()) / 1e9)
     }
 
-    /// Wall-clock difference, as used by Python when both times share this zone.
-    pub(crate) fn wall_seconds(&self, start: f64, end: f64) -> Option<f64> {
-        Some(end - start + f64::from(self.local(end)?.offset - self.local(start)?.offset))
-    }
-
     /// `YYYY-MM-DDTHH:MM:SS+HH:MM`, like Python `isoformat(timespec='seconds')`.
     pub(crate) fn iso(&self, epoch: f64) -> Option<String> {
         let t = self.local(epoch)?;

@@ -36,7 +36,8 @@ impl Refill {
         let mut rt = SlotRefillRuntime::new(AutoPolicyStore::new(&self.dir));
         rt.sample_cpu = || Some(20.0);
         let active = || Some(0);
-        super::super::super::tick(&mut rt, status, Some(epoch_now()), active, Some(&self.svc), ram).unwrap();
+        let at = poll_observation(status, true, epoch_now());
+        super::super::super::tick(&mut rt, status, at, active, Some(&self.svc), ram).unwrap();
         (summary(&self.dir), self.runner.recorded_runs().len())
     }
 }
@@ -216,6 +217,28 @@ fn changing_burn_floor_invalidates_the_cached_summary() {
     for key in ["effective_slots", "burn_active", "parallel_providers", "serial_providers"] {
         assert!(s[key].is_null(), "{key}: {s}");
     }
+}
+
+#[test]
+fn pre_reset_burn_refills_codex_on_a_partial_poll_but_never_on_a_failed_poll() {
+    let refill = Refill::new("codex-partial-poll");
+    refill.patch(json!({"provider_pacing": {"codex": {"pre_reset_burn_window_mins": 60}}}));
+    let mut status = weekly(mode("never_hold_auto"), 70., SIX_DAYS_LEFT_MIN);
+    status["meters"]["codex"]["five_hour"]["resets_at"] =
+        json!(chrono::Utc::now() + chrono::Duration::minutes(20));
+    status["provider_pacing_modes"]["claude"] = json!("normal");
+    status["error"] = json!(fw_core::pacing::NO_CLAUDE_USAGE);
+    assert!(poll_observation(&status, false, epoch_now()).is_none());
+    assert_eq!(pacing_gate(&status, &status, "claude"), ProviderGateDecision::Hold);
+    let mut failed = status.clone();
+    failed["error"] = json!("poll failed");
+    assert_eq!(refill.tick(&failed, || Some(40.)).1, 0);
+    let mut stale = status.clone();
+    stale["meters"]["codex"]["stale"] = json!(true);
+    assert_eq!(refill.tick(&stale, || Some(40.)).1, 0);
+    let (summary, launched) = refill.tick(&status, || Some(40.));
+    assert_eq!(launched, 2, "{summary}");
+    assert_eq!(summary["parallel_providers"], json!(["codex"]));
 }
 
 #[test]

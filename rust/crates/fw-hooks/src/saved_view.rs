@@ -62,11 +62,12 @@ fn entry<'a>(status: &'a Map<String, Value>, name: &str) -> &'a Map<String, Valu
 fn is_current(
     ent: &Map<String, Value>,
     status: &Map<String, Value>,
+    provider: &str,
     now: f64,
     limit: f64,
     container_limit: f64,
 ) -> bool {
-    let stamp = ent.get("as_of").and_then(saved_view_time);
+    let stamp = fw_core::pacing::meter_observation_s(status, ent, provider, now, saved_view_time);
     let checked = ent.get("checked_at").and_then(saved_view_time);
     let container = status.get("updated_at").and_then(saved_view_time);
     ent.get("ok") == Some(&Value::Bool(true))
@@ -253,9 +254,9 @@ pub fn view(
     let claude_entry = entry(status, "claude");
     let codex_entry = entry(status, "codex");
     let claude_current =
-        !invalid_interval && is_current(claude_entry, status, now, 1800.0, container_limit);
+        !invalid_interval && is_current(claude_entry, status, "claude", now, 1800.0, container_limit);
     let codex_current =
-        !invalid_interval && is_current(codex_entry, status, now, codex_limit, container_limit);
+        !invalid_interval && is_current(codex_entry, status, "codex", now, codex_limit, container_limit);
 
     let mut cr = from_claude_statusline(claude, LABEL, now, 1800.0);
     let limits = claude.get("rate_limits").and_then(Value::as_object);
@@ -292,7 +293,7 @@ pub fn view(
             codex_limit
         };
         let base_current =
-            !invalid_interval && is_current(gemini, status, now, gemini_limit, container_limit);
+            !invalid_interval && is_current(gemini, status, "gemini", now, gemini_limit, container_limit);
         let gemini_current =
             gemini.get("reason").and_then(Value::as_str) == Some("ok") && base_current;
         sources.push((
@@ -337,7 +338,7 @@ pub fn view(
                         (Some(p), Some(ch), Some(ag)) => ag <= p && p <= ch,
                         _ => false,
                     }
-                    && is_current(&ag_check, status, now, ag_limit, container_limit)
+                    && is_current(&ag_check, status, "gemini", now, ag_limit, container_limit)
             } else {
                 base_current
             };

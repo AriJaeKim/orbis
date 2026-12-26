@@ -250,6 +250,20 @@ pub(crate) fn pacing_gate_with_toggles(
     provider: &str,
 ) -> ProviderGateDecision {
     use crate::web_host_routes::provider_name_aliases;
+    let now = chrono::Utc::now();
+    // On a partial poll, a saved mode alone cannot establish live capacity.
+    if !status["error"].is_null() {
+        use crate::dispatch_eval::{MeterReading, ProviderKind, meter_observation_s, read_cloud_meter};
+        let aliases = provider_name_aliases(provider);
+        let Some(kind) = ProviderKind::ALL.into_iter().find(|p| aliases.contains(&p.as_str())) else {
+            return ProviderGateDecision::Hold;
+        };
+        if meter_observation_s(status, kind, now.timestamp_millis() as f64 / 1000.0).is_none()
+            || !matches!(read_cloud_meter(status, kind, now), MeterReading::Known { limit_reached: false, .. })
+        {
+            return ProviderGateDecision::Hold;
+        }
+    }
     let never_hold = crate::web_host_routes::never_hold(modes, toggles, provider);
     if crate::web_host_routes::held_with_modes(status, &Value::Null, toggles, provider, modes)
     {
@@ -283,7 +297,7 @@ pub(crate) fn pacing_gate_with_toggles(
     });
     let five_h_cap = (100.0 - reserve).min(hard_cap);
 
-    let now_epoch_secs = chrono::Utc::now().timestamp() as f64;
+    let now_epoch_secs = now.timestamp() as f64;
     let mut live = false;
     let mut step_down = false;
     for name in names.clone() {

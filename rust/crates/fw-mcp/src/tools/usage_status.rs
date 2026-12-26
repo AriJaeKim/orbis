@@ -108,6 +108,7 @@ fn is_fresh(value: Option<f64>, now: f64, limit: f64) -> bool {
 fn meter_current(
     entry: Option<&Map<String, Value>>,
     status: &Map<String, Value>,
+    provider: &str,
     now: f64,
     limit: f64,
     container_limit: f64,
@@ -117,7 +118,7 @@ fn meter_current(
     };
     let ok = e.get("ok").and_then(Value::as_bool) == Some(true);
     let stale = e.get("stale").and_then(Value::as_bool) == Some(false);
-    let stamp = parse_epoch(e.get("as_of"));
+    let stamp = fw_core::pacing::meter_observation_s(status, e, provider, now, |v| parse_epoch(Some(v)));
     let checked = parse_epoch(e.get("checked_at"));
     let container = parse_epoch(status.get("updated_at"));
     match (stamp, checked, container) {
@@ -408,8 +409,8 @@ pub fn project_saved_status(
     let claude_entry = meters_obj.and_then(|m| m.get("claude")).and_then(Value::as_object);
     let codex_entry = meters_obj.and_then(|m| m.get("codex")).and_then(Value::as_object);
 
-    let claude_current = !invalid_interval && meter_current(claude_entry, st, now, 1800.0, container_limit);
-    let codex_current = !invalid_interval && meter_current(codex_entry, st, now, codex_limit, container_limit);
+    let claude_current = !invalid_interval && meter_current(claude_entry, st, "claude", now, 1800.0, container_limit);
+    let codex_current = !invalid_interval && meter_current(codex_entry, st, "codex", now, codex_limit, container_limit);
 
     let claude_label = match claude_map.and_then(|c| c.get("source")).and_then(Value::as_str) {
         Some("statusline") => "saved Claude statusline",
@@ -440,7 +441,7 @@ pub fn project_saved_status(
             codex_limit
         };
         let base_current = !invalid_interval
-            && meter_current(Some(gemini), st, now, gemini_limit, container_limit);
+            && meter_current(Some(gemini), st, "gemini", now, gemini_limit, container_limit);
         let gemini_current = gemini.get("reason").and_then(Value::as_str) == Some("ok") && base_current;
         source_groups.push((
             quota_rows(Some(gemini), now, gemini_current, "gemini", "antigravity"),
@@ -479,7 +480,7 @@ pub fn project_saved_status(
                     (Some(p), Some(c), Some(a)) if !invalid_interval && a <= p && p <= c => {
                         let mut check_map = gemini.clone();
                         check_map.insert("as_of".to_owned(), json!(a));
-                        meter_current(Some(&check_map), st, now, ag_limit, container_limit)
+                        meter_current(Some(&check_map), st, "gemini", now, ag_limit, container_limit)
                     }
                     _ => false,
                 }

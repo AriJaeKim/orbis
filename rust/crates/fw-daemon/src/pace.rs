@@ -356,19 +356,17 @@ fn work_seconds(zone: &Zone, a: f64, b: f64, days: &[u8]) -> Option<f64> {
 /// The share of `[start, end)` elapsed at `now`, counting work days only
 /// (`usage_ledger.work_fraction`). A span with no work time counts as fully elapsed.
 fn work_fraction(cfg: &Config, start: f64, now: f64, end: f64) -> Option<f64> {
-    if cfg.all_days() {
-        return Some(if end == start {
-            1.0
+    // Calendar resets can be 167 or 169 hours apart. Count actual seconds
+    // between the resolved instants, including both occurrences of a folded hour.
+    let seconds = |until| {
+        if cfg.all_days() {
+            Some(until - start)
         } else {
-            cfg.zone.wall_seconds(start, now)? / cfg.zone.wall_seconds(start, end)?
-        });
-    }
-    let total = work_seconds(&cfg.zone, start, end, &cfg.work_days)?;
-    if total > 0.0 {
-        Some(work_seconds(&cfg.zone, start, now, &cfg.work_days)? / total)
-    } else {
-        Some(1.0)
-    }
+            work_seconds(&cfg.zone, start, until, &cfg.work_days)
+        }
+    };
+    let total = seconds(end)?;
+    Some(if total > 0.0 { seconds(now)? / total } else { 1.0 })
 }
 
 /// `(start, end)` of the configured week holding `now`: the latest `reset_weekday`
@@ -866,12 +864,12 @@ pub(crate) fn project_status_scoped(
             budget_src = format!("reading {label}");
         }
     }
-    if let Session::Open { start, .. } = session {
+    if let Session::Open { start, end, .. } = session {
         let since = history.count_start(start, now);
         if since >= covered_from {
             session_spent = total(spend, since, now);
         }
-        window_elapsed = zone.wall_seconds(start, now).map(|s| s / WINDOW_S * 100.0);
+        window_elapsed = Some((now - start) / (end - start) * 100.0);
         let here = session_cal.filter(|(at, _)| *at >= since);
         if let Some((at, _)) = here {
             if let Some(label) = zone.hm(at) {
@@ -1288,6 +1286,53 @@ mod tests {
         let (start, end) = config_week(&cfg, march + DAY).unwrap();
         assert_eq!(start, march);
         assert_eq!(end - start, 7.0 * DAY - HOUR);
+    }
+
+    #[test]
+    fn spring_forward_and_fall_back_weeks_use_their_epoch_duration() {
+        let cfg = Config::default();
+        for (friday, hours) in [
+            ("2026-03-06T14:00:00-08:00", 167.0),
+            ("2026-10-30T14:00:00-07:00", 169.0),
+        ] {
+            let start = cfg.zone.parse(friday).unwrap();
+            let midpoint = start + hours * HOUR / 2.0;
+            let status = project_status(
+                &cfg, None, ResetTimes::default(), midpoint, None, &History::default(),
+            );
+            assert_eq!(status["weekly_elapsed_pct"], 50.0, "{friday}");
+
+            // A provider's rolling seven-day window still lasts exactly 168 hours.
+            let now = start + WEEK_S / 2.0;
+            let meter = Reading {
+                seen: now,
+                seven_day: window(40.0, start + WEEK_S),
+                five_hour: Window::default(),
+            };
+            let status = project(&cfg, &meter, now, None);
+            assert_eq!(status["reset_src"], "meter");
+            assert_eq!(status["weekly_elapsed_pct"], 50.0, "{friday}");
+        }
+    }
+
+    #[test]
+    fn session_elapsed_crosses_the_spring_gap_and_autumn_fold() {
+        let cfg = Config::default();
+        for (opened, current, expected) in [
+            ("2026-03-08T00:30:00-08:00", "2026-03-08T06:00:00-07:00", "window 90% elapsed"),
+            ("2026-11-01T01:50:00-07:00", "2026-11-01T01:10:00-08:00", "window 7% elapsed"),
+        ] {
+            let start = cfg.zone.parse(opened).unwrap();
+            let now = cfg.zone.parse(current).unwrap();
+            let meter = Reading {
+                seen: now,
+                five_hour: window(20.0, start + WINDOW_S),
+                seven_day: Window::default(),
+            };
+            let status = project(&cfg, &meter, now, None);
+            let line = status["pace_line"].as_str().unwrap();
+            assert!(line.contains(expected), "{line}");
+        }
     }
 
     #[test]

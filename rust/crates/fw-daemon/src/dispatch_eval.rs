@@ -39,7 +39,7 @@ use fw_core::{
     maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S,
     pacing::{
         DEFAULT_PRE_RESET_BURN_WINDOW_MINS, MAX_PRE_RESET_BURN_WINDOW_MINS,
-        MIN_PRE_RESET_BURN_WINDOW_MINS, QUOTA_EXHAUSTED_PCT, in_pre_reset_burn_window,
+        MIN_PRE_RESET_BURN_WINDOW_MINS, QUOTA_EXHAUSTED_PCT, pre_reset_burn_window_state,
     },
     routing_receipt::{RouteCandidate, prepare_eligible_menu},
     source_utilization::normalize_utilization_pct,
@@ -776,12 +776,20 @@ fn pre_reset_burn_window_mins(status: &Value, provider: ProviderKind) -> u64 {
     pre_reset_burn_window_mins_with_toggles(status, None, provider)
 }
 
+pub(crate) fn meter_observation_s(status: &Value, provider: ProviderKind, now_s: f64) -> Option<f64> {
+    let meter = cloud_meter(status, provider)?;
+    fw_core::pacing::meter_observation_s(
+        status.as_object()?, meter.as_object()?, provider.as_str(), now_s, parse_timestamp_s,
+    )
+}
+
 fn pre_reset_burn_active(
     status: &Value,
     provider: ProviderKind,
     reading: &MeterReading,
+    now: DateTime<Utc>,
 ) -> Option<bool> {
-    pre_reset_burn_active_with_toggles(status, None, provider, reading)
+    pre_reset_burn_active_with_toggles(status, None, provider, reading, now)
 }
 
 fn pre_reset_burn_active_with_toggles(
@@ -789,6 +797,7 @@ fn pre_reset_burn_active_with_toggles(
     toggles: Option<&ToggleState>,
     provider: ProviderKind,
     reading: &MeterReading,
+    now: DateTime<Utc>,
 ) -> Option<bool> {
     if toggles.is_none() && status["pre_reset_burn_settings_unavailable"] == true {
         return None;
@@ -805,19 +814,22 @@ fn pre_reset_burn_active_with_toggles(
     else {
         return None;
     };
-    let windows = [*session, *weekly];
-    let windows = windows.iter().flatten();
-    if *limit_reached || windows.clone().any(|w| w.pct >= QUOTA_EXHAUSTED_PCT) {
+    if *limit_reached
+        || [session, weekly].into_iter().flatten().any(|w| w.pct >= QUOTA_EXHAUSTED_PCT)
+    {
         return Some(false);
     }
-    if windows.clone().any(|w| w.reset_in_s.is_none()) {
-        return None;
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    let age_s = now_s - meter_observation_s(status, provider, now_s)?;
+    let mut active = false;
+    for (window, minutes) in [(session, SESSION_WINDOW_MINS), (weekly, WEEKLY_WINDOW_MINS)] {
+        if let Some(window) = window {
+            active |= pre_reset_burn_window_state(
+                window.reset_in_s?, age_s, minutes as f64, window_mins,
+            )?;
+        }
     }
-    Some(
-        windows
-            .filter_map(|w| w.reset_in_s)
-            .any(|seconds| in_pre_reset_burn_window(seconds, window_mins)),
-    )
+    Some(active)
 }
 
 pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
@@ -883,7 +895,7 @@ pub(crate) fn pre_reset_burn_status(
                 "pre_reset_burn_active": if capped_or_held {
                     Some(false)
                 } else {
-                    pre_reset_burn_active(status, provider, &reading)
+                    pre_reset_burn_active(status, provider, &reading, now)
                 },
             }),
         );
@@ -1094,7 +1106,7 @@ pub(crate) fn evaluate_for_tier(
             }
         } else {
             let reading = read_cloud_meter(status, provider, now);
-            auto_burn = pre_reset_burn_active(status, provider, &reading) == Some(true);
+            auto_burn = pre_reset_burn_active(status, provider, &reading, now) == Some(true);
             match reading {
                 MeterReading::Unusable(why) => {
                     login_valid = false;
@@ -1417,6 +1429,7 @@ mod tests {
         let at_s = at.timestamp();
         let window = |used| {
             let mut snapshot = healthy_meters(used, 10.0, 10.0);
+            snapshot["meters"]["claude"]["as_of"] = json!(at_s);
             snapshot["meters"]["claude"]["five_hour"]["resets_at_epoch"] = json!(at_s + deadline_s);
             snapshot["meters"]["claude"]["seven_day"]["resets_at_epoch"] =
                 json!(at_s + deadline_s + 1);

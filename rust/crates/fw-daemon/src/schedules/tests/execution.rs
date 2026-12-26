@@ -605,22 +605,22 @@ fn edit_only_manual_ram_deferral_expires_busy_oneshot_and_cleans_busy_since() {
     let dev = dev_access.manual_run_service().unwrap();
 
     // Part A: one-shot console run hits CONSOLE_BUSY, then sustains RAM > 85% past timeout.
+    let clock = dev.test_admission_clock();
     let oneshot =
         create_oneshot_schedule(dev.store(), "[run-now] ram-timeout", ExecutionMode::Console, t0);
     dev.request_manual_run(&oneshot.id, t0).unwrap();
     let r1 = dev.drain_manual(t0);
     assert_eq!((r1.deferred_busy, r1.failed), (1, 0), "{r1:?}");
-    let busy_since = *dev.lock_retries().busy_since.values().next().unwrap();
-    assert!(busy_since >= t0);
     ram_pct.store(95, Ordering::SeqCst);
-    let r2 = dev.drain_manual(busy_since + 1_000);
+    let r2 = dev.drain_manual(t0 + timeout_ms + 1_000);
     assert_eq!((r2.deferred_ram, r2.failed), (1, 0), "{r2:?}");
     assert_eq!(
         dev.store().get(&oneshot.id).unwrap().unwrap().run_history[0].status,
         OccurrenceStatus::Pending
     );
 
-    let r3 = dev.drain_manual(busy_since + timeout_ms);
+    clock.advance(timeout_ms as u64);
+    let r3 = dev.drain_manual(t0 + 1);
     assert_eq!((r3.failed, r3.deferred_ram), (1, 0), "{r3:?}");
     let expired = dev.store().get(&oneshot.id).unwrap().unwrap();
     assert_eq!(expired.run_history[0].status, OccurrenceStatus::Failed);

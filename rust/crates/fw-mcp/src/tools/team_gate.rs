@@ -1422,7 +1422,11 @@ pub fn handle_call(
                         if row["freshness"] != "fresh" || row["pace"]["level"] == "unknown" {
                             return None;
                         }
-                        Some((row["usage_percent"].as_f64()?, row["reset_at"].as_f64()?))
+                        Some((
+                            row["usage_percent"].as_f64()?,
+                            row["observed_at"].as_f64()?,
+                            row["reset_at"].as_f64()?,
+                        ))
                     }, now)
                 });
                 let cap = if auto_burn && settings.hold_at_pct == DEFAULT_HOLD_AT_PCT {

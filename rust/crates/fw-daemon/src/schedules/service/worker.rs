@@ -5,7 +5,9 @@ use crate::runtime::{
     admission::{AdmissionGate, WorkKind},
     interrupt,
 };
+use crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT;
 use chrono::Utc;
+use fw_core::boot_clock::{BootClock, SystemBootClock};
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -114,6 +116,93 @@ impl ScheduleAccess {
     }
 }
 
+/// Admission waits use time since boot, including time spent asleep.
+/// Cadence and quota recovery still use calendar time.
+fn expire_admission(since: &mut u64, now: u64) -> bool {
+    // Once expired, only settlement can remove the occurrence. A recovered
+    // clock must not revive it after a failed store write or claim probe.
+    if now.checked_sub(*since).is_none_or(|elapsed| {
+        u128::from(elapsed) >= SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis()
+    }) {
+        *since = 0;
+    }
+    *since == 0
+}
+
+impl RetryState {
+    pub(in crate::schedules) fn record_refusal(&mut self, id: &str, now: u64) {
+        // A retry can lose the clock during dispatch, after the last deadline check.
+        let since = self.busy_since.entry(id.to_owned()).or_insert(now);
+        expire_admission(since, now);
+    }
+
+    pub(in crate::schedules) fn boot_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.test_clock {
+            return clock.boot_ms();
+        }
+        SystemBootClock.boot_ms()
+    }
+
+    pub(in crate::schedules) fn admission_expired(&mut self, id: &str) -> bool {
+        self.admission_expired_at(id, self.boot_ms())
+    }
+
+    pub(super) fn admission_expired_at(&mut self, id: &str, now: u64) -> bool {
+        self.busy_since
+            .get_mut(id)
+            .is_some_and(|since| expire_admission(since, now))
+    }
+
+    fn manual_retry_wait_ms(&mut self, now_ms: i64) -> Option<i64> {
+        let boot_ms = self.boot_ms();
+        // Visit every queued admission even when one is already ready. A clock
+        // failure must survive recovery before the next reconciliation.
+        self.waiting
+            .iter()
+            .map(|entry| {
+                if self.busy_since
+                    .get_mut(&entry.run.occurrence_id)
+                    .is_some_and(|since| expire_admission(since, boot_ms))
+                {
+                    0 // Ready for settlement only.
+                } else {
+                    entry.wait_ms(now_ms, boot_ms)
+                }
+            })
+            .min()
+    }
+
+    pub(super) fn expired_admissions(&mut self) -> BTreeSet<String> {
+        let now = self.boot_ms();
+        let mut expired = BTreeSet::new();
+        for (id, since) in &mut self.busy_since {
+            if expire_admission(since, now) {
+                expired.insert(id.clone());
+            }
+        }
+        expired
+    }
+}
+
+impl RetryEntry {
+    pub(super) fn wait_ms(&self, now_ms: i64, boot_ms: u64) -> i64 {
+        match self.admission_retry_boot_ms {
+            Some(ready) => i64::try_from(ready.saturating_sub(boot_ms)).unwrap_or(i64::MAX),
+            None => self.ready_at_ms.saturating_sub(now_ms).max(0),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ScheduleService {
+    pub(crate) fn test_admission_clock(&self) -> Arc<fw_core::boot_clock::FakeBootClock> {
+        let clock = Arc::new(fw_core::boot_clock::FakeBootClock::new(1_000, 0));
+        self.lock_retries().test_clock = Some(clock.clone());
+        clock
+    }
+}
+
 impl ScheduleService {
     pub(crate) fn state_dir(&self) -> Option<&Path> {
         self.store.state_dir()
@@ -149,7 +238,7 @@ impl ScheduleService {
 
     /// Block until a manual run is queued, a deferred manual retry/commit is
     /// due, or `stop` is set. Idle queues wait indefinitely with zero polling.
-    fn wait_for_manual_work(&self, stop: &AtomicBool) {
+    pub(in crate::schedules) fn wait_for_manual_work(&self, stop: &AtomicBool) {
         const RETRY_FLOOR_MS: i64 = 250;
         const RETRY_CEILING_MS: i64 = 5_000;
         const COMMIT_RETRY_MS: u64 = 1_000;
@@ -165,9 +254,9 @@ impl ScheduleService {
             return;
         }
         let retry_wait = {
-            let retries = self.lock_retries();
-            if let Some(earliest) = retries.waiting.iter().map(|e| e.ready_at_ms).min() {
-                let delta_ms = earliest.saturating_sub(Utc::now().timestamp_millis());
+            let mut retries = self.lock_retries();
+            let now_ms = Utc::now().timestamp_millis();
+            if let Some(delta_ms) = retries.manual_retry_wait_ms(now_ms) {
                 Some(Duration::from_millis(
                     delta_ms.clamp(RETRY_FLOOR_MS, RETRY_CEILING_MS) as u64,
                 ))
@@ -235,14 +324,11 @@ impl ScheduleService {
         retries.recover_orphans && !retries.manual_occurrences.is_empty()
     }
 
-    fn has_ready_manual_work(&self, now_ms: i64) -> bool {
+    pub(in crate::schedules) fn has_ready_manual_work(&self, now_ms: i64) -> bool {
         if !self.lock_pending().is_empty() {
             return true;
         }
-        self.lock_retries()
-            .waiting
-            .iter()
-            .any(|entry| entry.ready_at_ms <= now_ms)
+        self.lock_retries().manual_retry_wait_ms(now_ms) == Some(0)
     }
 
     /// Scoped busy-expiration and orphan recovery for `EditOnly` manual runs.
@@ -255,14 +341,8 @@ impl ScheduleService {
         if !state.recover_orphans && state.busy_since.is_empty() {
             return;
         }
-        let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
         state.forget_unqueued_busy();
-        let mut expired: BTreeSet<String> = state
-            .busy_since
-            .iter()
-            .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut expired = state.expired_admissions();
         let owned: BTreeSet<String> = pending
             .iter()
             .map(|run| run.occurrence_id.clone())
@@ -342,7 +422,6 @@ impl ScheduleService {
         self.flush_pending_commits(&mut report);
         let mut pending = self.lock_pending();
         let mut state = self.lock_retries();
-        let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
         let committing: BTreeSet<String> = state
             .pending_commits
             .iter()
@@ -364,14 +443,8 @@ impl ScheduleService {
                 targets.insert(id.clone());
             }
         }
-        let mut expired: BTreeSet<String> = state
-            .busy_since
-            .iter()
-            .filter(|(id, start)| {
-                targets.contains(*id) && now_ms.saturating_sub(**start) >= timeout
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut expired = state.expired_admissions();
+        expired.retain(|id| targets.contains(id));
         // Even an empty target set must reach the deferred reconciliation below.
         let self_held: BTreeSet<String> = targets
             .iter()

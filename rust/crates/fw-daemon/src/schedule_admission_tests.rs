@@ -352,6 +352,7 @@ mod schedule_admission_tests {
                 1_000,
             )
             .unwrap();
+        let clock = svc1.test_admission_clock();
         svc1.request_run(&sched1.id, 1_000).unwrap();
         let t1 = svc1.tick(1_000);
         assert_eq!(t1.deferred_busy, 1);
@@ -362,11 +363,13 @@ mod schedule_admission_tests {
             OccurrenceStatus::Pending
         );
         // Before 15s backoff elapses, still deferred (not retried yet).
-        let t2 = svc1.tick(5_000);
+        clock.advance(14_999);
+        let t2 = svc1.tick(700_000);
         assert_eq!(t2.succeeded, 0);
         assert_eq!(t2.failed, 0);
         // After 15s backoff, retries and succeeds.
-        let t3 = svc1.tick(17_000);
+        clock.advance(1);
+        let t3 = svc1.tick(1_001);
         assert_eq!(t3.succeeded, 1);
         assert_eq!(t3.failed, 0);
         let done = svc1.store().get(&sched1.id).unwrap().unwrap();
@@ -393,10 +396,11 @@ mod schedule_admission_tests {
                 1_000,
             )
             .unwrap();
+        let clock = svc2.test_admission_clock();
         svc2.request_run(&sched2.id, 1_000).unwrap();
         assert_eq!(svc2.tick(1_000).deferred_busy, 1);
-        let expired_ms = 1_000 + (SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64) + 1_000;
-        let t_fail = svc2.tick(expired_ms);
+        clock.advance(SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64);
+        let t_fail = svc2.tick(1_000);
         assert_eq!(t_fail.failed, 1);
         assert_eq!(
             svc2.store().get(&sched2.id).unwrap().unwrap().run_history[0].status,
