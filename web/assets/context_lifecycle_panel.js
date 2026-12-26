@@ -32,7 +32,6 @@
     }
     return data;
   }
-
   function parseThreadKey(raw) {
     const value = String(raw || "").trim();
     if (!value) throw new Error("Thread key is required (orbis:<id> or t3:<id>)");
@@ -48,7 +47,8 @@
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(bare)) throw new Error("Invalid orbis thread key");
     return {key: "orbis:" + bare, kind: "orbis", nativeId: bare};
   }
-
+  const actions = host.document?.getElementById("threadContextActions");
+  if (actions) import("./thread_context_actions.js").then(m => m.mountContextActions(host, actions, parseThreadKey, request));
   function initialThreadSelection() {
     const active = typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     if (!active) return {raw: "orbis:main-console", parsed: parseThreadKey("orbis:main-console"), error: ""};

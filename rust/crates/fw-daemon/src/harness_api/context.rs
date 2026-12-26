@@ -624,7 +624,9 @@ fn assemble_for_provider_with_tail(
 fn retained_before_clear(
     thread: &ThreadRecord, post_clear_len: usize, recorded_web: bool,
 ) -> impl Iterator<Item = &crate::threads::ThreadMessage> {
-    thread.messages[..thread.messages.len() - post_clear_len].iter().filter(move |m| {
+    let earlier = &thread.messages[..thread.messages.len() - post_clear_len];
+    let start = earlier.iter().rposition(|m| m.is_context_reset()).map_or(0, |i| i + 1);
+    earlier[start..].iter().filter(move |m| {
         (pinned(m) || (recorded_web && m.role == "system")) && !m.is_handoff_snapshot()
     })
 }

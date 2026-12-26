@@ -26,6 +26,72 @@ fn request(root: &Path, method: &str, id: &str, route: &str, body: &str, status:
 }
 
 #[test]
+fn context_actions_keep_transcript_and_commit_only_fresh_history() {
+    let dir = TempDir::new("context-actions");
+    let root = dir.path();
+    let submit = |action: &str, status| request(root, "POST", "orbis%3Amain-console",
+        "context", &json!({"action":action}).to_string(), status);
+    request(root, "POST", "main-console", "bookmark", r#"{"summary":"outdated"}"#, 200);
+    for (role, content) in [("user", "earlier request"), ("assistant", "latest answer")] {
+        request(root, "POST", "main-console", "messages", &json!({"role":role,"content":content}).to_string(), 201);
+    }
+    let restored = submit("clear_and_restore", 200);
+    assert_eq!(restored["thread_key"], "orbis:main-console");
+    assert_eq!(restored["action"], "clear_and_restore");
+    let bookmark = request(root, "GET", "main-console", "bookmark", "", 200);
+    assert!(restored["bookmark_sha256"].is_string());
+    assert_eq!(bookmark["restore_state"]["last_restore_sha"], restored["bookmark_sha256"]);
+    let store = ThreadStore::open(root).unwrap();
+    let thread = store.get_thread("main-console").unwrap();
+    let (history, active) = thread.verified_history().unwrap();
+    assert!(active);
+    assert_eq!(history.len(), 1);
+    assert!(history[0].content.contains("latest answer"));
+    assert!(!history[0].content.contains("outdated"));
+    assert_eq!(bookmark["bookmark"]["summary"], history[0].content);
+
+    let clean = submit("clear_context", 200);
+    assert!(clean.get("bookmark_sha256").is_none());
+    assert_eq!(clean["action"], "clear_context");
+    let thread = store.get_thread("main-console").unwrap();
+    assert_eq!(thread.messages[0].content, "earlier request");
+    assert_eq!(thread.clear_events.len(), 2);
+    assert_eq!(thread.verified_history().unwrap(), (&[][..], false));
+    assert_eq!(thread.post_clear_messages(), (&[][..], false));
+    let bookmark = request(root, "GET", "main-console", "bookmark", "", 200);
+    assert_eq!(bookmark["restore_state"]["needs_restore"], false);
+    assert_eq!(submit("clear_and_restore", 409)["error"]["code"], "no_handoff_source");
+    request(root, "POST", "main-console", "messages", r#"{"role":"user","content":"next"}"#, 201);
+    let thread = store.get_thread("main-console").unwrap();
+    assert_eq!(thread.verified_history().unwrap().0.len(), 1);
+    assert_eq!(thread.verified_history().unwrap().0[0].content, "next");
+}
+
+#[test]
+fn context_actions_reject_invalid_missing_archived_busy_and_offline_threads() {
+    let dir = TempDir::new("context-rejections");
+    let root = dir.path();
+    let store = ThreadStore::open(root).unwrap();
+    let post = |id, status| request(root, "POST", id, "context", r#"{"action":"clear_context"}"#, status);
+    request(root, "POST", "main-console", "context", r#"{"action":"unknown"}"#, 400);
+    request(root, "POST", "main-console", "context", r#"{"action":"clear_context","force":true}"#, 400);
+    post("t3%3A..", 400);
+    assert_eq!(post("missing", 404)["error"]["code"], "not_found");
+    assert_eq!(post("t3%3Amcp%3A1", 503)["error"]["code"], "t3_offline");
+    for lock in [store.try_lock_thread_prompt("main-console"), store.try_lock_thread_restore("main-console")] {
+        let _guard = lock.unwrap().unwrap();
+        assert_eq!(post("main-console", 409)["error"]["code"], "thread_busy");
+    }
+    store.create_thread(crate::threads::NewThread {
+        id: Some("closed".into()), title: "Closed".into(), provider: "codex".into(),
+        model: "m".into(), project_id: None,
+    }, Utc::now()).unwrap();
+    store.patch_thread("closed", crate::threads::ThreadPatch { archived: Some(true), ..Default::default() }).unwrap();
+    assert_eq!(post("closed", 409)["error"]["code"], "thread_archived");
+    assert!(store.get_thread("closed").unwrap().clear_events.is_empty());
+}
+
+#[test]
 fn bookmark_and_restore_http_roundtrip_for_native_and_t3_keys() {
     let external = format!("t3%3amcp%3Alaunch%3A{}", "c".repeat(64));
     let secret = format!("{}{}", "sk-ant-api03-", "q".repeat(36));

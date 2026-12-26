@@ -6,7 +6,13 @@ use crate::threads::{
 use chrono::{DateTime, Utc};
 use fw_contract::thread_lifecycle::{ThreadLifecycleDecision, ThreadLifecycleObservation};
 
-pub(crate) struct NativePlan(pub Arc<Mutex<ThreadStore>>, pub String, pub Pending);
+pub(crate) struct NativePlan {
+    store: Arc<Mutex<ThreadStore>>,
+    id: String,
+    created_at: String,
+    boundary: Option<String>,
+    pending: Option<Pending>,
+}
 
 /// Holds the per-thread native restore reservation across transport until
 /// confirmation persists the receipt or drop releases it on failure/cancellation.
@@ -15,6 +21,7 @@ pub(crate) struct NativeRestoreGuard {
     id: String,
     sha: Option<String>,
     _reservation: Option<crate::storage::FileLock>,
+    _prompt: crate::storage::FileLock,
 }
 
 impl NativeRestoreGuard {
@@ -27,14 +34,24 @@ impl NativeRestoreGuard {
 }
 
 impl NativePlan {
+    pub(crate) fn new(store: Arc<Mutex<ThreadStore>>, thread: &ThreadRecord, pending: Option<Pending>) -> Self {
+        Self {
+            store,
+            id: thread.id.clone(),
+            created_at: thread.created_at.clone(),
+            boundary: thread.clear_events.last().map(|e| e.handoff_message_id.clone()),
+            pending,
+        }
+    }
+
     /// Validate and commit lifecycle changes before I/O, without holding the store
     /// lock across transport. A pending restore reserves the thread until confirmation
     /// or drop so concurrent requests cannot deliver the same digest twice.
     pub(crate) fn begin(self) -> Result<NativeRestoreGuard, Response> {
-        let Self(store, id, mut plan) = self;
-        let needs_reservation = plan.needs_restore_reservation();
-        let receipt = plan.defer_receipt();
-        let (reservation, cleared) = {
+        let Self { store, id, created_at, boundary, mut pending } = self;
+        let needs_reservation = pending.as_ref().is_some_and(Pending::needs_restore_reservation);
+        let receipt = pending.as_mut().and_then(Pending::defer_receipt);
+        let (reservation, prompt, cleared) = {
             let guard = store.lock().map_err(|_| error(500, "threads_unavailable"))?;
             let reservation = if needs_reservation {
                 match guard.try_lock_thread_restore(&id) {
@@ -45,14 +62,30 @@ impl NativePlan {
             } else {
                 None
             };
-            let cleared = plan.commit_with_user(&guard, None)?;
-            (reservation, cleared)
+            // Even an ordinary turn must exclude a manual reset during transport.
+            let prompt = guard.try_lock_thread_prompt(&id)
+                .map_err(|_| error(500, "threads_unavailable"))?
+                .ok_or_else(|| error(409, "thread_busy"))?;
+            let cleared = if let Some(plan) = pending {
+                // Both pending actions already validate the original transcript at commit.
+                plan.commit_with_user(&guard, None)?
+            } else {
+                let current = guard.get_thread(&id).map_err(|_| error(409, "thread_changed"))?;
+                if current.archived || current.created_at != created_at
+                    || current.clear_events.last().map(|e| &e.handoff_message_id) != boundary.as_ref()
+                {
+                    return Err(error(409, "thread_changed"));
+                }
+                None
+            };
+            (reservation, prompt, cleared)
         };
         Ok(NativeRestoreGuard {
             store,
             id,
             sha: receipt.or(cleared).map(|(sha, _)| sha),
             _reservation: reservation,
+            _prompt: prompt,
         })
     }
 }

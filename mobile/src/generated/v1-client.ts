@@ -236,6 +236,7 @@ export const V1_ROUTES = Object.freeze({
   getThreadsIdBookmark: "/v1/threads/{id}/bookmark",
   postThreadsIdBookmark: "/v1/threads/{id}/bookmark",
   postThreadsIdClear: "/v1/threads/{id}/clear",
+  postThreadsIdContext: "/v1/threads/{id}/context",
   getThreadsIdHealth: "/v1/threads/{id}/health",
   postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
   postThreadsIdLifecycleEvaluate: "/v1/threads/{id}/lifecycle/evaluate",

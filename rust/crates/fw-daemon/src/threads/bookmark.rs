@@ -156,6 +156,7 @@ pub fn bookmark_restore_state(
     let runtime = &profile.runtime;
     let needs_restore = latest.is_some_and(|verified| {
         verified.bookmark.source != BookmarkSource::AutoCompact
+            && !(verified.is_summary_only() && super::auto_clear::is_reset(&verified.bookmark.summary))
             && runtime.last_restore_sha.as_deref()
                 != Some(verified.bookmark.content_sha256.as_str())
     });

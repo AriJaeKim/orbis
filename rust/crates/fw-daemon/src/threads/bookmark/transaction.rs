@@ -13,9 +13,16 @@ pub(in crate::threads) struct BookmarkTransaction {
 impl BookmarkInput {
     pub(in crate::threads) fn handoff(source: BookmarkSource, summary: &str, id: &str) -> Self {
         Self {
+            message_id: Some(id.into()),
+            ..Self::summary(source, summary)
+        }
+    }
+
+    fn summary(source: BookmarkSource, summary: &str) -> Self {
+        Self {
             source,
             summary: summary.into(),
-            message_id: Some(id.into()),
+            message_id: None,
             active_goals: vec![],
             pending_tasks: vec![],
             open_files: vec![],
@@ -27,6 +34,73 @@ impl BookmarkInput {
 }
 
 impl ThreadStore {
+    pub(crate) fn save_t3_snapshot(
+        &self,
+        key: &ThreadKey,
+        summary: &str,
+        now: DateTime<Utc>,
+    ) -> Result<VerifiedBookmark, StoreError> {
+        let _lock = self.thread_lock()?;
+        let mut input = BookmarkInput::summary(BookmarkSource::Manual, summary);
+        input.generation = Some(
+            self.thread_profile(key)?
+                .runtime
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupt("thread generation exhausted".into()))?,
+        );
+        self.save_manual_locked(key, input, now, default_bookmark_writer)
+    }
+
+    /// Record a started fresh turn under one store lock. A clean turn replaces
+    /// the previous handoff only after T3 accepts it, so it cannot be replayed.
+    pub(crate) fn confirm_t3_clear(
+        &self,
+        key: &ThreadKey,
+        expected: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let _lock = self.thread_lock()?;
+        let verified = if let Some(sha) = expected {
+            self.load_bookmark_locked(key)?
+                .filter(|v| v.bookmark.content_sha256 == sha)
+                .ok_or(StoreError::HistoryChanged)?
+        } else {
+            let marker = crate::threads::ThreadRecord::reset_marker();
+            let input = BookmarkInput::summary(BookmarkSource::Manual, &marker);
+            self.stage_clear_bookmark(key, 0, input, now, default_bookmark_writer)?
+                .verified
+        };
+        self.record_clear_locked(key, now, &verified.bookmark, expected.is_some(), None)
+    }
+
+    fn record_clear_locked(
+        &self,
+        key: &ThreadKey,
+        now: DateTime<Utc>,
+        bookmark: &ThreadBookmark,
+        restored: bool,
+        warning: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.edit_profile_locked(key, now, |p| {
+            p.runtime.generation = bookmark.generation;
+            p.runtime.hysteresis_armed = true;
+            p.runtime.prior_compactions = 0;
+            if restored {
+                p.runtime.last_restore = Some(now);
+                p.runtime.last_restore_sha = Some(bookmark.content_sha256.clone());
+                p.runtime.restored_bookmark_sha = Some(bookmark.content_sha256.clone());
+            }
+            p.runtime.last_clear = Some(now);
+            p.runtime.last_bookmark = Some(now);
+            p.runtime.last_bookmark_sha = Some(bookmark.content_sha256.clone());
+            p.runtime.last_bookmark_warning = warning;
+            p.runtime.last_clear_blocked_reason = None;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     fn clear_blocked(&self, key: &ThreadKey, now: DateTime<Utc>, reason: &str) {
         if let Err(err) = self.edit_profile_locked(key, now, |p| {
             p.runtime.last_clear_blocked_reason = Some(reason.into());
@@ -86,23 +160,9 @@ impl BookmarkTransaction {
         now: DateTime<Utc>,
         restored: bool,
     ) -> VerifiedBookmark {
-        let bookmark = &self.verified.bookmark;
-        if let Err(err) = store.edit_profile_locked(key, now, |p| {
-            p.runtime.generation = bookmark.generation;
-            p.runtime.hysteresis_armed = true;
-            p.runtime.prior_compactions = 0;
-            if restored {
-                p.runtime.last_restore = Some(now);
-                p.runtime.last_restore_sha = Some(bookmark.content_sha256.clone());
-                p.runtime.restored_bookmark_sha = Some(bookmark.content_sha256.clone());
-            }
-            p.runtime.last_clear = Some(now);
-            p.runtime.last_bookmark = Some(now);
-            p.runtime.last_bookmark_sha = Some(bookmark.content_sha256.clone());
-            p.runtime.last_bookmark_warning = self.warning;
-            p.runtime.last_clear_blocked_reason = None;
-            Ok(())
-        }) {
+        if let Err(err) =
+            store.record_clear_locked(key, now, &self.verified.bookmark, restored, self.warning)
+        {
             eprintln!("warning: committed clear with stale thread profile: {err}");
         }
         self.verified

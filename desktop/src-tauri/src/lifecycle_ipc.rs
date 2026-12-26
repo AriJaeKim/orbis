@@ -21,6 +21,13 @@ pub(crate) fn allowlisted_code(
 ) -> Option<(&'static str, DaemonNextAction, &'static str)> {
     use DaemonNextAction::{CheckStatus, Configure, Wait};
     let known = match raw {
+        "thread_archived" => ("thread_archived", CheckStatus, "This thread is archived."),
+        "no_handoff_source" => ("no_handoff_source", CheckStatus, "No completed reply to restore."),
+        "context_already_empty" => ("context_already_empty", CheckStatus, "Context is already empty."),
+        "t3_context_queued" => ("t3_context_queued", Wait, "Fresh turn queued. Check T3 before retrying."),
+        "t3_context_unconfirmed" => ("t3_context_unconfirmed", CheckStatus, "Check T3 before retrying. The turn may have started."),
+        "t3_thread_not_found" => ("t3_thread_not_found", CheckStatus, "T3 thread not found."),
+        "t3_offline" => ("t3_offline", CheckStatus, "T3 is offline."),
         "invalid_effective_policy" => (
             "invalid_effective_policy",
             Configure,
@@ -191,6 +198,24 @@ pub fn save_thread_bookmark(
     request_object_client_with(api, "POST", &path, Some(&body), true).map(Value::Object)
 }
 
+fn change_thread_context(api: &LocalApi, thread_key: &str, action: &str) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    if !matches!(action, "clear_context" | "clear_and_restore") {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let body = encode_json_body(&serde_json::json!({ "action": action }))?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/context");
+    request_object_client_with(api, "POST", &path, Some(&body), true).map(Value::Object)
+}
+
+#[tauri::command]
+pub async fn daemon_change_thread_context(
+    thread_key: String,
+    action: String,
+) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| change_thread_context(api, &thread_key, &action)).await
+}
+
 /// `POST /v1/threads/{id}/clear`
 pub fn clear_thread(
     api: &LocalApi,
@@ -357,6 +382,22 @@ mod tests {
             validate_native_thread_id("t3:abc").unwrap_err().code,
             DaemonErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn context_actions_use_the_encoded_thread_key_and_reject_unknown_actions() {
+        for (key, encoded, action) in [
+            ("t3:mcp:1", "t3%3Amcp%3A1", "clear_and_restore"),
+            ("main-console", "orbis%3Amain-console", "clear_context"),
+        ] {
+            let (port, h) = serve_once(http_reply("200 OK", r#"{"schema_version":1}"#));
+            change_thread_context(&api(port), key, action).unwrap();
+            let request = h.join().unwrap();
+            assert!(request.starts_with(&format!("POST /v1/threads/{encoded}/context HTTP/1.1\r\n")));
+            assert!(request.ends_with(&json!({"action": action}).to_string()));
+        }
+        assert_eq!(change_thread_context(&api(unused_port()), "a", "unknown").unwrap_err().code,
+            DaemonErrorCode::InvalidInput);
     }
 
     #[test]

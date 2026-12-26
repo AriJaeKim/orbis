@@ -103,6 +103,7 @@ AUDITED_ROUTES = {
     "/v1/threads/{id}/bookmark": {"GET", "POST"},
     "/v1/threads/{id}/restore": {"POST"},
     "/v1/threads/{id}/lifecycle/evaluate": {"POST"},
+    "/v1/threads/{id}/context": {"POST"},
     "/v1/threads/{id}/clear": {"POST"},
     "/v1/threads/{id}/messages": {"POST"},
     "/v1/threads/{id}/interrupt": {"POST"},

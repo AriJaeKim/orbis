@@ -230,6 +230,7 @@ export const V1_ROUTES = Object.freeze({
   getThreadsIdBookmark: "/v1/threads/{id}/bookmark",
   postThreadsIdBookmark: "/v1/threads/{id}/bookmark",
   postThreadsIdClear: "/v1/threads/{id}/clear",
+  postThreadsIdContext: "/v1/threads/{id}/context",
   getThreadsIdHealth: "/v1/threads/{id}/health",
   postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
   postThreadsIdLifecycleEvaluate: "/v1/threads/{id}/lifecycle/evaluate",
@@ -310,7 +311,7 @@ export function v1Route(operation, id, itemId, query) {
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
       || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore
-      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate)
+      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate || path === V1_ROUTES.postThreadsIdContext)
     return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));

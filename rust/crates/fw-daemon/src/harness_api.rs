@@ -456,13 +456,11 @@ impl HarnessService {
                         thread.created_at,
                         plan.at.to_rfc3339()
                     ));
-                    pending_lifecycle = Some(context::NativePlan(
-                        store,
-                        thread.id,
-                        Pending::Clear(Box::new(plan)),
+                    pending_lifecycle = Some(context::NativePlan::new(
+                        store, &thread, Some(Pending::Clear(Box::new(plan))),
                     ));
-                } else if let Some(pending) = assembly.projection {
-                    pending_lifecycle = Some(context::NativePlan(store, thread.id, pending));
+                } else {
+                    pending_lifecycle = Some(context::NativePlan::new(store, &thread, assembly.projection));
                 }
                 assembly.messages
             }

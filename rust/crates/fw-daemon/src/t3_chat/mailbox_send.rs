@@ -65,7 +65,7 @@ pub(crate) fn target_state(dir: &Path, id: &str) -> TargetState {
         .unwrap_or(TargetState::Unknown)
 }
 
-fn read_target(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<TargetState> {
+pub(super) fn read_target(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<TargetState> {
     // The project join is outer only to tell a missing project from a closed one.
     let row = db
         .query_row(

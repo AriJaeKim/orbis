@@ -10,7 +10,7 @@ use crate::threads::{
 };
 use fw_contract::thread_bookmark::{ThreadBookmarkResponse, ThreadBookmarkSaveResponse};
 
-fn parse_thread_key(raw: &str) -> Result<ThreadKey, Response> {
+pub(super) fn parse_thread_key(raw: &str) -> Result<ThreadKey, Response> {
     decode_query_component(raw)
         .ok()
         .and_then(|id| ThreadKey::parse(&id).ok())

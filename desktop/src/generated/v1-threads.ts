@@ -479,6 +479,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("POST", V1_ROUTES.postThreadsIdBookmark.replace("{id}", threadKey(id))); },
     async postThreadsIdClear<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdClear, id)); },
+    async postThreadsIdContext<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdContext.replace("{id}", threadKey(id))); },
     async getThreadsIdHealth<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {

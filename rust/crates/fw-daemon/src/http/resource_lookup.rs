@@ -318,6 +318,10 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadBookmark(id));
                 }
+                if let Some(id) = rest.strip_suffix("/context") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadContext(id));
+                }
                 if let Some(id) = rest.strip_suffix("/restore") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadRestore(id));

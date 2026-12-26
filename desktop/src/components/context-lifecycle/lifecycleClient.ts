@@ -4,7 +4,7 @@ import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../../b
 import { getDaemonThread } from "../../daemonThreads";
 import { isObj } from "../../daemonValues";
 import { V1_CLIENT } from "../../generated/v1-client";
-import type { ThreadLifecycleEvaluation, ThreadLifecycleObservation } from "../../generated/v1-lifecycle";
+import type { ThreadContextAction, ThreadLifecycleEvaluation, ThreadLifecycleObservation } from "../../generated/v1-lifecycle";
 import type {
   BookmarkRestoreBundle,
   ClearThreadBody,
@@ -62,6 +62,21 @@ export function parseThreadKey(raw: string): ParsedThreadKey {
     throw new Error("Invalid orbis thread key");
   }
   return { key: `orbis:${bare}`, kind: "orbis", nativeId: bare };
+}
+
+export async function changeThreadContext(threadId: string, action: ThreadContextAction) {
+  const { key, kind } = parseThreadKey(threadId);
+  const result = useBrowser()
+    ? await V1_CLIENT.postThreadsIdContext(
+      (method, path) => browserDaemonFetchJson({ method, path, body: { action }, requireSchemaVersion: true }),
+      key,
+    )
+    : await invoke<unknown>("daemon_change_thread_context", { threadKey: key, action });
+  if (!isObj(result) || result.error || result.schema_version !== 1 || result.thread_key !== key ||
+      result.action !== action || (kind === "t3" && !(typeof result.run_id === "string" && result.run_id.trim())) ||
+      (action === "clear_and_restore" && !(typeof result.bookmark_sha256 === "string" && /^[0-9a-f]{64}$/.test(result.bookmark_sha256)))) {
+    throw new Error("Context change unconfirmed. Check this thread before retrying.");
+  }
 }
 
 export function initialThreadSelection(activeId: string): {

@@ -37,19 +37,20 @@ export type {
 } from "./v1-delegation";
 import type {
   HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse, MediaProbeResponse, PreviewFetchRequest,
-  PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse, ThreadLifecycleEvaluation,
-  ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
-  TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse,
-  WorkspaceFileResponse
+  PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse, ThreadContextRequest,
+  ThreadContextResponse, ThreadLifecycleEvaluation, ThreadLifecycleObservation,
+  TraceDeletedResponse, TraceDetailResponse, TraceListResponse, TracePolicyResponse,
+  TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse, WorkspaceFileResponse
 } from "./v1-lifecycle";
 export type {
   DependencyKind, DependencyStatus, HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse,
   MediaKind, MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse, PreviewSnapshotRequest,
-  PreviewSnapshotResponse, PreviewViewport, SettlementState, ThreadLifecycleCacheImpact,
-  ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
-  ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
-  TracePolicyResponse, TraceRetentionPolicy, TraceSummaryRow, TurnDependency, TurnEvent,
-  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse, WorkspaceFileResponse
+  PreviewSnapshotResponse, PreviewViewport, SettlementState, ThreadContextAction,
+  ThreadContextRequest, ThreadContextResponse, ThreadLifecycleCacheImpact, ThreadLifecycleCosts,
+  ThreadLifecycleDecision, ThreadLifecycleEvaluation, ThreadLifecycleObservation,
+  TraceDeletedResponse, TraceDetailResponse, TraceListResponse, TracePolicyResponse,
+  TraceRetentionPolicy, TraceSummaryRow, TurnDependency, TurnEvent, TurnEventKind, TurnEventPayload,
+  TurnEventsResponse, TurnSettlementResponse, WorkspaceFileResponse
 } from "./v1-lifecycle";
 import type {
   AckMessageRequest, AckMessageResponse, DeadTargetsClearRequest, DeadTargetsClearResponse,
@@ -351,6 +352,7 @@ export type V1Requests = {
   patchThreadsId: ThreadPatch;
   postThreadsIdBookmark: ThreadBookmarkSaveRequest;
   postThreadsIdClear: ClearThreadBody;
+  postThreadsIdContext: ThreadContextRequest;
   postThreadsIdInterrupt: ThreadInterruptRequest;
   postThreadsIdLifecycleEvaluate: ThreadLifecycleObservation;
   postThreadsIdMessages: ThreadAppendRequest;
@@ -466,6 +468,7 @@ export type V1Responses = {
   getThreadsIdBookmark: ThreadBookmarkResponse;
   postThreadsIdBookmark: ThreadBookmarkSaveResponse;
   postThreadsIdClear: ThreadClearResponse;
+  postThreadsIdContext: ThreadContextResponse;
   getThreadsIdHealth: ThreadHealthResponse;
   postThreadsIdInterrupt: ThreadInterruptResponse;
   postThreadsIdLifecycleEvaluate: ThreadLifecycleEvaluation;

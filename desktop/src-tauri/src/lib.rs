@@ -804,6 +804,7 @@ pub fn run() {
             lifecycle_ipc::daemon_get_thread_health, lifecycle_ipc::daemon_get_thread_bookmark,
             lifecycle_ipc::daemon_save_thread_bookmark,
             lifecycle_ipc::daemon_clear_thread,
+            lifecycle_ipc::daemon_change_thread_context,
             lifecycle_ipc::daemon_restore_thread_bookmark,
             lifecycle_ipc::daemon_evaluate_thread_lifecycle,
             mailbox_ipc::daemon_list_messages, mailbox_ipc::daemon_send_message, mailbox_ipc::daemon_ack_message,

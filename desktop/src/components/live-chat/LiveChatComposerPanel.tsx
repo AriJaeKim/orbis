@@ -1,5 +1,6 @@
 import { LiveTarget } from "./ChatTarget";
 import { ChatPrompt, FollowUpActions } from "./ChatComposer";
+import { ThreadContextActions } from "../context-lifecycle/ThreadContextActions";
 import { useChatLayoutEffect } from "./useChatLayoutEffect";
 import { TailList, useStickToBottom } from "../../chatViewport";
 import { PendingAttachment, useAttachmentStore, useLiveChatAttachments, type AttachmentStore } from "./LiveChatAttachments";
@@ -175,14 +176,17 @@ export function LiveChatComposerView({
           >
             {state.context.compacting ? "Compacting…" : "Compact Now"}
           </button>
-          <button
+          {recordedThread && state.threadId && onSend && !onClearWithHandoff
+            ? <ThreadContextActions key={state.threadId} threadId={state.threadId}
+                disabled={isStreaming || cancellingRun || state.context.compacting} />
+            : <button
             type="button"
             className="lc-btn"
             disabled={!onClearWithHandoff || isStreaming || cancellingRun || state.context.clearing || state.context.compacting}
             onClick={() => onClearWithHandoff?.()}
           >
             {state.context.clearing ? "Clearing…" : "Clear with Handoff"}
-          </button>
+          </button>}
         </div>
       </div>
 

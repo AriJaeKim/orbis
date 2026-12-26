@@ -154,7 +154,7 @@ def contract_types(spec, routes):
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "WorkspaceFile", "Trace")):
+        elif name.startswith(("ThreadLifecycle", "ThreadContext", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "WorkspaceFile", "Trace")):
             lifecycle += definition
             module = "v1-lifecycle"
         elif name.startswith(("T3", "Bookmark", "ClearThread",
@@ -324,7 +324,7 @@ export function v1Route(operation, id, itemId, query) {
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
       || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore
-      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate)
+      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate || path === V1_ROUTES.postThreadsIdContext)
     return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));
@@ -398,7 +398,7 @@ export function scheduleClient(
             target = f"bind({target}, projectId, true)"
             parameters += ", projectId: string"
         profile = path in {f"/v1/threads/{{id}}/{leaf}" for leaf in (
-            "profile", "health", "bookmark", "restore", "lifecycle/evaluate")}
+            "profile", "health", "bookmark", "restore", "context", "lifecycle/evaluate")}
         if "{id}" in path:
             if profile:
                 target += '.replace("{id}", threadKey(id))'

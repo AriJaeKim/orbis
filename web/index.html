@@ -6160,6 +6160,11 @@ window.__fwCreatePressHold = fwCreatePressHold;
         </button>
       </div>
     </header>
+    <div id="threadContextActions" role="group" aria-label="Thread context" hidden>
+      <button type="button" class="mini-btn" id="threadClearRestore" title="Save the latest reply as a handoff and start a fresh context">Clear &amp; Restore</button>
+      <button type="button" class="mini-btn" id="threadClearContext" title="Start fresh without a handoff">Clear Context</button>
+      <span id="threadContextStatus" role="status" aria-live="polite"></span>
+    </div>
     <div class="orch-stream-wrap">
       <aside id="sideChat" aria-label="Side Chat" hidden>
         <header><strong>Side Chat</strong><button type="button" aria-label="Close Side Chat">×</button></header>

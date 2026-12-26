@@ -727,6 +727,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/thread_main_model.js"),
     ),
     (
+        "thread_context_actions.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_context_actions.js"),
+    ),
+    (
         "context_lifecycle_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/context_lifecycle_panel.js"),
@@ -785,7 +790,7 @@ mod tests {
 
     #[test]
     fn embedded_assets_include_lifecycle_and_mailbox_panels() {
-        for asset in ["context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js", "t3_approval_cards.js"] {
+        for asset in ["thread_context_actions.js", "context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js", "t3_approval_cards.js"] {
             let entry = EMBEDDED_WEB_UI_ASSETS
                 .iter()
                 .find(|(path, _, _)| *path == asset)

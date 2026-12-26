@@ -14,6 +14,7 @@ use std::{path::Path, time::Duration};
 
 pub(crate) mod cache;
 mod cli;
+pub(crate) mod context;
 use cli::{client, run};
 pub(crate) mod history;
 mod journal;

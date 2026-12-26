@@ -1,0 +1,24 @@
+.thread-context-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.orch-page > .thread-context-actions {
+  padding: 6px var(--orch-gutter);
+  border-bottom: 1px solid var(--line, #243049);
+}
+.thread-context-actions button {
+  font: inherit;
+  color: inherit;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  cursor: pointer;
+}
+.thread-context-actions button:enabled:hover { border-color: var(--accent, #8ab4f8); }
+.thread-context-actions button:disabled { opacity: .55; cursor: default; }

@@ -78,6 +78,30 @@
       "title": "Context packets and routine memory"
     },
     {
+      "id": "thread-context-actions",
+      "status": "Live & Wired",
+      "summary": "**Thread context controls** · {status}. Web and Desktop use POST /v1/threads/{id}/context. Clear & Restore saves the most recent completed reply as a verified handoff and starts a fresh context with it. Clear Context asks for confirmation and starts without a handoff. The transcript stays visible. T3 starts a fresh provider turn and waits for your next instruction.",
+      "title": "Thread context controls",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/session_routes/context.rs",
+          "ThreadContextAction::ClearAndRestore"
+        ],
+        [
+          "rust/crates/fw-daemon/src/t3_chat/context.rs",
+          "\"freshContext\": true"
+        ],
+        [
+          "web/assets/thread_context_actions.js",
+          "postThreadsIdContext"
+        ],
+        [
+          "desktop/src/components/context-lifecycle/lifecycleClient.ts",
+          "daemon_change_thread_context"
+        ]
+      ]
+    },
+    {
       "id": "context-precedence-doctor",
       "status": "Live & Wired",
       "summary": "**Context precedence & doctor validation** · {status}. Orbis enforces clear-before-compact precedence (`clear + 40,000 <= compact`) across [context_policy](../rust/crates/fw-daemon/src/context_policy/policy.rs) (Claude 120K/175K, Codex 100K/160K, Antigravity 150K/190K defaults, explicit validation errors without silent clamping, and deterministic v1/v2 legacy migration in [migration.rs](../rust/crates/fw-daemon/src/context_policy/migration.rs)), [verifier.rs](../rust/crates/fw-daemon/src/context_policy/verifier.rs) (deferring blocked clears below the compact backstop, requiring snapshot + SHA verification at clear and backstop compaction with emergency alert fallback, 3600s Claude cache TTL default, and `claude-opus-5-6`/`gpt-6.2-sol`/`gpt-6-luna` profiles), and the shared [context_precedence](../rust/crates/fw-core/src/context_precedence.rs) check wired into `fleet-watch doctor`, daemon startup diagnostics, and policy write validation.",

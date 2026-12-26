@@ -73,7 +73,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::CutoverReadiness | Resource::SafeConsoleCheck | Resource::Threads | Resource::Thread(_)
         | Resource::ThreadMessages(_) | Resource::ThreadClear(_) | Resource::ThreadProfile(_)
         | Resource::ThreadHealth(_) | Resource::ThreadBookmark(_) | Resource::ThreadLifecycle(_)
-        | Resource::ThreadRestore(_) | Resource::ThreadHandoff(_) | Resource::ImportHandoff
+        | Resource::ThreadRestore(_) | Resource::ThreadContext(_) | Resource::ThreadHandoff(_) | Resource::ImportHandoff
         | Resource::ThreadArchive(_) | Resource::ThreadInterrupt(_) | Resource::ContextPolicy
         | Resource::Delegate(_) | Resource::DelegateCancel(_) | Resource::DelegateLogs(_)
         | Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_) | Resource::Reviews

@@ -325,6 +325,31 @@ fn thread_context_replays_redacted_pins_on_next_turn_after_auto_clear() {
 }
 
 #[test]
+fn context_actions_exclude_prepared_prompts_and_drop_old_pins_after_reset() {
+    let dir = crate::storage::tests::TempDir::new("manual-context");
+    let store = crate::threads::ThreadStore::open(dir.path()).unwrap();
+    let (_, thread) = store.append_project_output(
+        "demo", "note", "old pin", Some(json!({"pinned": true})),
+    ).unwrap();
+    let sessions = SessionService::without_runner(store.clone());
+    let service = HarnessService::from_config(config_for("http://127.0.0.1:1234", IO_TIMEOUT));
+    let prepare = || {
+        let req = json!({"target":"bonsai", "model":DEFAULT_BONSAI_MODEL,
+            "thread_id":thread.id, "prompt":"new prompt"});
+        service.prepare_with_sessions(req.to_string().as_bytes(), Some(&sessions)).unwrap()
+    };
+    let stale = prepare();
+    assert!(stale.request.messages.iter().any(|m| m.content.contains("old pin")));
+    let guard = prepare().pending_lifecycle.unwrap().begin().unwrap();
+    assert!(store.try_lock_thread_prompt(&thread.id).unwrap().is_none());
+    drop(guard);
+    let plan = store.get_thread(&thread.id).unwrap().manual_clear(None, chrono::Utc::now()).unwrap();
+    store.commit_auto_clear(plan).unwrap();
+    assert_eq!(service.execute(stale).status, 409);
+    assert_eq!(prepare().request.messages, vec![ChatMessage::user("new prompt")]);
+}
+
+#[test]
 fn thread_context_enforces_hard_byte_budget_on_oversized_history() {
     let dir = temp_sessions_dir("byte-budget");
     let store = crate::threads::ThreadStore::open(&dir).unwrap();
