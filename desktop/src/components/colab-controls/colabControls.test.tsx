@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { KeepAlive } from "../../KeepAlive";
 import {
   COLAB_SETTINGS_PATH,
   COLAB_START_PATH,
@@ -116,6 +117,51 @@ describe("colabControlsApi", () => {
 });
 
 describe("ColabControlsCard", () => {
+  it.each(["success", "failure"])("keeps controls locked during Start after reshow and a stale GET %s", async (outcome) => {
+    let finishRead!: (reply: Response) => void;
+    let finishStart!: (reply: Response) => void;
+    const firstRead = new Promise<Response>((resolve) => { finishRead = resolve; });
+    const start = new Promise<Response>((resolve) => { finishStart = resolve; });
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockReturnValueOnce(firstRead)
+      .mockResolvedValueOnce(jsonResp(makeStatus()))
+      .mockReturnValueOnce(start)
+      .mockResolvedValue(jsonResp(makeStatus({ gpu_tier: "t4" })));
+    const providers = (active: boolean) => (
+      <KeepAlive active={active}><ColabControlsCard fetchImpl={fetchMock} /></KeepAlive>
+    );
+    const view = render(providers(true));
+    const reopen = () => {
+      view.rerender(providers(false));
+      view.rerender(providers(true));
+    };
+
+    // The second GET wins, leaving the first one outstanding during Start.
+    reopen();
+    await screen.findByText("stopped");
+    const tier = screen.getByLabelText("Colab GPU Tier") as HTMLSelectElement;
+    fireEvent.change(tier, { target: { value: "a100" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    reopen();
+    await act(async () => finishRead(outcome === "success"
+      ? jsonResp(makeStatus({ status: "stopping", gpu_tier: "t4" }))
+      : jsonResp({ message: "Old request failed" }, 500)));
+
+    expect(screen.getByRole("button", { name: "Starting…" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Stop" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Refresh" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("checkbox").hasAttribute("disabled")).toBe(true);
+    expect(tier.disabled).toBe(true);
+    expect(tier.value).toBe("a100");
+    expect(screen.getByText("stopped")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([COLAB_STATUS_PATH, COLAB_STATUS_PATH, COLAB_START_PATH]);
+
+    await act(async () => finishStart(jsonResp(makeStatus({ status: "running", gpu_tier: "a100" }))));
+    expect(screen.getByText("running")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" }).hasAttribute("disabled")).toBe(false);
+  });
+
   it("starts with selected tier, toggles 24/7 always_active, and renders structured daemon errors cleanly", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
