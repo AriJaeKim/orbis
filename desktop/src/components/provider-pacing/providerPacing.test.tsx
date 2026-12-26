@@ -136,15 +136,18 @@ describe("provider pacing panel SSR", () => {
 
 describe("provider setup scripts", () => {
   it.each([
-    ["claude", "npm install -g @anthropic-ai/claude-code", "npm install -g @anthropic-ai/claude-code"],
-    ["codex", "npm install -g @openai/codex", "npm install -g @openai/codex"],
-    ["gemini", "npm install -g @google/gemini-cli", "npm install -g @google/gemini-cli"],
+    ["claude", "npm.cmd install -g @anthropic-ai/claude-code", "npm install -g @anthropic-ai/claude-code"],
+    ["codex", "npm.cmd install -g @openai/codex", "npm install -g @openai/codex"],
+    ["gemini", "npm.cmd install -g @google/gemini-cli", "npm install -g @google/gemini-cli"],
     ["bonsai", "python bonsai_mcp_server.py", "python3 bonsai_mcp_server.py"],
     ["ollama", "winget install --id Ollama.Ollama --exact", "brew install ollama"],
   ] as const)("builds both scripts for %s", (id, windowsCommand, unixCommand) => {
     const windows = buildProviderInstallScript(id, "windows");
     expect(windows).toMatchObject({ filename: `${id}-setup.ps1`, command: windowsCommand });
     expect(windows.lines).toContain(windows.command);
+    expect(windows.lines.join("\n")).toContain(
+      `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\${windows.filename}`,
+    );
     expect(windows.lines[windows.lines.length - 1]).toBe("exit $LASTEXITCODE");
 
     const unix = buildProviderInstallScript(id, "unix");

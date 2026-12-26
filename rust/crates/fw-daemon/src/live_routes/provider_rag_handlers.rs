@@ -79,8 +79,14 @@ pub(super) fn provider_script_next_hint(provider: &str, status: &str) -> Option<
         "claude" => Some(
             "Update or install the Claude CLI (claude update when installed), sign in, or set ANTHROPIC_API_KEY.",
         ),
+        "codex" if cfg!(windows) => Some(
+            "Update or install the Codex CLI (npm.cmd install -g @openai/codex@latest), sign in, or set OPENAI_API_KEY.",
+        ),
         "codex" => Some(
             "Update or install the Codex CLI (npm install -g @openai/codex@latest), sign in, or set OPENAI_API_KEY.",
+        ),
+        "gemini" if cfg!(windows) => Some(
+            "Update or install the Gemini/Antigravity CLI (npm.cmd install -g @google/gemini-cli@latest), sign in, or set GEMINI_API_KEY.",
         ),
         "gemini" => Some(
             "Update or install the Gemini/Antigravity CLI (npm install -g @google/gemini-cli@latest), sign in, or set GEMINI_API_KEY.",

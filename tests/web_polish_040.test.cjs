@@ -218,6 +218,47 @@ test("conflict copy preserves edits made while POST is outstanding", async () =>
   assert.equal(ctx.dirty.size, 0);
 });
 
+test("provider scripts and AI prompts follow the selected shell under Restricted PowerShell", t => {
+  const w = dom(t, '<textarea id="orchDraft"></textarea>');
+  w.ORBIS_PACING_MODES = ORBIS_PACING_MODES;
+  w.eval(require("./support/web_page.cjs").bundle("w4-controls-suite.js"));
+  const api = w.FW_WAVE4_CONTROLS;
+  const draft = w.document.getElementById("orchDraft");
+  const click = label => [...w.document.querySelectorAll("button")].find(b => b.textContent === label).click();
+  for (const [id, pkg] of [["codex", "@openai/codex"], ["gemini", "@google/gemini-cli"]]) {
+    const control = api.createInstallScriptControl(id);
+    w.document.body.append(control);
+    click("Windows");
+    for (const platform of ["ps", "sh"]) {
+      const ps = platform === "ps";
+      const suffix = ps ? ".cmd" : "";
+      const install = `npm${suffix} install -g ${pkg}@latest`;
+      const verify = `${id}${suffix} --version`;
+      const lines = api.buildInstallScript(id, platform);
+      assert.ok(lines.includes(install));
+      assert.ok(lines.includes(verify));
+      const script = lines.join("\n");
+      if (ps) {
+        assert.match(script, /Get-Command npm\.cmd /);
+        assert.doesNotMatch(script, /\b(?:npm|codex|gemini) /);
+        assert.ok(script.includes(`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\update-or-install-${id}.ps1`));
+        assert.equal(control.querySelector("code").textContent, install);
+      } else {
+        assert.match(script, /command -v npm /);
+        assert.doesNotMatch(script, /\.cmd|powershell\.exe/);
+      }
+      click("View Update / Install Script");
+      if (!ps) click("Bash (.sh)");
+      assert.equal([...w.document.querySelectorAll(".fw4-lt")].map(el => el.textContent).join("\n"), script);
+      click("Ask AI to Install / Update");
+      assert.ok(draft.value.includes(install));
+      assert.ok(draft.value.includes(verify));
+      draft.value = "";
+    }
+    control.remove();
+  }
+});
+
 test("pace controls preserve fractional values, serialize field patches and invalidate obsolete saves", async t => {
   const w = dom(t), jobs = new Map(), writes = [], gate = Promise.withResolvers();
   let seq = 0;
