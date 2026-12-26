@@ -324,6 +324,9 @@ textarea.token { width: 100%; box-sizing: border-box; resize: vertical; margin-t
 .fw-card-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .fw-icon-btn { width: 26px; height: 26px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; font-size: 15px; line-height: 1; padding: 0; }
 .fw-icon-btn:hover { color: var(--text); border-color: var(--muted); }
+@media (pointer: coarse) {
+  .fw-icon-btn, .banner button, .fw-error-banner button { min-width: 42px; min-height: 42px; }
+}
 
 /* Dismissible & minimizable GUIDE banner */
 .guide-banner { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; background: var(--panel); border: 1px solid var(--info-line); border-radius: var(--radius); padding: 12px 14px; min-width: 0; max-width: 100%; }

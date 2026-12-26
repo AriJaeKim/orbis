@@ -1,12 +1,58 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
+import { ViewActive } from "../KeepAlive";
 import { apiJson } from "../panelWorkbench/panelFeeds";
 import { FleetThreads } from "./FleetThreads";
 
 vi.mock("../panelWorkbench/panelFeeds", () => ({ apiJson: vi.fn() }));
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.mocked(apiJson).mockReset();
+});
+
+it.each(["Fleet view", "window"])("marks readings stale on %s resume and ignores an older completion", async target => {
+  vi.useFakeTimers();
+  const reading = (name: string) => ({
+    hosts: [{ host_id: "desk", host_name: name, status: "online", threads: [] }],
+  });
+  let finishOld!: (value: ReturnType<typeof reading>) => void;
+  vi.mocked(apiJson)
+    .mockResolvedValueOnce(reading("Initial"))
+    .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+    .mockResolvedValueOnce(reading("Current"));
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const fleet = (active: boolean) => <ViewActive.Provider value={active}><FleetThreads /></ViewActive.Provider>;
+  const { rerender } = render(fleet(true));
+  function show(visible: boolean) {
+    if (target === "Fleet view") rerender(fleet(visible));
+    else {
+      hidden.mockReturnValue(!visible);
+      fireEvent(document, new Event("visibilitychange"));
+    }
+  }
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByText("0 active")).toBeTruthy();
+  show(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+  expect(apiJson).toHaveBeenCalledTimes(1);
+  show(true);
+  expect(screen.getByRole("status").textContent).toMatch(/refreshing/i);
+  expect(screen.getByText("Initial")).toBeTruthy();
+  expect(screen.queryByText("0 active")).toBeNull();
+  show(false);
+  show(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByText("Current")).toBeTruthy();
+  expect(screen.getByText("0 active")).toBeTruthy();
+  expect(screen.queryByRole("status")).toBeNull();
+  await act(async () => { finishOld(reading("Outdated")); });
+  expect(screen.getByText("Current")).toBeTruthy();
+  expect(screen.queryByText("Outdated")).toBeNull();
+});
 
 it("groups live work by computer and keeps offline counts unknown", async () => {
   vi.mocked(apiJson).mockResolvedValue({

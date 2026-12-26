@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Suspense, type ComponentProps, type JSX } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -14,7 +14,16 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 /// Stands in for a modal chunk that cannot load: it fails whether the modal is open or closed.
-const broken = vi.hoisted(() => ({ modals: false }));
+const broken = vi.hoisted(() => ({
+  modals: false,
+  loadSettings: vi.fn<() => Promise<{ default: typeof import("./OnboardingModal").OnboardingModal }>>(),
+}));
+
+vi.mock("./lazyPanels", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./lazyPanels")>();
+  const settings = real.lazyPanel(broken.loadSettings);
+  return { ...real, OnboardingModal: settings.Panel, preloadOnboarding: settings.preload };
+});
 
 vi.mock("./components/add-provider/AddProviderModal", async (importOriginal) => {
   const real = await importOriginal<typeof import("./components/add-provider/AddProviderModal")>();
@@ -284,17 +293,63 @@ describe("cold lazy load", () => {
     broken.modals = true;
     serveDaemon();
     render(<App initialView="providers" />);
-    const open = async () => fireEvent.click(await screen.findByRole("button", { name: opener }));
+    const trigger = await screen.findByRole("button", { name: opener });
+    trigger.focus();
     const close = () => screen.queryByRole("button", { name: `Close ${name}` });
 
-    await open();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name });
+    expect(dialog.classList.contains("onboarding-backdrop")).toBe(true);
+    expect(dialog.closest(".shell-main")).toBeNull();
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const retry = within(dialog).getByRole("button", { name: `Retry ${name}` });
+    expect(document.activeElement).toBe(retry);
+    fireEvent.keyDown(retry, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(close());
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(close()).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
     fireEvent.click(await screen.findByRole("button", { name: `Close ${name}` }));
     await nextTask();
     expect(close()).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
 
-    // Opening it again still reports the failure.
-    await open();
-    expect(await screen.findByRole("button", { name: `Close ${name}` })).toBeTruthy();
+  it("retries a missing Settings chunk only on demand and releases the shell on dismissal", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    broken.loadSettings.mockRejectedValueOnce(new Error("chunk missing"))
+      .mockRejectedValueOnce(new Error("still missing"))
+      .mockImplementationOnce(async () => ({ default: (await import("./OnboardingModal")).OnboardingModal }));
+    serveDaemon();
+    render(<App initialView="diagnostics" />);
+    const trigger = await screen.findByRole("button", { name: "Edit Safety Profile" });
+    const shell = trigger.closest<HTMLElement>(".shell-main")!;
+    trigger.focus();
+    fireEvent.click(trigger);
+    const retry = await screen.findByRole("button", { name: "Retry Settings" });
+    expect(shell.inert).toBe(true);
+    expect(document.activeElement).toBe(retry);
+    fireEvent.keyDown(retry, { key: "k", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
+    fireEvent.click(retry);
+    const close = await screen.findByRole("button", { name: "Close Settings" });
+    expect(broken.loadSettings).toHaveBeenCalledTimes(2);
+    fireEvent.click(close);
+    await nextTask();
+    expect(broken.loadSettings).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(shell.inert).toBe(false);
+    expect(shell.hasAttribute("aria-hidden")).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog");
+    expect(broken.loadSettings).toHaveBeenCalledTimes(3);
+    expect(within(dialog).queryByRole("button", { name: "Retry Settings" })).toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(trigger);
   });
 
   it("shows the fallback, survives a failed chunk and loads on retry", async () => {

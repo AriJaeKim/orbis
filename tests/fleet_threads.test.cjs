@@ -6,6 +6,88 @@ const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const asset = file => fs.readFileSync("web/assets/" + file, "utf8");
 
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const reading = name => ({
+  ok: true, json: async () => ({ hosts: [{ host_name: name, status: "online", threads: [] }] }),
+});
+
+async function setup(t, fetch) {
+  const dom = new JSDOM('<section id="tab-fleet"><div id="fleetThreads"></div></section>',
+    { runScripts: "outside-only", pretendToBeVisual: true });
+  const win = dom.window;
+  t.after(() => win.close());
+  let tick;
+  win.fwVisibleInterval = fn => { tick = fn; };
+  win.fwPrivateFetch = fetch;
+  win.routes = await import("data:text/javascript;base64," + Buffer.from(asset("generated/v1-routes.js")).toString("base64"));
+  win.eval(asset("operator_panel.js"));
+  win.eval(asset("bundles/fleet-threads.js").replace('import("/assets/generated/v1-routes.js")', "Promise.resolve(window.routes)"));
+  const tab = win.document.getElementById("tab-fleet");
+  const root = win.document.getElementById("fleetThreads");
+  return { tick, root, tab, hide(hidden) {
+    Object.defineProperty(win.document, "hidden", { configurable: true, value: hidden });
+    win.document.dispatchEvent(new win.Event("visibilitychange"));
+  } };
+}
+
+test("Fleet marks retained rows stale on tab and page resume and discards a late body", async t => {
+  const old = Promise.withResolvers();
+  const current = Promise.withResolvers();
+  const signals = [];
+  const { root, tab, hide, tick } = await setup(t, async (_, { signal }) => {
+    signals.push(signal);
+    if (signals.length === 1) return reading("Initial");
+    if (signals.length === 2) return { ok: true, json: () => old.promise };
+    return current.promise;
+  });
+  tab.classList.add("is-active");
+  await flush();
+  assert.match(root.textContent, /0 active/);
+  tab.classList.remove("is-active");
+  await flush();
+  tab.classList.add("is-active");
+  await flush();
+  assert.match(root.querySelector('[role="status"]').textContent, /refreshing/i);
+  assert.match(root.textContent, /Initial/);
+  assert.doesNotMatch(root.textContent, /0 active/);
+  assert.equal(root.querySelector(".tag.ok"), null);
+  hide(true);
+  assert.equal(signals[1].aborted, true);
+  hide(false);
+  const resumed = tick();
+  await flush();
+  assert.equal(signals.length, 3);
+  assert.match(root.textContent, /refreshing/i);
+  current.resolve(reading("Current"));
+  await resumed;
+  old.resolve(await reading("Old").json());
+  await flush();
+  assert.match(root.textContent, /Current/);
+  assert.match(root.textContent, /0 active/);
+  assert.doesNotMatch(root.textContent, /Old|refreshing/i);
+});
+
+test("a timed-out request releases the next Fleet poll even if fetch ignores abort", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stalled = Promise.withResolvers();
+  const signals = [];
+  const { root, tab, tick } = await setup(t, (_, { signal }) => {
+    signals.push(signal);
+    return signals.length === 1 ? stalled.promise : Promise.resolve(reading("Recovered"));
+  });
+  tab.classList.add("is-active");
+  await flush();
+  await tick();
+  assert.equal(signals.length, 1);
+  t.mock.timers.tick(10000);
+  assert.equal(signals[0].aborted, true);
+  assert.match(root.textContent, /unavailable/);
+  await tick();
+  stalled.reject(new Error("late failure"));
+  await flush();
+  assert.match(root.textContent, /Recovered/);
+});
+
 test("Fleet renders host badges and live work, pauses hidden polls and never invents an offline count", async t => {
   const html = fs.readFileSync("web/index.html", "utf8");
   assert.ok(html.includes('src="/assets/bundles/fleet-threads.js"'));

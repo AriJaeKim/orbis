@@ -3,7 +3,7 @@ import { V1_CLIENT } from "../generated/v1-client";
 import { HostBadge } from "../HostBadge";
 import { useViewActive } from "../KeepAlive";
 import { apiJson } from "../panelWorkbench/panelFeeds";
-import { isPageHidden, startVisibleInterval } from "../useIdlePreload";
+import { usePageHidden } from "../useIdlePreload";
 import "./fleetMeshSharing.css";
 
 const POLL_MS = 5000;
@@ -43,32 +43,41 @@ async function loadActivity(): Promise<Network> {
 
 export function FleetThreads() {
   const active = useViewActive();
+  const hidden = usePageHidden();
+  const visible = active && !hidden;
   const [network, setNetwork] = useState<Network | null | undefined>();
+  const [stale, setStale] = useState(false);
   // eslint-disable-next-line no-restricted-syntax -- Subscribe to daemon activity only while Fleet is open.
   useEffect(() => {
-    if (!active) return;
+    if (!visible) {
+      setStale(true);
+      return;
+    }
     let disposed = false;
     let busy = false;
     async function refresh() {
-      if (isPageHidden() || busy) return;
+      if (busy) return;
       busy = true;
       const result = await loadActivity().catch(() => null);
-      if (!disposed) setNetwork(result);
+      if (disposed) return;
+      setNetwork(result);
+      setStale(false);
       busy = false;
     }
     void refresh();
-    const stop = startVisibleInterval(refresh, POLL_MS);
-    return () => { disposed = true; stop(); };
-  }, [active]);
+    const timer = window.setInterval(refresh, POLL_MS);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [visible]);
   if (!network) return <p className="muted">{network === null ? "Network activity unavailable." : "Loading live threads..."}</p>;
   return <div className="fms-card-body">
+    {stale && <p className="muted" role="status">Refreshing network activity. Showing previous results.</p>}
     {network.hosts.map(host => (
       <section key={host.host_id} aria-label={host.host_name}>
         <div className="fms-header-pills">
           <HostBadge name={host.host_name} className="fms-pill" />
-          <span className={host.threads ? "fms-pill fms-pill-ok" : "fms-pill"}>{host.status}</span>
+          <span className={host.threads && !stale ? "fms-pill fms-pill-ok" : "fms-pill"}>{host.status}</span>
           {host.is_local && <span className="muted">This computer</span>}
-          {host.threads && <span className="muted">{host.partial ? "Partial results" : host.threads.length + " active"}</span>}
+          {host.threads && !stale && <span className="muted">{host.partial ? "Partial results" : host.threads.length + " active"}</span>}
         </div>
         {host.threads?.map(row => (
           <div className="fleet-activity-row" key={row.source + ":" + row.thread_id}>

@@ -178,7 +178,7 @@ export async function loadResource<T>(
   return applyLoadResult(settled, previous, fallback, offlineEnv);
 }
 
-/// Use useLayoutEffect in browser/WebView2 (so `inert` clears before child useEffect restores focus)
+/// Use useLayoutEffect in browser/WebView2 (so the shell captures focus before modal effects run)
 /// while avoiding React SSR warnings in renderToStaticMarkup unit tests.
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -250,9 +250,8 @@ export function App(
   useFullDelegate(selectedSubagentId, workspace, setWorkspace, delegateSeqRef);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
   const [onboarding, setOnboarding] = useState<OnboardingState>(() => loadOnboardingState());
-  // Keep the modal mounted after its first open so it can restore focus on close.
-  const [onboardingOpen, setOnboardingOpen] = useState<boolean | null>(() =>
-    shouldShowOnboarding(loadOnboardingState(), getBrowserStorage() !== null) ? true : null,
+  const [onboardingOpen, setOnboardingOpen] = useState(() =>
+    shouldShowOnboarding(loadOnboardingState(), getBrowserStorage() !== null),
   );
   const [minimized, setMinimized] = useState<Record<string, boolean>>(() => loadMinimizedMap());
   const [guideDismissed, setGuideDismissed] = useState<boolean>(() => loadGuideDismissed());
@@ -282,6 +281,7 @@ export function App(
 
   const modeSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const shellBgRef = useRef<HTMLDivElement | null>(null);
+  const modalOpener = useRef<HTMLElement | null>(null);
 
   const handleSelectMode = useCallback((nextMode: ExperienceMode) => { setMode(nextMode); saveMode(nextMode); }, []);
 
@@ -311,12 +311,21 @@ export function App(
     setOnboardingOpen(false);
   }, []);
 
+  const shellInert = onboardingOpen || addProviderOpen || newProjectOpen || cmdkOpen;
   useIsomorphicLayoutEffect(() => {
-    const el = shellBgRef.current as (HTMLDivElement & { inert?: boolean }) | null;
-    if (el) {
-      el.inert = Boolean(onboardingOpen) || cmdkOpen || addProviderOpen || newProjectOpen;
+    const shell = shellBgRef.current;
+    if (!shell) return;
+    if (shellInert) {
+      const opener = document.activeElement;
+      // The Mode menu item disappears when selected. Its trigger remains in the shell.
+      modalOpener.current = opener instanceof HTMLElement && shell.contains(opener) ? opener : modeSwitcherBtnRef.current;
     }
-  }, [onboardingOpen, cmdkOpen, addProviderOpen, newProjectOpen]);
+    shell.inert = shellInert;
+    if (!shellInert) {
+      modalOpener.current?.focus();
+      modalOpener.current = null;
+    }
+  }, [shellInert]);
 
   const toggleCommandPalette = useCallback(() => {
     if (addProviderOpen || newProjectOpen) return;
@@ -1023,10 +1032,6 @@ export function App(
     window.addEventListener(DEEP_LINK_EVENT, onLink);
     return () => window.removeEventListener(DEEP_LINK_EVENT, onLink);
   }, []);
-  // A modal's chunk is fetched the first time it opens; after that it stays mounted as before.
-  const openedModals = useRef({ addProvider: false, newProject: false });
-  openedModals.current.addProvider ||= addProviderOpen;
-  openedModals.current.newProject ||= newProjectOpen;
 
   const commandPaletteActions: CommandPaletteAction[] = [
     {
@@ -1184,7 +1189,7 @@ export function App(
 
   return (
     <div className="shell" data-mode={mode} style={themeCssVars}>
-      <div className="shell-main" ref={shellBgRef} aria-hidden={(onboardingOpen || cmdkOpen || addProviderOpen || newProjectOpen) || undefined}>
+      <div className="shell-main" ref={shellBgRef} aria-hidden={shellInert || undefined}>
         <nav className="nav" aria-label={PUBLIC_BRAND_TITLE}>
           <div className="brand"><span className="mark" aria-hidden />{PUBLIC_BRAND_TITLE}</div>
           <NavTabs tabs={VIEWS} active={view} onSelect={selectView} onIntent={preloadView} label="Sections" orientation="horizontal" />
@@ -1283,7 +1288,7 @@ export function App(
                     threadPills={threadsOpen ? undefined : prompterThreadPills}
                     onSelectThread={handleSelectThread}
                     executionStage={activeExecutionStage}
-                    disableEscape={!prompter.open || Boolean(onboardingOpen) || subagentsOpen || cmdkOpen || addProviderOpen || newProjectOpen}
+                    disableEscape={!prompter.open || shellInert || subagentsOpen}
                     onBack={() => setPrompter(closePrompter())}
                     sideChats={threadsOpen ? undefined : sideChatItems}
                     activeSideChatId={selectedThreadId}
@@ -1501,7 +1506,7 @@ export function App(
                   renderDetail={(id) => live && id.startsWith("t3:")
                     ? <PanelErrorBoundary key={id} name="Transcript"><T3ThreadTranscript threadId={id} /></PanelErrorBoundary>
                     : null}
-                  disableEscape={Boolean(onboardingOpen) || cmdkOpen || addProviderOpen}
+                  disableEscape={shellInert}
                   onClose={closeAgents}
                 />
               </Suspense>
@@ -1509,15 +1514,14 @@ export function App(
           </div>
         )}
       </div>
-      {onboardingOpen !== null && (
-        <PanelErrorBoundary name="Settings" onDismiss={handleCancelOnboarding}>
+      {onboardingOpen && (
+        <PanelErrorBoundary modal name="Settings" onDismiss={handleCancelOnboarding}>
           <Suspense fallback={null}>
             <OnboardingModal
               open={onboardingOpen}
               isReopen={onboarding.completed}
               initialMode={mode}
               initialEnvelope={onboarding.proEnvelope}
-              returnFocusRef={modeSwitcherBtnRef}
               onComplete={handleCompleteOnboarding}
               onSkip={handleSkipOnboarding}
               onCancel={handleCancelOnboarding}
@@ -1531,11 +1535,8 @@ export function App(
         onClose={() => setCmdkOpen(false)}
         actions={commandPaletteActions}
       />
-      {openedModals.current.addProvider && (
-        <PanelErrorBoundary name="Add provider" onDismiss={() => {
-          openedModals.current.addProvider = false;
-          setAddProviderOpen(false);
-        }}>
+      {addProviderOpen && (
+        <PanelErrorBoundary modal name="Add provider" onDismiss={() => setAddProviderOpen(false)}>
           <Suspense fallback={null}>
             <AddProviderModal
               open={addProviderOpen}
@@ -1545,11 +1546,8 @@ export function App(
           </Suspense>
         </PanelErrorBoundary>
       )}
-      {openedModals.current.newProject && (
-        <PanelErrorBoundary name="New project" onDismiss={() => {
-          openedModals.current.newProject = false;
-          setNewProjectOpen(false);
-        }}>
+      {newProjectOpen && (
+        <PanelErrorBoundary modal name="New project" onDismiss={() => setNewProjectOpen(false)}>
           <Suspense fallback={null}>
             <NewProjectModal
               open={newProjectOpen}
