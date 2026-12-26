@@ -8,7 +8,11 @@ use std::{
 };
 
 #[derive(Default, Clone)]
-pub(crate) struct RefillRepos(Option<Arc<Repositories>>);
+pub(crate) struct RefillRepos {
+    known: Option<Arc<Repositories>>,
+    #[cfg(test)]
+    unverified: bool,
+}
 
 struct Repositories {
     service: Arc<WorktreeService>,
@@ -70,11 +74,21 @@ impl RefillRepos {
             .iter()
             .map(|p| (p.clone(), slug(p)))
             .collect();
-        Self(Some(Arc::new(Repositories { service, entries })))
+        Self {
+            known: Some(Arc::new(Repositories { service, entries })),
+            #[cfg(test)]
+            unverified: false,
+        }
+    }
+
+    /// Accepts any checkout, for scheduler tests that do not cover ownership.
+    #[cfg(test)]
+    pub fn unverified() -> Self {
+        Self { known: None, unverified: true }
     }
 
     fn resolve(&self, key: &str) -> Option<(&Repositories, &PathBuf, Option<&str>)> {
-        let repos = self.0.as_ref()?;
+        let repos = self.known.as_ref()?;
         let key = key.replace('\\', "/");
         let mut matches = repos.entries.iter().filter(|(path, name)| {
             name.as_ref() == Some(&key) || local_name(path).as_ref() == Some(&key)
@@ -111,6 +125,10 @@ impl RefillRepos {
         head: Option<&str>,
         pr: bool,
     ) -> bool {
+        #[cfg(test)]
+        if self.unverified {
+            return true;
+        }
         (!pr || branch.is_some())
             && self.owns(key, path)
             && branch.is_none_or(|name| {

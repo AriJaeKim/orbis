@@ -85,7 +85,7 @@ fn slot_refill_counts_other_permits_acquired_after_claim() {
     let mut samples = vec![];
     let result = ledger
         .refill(
-            &mut Default::default(),
+            &mut crate::worktrees::RefillChecks::unverified(),
             &id,
             |load| {
                 samples.push(load);
@@ -122,7 +122,7 @@ fn slot_refill_preserves_persisted_parent_when_launch_query_fails() {
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner);
     let mut calls = 0;
     let result = ledger.refill(
-        &mut Default::default(),
+        &mut crate::worktrees::RefillChecks::unverified(),
         &id,
         |_| {
             calls += 1;
@@ -521,6 +521,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             crate::auto_policy::AutoPolicyStore::new(&dir),
             json!({"codex":{"enabled":enabled}}),
         );
+        runtime.repos = crate::worktrees::RefillRepos::unverified();
         runtime.sample_heavy = || Some(0);
         runtime.sample_cpu = || Some(20.);
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
@@ -724,7 +725,7 @@ fn refill_permission(
         fs::write(&svc.managed_policy_path, policy.to_string()).unwrap();
     }
     let before = svc.list_threads().unwrap();
-    let outcome = ledger.refill(&mut Default::default(), &id, |_| Ok(()), &svc, provider, (model, None), &rev).unwrap();
+    let outcome = ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &id, |_| Ok(()), &svc, provider, (model, None), &rev).unwrap();
     let launched = runner.recorded_runs().pop().map(|run| {
         let ceiling = svc.thread_store().lock().unwrap().permission_ceiling(&run.parent_thread_id).unwrap();
         (ceiling, run.plan.args)
@@ -739,24 +740,35 @@ fn refill_permission(
 fn slot_refill_permission_follows_task_kind_and_managed_limit() {
     const CODEX: (&str, &str) = ("codex", "gpt-6.3-astra");
     const CLAUDE: (&str, &str) = ("claude", "claude-opus-5-5");
-    // Claude's `dontAsk` is only produced by Auto.
-    for (title, ceiling, limit, (provider, model), arg) in [
-        ("Improve documentation", "auto", None, CODEX, "workspace-write"),
-        ("Improve documentation", "auto", None, CLAUDE, "dontAsk"),
-        ("Improve documentation", "auto", Some("auto"), CLAUDE, "dontAsk"),
-        ("[read-only] Review documentation", "supervised", None, CODEX, "read-only"),
-        ("[read-only] Review documentation", "supervised", None, CLAUDE, "plan"),
-        ("[portable read-only] Review documentation", "supervised", Some("auto-accept-edits"), CLAUDE, "plan"),
+    const AGY: (&str, &str) = ("antigravity", "gemini-4-neon");
+    const WRITE: &str = "Improve documentation";
+    let edits = Some("auto-accept-edits");
+    for (title, limit, (provider, model), arg) in [
+        (WRITE, None, CODEX, "workspace-write"),
+        (WRITE, None, CLAUDE, "acceptEdits"),
+        (WRITE, None, AGY, "accept-edits"),
+        (WRITE, edits, CODEX, "workspace-write"),
+        (WRITE, edits, CLAUDE, "acceptEdits"),
+        (WRITE, edits, AGY, "accept-edits"),
+        ("[read-only] Review documentation", None, CODEX, "read-only"),
+        ("[read-only] Review documentation", None, CLAUDE, "plan"),
+        ("[read-only] Review documentation", None, AGY, "plan"),
+        // The first word does not decide access. Only the prefix does.
+        ("[read-only] Investigate crash", None, CODEX, "read-only"),
+        ("[read-only] Investigate crash", Some("approval-required"), CLAUDE, "plan"),
+        ("[portable read-only] Summarize PR", None, CODEX, "read-only"),
+        (" [Portable Read-Only] Summarize PR", None, AGY, "plan"),
     ] {
         let (outcome, launched, _) = refill_permission(title, provider, model, limit);
         assert_eq!(outcome, "launched", "{title} {provider} {limit:?}");
         let (saved, args) = launched.unwrap();
+        let ceiling = if title == WRITE { "auto_accept_edits" } else { "supervised" };
         assert_eq!(saved, ceiling, "{title} {provider}");
         assert!(args.iter().any(|a| a == arg), "{title} {provider}: {args:?}");
     }
     // A stricter limit starts nothing and leaves no parent thread or claim.
-    for limit in ["auto-accept-edits", "approval-required"] {
-        assert_eq!(refill_permission("Improve documentation", CODEX.0, CODEX.1, Some(limit)),
-            ("launch_failed", None, true), "{limit}");
+    for (provider, model) in [CODEX, CLAUDE, AGY] {
+        assert_eq!(refill_permission(WRITE, provider, model, Some("approval-required")),
+            (crate::managed::MODE_DENIED, None, true), "{provider}");
     }
 }

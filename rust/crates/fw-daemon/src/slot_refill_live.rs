@@ -187,6 +187,8 @@ fn backlog(
             let pr: bool = row.get(11)?;
             let mut path = row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty());
             let light = burn::light_task(&title).is_some();
+            // A worker that can edit needs the same proof as an imported item.
+            let verify = row.get(12)? || (automatic && !burn::read_only(&title));
             let portable = light && burn::portable(&title);
             let provision = path.is_none();
             if !portable && provision && automatic && let Some(plan) = repos.plan(&repo, &id, branch.as_deref().filter(|s| !s.is_empty()), head.as_deref(), pr) {
@@ -209,7 +211,7 @@ fn backlog(
                 is_heavy_local: !light,
                 remote_eligible: portable,
                 conflict_key: if portable { None } else { path },
-            }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?), project, refill_mode)))
+            }, provision, verify.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?), project, refill_mode)))
         }).ok()?;
     let mut skipped_for_capacity = false;
     let mut last_position = None;
@@ -419,7 +421,8 @@ impl SlotRefillRuntime {
     #[cfg(test)]
     pub(crate) fn new(store: crate::auto_policy::AutoPolicyStore) -> Self {
         // Use known CPU in the steady band so the fixture keeps its base slot count.
-        Self { sample_heavy: || Some(0), sample_cpu: || Some(72.0), ..Self::with_providers(store, Value::Null) }
+        Self { sample_heavy: || Some(0), sample_cpu: || Some(72.0),
+            repos: crate::worktrees::RefillRepos::unverified(), ..Self::with_providers(store, Value::Null) }
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
@@ -657,7 +660,7 @@ pub(crate) fn tick(
                     if approval_held {
                         held.record(&route.position);
                     }
-                    if policy.elastic && (approval_held || matches!(outcome, "conflict" | "provision_failed")) {
+                    if policy.elastic && (approval_held || matches!(outcome, "conflict" | "provision_failed" | crate::managed::MODE_DENIED)) {
                         routes.resting.rest_task(&candidate.task_id);
                     }
                     if outcome == "launched" {
@@ -666,7 +669,7 @@ pub(crate) fn tick(
                         current = current.map(|n| n.saturating_add(1));
                     } else if outcome == "stream_limit" && current.is_some_and(|n| n < cap) {
                         continue;
-                    } else if !matches!(outcome, "conflict" | "provider_held" | "provision_failed") {
+                    } else if !matches!(outcome, "conflict" | "provider_held" | "provision_failed" | crate::managed::MODE_DENIED) {
                         stopped_early = true;
                         break;
                     }
@@ -678,7 +681,7 @@ pub(crate) fn tick(
                         launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
                     )
                 };
-                if launched > 0 && matches!(outcome, "conflict" | "stream_limit" | "provider_held" | "project_budget") {
+                if launched > 0 && matches!(outcome, "conflict" | "stream_limit" | "provider_held" | "project_budget" | crate::managed::MODE_DENIED) {
                     "launched"
                 } else {
                     outcome

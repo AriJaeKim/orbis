@@ -47,6 +47,11 @@ impl Default for RefillChecks {
 
 impl RefillChecks {
     #[cfg(test)]
+    pub(crate) fn unverified() -> Self {
+        Self { repos: RefillRepos::unverified(), ..Default::default() }
+    }
+
+    #[cfg(test)]
     pub(crate) fn remaining_probes(&self) -> usize {
         self.remaining
     }

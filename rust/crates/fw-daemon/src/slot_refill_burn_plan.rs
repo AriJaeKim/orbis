@@ -547,6 +547,12 @@ pub(crate) fn portable(title: &str) -> bool {
         .starts_with("[portable read-only] ")
 }
 
+/// The prefix alone decides write access, whatever the task's first word is.
+pub(crate) fn read_only(title: &str) -> bool {
+    let title = title.trim_start().to_ascii_lowercase();
+    title.starts_with("[read-only]") || title.starts_with("[portable read-only]")
+}
+
 pub(crate) fn light_task(title: &str) -> Option<&'static str> {
     let title = title.trim_start().to_ascii_lowercase();
     let task = title

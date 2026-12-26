@@ -3,6 +3,7 @@ use crate::web_host_routes::provider_name_aliases;
 use fw_core::managed_policy::{ManagedPolicy, read_system_managed_policy};
 
 pub(crate) const DENIED: &str = "managed_provider_denied";
+pub(crate) const MODE_DENIED: &str = "runtime_mode_ceiling_exceeded";
 pub(crate) const UNAVAILABLE: &str = "managed_policy_unavailable";
 
 pub(crate) fn load(
