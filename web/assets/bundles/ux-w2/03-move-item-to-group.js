@@ -291,7 +291,8 @@
     if (!desktop.matches) return;
     for (const el of originalInner.keys()) if (!el.isConnected) originalInner.delete(el);
     stampIds();
-    const kcs = keyedContainers();
+    // A filtered Settings list has temporary coordinates, never measure it as a saved grid.
+    const kcs = keyedContainers().filter(({c}) => !c.matches("#settingsSheet.is-searching *"));
     kcs.forEach(({c, items}) => {
       // Generated list rows are content, not individually resizable panels.
       if (!c.getClientRects().length || c.matches("#fleet-plugins, #fleet-skills")) return;
