@@ -428,13 +428,41 @@ pub fn fuse_hybrid_rrf(
     semantic: Vec<RawRagProbeHit>,
     limit: usize,
 ) -> Vec<RawRagProbeHit> {
+    fuse_hybrid_rrf_weighted(lexical, semantic, 1.0, 1.0, limit)
+}
+
+/// Fuse lexical and semantic hits using query-intent-tuned RRF weights.
+#[must_use]
+pub fn fuse_hybrid_for_query(
+    query: &str,
+    lexical: Vec<RawRagProbeHit>,
+    semantic: Vec<RawRagProbeHit>,
+    limit: usize,
+) -> Vec<RawRagProbeHit> {
+    let profile = crate::dynamic_rag::classify_query_intent(query, None, &[]).fusion_profile();
+    fuse_hybrid_rrf_weighted(
+        lexical,
+        semantic,
+        profile.lexical_weight,
+        profile.semantic_weight,
+        limit,
+    )
+}
+
+fn fuse_hybrid_rrf_weighted(
+    lexical: Vec<RawRagProbeHit>,
+    semantic: Vec<RawRagProbeHit>,
+    lexical_weight: f64,
+    semantic_weight: f64,
+    limit: usize,
+) -> Vec<RawRagProbeHit> {
     if semantic.is_empty() {
         let mut out = lexical;
         out.truncate(limit);
         return out;
     }
     let mut merged: BTreeMap<(String, String), (RawRagProbeHit, f64)> = BTreeMap::new();
-    for list in [lexical, semantic] {
+    for (list, weight) in [(lexical, lexical_weight), (semantic, semantic_weight)] {
         let mut seen_in_list = std::collections::BTreeSet::new();
         let mut rank = 0usize;
         for hit in list {
@@ -443,7 +471,7 @@ pub fn fuse_hybrid_rrf(
                 continue;
             }
             rank += 1;
-            let contribution = 1.0 / (RRF_K + rank as f64);
+            let contribution = weight / (RRF_K + rank as f64);
             merged
                 .entry(key)
                 .and_modify(|(existing, score)| {

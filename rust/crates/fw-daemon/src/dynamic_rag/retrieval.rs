@@ -1,7 +1,7 @@
-use super::{RagEngineKind, RetrievalReceipt, ZERO_SCORE};
+use super::{RagEngineKind, RetrievalReceipt};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// One retrieved context item returned by a [`RagRetriever`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -13,8 +13,10 @@ pub struct RagHitItem {
     pub snippet: String,
 }
 
-const RRF_K: f64 = 60.0;
+pub(super) const RRF_K: f64 = 60.0;
+#[cfg(test)]
 const BM25_WEIGHT: f64 = 1.0;
+#[cfg(test)]
 const VECTOR_WEIGHT: f64 = 1.0;
 
 pub(super) fn rank_hits(hits: &mut [RagHitItem]) {
@@ -30,56 +32,9 @@ pub(super) fn rank_hits(hits: &mut [RagHitItem]) {
 // chunks may improve the preview, but neither vote again nor consume another
 // rank. Scoping by source prevents identical relative paths across distinct
 // repositories from combining scores or misattributing snippets.
+#[cfg(test)]
 pub(super) fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<RagHitItem> {
-    if vectors.is_empty() {
-        return lexical;
-    }
-    // Move each (source, path) into the map and restore it when collecting the winners.
-    // Lists are processed consecutively, so only the last voting list matters.
-    use std::collections::btree_map::Entry;
-    let mut merged: BTreeMap<(String, String), (RagHitItem, Option<usize>)> = BTreeMap::new();
-    for (list_id, (list, weight)) in [(lexical, BM25_WEIGHT), (vectors, VECTOR_WEIGHT)]
-        .into_iter()
-        .enumerate()
-    {
-        let mut rank = 0usize;
-        for mut hit in list {
-            let source = std::mem::take(&mut hit.source);
-            let path = std::mem::take(&mut hit.path_or_id);
-            let (old, last_vote) = match merged.entry((source, path)) {
-                Entry::Vacant(entry) => {
-                    hit.score = ZERO_SCORE;
-                    entry.insert((hit, None))
-                }
-                Entry::Occupied(entry) => {
-                    let pair = entry.into_mut();
-                    let old = &mut pair.0;
-                    if hit.snippet.trim().len() > old.snippet.trim().len() {
-                        old.snippet = hit.snippet;
-                    }
-                    if old.kind.is_empty() {
-                        old.kind = hit.kind;
-                    }
-                    pair
-                }
-            };
-            if *last_vote != Some(list_id) {
-                rank += 1;
-                old.score += weight / (RRF_K + rank as f64);
-                *last_vote = Some(list_id);
-            }
-        }
-    }
-    let mut hits: Vec<_> = merged
-        .into_iter()
-        .map(|((source, path_or_id), (hit, _))| RagHitItem {
-            source,
-            path_or_id,
-            ..hit
-        })
-        .collect();
-    rank_hits(&mut hits);
-    hits
+    super::intent::fuse_rrf_weighted(lexical, vectors, BM25_WEIGHT, VECTOR_WEIGHT, RRF_K)
 }
 
 /// A project-scoped compact index and its row-aligned, policy-safe previews.

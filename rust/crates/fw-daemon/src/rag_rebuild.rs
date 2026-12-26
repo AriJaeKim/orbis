@@ -180,8 +180,13 @@ fn project_symbols(path: &Path) -> Result<usize, &'static str> {
     let rows = write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
         // Keep the same rowids and token fields used by the symbol producer.
         tx.execute("DELETE FROM symbols_fts", [])?;
-        let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
-        SELECT id,name_words || ' ' || alias_words,signature || ' ' || decorators,doc_summary,file FROM symbols", [])?;
+        let rows = tx.execute(
+            &format!(
+                "INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path) SELECT {} FROM symbols",
+                crate::dynamic_rag::symbols_rank::SYMBOLS_FTS_PROJECTION_SELECT
+            ),
+            [],
+        )?;
         if rows == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }

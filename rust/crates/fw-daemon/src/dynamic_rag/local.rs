@@ -1,17 +1,17 @@
 use super::{
-    MAX_QUERY_TERMS, MAX_THREAD_RAG_DELEGATES, MIN_TERM_LEN, RAG_STAGE_WORKER_THREAD_NAME,
-    RagEngineKind, RagHitItem, RagRetrievalOutcome, RagRetriever, RagStageTimings,
-    RagVectorProvider, VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch,
-    elapsed_ms,
-    retrieval::{fuse, rank_hits},
+    MAX_THREAD_RAG_DELEGATES, RAG_STAGE_WORKER_THREAD_NAME, RagEngineKind, RagHitItem,
+    RagRetrievalOutcome, RagRetriever, RagStageTimings, RagVectorProvider,
+    VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch, elapsed_ms,
+    intent::fuse_for_query,
+    retrieval::rank_hits,
+    tokenize::extract_query_terms,
 };
 use crate::{
     live_routes::RagBackend,
-    thread_rag::{MIN_SUBSTANTIVE_TERM_CHARS, ThreadRagQuery, is_rag_stopword, search_records},
+    thread_rag::{ThreadRagQuery, search_records},
     threads::{StoreError, ThreadStore},
 };
 use std::{
-    collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicUsize, mpsc},
@@ -23,12 +23,6 @@ mod thread_search;
 use super::cancel::{Cancel, cancelled};
 
 const SCORE_FALLBACK_PROBE: f64 = 1.0;
-
-const STOP_WORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "when", "where",
-    "which", "have", "does", "should", "could", "would", "please", "help", "can", "you", "are",
-    "was", "were", "will", "just", "only", "also", "then", "than", "your", "our", "their",
-];
 
 /// Production pure-Rust local retriever combining [`ThreadStore`] conversation RAG
 /// and an optional read-only [`RagBackend`] (`symbols.sqlite3` / `docs.sqlite3`).
@@ -406,7 +400,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
                             if !vectors.is_empty() {
                                 times.retrieval.indexed_present = true;
                                 let fusion_start = Instant::now();
-                                hits = fuse(hits, vectors);
+                                hits = fuse_for_query(query, hits, vectors);
                                 times.fusion_ms = Some(elapsed_ms(fusion_start));
                             }
                         }
@@ -516,54 +510,6 @@ fn run_vector_stage(
             VectorSearch::Fallback(VectorFallbackReason::ProviderFailed)
         }
     }
-}
-
-/// Extract bounded, normalized lowercase search terms from a prompt for index probing.
-#[must_use]
-pub fn extract_query_terms(prompt: &str) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut terms = Vec::new();
-    let mut current = String::new();
-    let push_term = |raw: &str, seen: &mut BTreeSet<String>, terms: &mut Vec<String>| {
-        let trimmed = raw.trim_matches(|c| c == '_' || c == '-' || c == '.');
-        let min_chars = MIN_TERM_LEN.max(MIN_SUBSTANTIVE_TERM_CHARS);
-        if trimmed.chars().count() < min_chars
-            || STOP_WORDS.contains(&trimmed)
-            || is_rag_stopword(trimmed)
-        {
-            return;
-        }
-        if (trimmed.contains('-') || trimmed.contains('_'))
-            && !trimmed.split(['-', '_', '.']).any(|part| {
-                part.chars().count() >= min_chars
-                    && !STOP_WORDS.contains(&part)
-                    && !is_rag_stopword(part)
-            })
-        {
-            return;
-        }
-        if terms.len() < MAX_QUERY_TERMS && seen.insert(trimmed.to_owned()) {
-            terms.push(trimmed.to_owned());
-        }
-    };
-
-    for ch in prompt.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-            for lc in ch.to_lowercase() {
-                current.push(lc);
-            }
-        } else if !current.is_empty() {
-            push_term(&current, &mut seen, &mut terms);
-            current.clear();
-            if terms.len() >= MAX_QUERY_TERMS {
-                break;
-            }
-        }
-    }
-    if !current.is_empty() && terms.len() < MAX_QUERY_TERMS {
-        push_term(&current, &mut seen, &mut terms);
-    }
-    terms
 }
 
 #[cfg(test)]

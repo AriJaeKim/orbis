@@ -905,15 +905,10 @@ fn next_lexicographic_prefix(prefix: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn sanitize_fts_clause(term: &str) -> Option<String> {
-    // Reject terms containing SQL LIKE wildcard `%` or FTS `*` so literal metacharacter
-    // queries like `%other%` never silently turn into broad matches.
-    if term.contains('%') || term.contains('*') {
-        return None;
-    }
+fn sanitize_fts_segment(segment: &str) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for ch in term.chars() {
+    for ch in segment.chars() {
         if ch.is_alphanumeric() || ch == '_' || ch == '-' {
             cur.push(ch);
         } else if !cur.is_empty() {
@@ -929,6 +924,67 @@ pub(crate) fn sanitize_fts_clause(term: &str) -> Option<String> {
     }
     let escaped = joined.replace('"', "\"\"");
     Some(format!("\"{escaped}\""))
+}
+
+pub(crate) fn sanitize_fts_clause(term: &str) -> Option<String> {
+    // Reject terms containing SQL LIKE wildcard `%` or FTS `*` so literal metacharacter
+    // queries like `%other%` never silently turn into broad matches.
+    if term.contains('%') || term.contains('*') {
+        return None;
+    }
+    // Never quote `::`-qualified symbol paths as a single adjacent phrase; emit an FTS5
+    // AND conjunction across path/module/symbol segments so cross-column matches succeed.
+    if term.contains("::") {
+        let parts: Vec<String> = term
+            .split("::")
+            .filter_map(sanitize_fts_segment)
+            .collect();
+        return match parts.len() {
+            0 => None,
+            1 => parts.into_iter().next(),
+            _ => Some(format!("({})", parts.join(" AND "))),
+        };
+    }
+    sanitize_fts_segment(term)
+}
+
+fn normalized_ident_contains(haystack: &str, needle: &str) -> bool {
+    let norm = |s: &str| {
+        s.chars()
+            .map(|c| if c == '-' { '_' } else { c.to_ascii_lowercase() })
+            .collect::<String>()
+    };
+    let n = norm(needle);
+    !n.is_empty() && norm(haystack).contains(&n)
+}
+
+fn qualified_name_bonus(terms: &[String], source: &str, path: &str, name: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for term in terms {
+        let Some((qualifiers, tail)) = crate::dynamic_rag::tokenize::split_qualified_path(term)
+        else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(tail) {
+            continue;
+        }
+        let matched = qualifiers
+            .iter()
+            .filter(|q| {
+                normalized_ident_contains(path, q) || normalized_ident_contains(source, q)
+            })
+            .count();
+        let bonus = if matched == qualifiers.len() {
+            DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS + 2.0
+        } else if matched > 0 {
+            DEFAULT_HIT_SCORE
+                + EXACT_NAME_SCORE_BONUS * (matched as f64 / qualifiers.len() as f64)
+        } else {
+            0.25 * DEFAULT_HIT_SCORE
+        };
+        best = Some(best.map_or(bonus, |prev| prev.max(bonus)));
+    }
+    best
 }
 
 fn is_high_specificity_term(term: &str) -> bool {
@@ -958,10 +1014,12 @@ fn is_specific_term(term: &str) -> bool {
 /// Build `(specific_fts_query, full_fts_query)` so multi-term prompts hit FTS5 on distinctive
 /// identifiers/paths first and only broaden to generic terms if needed.
 fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
+    let mut qualified_clauses = Vec::new();
     let mut high_clauses = Vec::new();
     let mut medium_clauses = Vec::new();
     let mut all_clauses = Vec::new();
     let mut seen_all = HashSet::new();
+    let mut seen_qualified = HashSet::new();
     let mut seen_high = HashSet::new();
     let mut seen_medium = HashSet::new();
 
@@ -969,6 +1027,18 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
         if let Some(clause) = sanitize_fts_clause(term) {
             if all_clauses.len() < MAX_FTS_CLAUSES && seen_all.insert(clause.clone()) {
                 all_clauses.push(clause.clone());
+            }
+            if term.contains("::") {
+                if qualified_clauses.len() < MAX_SPECIFIC_FTS_CLAUSES
+                    && seen_qualified.insert(clause.clone())
+                {
+                    qualified_clauses.push(clause.clone());
+                }
+                for seg in term.split("::").filter_map(sanitize_fts_segment) {
+                    if all_clauses.len() < MAX_FTS_CLAUSES && seen_all.insert(seg.clone()) {
+                        all_clauses.push(seg);
+                    }
+                }
             }
             if is_high_specificity_term(term)
                 && high_clauses.len() < MAX_SPECIFIC_FTS_CLAUSES
@@ -986,7 +1056,9 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
     }
 
     let full = (!all_clauses.is_empty()).then(|| all_clauses.join(" OR "));
-    let chosen_specific = if !high_clauses.is_empty() && high_clauses.len() < all_clauses.len() {
+    let chosen_specific = if !qualified_clauses.is_empty() {
+        Some(qualified_clauses.join(" OR "))
+    } else if !high_clauses.is_empty() && high_clauses.len() < all_clauses.len() {
         Some(high_clauses.join(" OR "))
     } else if !medium_clauses.is_empty() && medium_clauses.len() < all_clauses.len() {
         Some(medium_clauses.join(" OR "))
@@ -1266,6 +1338,76 @@ fn probe_one_db(
             let candidate_limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             let mut sym_hits_found = false;
 
+            let demote_tests = !crate::dynamic_rag::symbols_rank::asks_for_tests(terms);
+            let has_is_test = has_col(&scols, "is_test");
+            let exact_order = if has_is_test && demote_tests {
+                "ORDER BY COALESCE(s.\"is_test\", 0) ASC "
+            } else {
+                ""
+            };
+            let push_indexed_row =
+                |row: (String, String, String, i64, i64, i64, String, String),
+                 base_bonus: f64,
+                 hits: &mut Vec<RawRagProbeHit>,
+                 seen: &mut HashMap<blake3::Hash, usize>| {
+                    let (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) = row;
+                    if r_path.is_empty() {
+                        return false;
+                    }
+                    let src = if r_src.is_empty() {
+                        default_source.to_owned()
+                    } else {
+                        r_src
+                    };
+                    let lines = calc_lines(r_sl, r_el, 0);
+                    let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
+                    let tokens_est = MIN_SYMBOL_TOKENS_EST
+                        .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
+                        .max(meta_u64 / CHARS_PER_TOKEN_EST);
+                    let score = qualified_name_bonus(terms, &src, &r_path, &r_name)
+                        .unwrap_or(DEFAULT_HIT_SCORE + base_bonus);
+                    let symbol = if excerpts {
+                        r_name
+                            .chars()
+                            .take(crate::rag_admin::MAX_INDEX_EXCERPT_CHARS)
+                            .collect()
+                    } else {
+                        String::new()
+                    };
+                    upsert_hit(
+                        hits,
+                        seen,
+                        RawRagProbeHit {
+                            symbol,
+                            snippet: r_snippet,
+                            path: r_path,
+                            source: src,
+                            kind: if r_kind.is_empty() {
+                                default_kind.to_owned()
+                            } else {
+                                r_kind
+                            },
+                            lines,
+                            score: Some(round_score(score)),
+                            tokens_est,
+                            file_tokens_est: None,
+                        },
+                    );
+                    true
+                };
+            let read_sym_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            };
+
             // 1a. Indexed exact / prefix lookup on `symbols.name` when backed by an index.
             if has_name {
                 let sym_indexes = meta.indexes.get_or_insert_with(|| load_table_indexes(&conn, "symbols"));
@@ -1286,14 +1428,14 @@ fn probe_one_db(
                     let exact_sql = if has_repo_name_idx && let Some(sc) = scol {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
-                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? AND {joined_scope} LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? AND {joined_scope} {exact_order}LIMIT ?"
                         ))
                     } else if has_name_idx {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
-                             FROM \"symbols\" s WHERE s.\"name\" = ? AND {joined_scope} LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"name\" = ? AND {joined_scope} {exact_order}LIMIT ?"
                         ))
                     } else {
                         None
@@ -1322,115 +1464,33 @@ fn probe_one_db(
                             if term.contains('%') || term.contains('*') {
                                 continue;
                             }
+                            let (lookup_name, exact_limit) =
+                                match crate::dynamic_rag::tokenize::split_qualified_path(term) {
+                                    Some((_, tail)) => (tail, (candidate_limit * 4).max(64)),
+                                    None => (term.as_str(), candidate_limit),
+                                };
                             if has_repo_name_idx {
                                 for repo in &repos {
                                     if let Ok(rows) = estmt.query_map(
-                                        &*joined_scope.params(&[repo, term], &[&candidate_limit]),
-                                        |r| {
-                                            Ok((
-                                                r.get::<_, String>(0)?,
-                                                r.get::<_, String>(1)?,
-                                                r.get::<_, String>(2)?,
-                                                r.get::<_, i64>(3)?,
-                                                r.get::<_, i64>(4)?,
-                                                r.get::<_, i64>(5)?,
-                                                r.get::<_, String>(6)?,
-                                                r.get::<_, String>(7)?,
-                                            ))
-                                        },
+                                        &*joined_scope
+                                            .params(&[repo, &lookup_name], &[&exact_limit]),
+                                        read_sym_row,
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
-                                            rows.flatten()
-                                        {
-                                            if r_path.is_empty() {
-                                                continue;
+                                        for row in rows.flatten() {
+                                            if push_indexed_row(row, EXACT_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                                sym_hits_found = true;
                                             }
-                                            let src = if r_src.is_empty() {
-                                                default_source.to_owned()
-                                            } else {
-                                                r_src
-                                            };
-                                            let lines = calc_lines(r_sl, r_el, 0);
-                                            let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                            let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                                .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                                .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                            upsert_hit(
-                                                &mut hits,
-                                                &mut seen,
-                                                RawRagProbeHit {
-                                                    symbol: r_name,
-                                                    snippet: r_snippet,
-                                                    path: r_path,
-                                                    source: src,
-                                                    kind: if r_kind.is_empty() {
-                                                        default_kind.to_owned()
-                                                    } else {
-                                                        r_kind
-                                                    },
-                                                    lines,
-                                                    score: Some(round_score(
-                                                        DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS,
-                                                    )),
-                                                    tokens_est,
-                                                    file_tokens_est: None,
-                                                },
-                                            );
-                                            sym_hits_found = true;
                                         }
                                     }
                                 }
-                            } else if let Ok(rows) =
-                                estmt.query_map(&*joined_scope.params(&[term], &[&candidate_limit]), |r| {
-                                    Ok((
-                                        r.get::<_, String>(0)?,
-                                        r.get::<_, String>(1)?,
-                                        r.get::<_, String>(2)?,
-                                        r.get::<_, i64>(3)?,
-                                        r.get::<_, i64>(4)?,
-                                        r.get::<_, i64>(5)?,
-                                        r.get::<_, String>(6)?,
-                                        r.get::<_, String>(7)?,
-                                    ))
-                                })
-                            {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
-                                {
-                                    if r_path.is_empty() {
-                                        continue;
+                            } else if let Ok(rows) = estmt.query_map(
+                                &*joined_scope.params(&[&lookup_name], &[&exact_limit]),
+                                read_sym_row,
+                            ) {
+                                for row in rows.flatten() {
+                                    if push_indexed_row(row, EXACT_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                        sym_hits_found = true;
                                     }
-                                    let src = if r_src.is_empty() {
-                                        default_source.to_owned()
-                                    } else {
-                                        r_src
-                                    };
-                                    let lines = calc_lines(r_sl, r_el, 0);
-                                    let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                    let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                        .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                        .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                    upsert_hit(
-                                        &mut hits,
-                                        &mut seen,
-                                        RawRagProbeHit {
-                                            symbol: r_name,
-                                            snippet: r_snippet,
-                                            path: r_path,
-                                            source: src,
-                                            kind: if r_kind.is_empty() {
-                                                default_kind.to_owned()
-                                            } else {
-                                                r_kind
-                                            },
-                                            lines,
-                                            score: Some(round_score(
-                                                DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS,
-                                            )),
-                                            tokens_est,
-                                            file_tokens_est: None,
-                                        },
-                                    );
-                                    sym_hits_found = true;
                                 }
                             }
                         }
@@ -1445,6 +1505,7 @@ fn probe_one_db(
                             if term.len() < MIN_PREFIX_TERM_LEN
                                 || term.contains('%')
                                 || term.contains('*')
+                                || term.contains("::")
                             {
                                 continue;
                             }
@@ -1455,112 +1516,23 @@ fn probe_one_db(
                                 for repo in &repos {
                                     if let Ok(rows) = pstmt.query_map(
                                         &*joined_scope.params(&[repo, term, &upper], &[&candidate_limit]),
-                                        |r| {
-                                            Ok((
-                                                r.get::<_, String>(0)?,
-                                                r.get::<_, String>(1)?,
-                                                r.get::<_, String>(2)?,
-                                                r.get::<_, i64>(3)?,
-                                                r.get::<_, i64>(4)?,
-                                                r.get::<_, i64>(5)?,
-                                                r.get::<_, String>(6)?,
-                                                r.get::<_, String>(7)?,
-                                            ))
-                                        },
+                                        read_sym_row,
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
-                                            rows.flatten()
-                                        {
-                                            if r_path.is_empty() {
-                                                continue;
+                                        for row in rows.flatten() {
+                                            if push_indexed_row(row, PREFIX_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                                sym_hits_found = true;
                                             }
-                                            let src = if r_src.is_empty() {
-                                                default_source.to_owned()
-                                            } else {
-                                                r_src
-                                            };
-                                            let lines = calc_lines(r_sl, r_el, 0);
-                                            let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                            let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                                .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                                .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                            upsert_hit(
-                                                &mut hits,
-                                                &mut seen,
-                                                RawRagProbeHit {
-                                                    symbol: r_name,
-                                                    snippet: r_snippet,
-                                                    path: r_path,
-                                                    source: src,
-                                                    kind: if r_kind.is_empty() {
-                                                        default_kind.to_owned()
-                                                    } else {
-                                                        r_kind
-                                                    },
-                                                    lines,
-                                                    score: Some(round_score(
-                                                        DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS,
-                                                    )),
-                                                    tokens_est,
-                                                    file_tokens_est: None,
-                                                },
-                                            );
-                                            sym_hits_found = true;
                                         }
                                     }
                                 }
                             } else if let Ok(rows) = pstmt.query_map(
                                 &*joined_scope.params(&[term, &upper], &[&candidate_limit]),
-                                |r| {
-                                    Ok((
-                                        r.get::<_, String>(0)?,
-                                        r.get::<_, String>(1)?,
-                                        r.get::<_, String>(2)?,
-                                        r.get::<_, i64>(3)?,
-                                        r.get::<_, i64>(4)?,
-                                        r.get::<_, i64>(5)?,
-                                        r.get::<_, String>(6)?,
-                                        r.get::<_, String>(7)?,
-                                    ))
-                                },
+                                read_sym_row,
                             ) {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
-                                {
-                                    if r_path.is_empty() {
-                                        continue;
+                                for row in rows.flatten() {
+                                    if push_indexed_row(row, PREFIX_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                        sym_hits_found = true;
                                     }
-                                    let src = if r_src.is_empty() {
-                                        default_source.to_owned()
-                                    } else {
-                                        r_src
-                                    };
-                                    let lines = calc_lines(r_sl, r_el, 0);
-                                    let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                    let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                        .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                        .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                    upsert_hit(
-                                        &mut hits,
-                                        &mut seen,
-                                        RawRagProbeHit {
-                                            symbol: r_name,
-                                            snippet: r_snippet,
-                                            path: r_path,
-                                            source: src,
-                                            kind: if r_kind.is_empty() {
-                                                default_kind.to_owned()
-                                            } else {
-                                                r_kind
-                                            },
-                                            lines,
-                                            score: Some(round_score(
-                                                DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS,
-                                            )),
-                                            tokens_est,
-                                            file_tokens_est: None,
-                                        },
-                                    );
-                                    sym_hits_found = true;
                                 }
                             }
                         }
@@ -1568,13 +1540,25 @@ fn probe_one_db(
                 }
             }
 
-            // 1b. FTS5 MATCH with BM25 scoring.
+            // 1b. FTS5 MATCH with schema-guarded BM25F weights and pre-LIMIT test demotion.
             let mut fts_succeeded = false;
             if tables.contains("symbols_fts") && has_id {
+                let ftscols = meta.columns(&conn, "symbols_fts");
+                let rank_clause =
+                    crate::dynamic_rag::symbols_rank::symbols_fts_rank_clause(&ftscols);
                 // ORDER BY rank scores every match before LIMIT. When indexed
                 // names already fill the page, only rerank a bounded supplement.
                 let saturated = hits.len() >= top_k;
-                let order = if saturated { "" } else { "ORDER BY symbols_fts.rank" };
+                let order = if saturated {
+                    String::new()
+                } else {
+                    crate::dynamic_rag::symbols_rank::pre_limit_order_clause(
+                        "s.",
+                        pcol,
+                        has_is_test,
+                        demote_tests,
+                    )
+                };
                 let limit = if saturated {
                     candidate_limit * SATURATED_FTS_MULTIPLIER
                 } else {
@@ -1582,9 +1566,9 @@ fn probe_one_db(
                 };
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                     LENGTH({sel_sig}) + LENGTH({sel_doc}), bm25(symbols_fts), {sel_name}, {snippet} \
+                     LENGTH({sel_sig}) + LENGTH({sel_doc}), \"symbols_fts\".rank, {sel_name}, {snippet} \
                      FROM \"symbols_fts\" JOIN \"symbols\" s ON s.\"id\" = \"symbols_fts\".rowid \
-                     WHERE \"symbols_fts\" MATCH ? AND {joined_scope} {order} LIMIT ?"
+                     WHERE \"symbols_fts\" MATCH ?{rank_clause} AND {joined_scope} {order} LIMIT ?"
                 );
                 let mut run_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare_cached(&fts_sql)?;
@@ -1619,7 +1603,11 @@ fn probe_one_db(
                             .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                             .max(meta_u64 / CHARS_PER_TOKEN_EST);
                         let base_score = symbol_relevance(rank_opt);
-                        let name_bonus = if has_name && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name)) {
+                        let name_bonus = if let Some(qbonus) =
+                            qualified_name_bonus(terms, &src, &r_path, &r_name)
+                        {
+                            qbonus
+                        } else if has_name && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name)) {
                             DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS
                         } else if terms.iter().any(|t| t.len() >= MIN_PREFIX_TERM_LEN && r_name.starts_with(t)) {
                             DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS
@@ -1809,9 +1797,18 @@ fn probe_one_db(
                 || format!("'{default_kind}'"),
                 |c| format!("COALESCE(\"{c}\", '{default_kind}')"),
             );
+            let rank_clause =
+                crate::dynamic_rag::symbols_rank::symbols_fts_rank_clause(&ftscols);
+            let demote_tests = !crate::dynamic_rag::symbols_rank::asks_for_tests(terms);
+            let order = crate::dynamic_rag::symbols_rank::pre_limit_order_clause(
+                "",
+                pcol,
+                false,
+                demote_tests,
+            );
             let sql = format!(
                 "SELECT {sel_src}, COALESCE(\"{pcol}\", ''), {sel_kind}, \"symbols_fts\".rank, {display_name}, {snippet} \
-                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ? AND {scope} ORDER BY \"symbols_fts\".rank LIMIT ?"
+                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ?{rank_clause} AND {scope} {order} LIMIT ?"
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             if let Ok(mut stmt) = conn.prepare_cached(&sql)
