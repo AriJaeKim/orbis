@@ -38,7 +38,20 @@
     }
   }
 
+  // The inspector and console read the same list. A newer successful publication
+  // supersedes older responses, even when a slow sibling request held one up.
+  let issued = 0, published = 0;
+  function beginListRead() {
+    const ticket = ++issued;
+    return () => {
+      if (ticket <= published) return false;
+      published = ticket;
+      return true;
+    };
+  }
+
   // onChange receives the changed delegates since the last flush, newest state per ID.
+  // onGap invalidates outstanding reads before the coalescing delay.
   // onResync re-reads canonical state after a gap and rejects when it could not.
   // onOpenRequests receives the references of all open approvals and secret prompts.
   function connect(options) {
@@ -110,6 +123,9 @@
     // A reset arrives as two or three events and needs one resync.
     const onGap = () => {
       gap = true;
+      published = ++issued;
+      // Retire pre-gap reads immediately, even during the resync debounce.
+      try { options.onGap?.(); } catch (_) {}
       if (resyncing) resyncAgain = true;
       else scheduleResync(COALESCE_MS);
     };
@@ -196,5 +212,5 @@
     };
   }
 
-  root.fwDelegateEvents = { connect, parse, EVENT_NAME, COALESCE_MS, RETRY_MIN_MS, RETRY_MAX_MS };
+  root.fwDelegateEvents = { connect, parse, beginListRead, EVENT_NAME, COALESCE_MS, RETRY_MIN_MS, RETRY_MAX_MS };
 })(globalThis);

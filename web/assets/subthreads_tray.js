@@ -188,26 +188,41 @@
 
   // Running children the daemon counted but no loaded page lists yet.
   function countUnlisted(state) {
-    state.unlisted = Math.max(0, (Number(state.opts.running) || 0) - state.live.size);
+    const { running, total } = state.opts;
+    const capacity = Number.isFinite(total) ? Math.max(0, total - state.agents.size) : Infinity;
+    state.unlisted = Math.min(capacity, Math.max(0, (Number(running) || 0) - state.live.size));
   }
 
   async function loadOlder(state) {
-    if (state.loading || !state.next || !state.opts.older) return;
+    if (state.retired || state.loading || !state.next || !state.opts.older) return;
     state.loading = true;
+    // A late page must not reinsert a child removed by a live 404 or 410.
+    state.removedWhileLoading = new Set();
     let failed = false;
     paint(state);
     try {
-      const page = await state.opts.older(state.next);
+      const snapshot = state.opts;
+      const page = await snapshot.older(state.next);
+      if (state.retired) return;
       if (!Array.isArray(page?.agents)) throw new Error("Invalid subthread page");
       state.paged = true;
       state.next = page.next || null;
+      // A live update or new history snapshot replaces opts while the page is in flight.
+      if (state.opts === snapshot && !state.removedWhileLoading.size) {
+        state.opts = { ...snapshot, total: page.total ?? snapshot.total, running: page.running ?? snapshot.running };
+        // The returned total can include workers born while this page was in flight.
+        if (Number.isFinite(page.total)) state.snapshotAtMs = Date.now();
+      }
       for (const agent of page.agents) {
         const key = agentId(agent) || Symbol();
-        if (!state.agents.has(key)) put(state, key, agent, null);
+        if (!state.agents.has(key) && !state.removedWhileLoading.has(key)) put(state, key, agent, null);
       }
       countUnlisted(state);
+      state.opts = { ...state.opts, running: state.live.size + state.unlisted };
     } catch { failed = true; }
     state.loading = false;
+    state.removedWhileLoading = null;
+    if (state.retired) return;
     paint(state);
     if (failed) text(state.more, "Older subthreads unavailable. Retry");
   }
@@ -261,16 +276,27 @@
     text(state.more, state.loading ? "Loading older subthreads\u2026" : "Load older subthreads");
   }
 
+  function needsFreshTray(stream, state) {
+    return !state || (state.el.parentNode !== stream && (state.paged || state.loading));
+  }
+
+  function replaceTray(stream, tid, previous) {
+    if (previous) previous.retired = true;
+    const state = create(stream.ownerDocument, tid);
+    trays.set(stream, state);
+    return state;
+  }
+
   // Build or reuse the tray for this stream and thread. Call before the stream is
   // cleared; reattach the returned element with mount() afterwards.
   function render(stream, tid, agents, opts = {}) {
     if (!stream?.ownerDocument) return null;
     const list = Array.isArray(agents) ? agents : [];
     let state = trays.get(stream);
-    if (!state || state.tid !== String(tid ?? "")) {
-      state = create(stream.ownerDocument, tid);
-      trays.set(stream, state);
+    if (opts.reset || needsFreshTray(stream, state) || state.tid !== String(tid ?? "")) {
+      state = replaceTray(stream, tid, state);
     }
+    state.snapshotAtMs = Date.now();
     const doc = stream.ownerDocument;
     state.refocus = doc.activeElement === state.search
       ? [state.search.selectionStart, state.search.selectionEnd] : null;
@@ -316,20 +342,16 @@
     if (!stream?.ownerDocument || !agentId(agent)) return false;
     const threadKey = String(tid ?? "");
     let state = trays.get(stream);
-    if (!state) {
-      state = create(stream.ownerDocument, threadKey);
-      trays.set(stream, state);
-    } else if (state.tid !== threadKey) {
-      return false;
-    }
+    if (state && state.tid !== threadKey) return false;
+    if (needsFreshTray(stream, state)) state = replaceTray(stream, threadKey, state);
     const key = agentId(agent);
     const previous = state.agents.get(key);
     const before = state.opts;
-    const total = (Number(before.total) || 0) + (previous ? 0 : 1);
     state.opts = {
       ...before,
-      ...opts,
-      total: Math.max(total, state.agents.size + (previous ? 0 : 1)),
+      // Live rows supply display rules only. Paging belongs to the history snapshot.
+      describe: opts?.describe ?? before.describe,
+      open: opts?.open ?? before.open,
       truncated: opts?.truncated === true || before.truncated === true,
     };
     const sameRules = before.describe === state.opts.describe && before.open === state.opts.open;
@@ -339,6 +361,15 @@
       }
     }
     const next = put(state, key, agent, previous);
+    // New workers were never included in the snapshot, even if they finished before the first event.
+    // Legacy rows without a start time can only be distinguished when every runner was already visible.
+    const created = !previous && (root.fwThreadTranscript?.time || Date.parse)(agent.created_at ?? agent.started_at);
+    const snapshotAtMs = opts?.snapshotAtMs ?? state.snapshotAtMs;
+    const spawned = !previous && (Number.isFinite(created) ? created > snapshotAtMs : !state.unlisted && next.info.running);
+    state.opts.total = Math.max((Number(before.total) || 0) + (spawned ? 1 : 0), state.agents.size);
+    if (!previous && !spawned && state.unlisted) state.unlisted--;
+    state.unlisted = Math.min(state.unlisted, state.opts.total - state.agents.size);
+    state.opts.running = state.live.size + state.unlisted;
     const patch = sameRules && previous && bucket(next.info) === bucket(previous.info)
       && before.truncated === state.opts.truncated;
     if (!patch || !state.body.hidden) paint(state, patch ? next : null);
@@ -346,5 +377,21 @@
     return true;
   }
 
-  root.fwSubthreadsTray = { render, mount, upsert, FILTER_MIN_ROWS };
+  function remove(stream, tid, id) {
+    const state = trays.get(stream);
+    if (!state || state.tid !== String(tid)) return false;
+    const key = String(id);
+    state.removedWhileLoading?.add(key);
+    const entry = state.agents.get(key);
+    if (!entry) return false;
+    state.agents.delete(key);
+    state.live.delete(key);
+    entry.view?.item.remove();
+    state.opts = { ...state.opts, total: Math.max(state.agents.size, (Number(state.opts.total) || 0) - 1),
+      running: state.live.size + state.unlisted };
+    paint(state);
+    return true;
+  }
+
+  root.fwSubthreadsTray = { render, mount, upsert, remove, FILTER_MIN_ROWS };
 })(globalThis);

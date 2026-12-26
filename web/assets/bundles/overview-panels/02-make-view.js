@@ -102,7 +102,9 @@
           : make("p", "", "No recent results reported"));
       }
       content.push(make("h3", "", "Raw fields"), make("pre", "", JSON.stringify(node.raw, null, 2)));
+      const focusedLink = details.contains(doc.activeElement);
       details.replaceChildren(...content);
+      if (focusedLink) (details.querySelector("a") || close).focus({ preventScroll: true });
     }
 
     close.addEventListener("click", () => drawer.close());
@@ -190,7 +192,10 @@
     observer?.observe(container);
 
     function renderGraph(pulses) {
-      const focused = doc.activeElement?.dataset.orbisNode;
+      const active = grid.contains(doc.activeElement) ? doc.activeElement : null;
+      const focused = active?.dataset.orbisNode;
+      const moreStage = active?.classList.contains("orbis-flow__more")
+        ? [...grid.children].indexOf(active.closest("section")) : -1;
       buttons.clear();
       const fragment = doc.createDocumentFragment();
       for (let index = 0; index < FLOW_STAGE_COUNT; index++) {
@@ -283,6 +288,7 @@
       fragment.append(arrows);
       grid.replaceChildren(fragment);
       if (focused) buttons.get(focused)?.focus({ preventScroll: true });
+      if (moreStage >= 0) grid.children[moreStage]?.querySelector(".orbis-flow__more")?.focus({ preventScroll: true });
 
       links = [];
       paths.replaceChildren();

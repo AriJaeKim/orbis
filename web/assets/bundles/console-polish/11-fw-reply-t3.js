@@ -178,7 +178,8 @@
       saveMainConsoleSnapshot();
     }
     clearThreadLoad();
-    setActiveChatThread(tid);
+    // Loading another page preserves this view and its pending delegate recovery.
+    if (prevTid !== tid || !opts?.cursor) setActiveChatThread(tid);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(known);
     if (tid === "subs-console") {
@@ -276,7 +277,7 @@
     let work = known, last = localThreadsCache.get(tid)?.at(-1) || known?.messages?.at(-1);
     const THREAD_LOAD_MAX_BYTES = 768 * 1024;
     const THREAD_LOAD_TIMEOUT_MS = 15_000;
-    const cursor = opts && typeof opts.cursor === "string" && opts.cursor ? opts.cursor : null;
+    let cursor = opts && typeof opts.cursor === "string" && opts.cursor ? opts.cursor : null;
     const maxBytes = (opts && Number(opts.maxBytes) > 0) ? Math.floor(Number(opts.maxBytes)) : THREAD_LOAD_MAX_BYTES;
     const timeoutMs = (opts && Number(opts.timeoutMs) > 0) ? Number(opts.timeoutMs) : THREAD_LOAD_TIMEOUT_MS;
     if (prevTid !== tid) window.fwChatViewport?.reset(tsDirect);
@@ -295,30 +296,61 @@
         }, timeoutMs);
       }
     }
+    let changes = new Map();
     try {
-      const threadUrl = threadHistoryUrl(tid, maxBytes, cursor);
+      const tray = tsDirect?.querySelector?.(":scope > .fw-subthreads-tray");
+      if (tsDirect && tray?.dataset?.threadId !== String(tid)) tsDirect._fwHistoryChanges = changes;
       const fetchInit = ctrl ? { credentials: "same-origin", signal: ctrl.signal } : { credentials: "same-origin" };
-      let resp = await fetch(cursor ? threadUrl + "&include_delegates=0" : threadUrl, fetchInit);
-      if (cursor && resp.status === 400) {
-        // Older daemons reject unknown keys. Retry only that error with the same page and deadline.
-        const problem = await resp.json().catch(() => null);
-        if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
-        if (timedOut) throw new Error("timeout");
-        if (problem?.error?.code === "unknown_query_parameter") resp = await fetch(threadUrl, fetchInit);
-      }
-      if (ctrl && loadThread._abort !== ctrl) return;
-      if (!resp.ok) {
-        if (cursor && resp.status === 409) {
-          if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);
-          if (ctrl && loadThread._abort === ctrl) loadThread._abort = null;
-          return loadThread(tid, null, null, { silent: true, maxBytes, timeoutMs });
+      const current = () => activeThreadId === tid && (!ctrl || loadThread._abort === ctrl);
+      let data, superseded, snapshotAtMs;
+      for (;;) {
+        snapshotAtMs = Date.now();
+        const delegateEpoch = tsDirect?._fwDelegateEpoch;
+        const threadUrl = threadHistoryUrl(tid, maxBytes, cursor);
+        let resp = await fetch(cursor ? threadUrl + "&include_delegates=0" : threadUrl, fetchInit);
+        if (cursor && resp.status === 400) {
+          // Older daemons reject unknown keys. Retry only that error with the same page and deadline.
+          const problem = await resp.json().catch(() => null);
+          if (!current()) return;
+          if (timedOut) throw new Error("timeout");
+          if (problem?.error?.code === "unknown_query_parameter") resp = await fetch(threadUrl, fetchInit);
         }
-        const err = new Error(resp.status === 413 ? "Message exceeds page size limit (HTTP 413)" : ("HTTP " + resp.status));
-        err.status = resp.status;
-        throw err;
+        if (!current()) return;
+        if (timedOut) throw new Error("timeout");
+        // Expired pagination is still the same view. Keep its recovery, signal and deadline.
+        if (cursor && resp.status === 409) { cursor = null; continue; }
+        if (!resp.ok) {
+          const err = new Error(resp.status === 413 ? "Message exceeds page size limit (HTTP 413)" : ("HTTP " + resp.status));
+          err.status = resp.status;
+          throw err;
+        }
+        data = await resp.json();
+        if (!current()) return;
+        if (timedOut) throw new Error("timeout");
+        superseded = delegateEpoch !== tsDirect?._fwDelegateEpoch;
+        break;
       }
-      const data = await resp.json();
-      if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
+      if (superseded && !(tray?.dataset?.threadId === String(tid) && tray.parentNode === tsDirect)) {
+        // Reread at most once. Continuous child events must not starve the transcript.
+        const firstChanges = changes, gapAtStart = tsDirect._fwDelegateGap;
+        tsDirect._fwHistoryChanges = changes = new Map();
+        cursor = null;
+        const aborted = new Promise(resolve => ctrl?.signal.addEventListener("abort", () => resolve(null), { once: true }));
+        snapshotAtMs = Date.now();
+        const fresh = fetch(threadHistoryUrl(tid, maxBytes, cursor), fetchInit).then(r => r.ok ? r.json() : null);
+        const latest = await Promise.race([fresh, aborted]).catch(() => null);
+        if (!current()) return;
+        const valid = !timedOut && !latest?.error && Array.isArray(latest?.messages ?? latest?.thread?.messages);
+        const gap = gapAtStart !== tsDirect._fwDelegateGap;
+        if (valid) data = latest;
+        if (!valid || gap || data.delegates_unavailable === true || data.subagents_unavailable === true) {
+          // Keep the transcript. Only individually verified children survive an unavailable snapshot.
+          data = { ...data, delegates_unavailable: true, subthread_total: null, subthread_running: null, subthreads_next_cursor: null };
+          // onGap cleared the current map. Never restore earlier changes across that boundary.
+          if (!gap) for (const [id, paint] of firstChanges) if (!changes.has(id)) changes.set(id, paint);
+        }
+        superseded = false;
+      }
       const thread = data.thread || data;
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
       window.chatContext?.refresh(thread);
@@ -344,15 +376,19 @@
       const delegates = Array.isArray(data.delegates) ? data.delegates
         : Array.isArray(data.subagents) ? data.subagents : null;
       // A cursor page can omit the parent snapshot. An explicit [] is authoritative.
-      const keepDelegates = prevTid === tid && (unavailable || (!!cursor && !delegates));
+      const keepDelegates = prevTid === tid && tray?.dataset?.threadId === String(tid)
+        && (unavailable || (!!opts?.cursor && !delegates));
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
-      renderConversation(tid, thread, msgs, unavailable ? [] : delegates || [], false, data.traces || thread.traces,
-        null, { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
+      renderConversation(tid, thread, msgs, superseded || unavailable ? [] : delegates || [], false, data.traces || thread.traces,
+        null, superseded ? { keepDelegates: true } : { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
           next: data.subthreads_next_cursor,
           older: subCursor => fetchChatList(threadsRouteBase() + "/" + encodeURIComponent(tid)
             + "?preview=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(subCursor), null)
-            .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor })) });
+            .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor,
+              total: page.subthread_total, running: page.subthread_running })) });
+      // Only events verified during the read need its start time. Later events use the applied counts.
+      for (const paint of changes.values()) paint(snapshotAtMs);
       const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
       if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
         const olderBar = document.createElement("div");
@@ -450,6 +486,7 @@
         }
       }
     } finally {
+      if (tsDirect?._fwHistoryChanges === changes) delete tsDirect._fwHistoryChanges;
       if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);
       if (ctrl && loadThread._abort === ctrl) loadThread._abort = null;
       if (activeThreadId === tid) reattachWorkingTurn(tsDirect, work, last);

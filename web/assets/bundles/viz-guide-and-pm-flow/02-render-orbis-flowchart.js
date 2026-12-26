@@ -1,13 +1,20 @@
-  window.renderOrbisFlowchart = function renderPmAnimatedFlowchart(mount, snap) {
+  const pmViews = new WeakMap();
+  window.renderPmAnimatedFlowchart = function renderPmAnimatedFlowchart(mount, snap) {
     if (!mount) return;
     const stages = buildPmStages(snap);
+    // Compare derived stages, including activity pulses, rather than the snapshot timestamp.
+    const signature = JSON.stringify(stages);
+    const previous = pmViews.get(mount);
+    if (previous?.wrap.parentNode === mount && previous.signature === signature) return;
+    const focus = mount.ownerDocument.activeElement;
+    const focusedStage = mount.contains(focus) ? focus.dataset.stageId : null;
+    const focusedZoom = [...mount.querySelectorAll(".fw-pmf-zoom button")].indexOf(focus);
     const stageCount = (stage, unknown = "Unknown") => stage.count == null ? unknown : stage.count + (stage.partial ? "+" : "");
     if (!stages.some((s) => s.id === pmSelectedStage)) pmSelectedStage = stages[0].id;
     const bottlenecks = stages.filter((s) => s.bottleneck).length;
     const totalActive = (stages[1].count || 0) + (stages[2].count || 0) + (stages[3].count || 0);
     const anyStageLiveActive = stages.some((s) => !!s.liveActive);
 
-    mount.textContent = "";
     const wrap = document.createElement("div");
     wrap.className = "fw-pmf-wrap";
 
@@ -199,7 +206,12 @@
 
     vp.appendChild(svg);
     wrap.append(bar, vp, insp);
-    mount.appendChild(wrap);
     renderInspector(pmSelectedStage);
+    mount.replaceChildren(wrap);
+    pmViews.set(mount, { wrap, signature });
+    const restore = focusedStage
+      ? [...gNodes.children].find(node => node.dataset.stageId === focusedStage)
+      : zWrap.children[focusedZoom];
+    restore?.focus({ preventScroll: true });
   };
 })();

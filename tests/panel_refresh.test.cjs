@@ -133,7 +133,7 @@ test("inspector coalesces both reads, skips matching versions and handles partia
 test("Projects shares overlapping sync and only rebuilds when the revision changes", async () => {
   let renders = 0, reads = 0, revision = 1;
   const ctx = vm.createContext({
-    connected: true, projects: [{ id: "p", revision }], activeProjectId: null, dirty: new Set(),
+    isConnected: () => true, projects: [{ id: "p", revision }], activeProjectId: null, dirty: new Set(),
     roots: [], snapshots: new Map(), projectRecord: p => p, serialize: f => Promise.resolve().then(f),
     async requestProject() { reads++; return { projects: [{ id: "p", revision }] }; },
     renderAll() { renders++; }, cacheProjects() {}

@@ -337,8 +337,8 @@
   } catch (_) {}
   const LIVE_SNAPSHOT_CACHE_KEY = "fw_live_snapshot_cache_v1";
   let liveData = null;
+  // Only a successful /v1/live read advances snapshot age or resets the failure count.
   let liveLastOkMs = 0;
-  let liveLastFetchOkMs = 0;
   let liveInFlight = false;
   let liveFetchErr = null;
   let liveUsingCachedSnapshot = false;
@@ -358,10 +358,8 @@
     return false;
   }
   window.__fwIsSlowConnection = isSlowNetworkConnection;
-  window.__fwMarkLiveHeartbeat = () => {
-    liveLastOkMs = Date.now();
-    liveConsecutiveErrors = 0;
-  };
+  // Status heartbeats describe reachability, independent of the last telemetry snapshot.
+  window.__fwMarkLiveHeartbeat = () => { window.__fwMarkLiveHeartbeat.at = Date.now(); };
   let liveCachedSavedAtMs = 0;
   let liveLiveSyncedOnce = false;
 
@@ -432,6 +430,49 @@
       ageEl.textContent = refMs ? formatCachedAgeLabel(refMs) : "Retrying";
     }
   }
+  // All Colab settings writers share a deadline, including the response body.
+  window.fwColabSettings = {
+    path: "/v1/colab/settings",
+    pending: null, signal: null, revision: 0,
+    async run(send, submitted) {
+      if (this.pending) throw new Error("A Colab settings save is already in progress.");
+      window.__fwRefreshColabStatus?.invalidate?.();
+      let refresh = false;
+      const pending = fwTimedRequest(window.__fwColabFetchTimeoutMs || 15000, async signal => {
+        this.signal = signal;
+        const res = await send(signal);
+        const data = await res.json().catch(() => null);
+        return { res, data };
+      });
+      this.pending = pending;
+      try {
+        const result = await pending;
+        if (result.res.ok && result.data && !result.data.error) {
+          // A standalone catalog save can lose its follow-up GET to the next writer.
+          // Publish the confirmed toggle before releasing the lock.
+          if (typeof submitted?.always_active === "boolean" && result.data.always_active === submitted.always_active) {
+            window.__fwColabRuntime = { ...window.__fwColabRuntime, always_active: submitted.always_active };
+            this.redraw?.();
+          }
+          this.revision++;
+        }
+        return result;
+      } catch (error) {
+        refresh = true;
+        throw error;
+      } finally {
+        this.pending = this.signal = null;
+        if (refresh) void window.__fwRefreshColabStatus?.(true);
+      }
+    },
+    patch(patch) {
+      return this.run(signal => fetch(this.path, {
+        method: "PATCH", credentials: "same-origin", signal,
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch)
+      }), patch);
+    }
+  };
+
   let swimlaneZoom = 1.0;
   let swimlaneGroupMode = "project";
   let pinchStartDist = 0;

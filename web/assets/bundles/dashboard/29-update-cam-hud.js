@@ -383,14 +383,15 @@
 
     function renderFlowchartView(data) {
       const mount = dom.flowchartMount;
-      if (!mount || typeof window.renderOrbisFlowchart !== "function") return;
+      const render = window.renderPmAnimatedFlowchart ?? window.renderOrbisFlowchart;
+      if (!mount || typeof render !== "function") return;
       let snap = data || lastLiveData;
       if (!snap) {
         try { snap = liveData; } catch (_) { snap = null; }
       }
       if (!snap) return;
       try {
-        window.renderOrbisFlowchart(mount, snap, FLOWCHART_IS_DEMO);
+        render(mount, snap, FLOWCHART_IS_DEMO);
       } catch (err) {
         console.warn("Orbis flowchart render failed", err);
       }
