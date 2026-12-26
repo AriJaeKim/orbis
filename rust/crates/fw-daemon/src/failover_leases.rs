@@ -400,6 +400,10 @@ impl WorkloadBalancer {
         Ok(Reservation::Replicated)
     }
 
+    pub(crate) fn standalone_admitted(&self) -> bool {
+        matches!(self.lease_links().and_then(|g| self.admission(&g)), Some(None))
+    }
+
     /// The caller must also have proof that it made this particular reservation.
     pub(crate) fn holds_reservation(&self, scope: &str, id: &str, stamp: i64) -> bool {
         match self.lease_links().and_then(|g| self.admission(&g)) {

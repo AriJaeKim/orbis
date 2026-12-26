@@ -386,6 +386,52 @@ mod tests {
     }
 
     #[test]
+    fn slot_refill_votes_before_dialing_the_native_tls_header_reader() {
+        use crate::failover_leases::tests::{after_vote, pair};
+        use crate::slot_refill_publisher::live::peer::Phase;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let listener = crate::tls::Listener::bind(
+            0, vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        ).unwrap();
+        let addr = listener.socket.local_addr().unwrap();
+        let dir = crate::storage::tests::temp_root("slow-refill-vote");
+        let mut server = crate::http::LoopbackServer::bind(0, None).unwrap()
+            .with_toggle_store(crate::toggles::ToggleStore::new(dir));
+        server.tls = Some(listener);
+        let server = Arc::new(server);
+        let empty = serde_json::json!({});
+        let snap = fw_http_proto::Snapshot { status: &empty, providers: &empty };
+        let _dispatch = server.start_dispatch(&snap, None, None, None).unwrap();
+        let client = Arc::new(crate::tls::Mode::default().client(roots).unwrap());
+        let (a, _b) = pair();
+        after_vote(&a, || {
+            std::thread::sleep(Duration::from_millis(750));
+            true
+        });
+        let mut gate = |phase| {
+            match phase {
+                Phase::Reserve => { a.reserve_launch("backlog", "review", 0).unwrap(); }
+                Phase::BeforeWrite => assert!(a.holds_reservation("backlog", "review", 0)),
+            }
+            Ok(())
+        };
+        let sent = crate::http::portable::dispatch_refill(&mut gate, |check| {
+            assert!(a.holds_reservation("backlog", "review", 0));
+            let mut stream = dial_tls(client, "localhost", addr, Duration::from_secs(3),
+                || check().ok()).unwrap();
+            stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+            let reply = read_http_response(&mut stream, false).unwrap();
+            assert_eq!(reply.status, 200);
+            crate::http::json_response(reply.status, &empty)
+        });
+        assert!(sent.is_ok());
+    }
+
+    #[test]
     fn bounded_keepalive_pool_reuses_single_tls_connection_and_evicts_on_close() {
         let id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = id.cert.der().clone();

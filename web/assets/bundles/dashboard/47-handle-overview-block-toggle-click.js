@@ -249,7 +249,10 @@
         const remaining = ($(pfx + "Remaining")?.value || "").trim().slice(0, 36) || PROVIDER_STATUS_UNKNOWN;
         const slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "").slice(0, 40) ||
           ("custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6));
-        if (!validCustomProviderId(slug)) {
+        // Reserve live rows even before the first refresh. Older custom records
+        // using these dashboard IDs can still be removed through the daemon.
+        if (!validCustomProviderId(slug) || ["ollama", "t3-code", "claude-code", "openai-codex"].includes(slug) ||
+            state.providers.some((p) => p && !p.custom && p.id === slug)) {
           form.__fwSubmitAborted = true;
           showToast("That provider ID is reserved. Choose a different name.");
           return;

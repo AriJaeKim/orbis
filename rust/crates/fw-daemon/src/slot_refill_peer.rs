@@ -133,6 +133,30 @@ impl Running {
     }
 }
 
+/// The thread write can survive a failed ledger transaction. A retry must
+/// recognize that same assistant message without accepting an unrelated id collision.
+pub(super) fn save_receipt(
+    svc: Option<&SessionService>, parent: &str, id: &str, reply: &str, state: DelegateState,
+) -> PeerEnd {
+    let Some(svc) = svc else { return PeerEnd::Lost };
+    let message = crate::threads::NewMessage {
+        id: Some(id.into()),
+        role: "assistant".into(),
+        content: reply.into(),
+        finish_reason: None,
+        partial: false,
+    };
+    match svc.append_message(parent, message, chrono::Utc::now()) {
+        Ok(_) => PeerEnd::State(state),
+        Err(crate::runner::ServiceError::Conflict(_))
+            if svc.get_thread(parent).is_ok_and(|thread| thread.messages.iter().any(|m| {
+                m.id == id && m.role == "assistant" && m.content == reply && !m.partial
+                    && m.finish_reason.is_none()
+            })) => PeerEnd::State(state),
+        _ => PeerEnd::Lost,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pending(RefCell<BTreeMap<String, Running>>);
 impl Pending {
@@ -170,21 +194,7 @@ impl Pending {
                         .as_str()
                         .or_else(|| row["transcript"].as_str())
                         .unwrap_or("Peer finished without a summary");
-                    let saved = svc.is_some_and(|svc| {
-                        svc.append_message(
-                            &run.parent,
-                            crate::threads::NewMessage {
-                                id: Some(id.clone()),
-                                role: "assistant".into(),
-                                content: reply.to_owned(),
-                                finish_reason: None,
-                                partial: false,
-                            },
-                            chrono::Utc::now(),
-                        )
-                        .is_ok()
-                    });
-                    Some(if saved { PeerEnd::State(state) } else { PeerEnd::Lost })
+                    Some(save_receipt(svc, &run.parent, id, reply, state))
                 }
                 lost_or_running => lost_or_running,
             };
@@ -232,15 +242,22 @@ impl<'a> Launch<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Phase {
+    Reserve,
+    BeforeWrite,
+}
+
+pub(crate) type Gate<'a> = &'a mut dyn FnMut(Phase) -> Result<(), crate::runner::ServiceError>;
+
 pub(crate) trait PeerLaunch {
-    /// `reserve` must run after the launch mark is saved and the peer is connected, just before
-    /// the request is written.
+    /// Reserve after placement but before dialing, then revalidate on the connected socket.
     fn start(
         &self,
         b: &WorkloadBalancer,
         svc: &SessionService,
         body: Value,
-        reserve: crate::runner::LaunchReservation<'_>,
+        reserve: Gate<'_>,
     ) -> Result<(), u16>;
 }
 
@@ -250,7 +267,7 @@ impl PeerLaunch for Launch<'_> {
         b: &WorkloadBalancer,
         svc: &SessionService,
         body: Value,
-        reserve: crate::runner::LaunchReservation<'_>,
+        reserve: Gate<'_>,
     ) -> Result<(), u16> {
         let snap = fw_http_proto::Snapshot {
             status: self.status,

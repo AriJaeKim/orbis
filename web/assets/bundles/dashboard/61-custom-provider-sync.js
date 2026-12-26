@@ -1,8 +1,13 @@
   // Custom providers live in the daemon. The Overview row is this browser's copy.
-  // Keep in step with validate_custom_provider_id in provider_ingest/validation.rs.
+  // The daemon checks both provider_ingest::validate_custom_provider_id and
+  // runner::targets::reserved_target (including AgentProvider::parse aliases).
+  const reservedProviderIds = new Set([
+    "schema_version", "custom", "ingest", "auth", "test", "script", "pacing-mode",
+    "auto", "qwen4", "local", "qwen4_local", "colibri", "bonsai", "colab", "qwen4_colab", "colab_t4",
+    "claude", "anthropic", "codex", "openai", "agy", "antigravity", "gemini", "freehand"
+  ]);
   function validCustomProviderId(id) {
-    return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id) &&
-      !["schema_version", "custom", "ingest", "auth", "test", "script", "pacing-mode"].includes(id);
+    return typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id) && !reservedProviderIds.has(id);
   }
   function customProvidersPath() {
     const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);

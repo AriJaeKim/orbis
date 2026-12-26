@@ -1,6 +1,6 @@
 use super::*;
 use crate::failover_leases::{Reservation, ReservationError};
-use crate::slot_refill_publisher::live::burn;
+use crate::slot_refill_publisher::live::{burn, peer::Phase};
 use crate::runner::{PermissionMode, PermissionModeExt, ServiceError, SessionService, StartDelegateRequest};
 use crate::threads::{DelegateState, NewThread, ThreadPatch};
 
@@ -128,7 +128,7 @@ impl Ledger {
         ).optional()?.unwrap_or(false);
         if retained {
             if !failover.is_some_and(|b| b.holds_reservation("backlog", id, 0)) {
-                return Ok("lease_fenced");
+                return Ok(if failover.is_some_and(|b| !b.can_dispatch()) { "lease_fenced" } else { "conflict" });
             }
         } else if let Some(b) = failover && let Err(reason) = b.check_refill(id) {
             return Ok(reason);
@@ -272,15 +272,21 @@ impl Ledger {
         let mut launch = Launch::Pending;
         let mut peer_rejected = false;
         let mut replicated = retained;
-        let mut reserve = || {
+        let mut reserve = |phase: Phase| {
+            // A failed dial or pre-write recheck is a proven non-launch.
             launch = Launch::Refused;
-            if svc.check_estop().is_err() {
+            if phase == Phase::Reserve && svc.check_estop().is_err() {
                 return Err(deny(crate::estop::BLOCKED));
             }
             if let Some(b) = failover {
-                if retained {
+                if replicated {
                     if !b.holds_reservation("backlog", id, 0) {
-                        return Err(deny("lease_fenced"));
+                        return Err(deny(if b.can_dispatch() { "conflict" } else { "lease_fenced" }));
+                    }
+                } else if phase == Phase::BeforeWrite {
+                    // Standalone admission cannot turn into a replicated claim during the dial.
+                    if !b.standalone_admitted() {
+                        return Err(deny(if b.can_dispatch() { "conflict" } else { "lease_fenced" }));
                     }
                 } else {
                     match b.reserve_launch("backlog", id, 0) {
@@ -294,11 +300,12 @@ impl Ledger {
                     }
                 }
             }
-            // Local subprocesses take a fresh launch guard at spawn. A peer has no such guard.
-            if peer.is_some() && svc.check_estop().is_err() {
+            if phase == Phase::BeforeWrite && svc.check_estop().is_err() {
                 return Err(deny(crate::estop::BLOCKED));
             }
-            launch = Launch::Committed;
+            if peer.is_none() || phase == Phase::BeforeWrite {
+                launch = Launch::Committed;
+            }
             Ok(())
         };
         let result = plan.as_ref().map(|p| p.create()).transpose()
@@ -371,7 +378,7 @@ impl Ledger {
                         let load = svc.refill_occupancy(active, true);
                         load.ok_or("occupancy_unavailable").and_then(|n| admit(n, Some(settings))).map_err(deny)
                     },
-                    &mut reserve,
+                    &mut || reserve(Phase::Reserve),
                     now,
                 ).map(|_|()).map_err(|failure| {
                     persisted = failure.persisted;

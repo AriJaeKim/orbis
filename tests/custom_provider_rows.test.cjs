@@ -56,7 +56,7 @@ function harness({ fetch, demo = false, saved } = {}) {
     },
     row: (id) => ctx.state.providers.find((p) => p.id === id),
     // What the next live refresh rebuilds from storage.
-    reload() { ctx.state.providers = ctx.applySavedProviderCustomization([]); }
+    reload(live = []) { ctx.state.providers = ctx.applySavedProviderCustomization(live); }
   };
 }
 
@@ -140,7 +140,11 @@ const settle = () => {
 const saved = [{ id: "mine", name: "Mine", custom: true, kind: "groq", unsynced: true }];
 
 test("reserved names never persist, and old invalid browser rows can be discarded offline", async () => {
-  const ids = ["schema_version", "custom", "ingest", "auth", "test", "script", "pacing-mode"];
+  const ids = [
+    "schema_version", "custom", "ingest", "auth", "test", "script", "pacing-mode",
+    "openai", "anthropic", "auto", "local", "qwen4", "qwen4_local", "colibri", "bonsai", "colab",
+    "qwen4_colab", "colab_t4", "claude", "codex", "agy", "antigravity", "gemini", "freehand"
+  ];
   const h = harness();
   for (const id of ids) h.add({ Name: id.toUpperCase() });
   await flush();
@@ -157,6 +161,24 @@ test("reserved names never persist, and old invalid browser rows can be discarde
   old.reload();
   assert.equal(old.calls.length, 0);
   assert.equal(old.ctx.state.providers.length, 0);
+});
+
+test("live provider IDs cannot shadow a saved custom retry on reload", async () => {
+  const h = harness({ fetch: async () => reply(503) });
+  const live = [{ id: "ollama", name: "Ollama Local" }, { id: "vendor", name: "Vendor" }];
+  for (const name of ["Ollama", "T3 Code", "Claude Code", "OpenAI Codex"]) h.add({ Name: name });
+  h.reload(live);
+  h.add({ Name: "Vendor" });
+  assert.equal(h.store.rows, undefined);
+  assert.equal(h.toasts.filter((m) => /reserved/.test(m)).length, 5);
+  h.add({ Name: "My Ollama", Model: "mini" });
+  await flush();
+  h.reload(live);
+  assert.deepEqual(h.calls.map((c) => c.body.id), ["my-ollama"]);
+  assert.equal(h.ctx.state.providers.length, 3);
+  assert.equal(h.row("ollama").name, "Ollama Local");
+  assert.equal(h.row("my-ollama").unsynced, true);
+  assert.equal(h.row("my-ollama").defaultModel, "mini");
 });
 
 test("reloading during a pending save preserves Retry and the exact request", async () => {

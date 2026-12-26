@@ -518,10 +518,10 @@ fn slot_refill_peer_launch_never_provisions_a_local_checkout() {
     struct Peer;
     impl peer::PeerLaunch for Peer {
         fn start(&self, _: &crate::workload_balancer::WorkloadBalancer, _: &SessionService, body: Value,
-            reserve: crate::runner::LaunchReservation<'_>) -> Result<(), u16> {
+            reserve: peer::Gate<'_>) -> Result<(), u16> {
             assert_eq!(body["permission_mode"], "read_only");
             assert!(body.get("worktree").is_none());
-            reserve().map_err(|_| 503u16)
+            reserve(peer::Phase::Reserve).and_then(|()| reserve(peer::Phase::BeforeWrite)).map_err(|_| 503u16)
         }
     }
     let mut f = Fixture::new();

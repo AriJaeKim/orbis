@@ -128,7 +128,7 @@ fn slot_refill_refusals_before_the_launch_never_use_up_the_reservation() {
     struct Refuses;
     impl peer::PeerLaunch for Refuses {
         fn start(&self, _: &WorkloadBalancer, _: &SessionService, _: Value,
-            _: crate::runner::LaunchReservation<'_>) -> Result<(), u16> {
+            _: peer::Gate<'_>) -> Result<(), u16> {
             Err(503)
         }
     }
@@ -178,9 +178,9 @@ fn slot_refill_refusals_before_the_launch_never_use_up_the_reservation() {
 struct Starts(std::path::PathBuf);
 impl peer::PeerLaunch for Starts {
     fn start(&self, _: &WorkloadBalancer, _: &SessionService, body: Value,
-        reserve: crate::runner::LaunchReservation<'_>) -> Result<(), u16> {
+        reserve: peer::Gate<'_>) -> Result<(), u16> {
         crate::backlog::begin_refill_launch(&self.0, body["id"].as_str().unwrap()).unwrap();
-        reserve().map_err(|_| 503u16)
+        reserve(peer::Phase::Reserve).and_then(|()| reserve(peer::Phase::BeforeWrite)).map_err(|_| 503u16)
     }
 }
 
@@ -189,7 +189,7 @@ fn slot_refill_peer_rejections_after_reservation_are_distinct_from_lost_replies(
     struct Rejects(Starts, u16);
     impl peer::PeerLaunch for Rejects {
         fn start(&self, b: &WorkloadBalancer, svc: &SessionService, body: Value,
-            reserve: crate::runner::LaunchReservation<'_>) -> Result<(), u16> {
+            reserve: peer::Gate<'_>) -> Result<(), u16> {
             self.0.start(b, svc, body, reserve)?;
             Err(self.1)
         }
@@ -212,8 +212,55 @@ fn slot_refill_peer_rejections_after_reservation_are_distinct_from_lost_replies(
         assert_eq!(outcome, if code == 502 { "launch_uncertain" } else { "peer_refill_unavailable" });
         assert_eq!(f.count("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'"), i64::from(code == 409));
         assert_eq!(f.count("SELECT count(*) FROM refill_launching"), i64::from(code == 502));
+        if code == 503 {
+            // The ledger survived a reinstall but the old group's claim did not.
+            let standalone = crate::failover_leases::tests::alone();
+            let (new_group, standby) = crate::failover_leases::tests::pair();
+            for (host, reason) in [(&standalone, "conflict"), (&new_group, "conflict"), (&standby, "lease_fenced")] {
+                assert_eq!(refill(&f, &mut RefillChecks::default(), Some(host), || {}), reason);
+            }
+        }
         assert_eq!(attempt(&Starts(dir.clone())), if code == 503 { "launched" } else { "conflict" });
     }
+}
+
+#[test]
+fn slot_refill_dial_failure_reuses_only_the_confirmed_vote() {
+    use crate::failover_leases::tests::transfer;
+    struct Dial<'a>(&'a Path, Option<&'a WorkloadBalancer>);
+    impl peer::PeerLaunch for Dial<'_> {
+        fn start(&self, owner: &WorkloadBalancer, _: &SessionService, body: Value,
+            gate: peer::Gate<'_>) -> Result<(), u16> {
+            crate::backlog::begin_refill_launch(self.0, body["id"].as_str().unwrap()).unwrap();
+            gate(peer::Phase::Reserve).unwrap();
+            if let Some(next) = self.1 {
+                transfer(owner, next);
+                assert!(gate(peer::Phase::BeforeWrite).is_err());
+            }
+            Err(503)
+        }
+    }
+    let mut f = managed("auto");
+    f.queue("[portable read-only] Review docs", "todo");
+    assert_eq!(f.run(99.)["launched"], 0);
+    let dir = f.git.base.join("daemon");
+    let (a, b) = crate::failover_leases::tests::pair();
+    let id: String = f.db.query_row("SELECT id FROM backlog_items", [], |r| r.get(0)).unwrap();
+    let attempt = |peer: &dyn peer::PeerLaunch| {
+        let rev: String = f.db.query_row("SELECT updated_at FROM backlog_items", [], |r| r.get(0)).unwrap();
+        crate::backlog::Ledger::open(&dir).unwrap().refill_planned(
+            &mut RefillChecks::default(), &id, |_, _| Ok(()), &f.svc, "codex",
+            ("gpt-6.3-astra", None), &rev, Some(&a), Some(peer), |_, _| true,
+        ).unwrap()
+    };
+    assert_eq!(attempt(&Dial(&dir, None)), "peer_refill_unavailable");
+    assert!(crate::failover_leases::tests::has_claim(&b, "backlog", &id));
+    assert_eq!(f.count("SELECT count(*) FROM refill_launching"), 0);
+    assert_eq!(f.count("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_reserved'"), 1);
+    assert_eq!(attempt(&Dial(&dir, Some(&b))), "lease_fenced");
+    assert_eq!(f.count("SELECT count(*) FROM refill_launching"), 0);
+    transfer(&b, &a);
+    assert_eq!(attempt(&Starts(dir.clone())), "launched");
 }
 
 #[test]
@@ -242,6 +289,19 @@ fn slot_refill_peer_outcomes_match_local_ones() {
         let run: String = f.db.query_row("SELECT run_id FROM refill_claims", [], |r| r.get(0)).unwrap();
         assert!(!ledger.peer_progress(&run, None).unwrap());
         assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='in_progress'"), 1);
+        let end = if matches!(end, PeerEnd::State(S::Completed)) {
+            let parent = f.svc.list_threads().unwrap().into_iter()
+                .find(|t| t.title == format!("Backlog {id}")).unwrap().id;
+            let save = |text| peer::save_receipt(Some(&f.svc), &parent, &run, text, S::Completed);
+            f.db.execute_batch("CREATE TRIGGER fail_once BEFORE UPDATE ON backlog_items
+                BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END;").unwrap();
+            assert!(ledger.peer_progress(&run, Some(save("done"))).is_err());
+            f.db.execute_batch("DROP TRIGGER fail_once").unwrap();
+            assert!(matches!(save("different result"), PeerEnd::Lost));
+            let retry = save("done");
+            assert_eq!(f.svc.get_thread(&parent).unwrap().messages.iter().filter(|m| m.id == run).count(), 1);
+            retry
+        } else { end };
         assert!(ledger.peer_progress(&run, Some(end)).unwrap());
         assert_eq!(f.count(&format!("SELECT count(*) FROM backlog_items WHERE status='{status}'")), 1, "{end:?}");
         assert_eq!(f.count(&format!("SELECT count(*) FROM backlog_events WHERE event_kind='{kind}'")), 1, "{end:?}");

@@ -565,6 +565,15 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     crate::estop::engage(&root, None, Utc::now()).unwrap();
     let (status, res) = submit(&input);
     assert_eq!((status, res["error"]["code"].as_str(), svc.list_threads().unwrap().len()), (503, Some("estop_active"), before), "{res}");
+    let endpoint = crate::workload_balancer::PeerEndpoint {
+        name: "peer.example.org".into(), ip: "127.0.0.1".into(),
+        config: crate::workload_balancer::PeerConfig { port: 8444 }, session: None,
+    };
+    let stopped = crate::tailnet_dispatch::dispatch_outcome(
+        Some((status, serde_json::to_vec(&res).unwrap())), &endpoint, "del_peer",
+        || panic!("the receiver confirmed that ESTOP prevented submission"),
+    );
+    assert!(matches!(stopped, crate::tailnet_dispatch::Attempt::RejectedUnavailable(_)));
     crate::estop::clear(&root).unwrap();
     input["output_schema"] = json!({"type": "object"});
     let (status, refused) = submit(&input);
