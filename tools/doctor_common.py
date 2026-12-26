@@ -55,21 +55,28 @@ _URL = (
     rf"(?:#(?:{_URL_CHAR}|[?#])*)?"
     r"|[a-zA-Z][a-zA-Z0-9+.-]+://))"
 )
-# A quoted component may contain literal ampersands with spaces on either
-# side. Otherwise limit inferred name parts to avoid swallowing prose.
+# A path component ends at the separator or its matching quote. Keep the
+# conservative word rules for ambiguous plain text such as "failed reading".
+_PLAIN_WORDS = r"[\w.'-]+ +[a-z.][\w.' -]*"
 _QUOTED_NAME = (
-    rf"(?:(?:{_HOME_CHAR}| )*&(?:{_HOME_CHAR}|[ &])*"
-    rf"|{_HOME_WORD} +(?=\w){_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})*)"
+    rf"(?![\w.'-]+ +{_PLAIN_WORDS}(?=[/\\]|(?P=quote)))"
+    r"(?:(?!(?P=quote)(?!\w))[^/\\\r\n])+"
 )
 _FULL_NAME = (
     rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_QUOTED_NAME}(?=[/\\]|(?P=quote)(?!\w))"""
     rf"|^{_PROFILE_ROOT}{_HOME_WORD} +[A-Z][\w-]*'[A-Z][\w-]*(?=[/\\]|\Z)"
 )
+# A standalone executable path can contain shell punctuation too. Leave
+# relative arguments, path lists and command operators for the text rules.
+_BARE_PATH = (
+    rf"^{_HOME_ROOT}(?!{_PLAIN_WORDS}[/\\])"
+    r"""[^/\\\r\n:"<>|?*]+(?<![\s;&])(?=[/\\][^\r\n:"<>|]+\Z)"""
+)
 _UNQUOTED_HOME = (
     rf"^{_PROFILE_ROOT}{_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})+(?=[/\\])"
     rf"|{_HOME_ROOT}{_HOME_WORD}"
 )
-_STANDARD_HOME = re.compile(rf"{_URL}|{_FULL_NAME}|{_UNQUOTED_HOME}")
+_STANDARD_HOME = re.compile(rf"{_URL}|{_FULL_NAME}|{_BARE_PATH}|{_UNQUOTED_HOME}")
 _USER_ROUTE = re.compile(r"path:/users/[\w.-]+")
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -157,8 +164,9 @@ def _home_literal(home: PurePath, path: str) -> str:
         raw = re.escape(char)
         if char == "/" and (windows or not home.anchor):
             raw = r"[/\\]{1,2}"
-        elif char == " " and not windows:
-            raw = r"\\{0,2} "  # Shell-escaped space, possibly inside a JSON excerpt.
+        elif not windows and not char.isalnum() and char != "/":
+            # JSON doubles shell escapes and also escapes quotes and backslashes.
+            raw = (r"\\{0,3}" if char in {'"', "\\"} else r"\\{0,2}") + raw
         variants = (char, char.swapcase()) if insensitive and char.isalpha() else (char,)
         encoded = "|".join(
             "".join(f"%{byte:02X}" for byte in variant.encode("utf-8", "surrogateescape"))
@@ -197,10 +205,12 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     if not home.anchor and len(home.parts) == 1:
         # A single relative name like "pass" can also be a check status.
         configured += r"(?=[/\\])"
-    # Spaces and ampersands can extend a quoted profile name. Only treat
-    # them as delimiters after checking for the complete name.
-    end = r"""(?=$|[/\\",;:=|<>?#)\]}]|'(?!\w)|(?i:%2f|%5c))"""
-    return re.compile(rf"{_URL}|{configured}{end}|{_FULL_NAME}|{configured}(?=[\s&])|{_UNQUOTED_HOME}")
+    # Prefer the configured directory at a path boundary. Check complete
+    # components before interpreting punctuation as a command delimiter.
+    return re.compile(
+        rf"{_URL}|{configured}(?=$|[/\\]|(?i:%2f|%5c))|{_FULL_NAME}|{_BARE_PATH}"
+        rf"""|{configured}(?=[\s",;:=|&<>?#)\]}}]|'(?!\w))|{_UNQUOTED_HOME}"""
+    )
 
 
 def _home_replacement(match: re.Match[str]) -> str:

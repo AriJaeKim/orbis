@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import socket
+import string
 import sys
 import tempfile
 import threading
@@ -717,6 +718,15 @@ class RustLiveDoctorTests(unittest.TestCase):
                 command = f"python {path}/hook.py {path}>report.txt"
                 self.assertEqual(doctor.redact_obj(command, homes=homes), "python ~/hook.py ~>report.txt")
 
+    def test_shell_escaped_profile_punctuation_in_commands_and_json(self) -> None:
+        for punctuation in string.punctuation.replace("/", "") + " ":
+            with self.subTest(punctuation=punctuation):
+                homes = doctor.home_pattern(PurePosixPath(f"/srv/Example{punctuation}Other"))
+                command = f"python /srv/Example\\{punctuation}Other/hook.py"
+                expected = "python ~/hook.py"
+                self.assertEqual(doctor.redact_obj(command, homes=homes), expected)
+                self.assertEqual(doctor.redact_obj(json.dumps(command), homes=homes), json.dumps(expected))
+
     def test_empty_unc_root_leaves_normal_text_alone(self) -> None:
         for root in (PureWindowsPath(r"\\"), PureWindowsPath("//?/UNC/")):
             with self.subTest(root=root):
@@ -751,17 +761,32 @@ class RustLiveDoctorTests(unittest.TestCase):
         self.assertEqual(doctor.redact_obj(windows + " O'Person", homes=shorter), "~")
         self.assertEqual(doctor.redact_obj(windows + r" O'Person\bin", homes=shorter), r"~\bin")
 
-    def test_quoted_ampersand_extends_configured_home(self) -> None:
+    def test_quoted_profile_component_extends_configured_home(self) -> None:
         prefix = r"C:\Users\example"
         homes = doctor.home_pattern(PureWindowsPath(prefix))
         for quote in ("'", '"'):
-            for suffix in ("&Other", " & Other", " & other", "&other&team"):
+            for suffix in ("&Other", " & Other", " & other", "&other&team", "&Other (Work)", ", Jr.",
+                           " (Work), O'Person", ";Team+Lab", " & Other (Work), Team"):
                 with self.subTest(quote=quote, suffix=suffix):
                     command = f"python {quote}{prefix}{suffix}\\hook.py{quote}"
                     expected = f"python {quote}~\\hook.py{quote}"
                     self.assertEqual(doctor.redact_obj(command, homes=homes), expected)
                     self.assertEqual(doctor.redact_obj(command), expected)
         self.assertEqual(doctor.redact_obj(prefix + r"&C:\Windows\bin", homes=homes), r"~&C:\Windows\bin")
+        command = f"""python "{prefix} & 'Co' (Work)\\hook.py" --verbose"""
+        self.assertEqual(doctor.redact_obj(command, homes=homes), 'python "~\\hook.py" --verbose')
+
+    def test_bare_executable_masks_complete_profile_component(self) -> None:
+        prefix = r"C:\Users\example"
+        homes = doctor.home_pattern(PureWindowsPath(prefix))
+        for suffix in ("&Other", "&Other (Work)", ", Other", " (Lab), O'Person"):
+            with self.subTest(suffix=suffix):
+                path = prefix + suffix + r"\fw-mcp.exe"
+                self.assertEqual(doctor.redact_obj(path, homes=homes), r"~\fw-mcp.exe")
+                self.assertEqual(doctor.redact_obj({"path": path}), {"path": r"~\fw-mcp.exe"})
+        nested = prefix + r"&Other (Work)\Work & Dev\fw-mcp.exe"
+        self.assertEqual(doctor.redact_obj(nested, homes=homes), r"~\Work & Dev\fw-mcp.exe")
+        self.assertEqual(doctor.redact_obj("/Users/example&other/bin/fw-mcp", homes=homes), "~/bin/fw-mcp")
 
     def test_profile_names_do_not_consume_diagnostic_prose(self) -> None:
         mac = "/Users/example"
