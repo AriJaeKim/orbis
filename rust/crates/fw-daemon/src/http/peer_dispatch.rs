@@ -372,6 +372,34 @@ mod tests {
     }
 
     #[test]
+    fn pinned_refill_releases_placement_for_prelaunch_gate_responses() {
+        use crate::http::delegate_guards::LaunchGateDenial::*;
+        for denial in [
+            HardCap, ProviderPacingDenied, EngineCountUnavailable, EngineSettingsUnavailable,
+            HostGuard("ram_guard"), HostGuard("cpu_guard"),
+        ] {
+            let root = crate::storage::tests::temp_root("peer-launch-denial");
+            let balancer = WorkloadBalancer::new(root.clone());
+            let Admission::New(ticket) = Ticket::begin_submitted(
+                &root, "delegate/parent", "request", &"body", "child", None,
+            ).unwrap() else { panic!() };
+            let result = pinned_refill(ticket, 8444).run(
+                &balancer, &mut || Ok(()), |_, _| unreachable!(),
+                |endpoint, _, commit| {
+                    commit().unwrap();
+                    let reply = denial.into_response();
+                    tailnet_dispatch::dispatch_outcome(
+                        Some((reply.status, reply.body)), endpoint, "child",
+                        || panic!("{denial:?} refused the work before launch"),
+                    )
+                },
+            );
+            assert_eq!(result.status, 503, "{denial:?}");
+            assert!(balancer.check_remote_claim("child", None, Utc::now()).is_ok(), "{denial:?}");
+        }
+    }
+
+    #[test]
     fn peer_dispatch_waits_for_journal_before_native_tls_header_deadline() {
         use fw_core::storage::{LOCK_WAIT, lock_sidecar};
         use std::{sync::{Arc, mpsc}, time::Duration};

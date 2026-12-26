@@ -116,7 +116,15 @@ impl Ledger {
         peer: Option<&dyn crate::slot_refill_publisher::live::peer::PeerLaunch>,
         mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
     ) -> Result<&'static str> {
-        if svc.check_estop().is_err() {
+        // Resolve the session directory before dialing. A writer can hold the
+        // store mutex longer than the peer's header deadline. Re-read ESTOP itself
+        // at each gate so a stop during replication or TLS still prevents submission.
+        let state_dir = match svc.thread_store().lock() {
+            Ok(store) => store.state_dir().to_owned(),
+            Err(_) => return Ok(crate::estop::BLOCKED),
+        };
+        let stopped = || crate::estop::active(&state_dir);
+        if stopped() {
             return Ok(crate::estop::BLOCKED);
         }
         // A retained vote is usable only by this ledger and only for the original
@@ -277,7 +285,7 @@ impl Ledger {
         let mut reserve = |phase: Phase| {
             // A failed dial or pre-write recheck is a proven non-launch.
             launch = Launch::Refused;
-            if phase == Phase::Reserve && svc.check_estop().is_err() {
+            if phase == Phase::Reserve && stopped() {
                 return Err(deny(crate::estop::BLOCKED));
             }
             if let Some(b) = failover {
@@ -306,7 +314,7 @@ impl Ledger {
                     }
                 }
             }
-            if phase == Phase::BeforeWrite && svc.check_estop().is_err() {
+            if phase == Phase::BeforeWrite && stopped() {
                 return Err(deny(crate::estop::BLOCKED));
             }
             if peer.is_none() || phase == Phase::BeforeWrite {

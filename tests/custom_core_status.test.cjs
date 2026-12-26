@@ -17,7 +17,7 @@ function between(start, end, from = 0) {
 test("custom core: the probe path is one the page's own CSP allows", () => {
   const csp = fs.readFileSync("rust/crates/fw-daemon/src/web_host_routes/web_ui.rs", "utf8");
   assert.match(csp, /http:\/\/127\.0\.0\.1:\*\/v1\/health;/);
-  assert.match(html, /\+ V1_ROUTES\.getHealth, \{ cache: "no-store"/);
+  assert.match(html, /\+ V1_ROUTES\.getHealth, \{\s*cache: "no-store"/);
 });
 
 test("custom core: a verified core reads as reachable, never as the core in use", () => {
@@ -35,4 +35,56 @@ test("custom core: a verified core reads as reachable, never as the core in use"
   state.coreConfig.mode = "bundled";
   render();
   assert.match(els.coreModeStatusTag.className, /\bok\b/);
+});
+
+test("custom core: another port exposes liveness without credentials or a verified identity", async () => {
+  const src = between("  function validateCoreEndpoint(", "  function setEncryptionMode(");
+  const state = { coreConfig: {} };
+  const els = {
+    customCoreEndpoint: { value: "http://127.0.0.1:7843" },
+    coreCustomStatus: {}, settingsCoreCustomStatus: {}, coreModeStatusTag: {}, uthCoreBadge: {}
+  };
+  const calls = [], toasts = [];
+  let reply = { ok: true };
+  const verify = vm.runInNewContext(src + "\nverifyCustomCoreEndpoint", {
+    state, URL, location: new URL("http://127.0.0.1:7842"), AbortSignal,
+    document: {}, $: (id) => els[id], savePass3State() {}, saveLivePrefs() {},
+    showToast: (msg) => toasts.push(msg),
+    fetch: async (url, opts) => {
+      calls.push([url, opts]);
+      return { ok: true, status: 200, json: async () => reply };
+    }
+  }, {
+    filename: require.resolve("../web/index.html"),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  });
+  await verify();
+  assert.equal(calls.length, 1);
+  const [[url, opts]] = calls;
+  assert.equal(url, "http://127.0.0.1:7843/v1/health");
+  assert.equal(opts.credentials, "omit");
+  assert.equal(opts.mode, "cors");
+  assert.equal(opts.redirect, "error");
+  assert.equal(opts.referrerPolicy, "no-referrer");
+  assert.deepEqual({ ...opts.headers }, { Accept: "application/vnd.orbis.liveness+json" });
+  assert.equal(state.coreConfig.verified, false);
+  assert.match(toasts.at(-1), /reachable.*identity unverified/i);
+  for (const tag of [els.coreModeStatusTag, els.uthCoreBadge]) {
+    assert.match(tag.textContent, /Reachable$/);
+    assert.doesNotMatch(tag.className, /\bok\b/);
+  }
+  for (const status of [els.coreCustomStatus, els.settingsCoreCustomStatus]) {
+    assert.match(status.textContent, /7843.*reachable.*identity unverified.*own daemon/i);
+    assert.doesNotMatch(status.className, /is-error|is-ok/);
+  }
+
+  reply = { ok: true, service: "another-service" };
+  await verify();
+  assert.match(els.coreModeStatusTag.textContent, /Unverified$/);
+  assert.match(els.coreCustomStatus.textContent, /unexpected health response/);
+  reply = { ok: true };
+  els.customCoreEndpoint.value = "http://127.0.0.1:7842";
+  await verify();
+  assert.equal(calls.at(-1)[1].headers.Accept, "application/json");
+  assert.match(els.coreCustomStatus.textContent, /unexpected health response/);
 });

@@ -171,8 +171,10 @@
     });
     const seq = ++coreVerifySeq;
     const check = validateCoreEndpoint(rawVal);
+    state.coreConfig.verified = false;
+    state.coreConfig.livenessOnly = false;
+    state.coreConfig.note = "";
     if (!check.ok) {
-      state.coreConfig.verified = false;
       savePass3State();
       saveLivePrefs();
       statusEls.forEach((el) => {
@@ -185,8 +187,7 @@
     }
     state.coreConfig.mode = "custom";
     state.coreConfig.endpoint = check.value;
-    state.coreConfig.verified = false;
-    let verified = false, note = "";
+    let verified = false, livenessOnly = false, note = "";
     const isUrl = /^(https?|wss?):/i.test(check.value);
     if (!isUrl) {
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Asking the daemon to check " + check.value + " …"; });
@@ -208,17 +209,26 @@
         const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
         const origin = check.value.replace(/^ws/i, "http").replace(/\/+$/, "");
         const signal = AbortSignal.timeout(4000);
-        const res = await fetch(origin + V1_ROUTES.getHealth, { cache: "no-store", signal });
+        // Across origins the daemon exposes only a credential-free liveness response.
+        const crossOrigin = new URL(origin).origin !== location.origin;
+        const res = await fetch(origin + V1_ROUTES.getHealth, {
+          cache: "no-store", signal, mode: "cors", credentials: "omit",
+          redirect: "error", referrerPolicy: "no-referrer",
+          headers: { Accept: crossOrigin ? "application/vnd.orbis.liveness+json" : "application/json" }
+        });
         const body = res.ok ? await res.json().catch(() => null) : null;
-        verified = !!(body && body.ok === true && body.service === "fw-daemon");
+        verified = body?.ok === true && body.service === "fw-daemon";
+        livenessOnly = crossOrigin && res.status === 200 && body?.ok === true && Object.keys(body).length === 1;
         const problem = res.ok ? "unexpected health response" : "HTTP " + res.status;
-        note = verified ? "" : "Unverified: " + problem;
+        note = livenessOnly ? "Endpoint reachable. Service identity unverified. This page still uses its own daemon."
+          : verified ? "" : "Unverified: " + problem;
       } catch (_) {
         note = "Unverified: endpoint unreachable or blocked by the browser (another computer needs https).";
       }
     }
     if (seq !== coreVerifySeq) return;
     state.coreConfig.verified = verified;
+    state.coreConfig.livenessOnly = livenessOnly;
     state.coreConfig.note = note;
     savePass3State();
     saveLivePrefs();
@@ -257,7 +267,8 @@
 
     const tagText = !isCustom
       ? "Bundled fw-core"
-      : (state.coreConfig.verified ? "Custom · Verified, not active" : "Custom · Unverified");
+      : state.coreConfig.verified ? "Custom · Verified, not active"
+      : state.coreConfig.livenessOnly ? "Custom · Reachable" : "Custom · Unverified";
     // Green is for the core this page uses. A verified custom core is reachable, not in use.
     const customCls = state.coreConfig.verified ? "tag mono" : "tag amber mono";
     const tagCls = isCustom ? customCls : "tag ok mono";
@@ -279,6 +290,9 @@
             state.coreConfig.note || "health check passed",
             "This page still uses its own daemon."
           ].join(" · ");
+        } else if (state.coreConfig.livenessOnly) {
+          customStatus.className = "core-status-msg";
+          customStatus.textContent = state.coreConfig.endpoint + " · " + state.coreConfig.note;
         } else {
           customStatus.className = "core-status-msg" + (state.coreConfig.note ? " is-error" : "");
           customStatus.textContent = state.coreConfig.note ||

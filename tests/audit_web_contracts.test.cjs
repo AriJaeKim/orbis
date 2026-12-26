@@ -794,7 +794,7 @@ function coreHarness(fetchImpl) {
   const input = { value: "" };
   const state = { coreConfig: { mode: "bundled", endpoint: "", verified: false } };
   const ctx = {
-    state, fetch: fetchImpl, AbortSignal, JSON, String, RegExp, Object, document: {}, showToast: (m) => toasts.push(m),
+    state, fetch: fetchImpl, AbortSignal, URL, location: new URL("http://127.0.0.1:7842"), document: {}, showToast: (m) => toasts.push(m),
     savePass3State() {}, saveLivePrefs() {}, renderCoreConnect() {}, renderCoreConnect_preserve: null,
     $: (id) => (id === "coreCustomStatus" ? statusEl : (id === "customCoreEndpoint" ? input : null)),
     ENCRYPTION_META: {}
@@ -835,7 +835,7 @@ test("custom core: unreachable, HTTP error, wrong body and CORS block all stay u
     [async () => jsonRes(200, "not-an-object"), /unexpected health response/]
   ]) {
     const h = coreHarness(impl);
-    h.input.value = "http://unreachable.test:7842";
+    h.input.value = "http://127.0.0.1:7842";
     await h.verify("customCoreEndpoint");
     assert.equal(h.state.coreConfig.verified, false);
     assert.match(h.state.coreConfig.note, reason);

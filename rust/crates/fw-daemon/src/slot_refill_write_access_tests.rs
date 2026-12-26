@@ -473,6 +473,57 @@ fn slot_refill_peer_stops_during_replication_and_quarantines_lost_votes() {
 }
 
 #[test]
+fn slot_refill_peer_final_estop_guard_never_waits_for_the_session_store() {
+    struct Contended<'a>(&'a Path, bool);
+    impl peer::PeerLaunch for Contended<'_> {
+        fn start(&self, _: &WorkloadBalancer, svc: &SessionService, body: Value,
+            gate: peer::Gate<'_>) -> Result<(), u16> {
+            use std::{sync::mpsc, time::Duration};
+            crate::backlog::begin_refill_launch(self.0, body["id"].as_str().unwrap()).unwrap();
+            gate(peer::Phase::Reserve).unwrap();
+            let store = svc.thread_store();
+            let (locked, ready) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _guard = store.lock().unwrap();
+                locked.send(()).unwrap();
+                // A bounded wait makes a regression fail instead of deadlocking the test.
+                wait.recv_timeout(Duration::from_secs(3)).is_ok()
+            });
+            ready.recv().unwrap();
+            if self.1 {
+                crate::estop::engage(self.0, None, chrono::Utc::now()).unwrap();
+            }
+            let result = gate(peer::Phase::BeforeWrite);
+            let _ = release.send(());
+            assert!(writer.join().unwrap(), "the final check waited for the store");
+            result.map_err(|_| 503u16)
+        }
+    }
+
+    let mut f = managed("auto");
+    f.queue("[portable read-only] Review docs", "todo");
+    assert_eq!(f.run(99.)["launched"], 0);
+    let dir = f.git.base.join("daemon");
+    let (a, _b) = crate::failover_leases::tests::pair();
+    for stop in [true, false] {
+        let (id, rev): (String, String) = f.db.query_row(
+            "SELECT id,updated_at FROM backlog_items", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let outcome = crate::backlog::Ledger::open(&dir).unwrap().refill_planned(
+            &mut RefillChecks::default(), &id, |_, _| Ok(()), &f.svc, "codex",
+            ("gpt-6.3-astra", None), &rev, Some(&a), Some(&Contended(&dir, stop)), |_, _| true,
+        ).unwrap();
+        if stop {
+            assert_eq!(outcome, crate::estop::BLOCKED);
+            assert_eq!(f.count("SELECT count(*) FROM refill_launching"), 0);
+            crate::estop::clear(&dir).unwrap();
+        } else {
+            assert_eq!(outcome, "launched");
+        }
+    }
+}
+
+#[test]
 fn slot_refill_subprocess_guards_hold_estop_before_and_after_the_commit() {
     use crate::failover_leases::tests::{after_vote, has_claim, pair};
     use crate::runner::AgentRunner;
