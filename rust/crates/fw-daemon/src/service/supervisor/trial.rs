@@ -26,9 +26,25 @@ const MAX_ENDPOINT_BYTES: usize = 512;
 
 pub(super) enum Verdict {
     Healthy,
-    /// The child ended in a way that says nothing about its health, or a signal arrived.
+    /// The child ended normally, or shutdown was requested while it was still running.
     Ended(Ended),
     Failed(&'static str),
+}
+
+fn interrupted(host: &mut dyn Host) -> io::Result<Option<Verdict>> {
+    if host.stop_requested() {
+        return Ok(Some(Verdict::Ended(Ended::StopRequested)));
+    }
+    let Some(code) = host.exited()? else {
+        return Ok(None);
+    };
+    // A signal delivered directly to the daemon also ends its run with success.
+    Ok(Some(match code.map(u8::try_from) {
+        Some(Ok(0 | EXIT_ALREADY_RUNNING | EXIT_RESTART_REQUESTED)) => {
+            Verdict::Ended(Ended::Exited(code))
+        }
+        _ => Verdict::Failed("exited"),
+    }))
 }
 
 pub(super) fn run(host: &mut dyn Host, version: &str) -> io::Result<Verdict> {
@@ -37,22 +53,15 @@ pub(super) fn run(host: &mut dyn Host, version: &str) -> io::Result<Verdict> {
     let mut bad = 0;
     let mut soak_end = None;
     loop {
-        if let Some(code) = host.exited()? {
-            let expected = match code.map(u8::try_from) {
-                Some(Ok(EXIT_ALREADY_RUNNING | EXIT_RESTART_REQUESTED)) => true,
-                Some(Ok(0)) => host.stop_requested(),
-                _ => false,
-            };
-            return Ok(if expected {
-                Verdict::Ended(Ended::Exited(code))
-            } else {
-                Verdict::Failed("exited")
-            });
-        }
-        if host.signalled() {
-            return Ok(Verdict::Ended(Ended::Signalled));
+        if let Some(verdict) = interrupted(host)? {
+            return Ok(verdict);
         }
         let probe = host.probe(version);
+        // HTTP dispatch can stop before workers finish. A probe can block through that
+        // transition, including the last probe that would commit or roll back the slot.
+        if let Some(verdict) = interrupted(host)? {
+            return Ok(verdict);
+        }
         let now = host.now();
         if probe == Probe::Healthy {
             healthy += 1;

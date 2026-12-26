@@ -39,9 +39,11 @@ struct Script {
     high_jitter: bool,
     signal_at: Option<Duration>,
     stop_at: Option<Duration>,
-    shut_downs: u32,
+    stop_signals: u32,
     keep_alives: u32,
     probes: u32,
+    probe_script: VecDeque<Probe>,
+    probe_time: Duration,
 }
 
 impl Script {
@@ -69,8 +71,8 @@ impl Host for Script {
     fn signalled(&mut self) -> bool {
         self.signal_at.is_some_and(|at| self.clock >= at)
     }
-    fn stop_requested(&mut self) -> bool {
-        self.signalled() || self.stop_at.is_some_and(|at| self.clock >= at)
+    fn stop_marker(&mut self) -> bool {
+        self.stop_at.is_some_and(|at| self.clock >= at)
     }
     fn spawn(&mut self, exe: &Path) -> io::Result<()> {
         self.starts.push((self.clock, exe.to_owned()));
@@ -88,13 +90,15 @@ impl Host for Script {
     fn kill(&mut self) {
         self.running = None;
     }
-    fn shut_down(&mut self) {
-        self.shut_downs += 1;
-        self.running = None;
+    fn request_stop(&mut self) -> StopRequest {
+        self.stop_signals += 1;
+        StopRequest::Signalled
     }
     fn probe(&mut self, _version: &str) -> Probe {
         self.probes += 1;
-        self.running.as_ref().expect("a child was started").1.probe
+        self.clock += self.probe_time;
+        let child = &self.running.as_ref().expect("a child was started").1;
+        self.probe_script.pop_front().unwrap_or(child.probe)
     }
     fn jitter(&mut self, low: Duration, high: Duration) -> Duration {
         self.jitter_ranges.push((low, high));
@@ -164,7 +168,7 @@ fn a_clean_exit_a_stop_or_a_signal_ends_supervision() {
     let dir = TempDir::new("fw-supervise-stop");
     let mut host = Script::new([exits(Duration::from_secs(1), Some(0))]);
     assert_eq!(host.supervise(dir.path()), Outcome::Stopped);
-    assert_eq!((host.starts.len(), host.shut_downs), (1, 0));
+    assert_eq!((host.starts.len(), host.stop_signals), (1, 0));
 
     // `--stop` during a pause.
     let mut host = Script::new([crashes(Duration::ZERO), serves(Probe::Healthy)]);
@@ -175,7 +179,7 @@ fn a_clean_exit_a_stop_or_a_signal_ends_supervision() {
     let mut host = Script::new([serves(Probe::Healthy)]);
     host.signal_at = Some(Duration::from_secs(5));
     assert_eq!(host.supervise(dir.path()), Outcome::Stopped);
-    assert_eq!((host.starts.len(), host.shut_downs), (1, 1));
+    assert_eq!((host.starts.len(), host.stop_signals), (1, 1));
 }
 
 /// Makes `GOOD` the active slot and puts `BAD` on trial. Returns both executables.
@@ -187,6 +191,87 @@ fn slots_on_trial(dir: &Path) -> (PathBuf, PathBuf) {
 
 fn last_rollback(dir: &Path) -> serde_json::Value {
     slots::report(dir)["last_rollback"]["reason"].clone()
+}
+
+/// HTTP goes silent after the initial healthy series. Probe six blocks from 3.0 to 3.1 s.
+fn draining_child() -> Script {
+    let mut host = Script::new([serves(Probe::NotReady)]);
+    host.probe_script = [Probe::Healthy; 3].into();
+    host.probe_time = Duration::from_millis(100);
+    host
+}
+
+#[test]
+fn stop_before_or_during_missed_probes_leaves_the_trial_pending() {
+    for (stop_ms, probes, drain_ms) in [(1500, 3, 1800), (3050, 6, 3100)] {
+        let root = TempDir::new("fw-supervise-trial-stop");
+        let dir = root.path();
+        let (_, new) = slots_on_trial(dir);
+        let mut host = draining_child();
+        host.stop_at = Some(Duration::from_millis(stop_ms));
+        assert_eq!(host.supervise(dir), Outcome::Stopped);
+        assert_eq!(host.starts, [(Duration::ZERO, new.clone())]);
+        assert_eq!((host.probes, host.stop_signals), (probes, 0));
+        assert_eq!(host.clock, Duration::from_millis(drain_ms) + STOP_GRACE);
+        assert!(host.running.is_none());
+        let report = slots::report(dir);
+        assert_eq!(report["active"]["version"], BAD);
+        assert_eq!(report["previous"]["version"], GOOD);
+        assert_eq!(report["trial_starts"], 1);
+        assert!(report["last_rollback"].is_null());
+
+        // A fresh supervisor after an explicit start must try the same slot again.
+        let mut retry = Script::new([exits(Duration::ZERO, Some(0))]);
+        assert_eq!(retry.supervise(dir), Outcome::Stopped);
+        assert_eq!(retry.starts, [(Duration::ZERO, new)]);
+        assert_eq!(slots::report(dir)["trial_starts"], 2);
+        assert!(last_rollback(dir).is_null());
+    }
+}
+
+#[test]
+fn the_same_outage_without_a_stop_rolls_back() {
+    let root = TempDir::new("fw-supervise-trial-outage");
+    let dir = root.path();
+    let (good, bad) = slots_on_trial(dir);
+    let mut host = draining_child();
+    assert_eq!(host.supervise(dir), Outcome::Stopped);
+    assert_eq!(host.probes, 6);
+    assert_eq!(host.starts, [(Duration::ZERO, bad), (Duration::from_millis(3100), good)]);
+    assert_eq!(last_rollback(dir), "unhealthy");
+}
+
+#[test]
+fn a_clean_exit_during_the_last_missed_probe_preempts_rollback() {
+    let root = TempDir::new("fw-supervise-trial-exit");
+    let dir = root.path();
+    let (_, new) = slots_on_trial(dir);
+    let mut host = draining_child();
+    host.children[0].end = Some((Duration::from_millis(3050), Some(0)));
+    assert_eq!(host.supervise(dir), Outcome::Stopped);
+    assert_eq!(host.starts, [(Duration::ZERO, new)]);
+    assert_eq!(host.probes, 6);
+    assert_eq!(slots::report(dir)["trial_starts"], 1);
+    assert!(last_rollback(dir).is_null());
+}
+
+#[test]
+fn a_signal_or_a_clean_child_exit_during_soak_neither_commits_nor_rolls_back() {
+    let stop = Duration::from_secs(5);
+    for signal in [true, false] {
+        let root = TempDir::new("fw-supervise-trial-signal");
+        let dir = root.path();
+        let (_, new) = slots_on_trial(dir);
+        let child = Child { end: Some((stop + POLL, Some(0))), probe: Probe::Healthy };
+        let mut host = Script::new([child]);
+        host.signal_at = signal.then_some(stop);
+        assert_eq!(host.supervise(dir), Outcome::Stopped);
+        assert_eq!(host.starts, [(Duration::ZERO, new)]);
+        assert_eq!(host.stop_signals, u32::from(signal));
+        assert!(host.clock < stop + STOP_GRACE);
+        assert_eq!(slots::report(dir)["trial_starts"], 1);
+        assert!(last_rollback(dir).is_null());
+    }
 }
 
 #[test]
@@ -246,7 +331,7 @@ fn a_silent_or_crashing_trial_rolls_back() {
     for (child, reason, limit) in [
         (serves(Probe::NotReady), "not_ready", Duration::from_secs(11)),
         (crashes(Duration::from_secs(1)), "exited", Duration::from_secs(2)),
-        (exits(Duration::ZERO, Some(0)), "exited", Duration::from_secs(1)),
+        (exits(Duration::ZERO, None), "exited", Duration::from_secs(1)),
     ] {
         let root = TempDir::new("fw-supervise-trial");
         let (good, _) = slots_on_trial(root.path());

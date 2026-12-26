@@ -70,7 +70,7 @@ enum Probe {
 enum Ended {
     /// The exit code is `None` after a kill by signal, or when the child never started.
     Exited(Option<i32>),
-    Signalled,
+    StopRequested,
 }
 
 /// Everything the supervisor does to the outside world. Tests replace it.
@@ -80,15 +80,17 @@ trait Host {
     fn pause(&mut self, duration: Duration);
     /// This process received a termination signal.
     fn signalled(&mut self) -> bool;
-    /// A signal arrived or `--stop` was requested.
-    fn stop_requested(&mut self) -> bool;
+    /// The child can see the persistent `--stop` marker itself.
+    fn stop_marker(&mut self) -> bool;
+    fn stop_requested(&mut self) -> bool {
+        self.signalled() || self.stop_marker()
+    }
     fn spawn(&mut self, exe: &Path) -> io::Result<()>;
     /// `Some(code)` once the child ended.
     fn exited(&mut self) -> io::Result<Option<Option<i32>>>;
     /// Ends the child's whole process tree and waits for it.
     fn kill(&mut self);
-    /// Asks the child to exit and kills it after a grace period.
-    fn shut_down(&mut self);
+    fn request_stop(&mut self) -> StopRequest;
     fn probe(&mut self, version: &str) -> Probe;
     /// Uniform random duration in `[low, high]`.
     fn jitter(&mut self, low: Duration, high: Duration) -> Duration;
@@ -110,8 +112,8 @@ fn supervise(host: &mut dyn Host, dir: &Path, base: &Path) -> io::Result<Outcome
         };
         let uptime = host.now().saturating_sub(started);
         let code = match ended {
-            Ended::Signalled => {
-                host.shut_down();
+            Ended::StopRequested => {
+                shut_down(host);
                 return Ok(Outcome::Stopped);
             }
             Ended::Exited(code) => code,
@@ -156,7 +158,14 @@ fn run_once(host: &mut dyn Host, dir: &Path, base: &Path) -> io::Result<Option<E
         };
     };
     let verdict = match spawned {
-        Ok(()) => trial::run(host, version)?,
+        Ok(()) => {
+            let verdict = trial::run(host, version)?;
+            // A stop can race the last probe. Leave the atomically counted trial pending.
+            if host.stop_requested() {
+                return Ok(Some(Ended::StopRequested));
+            }
+            verdict
+        }
         Err(error) => {
             eprintln!("supervisor: cannot start daemon {version}: {error}");
             trial::Verdict::Failed("spawn_failed")
@@ -190,10 +199,21 @@ fn watch(host: &mut dyn Host) -> io::Result<Ended> {
             return Ok(Ended::Exited(code));
         }
         if host.signalled() {
-            return Ok(Ended::Signalled);
+            return Ok(Ended::StopRequested);
         }
         host.pause(POLL);
     }
+}
+
+/// A marker already asks the child to drain, even on hosts that cannot send SIGTERM.
+fn shut_down(host: &mut dyn Host) {
+    if host.stop_marker() || host.request_stop() == StopRequest::Signalled {
+        let deadline = host.now() + STOP_GRACE;
+        while host.now() < deadline && matches!(host.exited(), Ok(None)) {
+            host.pause(POLL);
+        }
+    }
+    host.kill();
 }
 
 /// False when a stop was requested during the pause.
@@ -247,10 +267,9 @@ impl Host for Process {
         shutdown_requested()
     }
 
-    fn stop_requested(&mut self) -> bool {
+    fn stop_marker(&mut self) -> bool {
         // An unreadable marker does not stop the daemon; the child checks it as well.
-        self.signalled()
-            || regular_exists_no_follow(&self.dir.join(STOP_MARKER_FILE)).unwrap_or(false)
+        regular_exists_no_follow(&self.dir.join(STOP_MARKER_FILE)).unwrap_or(false)
     }
 
     fn spawn(&mut self, exe: &Path) -> io::Result<()> {
@@ -274,16 +293,8 @@ impl Host for Process {
         }
     }
 
-    fn shut_down(&mut self) {
-        if let Some(child) = &mut self.child
-            && child.request_stop() == StopRequest::Signalled
-        {
-            let deadline = Instant::now() + STOP_GRACE;
-            while Instant::now() < deadline && matches!(child.try_wait_exited(), Ok(None)) {
-                thread::sleep(POLL);
-            }
-        }
-        self.kill();
+    fn request_stop(&mut self) -> StopRequest {
+        self.child.as_mut().map_or(StopRequest::AlreadyExited, ChildGuard::request_stop)
     }
 
     fn probe(&mut self, version: &str) -> Probe {
