@@ -350,6 +350,7 @@ impl DynamicRagStage {
                     RagRetrievalOutcome::Unavailable,
                 );
             }
+            let symbols_db = retriever.as_ref().and_then(|r| r.index_path());
             let mut existing =
                 retriever
                     .as_ref()
@@ -375,7 +376,7 @@ impl DynamicRagStage {
                 existing = crate::rag_admin::stage_retrieve_engine(
                     cfg,
                     state_dir,
-                    retriever.as_ref().and_then(|r| r.index_path()),
+                    symbols_db,
                     &query,
                     project.as_deref(),
                     max_hits,
@@ -450,10 +451,9 @@ impl DynamicRagStage {
                 return RagRetrievalOutcome::Unavailable;
             }
             if let RagRetrievalOutcome::Hits(hits) = &mut outcome {
-                let db = retriever.as_ref().and_then(|r| r.index_path());
                 if times
                     .retrieval
-                    .filter(hits, policy_dir.as_deref(), db, router.config(), visibility)
+                    .filter(hits, policy_dir.as_deref(), symbols_db, router.config(), visibility)
                     .is_none()
                 {
                     return RagRetrievalOutcome::Unavailable;

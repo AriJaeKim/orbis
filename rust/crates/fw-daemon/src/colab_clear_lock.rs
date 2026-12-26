@@ -42,7 +42,7 @@ pub(crate) fn default_admission_lock_path() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let base = std::env::var_os("LOCALAPPDATA")?;
+    let base = std::env::var_os("LOCALAPPDATA").filter(|p| Path::new(p).is_absolute())?;
     Some(
         PathBuf::from(base)
             .join("Colab-Qwen-Pilot")
@@ -173,10 +173,13 @@ pub(crate) fn clear_stale_locks(
     {
         verify_lock_parent_untouched(path)?;
     }
-    let holder = || {
-        admission.map_or(AdmissionHolder::Absent, |p| {
-            admission_holder_pid(p, is_alive)
-        })
+    let holder = || match admission {
+        Some(path) => admission_holder_pid(path, is_alive),
+        // An explicit opt-out is distinct from a missing Windows profile.
+        None if cfg!(windows) && default_admission_lock_path().is_none() => {
+            AdmissionHolder::LiveOrUnverifiable
+        }
+        None => AdmissionHolder::Absent,
     };
     let initial = holder();
     let conflict =
@@ -329,6 +332,30 @@ mod tests {
         let err = clear_stale_locks(None, &f.link, &|_| false).unwrap_err();
         assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
         assert!(lock.exists() && f.target.join(TEARDOWN_MARKER).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_localappdata_cannot_clear_admission() {
+        // Remove the variable only for this test in a child, never in the parallel test process.
+        if std::env::var_os("LOCALAPPDATA").is_some() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_remove("LOCALAPPDATA")
+                .arg("colab_clear_lock::tests::missing_localappdata_cannot_clear_admission")
+                .arg("--exact")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = crate::storage::tests::TempDir::new("fw-colab-missing-profile");
+        let marker = dir.path().join(TEARDOWN_MARKER);
+        fs::write(&marker, "unverified").unwrap();
+        let path = default_admission_lock_path();
+        assert!(path.is_none());
+        let result = clear_stale_locks(path.as_deref(), dir.path(), &|_| false);
+        assert!(matches!(result, Err(ColabError::Conflict(_))));
+        assert!(marker.exists());
     }
 
     #[cfg(windows)]

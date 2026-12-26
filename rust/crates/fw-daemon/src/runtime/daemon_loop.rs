@@ -1,7 +1,7 @@
 use super::{
     LicenseConfig, Options, RunOutcome, WORKTREES_CONFIG_KEY,
     admission::WorkKind,
-    paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
+    paths::{default_runtime_fw_dir, default_skills_dirs},
     phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
     shutdown,
@@ -135,10 +135,10 @@ where
     let startup_skill_dir = skill_dir.clone();
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
     let mut mailbox_live = None;
-    // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
     let x_watcher = crate::x_watch::XWatcher::new(fw_dir.clone(), Arc::new(crate::x_watch::CurlFetch));
     let account_watch_drainer = crate::x_watch::AccountWatchDrainer::new();
-    let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
+    let rag_path = crate::rag_admin::profile_rag_index(dir, &skill_dir, &fw_dir);
+    let vector_root = crate::rag_admin::resolve_vectors_fw_dir(dir, rag_path.as_deref());
     let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let frozen = crate::frozen_context::Store::new(rules.clone());
     let harness_service = http.as_ref().and_then(|server| {
@@ -318,13 +318,9 @@ where
             );
             Arc::new(crate::rag_vector_provider::UnavailableEmbedder)
         });
-        if let Some(provider) =
-            crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
-                &fw_dir,
-                query_embedder,
-                local_rag_backend
-                    .as_deref()
-                    .and_then(crate::live_routes::RagBackend::symbol_rebuild_path),
+        if let Some(root) = vector_root
+            && let Some(provider) = crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
+                root, query_embedder, rag_path.as_deref(),
             )
         {
             composite_rag = composite_rag.with_vectors(Arc::new(provider));
@@ -454,7 +450,7 @@ where
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,
-                fw_dir,
+                vector_root.unwrap_or(dir).to_path_buf(),
                 crate::dynamic_rag::RagPolicyStore::new(dir),
                 || crate::host::sample_memory().map(|snap| snap.used_percent),
             )

@@ -92,10 +92,9 @@ pub mod onnx_impl {
         pub fn load(model_dir: &Path) -> Option<Self> {
             let runtime_raw = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty())?;
             let runtime_path = PathBuf::from(runtime_raw);
-            if !is_safe_model_path(model_dir) {
+            if !is_safe_model_path(model_dir) || !is_safe_model_path(&runtime_path) {
                 return None;
             }
-            let runtime_path = crate::runtime::verified_file(&runtime_path)?;
             let tokenizer_path = model_dir.join("tokenizer.json");
             let model_path = model_dir.join("model.onnx");
             let tokenizer_path = crate::runtime::verified_file(&tokenizer_path)?;
@@ -110,6 +109,7 @@ pub mod onnx_impl {
             tokenizer.with_padding(None);
 
             let model_bytes = storage::read(model_path, MAX_BGE_MODEL_BYTES).ok()?;
+            let runtime_path = crate::runtime::verified_file(&runtime_path)?;
             crate::runtime::init_ort_runtime(runtime_path)?;
             let session = Session::builder()
                 .ok()?
