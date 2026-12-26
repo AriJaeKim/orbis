@@ -409,22 +409,24 @@ fn receive(
     ))
 }
 
-fn inbound_allowed(
+/// Return the same linked names used for the sharing decision so callers can
+/// bind a signature to that snapshot even during a concurrent relink.
+pub(super) fn allowed_inbound_links(
     token: Option<&BearerToken>,
     balancer: &WorkloadBalancer,
     live: Option<&LiveServices>,
     sharing: &crate::toggles::FleetSharingConfig,
     schedule: bool,
-) -> bool {
-    let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
-        return false;
+) -> Option<Vec<String>> {
+    let auth::Browser::Peer(_, Some(source)) = &token?.browser else {
+        return None;
     };
     let ip = source.to_canonical();
     let address = ip.to_string();
     let nodes = live.and_then(|l| l.fleet_peers.as_ref())
         .map(|backend| backend.list_peers()).unwrap_or_default();
     let names = balancer.linked_names_at(&address);
-    machine_allowed(sharing, ip, &nodes, &names, schedule)
+    machine_allowed(sharing, ip, &nodes, &names, schedule).then_some(names)
 }
 
 fn machine_allowed(
@@ -492,7 +494,8 @@ pub(super) fn respond(
         }
         return transfer(head,b,live);
     }
-    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing, matches!(head.query, Some("scope=schedule" | "scope=lease" | "scope=lease_handoff"))) {
+    if head.query.is_some() && allowed_inbound_links(token, b, live, &sharing,
+        matches!(head.query, Some("scope=schedule" | "scope=lease" | "scope=lease_handoff"))).is_none() {
         return error(403, "service_sharing_disabled");
     }
     let handle = || -> Result<Response, Response> {

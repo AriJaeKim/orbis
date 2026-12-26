@@ -174,7 +174,7 @@ pub(super) fn representation_for(
         | Resource::DispatchT3
         | Resource::DispatchLedger
         | Resource::SafeConsoleCheck
-        | Resource::FleetPeers
+        | Resource::FleetPeers | Resource::FleetThreads
         | Resource::Estop
         | Resource::WakeStatus
         | Resource::WakePoll

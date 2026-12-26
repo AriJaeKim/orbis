@@ -187,7 +187,7 @@ class ArchitectureMapTests(unittest.TestCase):
 
     def test_panel_routes_counts_literals_and_constants(self):
         total, _, panel_routes = atlas_inventory.tauri_ipc_summary(ROOT, atlas.production)
-        self.assertEqual(panel_routes, 64)
+        self.assertEqual(panel_routes, 65)
         self.assertIn(f"`daemon_panel_request`, {panel_routes} allowlisted `PANEL_ROUTES`", atlas.read(MAP))
         self.assertGreater(total, 0)
         with tempfile.TemporaryDirectory() as directory:

@@ -424,7 +424,7 @@ fn exchange<T: serde::Serialize>(
     request.push_str("\r\n");
 
     let key = keepalive::PoolKey { host: endpoint.name.clone(), ip: endpoint.ip.clone(), port, mode };
-    let can_pool_reuse = keep_alive && payload.is_none();
+    let can_pool_reuse = keep_alive && payload.is_none() && path != crate::live_routes::fleet_threads::LOCAL_PATH;
     if can_pool_reuse
         && let Some(mut pooled) = keepalive::global_pool().take(&key, Instant::now() + timeout)
         && pooled.write_all(request.as_bytes()).is_ok()

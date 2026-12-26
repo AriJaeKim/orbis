@@ -201,6 +201,7 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
         include_str!("../../../../../../web/assets/bundles/steer-queue/01-mode-key.js"),
         include_str!("../../../../../../web/assets/bundles/steer-queue/02-collect.js"),
     ).as_bytes()),
+    ("bundles/fleet-threads.js", JS, include_str!("../../../../../../web/assets/bundles/fleet-threads.js").as_bytes()),
     ("bundles/fleet-mesh.js", JS, concat!(
         include_str!("../../../../../../web/assets/bundles/fleet-mesh/01-mount-id.js"),
         include_str!("../../../../../../web/assets/bundles/fleet-mesh/02-render.js"),

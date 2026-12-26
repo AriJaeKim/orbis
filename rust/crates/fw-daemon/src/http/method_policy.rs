@@ -71,7 +71,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
-        | Resource::FleetPeers
+        | Resource::FleetPeers | Resource::FleetThreads
         | Resource::RagContents
         | Resource::RagProbe
         | Resource::LoopsCatalog

@@ -29,7 +29,9 @@ pub(super) fn keepalive_enabled() -> bool {
 
 /// Adaptive RPC timeout: `1.5 s` for lease checks, DERP-scaled for probes and POST dispatches.
 pub(super) fn adaptive_timeout(path: &str, is_post: bool, is_derp: bool) -> Duration {
-    if path.ends_with("scope=lease_handoff") || path.ends_with("scope=lease") {
+    if path == crate::live_routes::fleet_threads::LOCAL_PATH {
+        Duration::from_secs(2)
+    } else if path.ends_with("scope=lease_handoff") || path.ends_with("scope=lease") {
         Duration::from_millis(PEER_LEASE_TIMEOUT_MS)
     } else if is_post {
         Duration::from_secs(if is_derp {

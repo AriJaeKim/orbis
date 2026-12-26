@@ -61,6 +61,7 @@ export const V1_ROUTES = Object.freeze({
   getFilePolicy: "/v1/file-policy",
   postFilePolicy: "/v1/file-policy",
   getFleetPeers: "/v1/fleet/peers",
+  getFleetThreads: "/v1/fleet/threads",
   getGlassesHud: "/v1/glasses/hud",
   getGrants: "/v1/grants",
   getHarnesses: "/v1/harnesses",

@@ -262,7 +262,9 @@ fn peer_sender_mismatch_rejects_peer_b_signing_on_peer_a_session() {
     // In Observe mode, peer B signing on peer A's session is logged as peer_sender_mismatch and allowed.
     let snap2 = peer_snapshot(&mesh.root, 2);
     assert_eq!(mesh.send(&sign_with(&peer_b, "POST", PEER_SYNC, &snap2)), (200, String::new()));
+    let fleet_threads = crate::live_routes::fleet_threads::LOCAL_PATH;
     let extra_scopes = [
+        ("GET", fleet_threads, &b""[..]),
         ("GET", "/v1/peers?scope=projects", &b""[..]),
         ("GET", "/v1/peers?scope=result&id=r1", &b""[..]),
         ("GET", "/v1/peers?scope=local", &b""[..]),
@@ -287,6 +289,7 @@ fn peer_sender_mismatch_rejects_peer_b_signing_on_peer_a_session() {
 
     // In Require mode, peer B's valid Ed25519 signature on peer A's session/IP is refused on every linked-peer route.
     mesh.set_mode("require");
+    assert_eq!(mesh.send(&sign_with(&mesh.sender, "GET", fleet_threads, b"")), (200, String::new()));
     let snap5 = peer_snapshot(&mesh.root, 5);
     assert_eq!(mesh.send(&sign_with(&peer_b, "GET", PEER_SYNC, b"")), (403, "peer_sender_mismatch".into()));
     assert_eq!(mesh.send(&sign_with(&peer_b, "POST", PEER_SYNC, &snap5)), (403, "peer_sender_mismatch".into()));

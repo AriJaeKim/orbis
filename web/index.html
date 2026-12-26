@@ -2671,6 +2671,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
     <!-- ═══ TAB 5: FLEET (INCLUDING PIPELINE SUB-TAB) ═══ -->
     <section class="tab-panel" id="tab-fleet" aria-label="Fleet">
+      <section class="panel" aria-labelledby="fleetThreadsTitle">
+        <div class="panel-head"><h2 class="panel-title" id="fleetThreadsTitle">Network activity</h2></div>
+        <div class="stack" id="fleetThreads">Loading live threads...</div>
+      </section>
       <!-- SIMPLE FLEET (Devices, Memory & What's Running) -->
       <div class="simple-only simple-shell">
         <!-- (b) 1 clean Safe / Fast toggle button (Default mode only) -->
@@ -6402,6 +6406,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
 <script src="/assets/rich_text_markdown.js"></script>
 <script src="/assets/model_catalog_panel.js"></script>
 <script src="/assets/operator_panel.js"></script>
+<script src="/assets/bundles/fleet-threads.js"></script>
 <script src="/assets/model_drift_panel.js"></script>
 <script src="/assets/pr_watch_panel.js"></script>
 <script src="/assets/prompt_budget_panel.js"></script>

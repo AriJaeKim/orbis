@@ -98,6 +98,13 @@ fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
     };
     let (a, b) = ("100.64.0.1", "100.64.0.2");
     let (first, second) = (session(a), session(b));
+    let fleet = |ip, id: &str| send(&get(crate::live_routes::fleet_threads::LOCAL_PATH, &(proxy(ip) + id))).status;
+    assert_eq!(fleet(a, &first), 403); // A login alone is not a reciprocal link.
+    balancer.simulated_named_link("alpha", a);
+    balancer.simulated_named_link("beta", b);
+    assert_eq!(fleet(a, &first), 200);
+    assert_eq!(fleet(b, &first), 401);
+    assert_eq!(send(&get("/v1/fleet/threads", &(proxy(a) + &first))).status, 401);
     let read = |ip, id: &str| send(&get("/v1/peers?scope=local", &(proxy(ip) + id))).status;
     assert_eq!(read(a, &first), 200);
     assert_eq!(read(b, &second), 200);
@@ -123,6 +130,7 @@ fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
     );
     assert_eq!(read(a, &first), 200);
     assert_eq!(read(b, &second), 403);
+    assert_eq!(fleet(b, &second), 403);
 }
 
 #[test]

@@ -112,6 +112,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/ready", Operator, "Check snapshot readiness", true),
     route("GET", "/v1/status", Ui, "Read daemon status", true),
     route("GET", "/v1/live", Ui, "Read live fleet state", true),
+    route("GET", "/v1/fleet/threads", Ui, "Read live threads grouped by computer", true),
     route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
     route("GET", "/v1/peers", Ui, "Read linked computers, workers, roles and config sync status", true),
     route("GET", "/v1/peers/identity", Ui, "Read this computer's public signing identity and pinned peers", true),

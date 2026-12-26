@@ -71,7 +71,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
-        | Resource::FleetPeers
+        | Resource::FleetPeers | Resource::FleetThreads
         | Resource::RagContents
         | Resource::RagProbe
         | Resource::LoopsCatalog

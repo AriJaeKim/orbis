@@ -178,3 +178,16 @@
   .fwm-note.is-warn {
     color: var(--amber);
   }
+
+.fleet-activity-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 8px 0;
+  margin-top: 6px;
+  border-top: 1px solid var(--line, #364155);
+  overflow-wrap: anywhere;
+}
+.fleet-activity-row > strong { flex: 1 1 14rem; }
+.fleet-activity-row > div { flex-basis: 100%; }

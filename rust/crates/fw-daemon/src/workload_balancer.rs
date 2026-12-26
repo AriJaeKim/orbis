@@ -34,7 +34,7 @@ const CLAIMS_FILE: &str = "delegation-placement-claims.json";
 const MAX_CLAIMS_BYTES: usize = 128 * 1024;
 const MAX_PLACEMENT_CLAIMS: usize = 256;
 const MAX_HEAVY_JOBS_PER_NODE: usize = 256;
-const MAX_CONFIGURED_PEERS: usize = 8;
+pub(crate) const MAX_CONFIGURED_PEERS: usize = 8;
 const MAX_NODE_WEIGHTS: usize = 64;
 const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_BYTES: usize = 64;
@@ -318,6 +318,7 @@ pub(crate) struct WorkloadBalancer {
     claim_write: Mutex<()>,
     pub(crate) fence: crate::failover_leases::Fence,
     pub(crate) config_sync: crate::config_sync::ConfigSync,
+    pub(crate) fleet_threads: Arc<crate::live_routes::fleet_threads::Cache>,
 }
 
 impl WorkloadBalancer {
@@ -325,6 +326,7 @@ impl WorkloadBalancer {
         let cache = PeerCache::restore(&state_dir);
         Self {
             fence: crate::failover_leases::Fence::new(&state_dir),
+            fleet_threads: Arc::default(),
             config_sync: crate::config_sync::ConfigSync::new(&state_dir),
             state_dir,
             recent: Mutex::default(),
