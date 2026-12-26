@@ -458,6 +458,10 @@ it("keeps ambiguous, unbounded and mismatched daemon pairs local", () => {
   const pinned = reconcileWorkbenchMessages([prompt, reply], pair, new Map());
   expect(pinned.retired.size).toBe(0);
   expect(pinned.links.size).toBe(2);
+  const nowAmbiguous = reconcileWorkbenchMessages(ambiguous, pair, pinned.links);
+  expect(nowAmbiguous.retired.size).toBe(0);
+  expect(nowAmbiguous.links).toEqual(pinned.links);
+  expect(reconcileWorkbenchMessages([], pair, nowAmbiguous.links).messages).toEqual(pair);
   expect(reconcileWorkbenchMessages([prompt, { ...reply, text: "Other" }], pair, pinned.links).retired.size).toBe(0);
   const late = { ...prompt, createdAt: "2026-12-19T00:01:00Z" };
   expect(reconcileWorkbenchMessages([late, reply], pair, pinned.links).retired.size).toBe(0);

@@ -7,12 +7,12 @@ import type { ChatMessage } from "./types";
 function findEcho(
   local: ChatMessage, requests: ReadonlyMap<string, ChatMessage>, prompts: ReadonlyMap<string, ChatMessage[]>,
   positions: ReadonlyMap<string, number>,
-  reserved: ReadonlySet<string>,
+  reserved?: ReadonlySet<string>,
 ) {
   if (!local.clientRequestId || local.delivery === "rejected" ||
       local.delivery === "waiting" || local.delivery === "steering") return;
   const exact = requests.get(local.clientRequestId);
-  if (exact && !reserved.has(exact.id)) return exact;
+  if (exact && !reserved?.has(exact.id)) return exact;
   const text = local.text || ATTACHMENT_ONLY_PROMPT;
   // Passive logs append exactly these lines. Match only our own uploads in
   // order, without stripping arbitrary Markdown from the recorded prompt.
@@ -26,7 +26,7 @@ function findEcho(
   const imageMatches: ChatMessage[] = [];
   const matches: ChatMessage[] = [];
   for (const remote of candidates) {
-    if (reserved.has(remote.id) || remote.clientRequestId) continue;
+    if (reserved?.has(remote.id) || remote.clientRequestId) continue;
     if (after !== undefined && (positions.get(remote.id) ?? -1) <= after) continue;
     if (local.images?.length && remote.images?.length) {
       if (local.images.length === remote.images.length &&
@@ -116,7 +116,10 @@ export function reconcileWorkbenchMessages(
         const replyText = reply?.streaming ? undefined : reply?.text ?? previousEcho?.get(requestId);
         const settled = message.delivery === "accepted" && !reply?.streaming &&
           (!answer || (!answer.streaming && !answer.interrupted && answer.text === replyText));
-        if (settled && (identified || pinnedPair(message, answer, match, reply, links))) {
+        // The next page can reveal a second candidate inside the same send
+        // window. Recheck all rows, including those reserved by earlier pins.
+        if (settled && (identified || (pinnedPair(message, answer, match, reply, links) &&
+            findEcho(message, requests, prompts, positions)?.id === match?.id))) {
           retired.add(message.id);
           if (answer) retired.add(answer.id);
           reply = undefined;

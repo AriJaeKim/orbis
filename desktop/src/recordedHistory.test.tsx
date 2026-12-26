@@ -107,7 +107,50 @@ it("keeps a confirmed send and retries only the history read without disturbing 
   expect(invoke.mock.calls.filter(([cmd]) => cmd === "daemon_web_prompt")).toHaveLength(1);
 });
 
-it.each(["read", "append", "acknowledgement"])("repairs the same launch receipt after a failed %s and remount", async failure => {
+it.each([false, true])("sends a queued identical prompt only after its predecessor reconciles (blocked: %s)", async blocked => {
+  const afterSend = vi.fn(() => page(32, 51));
+  const offline = () => { throw new Error("offline"); };
+  afterSend.mockImplementationOnce(offline);
+  if (blocked) afterSend.mockImplementationOnce(offline);
+  serve(() => summaries("one"), afterSend);
+  const original = invoke.getMockImplementation()!;
+  const posts: Record<string, unknown>[] = [];
+  let release!: () => void;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "daemon_web_prompt") {
+      posts.push(args?.payload as Record<string, unknown>);
+      if (posts.length === 1) await new Promise<void>(resolve => { release = resolve; });
+    }
+    return original(cmd, args);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+  await screen.findByText("History 49", {}, { timeout: 4000 });
+  const draft = screen.getByLabelText("Prompt");
+  const type = () => fireEvent.change(draft, { target: { value: "continue" } });
+  type();
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  type();
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  await act(async () => release());
+  if (blocked) {
+    await waitFor(() => expect(draft).toHaveProperty("value", "continue"));
+    expect(posts).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh thread history" }));
+    await screen.findByText("History 51");
+    expect(draft).toHaveProperty("value", "continue");
+    expect(posts).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  }
+  await waitFor(() => expect(posts).toHaveLength(2));
+  expect(posts.map(body => body.prompt)).toEqual(["continue", "continue"]);
+  expect(posts[1].client_request_id).not.toBe(posts[0].client_request_id);
+  expect(draft).toHaveProperty("value", "");
+  expect(afterSend).toHaveBeenCalledTimes(blocked ? 4 : 3);
+});
+
+it.each(["read", "append", "acknowledgement", "rollover"])("repairs the same launch receipt after a failed %s and remount", async failure => {
   const saved = page(30, 49);
   const afterSend = vi.fn(() => saved);
   if (failure === "read") afterSend.mockImplementationOnce(() => { throw new Error("read failed"); });
@@ -125,6 +168,11 @@ it.each(["read", "append", "acknowledgement"])("repairs the same launch receipt 
     if (cmd !== "daemon_append_thread_message") return original(cmd, args);
     const payload = args?.payload as Record<string, unknown>;
     ids.push(payload.id);
+    if (failure === "rollover") {
+      // The write succeeded but a later page no longer contains the receipt.
+      if (ids.length === 1) throw new Error("lost append acknowledgement");
+      throw { code: "http_error", http_status: 409 };
+    }
     if (failure === "acknowledgement") {
       saved.thread.messages.push({ id: String(payload.id), role: "assistant", content, created_at: now });
       throw new Error("lost response");
@@ -147,13 +195,86 @@ it.each(["read", "append", "acknowledgement"])("repairs the same launch receipt 
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
   await screen.findByText("History 49");
+  if (failure === "rollover") afterSend.mockReturnValueOnce(page(32, 51));
   fireEvent.click(await screen.findByRole("button", { name: "Refresh thread history" }));
-  expect(await screen.findByText(content)).toBeTruthy();
-  expect(ids).toEqual(failure === "append" ? [requestId, requestId] : [requestId]);
+  expect(await screen.findByText(failure === "rollover" ? "History 51" : content)).toBeTruthy();
+  expect(ids).toEqual(failure === "append" || failure === "rollover" ? [requestId, requestId] : [requestId]);
   expect(afterSend).toHaveBeenCalledTimes(3);
   expect(invoke.mock.calls.filter(([cmd]) => cmd === "daemon_web_prompt")).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "Refresh thread history" })).toBeNull();
   expect(Object.keys(sessionStorage).filter(key => key.startsWith("orbis.pendingTurn."))).toEqual([]);
+});
+
+it("lets a remounted App recover an append that finished after its initial page loaded", async () => {
+  const afterSend = vi.fn(() => page(30, 49));
+  serve(() => summaries("one"), afterSend);
+  const original = invoke.getMockImplementation()!;
+  const content = "Track the original run.";
+  let finish!: () => void;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "daemon_web_prompt") {
+      await original(cmd, args);
+      return { ok: true, replayed: true, run_id: "original", reply: content };
+    }
+    if (cmd !== "daemon_append_thread_message") return original(cmd, args);
+    const { id } = args?.payload as { id: string };
+    await new Promise<void>(resolve => { finish = resolve; });
+    const message = { id, role: "assistant", content, created_at: now };
+    const latest = page(30, 49);
+    latest.thread.messages.push(message);
+    afterSend.mockReturnValue(latest);
+    return { message, receipt: { thread_id: row.id, updated_at: now, message_count: 50 } };
+  });
+  const first = render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+  await screen.findByText("History 49", {}, { timeout: 4000 });
+  fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Start a run" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  first.unmount();
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+  await screen.findByText("History 49");
+  await act(async () => finish());
+  expect(screen.queryByText(content)).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "Refresh thread history" }));
+  expect(await screen.findByText(content)).toBeTruthy();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "daemon_append_thread_message")).toHaveLength(1);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "daemon_web_prompt")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Refresh thread history" })).toBeNull();
+});
+
+it("merges a generic retry after a transient completion read failure, preserving the older cursor", async () => {
+  const reads = serve(() => summaries("one"));
+  const original = invoke.getMockImplementation()!;
+  let poll!: (value: unknown) => void;
+  let latest = 0;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "daemon_poll_events") return new Promise(resolve => { poll = resolve; });
+    if (cmd === "daemon_get_thread_page" && !args?.cursor) {
+      latest++;
+      if (latest === 2) throw new Error("transient failure");
+      if (latest === 3) return page(32, 51);
+    }
+    return original(cmd, args);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+  fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }, { timeout: 4000 }));
+  await screen.findByText("History 2");
+  await waitFor(() => expect(poll).toBeTypeOf("function"));
+  poll({ frames: [{ id: "event", event: "message", data: JSON.stringify({
+    type: "thread_message_delta", thread_id: row.id, message_id: "m49", delta: "", done: true,
+  }) }], last_event_id: "event", eof: false });
+  fireEvent.click(await screen.findByRole("button", { name: "Refresh thread history" }));
+  expect(await screen.findByText("History 51")).toBeTruthy();
+  expect(screen.getByText("History 2")).toBeTruthy();
+  expect(screen.getAllByText("History 49")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Refresh thread history" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+  expect(await screen.findByText("History 1")).toBeTruthy();
+  expect(reads).toEqual([null, "before-30", "before-2"]);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "daemon_web_prompt")).toBe(false);
 });
 
 it("keeps an in-flight completion page valid when a confirmed prompt's own read fails", async () => {

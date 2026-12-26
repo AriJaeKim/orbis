@@ -368,15 +368,15 @@ it("honors a thread pin and keeps a confirmed launch when repairing its receipt 
     id: first.client_request_id, role: "assistant", content: "Run worker",
   }, thread);
   expect(deps.createDelegate).not.toHaveBeenCalled();
-  // An identical retry repairs the original message without launching another run.
-  const repaired = await send();
-  expect(repaired.refreshNeeded).toBeUndefined();
-  expect(repaired.receipt).toEqual(result.receipt);
-  expect(webPrompt).toHaveBeenCalledOnce();
-  expect(appendMessage).toHaveBeenLastCalledWith(thread.id, {
+  // A second deliberate send repairs the earlier receipt before launching a new turn.
+  const repeat = await send();
+  expect(repeat.refreshNeeded).toBeUndefined();
+  expect(webPrompt).toHaveBeenCalledTimes(2);
+  expect(appendMessage).toHaveBeenNthCalledWith(3, thread.id, {
     id: first.client_request_id, role: "assistant", content: "Run worker",
   }, thread);
-  await send();
+  expect(appendMessage.mock.invocationCallOrder[2]).toBeLessThan(webPrompt.mock.invocationCallOrder[1]);
+  expect(repeat.receipt?.clientRequestId).toBe(webPrompt.mock.calls[1][0].client_request_id);
   expect(webPrompt.mock.calls[1][0].client_request_id).not.toBe(first.client_request_id);
   await sendPromptToDaemonThread({ thread, request: { ...request, clarify: true,
     delegate: { mode: "smart", streams: 4 } } }, deps);
@@ -478,7 +478,7 @@ describe("pinned prompt admission", () => {
     }
   });
 
-  it("finishes recording an admitted reply even if the connection changes after dispatch", async () => {
+  it("keeps an admitted reply recoverable if the connection changes after dispatch", async () => {
     const deps = fixtures();
     let current = true;
     deps.webPrompt.mockImplementationOnce(async () => {
@@ -489,10 +489,14 @@ describe("pinned prompt admission", () => {
       thread, request: { ...request, clarify: true }, isCurrent: () => current,
     }, deps);
     expect(result).toEqual({
-      accepted: true, thread,
+      accepted: true, thread, refreshNeeded: true,
       receipt: { clientRequestId: deps.webPrompt.mock.calls[0][0].client_request_id, reply: { ok: true } },
     });
     expect(deps.getThread).toHaveBeenCalledWith(thread.id);
+    const refreshed = await sendPromptToDaemonThread({
+      thread, request: { ...request, refreshReceipt: result.receipt!.clientRequestId },
+    }, deps);
+    expect(refreshed.refreshNeeded).toBeUndefined();
     expect(deps.webPrompt).toHaveBeenCalledTimes(1);
   });
 });

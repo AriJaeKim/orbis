@@ -1,5 +1,6 @@
 import { sha256Hex } from "../../sha256Hex";
 import { sendDaemonWebPrompt, type DaemonThreadRecord } from "../../daemonApi";
+import { isObj } from "../../daemonValues";
 import type { DaemonClientDeps } from "../../prompterShell";
 import type { PromptRequest } from "./orchestratorPageModel";
 
@@ -18,6 +19,7 @@ type Confirmation = {
   draftKey: string;
   routes?: Map<string, Route>;
   refreshing: boolean;
+  appendAttempted?: boolean;
 };
 
 // Survive composer and App remounts without persisting reply contents or
@@ -37,6 +39,16 @@ export function pendingReceipt(threadId?: string | null) {
 
 type RecordedDeps = DaemonClientDeps & { requireCurrent?: () => void; pinnedProvider?: string };
 
+// Both transports may scrub AlreadyExists down to HTTP 409. Count that as
+// confirmation only on a retry of this exact receipt, never on a page read.
+function duplicateReceipt(error: unknown, id: string, retry: boolean) {
+  if (!isObj(error) || (error.message_id !== undefined && error.message_id !== id)) return false;
+  const code = error.daemon_code ?? error.code;
+  if (code === "AlreadyExists" || code === "already_exists") return true;
+  return (retry || error.message_id === id) && (error.http_status ?? error.status) === 409 &&
+    (code === "conflict" || code === "http_error" || code === undefined);
+}
+
 /** Read the latest page and repair a missing launch receipt under its original message ID. */
 export async function refreshRecordedTurn(thread: DaemonThreadRecord, id: string, deps: RecordedDeps) {
   const turn = confirmed.get(id);
@@ -53,10 +65,19 @@ export async function refreshRecordedTurn(thread: DaemonThreadRecord, id: string
     if (reply.replayed === true && typeof reply.run_id === "string" && typeof reply.reply === "string"
         && !saved.messages.some(m => m.role === "assistant" && m.content === reply.reply)) {
       deps.requireCurrent?.();
-      const appended = await deps.appendMessage(thread.id, { id, role: "assistant", content: reply.reply }, saved);
-      if (appended.message.id !== id || appended.message.content !== reply.reply) throw new Error("Receipt mismatch.");
-      saved = appended.thread;
+      if (saved.messages.some(m => m.id === id)) throw new Error("Receipt ID mismatch.");
+      const retry = !!turn.appendAttempted;
+      turn.appendAttempted = true;
+      try {
+        const appended = await deps.appendMessage(thread.id, { id, role: "assistant", content: reply.reply }, saved);
+        if (appended.message.id !== id || appended.message.content !== reply.reply) throw new Error("Receipt mismatch.");
+        saved = appended.thread;
+      } catch (error) {
+        if (!duplicateReceipt(error, id, retry)) throw error;
+      }
     }
+    // A remounted view may still need to fetch a write that just finished.
+    deps.requireCurrent?.();
     confirmed.delete(id);
     pendingTurns.delete(key);
     turn.routes?.delete(turn.draftKey);
@@ -96,27 +117,30 @@ export async function sendRecordedTurn(thread: DaemonThreadRecord, request: Prom
   const route = routes?.get(draftKey) ?? {
     ...(model ? { model } : {}), ...(effort ? { effort } : {}),
   };
-  if (file && routes) {
-    routes.set(draftKey, route);
-    pendingRoutes.set(file, routes);
-  }
   // Keep text-only fingerprints compatible with pending turns from earlier versions.
   const { delegate_mode, ...base } = turn;
   const body = { ...base, ...route, delegate_mode };
   const key = "orbis.pendingTurn." + await fingerprint(body);
   let id = pendingTurns.get(key);
   try { id ??= sessionStorage.getItem(key) ?? undefined; } catch { /* memory only */ }
+  const existing = id && confirmed.get(id);
+  if (existing) {
+    if (existing.key !== key || existing.createdAt !== thread.created_at) throw new Error("Check the original thread.");
+    // This is a new submission, even when its text equals the previous one.
+    // Only the explicit refresh action stops after repairing the old receipt.
+    const previous = await refreshRecordedTurn(thread, existing.receipt.clientRequestId, deps);
+    if (previous.refreshNeeded) throw new Error("Refresh the previous turn first. New prompt not sent.");
+    id = undefined;
+  }
+  // Hashing and receipt repair are asynchronous. Never steer a stale draft.
+  deps.requireCurrent?.();
+  if (file && routes) {
+    routes.set(draftKey, route);
+    pendingRoutes.set(file, routes);
+  }
   id ??= crypto.randomUUID();
   pendingTurns.set(key, id);
   try { sessionStorage.setItem(key, id); } catch { /* memory only */ }
-  // Hashing is asynchronous. Never release queued steers for a stale draft.
-  deps.requireCurrent?.();
-  const existing = confirmed.get(id);
-  if (existing) {
-    if (existing.key !== key || existing.createdAt !== thread.created_at) throw new Error("Check the original thread.");
-    request.onRecorded?.();
-    return refreshRecordedTurn(thread, id, deps);
-  }
   if (request.onRequestId) {
     request.onRequestId(id);
     deps.requireCurrent?.();
