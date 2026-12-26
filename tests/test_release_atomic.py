@@ -187,6 +187,19 @@ class ReleaseAtomicTests(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in self.out.iterdir()}, before)
         self.assert_command(0, "verify", "--out", str(self.out))
 
+    def test_legacy_history_cannot_rebuild_the_source_of_a_retained_patch(self):
+        self.publish_two_versions()
+        legacy = json.loads(self.manifest.read_bytes())
+        del legacy["previous_full"]
+        self.sign_manifest(legacy)
+        self.assertEqual(legacy["patches"][0]["from"], "1.0.0")
+        (self.out / "fleet-watch-1.0.0.zip").unlink()
+        before = {path.name: path.read_bytes() for path in self.out.iterdir()}
+        (self.package / "fleet-watch").write_bytes(b"different version one")
+        self.assertIn("signed full archive identity", self.build("1.0.0", expected=1))
+        self.assertEqual({path.name: path.read_bytes() for path in self.out.iterdir()}, before)
+        self.assert_command(0, "verify", "--out", str(self.out))
+
     def test_unsigned_historical_base_cannot_be_used_for_a_patch(self):
         self.build("1.0.0")
         self.build("2.0.0")
