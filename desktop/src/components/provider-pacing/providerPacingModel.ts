@@ -105,9 +105,9 @@ export function isProviderPacingDirty(saved: ProviderPacingConfig, draft: Provid
 export type InstallPlatform = "windows" | "unix";
 
 const commands: Record<ProviderId, Record<InstallPlatform, string>> = {
-  claude: { windows: "npm install -g @anthropic-ai/claude-code", unix: "npm install -g @anthropic-ai/claude-code" },
-  codex: { windows: "npm install -g @openai/codex", unix: "npm install -g @openai/codex" },
-  gemini: { windows: "npm install -g @google/gemini-cli", unix: "npm install -g @google/gemini-cli" },
+  claude: { windows: "npm.cmd install -g @anthropic-ai/claude-code", unix: "npm install -g @anthropic-ai/claude-code" },
+  codex: { windows: "npm.cmd install -g @openai/codex", unix: "npm install -g @openai/codex" },
+  gemini: { windows: "npm.cmd install -g @google/gemini-cli", unix: "npm install -g @google/gemini-cli" },
   bonsai: { windows: "python bonsai_mcp_server.py", unix: "python3 bonsai_mcp_server.py" },
   ollama: { windows: "winget install --id Ollama.Ollama --exact", unix: "brew install ollama" },
 };
@@ -116,11 +116,18 @@ export function buildProviderInstallScript(providerId: ProviderId, platform: Ins
   const command = commands[providerId][platform];
   const windows = platform === "windows";
   const extension = windows ? ".ps1" : ".sh";
+  const filename = `${providerId}-setup${extension}`;
   const description = providerId === "bonsai"
     ? "# Launch the existing Bonsai MCP server from its harness directory."
     : `# Install the ${providerNames[providerId]} CLI.`;
   const lines = windows
-    ? [description, "$ErrorActionPreference = 'Stop'", command, "exit $LASTEXITCODE"]
+    ? [
+      description,
+      `# After review, run from the download folder: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\${filename}`,
+      "$ErrorActionPreference = 'Stop'",
+      command,
+      "exit $LASTEXITCODE",
+    ]
     : ["#!/bin/sh", description, `exec ${command}`];
-  return { command, extension, filename: `${providerId}-setup${extension}`, lines };
+  return { command, extension, filename, lines };
 }
