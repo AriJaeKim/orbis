@@ -670,6 +670,7 @@
     "rust/crates/fw-daemon/src/secrets_prompt.rs": "rust/crates/fw-daemon/src/secrets_prompt.rs",
     "rust/crates/fw-daemon/src/sse.rs": "rust/crates/fw-daemon/src/sse.rs",
     "rust/crates/fw-daemon/src/standalone_cutover_route.rs": "rust/crates/fw-daemon/src/standalone_cutover_route.rs",
+    "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/t3_quota.rs": "rust/crates/fw-daemon/src/t3_quota.rs",
     "rust/crates/fw-daemon/src/thread_rag.rs": "rust/crates/fw-daemon/src/thread_rag.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",

@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use fw_core::{
     json::{JsonError, Limits, parse_strict},
     providers::{Source, inspect, validate},

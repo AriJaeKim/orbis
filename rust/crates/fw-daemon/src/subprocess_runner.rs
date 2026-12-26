@@ -123,4 +123,301 @@ pub use lifecycle::SubprocessAgentRunner;
 pub(crate) use redaction::redact_stream_line;
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub(crate) mod tests {
+    include!("subprocess_runner/tests.rs");
+
+    // Intentionally spawns an unwaited grandchild to verify process-tree kill and bounded pipe drain.
+    #[allow(clippy::zombie_processes)]
+    pub(super) fn spawn_grandchild_sleeper(ready_file: &str) {
+        let exe = env::current_exe().expect("current test exe");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "subprocess_runner::tests::helper_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HELPER_ENV, "grandchild_sleeper")
+        .env(GRANDCHILD_READY_ENV, ready_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let _child = cmd.spawn().expect("spawn grandchild sleeper");
+    }
+
+    /// Self-invoked deterministic test helper subprocess (zero external tools).
+    #[test]
+    fn helper_child() {
+        let Ok(mode) = env::var(HELPER_ENV) else {
+            return;
+        };
+        match mode.as_str() {
+            "echo" => {
+                let mut input = String::new();
+                io::stdin().read_to_string(&mut input).unwrap();
+                let mut out = io::stdout().lock();
+                write!(out, "ECHO:{input}").unwrap();
+                out.flush().unwrap();
+                std::process::exit(0);
+            }
+            "echo_both" => {
+                let mut input = String::new();
+                io::stdin().read_to_string(&mut input).unwrap();
+                let mut out = io::stdout().lock();
+                let mut err = io::stderr().lock();
+                write!(out, "STDOUT:\n{input}").unwrap();
+                write!(err, "STDERR:\n{input}").unwrap();
+                out.flush().unwrap();
+                err.flush().unwrap();
+                std::process::exit(0);
+            }
+            "fail" => {
+                let mut err = io::stderr().lock();
+                write!(err, "boom: simulated non-zero exit").unwrap();
+                err.flush().unwrap();
+                std::process::exit(42);
+            }
+            "oversized_utf8" => {
+                let mut out = io::stdout().lock();
+                // 4-byte UTF-8 ('🦀') + 3-byte UTF-8 ('中') repeated well past 256 KiB.
+                let pattern = "🦀中éA\n";
+                let mut written = 0usize;
+                let target = MAX_CAPTURE_BYTES + 48 * 1024;
+                while written < target {
+                    out.write_all(pattern.as_bytes()).unwrap();
+                    written += pattern.len();
+                }
+                out.flush().unwrap();
+                std::process::exit(0);
+            }
+            "stream_gated" => {
+                let mut gate =
+                    TcpStream::connect(env::var("FW_TEST_STREAM_GATE").unwrap()).unwrap();
+                let mut out = io::stdout().lock();
+                writeln!(out, "\x1b[32mvisible\x1b[0m\x00\tline").unwrap();
+                write!(out, "credential sk-\x1b[31mant-").unwrap();
+                out.flush().unwrap();
+                writeln!(out, "abcdefghijklmnop").unwrap();
+                out.flush().unwrap();
+                io::stderr()
+                    .write_all(b"\x1b]0;hidden\nstill hidden\x07stderr ready\n")
+                    .unwrap();
+                gate.read_exact(&mut [0]).unwrap();
+                write!(out, "final partial line").unwrap();
+                out.flush().unwrap();
+                std::process::exit(0);
+            }
+            "stream_oversized" => {
+                let line = format!("{}🦀\n", "a".repeat(OUTPUT_CHUNK_BYTES - 1));
+                let mut out = io::stdout().lock();
+                let mut err = io::stderr().lock();
+                for _ in 0..(MAX_CAPTURE_BYTES / line.len() + 12) {
+                    out.write_all(line.as_bytes()).unwrap();
+                    err.write_all(line.as_bytes()).unwrap();
+                }
+                out.flush().unwrap();
+                err.flush().unwrap();
+                std::process::exit(0);
+            }
+            "invalid_utf8" => {
+                let mut out = io::stdout().lock();
+                let invalid = [0xFFu8; 4096];
+                out.write_all(&invalid).unwrap();
+                out.flush().unwrap();
+                std::process::exit(0);
+            }
+            "hang" => {
+                let mut out = io::stdout().lock();
+                writeln!(out, "READY").unwrap();
+                out.flush().unwrap();
+                for _ in 0..600 {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                std::process::exit(0);
+            }
+            "grandchild_sleeper" => {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind grandchild socket");
+                let port = listener.local_addr().unwrap().port();
+                if let Ok(ready_path) = env::var(GRANDCHILD_READY_ENV) {
+                    let tmp = format!("{ready_path}.tmp");
+                    fs::write(&tmp, format!("{port}\n")).unwrap();
+                    let _ = fs::rename(&tmp, &ready_path);
+                }
+                // Keep `_listener`, stdout, and stderr open for 6 seconds.
+                for _ in 0..120 {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                drop(listener);
+                std::process::exit(0);
+            }
+            "spawn_grandchild_and_exit" => {
+                let ready_file = env::var(GRANDCHILD_READY_ENV).expect("ready file env");
+                spawn_grandchild_sleeper(&ready_file);
+                let _ = wait_for_ready_port(Path::new(&ready_file), Duration::from_secs(4));
+                let mut out = io::stdout().lock();
+                writeln!(out, "PARENT_DONE").unwrap();
+                out.flush().unwrap();
+                std::process::exit(0);
+            }
+            "spawn_grandchild_and_hang" => {
+                // Drain stdin first so parent's ChildGuard / Job Object assignment has completed.
+                let mut buf = String::new();
+                let _ = io::stdin().read_to_string(&mut buf);
+                let ready_file = env::var(GRANDCHILD_READY_ENV).expect("ready file env");
+                spawn_grandchild_sleeper(&ready_file);
+                for _ in 0..200 {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                std::process::exit(0);
+            }
+            "dump_env" => {
+                let mut pairs: Vec<(String, String)> = env::vars().collect();
+                pairs.sort();
+                let mut out = io::stdout().lock();
+                for (k, v) in pairs {
+                    writeln!(out, "{k}={v}").unwrap();
+                }
+                if env::var("OPENAI_API_KEY").as_deref() == Ok("sk-openai-codex-allowed") {
+                    writeln!(out, "FW_TEST_OPENAI_MATCHED=true").unwrap();
+                }
+                out.flush().unwrap();
+                std::process::exit(0);
+            }
+            "isolated_codex_child_env" => {
+                // Spawn a real Codex child via SubprocessAgentRunner so the outer test can
+                // verify that daemon secrets and cross-provider keys set on THIS parent
+                // process are stripped while Codex-specific + FW_* keys pass through.
+                let runner = SubprocessAgentRunner::with_config(
+                    SubprocessRunnerConfig::default()
+                        .with_timeout_ms(10_000)
+                        .allow_executable_path(helper_exe()),
+                );
+                let (tx, rx) = mpsc::channel();
+                let sink = Arc::new(ChannelSink::new(tx));
+                let mut plan = helper_plan("dump_env", "check-env");
+                plan.provider = AgentProvider::Codex;
+                plan.env.insert("FW_RUN_ID".into(), "run-env-iso".into());
+                plan.env.insert("FW_PROVIDER".into(), "codex".into());
+                let req = RunRequest {
+                    run_id: "run-env-iso".into(),
+                    parent_thread_id: "thr-env".into(),
+                    provider: AgentProvider::Codex,
+                    model: "gpt-5.3-codex".into(),
+                    prompt: "check-env".into(),
+                    worktree: None,
+                    permission_mode: PermissionMode::default(),
+                };
+                runner.start(&req, &plan, sink).unwrap();
+                let ev = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(ev.state, DelegateState::Completed);
+                let child_out = runner.output("run-env-iso").unwrap();
+                let mut out = io::stdout().lock();
+                out.write_all(child_out.stdout.as_bytes()).unwrap();
+                out.flush().unwrap();
+                std::process::exit(0);
+            }
+            other => {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "unknown helper mode: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    pub(super) fn helper_exe() -> String {
+        env::current_exe()
+            .expect("current test exe")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn subprocess_child_inherits_minimal_provider_env_and_drops_daemon_secrets() {
+        // Spawn our helper with synthetic daemon & cross-provider secrets in its environment,
+        // and have it spawn a Codex child via SubprocessAgentRunner to dump the child's env.
+        let mut parent = Command::new(helper_exe());
+        parent
+            .args([
+                "--exact",
+                "subprocess_runner::tests::helper_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HELPER_ENV, "isolated_codex_child_env")
+            .env("DAEMON_LEAK_SECRET", "top-secret-daemon-value")
+            .env("ANTHROPIC_API_KEY", "sk-ant-cross-provider")
+            .env("GEMINI_API_KEY", "sk-gemini-cross-provider")
+            .env("OPENAI_API_KEY", "sk-openai-codex-allowed");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            parent.creation_flags(0x0800_0000);
+        }
+        let output = parent.output().expect("run isolation parent helper");
+        assert!(
+            output.status.success(),
+            "isolation helper failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut child_env: Vec<(String, String)> = Vec::new();
+        for line in stdout.lines() {
+            if let Some((k, v)) = line.split_once('=')
+                && !k.contains(' ')
+            {
+                child_env.push((k.to_owned(), v.to_owned()));
+            }
+        }
+        let lookup = |name: &str| -> Option<String> {
+            child_env
+                .iter()
+                .find(|(k, _)| {
+                    if cfg!(windows) {
+                        k.eq_ignore_ascii_case(name)
+                    } else {
+                        k == name
+                    }
+                })
+                .map(|(_, v)| v.clone())
+        };
+
+        assert_eq!(
+            lookup("FW_TEST_OPENAI_MATCHED").as_deref(),
+            Some("true"),
+            "Codex child must receive its own allowlisted provider key"
+        );
+        assert!(
+            !stdout.contains("sk-openai-codex-allowed"),
+            "captured stdout must redact the child's provider key"
+        );
+        assert_eq!(lookup("FW_RUN_ID").as_deref(), Some("run-env-iso"));
+        assert_eq!(lookup("FW_PROVIDER").as_deref(), Some("codex"));
+        assert!(
+            lookup("DAEMON_LEAK_SECRET").is_none(),
+            "daemon secret leaked into child env: {stdout}"
+        );
+        assert!(
+            lookup("ANTHROPIC_API_KEY").is_none(),
+            "Claude key leaked into Codex child env: {stdout}"
+        );
+        assert!(
+            lookup("GEMINI_API_KEY").is_none(),
+            "Agy key leaked into Codex child env: {stdout}"
+        );
+        assert!(
+            lookup("CARGO_PKG_NAME").is_none(),
+            "arbitrary parent env var leaked into child env: {stdout}"
+        );
+        assert!(
+            !stdout.contains("top-secret-daemon-value")
+                && !stdout.contains("sk-ant-cross-provider")
+                && !stdout.contains("sk-gemini-cross-provider"),
+            "forbidden secret value appeared in child env dump"
+        );
+    }
+}

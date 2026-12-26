@@ -1,5 +1,8 @@
 //! HTTP framing and representations shared by Orbis control services.
 #![forbid(unsafe_code)]
+// Unify features across the workspace builds managed by Hakari.
+use fw_workspace_hack as _;
+
 pub mod authority;
 pub mod compression;
 mod head;

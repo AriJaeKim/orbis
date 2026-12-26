@@ -172,39 +172,6 @@
   "crates/fw-core/src/storage/windows.rs": [
     "69c61b46e4d031082463"
   ],
-  "crates/fw-core/tests/compact_log.rs": [
-    "af2a6e9333b5ea5b63d5",
-    "081ba980b81196bf475d"
-  ],
-  "crates/fw-core/tests/contracts.rs": [
-    "8ca06395a5810c1c7dc8",
-    "cdd6df5a492a36183114",
-    "ae4c726f20f5c721b29a",
-    "a936f54018b9397fcf8d"
-  ],
-  "crates/fw-core/tests/diagnostics_export.rs": [
-    "bd17f667f79f68f608fe",
-    "bd17f667f79f68f608fe",
-    "bd17f667f79f68f608fe",
-    "fac902dff31525b1368c",
-    "e6ce895d1863a52a3842",
-    "bd17f667f79f68f608fe",
-    "1ee5d28af1cad5fd0c03",
-    "ab468ecee96f3d9985de",
-    "fe55c68662ca033f7c85",
-    "fc1994216f004071fc59",
-    "bff3e00cca5771cf7c17",
-    "a687eb32536bb3d8d25b",
-    "472c78309e13e3fc9b32",
-    "95ac5dad52d41a3a1e4f",
-    "38f385f4252c0912ed46",
-    "5087bbd1e541c768c257"
-  ],
-  "crates/fw-core/tests/redaction_adversarial.rs": [
-    "9a024b199c1bb4117a75",
-    "dd36beb0940f535ea56c",
-    "9a024b199c1bb4117a75"
-  ],
   "crates/fw-daemon/src/ad_hoc/store.rs": [
     "33866d3973fe3a68f21f"
   ],

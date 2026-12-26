@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 #[path = "../child_env.rs"]
 mod child_env;
 

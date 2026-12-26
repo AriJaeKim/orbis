@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use fw_core::storage::*;
 use std::{
     fs,

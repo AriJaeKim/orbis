@@ -1,4 +1,7 @@
 //! Headless runtime and local control API. All paths refer to the installation's daemon directory.
+// Unify features across the workspace builds managed by Hakari.
+use fw_workspace_hack as _;
+
 mod api;
 mod ports;
 pub use fw_auth::auth_store;
