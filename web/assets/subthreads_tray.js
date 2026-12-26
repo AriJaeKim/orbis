@@ -188,7 +188,9 @@
 
   // Running children the daemon counted but no loaded page lists yet.
   function countUnlisted(state) {
-    state.unlisted = Math.max(0, (Number(state.opts.running) || 0) - state.live.size);
+    const { running, total } = state.opts;
+    const capacity = Number.isFinite(total) ? Math.max(0, total - state.agents.size) : Infinity;
+    state.unlisted = Math.min(capacity, Math.max(0, (Number(running) || 0) - state.live.size));
   }
 
   async function loadOlder(state) {
@@ -213,6 +215,7 @@
         if (!state.agents.has(key) && !state.removedWhileLoading.has(key)) put(state, key, agent, null);
       }
       countUnlisted(state);
+      state.opts = { ...state.opts, running: state.live.size + state.unlisted };
     } catch { failed = true; }
     state.loading = false;
     state.removedWhileLoading = null;
@@ -333,14 +336,11 @@
     const key = agentId(agent);
     const previous = state.agents.get(key);
     const before = state.opts;
-    // An unseen id can already be counted on a page we haven't loaded.
-    const total = Math.max(Number(before.total) || 0, state.agents.size + (previous ? 0 : 1));
     state.opts = {
       ...before,
       // Live rows supply display rules only. Paging belongs to the history snapshot.
       describe: opts?.describe ?? before.describe,
       open: opts?.open ?? before.open,
-      total,
       truncated: opts?.truncated === true || before.truncated === true,
     };
     const sameRules = before.describe === state.opts.describe && before.open === state.opts.open;
@@ -350,7 +350,11 @@
       }
     }
     const next = put(state, key, agent, previous);
-    state.unlisted = Math.min(state.unlisted, total - state.agents.size);
+    // If every running child was visible, a new runner adds to the total even with older finished pages.
+    const spawned = !previous && !state.unlisted && next.info.running;
+    state.opts.total = Math.max((Number(before.total) || 0) + (spawned ? 1 : 0), state.agents.size);
+    if (!previous && state.unlisted) state.unlisted--;
+    state.unlisted = Math.min(state.unlisted, state.opts.total - state.agents.size);
     state.opts.running = state.live.size + state.unlisted;
     const patch = sameRules && previous && bucket(next.info) === bucket(previous.info)
       && before.truncated === state.opts.truncated;

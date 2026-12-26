@@ -4,93 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
-const page = require("./support/web_page.cjs").dashboardPage();
-const tick = () => new Promise(resolve => setImmediate(resolve));
-const response = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
-
-function section(start, end) {
-  const i = page.indexOf(start), j = page.indexOf(end, i);
-  assert.ok(i >= 0 && j > i, start);
-  return page.slice(i, j);
-}
-
-function fixture(t, html) {
-  const dom = new JSDOM(html, { url: "https://orbis.test", runScripts: "outside-only" });
-  t.after(() => dom.window.close());
-  const win = dom.window;
-  const run = (source, file = "index.html") => vm.runInContext(source, dom.getInternalVMContext(), {
-    filename: path.resolve(__dirname, "../web", file),
-    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
-  });
-  return { win, run };
-}
-
-const worker = state => ({ id: "worker", parent_thread_id: "parent", state });
-
-async function streamFixture(t) {
-  const { win, run } = fixture(t, '<div id="chatsThreadError"></div><main><div class="fw-chat-subagent-card" data-subagent-id="worker"></div></main>');
-  const listeners = {}, timers = new Set(), lists = [], cards = [], published = [];
-  const pending = new Map();
-  const ready = Promise.withResolvers();
-  const key = "orbis.events.cursor.v1";
-  win.sessionStorage.setItem(key, "a-1");
-  for (const name of ["thread_transcript", "event_stream_cursor", "delegate_events"]) {
-    run(fs.readFileSync(path.resolve(__dirname, "../web/assets/" + name + ".js"), "utf8"));
-  }
-  const connect = win.fwDelegateEvents.connect;
-  win.fwDelegateEvents.connect = opts => connect({
-    ...opts, random: () => 1,
-    setTimeout(fn, ms) { const timer = { fn, ms }; timers.add(timer); return timer; },
-    clearTimeout(timer) { timers.delete(timer); },
-    EventSource: class {
-      constructor() { ready.resolve(); }
-      addEventListener(name, handler) { listeners[name] = handler; }
-      close() {}
-    }
-  });
-  Object.assign(win, {
-    AbortSignal, activeThreadId: "parent", allDelegates: [], delegatesLoadedOnce: false,
-    activeFilter: "all", listEl: { hidden: true }, mainConsoleDefaultApplied: false,
-    isDockedOrch: false, streamEl: win.document.querySelector("main"), currentT3: () => null,
-    isInlineSubagent: d => d.state === "running",
-    chatSubagentCard: d => win.fwThreadTranscript.subagentCard(d, d.state, "", () => {}),
-    fwPanelReadsInvalidate(prefix) {
-      for (const url of pending.keys()) if (url.startsWith(prefix)) pending.delete(url);
-    },
-    fwPanelRead(url) {
-      if (pending.has(url)) return pending.get(url);
-      const read = Promise.withResolvers();
-      lists.push({ url, ...read });
-      const result = read.promise.finally(() => { if (pending.get(url) === result) pending.delete(url); });
-      pending.set(url, result);
-      return result;
-    },
-    fetch(url) {
-      const read = Promise.withResolvers();
-      cards.push({ url, ...read });
-      return read.promise;
-    },
-    __fwRefreshSidebarWorkers() { published.push(win.__fwAllDelegates[0]?.state); }
-  });
-  run(section("async function fwTimedRequest(", "const HTTP_UNAUTHORIZED =") +
-    section("  function readHistory(signal,", "  function historyBar(") +
-    section("  const THREAD_FETCH_TIMEOUT_MS =", "  function fetchThreads(force, reason)") +
-    section("  const SUBAGENT_CLOCK_TICK_MS =", "  window.__fwCurrentT3 = currentT3;"));
-  await ready.promise;
-  t.after(() => win.__fwDelegateEventStream.close());
-  function gap() {
-    listeners.resnapshot_required({ data: JSON.stringify({ replay_truncated: true, current_cursor: "a-9" }) });
-  }
-  function fire(ms) {
-    const timer = [...timers].find(timer => timer.ms === ms);
-    assert.ok(timer, "expected timer at " + ms + "ms");
-    timers.delete(timer);
-    timer.fn();
-  }
-  return { win, run, gap, fire, lists, cards, published, timers, cursor: () => win.sessionStorage.getItem(key) };
-}
+const { section, fixture, tick, response, worker, streamFixture, historyFixture, switchingThread } = require("./support/web_telemetry.cjs");
 
 test("a gap holds the resume cursor through a failed inline read and rejects the pre-gap poll", async t => {
   const { win, lists, cards, published, cursor, gap, fire } = await streamFixture(t);
@@ -362,40 +276,6 @@ test("dashboard setting changes invalidate older status reads and exclude concur
   assert.equal(win.__fwColabStatusFetching, false);
 });
 
-async function historyFixture(t) {
-  const client = await streamFixture(t);
-  const { win, run } = client;
-  const history = Promise.withResolvers(), requests = [];
-  const get = win.fetch;
-  Object.assign(win, {
-    titleEl: null, orchTitleEl: null, srcTagEl: null, MAIN_CONSOLE_ID: "main-console", nativeT3: null,
-    allThreads: [], allSchedules: [], localThreadsCache: new Map(),
-    setDrawerOpen() {}, saveMainConsoleSnapshot() {}, renderThreadList() {}, reattachWorkingTurn() {},
-    budgetConfirmedHistory() {}, isMainConsoleThread: () => false, openInspector() {},
-    fwPickThreadMessages: rows => rows, fwSyncThreadCache: (cache, id, rows) => cache.set(id, rows),
-    fwThreadMessageKind: role => role, bindT3WakeLinks() {}, t3WakeMarkup() {}, esc: s => s,
-    __fwCreateChatEntry: (_, kind, label, text) => Object.assign(win.document.createElement("article"), { textContent: text }),
-    fetch(url, init) {
-      if (!url.startsWith("/v1/threads/")) return get(url, init);
-      const read = requests.length ? Promise.withResolvers() : history;
-      requests.push({ url, signal: init.signal, ...read });
-      return read.promise;
-    }
-  });
-  run(fs.readFileSync(path.resolve(__dirname, "../web/assets/subthreads_tray.js"), "utf8") +
-    require("./chat_thread_selection.cjs")(page) +
-    section("function classifySubStatus(", "// Aliases bridge") +
-    section("const historyId = m =>", "async function loadMainHistory(") +
-    section("async function loadThread(", "// Only local turns own a trace") +
-    section("function renderConversation(", "window.__fwLoadChatThread ="));
-  const thread = { id: "parent" };
-  const message = { id: "recent", role: "assistant", content: "Recent" };
-  win.renderConversation("parent", thread, [message], [worker("running")]);
-  const find = selector => win.streamEl.querySelector(selector);
-  assert.equal(find(".fw-subthreads-running").textContent, "1 running");
-  return { ...client, history, requests, thread, message, find };
-}
-
 test("same-thread pagination retains ownership of a failed recovery and its retry", async t => {
   const { win, gap, lists, cards, fire, history, thread, message, find, cursor } = await historyFixture(t);
   gap();
@@ -516,16 +396,73 @@ for (const failure of ["timeout", "HTTP error", "malformed response"]) {
   });
 }
 
+for (const valid of [true, false]) {
+  test("a gap during the " + (valid ? "successful" : "failed") + " reread replays only post-gap children", async t => {
+    const { win, gap, fire, lists, cards, requests, message, cursor, loading, child, change, find } = await switchingThread(t);
+    await change("first", "completed");
+    requests[0].resolve(response({ thread: { id: "next" }, messages: [message] }));
+    await tick();
+    await change("during", "completed");
+    gap();
+    fire(250);
+    lists[0].resolve({ data: [child("finished", "completed"), child("verified")] });
+    await tick();
+    assert.equal(cards.at(-1).url, "/v1/delegates/verified");
+    cards.at(-1).resolve(response({ delegate: child("verified") }));
+    await tick();
+    assert.equal(cursor(), "a-9");
+    requests[1].resolve(valid ? response({ thread: { id: "next" }, messages: [{ ...message, content: "Latest" }],
+      delegates: [child("finished")], subthread_total: 6, subthread_running: 6, subthreads_next_cursor: "stale" })
+      : response(null, 503));
+    await loading;
+    assert.equal(find("article").textContent, valid ? "Latest" : "Recent");
+    assert.match(find(".fw-delegates-unavailable").textContent, /unavailable/i);
+    assert.equal(find(".fw-subthreads-count").textContent, "1");
+    assert.equal(find(".fw-subthreads-running").textContent, "1 running");
+    assert.equal(find(".fw-chat-subagent-card").dataset.subagentId, "verified");
+    find(".fw-subthreads-toggle").click();
+    assert.equal(find(".fw-subthreads-more").hidden, true);
+    assert.deepEqual([...win.streamEl.querySelectorAll(".fw-subthreads-row")].map(row => row.dataset.subagentId), ["verified"]);
+    assert.equal(requests.length, 2);
+  });
+}
+
+for (const flag of ["delegates_unavailable", "subagents_unavailable"]) {
+  test(flag + " on a reread keeps verified children and lets newer changes win", async t => {
+    const { requests, message, loading, change, find } = await switchingThread(t);
+    await change("retained", "running");
+    await change("updated", "running");
+    requests[0].resolve(response({ thread: { id: "next" }, messages: [message] }));
+    await tick();
+    await change("updated", "completed");
+    requests[1].resolve(response({ thread: { id: "next" }, messages: [{ ...message, content: "Latest" }], [flag]: true }));
+    await loading;
+    assert.equal(find("article").textContent, "Latest");
+    assert.match(find(".fw-delegates-unavailable").textContent, /unavailable/i);
+    assert.equal(find(".fw-subthreads-count").textContent, "2");
+    assert.equal(find(".fw-subthreads-running").textContent, "1 running");
+    assert.equal(find(".fw-chat-subagent-card").dataset.subagentId, "retained");
+    find(".fw-subthreads-toggle").click();
+    assert.ok(find('.fw-subthreads-row[data-subagent-id="updated"]'));
+  });
+}
+
+test("a gap before the reread retires earlier verified children when the delegate list is unavailable", async t => {
+  const { requests, message, loading, change, gap, find } = await switchingThread(t);
+  await change("before", "running");
+  gap();
+  await change("after", "running");
+  requests[0].resolve(response({ thread: { id: "next" }, messages: [message] }));
+  await tick();
+  requests[1].resolve(response({ thread: { id: "next" }, messages: [message], delegates_unavailable: true }));
+  await loading;
+  assert.equal(find(".fw-subthreads-count").textContent, "1");
+  assert.equal(find(".fw-chat-subagent-card").dataset.subagentId, "after");
+  assert.equal(find('[data-subagent-id="before"]'), null);
+});
+
 test("continuous child events during a switch reconcile the one reread without starving history", async t => {
-  const { win, requests, cards, message, find } = await historyFixture(t);
-  const loading = win.loadThread("next");
-  const child = (id, state = "running") => ({ id, state, parent_thread_id: "next" });
-  async function change(id, state) {
-    win.__fwOnDelegateEvents([{ task_id: id }]);
-    await tick();
-    cards.at(-1).resolve(state ? response({ delegate: child(id, state) }) : response(null, 410));
-    await tick();
-  }
+  const { win, requests, message, loading, child, change, find } = await switchingThread(t);
   await change("first", "running");
   requests[0].resolve(response({ thread: { id: "next" }, messages: [message] }));
   await tick();
@@ -617,6 +554,64 @@ for (const late of [false, true]) {
     assert.equal(more.hidden, true);
   });
 }
+
+test("a newly spawned worker increases the total when all unloaded children were finished", async t => {
+  const { win, requests, message, cards, find } = await historyFixture(t);
+  const loading = win.loadThread("parent");
+  requests[0].resolve(response({ thread: { id: "parent" }, messages: [message], delegates: [worker("running")],
+    subthread_total: 5, subthread_running: 1, subthreads_next_cursor: "older" }));
+  await loading;
+  for (const state of ["running", "running", "completed"]) {
+    win.__fwOnDelegateEvents([{ task_id: "spawned" }]);
+    await tick();
+    cards.at(-1).resolve(response({ delegate: { ...worker(state), id: "spawned" } }));
+    await tick();
+    assert.equal(find(".fw-subthreads-count").textContent, "6");
+    assert.equal(find(".fw-subthreads-running").textContent, state === "running" ? "2 running" : "1 running");
+  }
+});
+
+test("an off-list completion consumes one of 121 running workers when 120 of 122 are loaded", async t => {
+  const { win, requests, message, cards, find } = await historyFixture(t);
+  const loading = win.loadThread("parent");
+  const agents = Array.from({ length: 120 }, (_, i) => ({ ...worker("running"), id: "child-" + i }));
+  requests[0].resolve(response({ thread: { id: "parent" }, messages: [message], delegates: agents,
+    subthread_total: 122, subthread_running: 121, subthreads_next_cursor: "older" }));
+  await loading;
+  find(".fw-subthreads-toggle").click();
+  find(".fw-subthreads-more").click();
+  win.__fwOnDelegateEvents([{ task_id: "off-list" }]);
+  await tick();
+  cards[0].resolve(response({ delegate: { ...worker("completed"), id: "off-list" } }));
+  await tick();
+  assert.equal(find(".fw-subthreads-count").textContent, "122");
+  assert.equal(find(".fw-subthreads-running").textContent, "120 running");
+  requests[1].resolve(response({ delegates: [{ ...worker("running"), id: "off-list" }, { ...worker("completed"), id: "older" }],
+    subthread_total: 122, subthread_running: 121 }));
+  await tick();
+  assert.equal(find(".fw-subthreads-running").textContent, "120 running");
+  assert.equal(find(".fw-subthreads-count").textContent, "122");
+});
+
+test("reconciled page counts cannot retain an unlisted runner after every worker is visible", async t => {
+  const { win, requests, message, find } = await historyFixture(t);
+  const loading = win.loadThread("parent");
+  requests[0].resolve(response({ thread: { id: "parent" }, messages: [message], delegates: [worker("running")],
+    subthread_total: 3, subthread_running: 2, subthreads_next_cursor: "older" }));
+  await loading;
+  find(".fw-subthreads-toggle").click();
+  const more = find(".fw-subthreads-more");
+  more.click();
+  requests[1].resolve(response({ delegates: ["a", "b"].map(id => ({ ...worker("completed"), id })),
+    subthread_total: 3, subthread_running: 2, subthreads_next_cursor: "oldest" }));
+  await tick();
+  assert.equal(find(".fw-subthreads-running").textContent, "1 running");
+  more.click();
+  requests[2].resolve(response({ delegates: [], subthread_total: 4 }));
+  await tick();
+  assert.equal(find(".fw-subthreads-count").textContent, "4");
+  assert.equal(find(".fw-subthreads-running").textContent, "1 running");
+});
 
 test("a fresh older page corrects the thread's total and unlisted running count", async t => {
   const { win, requests, message, find } = await historyFixture(t);

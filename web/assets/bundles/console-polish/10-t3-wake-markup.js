@@ -391,7 +391,10 @@
             onGap: () => {
               threadPolls.delete("delegates");
               nativeDelegateRequests.clear();
-              activeChatStream()._fwDelegateEpoch = Symbol();
+              const stream = activeChatStream();
+              // A gap invalidates both pending snapshots and the child changes queued before it.
+              stream._fwDelegateGap = stream._fwDelegateEpoch = Symbol();
+              stream._fwHistoryChanges?.clear();
               fwPanelReadsInvalidate(V1_ROUTES.getDelegates + "?");
             },
             onResync: () => onStreamResync(V1_ROUTES.getDelegates),

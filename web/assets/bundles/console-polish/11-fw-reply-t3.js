@@ -331,18 +331,21 @@
       }
       if (superseded && !(tray?.dataset?.threadId === String(tid) && tray.parentNode === tsDirect)) {
         // Reread at most once. Continuous child events must not starve the transcript.
-        const firstChanges = changes;
+        const firstChanges = changes, gapAtStart = tsDirect._fwDelegateGap;
         tsDirect._fwHistoryChanges = changes = new Map();
         cursor = null;
         const aborted = new Promise(resolve => ctrl?.signal.addEventListener("abort", () => resolve(null), { once: true }));
         const fresh = fetch(threadHistoryUrl(tid, maxBytes, cursor), fetchInit).then(r => r.ok ? r.json() : null);
         const latest = await Promise.race([fresh, aborted]).catch(() => null);
         if (!current()) return;
-        if (!timedOut && !latest?.error && Array.isArray(latest?.messages ?? latest?.thread?.messages)) data = latest;
-        else {
-          // Keep the successful page's messages and only show independently verified children.
+        const valid = !timedOut && !latest?.error && Array.isArray(latest?.messages ?? latest?.thread?.messages);
+        const gap = gapAtStart !== tsDirect._fwDelegateGap;
+        if (valid) data = latest;
+        if (!valid || gap || data.delegates_unavailable === true || data.subagents_unavailable === true) {
+          // Keep the transcript. Only individually verified children survive an unavailable snapshot.
           data = { ...data, delegates_unavailable: true, subthread_total: null, subthread_running: null, subthreads_next_cursor: null };
-          for (const [id, paint] of firstChanges) if (!changes.has(id)) changes.set(id, paint);
+          // onGap cleared the current map. Never restore earlier changes across that boundary.
+          if (!gap) for (const [id, paint] of firstChanges) if (!changes.has(id)) changes.set(id, paint);
         }
         superseded = false;
       }
@@ -371,7 +374,8 @@
       const delegates = Array.isArray(data.delegates) ? data.delegates
         : Array.isArray(data.subagents) ? data.subagents : null;
       // A cursor page can omit the parent snapshot. An explicit [] is authoritative.
-      const keepDelegates = prevTid === tid && (unavailable || (!!opts?.cursor && !delegates));
+      const keepDelegates = prevTid === tid && tray?.dataset?.threadId === String(tid)
+        && (unavailable || (!!opts?.cursor && !delegates));
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, superseded || unavailable ? [] : delegates || [], false, data.traces || thread.traces,
