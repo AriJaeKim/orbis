@@ -142,7 +142,7 @@ test("visual source toggle switches between sandboxed iframe and raw source", as
   assert.equal(btn.textContent, "View source");
 });
 
-async function openSecretPrompt(t, fetch) {
+function secretPage(t, fetch) {
   const w = dom(t, '<button id="opener">Open chat</button>');
   const opener = w.document.getElementById("opener");
   opener.focus();
@@ -155,6 +155,11 @@ async function openSecretPrompt(t, fetch) {
     ),
   );
 
+  return { w, opener };
+}
+
+async function openSecretPrompt(t, fetch) {
+  const { w, opener } = secretPage(t, fetch);
   await w.__fwPollPendingSecrets();
   const backdrop = w.document.getElementById("fwSecretPromptBackdrop");
   assert.ok(backdrop.classList.contains("is-open"));
@@ -247,6 +252,50 @@ test("request_secret wraps Tab around enabled controls and Escape returns focus 
   assert.equal(w.document.activeElement, opener);
   assert.equal(press(w, "Tab"), false, "closed prompt releases the keyboard");
 });
+
+for (const first of ["script preview", "secret prompt"]) {
+  test(`Escape closes only the secret prompt when the ${first} listener registered first`, async (t) => {
+    let pending = [{ request_id: "earlier" }];
+    const { w } = secretPage(t, async url => url === "/pending" ? reply({ pending }) : reply({ ok: true }));
+    if (first === "secret prompt") {
+      // The prompt installs its listener on first open and reuses it on later requests.
+      await w.__fwPollPendingSecrets();
+      const earlier = w.document.querySelector("#fwSecretPromptBackdrop.is-open");
+      assert.ok(earlier);
+      pending = [];
+      await w.__fwPollPendingSecrets({ force: true });
+      assert.equal(earlier.classList.contains("is-open"), false);
+    }
+
+    w.ORBIS_PACING_MODES = require("./pacing_modes_fixture.cjs").ORBIS_PACING_MODES;
+    w.eval(require("./support/web_page.cjs").bundle("w4-controls-suite.js"));
+    const controls = w.FW_WAVE4_CONTROLS.createInstallScriptControl("codex");
+    w.document.body.append(controls);
+    const view = [...controls.querySelectorAll("button")].find(b => b.textContent === "View Update / Install Script");
+    view.click();
+    const preview = w.document.querySelector(".fw4-modal");
+    const close = w.document.activeElement;
+    assert.ok(preview.contains(close));
+
+    pending = [{ request_id: "current" }];
+    await w.__fwPollPendingSecrets({ force: true });
+    const prompt = w.document.getElementById("fwSecretPromptBackdrop");
+    assert.ok(prompt.contains(w.document.activeElement));
+    let otherEscapes = 0;
+    w.addEventListener("keydown", ev => { if (ev.key === "Escape") otherEscapes++; }, true);
+    assert.equal(press(w, "Escape"), true);
+    await tick();
+    assert.equal(prompt.classList.contains("is-open"), false);
+    assert.ok(preview.isConnected, "the underlying preview stays open");
+    assert.equal(w.document.activeElement, close);
+    assert.equal(otherEscapes, 0, "later window listeners do not handle the same Escape");
+
+    assert.equal(press(w, "Escape"), true);
+    assert.equal(preview.isConnected, false);
+    assert.equal(w.document.activeElement, view);
+    assert.equal(otherEscapes, 1);
+  });
+}
 
 for (const action of ["cancel", "submit"]) {
   test(`a pending GET cannot reopen a secret prompt after ${action}`, async (t) => {
