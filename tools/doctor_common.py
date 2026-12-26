@@ -118,11 +118,25 @@ _OPTION_OR_LIST = (
     rf"""|(?P<single>(?:(?<=')|(?<=\\u0027))[\w.-]+=|{_VALUE_START}(?:\\?'|\\u0027))"""
     r"""|(?<![\w.-])(?i:PATH=)(?=[^'"=\r\n]*(?:;|(?<!=[a-zA-Z]):))|(?<=[;:]))"""
 )
+# A PATH token can mix quoted spans, escaped spaces and unquoted entries.
+# Keep JSON escapes intact so the report retains the original shell spelling.
+_DOUBLE = r'(?:\\?"|\\u0022)'
+_SINGLE = r"(?:\\?'|\\u0027)"
+# A surname apostrophe or a shell quote escape does not end the span.
+_SINGLE_END = rf"(?!{_SHELL_APOSTROPHE}){_SINGLE}(?!{_NAME_LETTER})"
+_SINGLE_CHAR = rf"{_SHELL_APOSTROPHE}|(?!{_SHELL_APOSTROPHE}|{_SINGLE_END})[^\r\n]"
+_PATH_QUOTED = (
+    rf"{_DOUBLE}(?:(?!{_DOUBLE})[^\r\n])*{_DOUBLE}"
+    rf"|{_SINGLE}(?:{_SINGLE_CHAR})*{_SINGLE_END}"
+)
+_PATH_PLAIN = rf"""(?:\\{{1,2}} |(?!{_DOUBLE}|{_SINGLE}|\\{{1,2}} )[^\s'"=])"""
+_PATH_SPANS = re.compile(rf"(?P<quoted>{_PATH_QUOTED})|{_PATH_PLAIN}+")
+_PATH_OPEN = re.compile(rf"{_DOUBLE}|{_SINGLE}")
 # The final unquoted entry before a command is a shell argument. Keep any
 # preceding entries together, without splitting a Windows drive at its colon.
 _PATH_ASSIGNMENT = (
-    r"""(?P<assignment>(?<![\w.-])(?i:PATH=))(?!\\?['"]|\\u002[27])"""
-    r"""(?P<entries>[^\s'"=]*(?:;|(?<![;:=][a-zA-Z]):))?"""
+    r"(?P<assignment>(?<![\w.-])(?i:PATH=))"
+    rf"(?P<entries>(?:{_PATH_QUOTED}|{_PATH_PLAIN})*(?:;|(?<![;:=][a-zA-Z]):))?"
 )
 # Only the assignment token contains PATH delimiters. Later arguments can be URLs.
 _PATH_COMMAND = rf"(?={_OPTION_SPACE}+[^\s-])"
@@ -155,8 +169,9 @@ def _compile_homes(priority: str = "", fallback: str = "") -> re.Pattern[str]:
     # standard directory before falling back to a shorter configured prefix.
     choices = "|".join(filter(None, (priority, rf"(?(assignment)(?!)){_FULL_HOME}", fallback, _UNQUOTED_HOME)))
     return re.compile(
-        rf"(?:{_PATH_ASSIGNMENT}|{_OPTION_OR_LIST})?(?:{_FILE_AUTHORITY})?(?:(?(assignment)(?!)){_URL}|{choices})"
-        rf"(?(assignment){_PATH_COMMAND})"
+        rf"(?:{_PATH_ASSIGNMENT}|{_OPTION_OR_LIST})?"
+        rf"(?:(?(assignment)(?P<quoted>{_PATH_QUOTED})|(?!))|"
+        rf"(?:{_FILE_AUTHORITY})?(?:(?(assignment)(?!)){_URL}|{choices})(?(assignment){_PATH_COMMAND}))"
     )
 
 
@@ -314,13 +329,34 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     return _compile_homes(priority, rf"{configured}(?=[\s,&)\]}}]){raw_windows}")
 
 
+def _redact_quoted_list(quoted: str, homes: re.Pattern[str]) -> str:
+    # Reuse the actual option quote at every home after a list delimiter.
+    # Let the path matcher identify entries so drive and URL colons stay intact.
+    opening = _PATH_OPEN.match(quoted).group()
+    prefix = "=" + opening
+    value = quoted[len(opening):]
+    starts = [0]
+    starts.extend(m.start() for m in homes.finditer(value) if m.group("option") == "")
+    starts.append(len(value))
+    return opening + "".join(
+        homes.sub(_home_replacement, prefix + value[a:b])[len(prefix):]
+        for a, b in zip(starts, starts[1:])
+    )
+
+
 def _home_replacement(match: re.Match[str]) -> str:
     groups = match.groupdict()
     if groups.get("scheme"):
         return match.group()
     prefix = groups.get("option") or groups.get("assignment") or ""
     if groups.get("entries"):
-        prefix += match.re.sub(_home_replacement, groups["entries"])
+        for span in _PATH_SPANS.finditer(groups["entries"]):
+            if span["quoted"]:
+                prefix += _redact_quoted_list(span.group(), match.re)
+            else:
+                prefix += match.re.sub(_home_replacement, span.group())
+    if groups.get("quoted"):
+        return prefix + _redact_quoted_list(groups["quoted"], match.re)
     prefix += groups.get("file") or ""
     return prefix + (groups.get("separator") or "") + "~"
 

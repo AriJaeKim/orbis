@@ -431,6 +431,52 @@ class DoctorPathTests(unittest.TestCase):
                     self.assertEqual(doctor.redact_obj(text, homes=known), masked)
                     self.assertEqual(doctor.redact_obj(encoded, homes=known), json.dumps(masked).replace(r'\"', r"\u0022"))
 
+    def test_later_path_entries_keep_the_enclosing_quote(self) -> None:
+        for root, sep in ((PurePosixPath("/Users"), ":"), (PurePosixPath("/home"), ":"),
+                          (PureWindowsPath("C:/Users"), ";")):
+            shorter = doctor.home_pattern(root / "Maria")
+            for quote, name in (('"', "Maria 'MJ' Lyon"), ("'", 'Maria "MJ" Lyon')):
+                for before in (f"{quote}/usr/bin", f"{quote}{root / name}/tools", f"bin{sep}{quote}/opt"):
+                    start = f"PATH={before}{sep}"
+                    end = f"/bin{sep}/bin{quote} python --version"
+                    text = f"{start}{root / name}{end}"
+                    masked = text.replace(str(root / name), "~")
+                    encoded = json.dumps(text).replace(r'\"', r"\u0022").replace("'", r"\u0027")
+                    masked_json = json.dumps(masked).replace(r'\"', r"\u0022").replace("'", r"\u0027")
+                    for value, expected in ((text, masked), (json.dumps(text), json.dumps(masked)),
+                                            (encoded, masked_json)):
+                        with self.subTest(value=value):
+                            self.assertEqual(doctor.redact_obj(value), expected)
+                            self.assertEqual(doctor.redact_obj(value, homes=shorter), expected)
+
+    def test_apostrophes_inside_quoted_path_entries(self) -> None:
+        root = PurePosixPath("/Users")
+        known = doctor.home_pattern(root / "Maria")
+        profile = root / "Maria O'Neil"
+        value = f"/usr/bin:{profile}/bin:/opt"
+        for quoted in (shlex.quote(value), f"'{value}'"):
+            for tail in ("", f":{root / 'Maria'} python --version"):
+                command = f"PATH={quoted}{tail}"
+                expected = "PATH='/usr/bin:~/bin:/opt'" + tail.replace(str(root / "Maria"), "~")
+                for encode in (str, json.dumps):
+                    with self.subTest(text=encode(command)):
+                        self.assertEqual(doctor.redact_obj(encode(command), homes=known), encode(expected))
+
+    def test_quoted_and_escaped_path_entries_before_an_unquoted_home(self) -> None:
+        for root, sep in ((PurePosixPath("/Users"), ":"), (PurePosixPath("/home"), ":"),
+                          (PureWindowsPath("C:/Users"), ";")):
+            home = root / "Maria"
+            known = doctor.home_pattern(home)
+            for before in ('"$PATH"', "'/opt/My Tools'", r"/opt/My\ Tools", f'"{home}/My Tools"{sep}bin',
+                           f'"/usr/bin{sep}{home}/My Tools"{sep}"$PATH"'):
+                args = " python -m pip install https://example.org/pkg.whl"
+                text = f"PATH={before}{sep}{home}{args}"
+                masked = text.replace(str(home), "~")
+                for value, expected in ((text, masked), (json.dumps(text), json.dumps(masked))):
+                    with self.subTest(value=value):
+                        self.assertEqual(doctor.redact_obj(value), expected)
+                        self.assertEqual(doctor.redact_obj(value, homes=known), expected)
+
     def test_mixed_json_separators_in_windows_file_urls(self) -> None:
         for home, prefix, path in (
             (r"D:\Profiles\Alice Smith", r"file:\/\u002F\u002f", r"D:\/Profiles\u002fAlice%20Smith"),
