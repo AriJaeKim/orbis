@@ -116,6 +116,21 @@ class CheckerTests(unittest.TestCase):
         r = self.run_check({"README.md": "unclosed `span\n\n[real](missing.md) `end\n"})
         self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
 
+    def test_escaped_backticks_do_not_open_code_spans(self):
+        r = self.run_check({
+            "README.md": r"Escaped \` [real](missing.md) \`" "\n"
+                         r"Two slashes \\`[example](ignored.md)`" "\n",
+        })
+        self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
+        self.assertEqual(r["links"], 1)
+
+    def test_code_spans_do_not_cross_markdown_blocks(self):
+        for start, boundary in (("- ", "- "), ("1. ", "2. "), ("  + ", "  * "),
+                                ("", "> "), ("", "---\n"), ("> - ", "> - ")):
+            with self.subTest(start=start, boundary=boundary):
+                r = self.run_check({"README.md": f"{start}open `span\n{boundary}[real](missing.md) `end\n"})
+                self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
+
     def test_json_cli_and_exit_code(self):
         tmp, root = make_repo({"README.md": "[x](gone.md)\n"})
         self.addCleanup(tmp.cleanup)

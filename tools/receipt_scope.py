@@ -109,6 +109,12 @@ def _valid_seconds(record):
                                        and (record["seconds"] == 0 or _positive(record["seconds"])))
 
 
+def _successful_exit(check):
+    # The runner omits executed on normal completion. A JSON false is not exit code zero.
+    return (isinstance(check, dict) and check.get("executed", True) is True
+            and type(check.get("returncode")) is int and check["returncode"] == 0)
+
+
 def _validate_core_pass(checks, totals):
     """Reconcile the individual commands with the single CORE discovery module."""
     if not isinstance(checks, list):
@@ -117,11 +123,10 @@ def _validate_core_pass(checks, totals):
     actual = dict.fromkeys(COUNT_KEYS, 0)
     guard_ran = False
     for check in checks:
-        if not isinstance(check, dict):
+        if not _successful_exit(check):
             raise InputError("invalid_receipt_scope")
-        name, code = check.get("name"), check.get("returncode")
-        if (not isinstance(name, str) or name in names or (name not in CORE_CHECKS and name not in GUARDRAILS)
-                or type(code) is not int or code != 0 or check.get("executed", True) is not True):
+        name = check.get("name")
+        if not isinstance(name, str) or name in names or (name not in CORE_CHECKS and name not in GUARDRAILS):
             raise InputError("invalid_receipt_scope")
         names.add(name)
         # verify._disabled_check records a skipped supplemental command, not a test.
@@ -182,6 +187,13 @@ def _suite_scope(row):
             raise InputError("invalid_receipt_scope")
         # An empty --changed GUI selection is represented by no modules.
         if row["status"] == "passed" and module_counts[suite] and totals[suite]["ran"] == 0:
+            raise InputError("invalid_receipt_scope")
+
+    # Setup is recorded separately and never contributes to test totals.
+    if "core" in selected and row["status"] == "passed" and "preflight" in row:
+        setup = row["preflight"]
+        if (not _successful_exit(setup) or setup.get("name") != "desktop_npm_ci"
+                or setup.get("status", "passed") != "passed" or _counts(setup)["failed"]):
             raise InputError("invalid_receipt_scope")
 
     if fast_commands:

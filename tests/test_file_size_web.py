@@ -209,6 +209,25 @@ class Web(unittest.TestCase):
                  "tests/child.js": ""}
         self.assertEqual(graph(files).seen, set(files))
 
+    def test_worker_bases_propagate_through_shared_module_cycle(self):
+        files = {"app.js": 'new Worker("tests/a/run.js", {type:"module"});'
+                           'new Worker("tests/b/run.js", {type:"module"})',
+                 "tests/a/run.js": 'import "../shared.js"',
+                 "tests/b/run.js": 'import("../shared.js")',
+                 "tests/shared.js": 'export * from "./loader.js"',
+                 "tests/loader.js": 'import "./shared.js"; new Worker("child.js")',
+                 "tests/a/child.js": "", "tests/b/child.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
+    def test_string_worker_cannot_resolve_missing_module_relative_worker(self):
+        files = {"app.js": 'new Worker("tests/run.js", {type:"module"})',
+                 "tests/run.js": 'import "./shared/loader.js"',
+                 "tests/shared/loader.js": 'new Worker(new URL("child.js", import.meta.url));'
+                                           'new Worker("child.js")',
+                 "tests/child.js": ""}
+        with self.assertRaisesRegex(ValueError, "unresolved worker child.js"):
+            graph(files)
+
     def test_worker_import_scripts_rejects_dynamic_arguments(self):
         for args in ('url', '"first.js", choose(a, b)', '...urls'):
             files = {"app.js": 'new Worker("tests/worker.js")',

@@ -16,8 +16,9 @@ RUST_TEXT = re.compile(
     r"|b?'(?:[^'\\\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'", re.S
 )
 # Consume each literal as a whole so a bracket in its contents cannot end the attribute.
+ATTRIBUTE = re.compile(r"#\s*\[(?:" + RUST_TEXT.pattern + r"|[^\]])*+\]", re.S)
 ATTRIBUTES = re.compile(
-    r"(?P<attrs>(?:#\s*\[(?:" + RUST_TEXT.pattern + r"|[^\]])*+\]\s*)*)"
+    r"(?P<attrs>(?:" + ATTRIBUTE.pattern + r"\s*)*)"
     r"(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*;", re.S
 )
 COMMENT_OR_LITERAL = re.compile(r"//[^\n]*|/\*|" + RUST_TEXT.pattern, re.S)
@@ -104,14 +105,18 @@ def modules(filename, text, roots):
     folder = dirname(filename)
     local = folder if filename in roots or basename(filename) == "mod.rs" else splitext(filename)[0]
     for item in ATTRIBUTES.finditer(text):
-        attrs, name = item["attrs"], item["name"]
-        explicit = MODULE_PATH.search(attrs)
-        test = re.search(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", attrs)
+        name = item["name"]
+        explicit, test = None, False
+        for attr in ATTRIBUTE.finditer(item["attrs"]):
+            if literal := MODULE_PATH.fullmatch(attr[0]):
+                explicit = literal
+            elif re.fullmatch(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", attr[0]):
+                test = True
         if explicit:
             candidates = [path(folder, literal_path(explicit))]
         else:
             candidates = [path(local, name + ".rs"), path(local, name, "mod.rs")]
-        yield bool(test), candidates
+        yield test, candidates
 
 
 def test_modules(blobs, roots):

@@ -98,7 +98,7 @@ class Graph:
                 shell.workflow(self, name, source)
         # Modules may be visited before their importing documents are known.
         if self.unresolved_workers:
-            name, _, spec, _ = min(self.unresolved_workers)
+            name, _, spec, *_ = min(self.unresolved_workers)
             raise ValueError(f"{name}: unresolved worker {spec}")
         self.lines = {p: count(decode(self.blobs[p])) for p in self.caps}
         return self

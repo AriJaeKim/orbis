@@ -147,15 +147,31 @@ class VerifySuites(unittest.TestCase):
                 altered = dict(report, checks=changed)
                 if changed is None:
                     del altered["checks"]
-                data = json.dumps(altered).encode()
-                self.path.write_bytes(data)
-                # Bind the passing verdict to these exact bytes, even when inspection would refuse them.
-                sidecar = gate.build_sidecar(
-                    dict(inspected, receipt_sha256=gate.receipt_digest(data)), repo="owner/orbis", pr=1,
-                    pr_head=OTHER_HEAD, tested_base="c" * 40, tested_merge=HEAD, slot="core", suite="core")
-                self.path.with_name(self.path.name + gate.SIDECAR_SUFFIX).write_text(json.dumps(sidecar))
-                result = gate.check_bound_receipt(self.path, expect_slot="core", require_bound=True)
-                self.assertEqual((result["ok"], result["reason"]), (False, "invalid_receipt_scope"))
+                self.assert_invalid_bound_report(altered, inspected)
+
+    def assert_invalid_bound_report(self, altered, inspected):
+        data = json.dumps(altered).encode()
+        self.path.write_bytes(data)
+        # Bind the passing verdict to these exact bytes, even when inspection would refuse them.
+        sidecar = gate.build_sidecar(
+            dict(inspected, receipt_sha256=gate.receipt_digest(data)), repo="owner/orbis", pr=1,
+            pr_head=OTHER_HEAD, tested_base="c" * 40, tested_merge=HEAD, slot="core", suite="core")
+        self.path.with_name(self.path.name + gate.SIDECAR_SUFFIX).write_text(json.dumps(sidecar))
+        result = gate.check_bound_receipt(self.path, expect_slot="core", require_bound=True)
+        self.assertEqual((result["ok"], result["reason"]), (False, "invalid_receipt_scope"))
+
+    def test_passing_core_cannot_hide_an_unsuccessful_preflight(self):
+        self.dependencies.rename(self.root / "unavailable")
+        report = self.invoke()
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        for changes in ({"returncode": 7}, {"returncode": False}, {"returncode": 0.0},
+                        {"executed": False}, {"failed": 1}, {"status": "failed"}, {"name": "docs"}):
+            with self.subTest(changes=changes):
+                preflight = dict(report["preflight"], **changes)
+                self.assert_invalid_bound_report(dict(report, preflight=preflight), inspected)
+        for malformed in (None, [], {}, {"name": "desktop_npm_ci"}):
+            with self.subTest(preflight=malformed):
+                self.assert_invalid_bound_report(dict(report, preflight=malformed), inspected)
 
     def test_individual_suites_and_aliases(self):
         for selection, checks in [

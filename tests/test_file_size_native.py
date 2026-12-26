@@ -441,6 +441,17 @@ class Rust(unittest.TestCase):
             with self.subTest(literal=literal):
                 self.assertEqual(graph(files).caps["tests/[v2]/live.rs"], 800)
 
+    def test_attribute_examples_in_doc_strings_are_not_module_attributes(self):
+        for doc in ('"Avoid #[cfg(test)]"', 'r"Example #[cfg(test)]"',
+                    'r##"Example #[path = r#"../tests/decoy.rs"#]"##'):
+            files = {"Cargo.toml": '[package]\nname="x"',
+                     "src/lib.rs": f'#[doc = {doc}]\n#[path = "../tests/live.rs"]\nmod live;',
+                     "tests/live.rs": "// code\n" * 801, "tests/decoy.rs": ""}
+            with self.subTest(doc=doc):
+                caps = graph(files).caps
+                self.assertEqual(caps["tests/live.rs"], 800)
+                self.assertEqual(caps["tests/decoy.rs"], 1000)
+
     def test_cfg_is_item_scoped(self):
         files = {"Cargo.toml": '[package]\nname="x"',
                  "src/lib.rs": '#[cfg(test)]\n#[path="a.rs"]\nmod tests;\npub mod regression;',

@@ -39,18 +39,23 @@ def candidates_for(g, target, glob=False):
     return candidates
 
 
-def resolve(g, target, data=(), glob=False, *, optional=False, doc_bases=()):
+def inherit_bases(g, registry, script, bases):
+    if bases:
+        known = registry.setdefault(script, set())
+        if not known.issuperset(bases):
+            known.update(bases)
+            g.pending.add(script)
+
+
+def resolve(g, target, data=(), glob=False, *, optional=False, bases=()):
     candidates = candidates_for(g, target, glob)
     # A different page may import the same file without the remap.
     if not optional or any(p in g.blobs for p in candidates):
         g.resolve(candidates, data)
-        if doc_bases:
-            for script in g.blobs.keys() & set(candidates):
-                if script.endswith(JS):
-                    known = g.document_bases.setdefault(script, set())
-                    if not known.issuperset(doc_bases):
-                        known.update(doc_bases)
-                        g.pending.add(script)
+        for script in g.blobs.keys() & set(candidates):
+            if script.endswith(JS):
+                for registry, inherited in bases:
+                    inherit_bases(g, registry, script, inherited)
 
 
 def url_path(g, folder, spec):
@@ -79,6 +84,7 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
     if spec.startswith(("https:", "http:", "//", "data:", "blob:")):
         return
     doc_bases = {folder} if folder is not None else g.document_bases.get(name, ())
+    bases = ((g.document_bases, doc_bases), (g.worker_bases, g.worker_bases.get(name)))
     folder = dirname(name) if folder is None else folder
     mapped_import = False
     if not direct:
@@ -96,13 +102,12 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
                     mapped_import = True
                     if not target.startswith(("http:", "https:", "//", "data:", "blob:")):
                         mapped = url_path(g, base, target + request[len(match):])
-                        resolve(g, file_path(mapped).lstrip("/"), data, doc_bases=doc_bases)
+                        resolve(g, file_path(mapped).lstrip("/"), data, bases=bases)
     spec = file_path(spec)
     if spec.startswith("/"):
-        resolve(g, url_path(g, folder, spec).lstrip("/"), data, optional=mapped_import,
-                doc_bases=doc_bases)
+        resolve(g, url_path(g, folder, spec).lstrip("/"), data, optional=mapped_import, bases=bases)
     elif direct or spec.startswith("."):
-        resolve(g, path(folder, spec), data, optional=mapped_import, doc_bases=doc_bases)
+        resolve(g, path(folder, spec), data, optional=mapped_import, bases=bases)
     else:
         for base in ancestors(folder):
             aliases = sorted(g.aliases.get(base, []),
@@ -118,7 +123,7 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
                 for target in targets:
                     mapped = target.replace("*", sub) if star else target + sub
                     if not mapped.startswith(("http:", "https:", "//")):
-                        resolve(g, path(base, mapped), data, doc_bases=doc_bases)
+                        resolve(g, path(base, mapped), data, bases=bases)
                 return
             if spec.startswith("#") and path(base, "package.json") in g.blobs:
                 break
@@ -277,7 +282,7 @@ def worker_script(g, name, origin, spec, *, imported=False, module_url=False):
         g.deferred_worker_imports.add(name)
         return
     folders = workers if imported else workers | {origin} | g.document_bases.get(name, set())
-    key = (name, origin, spec, imported)
+    key = (name, origin, spec, imported, module_url)
     g.unresolved_workers.add(key)
     for folder in sorted(folders):
         hits = g.blobs.keys() & set(local_candidates(g, folder, spec))
@@ -287,10 +292,7 @@ def worker_script(g, name, origin, spec, *, imported=False, module_url=False):
             g.unresolved_workers.discard(key)
             g.promote(script)
             base = folder if imported else dirname(script)
-            known = g.worker_bases.setdefault(script, set())
-            if base not in known:
-                known.add(base)
-                g.pending.add(script)
+            inherit_bases(g, g.worker_bases, script, {base})
 
 
 def javascript(g, name, source, cwd=None):

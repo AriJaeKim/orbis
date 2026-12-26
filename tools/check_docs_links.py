@@ -19,7 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 TOP_LEVEL = ("README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+QUOTE_PREFIX = re.compile(r"^(?:[ \t]*>[ \t]?)*")
+LIST_ITEM = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)")
+BLOCK_RULE = re.compile(r"^[ \t]*(?:=+|-+|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})[ \t]*$")
+# Consume escaped backslashes and backticks before considering an opening run.
+INLINE_CODE = re.compile(r"\\[\\`]|(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
 ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
 INLINE_LINK = re.compile(r"!?\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*")
 LINK_END = re.compile(r"""(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)""")
@@ -90,24 +94,39 @@ def strip_code(lines):
         yield no, line
 
 
+def code_spans(text, *, keep_text=False):
+    def replace(match):
+        if not match[1]:
+            return match[0]
+        return match[2] if keep_text else "\n" * match[0].count("\n")
+
+    return INLINE_CODE.sub(replace, text)
+
+
 def markdown_lines(text):
     """Keep original headings and line numbers while masking code spans within a paragraph."""
     block = []
+    quote_depth = 0
 
     def scrub():
         paragraph = "\n".join(line for _, line in block)
-        clean = INLINE_CODE.sub(lambda m: "\n" * m[0].count("\n"), paragraph)
+        clean = code_spans(paragraph)
         for (no, line), visible in zip(block, clean.split("\n")):
             yield no, line, visible
 
     for no, line in strip_code(text.splitlines()):
-        heading = HEADING.match(line)
-        if block and (no != block[-1][0] + 1 or not line.strip() or heading):
+        prefix = QUOTE_PREFIX.match(line)[0]
+        depth = prefix.count(">")
+        content = line[len(prefix):]
+        standalone = HEADING.match(content) or BLOCK_RULE.match(content)
+        if block and (no != block[-1][0] + 1 or not content.strip() or standalone
+                      or depth != quote_depth or LIST_ITEM.match(content)):
             yield from scrub()
             block.clear()
-        if heading:
-            yield no, line, INLINE_CODE.sub("", line)
-        elif line.strip():
+        quote_depth = depth
+        if standalone:
+            yield no, line, code_spans(line)
+        elif content.strip():
             block.append((no, line))
     if block:
         yield from scrub()
@@ -150,7 +169,7 @@ def slugify(text):
         parts.extend((text[pos:match.start()], match[1]))
         pos = end
     text = "".join(parts) + text[pos:]
-    text = INLINE_CODE.sub(r"\2", text)
+    text = code_spans(text, keep_text=True)
     text = re.sub(r"<[^>]+>", "", text)
     text = text.replace("*", "").replace("~", "")
     text = text.strip().lower()

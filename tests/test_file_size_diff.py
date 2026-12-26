@@ -238,6 +238,17 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "live.js: 501 exceeds 500"):
             verify(old, new, NOW)
 
+    def test_module_worker_imports_keep_nested_worker_base_despite_sibling(self):
+        old = self.tree({"tests/child.js": "x\n" * 501})
+        for load in ('import "../shared/loader.js"', 'import("../shared/loader.js")'):
+            with self.subTest(load=load):
+                new = self.tree({"app.js": 'new Worker("tests/parent.js", {type: "module"})',
+                                 "tests/parent.js": load,
+                                 "shared/loader.js": 'new Worker("child.js")',
+                                 "shared/child.js": ""})
+                with self.assertRaisesRegex(ValueError, "child.js: 501 exceeds 500"):
+                    verify(old, new, NOW)
+
     def run_gate(self, candidate, *mode):
         command = [
             sys.executable, "-I", "-B", "-X", "utf8", "-c",
