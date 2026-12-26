@@ -877,29 +877,6 @@ test("custom core: binary paths and unix sockets are checked by the daemon, neve
   }
 });
 
-test("custom core: the probe path is one the page's own CSP allows", () => {
-  const csp = rust("web_host_routes/web_ui.rs");
-  assert.match(csp, /http:\/\/127\.0\.0\.1:\*\/v1\/health;/);
-  assert.match(html, /\+ V1_ROUTES\.getHealth, \{ cache: "no-store"/);
-});
-
-test("custom core: a verified core reads as reachable, never as the core in use", () => {
-  const src = between("  function renderCoreConnect(", "  function setEncryptionMode(");
-  const els = {};
-  const el = () => ({ classList: { toggle() {} }, setAttribute() {}, style: {}, className: "", textContent: "" });
-  for (const id of ["coreModeStatusTag", "uthCoreBadge", "coreCustomStatus"]) els[id] = el();
-  const state = { coreConfig: { mode: "custom", endpoint: "http://127.0.0.1:7842", verified: true } };
-  const render = vm.runInNewContext(src + "\nrenderCoreConnect", { state, document: {}, $: (id) => els[id] || null });
-  render();
-  assert.equal(els.coreModeStatusTag.textContent, "Custom · Verified, not active");
-  assert.doesNotMatch(els.coreModeStatusTag.className, /\bok\b/);
-  assert.match(els.coreCustomStatus.textContent, /^Verified, not active · .*This page still uses its own daemon\.$/);
-  assert.doesNotMatch(html, /Custom · Connected|Verify (&amp;|&) Connect/);
-  state.coreConfig.mode = "bundled";
-  render();
-  assert.match(els.coreModeStatusTag.className, /\bok\b/);
-});
-
 test("custom core: invalid endpoints fail closed and a saved 'verified' flag is never restored", () => {
   assert.match(html, /state\.coreConfig\.verified = false; \/\* a handshake is per session/);
   assert.doesNotMatch(html, /Verified & connected \(demo\)|Connected \(Demo\)|Handshake verified/);

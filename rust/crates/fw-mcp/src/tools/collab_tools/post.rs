@@ -17,6 +17,7 @@ use crate::collab::{
 use crate::sources::{AppendFileError, append_regular_file, is_safe_path, is_windows_device_path};
 use crate::strict_json::redact_secrets;
 use crate::tools::{BadArguments, ToolOutput};
+use fw_core::daemon_fs::FileLock;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
@@ -26,7 +27,7 @@ use std::hash::BuildHasher as _;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const LOCK_TIMEOUT_SECS: u64 = 15;
 const LOCK_STALE_SECS: u64 = 30;
@@ -85,12 +86,18 @@ fn now_stamp() -> String {
     )
 }
 
-/// Exclusive `<channel>.lock` guard matching `collab.py`'s `file_lock`. Another writer may
-/// retire the lock after [`LOCK_STALE_SECS`], so ownership is the file's exact content and not
-/// its existence.
+/// Two locks held for one append. `<channel>.lock.os` is an operating system lock on a file that
+/// is never removed, so only one `fw-mcp` writer at a time can retire a stale `.lock` or append,
+/// and it is released when its process ends. `<channel>.lock` keeps `collab.py` out, which knows
+/// only that file and may retire it after [`LOCK_STALE_SECS`]. So ownership of the `.lock` is its
+/// exact content and not its existence.
 struct ChannelLock {
     path: PathBuf,
     marker: String,
+    /// The `.lock` this writer created, even if the path now holds another writer's lock.
+    file: Option<fs::File>,
+    /// Released after `drop` has removed the `.lock`.
+    _writer: FileLock,
 }
 
 /// Enough for any marker. A longer file is compared by its start only.
@@ -109,30 +116,51 @@ fn lock_token() -> String {
     format!("{random:016x}")
 }
 
-/// Remove the lock only if it still holds `marker`, so a newer writer's lock stays. Checking and
-/// removing are two steps; only a lock replaced between them could still be removed by mistake.
-fn retire_lock(path: &Path, marker: &[u8]) {
-    if lock_marker(path).as_deref() == Some(marker) {
-        let _ = fs::remove_file(path);
+/// Remove the lock only if it still holds `marker`, so a newer writer's lock stays. The caller
+/// holds the writer lock, so only `collab.py` could replace the file between the two steps.
+fn retire_lock(path: &Path, marker: &[u8]) -> bool {
+    lock_marker(path).as_deref() == Some(marker) && fs::remove_file(path).is_ok()
+}
+
+/// The channel's own path plus `suffix`, if it is safe to open.
+fn lock_path(channel: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let name = channel
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid channel file name".to_owned())?;
+    let path = channel.with_file_name(format!("{name}{suffix}"));
+    if (cfg!(windows) && is_windows_device_path(&path)) || !is_safe_path(&path, None) {
+        return Err("refusing unsafe channel lock path".to_owned());
     }
+    Ok(path)
 }
 
 impl ChannelLock {
-    fn owned(&self) -> bool {
-        lock_marker(&self.path).as_deref() == Some(self.marker.as_bytes())
+    /// Call just before the append. Restarts the stale time, so `collab.py` does not retire the
+    /// lock during the append, then confirms that this writer still owns it.
+    fn renew(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| f.set_modified(SystemTime::now()).is_ok())
+            && lock_marker(&self.path).as_deref() == Some(self.marker.as_bytes())
     }
 
-    fn acquire(channel: &Path) -> Result<Self, String> {
-        let name = channel
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| "invalid channel file name".to_owned())?;
-        let lock_path = channel.with_file_name(format!("{name}.lock"));
-        if (cfg!(windows) && is_windows_device_path(&lock_path)) || !is_safe_path(&lock_path, None)
-        {
-            return Err("refusing unsafe channel lock path".to_owned());
-        }
-        let deadline = Instant::now() + Duration::from_secs(LOCK_TIMEOUT_SECS);
+    fn acquire(channel: &Path, timeout: Duration) -> Result<Self, String> {
+        let writer_path = lock_path(channel, ".lock.os")?;
+        let lock_path = lock_path(channel, ".lock")?;
+        let deadline = Instant::now() + timeout;
+        let writer = loop {
+            match fw_core::daemon_fs::lock(&writer_path) {
+                Ok(Some(writer)) => break writer,
+                Ok(None) => {}
+                Err(err) => return Err(format!("could not open channel writer lock: {err}")),
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "waited {}s for another writer to finish its post; try again",
+                    timeout.as_secs()
+                ));
+            }
+            thread::sleep(Duration::from_millis(LOCK_POLL_MS));
+        };
         loop {
             match OpenOptions::new()
                 .write(true)
@@ -150,6 +178,8 @@ impl ChannelLock {
                     return Ok(Self {
                         path: lock_path,
                         marker,
+                        file: Some(f),
+                        _writer: writer,
                     });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -163,10 +193,9 @@ impl ChannelLock {
                             if modified
                                 .elapsed()
                                 .is_ok_and(|age| age > Duration::from_secs(LOCK_STALE_SECS))
+                                && marker.is_some_and(|marker| retire_lock(&lock_path, &marker))
                             {
-                                if let Some(marker) = marker {
-                                    retire_lock(&lock_path, &marker);
-                                }
+                                continue;
                             }
                         }
                     } else {
@@ -182,7 +211,8 @@ impl ChannelLock {
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "waited {LOCK_TIMEOUT_SECS}s for channel lock; if no writer is running, remove the .lock file"
+                    "waited {}s for channel lock; if no writer is running, remove the .lock file",
+                    timeout.as_secs()
                 ));
             }
             thread::sleep(Duration::from_millis(LOCK_POLL_MS));
@@ -192,6 +222,8 @@ impl ChannelLock {
 
 impl Drop for ChannelLock {
     fn drop(&mut self) {
+        // Windows may keep the name in use until every handle is closed.
+        self.file = None;
         retire_lock(&self.path, self.marker.as_bytes());
     }
 }
@@ -410,7 +442,7 @@ pub(super) fn collab_post(
         ));
     }
 
-    let lock = match ChannelLock::acquire(channel) {
+    let lock = match ChannelLock::acquire(channel, Duration::from_secs(LOCK_TIMEOUT_SECS)) {
         Ok(guard) => guard,
         Err(msg) => return Ok(post_error(CODE_LOCK, msg, warnings)),
     };
@@ -465,7 +497,7 @@ pub(super) fn collab_post(
         ));
     }
 
-    if !lock.owned() {
+    if !lock.renew() {
         return Ok(post_error(
             CODE_LOCK,
             "another writer took over the channel lock; nothing was posted. Re-read the end of the channel, then post again",
@@ -525,30 +557,76 @@ pub(super) fn collab_post(
 mod tests {
     use super::*;
 
+    const SHORT: Duration = Duration::from_millis(100);
+    const LONG: Duration = Duration::from_secs(30);
+
+    fn scratch() -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fw-mcp-lock-{}", lock_token()));
+        fs::create_dir(&dir).unwrap();
+        (dir.join("collab.md"), dir.join("collab.md.lock"), dir)
+    }
+
     fn age(path: &Path) {
-        let old = std::time::SystemTime::now() - Duration::from_secs(LOCK_STALE_SECS + 5);
+        let old = SystemTime::now() - Duration::from_secs(LOCK_STALE_SECS + 5);
         fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
     }
 
     #[test]
-    fn a_delayed_owner_never_removes_the_next_writers_lock() {
-        let dir = std::env::temp_dir().join(format!("fw-mcp-lock-{}", lock_token()));
-        fs::create_dir(&dir).unwrap();
-        let channel = dir.join("collab.md");
-        let path = dir.join("collab.md.lock");
-        let first = ChannelLock::acquire(&channel).unwrap();
-        assert!(first.owned());
+    fn a_slow_writer_keeps_the_channel_even_when_its_lock_looks_stale() {
+        let (channel, path, dir) = scratch();
+        let first = ChannelLock::acquire(&channel, LONG).unwrap();
         age(&path);
-        let second = ChannelLock::acquire(&channel).unwrap();
-        assert!(!first.owned(), "the retired owner must not append");
-        assert!(second.owned());
+        assert!(ChannelLock::acquire(&channel, SHORT).is_err());
+        assert!(first.renew(), "the first writer may still append");
+        let age = fs::metadata(&path).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+        assert!(age < Duration::from_secs(LOCK_STALE_SECS), "collab.py sees a fresh lock");
         drop(first);
-        assert!(second.owned(), "a late unlock keeps the new lock");
-        // A writer that read the old marker as stale cannot retire the new lock either.
-        retire_lock(&path, b"1 old marker\n");
-        assert!(second.owned());
-        drop(second);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "nothing is left behind");
-        fs::remove_dir(&dir).unwrap();
+        assert!(!path.exists());
+        assert!(ChannelLock::acquire(&channel, LONG).unwrap().renew());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_taken_over_by_collab_py_is_respected() {
+        let (channel, path, dir) = scratch();
+        let other = "42 2026-01-01 00:00 +0000\n";
+        let first = ChannelLock::acquire(&channel, LONG).unwrap();
+        fs::write(&path, other).unwrap();
+        assert!(!first.renew(), "the retired owner must not append");
+        drop(first);
+        assert_eq!(fs::read_to_string(&path).unwrap(), other, "a late unlock keeps the new lock");
+        assert!(ChannelLock::acquire(&channel, SHORT).is_err(), "the new owner is alive");
+        assert!(!retire_lock(&path, b"1 old marker\n"));
+        // Left behind by a writer that ended without cleaning up.
+        age(&path);
+        let next = ChannelLock::acquire(&channel, LONG).unwrap();
+        assert!(next.renew());
+        drop(next);
+        assert!(!path.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_never_overlap() {
+        const WRITERS: usize = 4;
+        const POSTS: usize = 5;
+        let (channel, path, dir) = scratch();
+        fs::write(&channel, "0").unwrap();
+        thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    for _ in 0..POSTS {
+                        let lock = ChannelLock::acquire(&channel, LONG).unwrap();
+                        age(&path);
+                        let seen: usize = fs::read_to_string(&channel).unwrap().parse().unwrap();
+                        thread::sleep(Duration::from_millis(5));
+                        assert!(lock.renew());
+                        fs::write(&channel, (seen + 1).to_string()).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_to_string(&channel).unwrap(), (WRITERS * POSTS).to_string());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

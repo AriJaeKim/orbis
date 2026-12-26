@@ -73,6 +73,9 @@ impl SubscriberSlot {
 }
 
 pub(super) struct CoordinatedSink {
+    /// This launch belongs to a claim in this daemon's own backlog. A run id proves nothing:
+    /// a linked computer runs work under the id its sender chose.
+    owns_refill: bool,
     managed_policy_path: PathBuf,
     store: Arc<Mutex<ThreadStore>>,
     retries: Arc<Mutex<delivery::Retries>>,
@@ -143,7 +146,7 @@ impl CompletionSink for CoordinatedSink {
     }
 
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
-        if id.starts_with("refill-BL-") {
+        if self.owns_refill {
             let dir = self
                 .store
                 .lock()
@@ -156,7 +159,7 @@ impl CompletionSink for CoordinatedSink {
     }
 
     fn worker_started(&self, id: &str, pid: u32) -> std::io::Result<()> {
-        if id.starts_with("refill-BL-") {
+        if self.owns_refill {
             let dir = self
                 .store
                 .lock()

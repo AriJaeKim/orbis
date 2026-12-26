@@ -64,6 +64,7 @@ pub(super) fn place(
         balancer,
         store,
         capability == FleetCapability::Schedules,
+        &mut || Ok(()),
         |input, route| peer_dispatch::local(input, svc, snap, store, policy, fallback, route),
     );
     if !(200..300).contains(&response.status) {
@@ -135,14 +136,18 @@ pub(crate) fn start_refill(
         .with_hardware_prober(std::sync::Arc::new(crate::live_routes::LocalHardwareProber));
     live.pr_snapshot = prs;
     let job = refill_job(body, svc, snap, policy, balancer, telemetry, target, &live)?;
-    if !balancer.can_dispatch() || svc.check_estop().is_err() {
-        return Err(error(503, "peer_unavailable"));
-    }
-    // Permanent, so it follows every check that can still refuse this launch.
-    reserve().map_err(|_| error(503, "lease_fenced"))?;
-    crate::backlog::begin_refill_launch(policy.state_dir(), &job.id)
-        .map_err(|_| error(503, "claim_lost"))?;
-    let response = job.dispatch(balancer, &store, false, |_, _| {
+    let id = job.id.clone();
+    // Runs when the peer is connected and nothing was sent. Before it, every failure can be
+    // retried. After it the peer may have the work, so only the peer's answer counts.
+    let mut commit = || {
+        if !balancer.can_dispatch() {
+            return Err(error(503, "peer_unavailable"));
+        }
+        crate::backlog::begin_refill_launch(policy.state_dir(), &id)
+            .map_err(|_| error(503, "claim_lost"))?;
+        reserve().map_err(|_| error(503, "lease_fenced"))
+    };
+    let response = job.dispatch(balancer, &store, false, &mut commit, |_, _| {
         Err(error(503, "peer_unavailable"))
     });
     if (200..300).contains(&response.status) {

@@ -5,9 +5,9 @@ use super::super::outage_sink::{MayRun, OutageSink, Replay};
 use super::super::structured::{Corrector, StructuredSink};
 use super::super::{
     AgentRunner, CommandPlan, CompletionEvent, CompletionSink, DelegateWorktrees,
-    ProvisionedWorktree, RunRequest, RunnerPermit, ServiceError,
+    ProvisionedWorktree, RunRequest, RunnerError, RunnerPermit, ServiceError,
 };
-use super::dispatch::authorized_mode;
+use super::dispatch::{LaunchReservation, authorized_mode};
 use super::{CoordinatedSink, SessionService};
 use crate::dispatch_eval::EffortLevel;
 use crate::provider_outage::route_key;
@@ -30,7 +30,6 @@ pub(super) struct Prepared {
     pub(super) schema: Option<OutputSchema>,
     pub(super) permit: RunnerPermit,
     pub(super) provisioned: Option<ProvisionedWorktree>,
-    pub(super) refilled: bool,
 }
 
 /// Everything a launch needs once the caller has returned.
@@ -47,14 +46,26 @@ struct Launch {
 }
 
 impl Launch {
-    fn start(self, now: DateTime<Utc>) -> Result<Launched, ServiceError> {
+    /// `reserve` is permanent, so the runner calls it after its last own check.
+    fn start(self, now: DateTime<Utc>, reserve: Option<LaunchReservation<'_>>) -> Result<Launched, ServiceError> {
         let Self { sink, run_sink, runner, worktrees, created, request, plan, permit, provisioned } = self;
-        let handle = match runner.start_reserved(&request, &plan, run_sink, permit) {
+        let mut refused = None;
+        let started = match reserve {
+            None => runner.start_reserved(&request, &plan, run_sink, permit),
+            Some(reserve) => runner.start_committed(&request, &plan, run_sink, permit, &mut || {
+                reserve().map_err(|e| {
+                    let shown = RunnerError::ExecutionFailed(e.to_string());
+                    refused = Some(e);
+                    shown
+                })
+            }),
+        };
+        let handle = match started {
             Ok(handle) => handle,
             Err(err) => {
                 release_worktree(worktrees.as_ref(), provisioned.as_ref());
                 sink.launch_failed(&created, &err.to_string(), now);
-                return Err(ServiceError::Runner(err));
+                return Err(refused.unwrap_or(ServiceError::Runner(err)));
             }
         };
         let final_run = {
@@ -81,7 +92,7 @@ impl Launch {
         let id = self.created.id.clone();
         // A cancel that is already recorded stops the launch itself.
         let Ok(flag) = watch.begin(&id) else {
-            return self.start(now);
+            return self.start(now, None);
         };
         let answer = (self.created.clone(), self.plan.clone(), self.provisioned.clone());
         let (sink, worktrees) = (self.sink.clone(), self.worktrees.clone());
@@ -94,7 +105,7 @@ impl Launch {
             let stopping = watch.stopping();
             if ours && !stopping {
                 // A failure is stored and delivered to the parent by `start`.
-                let _ = self.start(Utc::now());
+                let _ = self.start(Utc::now(), None);
                 return;
             }
             release_worktree(self.worktrees.as_ref(), self.provisioned.as_ref());
@@ -131,9 +142,13 @@ impl SessionService {
         Ok(())
     }
 
-    pub(super) fn launch_prepared(&self, prepared: Prepared, now: DateTime<Utc>) -> Result<Launched, ServiceError> {
-        let Prepared { runner, created, request, plan, effort, schema, permit, provisioned, refilled } = prepared;
-        let sink = self.coordinated_sink();
+    /// Only a launch from this daemon's own backlog brings a reservation.
+    pub(super) fn launch_prepared(
+        &self, prepared: Prepared, reserve: Option<LaunchReservation<'_>>, now: DateTime<Utc>,
+    ) -> Result<Launched, ServiceError> {
+        let Prepared { runner, created, request, plan, effort, schema, permit, provisioned } = prepared;
+        let refilled = reserve.is_some();
+        let sink = self.launch_sink(refilled);
         let may_run: MayRun = {
             let sink = sink.clone();
             Arc::new(move |request: &RunRequest| sink.may_run(request))
@@ -151,7 +166,7 @@ impl SessionService {
         };
         let watch = CancelWatch::new(self.store.clone(), self.loopback_cancels.clone(), self.admission.clone());
         // The backlog tracks one worker process for each refill and has its own retries.
-        if let Some(outages) = self.outages.clone().filter(|_| !refilled && !created.id.starts_with("refill-BL-")) {
+        if let Some(outages) = self.outages.clone().filter(|_| !refilled) {
             let replay = Replay { runner: runner.clone(), request: request.clone(), plan: plan.clone(), may_run };
             run_sink = Arc::new(OutageSink::new(run_sink, watch.clone(), outages, replay));
         }
@@ -166,7 +181,7 @@ impl SessionService {
         };
         // A refill holds a lease that a wait could outlive. It still delays what follows it.
         if wait.is_zero() || refilled {
-            launch.start(now)
+            launch.start(now, reserve)
         } else {
             let pending = (launch.request.permission_mode != crate::runner::PermissionMode::ReadOnly)
                 .then(|| self.pending_writes.clone());

@@ -45,6 +45,9 @@ pub struct LaunchGuard {
     pub(crate) live: Option<crate::storage::FileLock>,
 }
 
+/// The last step before a worker process starts. See [`AgentRunner::start_committed`].
+pub type LaunchCommit<'a> = &'a mut dyn FnMut() -> Result<(), RunnerError>;
+
 /// Receiver for delegate output and completion events.
 pub trait CompletionSink: Send + Sync {
     fn emit(&self, event: CompletionEvent);
@@ -343,6 +346,23 @@ pub trait AgentRunner: Send + Sync {
     ) -> Result<RunHandle, RunnerError> {
         drop(permit);
         self.start(request, plan, sink)
+    }
+
+    /// Like [`AgentRunner::start_reserved`], for a launch with a step that cannot be undone.
+    ///
+    /// `commit` runs at most once, after every check that can refuse the run and before the
+    /// worker process starts. Its error stops the launch. A runner with checks of its own must
+    /// override this, because the default calls `commit` first.
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        commit()?;
+        self.start_reserved(request, plan, sink, permit)
     }
 
     /// Wall-clock limit of one run. `None` means unlimited.

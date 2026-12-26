@@ -43,11 +43,14 @@ pub(super) fn local(
 }
 
 impl Job {
+    /// `commit` is the caller's last step before a request is written to a connected peer.
+    /// Its error is final and proves that nothing was sent.
     pub(super) fn dispatch(
         self,
         balancer: &WorkloadBalancer,
         store: &ToggleStore,
         schedule: bool,
+        commit: &mut dyn FnMut() -> Result<(), Response>,
         local: impl FnOnce(
             CreateDelegateBody,
             &mut Option<DelegateRouting>,
@@ -68,7 +71,7 @@ impl Job {
             }
             return crate::workload_balancer::routed_response(response, self.input.routing);
         }
-        self.run(balancer, local, |endpoint, input, reserve| {
+        self.run(balancer, commit, local, |endpoint, input, reserve| {
             if schedule
                 && !crate::toggles::FleetSharingConfig::from_store(Some(store)).effective(
                     &[&endpoint.name],
@@ -92,6 +95,7 @@ impl Job {
     fn run(
         self,
         balancer: &WorkloadBalancer,
+        commit: &mut dyn FnMut() -> Result<(), Response>,
         local: impl FnOnce(
             CreateDelegateBody,
             &mut Option<DelegateRouting>,
@@ -128,6 +132,13 @@ impl Job {
                     .bind_peer(node, endpoint.config.port, routing.clone())
                     .map_err(|_| journal_error())?;
                 balancer.check_remote_claim(&id, Some(node), Utc::now())?;
+                if let Err(refused) = commit() {
+                    claim
+                        .unbind_rejected(node, endpoint.config.port)
+                        .map_err(|_| journal_error())?;
+                    balancer.release_rejected(&id, node)?;
+                    return Err(refused);
+                }
                 ticket = pending.start();
                 balancer.record_dispatch(node);
                 Ok(())
@@ -226,6 +237,7 @@ mod tests {
             let mut lookups = Vec::new();
             let response = job.run(
                 &balancer,
+                &mut || Ok(()),
                 |_, _| {
                     assert_eq!(scenario, "local");
                     Ok(json_response(201, &json!({"target_node":"local"})))
@@ -281,6 +293,57 @@ mod tests {
                     assert_eq!(lookups, attempts);
                     assert_eq!(row.peer.unwrap().0, "a.tailnet.example");
                 }
+            }
+        }
+    }
+    #[test]
+    fn a_permanent_commit_runs_only_when_a_connected_peer_is_about_to_get_the_work() {
+        for (case, commits, status) in [("unreachable", 0, 503), ("refused", 1, 503), ("ambiguous", 1, 502)] {
+            let root = crate::storage::tests::temp_root(case);
+            let balancer = WorkloadBalancer::new(root.clone());
+            let begin = || {
+                Ticket::begin_submitted(&root, "delegate/parent", "request", &"body", "child", None).unwrap()
+            };
+            let Admission::New(ticket) = begin() else { panic!() };
+            let job = Job {
+                endpoint: PeerEndpoint {
+                    name: "a.tailnet.example".into(),
+                    session: None,
+                    ip: "127.0.0.1".into(),
+                    config: crate::workload_balancer::PeerConfig { port: 8444 },
+                },
+                id: "child".into(),
+                input: serde_json::from_value(json!({
+                    "parent_thread_id":"parent", "provider":"codex", "id":"child", "prompt":"Review this"
+                }))
+                .unwrap(),
+                pending: PendingPeer::new(Some(ticket), None),
+            };
+            let mut committed = 0;
+            let response = job.run(
+                &balancer,
+                &mut || {
+                    committed += 1;
+                    if case == "refused" { Err(error(503, "lease_fenced")) } else { Ok(()) }
+                },
+                |_, _| unreachable!("a refill never falls back to this computer here"),
+                |_, _, bind| {
+                    if case == "unreachable" {
+                        return Attempt::BeforeWrite(error(503, "peer_dispatch_unavailable"));
+                    }
+                    match bind() {
+                        Ok(()) => Attempt::Final(error(502, "peer_dispatch_outcome_unknown")),
+                        Err(refused) => Attempt::Final(refused),
+                    }
+                },
+            );
+            assert_eq!((committed, response.status), (commits, status), "{case}");
+            match (case, begin()) {
+                ("ambiguous", Admission::Replay(row)) => assert_eq!(row.peer.unwrap().0, "a.tailnet.example"),
+                ("ambiguous", _) => panic!("work that may have started must not start again"),
+                // Nothing was sent, so the same work can be offered again.
+                (_, Admission::New(_)) => {}
+                _ => panic!("{case} kept the work bound to the peer"),
             }
         }
     }

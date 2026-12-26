@@ -1,0 +1,38 @@
+"use strict";
+// What Settings says about a custom core: checked and reachable, never the core in use.
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const fs = require("node:fs");
+
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
+function between(start, end, from = 0) {
+  const a = html.indexOf(start, from);
+  assert.notEqual(a, -1, "missing start marker: " + start);
+  const b = html.indexOf(end, a + start.length);
+  assert.notEqual(b, -1, "missing end marker: " + end);
+  return html.slice(a, b);
+}
+
+test("custom core: the probe path is one the page's own CSP allows", () => {
+  const csp = fs.readFileSync("rust/crates/fw-daemon/src/web_host_routes/web_ui.rs", "utf8");
+  assert.match(csp, /http:\/\/127\.0\.0\.1:\*\/v1\/health;/);
+  assert.match(html, /\+ V1_ROUTES\.getHealth, \{ cache: "no-store"/);
+});
+
+test("custom core: a verified core reads as reachable, never as the core in use", () => {
+  const src = between("  function renderCoreConnect(", "  function setEncryptionMode(");
+  const els = {};
+  const el = () => ({ classList: { toggle() {} }, setAttribute() {}, style: {}, className: "", textContent: "" });
+  for (const id of ["coreModeStatusTag", "uthCoreBadge", "coreCustomStatus"]) els[id] = el();
+  const state = { coreConfig: { mode: "custom", endpoint: "http://127.0.0.1:7842", verified: true } };
+  const render = vm.runInNewContext(src + "\nrenderCoreConnect", { state, document: {}, $: (id) => els[id] || null });
+  render();
+  assert.equal(els.coreModeStatusTag.textContent, "Custom · Verified, not active");
+  assert.doesNotMatch(els.coreModeStatusTag.className, /\bok\b/);
+  assert.match(els.coreCustomStatus.textContent, /^Verified, not active · .*This page still uses its own daemon\.$/);
+  assert.doesNotMatch(html, /Custom · Connected|Verify (&amp;|&) Connect/);
+  state.coreConfig.mode = "bundled";
+  render();
+  assert.match(els.coreModeStatusTag.className, /\bok\b/);
+});

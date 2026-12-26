@@ -20,7 +20,7 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Hook modes | 14 |
 | Curated loops | 16 |
 | Mobile shells and screens | 7 |
-| Daemon stores (registered) | 109 |
+| Daemon stores (registered) | 110 |
 
 Workspace · `fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`
 

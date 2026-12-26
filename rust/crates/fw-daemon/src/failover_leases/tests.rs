@@ -12,16 +12,25 @@ fn opt_in(b: &WorkloadBalancer, enabled: bool) {
         .unwrap();
 }
 
-fn machine(id: &str) -> Arc<WorkloadBalancer> {
-    let b = Arc::new(WorkloadBalancer::new(storage::tests::temp_root("failover")));
+/// A computer that has never been linked to another one.
+pub(crate) fn alone() -> Arc<WorkloadBalancer> {
+    Arc::new(WorkloadBalancer::new(storage::tests::temp_root("failover")))
+}
+
+fn enroll(b: &WorkloadBalancer, id: &str) {
     b.simulated_link();
-    opt_in(&b, true);
+    opt_in(b, true);
     b.fence
         .change(|s| {
             s.local.node_id = id.repeat(32);
             Some(())
         })
         .unwrap();
+}
+
+fn machine(id: &str) -> Arc<WorkloadBalancer> {
+    let b = alone();
+    enroll(&b, id);
     b
 }
 
@@ -35,15 +44,27 @@ fn poll(b: &WorkloadBalancer) -> Option<()> {
 }
 
 pub(crate) fn pair() -> (Arc<WorkloadBalancer>, Arc<WorkloadBalancer>) {
-    let a = machine("a");
+    let a = alone();
+    let b = join(&a);
+    (a, b)
+}
+
+/// Turns failover on between `a`, which gets the lease, and a new computer.
+pub(crate) fn join(a: &Arc<WorkloadBalancer>) -> Arc<WorkloadBalancer> {
+    enroll(a, "a");
     let b = machine("b");
-    connect(&a, &b);
+    connect(a, &b);
     assert!(!a.can_dispatch());
     assert!(poll(&b).is_none());
-    poll(&a).unwrap();
+    poll(a).unwrap();
     assert!(a.can_dispatch());
     assert!(!b.can_dispatch());
-    (a, b)
+    b
+}
+
+/// The lease on this computer records a launch of `id`.
+pub(crate) fn has_claim(b: &WorkloadBalancer, scope: &str, id: &str) -> bool {
+    current(b).claims.contains_key(&Lease::key(scope, id))
 }
 
 fn current(b: &WorkloadBalancer) -> Lease {

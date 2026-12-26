@@ -110,6 +110,12 @@
       $("settingsOverviewBlocksList").addEventListener("click", handleOverviewBlockToggleClick);
     }
 
+    // Off while the daemon answers. A failed change can leave the row as it was, so turn it on again.
+    const disableDuring = (btn, change) => {
+      btn.disabled = true;
+      return change.finally(() => { btn.disabled = false; });
+    };
+
     // Provider toggle, reorder, and custom-provider delete (synced 2-way between Customize FW & Settings)
     const handleCustomizeProviderListClick = (e) => {
       const toggleBtn = e.target.closest("[data-cfw-prov-toggle]");
@@ -162,16 +168,15 @@
       if (syncBtn) {
         const prov = state.providers.find((x) => x.id === syncBtn.getAttribute("data-cfw-prov-sync") && x.custom);
         if (prov) {
-          syncBtn.disabled = true;
-          syncCustomProvider(prov).then((ok) => { if (ok) showToast("Saved " + prov.name + " to the daemon"); });
+          disableDuring(syncBtn, syncCustomProvider(prov))
+            .then((ok) => { if (ok) showToast("Saved " + prov.name + " to the daemon"); });
         }
         return;
       }
 
       const delBtn = e.target.closest("[data-cfw-prov-del]");
       if (delBtn) {
-        delBtn.disabled = true;
-        removeCustomProvider(delBtn.getAttribute("data-cfw-prov-del"));
+        disableDuring(delBtn, deleteCustomProvider(delBtn.getAttribute("data-cfw-prov-del")));
       }
     };
     if ($("customizeProvidersList")) {
@@ -179,80 +184,6 @@
     }
     if ($("settingsOverviewProvidersList")) {
       $("settingsOverviewProvidersList").addEventListener("click", handleCustomizeProviderListClick);
-    }
-
-    // Custom providers live in the daemon. The Overview row is this browser's copy.
-    function customProvidersPath() {
-      const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
-      return !isDemo && typeof fetch === "function" ? window.fwCustomProvidersPath || "" : "";
-    }
-    function saveAndRenderProviders() {
-      saveCustomization();
-      renderOverviewStatus();
-      renderQuotas();
-      renderCustomizeModal();
-    }
-    async function daemonRefusal(res) {
-      const body = await res.json?.().catch(() => null);
-      const code = body?.error?.code || (typeof body?.error === "string" ? body.error : "");
-      return "HTTP " + res.status + (code ? " " + code : "");
-    }
-    // Save one custom provider to the daemon. A failure marks the row unsynced so it offers Retry.
-    async function syncCustomProvider(entry) {
-      const path = customProvidersPath();
-      if (!path) return true;
-      let failure = "";
-      try {
-        const res = await fetch(path, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id: entry.id,
-            display_name: entry.name,
-            kind: entry.kind,
-            base_url: entry.hosts || "",
-            api_key_env: entry.apiKeyEnv || null,
-            default_model: entry.defaultModel || null
-          })
-        });
-        if (!res.ok) failure = await daemonRefusal(res);
-      } catch (_) {
-        failure = "daemon unreachable";
-      }
-      // A live refresh rebuilds the rows, so look the row up again.
-      const current = state.providers.find((p) => p && p.id === entry.id && p.custom);
-      if (current && (failure || current.unsynced)) {
-        current.unsynced = !!failure;
-        saveAndRenderProviders();
-      }
-      if (failure) showToast(entry.name + " is saved in this browser only (daemon sync " + failure + "). Use Retry in the provider list.");
-      else window.__fwReloadModelCatalog?.();
-      return !failure;
-    }
-    // Remove the daemon record first. 404 means it was only ever in this browser.
-    async function removeCustomProvider(id) {
-      const target = state.providers.find((p) => p && p.id === id && p.custom);
-      if (!target) return;
-      const path = customProvidersPath();
-      if (path) {
-        let failure = "";
-        try {
-          const res = await fetch(path + "/" + encodeURIComponent(id), { method: "DELETE", credentials: "same-origin" });
-          if (!res.ok && res.status !== 404) failure = await daemonRefusal(res);
-        } catch (_) {
-          failure = "daemon unreachable";
-        }
-        if (failure) {
-          renderCustomizeModal();
-          showToast("Could not remove " + target.name + " (" + failure + ")");
-          return;
-        }
-        window.__fwReloadModelCatalog?.();
-      }
-      state.providers = state.providers.filter((p) => !(p && p.id === id && p.custom));
-      saveAndRenderProviders();
-      showToast("Removed " + target.name);
     }
 
     // "+ Add Provider" form (synced 2-way between Customize FW & Settings)

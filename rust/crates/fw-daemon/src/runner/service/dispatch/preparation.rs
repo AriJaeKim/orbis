@@ -89,7 +89,6 @@ impl SessionService {
             }
         };
 
-        let refilled = refill.is_some();
         let (admission, approve_prompt, reserve, persisted) = match refill {
             Some((a, p, r, b)) => (Some(a), Some(p), Some(r), Some(b)),
             None => (None, None, None, None),
@@ -146,14 +145,7 @@ impl SessionService {
             let detail = e.to_string();
             abandon(ServiceError::InvalidInput(detail.clone()), &detail)
         })?;
-        if let Some(reserve) = reserve {
-            self.check_estop().and_then(|()| reserve()).map_err(|e| {
-                let detail = e.to_string();
-                abandon(e, &detail)
-            })?;
-        }
-
-        if !refilled {
+        if reserve.is_none() {
             self.track_checkpoints(&request, effort, created.checkpoint.as_ref(), &mut plan);
         }
 
@@ -167,8 +159,8 @@ impl SessionService {
                 schema,
                 permit,
                 provisioned,
-                refilled,
             },
+            reserve,
             now,
         )
     }

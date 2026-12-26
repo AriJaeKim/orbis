@@ -5,6 +5,7 @@
 //#part dashboard/04-normalize-pref-orbit.js
 //#part dashboard/05-default-providers-catalog.js
 //#part dashboard/06-render-providers-models-settings.js
+//#part dashboard/61-custom-provider-sync.js
 //#part dashboard/07-bind-delegate-launch.js
 //#part dashboard/08-render-pro-env-settings.js
 //#part dashboard/09-save-maximize-usage.js

@@ -18,8 +18,8 @@ use super::{
 use crate::runner::PermissionModeExt;
 use crate::{
     runner::{
-        AgentRunner, CancelOutcome, CommandPlan, CompletionEvent, CompletionSink, OutputStream,
-        PermissionMode, RunHandle, RunRequest, RunnerError, RunnerPermit,
+        AgentRunner, CancelOutcome, CommandPlan, CompletionEvent, CompletionSink, LaunchCommit,
+        OutputStream, PermissionMode, RunHandle, RunRequest, RunnerError, RunnerPermit,
     },
     threads::{DelegateState, validate_id},
 };
@@ -232,7 +232,18 @@ impl AgentRunner for SubprocessAgentRunner {
         sink: Arc<dyn CompletionSink>,
         permit: RunnerPermit,
     ) -> Result<RunHandle, RunnerError> {
-        self.spawn_reserved(request, plan, sink, permit)
+        self.spawn_reserved(request, plan, sink, permit, None)
+    }
+
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        self.spawn_reserved(request, plan, sink, permit, Some(commit))
     }
 
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError> {

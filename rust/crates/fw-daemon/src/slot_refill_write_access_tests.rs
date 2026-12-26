@@ -1,4 +1,8 @@
 use super::*;
+use crate::runner::{
+    CancelOutcome, CommandPlan, CompletionSink, LaunchCommit, PermissionMode, RunHandle, RunRequest, RunnerError,
+    RunnerPermit, StartDelegateRequest,
+};
 use crate::{managed::MODE_DENIED, workload_balancer::WorkloadBalancer, worktrees::RefillChecks};
 
 const WRITE: &str = "Improve documentation";
@@ -170,23 +174,24 @@ fn slot_refill_refusals_before_the_launch_never_use_up_the_reservation() {
     }
 }
 
+/// Takes the same durable steps as a real peer launch, without a peer.
+struct Starts(std::path::PathBuf);
+impl peer::PeerLaunch for Starts {
+    fn start(&self, _: &WorkloadBalancer, _: &SessionService, body: Value,
+        reserve: crate::runner::LaunchReservation<'_>) -> Result<(), crate::runner::ServiceError> {
+        crate::backlog::begin_refill_launch(&self.0, body["id"].as_str().unwrap()).unwrap();
+        reserve()
+    }
+}
+
 #[test]
 fn slot_refill_peer_outcomes_match_local_ones() {
     use crate::{backlog::PeerEnd, threads::DelegateState as S};
-    /// Takes the same durable steps as a real peer launch, without a peer.
-    struct Starts(std::path::PathBuf);
-    impl peer::PeerLaunch for Starts {
-        fn start(&self, _: &WorkloadBalancer, _: &SessionService, body: Value,
-            reserve: crate::runner::LaunchReservation<'_>) -> Result<(), crate::runner::ServiceError> {
-            reserve()?;
-            crate::backlog::begin_refill_launch(&self.0, body["id"].as_str().unwrap()).unwrap();
-            Ok(())
-        }
-    }
     for (end, status, kind) in [
         (PeerEnd::State(S::Completed), "in_review", "auto_refill_completed"),
         (PeerEnd::State(S::NoChange), "in_review", "auto_refill_completed"),
         (PeerEnd::State(S::Blocked), "blocked", "auto_refill_blocked"),
+        (PeerEnd::State(S::Continued), "blocked", "auto_refill_blocked"),
         (PeerEnd::State(S::Cancelled), "blocked", "auto_refill_cancelled"),
         (PeerEnd::State(S::Failed), "blocked", "auto_refill_uncertain"),
         (PeerEnd::Lost, "blocked", "auto_refill_uncertain"),
@@ -209,4 +214,104 @@ fn slot_refill_peer_outcomes_match_local_ones() {
         assert_eq!(f.count(&format!("SELECT count(*) FROM backlog_items WHERE status='{status}'")), 1, "{end:?}");
         assert_eq!(f.count(&format!("SELECT count(*) FROM backlog_events WHERE event_kind='{kind}'")), 1, "{end:?}");
     }
+}
+
+/// Calls the same ownership hooks as the runner that starts real processes.
+struct Hooked(StubAgentRunner);
+impl crate::runner::AgentRunner for Hooked {
+    fn active_delegate_count(&self) -> Option<usize> { self.0.active_delegate_count() }
+    fn start(&self, request: &RunRequest, plan: &CommandPlan, sink: Arc<dyn CompletionSink>) -> Result<RunHandle, RunnerError> {
+        self.start_committed(request, plan, sink, RunnerPermit::unlimited(), &mut || Ok(()))
+    }
+    fn start_committed(&self, request: &RunRequest, plan: &CommandPlan, sink: Arc<dyn CompletionSink>,
+        _: RunnerPermit, commit: LaunchCommit<'_>) -> Result<RunHandle, RunnerError> {
+        let lost = |e: std::io::Error| RunnerError::ExecutionFailed(e.to_string());
+        sink.worker_launching(&request.run_id).map_err(lost)?;
+        commit()?;
+        sink.worker_started(&request.run_id, std::process::id()).map_err(lost)?;
+        self.0.start(request, plan, sink)
+    }
+    fn cancel(&self, id: &str) -> Result<CancelOutcome, RunnerError> { self.0.cancel(id) }
+}
+
+#[test]
+fn slot_refill_run_from_a_linked_computer_needs_no_claim_on_the_receiver() {
+    // Two computers, each with its own daemon directory.
+    let (mut sender, mut receiver) = (managed("auto"), managed("auto"));
+    for f in [&mut sender, &mut receiver] {
+        f.queue("[portable read-only] Review documentation", "todo");
+        assert_eq!(f.run(99.)["launched"], 0);
+    }
+    let (id, rev): (String, String) = sender.db.query_row(
+        "SELECT id,updated_at FROM backlog_items", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let mut checks = RefillChecks::default();
+    checks.repos = sender.runtime.repos.clone();
+    let (a, _b) = crate::failover_leases::tests::pair();
+    let dir = sender.git.base.join("daemon");
+    assert_eq!(crate::backlog::Ledger::open(&dir).unwrap().refill_planned(&mut checks, &id, |_, _| Ok(()), &sender.svc,
+        "codex", ("gpt-6.3-astra", None), &rev, Some(&a), Some(&Starts(dir.clone())), |_, _| true).unwrap(), "launched");
+    let run: String = sender.db.query_row("SELECT run_id FROM refill_claims", [], |r| r.get(0)).unwrap();
+    assert!(run.starts_with("refill-BL-"));
+
+    let policy = receiver.svc.managed_policy_path.clone();
+    let runner = Arc::new(Hooked(StubAgentRunner::new()));
+    receiver.svc = SessionService::new(
+        ThreadStore::open(&receiver.git.base.join("daemon")).unwrap(), runner.clone());
+    receiver.svc.managed_policy_path = policy;
+    let parent = receiver.svc.create_thread(crate::threads::NewThread {
+        id: None, title: "Linked work".into(), provider: "codex".into(), model: "gpt-6.3-astra".into(), project_id: None,
+    }, chrono::Utc::now()).unwrap();
+    let (started, _) = receiver.svc.create_delegate(StartDelegateRequest {
+        id: Some(run.clone()), parent_thread_id: parent.id, provider: "codex".into(), model: "gpt-6.3-astra".into(),
+        prompt: "Review documentation".into(), permission_mode: Some(PermissionMode::ReadOnly), ..Default::default()
+    }, chrono::Utc::now()).expect("the receiver has no claim for the sender's run id");
+    assert_eq!((started.id.as_str(), started.state), (run.as_str(), crate::threads::DelegateState::Working));
+    assert_eq!(receiver.count("SELECT count(*) FROM refill_claims"), 0);
+
+    // The receiver never starts the same item twice. It waits for the linked run to end.
+    let mut checks = RefillChecks::default();
+    checks.repos = receiver.runtime.repos.clone();
+    assert_eq!(refill(&receiver, &mut checks, None, || {}), "conflict");
+    runner.0.finish_success(&run, "done").unwrap();
+    // Its own refill still records the worker that owns the claim.
+    assert_eq!(refill(&receiver, &mut checks, None, || {}), "launched");
+    assert_eq!(receiver.count("SELECT count(*) FROM refill_claims WHERE worker_pid IS NOT NULL"), 1);
+}
+
+#[test]
+fn slot_refill_refused_preflight_can_retry_on_the_same_failover_lease() {
+    let mut f = managed("auto");
+    f.queue(WRITE, "todo");
+    assert_eq!(f.run(99.)["launched"], 0);
+    let id: String = f.db.query_row("SELECT id FROM backlog_items", [], |r| r.get(0)).unwrap();
+    let mut checks = RefillChecks::default();
+    checks.repos = f.runtime.repos.clone();
+    let (a, _b) = crate::failover_leases::tests::pair();
+    let failed = "SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'";
+    let free = |case: &str| {
+        assert_eq!(a.check_refill(&id), Ok(()), "{case} left a permanent reservation");
+        assert_eq!(f.count("SELECT count(*) FROM refill_claims"), 0, "{case}");
+        assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='todo'"), 1, "{case}");
+    };
+    f.runner.set_behavior(StubBehavior::FailStart { message: "executable not found".into() });
+    assert_eq!(refill(&f, &mut checks, Some(&a), || {}), "launch_failed");
+    free("a refused preflight");
+    assert_eq!(f.count(failed), 1);
+    // The failed attempt starts the normal retry delay. An edit of the item ends the delay.
+    assert_eq!(refill(&f, &mut checks, Some(&a), || {}), "conflict");
+    f.db.execute("INSERT INTO backlog_events(item_id,at,event_kind,detail_json) VALUES (?,?,'upsert','{}')",
+        rusqlite::params![id, chrono::Utc::now().to_rfc3339()]).unwrap();
+
+    // An emergency stop during admission is a hold, not a failed attempt.
+    f.runner.set_behavior(StubBehavior::StayWorking);
+    let dir = f.git.base.join("daemon");
+    let outcome = refill(&f, &mut checks, Some(&a), || crate::estop::engage(&dir, None, chrono::Utc::now()).unwrap());
+    assert_eq!(outcome, crate::estop::BLOCKED);
+    free("an emergency stop");
+    assert_eq!(f.count(failed), 1);
+    crate::estop::clear(&dir).unwrap();
+
+    assert_eq!(refill(&f, &mut checks, Some(&a), || {}), "launched");
+    assert_eq!(a.check_refill(&id), Err("conflict"), "the launch is reserved");
+    assert_eq!(f.runner.recorded_runs().len(), 1);
 }

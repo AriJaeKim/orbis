@@ -91,6 +91,7 @@ pub const STORES: &[StoreSpec] = &[
         CanonicalSqlite, "delivery_ledger::schema", None),
     store!("blind_review_receipts", "blind-review-receipts.json", CanonicalJson, "review_process_routes::receipts", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
+    store!("toggles_lock", "toggles.json.lock", LockOrLog, "toggles::store::write_guard", None),
     store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
     store!("schedule_state", "schedule-state.sqlite3", CanonicalSqlite, "schedules::state_db", None),

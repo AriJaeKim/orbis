@@ -9,6 +9,7 @@ const DIR = "web/assets/bundles/dashboard/";
 const read = (file) => fs.readFileSync(DIR + file, "utf8").replace(/\r\n/g, "\n");
 const plan = read("11-compute-prioritization-plan.js");
 const form = read("47-handle-overview-block-toggle-click.js");
+const sync = read("61-custom-provider-sync.js");
 const cards = read("12-clamp-popover-to-viewport.js");
 const html = fs.readFileSync("web/index.html", "utf8");
 
@@ -45,7 +46,7 @@ function harness({ fetch, demo = false, saved } = {}) {
   vm.runInContext(
     between(plan, "  const PROVIDER_STATUS_UNKNOWN", "  function loadCustomization()") +
     between(plan, "  function applySavedProviderCustomization(", "  function applyOverviewBlockVisibility()") +
-    between(form, "    // Custom providers live in the daemon.", '\n    wireAddProviderForm("addProviderToggleBtn"'), ctx);
+    sync + between(form, "    // \"+ Add Provider\" form", '\n    wireAddProviderForm("addProviderToggleBtn"'), ctx);
   ctx.wireAddProviderForm("", "", "addProviderForm", "addProv");
   return {
     ctx, calls, toasts, store,
@@ -118,7 +119,7 @@ test("removal deletes the daemon record first and keeps the row when that fails"
   ]) {
     const h = harness({ fetch, saved: rows });
     h.reload();
-    await h.ctx.removeCustomProvider("mine");
+    await h.ctx.deleteCustomProvider("mine");
     assert.deepEqual(h.calls, [{ url: "/v1/providers/custom/mine", method: "DELETE", body: undefined }]);
     assert.equal(!h.row("mine"), removed);
     assert.equal(!JSON.parse(h.store.rows).providers.length, removed);
@@ -126,9 +127,99 @@ test("removal deletes the daemon record first and keeps the row when that fails"
   }
   const demo = harness({ fetch: async () => { throw new Error("demo must not call the daemon"); }, demo: true, saved: rows });
   demo.reload();
-  await demo.ctx.removeCustomProvider("mine");
+  await demo.ctx.deleteCustomProvider("mine");
   assert.equal(demo.row("mine"), undefined);
   assert.equal(demo.calls.length, 0);
+});
+
+const settle = () => {
+  let done;
+  const promise = new Promise((resolve) => { done = resolve; });
+  return { promise, done };
+};
+const saved = [{ id: "mine", name: "Mine", custom: true, kind: "groq", unsynced: true }];
+
+test("a removal waits for a slow save of the same provider, so the daemon ends without it", async () => {
+  const slow = settle(), daemon = new Set();
+  const h = harness({ saved, fetch: async (url, init) => {
+    if (init.method === "POST") { await slow.promise; daemon.add("mine"); return reply(201); }
+    return daemon.delete("mine") ? reply(200) : reply(404);
+  } });
+  h.reload();
+  const save = h.ctx.syncCustomProvider(h.row("mine"));
+  const removal = h.ctx.deleteCustomProvider("mine");
+  const other = h.ctx.deleteCustomProvider("other");
+  await other;
+  assert.deepEqual(h.calls.map((c) => c.method), ["POST"], "only the same provider waits");
+  slow.done();
+  assert.equal(await save, false, "a replaced save does not report success");
+  await removal;
+  assert.deepEqual(h.calls.map((c) => c.method), ["POST", "DELETE"]);
+  assert.deepEqual([daemon.size, h.row("mine")], [0, undefined]);
+  assert.deepEqual(h.toasts, ["Removed Mine"]);
+});
+
+test("a failed save that a removal replaced stays quiet, but the kept row is still unsynced", async () => {
+  const slow = settle();
+  const h = harness({ saved: [{ ...saved[0], unsynced: false }], fetch: async (url, init) => {
+    if (init.method === "POST") { await slow.promise; throw new TypeError("offline"); }
+    return reply(503);
+  } });
+  h.reload();
+  const changes = [h.ctx.syncCustomProvider(h.row("mine")), h.ctx.deleteCustomProvider("mine")];
+  slow.done();
+  await Promise.all(changes);
+  assert.equal(h.row("mine").unsynced, true);
+  assert.deepEqual(h.toasts, ["Could not remove Mine (HTTP 503)"]);
+});
+
+test("a provider added again during its removal is kept and saved last", async () => {
+  const slow = settle();
+  const h = harness({ saved: [{ ...saved[0], id: "groq", name: "Groq" }], fetch: async (url, init) => {
+    if (init.method === "DELETE") await slow.promise;
+    return reply(200);
+  } });
+  h.reload();
+  const removal = h.ctx.deleteCustomProvider("groq");
+  h.add({ Name: "Groq", Hosts: "https://api.groq.com/openai/v1", Model: "llama" });
+  slow.done();
+  await removal;
+  await flush();
+  assert.deepEqual(h.calls.map((c) => c.method), ["DELETE", "POST"]);
+  assert.equal(h.row("groq").defaultModel, "llama");
+  assert.ok(!h.toasts.some((t) => t.startsWith("Removed")), h.toasts.join());
+});
+
+test("Retry and remove work again after the daemon refused", async () => {
+  const h = harness({ saved, fetch: async () => reply(503) });
+  h.reload();
+  vm.runInContext(between(form, "    const disableDuring", '    if ($("customizeProvidersList"))') +
+    "\nthis.click = handleCustomizeProviderListClick;", h.ctx);
+  for (const attr of ["data-cfw-prov-sync", "data-cfw-prov-del"]) {
+    const btn = { disabled: false, getAttribute: () => "mine" };
+    h.ctx.click({ target: { closest: (selector) => selector === "[" + attr + "]" ? btn : null } });
+    assert.equal(btn.disabled, true, attr);
+    await flush();
+    assert.equal(btn.disabled, false, attr);
+  }
+  assert.deepEqual(h.calls.map((c) => c.method), ["POST", "DELETE"]);
+});
+
+test("the provider list is drawn again when only the unsynced mark changes", () => {
+  const host = {};
+  let draws = 0;
+  const ctx = vm.createContext({
+    state: { overviewBlocks: {}, providers: [{ id: "mine", custom: true }] }, isGuideDismissed: () => true,
+    $: (id) => ({ customizeFwBackdrop: { classList: { contains: () => true } }, customizeProvidersList: host })[id],
+    renderCustomizeProvidersIntoHost: () => { draws++; }
+  });
+  vm.runInContext(between(cards, "  const customizeVersions", "  function openCustomizeFw("), ctx);
+  ctx.renderCustomizeModal();
+  ctx.renderCustomizeModal();
+  assert.equal(draws, 1);
+  ctx.state.providers[0].unsynced = true;
+  ctx.renderCustomizeModal();
+  assert.equal(draws, 2);
 });
 
 test("custom cards say Unknown or Manual, never Live", () => {
@@ -139,5 +230,5 @@ test("custom cards say Unknown or Manual, never Live", () => {
 test("the saved model preference does not claim to route anything", () => {
   const at = html.indexOf('id="settingsDefaultModel"');
   const group = html.slice(html.lastIndexOf('<div class="setting-group"', at), at);
-  assert.match(group, /Saved Model Preference[\s\S]*Saved in this browser only\. It does not change routing/);
+  assert.match(group, /Saved Model Preference[\s\S]*Saved in this browser only\.\s+It does not change routing/);
 });

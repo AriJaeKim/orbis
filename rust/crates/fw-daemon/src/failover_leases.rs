@@ -359,6 +359,21 @@ impl Fence {
     }
 }
 
+impl WorkloadBalancer {
+    /// An earlier [`Self::reserve_launch`] for this exact occurrence still counts: the current
+    /// lease records it, or this computer runs alone and needs no record.
+    pub(crate) fn holds_reservation(&self, scope: &str, id: &str, stamp: i64) -> bool {
+        match self.lease_links().and_then(|g| self.admission(&g)) {
+            None => false,
+            Some(None) => true,
+            Some(Some(state)) => state
+                .local
+                .lease
+                .is_some_and(|l| l.claims.get(&Lease::key(scope, id)) == Some(&stamp)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod witness_wait_tests {
     use super::coordinator::boot_clock_tests::{POLL_MS, advance, link, wait_ttl, witnessed};

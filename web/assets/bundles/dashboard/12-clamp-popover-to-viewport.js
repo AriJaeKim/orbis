@@ -314,7 +314,8 @@
     if (!customize && !settings) return;
     const blocks = JSON.stringify([state.overviewBlocks, isGuideDismissed()]);
     const providers = JSON.stringify(state.providers.map(p =>
-      [p.id, p.name, p.category, p.color, p.enabledOnOverview, p.custom, p.short, p.win5h, p.win7d, p.bar1NaText, p.remainingText]));
+      [p.id, p.name, p.category, p.color, p.enabledOnOverview, p.custom, !!p.unsynced, p.short,
+        p.win5h, p.win7d, p.bar1NaText, p.remainingText]));
     function refresh(blockHost, providerHost, prefix) {
       if (blockHost && customizeVersions.get(blockHost) !== blocks) {
         renderOverviewBlocksIntoHost(blockHost, true, prefix);

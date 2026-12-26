@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 // ── secret scanner (collab.py parity) ────────────────────────────────────────
@@ -133,34 +134,78 @@ fn assign_re() -> &'static Regex {
 }
 
 /// Whole values that stand in for a secret. A real password can contain any of these symbols
-/// (`%21` in a URL, `$` or `(` in a generated one), so a part that looks like a template is not
-/// enough. This is stricter than `collab.py`, which exempts any value with such a symbol.
-fn placeholder_res() -> &'static [Regex; 3] {
-    static RES: OnceLock<[Regex; 3]> = OnceLock::new();
+/// (`%21` in a URL, `$` or `(` in a generated one), so a symbol alone is not enough. This is
+/// stricter than `collab.py`, which exempts any value with such a symbol.
+fn placeholder_res() -> &'static [Regex; 4] {
+    static RES: OnceLock<[Regex; 4]> = OnceLock::new();
     RES.get_or_init(|| {
         [
-            // <key>, [key], {key}, {{ key }}, ${{ key }}, $(command), ${KEY}, $KEY, $env:KEY,
-            // %KEY% and %(key)s.
+            // <key>, [key], {key}, {{ key }}, ${{ key }}, $(command), ${KEY}, ${KEY:?message},
+            // $KEY, $env:KEY, %KEY% and %(key)s.
             Regex::new(concat!(
-                r"\A(?:<.*>|\[.*\]|\$?\{\{.*\}\}|\{.*\}|\$\(.*\)|\$\{[A-Za-z_][\w.:]*\}",
+                r"\A(?:<[^<>]*>|\[[^\[\]]*\]|\$?\{\{[^{}]*\}\}|\{[^{}]*\}|\$\(.*\)",
+                r"|\$\{[A-Za-z_][\w.:]*\}|\$\{[A-Za-z_]\w*:?\?[^{}]*\}",
                 r"|\$(?:env:)?(?:[A-Z_][A-Z0-9_]*|[A-Za-z_]+)|%[A-Za-z_]\w*%|%\(\w+\)s)\z"
             ))
             .unwrap(),
-            // your_api_key, example-token-1, changeme123; then abcd...wxyz and ab****yz.
+            // your_api_key, example-token-1, placeholder_value_abc123; then abcd...wxyz and ab****yz.
             Regex::new(concat!(
                 r"(?i)\A(?:(?:your|xxx|redacted|example|placeholder|changeme|dummy|fake)",
-                r"[a-z]*(?:[_.-](?:[a-z]+|\d{1,4}))*\d{0,4}",
-                r"|[\w-]{0,12}(?:\.{3,}|…|\*{3,})[\w-]{0,8})\z"
+                r"[a-z]*(?:[_.-](?:[a-z]+\d{0,3}|\d{1,4}))*\d{0,4}",
+                r"|[\w-]{0,16}(?:\.{3,}|…|\*{3,})[\w-]{0,8})\z"
             ))
             .unwrap(),
-            // Code that reads the secret: os.getenv(NAME), env::var( and config[key].
-            Regex::new(r"\A[A-Za-z_][\w.:]*(?:[(\[]|\([A-Za-z_][\w.]*\)|\[[A-Za-z_][\w.]*\])\z")
-                .unwrap(),
+            // ***REDACTED***, [hidden] and <removed>, with or without a closing mark.
+            Regex::new(concat!(
+                r"(?i)\A[*_<\[(#=-]*(?:redacted|hidden|masked|removed|omitted|placeholder)",
+                r"[*_>\])#=-]*\z"
+            ))
+            .unwrap(),
+            // Code that reads the secret: os.getenv(NAME), env::var( and config[key]. A value cut
+            // at a comma, os.getenv(NAME, must hold a plain name.
+            Regex::new(concat!(
+                r"\A[A-Za-z_][\w.:]*(?:[(\[]|\([A-Za-z_][\w.]*\)|\[[A-Za-z_][\w.]*\]",
+                r"|[(\[](?:[A-Z]+(?:_[A-Z0-9]+)*|[a-z]+(?:[_.][a-z]+)*),)\z"
+            ))
+            .unwrap(),
         ]
     })
 }
 
+/// A template inside a longer value, such as `sk-<your-key>` or `prod-${SECRET}`. Everything
+/// around the template must be plain words, so `${X}9fkQ2mZx71` is still a secret.
+fn has_template_and_plain_words(v: &str) -> bool {
+    const MAX_PLAIN_CHARS: usize = 32;
+    static RES: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [template, plain] = RES.get_or_init(|| {
+        let words = r"[A-Za-z]+\d{0,2}(?:[ _.:/-]+[A-Za-z]+\d{0,2})*";
+        [
+            Regex::new(&format!(
+                concat!(
+                    r"<{w}>|\$?\{{\{{\s*{w}\s*\}}\}}|\$\{{[A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*\}}",
+                    r"|\{{{w}\}}|\[{w}\]|\$\([^()]*\)|%[A-Z][A-Z_]+%|%[a-z][a-z_]+%|%\(\w+\)s",
+                    r"|%[sd]\b|\A\$(?:env:)?[A-Z_][A-Z0-9_]*"
+                ),
+                w = words
+            ))
+            .unwrap(),
+            Regex::new(concat!(
+                r"\A[-_./:@+~]*",
+                r"(?:(?:[a-z]+|[A-Z][a-z]*|[A-Z]+)\d{0,2}(?:[-_./:@+~]+|\z))*\z"
+            ))
+            .unwrap(),
+        ]
+    });
+    match template.replace_all(v, "-") {
+        Cow::Owned(rest) => rest.len() <= MAX_PLAIN_CHARS && plain.is_match(&rest),
+        Cow::Borrowed(_) => false,
+    }
+}
+
 fn is_placeholder_secret(v: &str) -> bool {
+    if placeholder_res().iter().any(|re| re.is_match(v)) {
+        return true;
+    }
     // ${KEY:-default} is only as safe as its default.
     if let Some((name, default)) = v
         .strip_prefix("${")
@@ -173,33 +218,52 @@ fn is_placeholder_secret(v: &str) -> bool {
                 || DEFAULT_PASSWORDS.contains(&default.to_ascii_lowercase().as_str())
                 || is_placeholder_secret(default));
     }
-    v.chars().all(|c| "xX*.-_#…•".contains(c)) || placeholder_res().iter().any(|re| re.is_match(v))
+    v.chars().all(|c| "xX*.-_#…•".contains(c)) || has_template_and_plain_words(v)
 }
 
-/// The assignment regex ends an unquoted value at a closing bracket. Add the rest of a template
-/// or call, so that `<my key>` and `getenv(NAME)` are judged whole.
+/// The assignment regex ends an unquoted value at a closing bracket. Add the rest of each template
+/// or call, so that `<my key>`, `sk-<my-key>-1` and `getenv(NAME)` are judged whole.
 fn whole_unquoted<'a>(line: &'a str, value: &regex::Match<'_>) -> &'a str {
-    let (text, rest) = (value.as_str(), &line[value.start()..]);
-    let close = match text.trim_start_matches(['$', '%']).chars().next() {
-        Some('<') => '>',
-        Some('{') => '}',
-        Some('[') => ']',
-        Some('(') => ')',
-        _ => {
-            let end = value.end() - value.start();
-            let next = rest[end..].chars().next().filter(|c| match c {
-                ')' => text.contains('('),
-                ']' => text.contains('['),
-                _ => false,
-            });
-            return &rest[..end + next.map_or(0, char::len_utf8)];
-        }
-    };
-    let Some(end) = rest.find(close) else {
-        return &rest[..text.len()];
-    };
-    let run = rest[end..].chars().take_while(|c| *c == close).count();
-    &rest[..end + run]
+    static OPEN_RE: OnceLock<Regex> = OnceLock::new();
+    let open_re = OPEN_RE.get_or_init(|| Regex::new(r"[<{]|[$%]\(|\A\[").unwrap());
+    let rest = &line[value.start()..];
+    let text = &rest[..value.len()];
+    let (mut closed, mut end) = (0, text.len());
+    while let Some(open) = open_re.find_at(&rest[..end], closed) {
+        let close = match open.as_str().chars().last() {
+            Some('<') => '>',
+            Some('{') => '}',
+            Some('[') => ']',
+            _ => ')',
+        };
+        let Some(at) = rest[open.end()..].find(close) else {
+            break;
+        };
+        let run = rest[open.end() + at..].chars().take_while(|c| *c == close).count();
+        closed = open.end() + at + run;
+        let tail = &rest[closed..];
+        end = closed
+            + tail
+                .find(|c: char| c.is_whitespace() || "\"'`|,;)]}>&#\\".contains(c))
+                .unwrap_or(tail.len());
+    }
+    if closed == 0 {
+        let next = rest[end..].chars().next().filter(|c| match c {
+            ')' => text.contains('('),
+            ']' => text.contains('['),
+            ',' => text.contains(['(', '[']),
+            _ => false,
+        });
+        return &rest[..end + next.map_or(0, char::len_utf8)];
+    }
+    // The end of a sentence is not part of the value.
+    let tail = rest[closed..end].trim_end_matches(['.', ':', '!', '?']);
+    let whole = &rest[..closed + tail.len()];
+    // A value with a space counts as prose. Do not let a bracket far along the line cause that.
+    if whole.contains(' ') && !is_placeholder_secret(whole) {
+        return text;
+    }
+    whole
 }
 
 fn is_literal_secret(key: &str, sep: &str, value: &str, quoted: bool) -> bool {
@@ -308,6 +372,14 @@ mod tests {
             "password: \"9fkQ*2m<Zx71\"",
             "password: \"fakeX9kQz71\"",
             "API_KEY=ab(9fkQ2mZx71",
+            "API_KEY=ab(9fkQ2mZx71, next",
+            "API_KEY=prod-${PW:-9fkQ2mZx71}",
+            "API_KEY=${X}9fkQ2mZx71",
+            "API_KEY=<a>9fkQ2mZx71<b>",
+            "API_KEY=9fkQ{abc}Zx71",
+            "API_KEY=9fkQ2m<Zx71 and more text>",
+            "API_KEY=sk-abcd1234<br>",
+            "postgres://app:prod-${PW:-9fkQ2mZx71}@db.example.com/x",
         ] {
             assert!(!secret_findings(text).is_empty(), "{text}");
         }
@@ -321,11 +393,15 @@ mod tests {
             "${API_KEY:-changeme}", "$API_KEY_2", "$env:API_KEY", "$(cat /run/key)", "%API_KEY%",
             "********", "sk-ab...wxyz", "sk-ab…", "your_api_key_here", "example-token-123",
             "changeme123", "os.getenv(API_KEY)", "env::var(\"API_KEY\")", "config[api_key]",
+            "sk-<your-key>", "prod-${SECRET}", "${ENV}-{{ app.key }}", "$HOME/.secrets/key",
+            "${API_KEY:?must be set}", "***REDACTED***", "sk-ant-api03-...",
+            "placeholder_value_abc123", "os.getenv(API_KEY, None)", "<your-key>.",
+            "<TOKEN>&chat_id=123",
         ] {
             let text = format!("API_KEY={value}");
             assert!(secret_findings(&text).is_empty(), "{text}");
         }
-        for value in ["<password>", "{password}", "${PW}", "$PW", "%(pw)s", "***", "postgres"] {
+        for value in ["<password>", "{password}", "${PW}", "$PW", "%(pw)s", "***", "postgres", "dev-${PW}"] {
             let text = format!("postgres://app:{value}@db.example.com/x");
             assert!(secret_findings(&text).is_empty(), "{text}");
         }

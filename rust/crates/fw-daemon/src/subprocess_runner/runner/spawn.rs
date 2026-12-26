@@ -8,6 +8,7 @@ impl SubprocessAgentRunner {
         plan: &CommandPlan,
         sink: Arc<dyn CompletionSink>,
         mut permit: RunnerPermit,
+        commit: Option<LaunchCommit<'_>>,
     ) -> Result<RunHandle, RunnerError> {
         let plan_env = checked_environment(request, plan)?;
         let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)
@@ -153,9 +154,16 @@ impl SubprocessAgentRunner {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
                 RunnerError::ExecutionFailed("provider home unavailable".into())
             })?;
-        if let Err(e) = sink.worker_launching(&request.run_id) {
+        // Checked once before a commit that cannot be undone, and again when the process starts.
+        // The guard is not kept: a commit may call other computers.
+        let checked = if commit.is_some() { sink.launch_guard(request).map(drop) } else { Ok(()) };
+        let ready = checked
+            .and_then(|()| sink.worker_launching(&request.run_id))
+            .map_err(|e| RunnerError::ExecutionFailed(format!("worker launch: {e}")))
+            .and_then(|()| commit.map_or(Ok(()), |commit| commit()));
+        if let Err(e) = ready {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));
+            return Err(e);
         }
         let spawned = sink.launch_guard(request).and_then(|guard| {
             let control = entry.control.lock().map_err(|_| std::io::Error::other("control poisoned"))?;

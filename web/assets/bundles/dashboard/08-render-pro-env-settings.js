@@ -206,11 +206,16 @@
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Checking " + check.value + " …"; });
       try {
         const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
-        const res = await fetch(check.value.replace(/^ws/i, "http").replace(/\/+$/, "") + V1_ROUTES.getHealth, { cache: "no-store", signal: AbortSignal.timeout(4000) });
+        const origin = check.value.replace(/^ws/i, "http").replace(/\/+$/, "");
+        const signal = AbortSignal.timeout(4000);
+        const res = await fetch(origin + V1_ROUTES.getHealth, { cache: "no-store", signal });
         const body = res.ok ? await res.json().catch(() => null) : null;
         verified = !!(body && body.ok === true && body.service === "fw-daemon");
-        note = verified ? "" : "Unverified: " + (res.ok ? "unexpected health response" : "HTTP " + res.status);
-      } catch (_) { note = "Unverified: endpoint unreachable or blocked by the browser (another computer needs https)."; }
+        const problem = res.ok ? "unexpected health response" : "HTTP " + res.status;
+        note = verified ? "" : "Unverified: " + problem;
+      } catch (_) {
+        note = "Unverified: endpoint unreachable or blocked by the browser (another computer needs https).";
+      }
     }
     if (seq !== coreVerifySeq) return;
     state.coreConfig.verified = verified;
@@ -218,7 +223,9 @@
     savePass3State();
     saveLivePrefs();
     renderCoreConnect();
-    showToast(verified ? "Verified " + check.value + ". This page still uses its own daemon." : note);
+    showToast(verified
+      ? "Verified " + check.value + ". This page still uses its own daemon."
+      : note);
   }
 
   function renderCoreConnect(preserveError) {
@@ -252,7 +259,8 @@
       ? "Bundled fw-core"
       : (state.coreConfig.verified ? "Custom · Verified, not active" : "Custom · Unverified");
     // Green is for the core this page uses. A verified custom core is reachable, not in use.
-    const tagCls = !isCustom ? "tag ok mono" : (state.coreConfig.verified ? "tag mono" : "tag amber mono");
+    const customCls = state.coreConfig.verified ? "tag mono" : "tag amber mono";
+    const tagCls = isCustom ? customCls : "tag ok mono";
     statusTags.forEach((tag) => {
       tag.textContent = tagText;
       tag.className = tagCls;
@@ -265,11 +273,16 @@
       customStatuses.forEach((customStatus) => {
         if (state.coreConfig.verified && state.coreConfig.endpoint) {
           customStatus.className = "core-status-msg is-ok";
-          customStatus.textContent = "Verified, not active · " + state.coreConfig.endpoint + " · " + (state.coreConfig.note || "health check passed") +
-            " · This page still uses its own daemon.";
+          customStatus.textContent = [
+            "Verified, not active",
+            state.coreConfig.endpoint,
+            state.coreConfig.note || "health check passed",
+            "This page still uses its own daemon."
+          ].join(" · ");
         } else {
           customStatus.className = "core-status-msg" + (state.coreConfig.note ? " is-error" : "");
-          customStatus.textContent = state.coreConfig.note || "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.";
+          customStatus.textContent = state.coreConfig.note ||
+            "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.";
         }
       });
     }

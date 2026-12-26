@@ -56,6 +56,7 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
         include_str!("../../../../../../web/assets/bundles/dashboard/04-normalize-pref-orbit.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/05-default-providers-catalog.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/06-render-providers-models-settings.js"),
+        include_str!("../../../../../../web/assets/bundles/dashboard/61-custom-provider-sync.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/07-bind-delegate-launch.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/08-render-pro-env-settings.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/09-save-maximize-usage.js"),

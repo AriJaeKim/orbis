@@ -205,6 +205,35 @@ fn invalid_saved_batches_are_set_aside_and_never_stop_polling() {
 }
 
 #[test]
+fn one_malformed_alert_does_not_hold_back_the_others() {
+    let bad = [json!({"handle": "dextune", "kind": KIND_GITHUB_ATOM, "item": {"id": 7}}), json!("text"),
+        json!({"handle": "dextune", "kind": KIND_GITHUB_ATOM, "future_field": 1})];
+    for bad in bad {
+        let mut mixed = batch_of(&["dextune", "removed"]);
+        mixed["items"].as_array_mut().unwrap().insert(0, bad.clone());
+        let kept = quarantine_case(mixed, 1, 2);
+        let mut expected = batch_of(&["removed"]);
+        expected["items"].as_array_mut().unwrap().insert(0, bad);
+        assert_eq!(kept, expected, "only the bad alerts are set aside");
+    }
+}
+
+#[test]
+fn an_unexpected_quarantine_file_is_replaced() {
+    for old in ["[]", "7", "null", "{}", "{\"batches\":{}}", "not json"] {
+        let (_tmp, fw) = setup(live_like());
+        let mut config = saved(&fw);
+        config["pending_wakes"] = batch_of(&["removed", "dextune"]);
+        fs::write(fw.join(CONFIG_FILE), config.to_string()).unwrap();
+        fs::write(fw.join(QUARANTINE_FILE), old).unwrap();
+        let (report, out) = tick(&fw, &FakeFetch::default(), now());
+        assert_eq!((report.delivered, report.failed, out.len()), (1, 1, 1), "{old}");
+        let kept: Value = serde_json::from_slice(&fs::read(fw.join(QUARANTINE_FILE)).unwrap()).unwrap();
+        assert_eq!(kept["batches"][0]["batch"], batch_of(&["removed"]), "{old}");
+    }
+}
+
+#[test]
 fn a_failed_quarantine_write_keeps_the_batch() {
     let (_tmp, fw) = setup(live_like());
     let mut config = saved(&fw);

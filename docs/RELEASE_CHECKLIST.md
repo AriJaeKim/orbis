@@ -21,6 +21,10 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
    cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
    cargo test --manifest-path rust/Cargo.toml --workspace --locked
    ```
+   The history speed test is ignored in normal runs, because it measures wall-clock time. Run it alone on an idle computer:
+   ```bash
+   cargo test --manifest-path rust/Cargo.toml -p fw-daemon --release ninety_day_scorecard_p95 -- --ignored
+   ```
 4. Dry-run `release.yml` via `workflow_dispatch`. The optional tag labels artifacts and defaults to `v0.0.0-<short-sha>`. Check `docs`, `linux`, `windows`, `macos`, `android-apk` and `ios-ipa`. Confirm `publish-release` verifies `SHA256SUMS.txt` and uploads `release-bundle`. Only a `v*` tag push publishes a GitHub Release.
 5. Review [LICENSE](../LICENSE), [NOTICE](../NOTICE) and [LICENSING.md](LICENSING.md).
 
@@ -106,4 +110,6 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
    - Before stopping `0.7.0`, clear every provider's `burn_deadline_at`, and set `peer_verify_mode` and each project's `refill_mode` back to their defaults. `0.6.0` refuses settings that contain either of the first two. It ignores `refill_mode`, so a burn-only project would refill all the time.
    - Let running backlog tasks finish, or release them.
    - Roll back all linked computers together. With every daemon stopped, move `failover-leases.json` out of the state directory. `0.6.0` refuses the 32-second leases in it.
-   - A `links.key` created by `0.6.0` still works. One first created by `0.7.0` is encrypted and `0.6.0` cannot read it, so link those computers again.
+   - A `peer_identity/host_key.json` or `peer-links/links.key` created by `0.6.0` still works. One first created by `0.7.0` is encrypted and `0.6.0` cannot read it. Linking again does not fix that, because `0.6.0` reads the old key first. With every daemon stopped, do one of these:
+     - Restore `peer_identity/host_key.json`, `peer-links/links.key` and `peer-links/links.enc` from one backup made before `0.7.0` first ran. The key and the links it locks must come from the same backup.
+     - Without such a backup, move those three files out of the state directory and keep them for a later upgrade. Start `0.6.0`, then link the computers again.

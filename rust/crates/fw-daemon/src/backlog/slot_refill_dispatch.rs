@@ -248,15 +248,25 @@ impl Ledger {
             denied.set(Some(reason));
             ServiceError::Unavailable(reason)
         };
-        // Reservations are permanent and replicated. A refusal after this point could never
-        // be retried, so both launch paths call it last, just before the worker starts.
+        // Reservations are permanent and replicated, so both launch paths call this last, just
+        // before the worker starts or the peer is called. The launch mark is already saved then:
+        // a crash in between blocks the item. A refusal removes the mark, so the item can retry.
+        let state_dir = self.0.path().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
         let reserving = std::cell::Cell::new(false);
         let mut reserve = || {
             reserving.set(true);
-            match failover {
-                Some(b) if !b.reserve_launch("backlog", id, 0) => Err(deny("lease_fenced")),
-                _ => Ok(()),
+            let refused = if svc.check_estop().is_err() {
+                crate::estop::BLOCKED
+            } else if failover.is_some_and(|b| !b.reserve_launch("backlog", id, 0)) {
+                "lease_fenced"
+            } else {
+                return Ok(());
+            };
+            if let Some(dir) = &state_dir {
+                // On an error the mark stays and the item is blocked, never started twice.
+                let _ = super::withdraw_refill_launch(dir, &run_id);
             }
+            Err(deny(refused))
         };
         let result = plan.as_ref().map(|p| p.create()).transpose()
             .map_err(|_| ServiceError::Unavailable("provision_failed"))
@@ -343,6 +353,7 @@ impl Ledger {
             Err(ServiceError::Unavailable("refill_requires_approval")) => denied.set(Some("conflict")),
             Err(ServiceError::RuntimeModeCeiling) => denied.set(Some(crate::managed::MODE_DENIED)),
             Err(ServiceError::Unavailable(crate::managed::UNAVAILABLE)) => denied.set(Some(crate::managed::UNAVAILABLE)),
+            Err(ServiceError::Unavailable(crate::estop::BLOCKED)) => denied.set(Some(crate::estop::BLOCKED)),
             _ => {}
         }
         let denied = denied.get();
@@ -411,7 +422,8 @@ impl PeerEnd {
         match self {
             Self::State(DelegateState::Completed | DelegateState::NoChange) => ("in_review", "auto_refill_completed"),
             Self::State(DelegateState::Cancelled) => ("blocked", "auto_refill_cancelled"),
-            Self::State(DelegateState::Blocked) => ("blocked", "auto_refill_blocked"),
+            // A peer does not say which run took over a handed-over one, so a person has to look.
+            Self::State(DelegateState::Blocked | DelegateState::Continued) => ("blocked", "auto_refill_blocked"),
             _ => ("blocked", "auto_refill_uncertain"),
         }
     }

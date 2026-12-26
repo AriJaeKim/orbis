@@ -206,7 +206,9 @@ pub struct Ledger(Connection);
 mod slot_refill_dispatch;
 pub(crate) use slot_refill_dispatch::{PeerEnd, refill_prompt, retry_allowed};
 mod refill_claims;
-pub(crate) use refill_claims::{begin_refill_launch, record_refill_worker, reconcile_refills};
+pub(crate) use refill_claims::{
+    begin_refill_launch, record_refill_worker, reconcile_refills, withdraw_refill_launch,
+};
 impl Ledger {
     fn open_validated(path: &Path) -> Result<Self> {
         // Concurrent first opens can race the journal-mode switch before WAL is active.

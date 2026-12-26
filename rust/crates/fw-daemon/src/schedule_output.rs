@@ -411,8 +411,11 @@ impl ScheduleService {
                     return Err("invalid_routing".into());
                 }
                 if let Some(b) = self.failover.get() {
-                    // A busy try was refused before submission and keeps its reservation.
-                    if !(reserved.get() && b.can_dispatch())
+                    // A busy try was refused before submission and keeps its reservation. One made
+                    // before failover was turned on is not in the lease, so it is made again.
+                    let kept = reserved.get()
+                        && b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms);
+                    if !kept
                         && !b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms)
                     {
                         attempt.fence();

@@ -306,7 +306,7 @@ impl WorkloadBalancer {
         }
     }
 
-    fn admission(&self, group: &Group) -> Option<Option<State>> {
+    pub(super) fn admission(&self, group: &Group) -> Option<Option<State>> {
         let f = &self.fence;
         if f.stopping.load(Ordering::Acquire) {
             return None;

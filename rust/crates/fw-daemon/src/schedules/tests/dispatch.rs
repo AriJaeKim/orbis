@@ -572,3 +572,29 @@ fn schedule_busy_console_retry_keeps_its_failover_reservation() {
         assert!(service.lock_retries().lease_reserved.is_empty());
     }
 }
+
+#[test]
+fn schedule_busy_retry_replicates_its_claim_when_failover_was_enabled_in_between() {
+    struct BusyOnce(Mutex<usize>);
+    impl ScheduleDispatcher for BusyOnce {
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            let mut tries = self.0.lock().unwrap();
+            *tries += 1;
+            if *tries == 1 { Err(CONSOLE_BUSY.into()) } else { Ok("done".into()) }
+        }
+    }
+    let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(BusyOnce(Mutex::new(0))));
+    let a = crate::failover_leases::tests::alone();
+    assert!(service.failover.set(a.clone()).is_ok());
+    let mut req = interval_req("busy", 3600);
+    req.execution_mode = ExecutionMode::Console;
+    let record = service.store().create(req, 1).unwrap();
+    service.request_run(&record.id, 2).unwrap();
+    assert_eq!(service.tick(3).deferred_busy, 1);
+    assert_eq!(service.lock_retries().lease_reserved.len(), 1);
+    let b = crate::failover_leases::tests::join(&a);
+    let claimed = |b: &_| crate::failover_leases::tests::has_claim(b, "schedules", &record.id);
+    assert!(!claimed(&a) && !claimed(&b), "a computer on its own records no claim");
+    assert_eq!(service.tick(4).succeeded, 1);
+    assert!(claimed(&a) && claimed(&b), "the retry made a replicated claim");
+}

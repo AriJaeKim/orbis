@@ -61,6 +61,19 @@ impl PendingWakes {
         )
     }
 
+}
+
+/// The same batch with every alert still raw, so one that cannot be read does not hide the rest.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWakes {
+    id: String,
+    thread_id: String,
+    emitted_at: String,
+    items: Vec<Value>,
+}
+
+impl RawWakes {
     /// Without these, no part of the batch can be delivered or acknowledged.
     fn envelope_valid(&self) -> bool {
         self.id.len() == 32
@@ -81,31 +94,35 @@ pub(super) enum SavedWakes {
 }
 
 impl SavedWakes {
-    /// The part that can be delivered, and the part that never can.
+    /// The part that can be delivered, and the raw part that never can. Each alert is checked
+    /// alone.
     fn split(self, config: &Config) -> (Option<PendingWakes>, Option<Self>) {
-        let mut batch = match self {
-            Self::Batch(batch) if batch.envelope_valid() => batch,
-            bad => return (None, Some(bad)),
+        let raw = json!(self);
+        let mut batch = match serde_json::from_value::<RawWakes>(raw.clone()) {
+            Ok(batch) if batch.envelope_valid() => batch,
+            _ => return (None, Some(Self::Unreadable(raw))),
         };
-        let (good, bad): (Vec<_>, Vec<_>) = batch.items.into_iter().partition(|d| d.valid(config));
-        let bad = (!bad.is_empty()).then(|| {
-            Self::Batch(PendingWakes {
-                id: batch.id.clone(),
-                thread_id: batch.thread_id.clone(),
-                emitted_at: batch.emitted_at.clone(),
-                items: bad,
-            })
+        let mut items = Vec::new();
+        batch.items.retain(|item| match serde_json::from_value::<Delivery>(item.clone()) {
+            Ok(delivery) if delivery.valid(config) => {
+                items.push(delivery);
+                false
+            }
+            _ => true,
         });
-        batch.items = good;
-        ((!batch.items.is_empty()).then_some(batch), bad)
+        let bad = (!batch.items.is_empty()).then(|| Self::Unreadable(json!(batch)));
+        let RawWakes { id, thread_id, emitted_at, .. } = batch;
+        let good = (!items.is_empty()).then_some(PendingWakes { id, thread_id, emitted_at, items });
+        (good, bad)
     }
 
-    /// An unreadable batch counts as one alert, because its real size is unknown.
+    /// A batch without a list of alerts counts as one, because its real size is unknown.
     fn count(&self) -> usize {
         match self {
-            Self::Batch(batch) => batch.items.len().max(1),
-            Self::Unreadable(_) => 1,
+            Self::Batch(batch) => batch.items.len(),
+            Self::Unreadable(raw) => raw.get("items").and_then(Value::as_array).map_or(1, Vec::len),
         }
+        .max(1)
     }
 }
 
@@ -118,7 +135,7 @@ fn quarantine(fw_dir: &Path, bad: &SavedWakes, now: DateTime<Utc>) -> Result<(),
         // A damaged file holds nothing that can be kept, and must not stop later alerts.
         let old = read(&path, MAX_CONFIG_BYTES).ok();
         let old = old.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if let Some(Value::Array(old)) = old.map(|mut v| v["batches"].take()) {
+        if let Some(Value::Array(old)) = old.and_then(|mut v| v.get_mut("batches").map(Value::take)) {
             batches = old;
         }
     }
