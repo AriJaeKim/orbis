@@ -88,7 +88,6 @@ pub(super) fn respond(
 fn isolated_rag_writes_and_pending_purges_never_touch_home_shards() {
     use crate::live_routes::{LiveServices, LocalRagBackend};
     use crate::rag_admin::profile_rag_index;
-    use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -104,20 +103,9 @@ fn isolated_rag_writes_and_pending_purges_never_touch_home_shards() {
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(profile.join("index")).unwrap();
     let repo = crate::rag_indexer::Fixture::new();
-    fs::write(repo.0.join("lib.rs"), "pub fn retained() {}").unwrap();
-    let db = Connection::open(profile.join("index/symbols.sqlite3")).unwrap();
-    db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
-        .unwrap();
-    db.execute(
-        "INSERT INTO repos VALUES('demo',?)",
-        [repo.0.to_str().unwrap()],
-    )
-    .unwrap();
-    db.execute_batch(
-        "CREATE TABLE rag_pending_vector_purge(
-        project TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project,digest))",
-    )
-    .unwrap();
+    crate::storage::atomic_private(&repo.0.join("lib.rs"), b"pub fn retained() {}").unwrap();
+    let index = profile.join("index/symbols.sqlite3");
+    repo.create_symbols_index(&index);
 
     let shard = |root: &Path| root.join("index/vectors/symbols.vectors.sqlite3");
     crate::rag_collections::put_for_test(
@@ -167,12 +155,9 @@ fn isolated_rag_writes_and_pending_purges_never_touch_home_shards() {
         result
     };
     let count = || {
-        Connection::open(shard(&profile))
+        crate::rag_sqlite::vector_stats(&shard(&profile))
             .unwrap()
-            .query_row("SELECT count(*) FROM vectors", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap()
+            .rows
     };
     for op in ["sync", "rebuild", "projects"] {
         let write = json!({"action":"upsert","key":{"domain":"symbols"},
@@ -181,11 +166,14 @@ fn isolated_rag_writes_and_pending_purges_never_touch_home_shards() {
             request("POST", "collections", &write.to_string())["ok"],
             true
         );
-        assert_eq!(count(), 1);
-        db.execute(
-            "INSERT INTO rag_pending_vector_purge VALUES('demo','obsolete')",
-            [],
-        )
+        assert_eq!(count(), Some(1));
+        crate::rag_rebuild::sync_index(&index, Instant::now() + Duration::from_secs(10), |tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS rag_pending_vector_purge(
+                 project TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project,digest));
+                 INSERT INTO rag_pending_vector_purge VALUES('demo','obsolete')",
+            )
+        })
         .unwrap();
         let status = if op == "projects" {
             crate::rag_indexer::projects_changed(Some(&live), Some(&policy));
@@ -209,7 +197,7 @@ fn isolated_rag_writes_and_pending_purges_never_touch_home_shards() {
             assert!(Instant::now() < deadline, "{op}");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(count(), 0, "{op}");
+        assert_eq!(count(), Some(0), "{op}");
         assert_eq!(fs::read(shard(&home)).unwrap(), original, "{op}");
     }
 }
