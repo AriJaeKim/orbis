@@ -34,6 +34,30 @@ fn recorded_system_instruction_survives_clear_and_next_turn_only_on_web() {
 }
 
 #[test]
+fn context_actions_empty_thread_reset_removes_the_next_prompts_automatic_restore() {
+    use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let dir = crate::storage::tests::TempDir::new("empty-bookmark");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"previous work"})).unwrap();
+    store.save_bookmark(&ThreadKey::parse(ID).unwrap(), input.into(), now).unwrap();
+    let policy = store.context_policy().unwrap();
+    let prepare = || {
+        let input = PromptBody {
+            target: "codex".into(), model: "gpt-6.3-astra".into(), ..Default::default()
+        };
+        assemble_thread_messages(
+            &store.get_thread(ID).unwrap(), None, "next".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES, &input, &policy, &store, now,
+        ).unwrap()
+    };
+    assert!(prepare().messages[0].content.contains("previous work"));
+    assert!(store.clear_pending_bookmark(&store.get_thread(ID).unwrap(), now).unwrap());
+    assert_eq!(prepare().messages, vec![ChatMessage::user("next")]);
+}
+
+#[test]
 fn auto_clear_restores_once_and_newer_bookmark_is_protected() {
     use crate::threads::{NewMessage, ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
     let dir = crate::storage::tests::TempDir::new("auto-restore");

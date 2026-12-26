@@ -91,14 +91,21 @@ impl ThreadStore {
         key: &ThreadKey,
         digest: Option<&str>,
         queued: Option<String>,
+        prior_bookmark_sha256: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
-        if let Some(sha) = digest {
-            self.verify_t3_snapshot(key, sha)?;
-        }
+        let staged = match digest {
+            Some(sha) => match self.verify_t3_snapshot(key, sha) {
+                Ok(_) => Some(sha),
+                // A concurrent save already superseded this queued snapshot.
+                Err(StoreError::HistoryChanged) if queued.is_some() => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
         self.edit_profile_locked(key, now, |p| {
-            if let Some(sha) = digest {
+            if let Some(sha) = staged {
                 p.runtime.last_bookmark = Some(now);
                 p.runtime.last_bookmark_sha = Some(sha.to_owned());
                 p.runtime.last_bookmark_warning = None;
@@ -106,7 +113,39 @@ impl ThreadStore {
             p.pending_t3_context = queued.map(|run_id| crate::threads::profile::PendingT3Context {
                 run_id,
                 bookmark_sha256: digest.map(str::to_owned),
+                prior_bookmark_sha256,
             });
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// A manual save may have superseded either action since submission. Keep
+    /// the run fenced until its projection settles, then retire just its receipt.
+    pub(crate) fn reconcile_t3_submission(
+        &self,
+        key: &ThreadKey,
+        run_id: &str,
+        started: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let _lock = self.thread_lock()?;
+        let profile = self.thread_profile(key)?;
+        let Some(pending) = profile.pending_t3_context.filter(|p| p.run_id == run_id) else {
+            return Ok(());
+        };
+        if started
+            && self.confirm_t3_clear_locked(
+                key,
+                pending.bookmark_sha256.as_deref(),
+                pending.prior_bookmark_sha256.as_deref(),
+                now,
+            )?
+        {
+            return Ok(());
+        }
+        self.edit_profile_locked(key, now, |p| {
+            p.pending_t3_context = None;
             Ok(())
         })?;
         Ok(())
@@ -115,14 +154,62 @@ impl ThreadStore {
     pub(crate) fn confirm_t3_clear(
         &self,
         key: &ThreadKey,
-        expected: Option<&str>,
+        restore: Option<&str>,
+        prior: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
-        if let Some(sha) = expected {
-            let bookmark = self.verify_t3_snapshot(key, sha)?;
-            return self.record_clear_locked(key, now, &bookmark, true, None);
+        self.confirm_t3_clear_locked(key, restore, prior, now)?
+            .then_some(())
+            .ok_or(StoreError::HistoryChanged)
+    }
+
+    /// False means the verified bookmark was superseded while T3 was starting.
+    fn confirm_t3_clear_locked(
+        &self,
+        key: &ThreadKey,
+        restore: Option<&str>,
+        prior: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let current = self.load_bookmark_locked(key)?;
+        if current.as_ref().map(|v| v.bookmark.content_sha256.as_str()) != restore.or(prior) {
+            return Ok(false);
         }
+        if let Some(v) = current.filter(|_| restore.is_some()) {
+            self.record_clear_locked(key, now, &v.bookmark, true, None)?;
+        } else {
+            self.reset_bookmark_locked(key, now)?;
+        }
+        Ok(true)
+    }
+
+    /// No active transcript to move past. Verify the empty boundary and replace
+    /// only an unconsumed bookmark, without inventing a first transcript turn.
+    pub(crate) fn clear_pending_bookmark(
+        &self,
+        thread: &crate::threads::ThreadRecord,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let key = ThreadKey::parse(&thread.id)?;
+        let _lock = self.thread_lock()?;
+        let current = self.load_thread(&thread.id, &self.thread_path(&thread.id)?)?;
+        if current.created_at != thread.created_at
+            || current.archived
+            || !current.verified_history()?.0.is_empty()
+            || self.has_busy_delegates(&current)
+        {
+            return Err(StoreError::HistoryChanged);
+        }
+        let (profile, bookmark) = self.load_bookmark_with_profile_locked(&key)?;
+        if !bookmark_restore_state(&profile, bookmark.as_ref()).needs_restore {
+            return Ok(false);
+        }
+        self.reset_bookmark_locked(&key, now)?;
+        Ok(true)
+    }
+
+    fn reset_bookmark_locked(&self, key: &ThreadKey, now: DateTime<Utc>) -> Result<(), StoreError> {
         let marker = crate::threads::ThreadRecord::reset_marker();
         let input = BookmarkInput::summary(BookmarkSource::Manual, &marker);
         let tx = self.stage_clear_bookmark(key, 0, input, now, default_bookmark_writer)?;

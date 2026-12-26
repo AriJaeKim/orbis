@@ -246,7 +246,7 @@ fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
     next.checkpoint.source_thread_id = "continued".into();
     next.checkpoint.tombstone_target_node = Some(C.into());
     next.standby = C.into();
-    prefer_bookmark(first.path(), &mut next.checkpoint).unwrap();
+    prefer_bookmark(first.path(), first.path(), &mut next.checkpoint).unwrap();
     assert_eq!(next.checkpoint.handoff_summary, "Check test coverage");
     assert!(next.checkpoint.bookmark_sha256.is_none());
     assert!(next.checkpoint.ml_tainted);
@@ -272,6 +272,52 @@ fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
 }
 
 #[test]
+fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text() {
+    let dir = TempDir::new("transfer-queued-reset");
+    let root = dir.path();
+    let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,status)").unwrap();
+    let store = ThreadStore::open(root).unwrap();
+    let key = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    let now = chrono::Utc::now();
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(serde_json::json!({"summary":"old notes"})).unwrap();
+    let old = store.save_bookmark(&key, input.into(), now).unwrap();
+    store.retain_t3_submission(&key, None, Some("queued".into()),
+        Some(old.bookmark.content_sha256), now).unwrap();
+    let mut checkpoint = release().checkpoint;
+    assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
+    db.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES
+        ('mcp:launch:example','queued','completed')").unwrap();
+    prefer_bookmark(root, root, &mut checkpoint).unwrap();
+    checkpoint.sanitize().unwrap();
+    let (profile, verified) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.pending_t3_context.is_none());
+    let reset = verified.unwrap();
+    assert!(reset.is_context_reset());
+    assert_eq!(checkpoint.bookmark_sha256, Some(reset.bookmark.content_sha256));
+    assert_eq!(checkpoint.generation, Some(reset.bookmark.generation));
+    assert_eq!(checkpoint.handoff_summary, "Context cleared.");
+    let args = launch_args("project", &checkpoint, "key", true);
+    let message = args["message"].as_str().unwrap();
+    assert!(!message.contains("old notes") && !message.contains("Check test coverage"));
+}
+
+#[test]
+fn context_actions_transfer_does_not_fall_back_past_unfinished_tool_turns() {
+    let git = crate::worktrees::tests::TempGitFixture::new("unfinished-source");
+    let root = git.base.as_path();
+    let (live, db) = mirror_fixture(&git);
+    db.execute_batch(r#"INSERT INTO orchestration_v2_projection_messages VALUES
+        (2,'mcp:launch:example','assistant',2,'{"text":"checking","finishReason":"tool_calls"}')"#).unwrap();
+    let mut initial = record();
+    initial.originated_here = true;
+    persist(root, initial.clone());
+    let refreshed = runtime::refresh(&live, &initial).unwrap();
+    assert_eq!(refreshed.checkpoint.handoff_summary, "Tests");
+}
+
+#[test]
 fn context_actions_checkpoint_checks_generated_excerpt_and_omits_snapshot_boilerplate() {
     let dir = TempDir::new("t3-checkpoint");
     let store = ThreadStore::open(dir.path()).unwrap();
@@ -280,9 +326,9 @@ fn context_actions_checkpoint_checks_generated_excerpt_and_omits_snapshot_boiler
         let now = chrono::Utc::now();
         let summary = crate::threads::ThreadRecord::handoff_text("mcp:launch:example", "t3", text, now).unwrap();
         let (tx, _) = store.stage_t3_snapshot(&key, &summary, now, |_, _| Some(())).unwrap().unwrap();
-        store.confirm_t3_clear(&key, Some(&tx.verified.bookmark.content_sha256), now).unwrap();
+        store.confirm_t3_clear(&key, Some(&tx.verified.bookmark.content_sha256), None, now).unwrap();
         let mut c = release().checkpoint;
-        prefer_bookmark(dir.path(), &mut c).unwrap();
+        prefer_bookmark(dir.path(), dir.path(), &mut c).unwrap();
         c.sanitize().unwrap();
         assert!(c.handoff_summary.contains(text));
         assert_eq!(crate::t3_chat::transfer::excluded(&c), marked);
@@ -304,7 +350,7 @@ fn long_bookmark_keeps_full_digest_generation_and_taint_across_utf8_boundary() {
         .unwrap();
     assert!(saved.bookmark.summary.len() > 16 * 1024);
     let c = &mut grant.checkpoint;
-    prefer_bookmark(root, c).unwrap();
+    prefer_bookmark(root, root, c).unwrap();
     c.sanitize().unwrap();
     assert_eq!(c.handoff_summary, "\u{754c}".repeat(SUMMARY_BYTES / 3));
     assert_eq!(c.bookmark_sha256, Some(saved.bookmark.content_sha256));

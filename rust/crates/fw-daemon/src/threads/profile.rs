@@ -37,6 +37,9 @@ pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc
 pub(crate) struct PendingT3Context {
     pub run_id: String,
     pub bookmark_sha256: Option<String>,
+    // A clean turn stages no snapshot. Bind it to the bookmark it may replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_bookmark_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

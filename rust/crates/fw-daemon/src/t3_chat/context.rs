@@ -20,6 +20,22 @@ fn unavailable(_: rusqlite::Error) -> Response {
     error(503, "t3_state_unavailable")
 }
 
+// Inspect the newest turn before selecting its text. Filtering rows instead
+// would silently fall back to an older reply during a tool call.
+pub(super) const COMPLETE_REPLY: &str = "
+    coalesce(json_extract(payload_json,'$.streaming'),0)=0
+    AND coalesce(json_extract(payload_json,'$.partial'),0)=0
+    AND coalesce(json_extract(payload_json,'$.finishReason'),
+                 json_extract(payload_json,'$.finish_reason'),'')
+        NOT IN ('tool_calls','tool_use','function_call')
+    AND NOT EXISTS (
+        SELECT 1 FROM json_each(payload_json, CASE
+            WHEN json_type(payload_json,'$.toolCalls') = 'array' THEN '$.toolCalls'
+            WHEN json_type(payload_json,'$.tool_calls') = 'array' THEN '$.tool_calls' END) AS call
+        WHERE call.type!='object' OR coalesce(json_extract(call.value,'$.status'),'')
+            NOT IN ('ok','error','completed','failed'))
+    AND json_type(payload_json,'$.text')='text'";
+
 // Read availability and the exact source from one SQLite snapshot. A new turn
 // racing the MCP handshake must invalidate the plan, even if it already ended.
 fn source(dir: &Path, id: &str, restore: bool) -> Result<(String, String), Response> {
@@ -45,12 +61,10 @@ fn source(dir: &Path, id: &str, restore: bool) -> Result<(String, String), Respo
     // SQLite substr on a BLOB counts bytes. Trim only an incomplete last
     // codepoint, leaving room for a long multibyte reply to seed the excerpt.
     let latest = db.query_row(
-        "SELECT message_id, CASE WHEN ?2 AND role='assistant'
-             AND coalesce(json_extract(payload_json,'$.streaming'),0)=0
-             AND json_type(payload_json,'$.text')='text'
+        &format!("SELECT message_id, CASE WHEN ?2 AND role='assistant' AND {COMPLETE_REPLY}
              THEN substr(CAST(json_extract(payload_json,'$.text') AS BLOB),1,?3) END
          FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role IN ('user','assistant')
-         ORDER BY created_at DESC, message_id DESC LIMIT 1",
+         ORDER BY created_at DESC, message_id DESC LIMIT 1"),
         params![id, restore, MAX_MESSAGE_CONTENT_BYTES as i64],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default())),
     ).optional().map_err(unavailable)?;
@@ -75,9 +89,9 @@ fn source(dir: &Path, id: &str, restore: bool) -> Result<(String, String), Respo
     Ok((message_id, text))
 }
 
-// Reconcile a queued receipt on the next operator action, including after a
-// daemon restart. Never infer a start from a missing projection.
-fn reconcile(
+// Reconcile on the next operator action or checkpoint, including after a daemon
+// restart. Never infer a start from a missing projection.
+pub(super) fn reconcile(
     dir: &Path,
     id: &str,
     store: &ThreadStore,
@@ -101,16 +115,14 @@ fn reconcile(
         )
         .optional()
         .map_err(unavailable)?;
-    match status.as_deref() {
-        Some("running" | "completed" | "waiting") => {
-            store.confirm_t3_clear(key, pending.bookmark_sha256.as_deref(), now)
-        }
-        Some("failed" | "cancelled" | "interrupted" | "rolled_back") => {
-            store.retain_t3_submission(key, None, None, now)
-        }
+    let started = match status.as_deref() {
+        Some("running" | "completed" | "waiting") => true,
+        Some("failed" | "cancelled" | "interrupted" | "rolled_back") => false,
         _ => return Err(error(409, "t3_context_queued")),
-    }
-    .map_err(|_| uncertain())
+    };
+    store
+        .reconcile_t3_submission(key, &pending.run_id, started, now)
+        .map_err(|_| uncertain())
 }
 
 pub(crate) fn start(
@@ -173,7 +185,7 @@ fn start_with(
     let request_id = generate_id("context").map_err(|_| error(503, "sessions_unavailable"))?;
     let excluded = || error(409, "claude_ml_context_excluded");
     let save_failed = || error(503, "bookmark_save_failed");
-    let (tx, message, marked) = if restore {
+    let (tx, message, marked, prior) = if restore {
         let summary = ThreadRecord::handoff_text(id, "t3", &latest.1, now)
             .map_err(|_| error(409, "no_handoff_source"))?;
         // Inspect the verified form under the writer lock. Resolve binding
@@ -187,7 +199,7 @@ fn start_with(
             let marked = handoff_has_ml(saved, true) || packet_has_ml(&message, Some(saved));
             (if marked { marked_allowed } else { ordinary_allowed }).then_some((message, marked))
         }).map_err(|_| save_failed())?.ok_or_else(excluded)?;
-        (Some(tx), message, marked)
+        (Some(tx), message, marked, None)
     } else {
         if !isolated(false) {
             return Err(excluded());
@@ -198,6 +210,10 @@ fn start_with(
                 "Start with an empty context. Do not resume earlier tasks or use tools. Acknowledge and wait for the next instruction.",
             ),
             false,
+            store
+                .load_bookmark(key)
+                .map_err(|_| save_failed())?
+                .map(|v| v.bookmark.content_sha256),
         )
     };
     let recheck = |persist: bool| {
@@ -221,7 +237,7 @@ fn start_with(
     match receipt(submission, id) {
         Ok(Submission::Started(run)) => {
             store
-                .confirm_t3_clear(key, digest, now)
+                .confirm_t3_clear(key, digest, prior.as_deref(), now)
                 .map_err(|_| uncertain())?;
             result.run_id = Some(run);
             result.bookmark_sha256 = digest.map(str::to_owned);
@@ -229,14 +245,14 @@ fn start_with(
         }
         Ok(Submission::Queued(run)) => {
             store
-                .retain_t3_submission(key, digest, Some(run), now)
+                .retain_t3_submission(key, digest, Some(run), prior, now)
                 .map_err(|_| uncertain())?;
             Err(error(409, "t3_context_queued"))
         }
         Err(DeliveryError::Unconfirmed) => {
             if digest.is_some() {
                 store
-                    .retain_t3_submission(key, digest, None, now)
+                    .retain_t3_submission(key, digest, None, None, now)
                     .map_err(|_| uncertain())?;
             }
             Err(uncertain())

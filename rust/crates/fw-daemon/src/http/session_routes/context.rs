@@ -93,16 +93,28 @@ fn clear_native(
                 .iter()
                 .skip(usize::from(active))
                 .rev()
-                .find(|m| m.role == "assistant" && !m.partial && m.kind.is_none())
+                .find(|m| matches!(m.role.as_str(), "assistant" | "user"))
+                .filter(|m| {
+                    m.role == "assistant"
+                        && !m.partial
+                        && m.kind.is_none()
+                        && !m.awaiting_tool_result()
+                })
                 .ok_or_else(|| error(409, "no_handoff_source"))?;
             Some(last.content.as_str())
         }
     };
     if history.is_empty() {
-        return Err(error(409, "context_already_empty"));
+        return if store.clear_pending_bookmark(&thread, now).map_err(fail)? {
+            Ok(None)
+        } else {
+            Err(error(409, "context_already_empty"))
+        };
     }
     let plan = thread.manual_clear(source, now).map_err(|err| match err {
-        crate::threads::StoreError::InvalidInput(_) if source.is_some() => error(409, "no_handoff_source"),
+        crate::threads::StoreError::InvalidInput(_) if source.is_some() => {
+            error(409, "no_handoff_source")
+        }
         other => fail(other),
     })?;
     let bundle = store.commit_auto_clear(plan).map_err(fail)?;

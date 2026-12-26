@@ -433,7 +433,10 @@ pub(super) fn admit_thread<'a>(
                                 } else {
                                     tail == expected.len()
                                 };
-                                matches_browser_turn(&client_history[idx], snap_msg)
+                                // A truncated prefix cannot authenticate a boundary.
+                                // Rebuild from disk before marking the snapshot verified.
+                                client_history[idx]["content"] == snap_msg.content
+                                    && client_history[idx]["role"] == snap_msg.role
                                     && tail_ok
                                     && expected.iter().enumerate().all(|(offset, msg)| {
                                         matches_browser_turn(&client_history[idx + 1 + offset], msg)

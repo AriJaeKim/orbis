@@ -57,6 +57,15 @@ pub(crate) fn attach_tool_calls(metadata: &mut Map<String, Value>, calls: Option
 }
 
 impl ThreadMessage {
+    pub(crate) fn awaiting_tool_result(&self) -> bool {
+        matches!(
+            self.finish_reason.as_deref(),
+            Some("tool_calls" | "tool_use" | "function_call")
+        ) || self.tool_calls().iter().any(|call| {
+            !matches!(call.status.as_deref(), Some("ok" | "error"))
+        })
+    }
+
     fn meta_str(&self, key: &str) -> Option<&str> {
         self.metadata.as_ref()?.get(key)?.as_str()
     }

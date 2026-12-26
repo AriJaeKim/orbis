@@ -102,6 +102,18 @@ fn context_actions_t3_validate_the_reply_before_publishing_a_bookmark() {
         ),
         (json!({"text": {"value":"nested"}}), "no_handoff_source"),
         (
+            json!({"text":"working", "finishReason":"tool_calls"}),
+            "no_handoff_source",
+        ),
+        (
+            json!({"text":"working", "toolCalls":[{"id":"a"}]}),
+            "no_handoff_source",
+        ),
+        (
+            json!({"text":"working", "tool_calls":[{"status":"running"}]}),
+            "no_handoff_source",
+        ),
+        (
             json!({"text": "Training embeddings"}),
             "claude_ml_context_excluded",
         ),
@@ -317,6 +329,79 @@ fn context_actions_t3_reconcile_only_the_queued_run_after_reopening() {
             action == ThreadContextAction::ClearAndRestore
         );
     }
+}
+
+#[test]
+fn context_actions_t3_queued_receipts_preserve_newer_manual_bookmarks() {
+    use crate::threads::bookmark::{ThreadBookmarkSaveRequest, bookmark_restore_state};
+    for action in [
+        ThreadContextAction::ClearAndRestore,
+        ThreadContextAction::ClearContext,
+    ] {
+        let (dir, db, threads) = setup();
+        let key = ThreadKey::parse("t3:mcp:1").unwrap();
+        let now = Utc::now();
+        let store = threads.lock().unwrap().clone();
+        let save = |text| {
+            let input: ThreadBookmarkSaveRequest =
+                serde_json::from_value(json!({"summary":text})).unwrap();
+            store.save_bookmark(&key, input.into(), now).unwrap()
+        };
+        save("original");
+        let mut result = response(action);
+        let queued = start_with(dir.path(), &threads, &key, &mut result, now, |_, _| {
+            let mut data = started();
+            data["delivery"] = json!("queued");
+            Ok(data)
+        });
+        assert_eq!(queued.unwrap_err().status, 409);
+        let newer = save("manual notes");
+        let before = store.thread_profile(&key).unwrap();
+        let reopened = ThreadStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reconcile(dir.path(), "mcp:1", &reopened, &key, now)
+                .unwrap_err()
+                .status,
+            409
+        );
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:1')",
+        )
+        .unwrap();
+        reconcile(dir.path(), "mcp:1", &reopened, &key, now).unwrap();
+        let (profile, current) = reopened.load_bookmark_with_profile(&key).unwrap();
+        assert!(profile.pending_t3_context.is_none());
+        assert_eq!(profile.runtime, before.runtime);
+        assert!(bookmark_restore_state(&profile, current.as_ref()).needs_restore);
+        assert_eq!(current.unwrap(), newer);
+        // A subsequent action gets past reconciliation and reaches transport.
+        let attempt = start_with(dir.path(), &threads, &key, &mut result, now, |_, _| {
+            Err(DeliveryError::Unavailable)
+        });
+        assert_eq!(attempt.unwrap_err().status, 503);
+        assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), newer);
+    }
+}
+
+#[test]
+fn context_actions_t3_clean_receipt_cannot_overwrite_a_save_during_dispatch() {
+    use crate::threads::bookmark::ThreadBookmarkSaveRequest;
+    let (dir, _db, threads) = setup();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let now = Utc::now();
+    let store = threads.lock().unwrap().clone();
+    let mut result = response(ThreadContextAction::ClearContext);
+    let err = start_with(dir.path(), &threads, &key, &mut result, now, |_, _| {
+        let input: ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"saved during dispatch"})).unwrap();
+        store.save_bookmark(&key, input.into(), now).unwrap();
+        Ok(started())
+    })
+    .unwrap_err();
+    assert_eq!(err.status, 502);
+    let (profile, current) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.runtime.last_clear.is_none());
+    assert_eq!(current.unwrap().bookmark.summary, "saved during dispatch");
 }
 
 #[test]

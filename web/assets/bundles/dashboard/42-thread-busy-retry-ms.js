@@ -18,6 +18,8 @@
         try {
           const rows = Array.from(document.querySelectorAll("#orchStream .orch-entry"));
           const turns = [];
+          // Keep JSON valid when an emoji straddles the UTF-16 history limit.
+          const preview = text => text.slice(0, 1400).replace(/[\uD800-\uDBFF]$/, "");
           for (const el of rows) {
             if (el.querySelector(".orch-send-state button")) continue;
             // Only real turns go back to the model: system rows (failure/stop notes) never do.
@@ -26,12 +28,12 @@
             const raw = (el.dataset && el.dataset.rawMessage) || el.querySelector(".fw-md")?.textContent || "";
             const txt = String(raw).trim();
             if (!txt) continue;
-            turns.push({ role: k, content: txt.slice(0, 1400) });
+            turns.push({ role: k, content: preview(txt) });
           }
           const current = String(prompt || "").trim();
           const shown = submitOpts?.displayText ?? current;
           const last = turns.at(-1);
-          if (last?.role === "user" && last.content === shown.slice(0, 1400)) {
+          if (last?.role === "user" && last.content === preview(shown)) {
             turns.pop();
           }
           return turns.slice(-10);

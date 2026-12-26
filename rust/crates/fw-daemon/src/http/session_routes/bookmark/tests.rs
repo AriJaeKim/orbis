@@ -68,6 +68,60 @@ fn context_actions_keep_transcript_and_commit_only_fresh_history() {
 }
 
 #[test]
+fn context_actions_clear_pending_bookmark_even_without_active_messages() {
+    let dir = TempDir::new("empty-pending-bookmark");
+    let root = dir.path();
+    let id = "main-console";
+    let clear = |status| request(root, "POST", id, "context", r#"{"action":"clear_context"}"#, status);
+    let store = ThreadStore::open(root).unwrap();
+    for after_reset in [false, true] {
+        if after_reset {
+            request(root, "POST", id, "messages", r#"{"role":"user","content":"old text"}"#, 201);
+            clear(200);
+        }
+        let before = store.get_thread(id).unwrap();
+        assert!(before.verified_history().unwrap().0.is_empty());
+        assert_eq!(clear(409)["error"]["code"], "context_already_empty");
+        request(root, "POST", id, "bookmark", r#"{"summary":"old notes"}"#, 200);
+        let bookmark = || request(root, "GET", id, "bookmark", "", 200);
+        assert_eq!(bookmark()["restore_state"]["needs_restore"], true);
+        assert_eq!(clear(200)["action"], "clear_context");
+        let after = bookmark();
+        assert_eq!(after["restore_state"]["needs_restore"], false);
+        assert_eq!(after["bookmark"]["summary"], crate::threads::ThreadRecord::reset_marker());
+        assert_eq!(store.get_thread(id).unwrap(), before);
+        assert_eq!(clear(409)["error"]["code"], "context_already_empty");
+    }
+}
+
+#[test]
+fn context_actions_refuse_unfinished_tool_turns_without_reusing_older_replies() {
+    let dir = TempDir::new("tool-turn");
+    let root = dir.path();
+    let id = "main-console";
+    let store = ThreadStore::open(root).unwrap();
+    let restore = |status| request(root, "POST", id, "context", r#"{"action":"clear_and_restore"}"#, status);
+    request(root, "POST", id, "messages", r#"{"role":"assistant","content":"previous"}"#, 201);
+    for reason in ["tool_calls", "tool_use", "function_call"] {
+        request(root, "POST", id, "messages",
+            &json!({"role":"assistant","content":"checking","finish_reason":reason}).to_string(), 201);
+        assert_eq!(restore(409)["error"]["code"], "no_handoff_source");
+    }
+    for status in [Value::Null, json!("ok")] {
+        store.append_message_with_metadata(id, crate::threads::NewMessage {
+            id: None, role: "assistant".into(), content: "current reply".into(),
+            finish_reason: None, partial: false,
+        }, Some(json!({"tool_calls":[{"tool_call_id":"check","status":status}]})), Utc::now()).unwrap();
+        if status.is_null() {
+            assert_eq!(restore(409)["error"]["code"], "no_handoff_source");
+            assert!(store.get_thread(id).unwrap().clear_events.is_empty());
+        } else {
+            assert!(restore(200)["bookmark_sha256"].is_string());
+        }
+    }
+}
+
+#[test]
 fn context_actions_require_auth_and_a_safe_handoff_source() {
     let dir = TempDir::new("context-auth");
     let root = dir.path();

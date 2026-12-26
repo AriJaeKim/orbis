@@ -7,6 +7,25 @@ const asset = name => readFileSync("web/assets/" + name, "utf8");
 const asModule = text => "data:text/javascript;base64," + Buffer.from(text).toString("base64");
 const page = require("./support/web_page.cjs").rawPage();
 
+test("browser history truncates at a complete character and omits the pending prompt", () => {
+  const dashboard = require("./support/web_page.cjs").dashboardPage();
+  const start = dashboard.indexOf("const historyPayload = submitOpts?.history");
+  const end = dashboard.indexOf("window.chatContext?.begin(", start);
+  assert.ok(start !== -1 && end > start);
+  const prefix = "x".repeat(1399);
+  const prompt = prefix + "\u{1F30D} continue";
+  const row = (kind, rawMessage) => ({ dataset: { kind, rawMessage }, querySelector: () => null });
+  const history = vm.runInNewContext(dashboard.slice(start, end) + "historyPayload", {
+    ownsView: () => true, submitOpts: {}, prompt,
+    document: { querySelectorAll: () => [
+      row("assistant", prefix + "\u{1F30D} handoff"), row("user", prompt),
+    ] },
+  });
+  assert.equal(history.length, 1);
+  assert.equal(history[0].role, "assistant");
+  assert.equal(history[0].content, prefix);
+});
+
 async function setup(id, respond) {
   const nodes = {};
   const calls = [];

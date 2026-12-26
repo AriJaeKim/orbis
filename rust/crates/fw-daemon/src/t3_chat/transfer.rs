@@ -46,11 +46,12 @@ pub(crate) fn checkpoint(root_dir: &Path, dir: &Path, node: &str, id: &str) -> O
     let db = open(dir).ok()?;
     let sql = format!("SELECT substr(t.title,1,160),
         coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
-        (SELECT substr(json_extract(payload_json,'$.text'),1,?2)
+        (SELECT CASE WHEN {} THEN substr(json_extract(payload_json,'$.text'),1,?2) END
          FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id
-         AND role='assistant' AND coalesce(json_extract(payload_json,'$.streaming'),0)=0
+         AND role='assistant'
          ORDER BY created_at DESC,message_id DESC LIMIT 1)
-        {ACTIVE} AND t.thread_id=?1 AND json_extract(t.payload_json,'$.lineage.parentThreadId') IS NULL");
+        {ACTIVE} AND t.thread_id=?1 AND json_extract(t.payload_json,'$.lineage.parentThreadId') IS NULL",
+        super::context::COMPLETE_REPLY);
     let (title, path, summary): (String, String, Option<String>) = db
         .query_row(&sql, rusqlite::params![id, SUMMARY_BYTES as i64 + 1], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -79,20 +80,32 @@ pub(crate) fn checkpoint(root_dir: &Path, dir: &Path, node: &str, id: &str) -> O
         resumed_thread_id: None,
         updated_at_secs: chrono::Utc::now().timestamp(),
     };
-    prefer_bookmark(root_dir, &mut c)?;
+    prefer_bookmark(root_dir, dir, &mut c)?;
     c.sanitize().ok()?;
     Some(c)
 }
 
-pub(crate) fn prefer_bookmark(root: &Path, c: &mut Checkpoint) -> Option<()> {
+pub(crate) fn prefer_bookmark(root: &Path, dir: &Path, c: &mut Checkpoint) -> Option<()> {
     let store = crate::threads::ThreadStore::open(root).ok()?;
     let key = crate::threads::ThreadKey::parse(&format!("t3:{}", c.source_thread_id)).ok()?;
     if !crate::t3_handoff::profile_ready(root, &c.source_thread_id).ok()? {
         return None;
     }
+    super::context::reconcile(dir, &c.source_thread_id, &store, &key, chrono::Utc::now()).ok()?;
     let (profile, verified) = store.load_bookmark_with_profile(&key).ok()?;
+    if profile.pending_t3_context.is_some() {
+        return None;
+    }
     c.ml_tainted |= profile.bindings.ml_claude_excluded == Some(true) || excluded(c);
     if let Some(v) = verified {
+        // A reset supersedes both the last projected answer and any cached
+        // checkpoint. Preserve its generation without exporting old text.
+        if v.is_context_reset() {
+            c.handoff_summary = "Context cleared.".into();
+            c.bookmark_sha256 = Some(v.bookmark.content_sha256);
+            c.generation = Some(v.bookmark.generation);
+            return Some(());
+        }
         use crate::dispatch_eval::ml_isolation::{handoff_has_ml, packet_has_ml, snapshot_fields};
         let text = &v.bookmark.summary;
         let snapshot = snapshot_fields(text).filter(|(provider, _, _)| *provider == "t3" && v.is_summary_only());

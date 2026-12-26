@@ -86,6 +86,10 @@ impl VerifiedBookmark {
             && self.bookmark.next_step.is_none()
     }
 
+    pub(crate) fn is_context_reset(&self) -> bool {
+        self.is_summary_only() && super::auto_clear::is_reset(&self.bookmark.summary)
+    }
+
     pub fn paths(&self) -> BookmarkPaths {
         BookmarkPaths {
             json_path: self.json_path.to_string_lossy().into_owned(),
@@ -156,7 +160,7 @@ pub fn bookmark_restore_state(
     let runtime = &profile.runtime;
     let needs_restore = latest.is_some_and(|verified| {
         verified.bookmark.source != BookmarkSource::AutoCompact
-            && !(verified.is_summary_only() && super::auto_clear::is_reset(&verified.bookmark.summary))
+            && !verified.is_context_reset()
             && runtime.last_restore_sha.as_deref()
                 != Some(verified.bookmark.content_sha256.as_str())
     });

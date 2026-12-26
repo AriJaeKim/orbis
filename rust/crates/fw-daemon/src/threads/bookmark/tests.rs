@@ -812,13 +812,14 @@ fn context_actions_t3_clean_marker_tolerates_offline_mirror_and_rolls_back_on_pr
     let prior = store.save_bookmark(&key, sample_input("original"), now).unwrap();
     let mirror = fs::read(&path).unwrap();
     store.fail_profile_write = true;
-    assert!(store.confirm_t3_clear(&key, None, now).is_err());
+    let digest = Some(prior.bookmark.content_sha256.as_str());
+    assert!(store.confirm_t3_clear(&key, None, digest, now).is_err());
     assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), prior);
     assert_eq!(fs::read(&path).unwrap(), mirror);
     store.fail_profile_write = false;
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    store.confirm_t3_clear(&key, None, now).unwrap();
+    store.confirm_t3_clear(&key, None, digest, now).unwrap();
     let (profile, latest) = store.load_bookmark_with_profile(&key).unwrap();
     assert_eq!(profile.runtime.last_bookmark_warning.as_deref(), Some(transaction::MIRROR_WARNING));
     assert_eq!(latest.unwrap().bookmark.summary, crate::threads::ThreadRecord::reset_marker());
