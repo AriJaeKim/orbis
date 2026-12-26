@@ -145,6 +145,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("agent_rules", "<fw>/SHARED_AGENT_RULES.md", ExternalText, "agent_rules", None),
     store!("agent_rules_lock", "<fw>/agent-rules.lock", LockOrLog, "agent_rules", None),
     store!("x_watch_config", "<fw>/x-watch-config.json", ExternalJson, "x_watch", None),
+    store!("x_watch_quarantine", "<fw>/x-watch-quarantine.json", ExternalJson, "x_watch", None),
     store!("x_watch_lock", "<fw>/x-watch-config.json.lock", LockOrLog, "x_watch", None),
     // Created by the first recorded tool call or subagent trace.
     store!("trace_history", "trace-history.sqlite3", CanonicalSqlite, "trace_history::store", None),

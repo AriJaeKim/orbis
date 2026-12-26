@@ -32,6 +32,7 @@ impl super::service::RetryState {
     pub(super) fn forget_busy(&mut self, occurrence_id: &str) {
         self.busy_since.remove(occurrence_id);
         self.monitor_seen.remove(occurrence_id);
+        self.lease_reserved.remove(occurrence_id);
     }
 
     /// [`Self::forget_busy`] for every run that is not queued.
@@ -40,6 +41,7 @@ impl super::service::RetryState {
             self.waiting.iter().map(|entry| &entry.run.occurrence_id).collect();
         self.busy_since.retain(|id, _| queued.contains(id));
         self.monitor_seen.retain(|id, _| queued.contains(id));
+        self.lease_reserved.retain(|id| queued.contains(id));
     }
 }
 

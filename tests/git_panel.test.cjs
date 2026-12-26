@@ -25,7 +25,7 @@ async function render(snapshot, response, gitResponse) {
   const gBody = element();
   const requests = [];
   await panel.runInNewContext({
-    AbortController, setTimeout, clearTimeout, document: { createElement: element }, gBody, isDemo: false, curRoot: "", liveData: snapshot,
+    AbortController, setTimeout, clearTimeout, document: { createElement: element }, gBody, isDemoMode: () => false, curRoot: "", liveData: snapshot,
     async fetch(url, options) {
       if (url === "/v1/live") {
         assert.ok(options.signal instanceof AbortSignal);

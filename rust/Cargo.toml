@@ -4,7 +4,7 @@ members = ["crates/fw-contract", "crates/fw-core", "crates/fw-hooks", "crates/fw
 default-members = ["crates/fw-contract", "crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp", "crates/fw-auth", "crates/fw-http-proto", "crates/fw-ml-onnx"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 publish = false

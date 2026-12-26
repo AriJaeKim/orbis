@@ -24,8 +24,13 @@ type RefillAdmission<'a> = &'a mut dyn FnMut(usize, &crate::toggles::ToggleState
 type PromptApproval<'a> = &'a mut dyn FnMut(&str, &crate::toggles::ToggleState) -> bool;
 type PrePersistCheck<'a> = &'a mut dyn FnMut(&crate::threads::ThreadStore) -> Result<(), ServiceError>;
 
-/// The callbacks run under the creation lock before the write. The flag is set only after the write succeeds.
-type RefillDispatch<'a> = (RefillAdmission<'a>, PromptApproval<'a>, &'a mut bool);
+/// Takes the permanent, replicated launch reservation. It calls other computers, so it runs
+/// without the creation lock, after every local check and before the worker starts.
+pub(crate) type LaunchReservation<'a> = &'a mut dyn FnMut() -> Result<(), ServiceError>;
+
+/// The first two callbacks run under the creation lock before the write. The flag is set only
+/// after the write succeeds.
+type RefillDispatch<'a> = (RefillAdmission<'a>, PromptApproval<'a>, LaunchReservation<'a>, &'a mut bool);
 
 #[derive(Debug)]
 pub(crate) struct RefillFailure {
@@ -370,10 +375,11 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
         admit: RefillAdmission<'_>,
+        reserve: LaunchReservation<'_>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), RefillFailure> {
         let mut persisted = false;
-        self.start_delegate(input, None, effort, None, Some((admit, &mut approve_prompt, &mut persisted)), now)
+        self.start_delegate(input, None, effort, None, Some((admit, &mut approve_prompt, reserve, &mut persisted)), now)
             .map(|(run, plan, _)| (run, plan))
             .map_err(|error| RefillFailure { error, persisted })
     }

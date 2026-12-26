@@ -32,10 +32,18 @@ pub struct ToggleStore {
     pub(super) policy_path: PathBuf,
 }
 
-// Assume one daemon process per state directory. This mutex is process-local.
-// Independently constructed route and worker stores must serialize read-modify-write.
-// Atomic replacement already gives readers a complete old or new snapshot.
+// Process-local half of [`WriteGuard`]. Readers that only need a stable view inside this
+// process take it alone: atomic replacement gives them a complete old or new snapshot.
 pub(super) static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held across a whole read-modify-write of `toggles.json`. Two daemons can share one state
+/// directory (`--shared-state`), so the sidecar lock serializes them as well as the threads
+/// here. The sidecar field is first so that it is released before the mutex.
+#[must_use = "keep the guard until the change is saved"]
+pub(super) struct WriteGuard {
+    _sidecar: fw_core::storage::SidecarLock,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
 
 // Legacy provider fields are a projection only. In particular, an old
 // providers.colab.always_active value cannot turn keep-warm back on.
@@ -145,6 +153,21 @@ impl ToggleStore {
         self.apply_patch_with_mirror(patch, now_ms, |_| Ok(()))
     }
 
+    /// Wait for every other writer of this store, in this process and in others. Fails with
+    /// `StoreUnavailable` after the shared lock timeout. Not reentrant.
+    pub(super) fn write_guard(&self) -> Result<WriteGuard, ToggleError> {
+        let process = WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
+        let sidecar = crate::storage::store_lock(&self.path().with_extension("json.lock"))
+            .map_err(|_| ToggleError::StoreUnavailable)?;
+        Ok(WriteGuard {
+            _sidecar: sidecar,
+            _process: process,
+        })
+    }
+
     pub(crate) fn apply_patch_with_mirror(
         &self,
         patch: &TogglePatch,
@@ -152,9 +175,7 @@ impl ToggleStore {
         mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
     ) -> Result<ToggleState, ToggleError> {
         patch.validate()?;
-        let _guard = WRITE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.write_guard()?;
         let policy = self.policy()?;
         let mut next = self.load_with_policy(policy.as_ref())?;
         if let Some(settings) = &patch.maximize_usage {
@@ -443,12 +464,13 @@ impl ToggleStore {
         {
             return Err(ToggleError::TooManyProviders);
         }
-        self.commit(next, policy.as_ref(), now_ms, mirror)
+        self.commit(&guard, next, policy.as_ref(), now_ms, mirror)
     }
 
-    /// Finish a change begun under [`WRITE_LOCK`].
+    /// Finish a change that was read under `guard`.
     pub(super) fn commit(
         &self,
+        _guard: &WriteGuard,
         mut next: ToggleState,
         policy: Option<&fw_core::managed_policy::ManagedPolicy>,
         now_ms: i64,
@@ -469,7 +491,7 @@ impl ToggleStore {
             return Err(ToggleError::StoreUnavailable);
         }
         mirror(&next)?;
-        // Another process may have saved since the read. Never replace its newer revision.
+        // An older version writes without the sidecar lock. Never replace its newer revision.
         let unchanged = || match self.load_with_policy(policy) {
             Ok(disk) if disk.persisted_revision == base => Ok(()),
             _ => Err(std::io::Error::other("toggle store changed")),

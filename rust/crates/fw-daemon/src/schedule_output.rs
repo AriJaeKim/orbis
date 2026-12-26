@@ -388,10 +388,15 @@ impl ScheduleService {
                     }
                 }
             } else { None };
-            let attempt = {
+            let (attempt, reserved) = {
                 let mut retries = self.lock_retries();
                 retries.running.insert(run.occurrence_id.clone());
-                prompt_context::Attempt::resuming(retries.monitor_seen.remove(&run.occurrence_id))
+                (
+                    prompt_context::Attempt::resuming(
+                        retries.monitor_seen.remove(&run.occurrence_id),
+                    ),
+                    std::cell::Cell::new(retries.lease_reserved.remove(&run.occurrence_id)),
+                )
             };
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
                 // Earlier runs and claim I/O can consume the remaining busy
@@ -405,10 +410,15 @@ impl ScheduleService {
                 if run.routing_violation().is_some() {
                     return Err("invalid_routing".into());
                 }
-                if self.failover.get().is_some_and(|b|
-                    !b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms)) {
-                    attempt.fence();
-                    return Err("lease_fenced".into());
+                if let Some(b) = self.failover.get() {
+                    // A busy try was refused before submission and keeps its reservation.
+                    if !(reserved.get() && b.can_dispatch())
+                        && !b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms)
+                    {
+                        attempt.fence();
+                        return Err("lease_fenced".into());
+                    }
+                    reserved.set(true);
                 }
                 let run = &*match self.store.prepare_dispatch(run, now_ms, &attempt)? {
                     prompt_context::Prepared::Dispatch(run) => run,
@@ -589,6 +599,9 @@ impl ScheduleService {
                                 .entry(run.occurrence_id.clone())
                                 .or_insert(failed_at_ms);
                             state.keep_monitor_seen(&run.occurrence_id, attempt.take_seen());
+                            if reserved.get() {
+                                state.lease_reserved.insert(run.occurrence_id.clone());
+                            }
                             // Busy console work is eligible on the very next tick, even
                             // when several admissions shared one logical tick time.
                             let ready_at_ms = if reason == STALE_TELEMETRY {

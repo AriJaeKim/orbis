@@ -57,6 +57,13 @@ pub enum RefillMode {
     BurnUntilOnPace,
 }
 
+impl RefillMode {
+    /// The default is left out so that 0.6.0, which does not know this field, can read it.
+    fn is_always(&self) -> bool {
+        *self == Self::Always
+    }
+}
+
 /// One project's share of the refill ceiling.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +91,8 @@ pub struct ProjectPoolSettings {
     #[serde(default)]
     pub preferred_hosts: Vec<String>,
     /// Controls whether automatic refill runs normally or only while burning/catching up.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "RefillMode::is_always")]
+    #[schemars(extend("default" = "always"))]
     pub refill_mode: RefillMode,
 }
 
