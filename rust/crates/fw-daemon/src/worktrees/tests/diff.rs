@@ -85,6 +85,58 @@ fn porcelain_status_quotes_literal_arrows_once_on_both_rename_endpoints() {
 }
 
 #[test]
+fn porcelain_status_disambiguates_arrows_at_rename_boundaries() {
+    let (status, truncated) =
+        process_status_output(b"R  b\0a ->\0R  -> b\0a\0C  ->\0a->b\0", false);
+    assert!(!truncated);
+    assert_eq!(
+        status,
+        "R  \"a ->\" -> b\nR  a -> \"-> b\"\nC  a->b -> \"->\"\n"
+    );
+}
+
+#[test]
+fn porcelain_status_redacts_url_and_key_value_credentials_before_escaping() {
+    for boundary in [b'\t', b'\n', 0x01, 0x7f, 0xff] {
+        for credential in [
+            "https://user:fixture-value@example.invalid/file",
+            "client_secret: fixture-value",
+            "password=fixture-value",
+        ] {
+            let mut raw = b"R  safe\0old".to_vec();
+            raw.push(boundary);
+            raw.extend_from_slice(credential.as_bytes());
+            raw.extend_from_slice(b"\0?? after\0");
+            let (status, truncated) = process_status_output(&raw, false);
+            assert!(!truncated);
+            assert_eq!(
+                status,
+                format!("R  {} -> safe\n?? after\n", secrets::REDACTED)
+            );
+        }
+    }
+}
+
+#[test]
+fn patch_hunks_distinguish_invalid_content_from_literal_octal_text() {
+    let raw = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n\
+                -\xff\n+\\377\n--- a/\xff\n+++ b/\\377\n\
+                diff --git a/g\xfe b/g\xfe\n--- a/g\xfe\n+++ b/g\xfe\n";
+    let patch = process_combined_diff_output(raw, false, 1024, 1024);
+    assert!(!patch.truncated);
+    assert!(
+        patch
+            .diff
+            .contains("-\u{fffd}\n+\\377\n--- a/\u{fffd}\n+++ b/\\377\n")
+    );
+    assert!(
+        patch
+            .diff
+            .ends_with("diff --git a/g\\376 b/g\\376\n--- a/g\\376\n+++ b/g\\376\n")
+    );
+}
+
+#[test]
 fn combined_diff_escapes_invalid_path_bytes_before_applying_display_limits() {
     let raw = b" a\xff | 1 +\n\ndiff --git a/a\xff b/a\xff\n+++ b/a\xff\n";
     let full = process_combined_diff_output(raw, false, 1024, 1024);

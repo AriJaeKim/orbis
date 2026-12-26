@@ -30,16 +30,27 @@ fn push_octal(out: &mut String, bytes: &[u8]) {
     }
 }
 
-/// Octal digits can hide a token boundary, so redact first. Only restore bytes
-/// on intact lines that the redactor neither changed nor dropped at the cap.
+/// Only escape paths in diffstat and file headers, after redaction. In a hunk
+/// literal backslashes are content, so octal escapes could hide a real edit.
 pub(super) fn escape_diff_bytes(bytes: &[u8], redacted: String) -> String {
     if !redacted.contains(char::REPLACEMENT_CHARACTER) {
         return redacted;
     }
     let mut text = String::with_capacity(redacted.len());
     let raw = bytes.split_inclusive(|&b| b == b'\n');
+    let mut in_hunk = false;
     for (line, original) in redacted.split_inclusive('\n').zip(raw) {
-        if line.contains(char::REPLACEMENT_CHARACTER) && String::from_utf8_lossy(original) == line {
+        // Hunk lines can themselves start with --- or +++. Only a new file
+        // header at column zero returns us to Git's pathname fields.
+        if original.starts_with(b"@@") {
+            in_hunk = true;
+        } else if is_patch_header_line(original) {
+            in_hunk = false;
+        }
+        if !in_hunk
+            && line.contains(char::REPLACEMENT_CHARACTER)
+            && String::from_utf8_lossy(original) == line
+        {
             for chunk in original.utf8_chunks() {
                 text.push_str(chunk.valid());
                 push_octal(&mut text, chunk.invalid());
@@ -144,24 +155,25 @@ pub(super) fn process_combined_diff_output(
 /// Porcelain -z paths are unquoted. Escape literal backslashes separately
 /// from invalid bytes so a literal `\377` cannot impersonate a raw 0xff.
 fn push_status_path(status: &mut String, path: &[u8]) {
-    let start = status.len();
-    let mut quote = false;
-    for (index, chunk) in path.utf8_chunks().enumerate() {
-        // A token after an invalid byte must still match before we join it to octal digits.
-        if index > 0
-            && !chunk.valid().is_empty()
-            && fw_core::secrets::looks_like_raw_secret(chunk.valid(), false)
-        {
-            status.truncate(start);
+    // Escapes such as \t and \377 can erase a word boundary before a URL,
+    // key or token. Check the unescaped path with the full output redactor.
+    if path.iter().any(u8::is_ascii_control) || str::from_utf8(path).is_err() {
+        let raw = String::from_utf8_lossy(path);
+        if redact_multiline(&raw) != raw {
             status.push_str(fw_core::secrets::REDACTED);
             return;
         }
+    }
+    let start = status.len();
+    let mut quote = false;
+    for chunk in path.utf8_chunks() {
         let part = quote_git_patch_path(chunk.valid());
         if let Some(inner) = part.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             quote = true;
             status.push_str(inner);
         } else {
-            quote |= part.contains(" -> ");
+            // A leading or trailing arrow can borrow a space from the separator.
+            quote |= part.split(' ').any(|word| word == "->");
             status.push_str(&part);
         }
         quote |= !chunk.invalid().is_empty();
