@@ -3,7 +3,7 @@
 use super::git::{
     collect_filter_drivers, git_command, neutralize_filter_drivers, run_git_bounded_with_timeout,
 };
-use super::redaction::{redact_output_bytes, sanitized_stderr_bounded};
+use super::redaction::{redact_multiline, redact_output_bytes, sanitized_stderr_bounded};
 use super::validation::validate_existing_safe_dir;
 #[cfg(test)]
 use super::{BEFORE_DIFF_PHASE_HOOK, STAT_BYTES_OVERRIDE};
@@ -13,6 +13,7 @@ use super::{
     REDACTION_READ_MARGIN_BYTES, WorktreeDiff, WorktreeError,
 };
 use crate::{storage::is_reparse_or_symlink, subprocess_runner::truncate_utf8_str};
+use fw_core::diff_helpers::quote_git_patch_path;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -108,6 +109,52 @@ pub(super) fn process_combined_diff_output(
     }
 }
 
+/// Keep the line-oriented status API. Porcelain v1 -z sends the destination first
+/// and a separate source for moves/copies. Never display half a record.
+pub(super) fn process_status_output(stdout: &[u8], mut truncated: bool) -> (String, bool) {
+    let raw = String::from_utf8_lossy(stdout);
+    let mut records = raw.split_inclusive('\0').map(|s| s.strip_suffix('\0'));
+    let mut status = String::with_capacity(raw.len());
+    while let Some(record) = records.next() {
+        let Some((xy, rest)) = record.and_then(|s| s.split_at_checked(2)) else {
+            truncated = true;
+            break;
+        };
+        let Some(path) = rest.strip_prefix(' ').filter(|p| !p.is_empty()) else {
+            truncated = true;
+            break;
+        };
+        let source = if xy.contains(['R', 'C']) {
+            let Some(from) = records.next().flatten().filter(|p| !p.is_empty()) else {
+                truncated = true;
+                break;
+            };
+            Some(from)
+        } else {
+            None
+        };
+        status.push_str(xy);
+        status.push(' ');
+        if let Some(from) = source {
+            status.push_str(&quote_git_patch_path(from));
+            status.push_str(" -> ");
+        }
+        status.push_str(&quote_git_patch_path(path));
+        status.push('\n');
+    }
+    let mut status = redact_multiline(&status);
+    // Escaping control characters and rendering rename arrows can expand the input.
+    if status.len() > MAX_STATUS_BYTES {
+        let end = status.as_bytes()[..MAX_STATUS_BYTES]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        status.truncate(end);
+        truncated = true;
+    }
+    (status, truncated)
+}
+
 pub(super) fn run_worktree_diff_commands<F>(
     make_cmd: F,
     cap: usize,
@@ -155,7 +202,15 @@ where
     };
 
     let mut status_cmd = filtered_cmd();
-    status_cmd.args(["status", "--porcelain=v1", "--ignore-submodules=all", "--"]);
+    status_cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignore-submodules=all",
+        "--",
+    ]);
     let status_out = run_phase(status_cmd, MAX_STATUS_BYTES, &remaining)?;
     if !status_out.status.success() {
         return Err(WorktreeError::GitFailed {
@@ -189,7 +244,8 @@ where
         });
     }
 
-    let status_text = redact_output_bytes(&status_out.stdout, status_out.stdout_truncated);
+    let (status, status_truncated) =
+        process_status_output(&status_out.stdout, status_out.stdout_truncated);
     let mut processed =
         process_combined_diff_output(&diff_out.stdout, diff_out.stdout_truncated, max_stat, cap);
 
@@ -219,8 +275,8 @@ where
     }
 
     Ok(WorktreeDiff {
-        status: status_text,
-        status_truncated: status_out.stdout_truncated,
+        status,
+        status_truncated,
         diff_stat: processed.diff_stat,
         stat_truncated: processed.stat_truncated,
         diff: processed.diff,
@@ -229,7 +285,7 @@ where
     })
 }
 
-/// Inspect a Git worktree read-only (`git status --porcelain=v1` and a single bounded,
+/// Inspect a Git worktree read-only (`git status --porcelain=v1 -z` and a single bounded,
 /// UTF-8 char-boundary safe, secret-redacted `git diff --patch-with-stat`).
 pub fn worktree_diff(
     worktree_path: &Path,
@@ -260,7 +316,7 @@ pub(super) struct ReviewMetadata {
 }
 
 /// Validate Git's per-path raw and numstat records emitted together by `diff --raw --numstat -z`.
-/// With `--no-renames`, each raw header/path pair is followed by its numstat/path pair.
+/// Git emits all raw records first, then numstat records in the same order.
 pub(super) fn parse_review_metadata(bytes: &[u8], truncated: bool) -> ReviewMetadata {
     let incomplete = || ReviewMetadata {
         binary_contents_unreviewed: false,
@@ -280,16 +336,13 @@ pub(super) fn parse_review_metadata(bytes: &[u8], truncated: bool) -> ReviewMeta
     if bytes.last() != Some(&0) {
         return incomplete();
     }
-    let records: Vec<&[u8]> = bytes[..bytes.len() - 1].split(|b| *b == 0).collect();
-    let mut i = 0;
+    let mut records = bytes[..bytes.len() - 1].split(|b| *b == 0).peekable();
     let mut raw_entries = Vec::new();
-    while i < records.len() && records[i].starts_with(b":") {
-        let header = records[i];
-        i += 1;
-        let Some(raw_path) = records.get(i).copied().filter(|path| !path.is_empty()) else {
+    let mut submodule = false;
+    while let Some(header) = records.next_if(|record| record.starts_with(b":")) {
+        let Some(raw_path) = records.next().filter(|path| !path.is_empty()) else {
             return incomplete();
         };
-        i += 1;
         let fields: Vec<&[u8]> = header.split(|b| *b == b' ').collect();
         if fields.len() != 5
             || fields[0].len() != 7
@@ -303,51 +356,51 @@ pub(super) fn parse_review_metadata(bytes: &[u8], truncated: bool) -> ReviewMeta
                 .iter()
                 .chain(fields[3])
                 .all(|b| b.is_ascii_hexdigit())
-            || fields[4].len() != 1
-            || !matches!(fields[4][0], b'A' | b'M' | b'D' | b'T' | b'U' | b'X' | b'B')
         {
             return incomplete();
         }
-        raw_entries.push((raw_path, fields[0][1..].to_vec(), fields[1].to_vec()));
-    }
-    if i == 0 {
-        return incomplete();
+        let destination = match fields[4] {
+            b"A" | b"M" | b"D" | b"T" | b"U" | b"X" | b"B" => None,
+            [b'R' | b'C', b'0', b'0'..=b'9', b'0'..=b'9'] | b"R100" | b"C100" => {
+                let Some(path) = records.next().filter(|path| !path.is_empty()) else {
+                    return incomplete();
+                };
+                Some(path)
+            }
+            _ => return incomplete(),
+        };
+        submodule |= &fields[0][1..] == b"160000" || fields[1] == b"160000";
+        raw_entries.push((raw_path, destination));
     }
     let mut binary = false;
-    let mut submodule = false;
-    for (raw_path, old_mode, new_mode) in raw_entries {
-        let Some(stat) = records.get(i).copied() else {
+    for (raw_path, destination) in raw_entries {
+        let Some(stat) = records.next() else {
             return incomplete();
         };
-        i += 1;
-        let stat_parts: Vec<&[u8]> = stat.split(|b| *b == b'\t').collect();
-        if stat_parts.len() != 3 || stat_parts[0].is_empty() || stat_parts[1].is_empty() {
+        let mut parts = stat.splitn(3, |b| *b == b'\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
             return incomplete();
-        }
-        let stat_path = if stat_parts[2].is_empty() {
-            let Some(path) = records.get(i) else {
-                return incomplete();
-            };
-            i += 1;
-            *path
-        } else {
-            stat_parts[2]
         };
-        if stat_path != raw_path
-            || !stat_parts[0]
-                .iter()
-                .all(|b| b.is_ascii_digit() || *b == b'-')
-            || !stat_parts[1]
-                .iter()
-                .all(|b| b.is_ascii_digit() || *b == b'-')
-            || (stat_parts[0] == b"-") != (stat_parts[1] == b"-")
+        if added == b"-" && deleted == b"-" {
+            binary = true;
+        } else if added.is_empty()
+            || deleted.is_empty()
+            || !added.iter().chain(deleted).all(u8::is_ascii_digit)
         {
             return incomplete();
         }
-        binary |= stat_parts[0] == b"-";
-        submodule |= old_mode == b"160000" || new_mode == b"160000";
+        // A rename/copy has an empty third field, then two NUL-terminated paths.
+        if let Some(dest) = destination {
+            if !path.is_empty() || records.next() != Some(raw_path) || records.next() != Some(dest)
+            {
+                return incomplete();
+            }
+        } else if path != raw_path {
+            return incomplete();
+        }
     }
-    if i != records.len() {
+    if records.next().is_some() {
         return incomplete();
     }
     ReviewMetadata {
