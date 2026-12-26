@@ -1,6 +1,22 @@
 #[test]
 fn workload_balancer_concurrent_write_placements_reserve_before_compilation() {
+    check_concurrent_placements(false);
+    check_concurrent_placements(true);
+}
+
+fn check_concurrent_placements(staggered: bool) {
     let (root, svc, stub) = session_harness();
+    if staggered {
+        let patch = json!({"engine_settings":{
+            "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",
+            "phone_https_bridge":false, "parallel_streams":null, "prefix_stagger_ms":30000,
+            "slot_refill":{"enabled":false,"min_active_streams":1},
+            "limits":{"max_concurrent_agents":null,"max_open_prs":null,"max_backlog_items":null}
+        }});
+        ToggleStore::new(&root)
+            .apply_patch(&serde_json::from_value(patch).unwrap(), 123)
+            .unwrap();
+    }
     let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
     balancer
         .patch_policy(
@@ -62,5 +78,12 @@ fn workload_balancer_concurrent_write_placements_reserve_before_compilation() {
     statuses.sort();
     assert_eq!(statuses, [201, 201, 503]);
     assert_eq!(svc.active_write_count(), Some(2));
-    assert_eq!(stub.recorded_runs().len(), 3);
+    assert_eq!(stub.recorded_runs().len(), if staggered { 1 } else { 3 });
+    if staggered {
+        for id in ["write1", "write2", "write3"] {
+            if svc.get_delegate(id).is_ok() {
+                svc.cancel_delegate(id, None, Utc::now()).unwrap();
+            }
+        }
+    }
 }
