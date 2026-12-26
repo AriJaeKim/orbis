@@ -61,6 +61,61 @@ fn porcelain_status_keeps_paths_together_and_escapes_control_characters() {
 }
 
 #[test]
+fn porcelain_status_distinguishes_invalid_bytes_from_literal_octal_and_unicode() {
+    let mut bytes = "R  東京".as_bytes().to_vec();
+    bytes.extend_from_slice(b"\xff\t\0old\xfe\0?? \\377\0?? \xff\0");
+    bytes.extend_from_slice("?? \u{fffd}\0".as_bytes());
+    let (status, truncated) = process_status_output(&bytes, false);
+    assert!(!truncated);
+    assert_eq!(
+        status,
+        "R  \"old\\376\" -> \"東京\\377\\t\"\n?? \"\\\\377\"\n?? \"\\377\"\n?? \u{fffd}\n"
+    );
+}
+
+#[test]
+fn porcelain_status_quotes_literal_arrows_once_on_both_rename_endpoints() {
+    let (status, truncated) =
+        process_status_output(b"R  new -> name\0old -> name\t\0?? a -> b\0", false);
+    assert!(!truncated);
+    assert_eq!(
+        status,
+        "R  \"old -> name\\t\" -> \"new -> name\"\n?? \"a -> b\"\n"
+    );
+}
+
+#[test]
+fn combined_diff_escapes_invalid_path_bytes_before_applying_display_limits() {
+    let raw = b" a\xff | 1 +\n\ndiff --git a/a\xff b/a\xff\n+++ b/a\xff\n";
+    let full = process_combined_diff_output(raw, false, 1024, 1024);
+    assert_eq!(full.diff_stat, " a\\377 | 1 +\n");
+    assert_eq!(full.diff, "diff --git a/a\\377 b/a\\377\n+++ b/a\\377\n");
+    let capped = process_combined_diff_output(raw, false, 11, full.diff.len() - 1);
+    assert!(capped.stat_truncated && capped.truncated);
+    assert_eq!(capped.diff.len(), full.diff.len() - 1);
+}
+
+#[test]
+fn invalid_byte_escapes_never_restore_secrets_or_incomplete_patch_lines() {
+    let token = ["ghp_", "0123456789abcdef0123456789"].concat();
+    let mut raw = b"diff --git a/a\xff b/a\xff\n+++ b/\xfe".to_vec();
+    raw.extend_from_slice(token.as_bytes());
+    raw.extend_from_slice(b"\n+partial\xff");
+    let diff = process_combined_diff_output(&raw, true, 1024, 1024);
+    assert!(diff.truncated);
+    assert_eq!(
+        diff.diff,
+        format!("diff --git a/a\\377 b/a\\377\n{}\n", secrets::REDACTED)
+    );
+    let mut status = b"?? \xff".to_vec();
+    status.extend_from_slice(token.as_bytes());
+    status.push(0);
+    let (text, _) = process_status_output(&status, false);
+    assert!(text.contains(secrets::REDACTED));
+    assert!(!text.contains(&token));
+}
+
+#[test]
 fn porcelain_status_redacts_and_drops_partial_records_at_both_byte_limits() {
     let token = ["ghp_", "0123456789abcdef0123456789"].concat();
     for tail in ["?? partial\n", "R  new\0", "R  new\0old\npartial"] {

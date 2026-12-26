@@ -268,6 +268,31 @@ fn review_packet_keeps_utf8_paths_and_receipt_reports_both_coverage_gaps() {
 }
 
 #[test]
+fn committed_review_paths_keep_distinct_non_utf8_bytes_and_readable_unicode() {
+    let fix = TempGitFixture::new("fw-review-path-bytes");
+    let git = |args: &[&str]| run_test_git(&fix.repo, args).trim_end().to_owned();
+    let base = git(&["rev-parse", "HEAD"]);
+    let blob = hex::decode(git(&["rev-parse", "HEAD:README.md"])).unwrap();
+    let svc = WorktreeService::new(fix.worktree_root.clone(), fix.repo.clone()).unwrap();
+    let receipts = ReviewReceipts::default();
+    let review = |byte, escaped: &str| {
+        // Build a single-entry Git tree without checking out a non-UTF-8 path on Windows.
+        let mut entry = "100644 東京 📝".as_bytes().to_vec();
+        entry.extend([byte, 0]);
+        entry.extend_from_slice(&blob);
+        fs::write(fix.repo.join("tree.bin"), entry).unwrap();
+        let tree = git(&["hash-object", "-w", "-t", "tree", "tree.bin"]);
+        let head = git(&["commit-tree", &tree, "-p", &base, "-m", "rename"]);
+        let input = request("default", &base, &head);
+        let diff = svc.review_diff(&input).unwrap();
+        assert!(diff.packet.contains(&format!("+++ b/東京 📝{escaped}")));
+        assert!(!diff.coverage_metadata_incomplete);
+        receipts.create(&svc, input, 0).unwrap().diff_sha256
+    };
+    assert_ne!(review(0xfe, r"\376"), review(0xff, r"\377"));
+}
+
+#[test]
 fn text_only_review_has_complete_binary_coverage() {
     let fix = TempGitFixture::new("fw-review-text-coverage");
     let git = |args: &[&str]| run_test_git(&fix.repo, args).trim_end().to_owned();

@@ -16,12 +16,44 @@ use crate::{storage::is_reparse_or_symlink, subprocess_runner::truncate_utf8_str
 use fw_core::diff_helpers::quote_git_patch_path;
 use std::{
     collections::{BTreeSet, HashMap},
+    fmt::Write,
     fs,
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
+
+fn push_octal(out: &mut String, bytes: &[u8]) {
+    for byte in bytes {
+        write!(out, "\\{byte:03o}").expect("writing to a String cannot fail");
+    }
+}
+
+/// Octal digits can hide a token boundary, so redact first. Only restore bytes
+/// on intact lines that the redactor neither changed nor dropped at the cap.
+pub(super) fn escape_diff_bytes(bytes: &[u8], redacted: String) -> String {
+    if !redacted.contains(char::REPLACEMENT_CHARACTER) {
+        return redacted;
+    }
+    let mut text = String::with_capacity(redacted.len());
+    let raw = bytes.split_inclusive(|&b| b == b'\n');
+    for (line, original) in redacted.split_inclusive('\n').zip(raw) {
+        if line.contains(char::REPLACEMENT_CHARACTER) && String::from_utf8_lossy(original) == line {
+            for chunk in original.utf8_chunks() {
+                text.push_str(chunk.valid());
+                push_octal(&mut text, chunk.invalid());
+            }
+        } else {
+            text.push_str(line);
+        }
+    }
+    text
+}
+
+fn redact_diff(bytes: &[u8], truncated: bool) -> String {
+    escape_diff_bytes(bytes, redact_output_bytes(bytes, truncated))
+}
 
 fn max_stat_bytes() -> usize {
     #[cfg(test)]
@@ -90,12 +122,12 @@ pub(super) fn process_combined_diff_output(
     } else {
         (raw_stat, stat_stream_truncated)
     };
-    let redacted_stat = redact_output_bytes(stat_slice, stat_slice_truncated);
+    let redacted_stat = redact_diff(stat_slice, stat_slice_truncated);
     let stat_truncated = stat_slice_truncated || redacted_stat.len() > max_stat;
     let diff_stat = truncate_utf8_str(&redacted_stat, max_stat).to_owned();
 
     let patch_stream_truncated = stdout_truncated;
-    let redacted_diff = redact_output_bytes(raw_patch, patch_stream_truncated);
+    let redacted_diff = redact_diff(raw_patch, patch_stream_truncated);
     let truncated = patch_stream_truncated || redacted_diff.len() > max_patch;
     let diff = truncate_utf8_str(&redacted_diff, max_patch).to_owned();
     let patch_budget_starved = stdout_truncated && (!found_patch || raw_stat.len() > max_stat);
@@ -109,22 +141,55 @@ pub(super) fn process_combined_diff_output(
     }
 }
 
+/// Porcelain -z paths are unquoted. Escape literal backslashes separately
+/// from invalid bytes so a literal `\377` cannot impersonate a raw 0xff.
+fn push_status_path(status: &mut String, path: &[u8]) {
+    let start = status.len();
+    let mut quote = false;
+    for (index, chunk) in path.utf8_chunks().enumerate() {
+        // A token after an invalid byte must still match before we join it to octal digits.
+        if index > 0
+            && !chunk.valid().is_empty()
+            && fw_core::secrets::looks_like_raw_secret(chunk.valid(), false)
+        {
+            status.truncate(start);
+            status.push_str(fw_core::secrets::REDACTED);
+            return;
+        }
+        let part = quote_git_patch_path(chunk.valid());
+        if let Some(inner) = part.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            quote = true;
+            status.push_str(inner);
+        } else {
+            quote |= part.contains(" -> ");
+            status.push_str(&part);
+        }
+        quote |= !chunk.invalid().is_empty();
+        push_octal(status, chunk.invalid());
+    }
+    if quote {
+        status.insert(start, '"');
+        status.push('"');
+    }
+}
+
 /// Keep the line-oriented status API. Porcelain v1 -z sends the destination first
 /// and a separate source for moves/copies. Never display half a record.
 pub(super) fn process_status_output(stdout: &[u8], mut truncated: bool) -> (String, bool) {
-    let raw = String::from_utf8_lossy(stdout);
-    let mut records = raw.split_inclusive('\0').map(|s| s.strip_suffix('\0'));
-    let mut status = String::with_capacity(raw.len());
+    let mut records = stdout
+        .split_inclusive(|&b| b == 0)
+        .map(|s| s.strip_suffix(b"\0"));
+    let mut status = String::with_capacity(stdout.len());
     while let Some(record) = records.next() {
-        let Some((xy, rest)) = record.and_then(|s| s.split_at_checked(2)) else {
+        let Some([x, y, b' ', path @ ..]) = record else {
             truncated = true;
             break;
         };
-        let Some(path) = rest.strip_prefix(' ').filter(|p| !p.is_empty()) else {
+        if path.is_empty() || !x.is_ascii() || !y.is_ascii() {
             truncated = true;
             break;
-        };
-        let source = if xy.contains(['R', 'C']) {
+        }
+        let source = if [*x, *y].iter().any(|b| matches!(b, b'R' | b'C')) {
             let Some(from) = records.next().flatten().filter(|p| !p.is_empty()) else {
                 truncated = true;
                 break;
@@ -133,13 +198,14 @@ pub(super) fn process_status_output(stdout: &[u8], mut truncated: bool) -> (Stri
         } else {
             None
         };
-        status.push_str(xy);
+        status.push(char::from(*x));
+        status.push(char::from(*y));
         status.push(' ');
         if let Some(from) = source {
-            status.push_str(&quote_git_patch_path(from));
+            push_status_path(&mut status, from);
             status.push_str(" -> ");
         }
-        status.push_str(&quote_git_patch_path(path));
+        push_status_path(&mut status, path);
         status.push('\n');
     }
     let mut status = redact_multiline(&status);
@@ -240,7 +306,7 @@ where
             "--ignore-submodules=all",
             "--",
         ], patch_read_cap)?;
-        let redacted_diff = redact_output_bytes(&patch_out.stdout, patch_out.stdout_truncated);
+        let redacted_diff = redact_diff(&patch_out.stdout, patch_out.stdout_truncated);
         processed.truncated = patch_out.stdout_truncated || redacted_diff.len() > cap;
         processed.diff = truncate_utf8_str(&redacted_diff, cap).to_owned();
     }

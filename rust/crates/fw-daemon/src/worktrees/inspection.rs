@@ -723,6 +723,7 @@ impl WorktreeService {
         let binary_contents_unreviewed = parsed.binary_contents_unreviewed;
         let submodule_contents_unreviewed = parsed.submodule_contents_unreviewed;
         let packet = redact_output_bytes(&out.stdout, out.stdout_truncated);
+        let packet = crate::worktrees::diff::escape_diff_bytes(&out.stdout, packet);
         let truncated = out.stdout_truncated || packet.len() > cap;
         Ok(ReviewDiff {
             repo_id: self.repo_ids.get(&owner_repo).cloned().ok_or_else(|| {
