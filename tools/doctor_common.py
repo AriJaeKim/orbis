@@ -36,26 +36,33 @@ REDACTED = "[REDACTED]"
 _DRIVE_START = r"(?<![\w.%~-])"
 _PATH_START = r"(?<![\w.%~/\\-])"
 _POSIX_START = rf"(?:{_PATH_START}|(?<=(?i:file://))|(?<=(?i:file://localhost)))"
-_HOME_WORD = r"""(?:[^\s/\\'";:,=|&<>?#()\[\]{}]|(?<=\w)'(?=\w))+"""
+_HOME_CHAR = r"""(?:[^\s/\\'";:,=|&<>?#()\[\]{}]|(?<=\w)'(?=\w))"""
+_HOME_WORD = _HOME_CHAR + "+"
 _PROFILE_ROOT = (
     rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users[/\\]+)"
     rf"|{_POSIX_START}(?i:(?:/mnt/[a-z])?/users/))"
 )
 _HOME_ROOT = rf"(?:{_PROFILE_ROOT}|{_POSIX_START}/home/)"
-# Shell operators end unquoted web URLs. Keep single query ampersands and
-# internal apostrophes. File URLs still need their path checked for homes.
+# Outside quotes, a single ampersand separates parameters only in the
+# query. A shell operator after the path or fragment starts a new command.
+_URL_CHAR = r"""(?:[^\s"'<>|;&?#]|(?<=\w)'(?=\w))"""
 _URL = (
     rf"(?P<scheme>{_PATH_START}(?:"
     r'(?<=")(?i:https?://)[^\s"]*(?=")'
     r"|(?<=')(?i:https?://)(?:[^\s']|(?<=\w)'(?=\w))*(?=')"
-    r"""|(?i:https?://)(?:[^\s"'<>|;&]|&(?!&)|(?<=\w)'(?=\w))*"""
+    rf"|(?i:https?://){_URL_CHAR}*"
+    rf"(?:\?(?:{_URL_CHAR}|\?|&(?!&|(?:[a-zA-Z]:)?[/\\]))*)?"
+    rf"(?:#(?:{_URL_CHAR}|[?#])*)?"
     r"|[a-zA-Z][a-zA-Z0-9+.-]+://))"
 )
-# Limit inferred names to a second word and further capitalized parts so
-# error messages survive. Configured names need no such guess.
-_NAME_TAIL = rf" +(?=\w){_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})*"
+# A quoted component may contain literal ampersands with spaces on either
+# side. Otherwise limit inferred name parts to avoid swallowing prose.
+_QUOTED_NAME = (
+    rf"(?:(?:{_HOME_CHAR}| )*&(?:{_HOME_CHAR}|[ &])*"
+    rf"|{_HOME_WORD} +(?=\w){_HOME_WORD}(?: +(?=[A-Z]){_HOME_WORD})*)"
+)
 _FULL_NAME = (
-    rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_HOME_WORD}{_NAME_TAIL}(?=[/\\]|(?P=quote)(?!\w))"""
+    rf"""(?<=(?P<quote>['"])){_HOME_ROOT}{_QUOTED_NAME}(?=[/\\]|(?P=quote)(?!\w))"""
     rf"|^{_PROFILE_ROOT}{_HOME_WORD} +[A-Z][\w-]*'[A-Z][\w-]*(?=[/\\]|\Z)"
 )
 _UNQUOTED_HOME = (
@@ -190,10 +197,10 @@ def home_pattern(home: PurePath) -> re.Pattern[str]:
     if not home.anchor and len(home.parts) == 1:
         # A single relative name like "pass" can also be a check status.
         configured += r"(?=[/\\])"
-    # A full name may extend a configured prefix. Otherwise whitespace
-    # after a known home starts a separate argument or diagnostic text.
-    end = r"""(?=$|[/\\",;:=|&<>?#)\]}]|'(?!\w)|(?i:%2f|%5c))"""
-    return re.compile(rf"{_URL}|{configured}{end}|{_FULL_NAME}|{configured}(?=\s)|{_UNQUOTED_HOME}")
+    # Spaces and ampersands can extend a quoted profile name. Only treat
+    # them as delimiters after checking for the complete name.
+    end = r"""(?=$|[/\\",;:=|<>?#)\]}]|'(?!\w)|(?i:%2f|%5c))"""
+    return re.compile(rf"{_URL}|{configured}{end}|{_FULL_NAME}|{configured}(?=[\s&])|{_UNQUOTED_HOME}")
 
 
 def _home_replacement(match: re.Match[str]) -> str:

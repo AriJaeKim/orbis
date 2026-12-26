@@ -751,6 +751,18 @@ class RustLiveDoctorTests(unittest.TestCase):
         self.assertEqual(doctor.redact_obj(windows + " O'Person", homes=shorter), "~")
         self.assertEqual(doctor.redact_obj(windows + r" O'Person\bin", homes=shorter), r"~\bin")
 
+    def test_quoted_ampersand_extends_configured_home(self) -> None:
+        prefix = r"C:\Users\example"
+        homes = doctor.home_pattern(PureWindowsPath(prefix))
+        for quote in ("'", '"'):
+            for suffix in ("&Other", " & Other", " & other", "&other&team"):
+                with self.subTest(quote=quote, suffix=suffix):
+                    command = f"python {quote}{prefix}{suffix}\\hook.py{quote}"
+                    expected = f"python {quote}~\\hook.py{quote}"
+                    self.assertEqual(doctor.redact_obj(command, homes=homes), expected)
+                    self.assertEqual(doctor.redact_obj(command), expected)
+        self.assertEqual(doctor.redact_obj(prefix + r"&C:\Windows\bin", homes=homes), r"~&C:\Windows\bin")
+
     def test_profile_names_do_not_consume_diagnostic_prose(self) -> None:
         mac = "/Users/example"
         homes = doctor.home_pattern(PurePosixPath(mac))
@@ -793,6 +805,17 @@ class RustLiveDoctorTests(unittest.TestCase):
                 for quote in ("'", '"'):
                     quoted = f"{quote}{url}{op}{path}{quote}"
                     self.assertEqual(doctor.redact_obj(quoted + op + path), quoted + op + "~/bin/filter")
+
+    def test_single_ampersand_outside_query_ends_unquoted_url(self) -> None:
+        homes = doctor.home_pattern(PurePosixPath("/srv/example"))
+        feed = "https://example.org/feed"
+        query = "https://example.org/?a=1&next=/users/example/profile"
+        self.assertEqual(doctor.redact_obj(query, homes=homes), query)
+        for url in (feed, query, query + "#section", f'"{feed}&/users/example/profile"'):
+            with self.subTest(url=url):
+                command = f"python fetch.py {url}&/srv/example/bin/filter"
+                expected = f"python fetch.py {url}&~/bin/filter"
+                self.assertEqual(doctor.redact_obj(command, homes=homes), expected)
 
     def test_custom_pattern_without_scheme_group(self) -> None:
         self.assertEqual(doctor.redact_obj("/custom/bin", homes=re.compile("/custom")), "~/bin")
