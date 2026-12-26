@@ -96,14 +96,17 @@ test("Fleet renders host badges and live work, pauses hidden polls and never inv
   const html = fs.readFileSync("web/index.html", "utf8");
   assert.ok(html.includes('src="/assets/bundles/fleet-threads.js"'));
   const dom = new JSDOM(html.slice(html.indexOf('<section class="tab-panel" id="tab-fleet"'),
-    html.indexOf("<!-- SIMPLE FLEET")), { runScripts: "outside-only", pretendToBeVisual: true });
+    html.indexOf("<!-- SIMPLE FLEET")), { url: "https://localhost/", runScripts: "outside-only", pretendToBeVisual: true });
   const win = dom.window;
   t.after(() => win.close());
   let tick;
-  const paths = [];
+  const requests = [];
   win.fwVisibleInterval = fn => { tick = fn; };
-  win.fwPrivateFetch = async path => {
-    paths.push(path);
+  const dashboard = require("./support/web_page.cjs").bundle("dashboard.js");
+  win.eval(dashboard.slice(dashboard.indexOf('let harnessBearer = "";'), dashboard.indexOf("window.sendProjectPrompt ="))
+    + 'harnessBearer = "synthetic";');
+  win.fetch = async (path, options) => {
+    requests.push({ path, options });
     return { ok: true, json: async () => ({ hosts: [
       { host_name: "Local", status: "online", is_local: true, threads: [] },
       { host_name: "Desk", status: "online", threads: [
@@ -116,10 +119,14 @@ test("Fleet renders host badges and live work, pauses hidden polls and never inv
   win.routes = await import("data:text/javascript;base64," + Buffer.from(asset("generated/v1-routes.js")).toString("base64"));
   win.eval(asset("operator_panel.js"));
   win.eval(asset("bundles/fleet-threads.js").replace('import("/assets/generated/v1-routes.js")', "Promise.resolve(window.routes)"));
-  assert.equal(paths.length, 0);
+  assert.throws(() => win.fwPrivateFetch("/v1/fleet/threads/extra"), /Unexpected private API route/);
+  assert.throws(() => win.fwPrivateFetch("https://elsewhere.invalid/v1/fleet/threads"), /Unexpected private API route/);
+  assert.equal(requests.length, 0);
   win.document.getElementById("tab-fleet").classList.add("is-active");
   await new Promise(resolve => win.setTimeout(resolve, 0));
-  assert.deepEqual(paths, ["/v1/fleet/threads"]);
+  assert.deepEqual(requests.map(r => r.path), ["/v1/fleet/threads"]);
+  assert.equal(requests[0].options.headers.get("Authorization"), "Bearer synthetic");
+  assert.equal(requests[0].options.redirect, "error");
   const desk = win.document.querySelector('[data-host-name="Desk"]').closest("section");
   for (const text of ["1 active", "Model B", "Testing", "running", "<img>"]) assert.ok(desk.textContent.includes(text));
   assert.equal(desk.querySelector("img"), null);
@@ -131,5 +138,5 @@ test("Fleet renders host badges and live work, pauses hidden polls and never inv
   assert.doesNotMatch(away.textContent, /0 active/);
   Object.defineProperty(win.document, "hidden", { value: true });
   await tick();
-  assert.equal(paths.length, 1);
+  assert.equal(requests.length, 1);
 });

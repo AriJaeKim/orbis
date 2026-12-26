@@ -257,7 +257,15 @@
       if (needs) {
         lines.push("if (-not (Get-Command " + needs + " -ErrorAction SilentlyContinue)) { throw '" + needs + " is required first.' }");
       }
-      lines.push(def.ps, "Write-Host 'Verifying " + def.name + "...'", def.verifyPs || def.verify, "Write-Host 'Done.'");
+      // PowerShell installers can leave a previous native exit code intact.
+      lines.push(
+        def.ps,
+        'if (-not $? -and $LASTEXITCODE -ne 0) { throw "Install failed (exit $LASTEXITCODE)." }',
+        "Write-Host 'Verifying " + def.name + "...'",
+        def.verifyPs || def.verify,
+        'if ($LASTEXITCODE -ne 0) { throw "Verification failed (exit $LASTEXITCODE)." }',
+        "Write-Host 'Done.'"
+      );
     } else {
       lines = [
         "#!/usr/bin/env bash",

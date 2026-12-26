@@ -40,6 +40,10 @@ vi.mock("./components/add-provider/AddProviderModal", async (importOriginal) => 
 
 import { App } from "./App";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
+import {
+  applyThemeVarsToElement, BUILT_IN_THEMES, contrastRatio, createDefaultThemeStudioState,
+  reduceThemeStudioState, WCAG_AA_MIN_CONTRAST,
+} from "./components/theme-studio";
 import { DEMO_PROVIDERS_PACING } from "./demo";
 import { lazyPanel } from "./lazyPanels";
 import { ONBOARDING_STORAGE_KEY } from "./shellState";
@@ -363,6 +367,31 @@ describe("cold lazy load", () => {
     expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it("keeps the panel error readable on each theme's raised surface", async ({ onTestFinished }) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    onTestFinished(() => frame.remove());
+    const doc = frame.contentDocument!;
+    const fsModule = "node:fs";
+    const fs = await import(/* @vite-ignore */ fsModule);
+    doc.head.appendChild(doc.createElement("style")).textContent = fs.readFileSync("src/styles.css", "utf8");
+    const Crash = (): never => { throw new Error("chunk missing"); };
+    const view = render(<PanelErrorBoundary name="Demo"><Crash /></PanelErrorBoundary>, {
+      container: doc.body.appendChild(doc.createElement("div")),
+    });
+    const alert = view.getByRole("alert");
+    const base = createDefaultThemeStudioState();
+    for (const { id } of BUILT_IN_THEMES) {
+      const theme = reduceThemeStudioState(base, { type: "select_preset", presetId: id });
+      applyThemeVarsToElement(theme, doc.documentElement);
+      const palette = frame.contentWindow!.getComputedStyle(doc.documentElement);
+      const style = frame.contentWindow!.getComputedStyle(alert);
+      // jsdom preserves var() references instead of resolving them.
+      const resolve = (value: string) => value.replace(/var\((--[\w-]+)\)/g, (_, key) => palette.getPropertyValue(key));
+      expect(contrastRatio(resolve(style.color), resolve(style.background)), id).toBeGreaterThanOrEqual(WCAG_AA_MIN_CONTRAST);
+    }
   });
 
   it("shows the fallback, survives a failed chunk and loads on retry", async () => {
