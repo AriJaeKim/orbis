@@ -8,15 +8,10 @@ impl WorkloadBalancer {
         claim_for: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), Response> {
-        self.check_dispatch_estop()?;
-        self.update_claim(id, claim_for, None, now)
-    }
-
-    pub(crate) fn check_dispatch_estop(&self) -> Result<(), Response> {
         if crate::estop::active(&self.state_dir) {
             return Err(error(503, crate::estop::BLOCKED));
         }
-        Ok(())
+        self.update_claim(id, claim_for, None, now)
     }
 
     pub(crate) fn release_rejected(&self, id: &str, node: &str) -> Result<(), Response> {

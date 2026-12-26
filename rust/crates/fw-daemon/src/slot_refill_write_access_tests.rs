@@ -274,6 +274,52 @@ fn slot_refill_dial_failure_reuses_only_the_confirmed_vote() {
 }
 
 #[test]
+fn slot_refill_peer_cache_contention_refuses_before_write_and_preserves_retry() {
+    struct Busy<'a>(&'a Path);
+    impl peer::PeerLaunch for Busy<'_> {
+        fn start(&self, owner: &WorkloadBalancer, _: &SessionService, body: Value,
+            gate: peer::Gate<'_>) -> Result<(), u16> {
+            use std::{sync::mpsc, time::Duration};
+            crate::backlog::begin_refill_launch(self.0, body["id"].as_str().unwrap()).unwrap();
+            gate(peer::Phase::Reserve).unwrap();
+            std::thread::scope(|scope| {
+                let (locked, ready) = mpsc::channel();
+                let (release, wait) = mpsc::channel();
+                let writer = scope.spawn(move || owner.with_locked_peer_cache(|| {
+                    locked.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).is_ok()
+                }));
+                ready.recv().unwrap();
+                let result = gate(peer::Phase::BeforeWrite);
+                let _ = release.send(());
+                assert!(writer.join().unwrap(), "the final check waited for the peer cache");
+                assert!(matches!(result, Err(crate::runner::ServiceError::Unavailable("lease_fenced"))));
+                Err(503)
+            })
+        }
+    }
+    let (owner, _standby) = crate::failover_leases::tests::pair();
+    for b in [crate::failover_leases::tests::alone(), owner] {
+        let mut f = managed("auto");
+        f.queue("[portable read-only] Review docs", "todo");
+        assert_eq!(f.run(99.)["launched"], 0);
+        let dir = f.git.base.join("daemon");
+        let attempt = |peer: &dyn peer::PeerLaunch| {
+            let (id, rev): (String, String) = f.db.query_row(
+                "SELECT id,updated_at FROM backlog_items", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            crate::backlog::Ledger::open(&dir).unwrap().refill_planned(
+                &mut RefillChecks::default(), &id, |_, _| Ok(()), &f.svc, "codex",
+                ("gpt-6.3-astra", None), &rev, Some(&b), Some(peer), |_, _| true,
+            ).unwrap()
+        };
+        assert_eq!(attempt(&Busy(&dir)), "lease_fenced");
+        assert_eq!(f.count("SELECT count(*) FROM refill_launching"), 0);
+        assert_eq!(f.count("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'"), 0);
+        assert_eq!(attempt(&Starts(dir.clone())), "launched");
+    }
+}
+
+#[test]
 fn slot_refill_peer_outcomes_match_local_ones() {
     use crate::{backlog::PeerEnd, threads::DelegateState as S};
     for (end, status, kind) in [

@@ -123,6 +123,9 @@ impl Ledger {
             Ok(store) => store.state_dir().to_owned(),
             Err(_) => return Ok(crate::estop::BLOCKED),
         };
+        let Ok(estop) = peer.map(|_| crate::estop::DispatchCheck::prepare(&state_dir)).transpose() else {
+            return Ok(crate::estop::BLOCKED);
+        };
         let stopped = || crate::estop::active(&state_dir);
         if stopped() {
             return Ok(crate::estop::BLOCKED);
@@ -289,13 +292,10 @@ impl Ledger {
                 return Err(deny(crate::estop::BLOCKED));
             }
             if let Some(b) = failover {
-                if let Some(stamp) = replicated {
+                if phase == Phase::BeforeWrite {
+                    b.check_refill_before_write(id, replicated).map_err(deny)?;
+                } else if let Some(stamp) = replicated {
                     if !b.holds_reservation("backlog", id, stamp) {
-                        return Err(deny(if b.can_dispatch() { "conflict" } else { "lease_fenced" }));
-                    }
-                } else if phase == Phase::BeforeWrite {
-                    // Standalone admission cannot turn into a replicated claim during the dial.
-                    if !b.standalone_admitted() {
                         return Err(deny(if b.can_dispatch() { "conflict" } else { "lease_fenced" }));
                     }
                 } else {
@@ -314,7 +314,9 @@ impl Ledger {
                     }
                 }
             }
-            if phase == Phase::BeforeWrite && stopped() {
+            if phase == Phase::BeforeWrite
+                && estop.as_ref().is_none_or(crate::estop::DispatchCheck::blocked_before_write)
+            {
                 return Err(deny(crate::estop::BLOCKED));
             }
             if peer.is_none() || phase == Phase::BeforeWrite {

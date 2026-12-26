@@ -296,7 +296,10 @@ impl Fence {
 
     /// How old this process's right to launch under `lease` is, if it has one.
     fn authority_age_ms(&self, node: &str, lease: &Lease) -> Option<u64> {
-        let ready = (*self.ready.lock().ok()?)?;
+        self.age_at(node, lease, (*self.ready.lock().ok()?)?)
+    }
+
+    fn age_at(&self, node: &str, lease: &Lease, ready: Authority) -> Option<u64> {
         if lease.draining || lease.owner_node != node || lease.epoch != ready.epoch {
             return None;
         }
@@ -304,7 +307,12 @@ impl Fence {
     }
 
     fn holds(&self, node: &str, lease: &Lease) -> bool {
-        self.authority_age_ms(node, lease).is_some_and(|age| age < OWNER_WINDOW_MS)
+        self.ready.lock().ok().and_then(|slot| *slot)
+            .is_some_and(|ready| self.holds_at(node, lease, ready))
+    }
+
+    fn holds_at(&self, node: &str, lease: &Lease, ready: Authority) -> bool {
+        self.age_at(node, lease, ready).is_some_and(|age| age < OWNER_WINDOW_MS)
     }
 
     fn witness_id(&self) -> Option<&str> {
@@ -401,8 +409,18 @@ impl WorkloadBalancer {
         Ok(Reservation::Replicated)
     }
 
-    pub(crate) fn standalone_admitted(&self) -> bool {
-        matches!(self.lease_links().and_then(|g| self.admission(&g)), Some(None))
+    /// One nonblocking admission check for a connected peer. Never re-enter
+    /// can_dispatch on failure: that would wait on the same busy cache or vote.
+    pub(crate) fn check_refill_before_write(&self, id: &str, stamp: Option<i64>) -> Result<(), &'static str> {
+        let group = self.try_lease_links().ok_or("lease_fenced")?;
+        let state = self.admission_with(&group, || *self.fence.ready.try_lock().ok()?)
+            .ok_or("lease_fenced")?;
+        match (state, stamp) {
+            (None, None) => Ok(()),
+            (Some(s), Some(stamp)) if s.local.lease.as_ref()
+                .is_some_and(|l| l.claims.get(&Lease::key("backlog", id)) == Some(&stamp)) => Ok(()),
+            _ => Err("conflict"),
+        }
     }
 
     /// The caller must also have proof that it made this particular reservation.

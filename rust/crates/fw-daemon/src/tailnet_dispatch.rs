@@ -124,7 +124,13 @@ pub(crate) fn dispatch_outcome(
             | "hard_cap" | "provider_pacing_denied" | "engine_count_unavailable" | "engine_settings_unavailable"
             | "ram_guard" | "cpu_guard" | "handlers_busy" | "too_many_connections"
             | "execution_journal_full" | "pacing_settings_unavailable" | "delegate_program_disabled"
-            | "delegate_provider_unavailable" | "balance_unavailable" | "peer_dispatch_unavailable"
+            | "sessions_unavailable" | "store_unavailable" | "threads_unavailable" | "estop_unavailable"
+            | "balance_policy_unavailable" | "balance_claims_unavailable" | "balance_claims_at_capacity"
+            | "projects_unavailable" | "invalid_project_store" | "unsafe_project_store"
+            | "invalid_project_provider" | "project_provider_unavailable" | "auto_routing_unavailable"
+            | "toggle_store_unavailable" | "completion_outbox_unavailable" | crate::managed::UNAVAILABLE
+            | "worktree_isolation_unavailable" | "delegate_provider_unavailable"
+            | "balance_unavailable" | "peer_dispatch_unavailable"
             | "ram_limit_exceeded" | "local_request_limit_reached" | "daemon_draining" | crate::estop::BLOCKED)) {
             return Attempt::RejectedUnavailable(rejection(503, &endpoint.name, id));
         }

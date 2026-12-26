@@ -67,6 +67,24 @@ pub(crate) fn join(a: &Arc<WorkloadBalancer>) -> Arc<WorkloadBalancer> {
     b
 }
 
+#[test]
+fn refill_rechecks_authority_without_waiting_for_a_vote() {
+    let (a, _b) = pair();
+    a.reserve_launch("backlog", "task", 17).unwrap();
+    let guard = a.fence.ready.lock().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let dispatch = a.clone();
+    let worker = std::thread::spawn(move || {
+        let _ = send.send(dispatch.check_refill_before_write("task", Some(17)));
+    });
+    let verdict = receive.recv_timeout(std::time::Duration::from_secs(3));
+    drop(guard);
+    worker.join().unwrap();
+    assert_eq!(verdict.unwrap(), Err("lease_fenced"));
+    assert_eq!(a.check_refill_before_write("task", Some(17)), Ok(()));
+    assert_eq!(a.check_refill_before_write("task", Some(18)), Err("conflict"));
+}
+
 /// The lease on this computer records a launch of `id`.
 pub(crate) fn has_claim(b: &WorkloadBalancer, scope: &str, id: &str) -> bool {
     current(b).claims.contains_key(&Lease::key(scope, id))

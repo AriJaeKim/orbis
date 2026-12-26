@@ -1,6 +1,11 @@
 use super::*;
 
 impl WorkloadBalancer {
+    pub(crate) fn with_locked_peer_cache(&self, run: impl FnOnce() -> bool) -> bool {
+        let _cache = self.peers.lock().unwrap();
+        run()
+    }
+
     pub(crate) fn recent_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<(Instant, String)>> {
         self.recent.lock().unwrap()
     }

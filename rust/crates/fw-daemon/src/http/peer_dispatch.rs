@@ -117,6 +117,9 @@ impl Job {
             Ok(input) => input,
             Err(response) => return response,
         };
+        let Ok(estop) = crate::estop::DispatchCheck::prepare(balancer.state_dir()) else {
+            return error(503, crate::estop::BLOCKED);
+        };
         let peers = std::iter::once(endpoint).chain(std::mem::take(&mut pending.alternatives));
         let mut peers = peers.take(MAX_PEER_ATTEMPTS).peekable();
         let journal_error = || error(503, "execution_journal_unavailable");
@@ -136,7 +139,9 @@ impl Job {
             }
             let mut ticket = None;
             let attempt = send(&endpoint, &input, &mut || {
-                balancer.check_dispatch_estop()?;
+                if estop.blocked_before_write() {
+                    return Err(error(503, crate::estop::BLOCKED));
+                }
                 commit()?;
                 ticket = pending.start();
                 Ok(())
@@ -332,7 +337,20 @@ mod tests {
             ("delegation_saturated", 1, 503), ("runner_at_capacity", 1, 503),
             ("handlers_busy", 1, 503), ("too_many_connections", 1, 503),
             ("execution_journal_full", 1, 503), ("pacing_settings_unavailable", 1, 503),
-            ("delegate_program_disabled", 1, 503), ("execution_journal_unavailable", 1, 502),
+            ("delegate_program_disabled", 1, 503), ("sessions_unavailable", 1, 503),
+            ("store_unavailable", 1, 503), ("threads_unavailable", 1, 503),
+            ("estop_unavailable", 1, 503), ("balance_policy_unavailable", 1, 503),
+            ("balance_claims_unavailable", 1, 503), ("balance_claims_at_capacity", 1, 503),
+            ("projects_unavailable", 1, 503), ("invalid_project_store", 1, 503),
+            ("unsafe_project_store", 1, 503), ("invalid_project_provider", 1, 503),
+            ("project_provider_unavailable", 1, 503), ("auto_routing_unavailable", 1, 503),
+            ("toggle_store_unavailable", 1, 503), ("completion_outbox_unavailable", 1, 503),
+            ("managed_policy_unavailable", 1, 503), ("worktree_isolation_unavailable", 1, 503),
+            ("delegate_provider_unavailable", 1, 503), ("balance_unavailable", 1, 503),
+            ("peer_dispatch_unavailable", 1, 503), ("ram_limit_exceeded", 1, 503),
+            ("local_request_limit_reached", 1, 503), ("daemon_draining", 1, 503),
+            ("estop_active", 1, 503), ("execution_journal_unavailable", 1, 502),
+            ("delegate_worker_unavailable", 1, 502), ("unknown_peer_error", 1, 502),
         ] {
             let root = crate::storage::tests::temp_root(case);
             let balancer = WorkloadBalancer::new(root.clone());
@@ -359,7 +377,7 @@ mod tests {
                         Some((if case == "denied" { 409 } else { 503 },
                             json!({"error":{"code":case}}).to_string().into_bytes())),
                         endpoint, "child", || {
-                            assert_eq!(case, "execution_journal_unavailable");
+                            assert_eq!(status, 502, "{case} should never require a lookup");
                             error(502, "peer_dispatch_outcome_unknown")
                         },
                     )
@@ -369,7 +387,7 @@ mod tests {
             let sent = !matches!(case, "unreachable" | "refused");
             assert_eq!(balancer.recent_for_test().len(), usize::from(sent), "{case}");
             let placement = balancer.check_remote_claim("child", None, Utc::now());
-            if case == "execution_journal_unavailable" {
+            if status == 502 {
                 assert_eq!(placement.unwrap_err().status, 409);
                 let Admission::Replay(row) = begin() else { panic!("uncertain work must stay pinned") };
                 assert_eq!(row.peer.unwrap().0, "a.tailnet.example");

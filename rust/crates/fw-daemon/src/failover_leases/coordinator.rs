@@ -316,6 +316,12 @@ impl WorkloadBalancer {
     }
 
     pub(super) fn admission(&self, group: &Group) -> Option<Option<State>> {
+        self.admission_with(group, || *self.fence.ready.lock().ok()?)
+    }
+
+    pub(super) fn admission_with(
+        &self, group: &Group, ready: impl FnOnce() -> Option<Authority>,
+    ) -> Option<Option<State>> {
         let f = &self.fence;
         if f.stopping.load(Ordering::Acquire) {
             return None;
@@ -328,7 +334,7 @@ impl WorkloadBalancer {
             return None;
         }
         let lease = s.local.lease.as_ref()?;
-        if !f.holds(&s.local.node_id, lease) {
+        if !f.holds_at(&s.local.node_id, lease, ready()?) {
             return None;
         }
         Some(Some(s))
