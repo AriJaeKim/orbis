@@ -2,16 +2,16 @@
 
 use super::{TempGitFixture, run_test_git};
 use crate::worktrees::diff::{
-    DiffMetadata, process_combined_diff_output, run_worktree_diff_commands, split_patch_with_stat,
-    worktree_diff,
+    DiffMetadata, process_combined_diff_output, process_status_output, run_worktree_diff_commands,
+    split_patch_with_stat, worktree_diff,
 };
 use crate::worktrees::git::{git_command, git_timed_out, run_git_bounded};
 use crate::worktrees::lifecycle::{create_worktree, registered_worktree_metadata};
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::{
     BEFORE_DIFF_METADATA_HOOK, BEFORE_DIFF_PHASE_HOOK, DEFAULT_DIFF_MAX_BYTES, DEFAULT_GIT_TIMEOUT,
-    DIFF_CACHE_TTL, MAX_STAT_BYTES, MAX_STDERR_BYTES, STAT_BYTES_OVERRIDE, WORKTREE_LIST_LAUNCHES,
-    WorktreeError,
+    DIFF_CACHE_TTL, MAX_STAT_BYTES, MAX_STATUS_BYTES, MAX_STDERR_BYTES, STAT_BYTES_OVERRIDE,
+    WORKTREE_LIST_LAUNCHES, WorktreeError,
 };
 use fw_core::secrets;
 use std::{
@@ -32,6 +32,51 @@ impl Drop for StatCapOverride {
     fn drop(&mut self) {
         STAT_BYTES_OVERRIDE.with(|c| c.set(None));
     }
+}
+
+#[test]
+fn worktree_status_shows_utf8_rename_and_untracked_paths_with_spaces() {
+    let fix = TempGitFixture::new("fw-wt-utf8-status");
+    run_test_git(&fix.repo, &["config", "core.quotepath", "true"]);
+    run_test_git(&fix.repo, &["mv", "README.md", "東京 📝.md"]);
+    fs::write(fix.repo.join("新しい file.txt"), "new\n").unwrap();
+
+    let snapshot = worktree_diff(&fix.repo, None).unwrap();
+    assert_eq!(
+        snapshot.status,
+        "R  README.md -> 東京 📝.md\n?? 新しい file.txt\n"
+    );
+    assert!(!snapshot.status_truncated);
+}
+
+#[test]
+fn porcelain_status_keeps_paths_together_and_escapes_control_characters() {
+    let bytes = " R  新\t名 📝\0旧 name\0C  copy\0a\n?? fake\0 M file with spaces \0";
+    let (status, truncated) = process_status_output(bytes.as_bytes(), false);
+    assert_eq!(
+        status,
+        " R 旧 name -> \" 新\\t名 📝\"\nC  \"a\\n?? fake\" -> copy\n M file with spaces \n"
+    );
+    assert!(!truncated);
+}
+
+#[test]
+fn porcelain_status_redacts_and_drops_partial_records_at_both_byte_limits() {
+    let token = ["ghp_", "0123456789abcdef0123456789"].concat();
+    for tail in ["?? partial\n", "R  new\0", "R  new\0old\npartial"] {
+        let bytes = format!(" M keep\0?? {token}\0{tail}");
+        let (status, truncated) = process_status_output(bytes.as_bytes(), true);
+        assert!(truncated);
+        assert!(status.starts_with(" M keep\n"));
+        assert!(status.contains(secrets::REDACTED));
+        assert!(!status.contains(&token));
+        assert_eq!(status.lines().count(), 2);
+    }
+    let expanded = format!(" M keep\0?? {}\0", "\t".repeat(MAX_STATUS_BYTES / 2));
+    assert_eq!(
+        process_status_output(expanded.as_bytes(), false),
+        (" M keep\n".to_owned(), true)
+    );
 }
 
 #[test]
