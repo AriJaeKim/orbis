@@ -1,7 +1,7 @@
 """Shared diagnostic limits, redaction and bounded JSON reads."""
 from __future__ import annotations
 import json
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 import re
 from typing import Any
 
@@ -31,10 +31,19 @@ HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 REDACTED = "[REDACTED]"
 
 # Errors and commands can contain foreign paths and doubled backslashes.
-# Allow spaces and apostrophes in profile names, stopping before CLI options.
+# A drive can follow a file URL or an extended Windows path prefix. A slash
+# inside a URL, or a drive-like suffix of a longer word, isn't a path start.
+_DRIVE_START = r"(?<![\w.%~-])"
+_PATH_START = r"(?<![\w.%~/\\-])"
+_HOME_WORD = r"""(?:[^\s/\\'";:,()\[\]{}]|(?<=\w)'(?=\w))+"""
 _STANDARD_HOME = re.compile(
-    r"(?:(?i:[a-z]:[/\\]+users[/\\]+)|(?<![\w.%~/\\-])[/\\]+(?:home|Users)[/\\]+)"
-    r"""[^\s/\\'"]+(?:(?:'| +(?!-))[^\s/\\'"]+)*"""
+    # Keep a scheme and its slashes together. A colon alone can separate
+    # two home paths in PATH, so it cannot simply disqualify the next match.
+    rf"(?P<scheme>{_PATH_START}[a-zA-Z][a-zA-Z0-9+.-]+:[/\\]+)|"
+    rf"(?:{_DRIVE_START}(?i:[a-z]:[/\\]+users)"
+    rf"|{_PATH_START}(?:[/\\]+home|(?i:(?:/mnt/[a-z])?[/\\]+users)))[/\\]+"
+    # Only extend an unknown name across spaces before a separator or quote.
+    rf"""{_HOME_WORD}(?:(?: +(?!-){_HOME_WORD})+(?=[/\\'"]))?"""
 )
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -113,14 +122,25 @@ def _is_sensitive_key(key: str) -> bool:
     return any(tok in norm for tok in _SENSITIVE_KEY_TOKENS)
 
 
-def home_pattern(home: Path) -> re.Pattern[str]:
+def home_pattern(home: PurePath) -> re.Pattern[str]:
     """Prefer the full configured home, including nonstandard profile locations."""
-    if not home.is_absolute() or home == home.parent:
+    windows = PureWindowsPath(home)
+    if windows.drive:
+        home = windows
+    # A UNC share can itself be the profile. Its anchor includes a trailing
+    # slash that must remain between the replacement and the rest of the path.
+    if home == home.parent and not home.drive.startswith("\\\\"):
         return _STANDARD_HOME
-    literal = re.escape(home.as_posix()).replace("/", r"[/\\]+")
-    if home.drive:
+    path = home.as_posix().rstrip("/")
+    literal = re.escape(path).replace("/", r"[/\\]{1,2}")
+    if isinstance(home, PureWindowsPath) or path.casefold().startswith("/users/"):
         literal = f"(?i:{literal})"
-    return re.compile(rf"""(?<![\w.%~-]){literal}(?=$|[/\\\s'"])|{_STANDARD_HOME.pattern}""")
+    start = _DRIVE_START if home.drive else _PATH_START
+    end = r"""(?=$|[/\\\s'",;:)\]}])"""
+    if not home.anchor and len(home.parts) == 1:
+        # A single relative name like "pass" can also be a check status.
+        end = r"(?=[/\\])"
+    return re.compile(rf"{start}{literal}{end}|{_STANDARD_HOME.pattern}")
 
 
 def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> Any:
@@ -138,7 +158,7 @@ def redact_obj(obj: Any, *, homes: re.Pattern[str] | None = _STANDARD_HOME) -> A
         return [redact_obj(item, homes=homes) for item in obj]
     if isinstance(obj, str):
         text = redact_text(obj)
-        return homes.sub("~", text) if homes is not None else text
+        return homes.sub(lambda match: match["scheme"] or "~", text) if homes is not None else text
     return obj
 
 

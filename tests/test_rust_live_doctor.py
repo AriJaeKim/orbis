@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import socket
 import sys
@@ -588,15 +588,77 @@ class RustLiveDoctorTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 path = prefix + sep + "hook.py"
                 display = "~" + sep + "hook.py"
-                command = f'python "{path}" --home {prefix} --verbose'
-                report = {"path": prefix, "entries": [{"command": command, "reason": f"missing: {json.dumps(path)}"}]}
+                command = f'python "{path}" --home "{prefix}" --verbose'
+                report = {"path": path, "entries": [{"command": command, "reason": f"missing: {json.dumps(path)}"}]}
                 cleaned = doctor.redact_obj(report)
-                self.assertEqual(cleaned["path"], "~")
+                self.assertEqual(cleaned["path"], display)
                 entry = cleaned["entries"][0]
-                self.assertEqual(entry["command"], f'python "{display}" --home ~ --verbose')
+                self.assertEqual(entry["command"], f'python "{display}" --home "~" --verbose')
                 self.assertEqual(entry["reason"], f"missing: {json.dumps(display)}")
-        for value in ("/opt/bin/fw-mcp", "https://example.org/home/index", "src/Users/example"):
-            self.assertEqual(doctor.redact_obj(value), value)
+
+    def test_home_boundaries_preserve_urls_commands_and_delimiters(self) -> None:
+        linux_home = "/home/example"
+        for value in (
+            "/opt/bin/fw-mcp", "https://example.org/home/index", "src/Users/example",
+            "https://users/example/profile", "path:/users/example", r"dir:\users\example",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(doctor.redact_obj(value), value)
+        for value, expected in (
+            ("file:///C:/Users/example/file", "file:///~/file"),
+            (r"\\?\C:\Users\example\file", r"\\?\~\file"),
+            ("/users/example/file", "~/file"),
+            ("/UsErS/example/file", "~/file"),
+            ("/mnt/c/Users/example/file", "~/file"),
+            ("error on '/home/example': failed", "error on '~': failed"),
+            ("{'path': '/home/example'}", "{'path': '~'}"),
+            (r"PATH=C:\Users\example;C:\Windows\System32", r"PATH=~;C:\Windows\System32"),
+            ("PATH=/home/example:/usr/bin", "PATH=~:/usr/bin"),
+            ("PATH=/home/example:/Users/example/bin", "PATH=~:~/bin"),
+            (f"python {linux_home} script.py", "python ~ script.py"),
+            ("(/home/example), [/Users/example]", "(~), [~]"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(doctor.redact_obj(value), expected)
+
+    def test_configured_home_boundaries(self) -> None:
+        mac_home = PurePosixPath("/Users") / "Example Person"
+        for home, value, expected in (
+            (PureWindowsPath(r"\\server\Example$"), r"\\SERVER\example$\bin", r"~\bin"),
+            (PureWindowsPath(r"\\server\Example$"), r"\\server\Example$", "~"),
+            (PureWindowsPath(r"D:\Profiles\Example"), r"PATH=D:\Profiles\example;C:\Windows", r"PATH=~;C:\Windows"),
+            (PureWindowsPath(r"D:\Profiles\Example"), r"error (D:\Profiles\example)", "error (~)"),
+            (mac_home, str(mac_home).lower(), "~"),
+            (PurePosixPath("/Users/example"), "path:/users/example", "path:/users/example"),
+            (PurePosixPath("pass"), "pass", "pass"),
+            (PurePosixPath("pass"), "pass/bin", "~/bin"),
+            (PurePosixPath("/srv/work/me"), "/srv/work/me2/file", "/srv/work/me2/file"),
+            (PurePosixPath("/srv/work/me"), "https://example.org//srv/work/me/index",
+             "https://example.org//srv/work/me/index"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(doctor.redact_obj(value, homes=doctor.home_pattern(home)), expected)
+
+    def test_relative_home_in_cli_json(self) -> None:
+        home = Path("profiles") / "example-user"
+        code, out, err = _run_cli(["--home", home.as_posix(), "--json"])
+        self.assertEqual((code, err), (1, ""))
+        self.assertNotIn("example-user", out)
+        self.assertEqual(json.loads(out)["checks"]["claude_mcp"]["path"], str(Path("~") / ".claude.json"))
+
+    def test_config_error_and_human_summary_mask_paths(self) -> None:
+        home = self.tmp / "custom profile"
+        problem = f"invalid profile ({home})"
+        with mock.patch.object(doctor, "run_doctor", side_effect=doctor.ConfigError(problem)):
+            code, out, err = _run_cli(["--home", str(home), "--json"])
+            self.assertEqual((code, err), (2, ""))
+            self.assertEqual(json.loads(out)["error"], "invalid profile (~)")
+            self.assertEqual(_run_cli(["--home", str(home)]), (2, "", "error: invalid profile (~)\n"))
+        manifest = _write_file(self.tmp / "rollback.json", json.dumps({"files": {str(home / "backup"): "bad"}}))
+        code, out, err = _run_cli(["--home", str(home), "--manifest", str(manifest)])
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(repr(str(Path("~") / "backup")), out)
+        self.assertNotIn("custom profile", out)
 
     def test_json_hides_configured_home_unless_local_paths_requested(self) -> None:
         home = self.tmp / "custom profile"
