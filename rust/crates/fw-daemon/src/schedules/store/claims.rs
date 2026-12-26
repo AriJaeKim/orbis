@@ -7,6 +7,12 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug, Default)]
+pub(super) struct ClaimLogs {
+    scan: crate::logging::LogThrottle,
+    cleanup: crate::logging::LogThrottle,
+}
+
 const MAX_CLAIM_METADATA_BYTES: usize = 512;
 
 #[derive(Serialize, Deserialize)]
@@ -144,7 +150,7 @@ impl ScheduleStore {
                 deleted_marker: None,
             }).collect::<Vec<_>>();
             drop(known);
-            self.claim_scan_log.report("warning: schedule claim scan", scan_error);
+            self.claim_logs.scan.report("warning: schedule claim scan", scan_error);
             (unowned, retries)
         };
         if candidates.is_empty() {
@@ -182,7 +188,7 @@ impl ScheduleStore {
             Ok((false, (unowned, recovered)))
         })?;
         if attempted_cleanup {
-            self.claim_cleanup_log.report("warning: claimless marker cleanup", cleanup_error);
+            self.claim_logs.cleanup.report("warning: claimless marker cleanup", cleanup_error);
         }
         Ok(result)
     }
@@ -488,13 +494,13 @@ mod tests {
         for _ in 0..3 {
             assert!(scan());
         }
-        assert_eq!(store.claim_scan_log.suppressed(), 2);
+        assert_eq!(store.claim_logs.scan.suppressed(), 2);
         assert_eq!(live_log.suppressed(), 2);
         fs::remove_file(&outputs).unwrap();
         assert!(!scan());
         fs::write(&outputs, b"unavailable again").unwrap();
         assert!(scan());
-        assert_eq!(store.claim_scan_log.suppressed(), 0);
+        assert_eq!(store.claim_logs.scan.suppressed(), 0);
         assert_eq!(live_log.suppressed(), 0);
     }
 

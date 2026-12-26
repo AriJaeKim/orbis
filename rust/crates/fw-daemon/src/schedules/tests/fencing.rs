@@ -53,7 +53,7 @@ fn fleet_once_cron_survives_divergent_host_counters_claims_and_replay() {
     assert_eq!(retry.routing.fence_epoch, 4);
     let claim = first.claim(&run, due).unwrap().unwrap();
     let root = crate::execution_journal::schedule_root(&run.occurrence_id);
-    assert!(live_schedule_claims(a.path()).is_live_delegate(&root));
+    assert!(live_schedule_claims(a.path(), &Default::default()).is_live_delegate(&root));
     let ticket = first.reserve_execution(&run).unwrap().unwrap();
     ticket.confirm(200).unwrap();
     assert!(first.reserve_execution(&retry).unwrap().is_none());

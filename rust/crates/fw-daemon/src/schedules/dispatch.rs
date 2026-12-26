@@ -95,6 +95,8 @@ pub struct DispatchedOccurrenceOutcome {
 /// What one scheduler tick did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScheduleTickReport {
+    /// A pause or lease fence skipped normal work. Earlier writes may still have failed.
+    pub skipped: bool,
     /// Runs whose dispatcher returned `Ok`.
     pub succeeded: usize,
     /// Runs whose dispatcher returned `Err` or panicked.

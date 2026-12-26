@@ -530,6 +530,7 @@ impl ScheduleService {
             self.reconcile_manual(now_ms, &mut report);
         }
         if self.estopped() {
+            report.skipped = true;
             return report;
         }
         let windows = OnceCell::new();
@@ -567,12 +568,46 @@ struct WorkerLogs {
     drain: LogThrottle,
     flush: LogThrottle,
     panic: LogThrottle,
+    shutdown_panic: LogThrottle,
+    flush_panic: LogThrottle,
+}
+
+enum Phase {
+    Routine(&'static str),
+    Shutdown,
+    Flush,
 }
 
 impl WorkerLogs {
     fn completed_work(&self, context: &str, report: &ScheduleTickReport) {
-        self.panic.report(context, None::<&str>);
-        self.work.report(format_args!("{context} store"), report.store_error.as_ref());
+        if !report.skipped {
+            self.panic.report(context, None::<&str>);
+        }
+        if !report.skipped || report.store_error.is_some() {
+            self.work.report(format_args!("{context} store"), report.store_error.as_ref());
+        }
+    }
+
+    fn guarded<T>(
+        &self,
+        service: &ScheduleService,
+        phase: Phase,
+        run: impl FnOnce() -> T,
+    ) -> Option<T> {
+        match catch_unwind(AssertUnwindSafe(run)) {
+            Ok(result) => Some(result),
+            Err(_) => {
+                let (log, context) = match phase {
+                    Phase::Routine(name) => (&self.panic, name),
+                    Phase::Shutdown => (&self.shutdown_panic, "fw-daemon: scheduler shutdown drain"),
+                    Phase::Flush => (&self.flush_panic, "fw-daemon: scheduler shutdown flush"),
+                };
+                log.report(context, Some("panicked"));
+                // The unwound operation may have drained queues or persisted a batch.
+                service.lock_retries().recover_orphans = true;
+                None
+            }
+        }
     }
 
     fn flush(&self, service: &ScheduleService) {
@@ -610,11 +645,8 @@ impl SchedulerWorker {
             .name(SCHEDULER_THREAD_NAME.into())
             .spawn(move || {
                 let logs = WorkerLogs::default();
-                let run_guarded = |f: &dyn Fn()| {
-                    if catch_unwind(AssertUnwindSafe(f)).is_err() {
-                        logs.panic.report("fw-daemon: scheduler tick", Some("panicked"));
-                        // The unwound tick may have drained queues or persisted a batch.
-                        worker_service.lock_retries().recover_orphans = true;
+                let run_guarded = |phase, f: &dyn Fn()| {
+                    if logs.guarded(&worker_service, phase, f).is_none() {
                         worker_service.record_last_tick(ScheduleTickReport {
                             store_error: Some(SCHEDULE_OUTCOME_PANIC.to_owned()),
                             ..ScheduleTickReport::default()
@@ -623,11 +655,13 @@ impl SchedulerWorker {
                 };
                 let drain = |now| {
                     let report = worker_service.drain_pending(now);
-                    logs.drain.report("fw-daemon: scheduler drain", report.store_error);
+                    if !report.skipped || report.store_error.is_some() {
+                        logs.drain.report("fw-daemon: scheduler drain", report.store_error);
+                    }
                 };
                 interrupt::install(&gate);
                 while !worker_stop.load(Ordering::Relaxed) {
-                    run_guarded(&|| {
+                    run_guarded(Phase::Routine("fw-daemon: scheduler tick"), &|| {
                         let now = Utc::now().timestamp_millis();
                         if let Ok(_permit) = gate.try_enter(WorkKind::Schedule) {
                             let report = worker_service.tick(now);
@@ -648,12 +682,12 @@ impl SchedulerWorker {
                     if pending == 0 || worker_service.estopped() || gate.is_interrupted() {
                         break;
                     }
-                    run_guarded(&|| drain(Utc::now().timestamp_millis()));
+                    run_guarded(Phase::Shutdown, &|| drain(Utc::now().timestamp_millis()));
                     if worker_service.lock_pending().len() >= pending {
                         break;
                     }
                 }
-                run_guarded(&|| logs.flush(&worker_service));
+                run_guarded(Phase::Flush, &|| logs.flush(&worker_service));
             })?;
         Ok(Self {
             service,
@@ -683,24 +717,15 @@ impl SchedulerWorker {
             .name(SCHEDULER_THREAD_NAME.into())
             .spawn(move || {
                 let logs = WorkerLogs::default();
-                let run_guarded =
-                    |f: &dyn Fn() -> Option<ScheduleTickReport>| match catch_unwind(AssertUnwindSafe(f)) {
-                        Ok(report) => report,
-                        Err(_) => {
-                            logs.panic.report("fw-daemon: manual schedule run", Some("panicked"));
-                            worker_service.lock_retries().recover_orphans = true;
-                            None
-                        }
-                    };
+                const MANUAL_RUN: &str = "fw-daemon: manual schedule run";
                 let run_manual = || {
                     let report = worker_service.drain_manual(Utc::now().timestamp_millis());
-                    logs.completed_work("fw-daemon: manual schedule run", &report);
-                    Some(report)
+                    logs.completed_work(MANUAL_RUN, &report);
+                    report
                 };
                 let settle = || {
                     let report = worker_service.settle_manual_shutdown(Utc::now().timestamp_millis());
-                    logs.drain.report("fw-daemon: manual schedule shutdown", report.store_error.as_ref());
-                    Some(report)
+                    logs.drain.report("fw-daemon: manual schedule shutdown", report.store_error);
                 };
                 while !worker_stop.load(Ordering::Relaxed) {
                     worker_service.wait_for_manual_work(&worker_stop);
@@ -708,23 +733,20 @@ impl SchedulerWorker {
                         break;
                     }
                     let _permit = gate.enter_accepted(WorkKind::Schedule);
-                    run_guarded(&run_manual);
+                    logs.guarded(&worker_service, Phase::Routine(MANUAL_RUN), run_manual);
                 }
                 while worker_service.has_ready_manual_work(Utc::now().timestamp_millis()) {
-                    let Some(report) = run_guarded(&run_manual) else {
+                    let Some(report) = logs.guarded(&worker_service, Phase::Shutdown, run_manual) else {
                         break;
                     };
                     if report.succeeded == 0 && report.failed == 0 {
                         break;
                     }
                 }
-                run_guarded(&settle);
-                run_guarded(&|| {
-                    logs.flush(&worker_service);
-                    None
-                });
+                logs.guarded(&worker_service, Phase::Shutdown, settle);
+                logs.guarded(&worker_service, Phase::Flush, || logs.flush(&worker_service));
                 if worker_service.has_manual_orphans() {
-                    run_guarded(&settle);
+                    logs.guarded(&worker_service, Phase::Shutdown, settle);
                 }
                 let (unpersisted_commits, unpersisted_orphans, orphan_retries) = {
                     let retries = worker_service.lock_retries();
@@ -774,28 +796,4 @@ impl Drop for SchedulerWorker {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_shutdown_flush_does_not_clear_a_failed_tick() {
-        let dir = crate::storage::tests::TempDir::new("scheduler-flush-log");
-        let store = ScheduleStore::open(dir.path().join(SCHEDULES_FILE_NAME)).unwrap();
-        let service = ScheduleService::new(store, Box::new(RecordOnlyDispatcher));
-        let logs = WorkerLogs::default();
-        let lock = crate::storage::lock(&dir.path().join("schedules.worker.lock")).unwrap().unwrap();
-        for now in 0..3 {
-            let report = service.tick(now);
-            assert!(report.store_error.is_some());
-            logs.completed_work("scheduler tick", &report);
-        }
-        assert_eq!(logs.work.suppressed(), 2);
-        logs.flush(&service);
-        assert_eq!(logs.work.suppressed(), 2);
-        drop(lock);
-        let report = service.tick(3);
-        assert!(report.store_error.is_none());
-        logs.completed_work("scheduler tick", &report);
-        assert_eq!(logs.work.suppressed(), 0);
-    }
-}
+mod tests;

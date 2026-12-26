@@ -50,9 +50,7 @@ fn generate_schedule_id(
             return Ok(id);
         }
     }
-    Err(ScheduleError::Io(
-        "unable to allocate unique schedule ID".into(),
-    ))
+    Err(ScheduleError::Io("unable to allocate unique schedule ID".into()))
 }
 
 #[derive(Debug)]
@@ -65,8 +63,7 @@ pub struct ScheduleStore {
     #[cfg(test)]
     parses: AtomicUsize,
     due_hint: crate::due_hint::DueHint,
-    claim_scan_log: crate::logging::LogThrottle,
-    claim_cleanup_log: crate::logging::LogThrottle,
+    claim_logs: claims::ClaimLogs,
     pub(super) memory_state: state_db::MemoryState,
     #[cfg(test)]
     pub(super) fail_persist: AtomicBool,
@@ -99,8 +96,7 @@ impl ScheduleStore {
             parses: AtomicUsize::new(0),
             items: Mutex::default(),
             due_hint: crate::due_hint::DueHint::new(),
-            claim_scan_log: Default::default(),
-            claim_cleanup_log: Default::default(),
+            claim_logs: Default::default(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]

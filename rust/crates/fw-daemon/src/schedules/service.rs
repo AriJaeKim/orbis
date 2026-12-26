@@ -524,10 +524,8 @@ impl ScheduleService {
             };
             let next_run = |cadence: &ScheduleCadence| {
                 let next = compute_next_run_ms(cadence, now_ms);
-                log.report(
-                    format_args!("fw-daemon: next run for loop {}", entry.id),
-                    next.as_ref().err(),
-                );
+                let label = format_args!("fw-daemon: next run for loop {}", entry.id);
+                log.report(label, next.as_ref().err());
                 next
             };
             match states.get_mut(&entry.id) {
@@ -667,6 +665,7 @@ impl ScheduleService {
         }
         self.flush_pending_commits(&mut report);
         if let Err(reason) = self.check_lease() {
+            report.skipped = true;
             *self.last_deferred_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(reason.into());
             return report;
@@ -753,9 +752,7 @@ impl ScheduleService {
             }
         }
         if report.deferred_ram > 0 {
-            *self
-                .last_deferred_reason
-                .lock()
+            *self.last_deferred_reason.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(SCHEDULE_DEFER_REASON_RAM.to_owned());
         }
@@ -777,6 +774,7 @@ impl ScheduleService {
         }
         self.reconcile_pending(now_ms, &mut report);
         if self.estopped() {
+            report.skipped = true;
             return report;
         }
         let windows = OnceCell::new();
