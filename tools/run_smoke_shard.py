@@ -38,6 +38,7 @@ PURE = (
     "test_commercial_name_neutrality.py",
     "test_contract_gap.py",
     "test_docs_links.py",
+    "test_doctor_paths.py",
     "test_feature_catalog.py",
     "test_feature_reality_callers.py",
     "test_file_size_diff.py",

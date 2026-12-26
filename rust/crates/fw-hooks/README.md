@@ -1,6 +1,8 @@
 # Fleet Watch `fw-hooks` (`fw-hook-shim`)
 
-Native Rust binary implementing Fleet Watch's Claude Code hook and statusline modes:
+The native `fw-hook-shim` binary runs Fleet Watch hooks and the Claude Code statusline. See the [hook reference](../../../docs/hooks.md) for the full list of modes and configuration options.
+
+## Example arguments
 
 - `--module guard_commands --config PATH`
 - `--module guard_paths --config PATH`

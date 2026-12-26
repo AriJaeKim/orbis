@@ -40,7 +40,7 @@ with _sibling_imports(globals(),
         SUPPORTED_READY_SCHEMA_VERSIONS, PROBE_FAILURE_HTTP_STATUS, PROBE_FAILURE_READINESS_PAYLOAD,
         PROBE_FAILURE_CONNECTION, PROBE_EXCERPT_CHARS, MAX_JSON_FILE_BYTES, HEX64_RE, REDACTED,
         _SENSITIVE_KEY_TOKENS, _REDACT_PATTERNS, _PYTHON_EXECUTABLES, ConfigError, redact_text,
-        _is_sensitive_key, redact_obj, _read_json_file)
+        _is_sensitive_key, home_pattern, redact_obj, _read_json_file)
     from .doctor_install import (_tokenize_command, _token_basename, _is_python_command,
         _references_binary, check_binaries, check_claude_hooks, check_claude_mcp)
     from .doctor_manifest import (_sha256_file, _parse_manifest_entries, check_manifest)
@@ -55,6 +55,7 @@ def run_doctor(
     manifest: Path | None = None,
     probe_daemon_url: str | None = None,
     daemon_timeout_s: float = MAX_DAEMON_TIMEOUT_S,
+    show_local_paths: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Run all configured health checks and return (redacted_report, exit_code)."""
     # Validate probe URL / timeout before running checks so config errors exit 2 cleanly.
@@ -65,22 +66,25 @@ def run_doctor(
                 f"daemon probe timeout must be in (0, {MAX_DAEMON_TIMEOUT_S}], got {daemon_timeout_s}"
             )
 
-    checks: dict[str, dict[str, Any]] = {
-        "binaries": check_binaries(install_dir),
-        "claude_hooks": check_claude_hooks(home),
-        "claude_mcp": check_claude_mcp(home),
-        "manifest": check_manifest(manifest),
-        "daemon_probe": check_daemon_probe(probe_daemon_url, timeout_s=daemon_timeout_s),
-    }
+    homes = None if show_local_paths else home_pattern(home)
+    checks: dict[str, dict[str, Any]] = redact_obj(
+        {
+            "binaries": check_binaries(install_dir),
+            "claude_hooks": check_claude_hooks(home),
+            "claude_mcp": check_claude_mcp(home),
+            "manifest": check_manifest(manifest),
+        },
+        homes=homes,
+    )
+    # The probe redacts its response before applying the excerpt limit.
+    checks["daemon_probe"] = check_daemon_probe(probe_daemon_url, timeout_s=daemon_timeout_s, homes=homes)
 
     overall_pass = all(c["status"] in {"pass", "skipped"} for c in checks.values())
-    report = redact_obj(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "overall": "pass" if overall_pass else "fail",
-            "checks": checks,
-        }
-    )
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "overall": "pass" if overall_pass else "fail",
+        "checks": checks,
+    }
     return report, (0 if overall_pass else 1)
 
 
@@ -161,7 +165,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         dest="as_json",
-        help="Output deterministic JSON instead of human summary.",
+        help="Output deterministic JSON with home directory prefixes replaced by ~.",
+    )
+    parser.add_argument(
+        "--show-local-paths",
+        action="store_true",
+        help="Keep full paths for local troubleshooting. Do not share this output. Secrets remain masked.",
     )
     return parser
 
@@ -223,9 +232,10 @@ def main(argv: list[str] | None = None) -> int:
             manifest=manifest,
             probe_daemon_url=probe_url,
             daemon_timeout_s=args.daemon_timeout,
+            show_local_paths=args.show_local_paths,
         )
     except ConfigError as exc:
-        err_msg = redact_text(str(exc))
+        err_msg = redact_obj(str(exc), homes=None if args.show_local_paths else home_pattern(home))
         if args.as_json:
             sys.stdout.write(
                 json.dumps({"error": err_msg, "overall": "error"}, indent=2, sort_keys=True) + "\n"

@@ -112,6 +112,7 @@ Orbis is local-first with **zero hidden telemetry**: no analytics, no crash-repo
 - Orbis stores configuration, threads, the RAG index, logs and daemon snapshots locally by default.
 - Requests to configured providers such as Claude, Codex, Gemini, OpenRouter, Groq, DeepSeek, Vertex, OpenAI-compatible endpoints and Colab can include prompts, conversation history, workspace context and retrieved RAG excerpts. The daemon checks configured provider meters on its polling interval.
 - Optional Slack and Discord webhooks receive notifications. Tailscale can provide private remote access and dispatch tasks to peers.
+- When you ask Orbis to fetch a public URL, take a page snapshot or capture a screenshot, it can contact the requested site.
 - GitHub actions and optional PR monitoring can contact GitHub.
 - The daemon contacts GitHub Releases for scheduled checks when `repo_updater` is enabled or when you manually check for updates (`POST /v1/updater/check`). GitHub assets have SHA-256 checksums. For the [signed update channel](docs/UPDATES.md), `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY` verifies the manifest and signature offline. Add `--artifact` to check the package too.
 

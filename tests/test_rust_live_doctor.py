@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import socket
 import sys
@@ -491,6 +491,154 @@ class RustLiveDoctorTests(unittest.TestCase):
         self.assertEqual(len(body), doctor.MAX_PROBE_BODY_BYTES)
         self.assertEqual(self._probe(200, body)["status"], "pass")
 
+    def test_readiness_masks_home_before_cutting_the_excerpt(self) -> None:
+        limit = doctor.PROBE_EXCERPT_CHARS
+        for home, separator in (("/srv/profiles/Alice Smith", "/"), (r"D:\Profiles\Alice Smith", "\\")):
+            encoded = json.dumps(home)[1:-1]
+            start = '{"schema_version":1,"ready":true,"note":"Bearer abcdefghij","pad":"'
+            field = '","path":"'
+            padding = "x" * (limit - len(start + field + encoded) + 1)
+            prefix = start + padding + field
+            tail = json.dumps(separator + "cache" + separator + "diagnostic-details.json")[1:] + "}"
+            body = prefix + encoded + tail
+            self.assertTrue(body[:limit].endswith("Alice Smit"))
+            with _ReadyServer(200, body.encode("utf-8")) as srv:
+                for local in (False, True):
+                    with self.subTest(home=home, local=local):
+                        args = ["--home", home, "--probe-daemon", srv.url, "--json"]
+                        _, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                        self.assertEqual(err, "")
+                        probe = json.loads(out)["checks"]["daemon_probe"]
+                        self.assertEqual(probe["status"], "pass")
+                        expected = prefix.replace("abcdefghij", doctor.REDACTED) + (encoded if local else "~") + tail
+                        self.assertEqual(probe["body_excerpt"], expected[:limit])
+                        self.assertNotIn("abcdefghij", out)
+
+    def test_direct_probe_masks_a_failed_payload_but_validates_original_bytes(self) -> None:
+        profile = "/home/" + "Alice Smith"
+        payload = {"schema_version": 1, "ready": False, "api_key": "fixture-secret", "path": profile + "/bin"}
+        probe = self._probe(200, json.dumps(payload).encode("utf-8"))
+        self.assertEqual(probe["reason"], "readiness_not_ready")
+        self.assertIn('"~/bin"', probe["body_excerpt"])
+        self.assertIn(doctor.REDACTED, probe["body_excerpt"])
+        self.assertNotIn("fixture-secret", probe["body_excerpt"])
+
+    def test_readiness_masks_unicode_profile_labels_in_quoted_options(self) -> None:
+        root = "/Users"
+        command = f'python "--home={root}/Maria d’Ávila (Équipe)/hook.py"'
+        payload = {"schema_version": 1, "ready": True, "command": command}
+        with _ReadyServer(200, json.dumps(payload).encode("utf-8")) as server:
+            for local in (False, True):
+                args = ["--json", "--home", root + "/Maria", "--probe-daemon", server.url]
+                _, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                self.assertEqual(err, "")
+                probe = json.loads(out)["checks"]["daemon_probe"]
+                self.assertEqual(probe["status"], "pass")
+                expected = command if local else 'python "--home=~/hook.py"'
+                self.assertEqual(json.loads(probe["body_excerpt"])["command"], expected)
+
+    def test_readiness_masks_profile_hyphens_and_escaped_forward_slashes(self) -> None:
+        root = "/Users"
+        with _ReadyServer() as server:
+            for name in ("Maria (Équipe - Lyon)", "Maria d’Ávila (Équipe)"):
+                home = f"{root}/{name}"
+                for prefix, suffix in (('python "--home=', '/hook.py"'), ('PATH="bin;', '/bin;tools"')):
+                    command = prefix + home + suffix
+                    payload = {"schema_version": 1, "ready": True, "command": command}
+                    for slash in ("/", r"\/", r"\u002f"):
+                        server.body = json.dumps(payload).replace("/", slash).encode()
+                        for configured in (home, root + "/Maria"):
+                            with self.subTest(command=command, slash=slash, configured=configured):
+                                args = ["--json", "--home", configured, "--probe-daemon", server.url]
+                                _, out, err = _run_cli(args)
+                                self.assertEqual(err, "")
+                                probe = json.loads(out)["checks"]["daemon_probe"]
+                                self.assertEqual(probe["status"], "pass")
+                                excerpt = json.loads(probe["body_excerpt"])
+                                self.assertEqual(excerpt["command"], prefix + "~" + suffix)
+
+    def test_readiness_masks_equivalent_windows_file_urls(self) -> None:
+        with _ReadyServer() as server:
+            for home, url, masked in (
+                (r"D:\Profiles\Alice Smith", "file:///D:/Profiles/Alice%20Smith/hook.py", "file:///~/hook.py"),
+                (r"\\server\staff\Alice Smith", "file://server/staff/Alice%20Smith/hook.py", "file://~/hook.py"),
+            ):
+                homes = doctor.home_pattern(PureWindowsPath(home))
+                payload = json.dumps({"schema_version": 1, "ready": True, "url": url})
+                for slash in ("/", r"\/", r"\u002f", r"\u002F"):
+                    server.body = payload.replace("/", slash).encode()
+                    with self.subTest(url=url, slash=slash):
+                        probe = doctor.check_daemon_probe(server.url, homes=homes)
+                        self.assertEqual(probe["status"], "pass")
+                        self.assertEqual(json.loads(probe["body_excerpt"]), json.loads(payload.replace(url, masked)))
+
+    def test_readiness_decodes_commands_before_masking(self) -> None:
+        home = "/Users/" + "Maria"
+        custom = "/srv/profiles/Lee"
+        cases = [
+            (home, home + r'\ \"MJ\"\ Lyon/bin/python --version', "~/bin/python --version"),
+            (home, "PATH=/usr/bin:" + home + r"\ \(Work\) python --version", "PATH=/usr/bin:~ python --version"),
+        ]
+        for gap in ("\t", "\n", "\r", " ", "\u00a0"):
+            cases.append((custom, f"python{gap}{custom}/hook.py", f"python{gap}~/hook.py"))
+        with _ReadyServer() as server:
+            for configured, command, masked in cases:
+                payload = {"schema_version": 1, "ready": True, "cmd": command}
+                body = json.dumps(payload, separators=(",", ":"))
+                escaped = body.replace(r"\\", r"\u005c").replace("(", r"\u0028").replace(")", r"\u0029")
+                for wire in (body, escaped, escaped.replace(" ", r"\u0020").replace("/", r"\/")):
+                    server.body = wire.encode()
+                    for local in (False, True):
+                        with self.subTest(wire=wire, local=local):
+                            args = ["--json", "--home", configured, "--probe-daemon", server.url]
+                            _, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                            self.assertEqual(err, "")
+                            probe = json.loads(out)["checks"]["daemon_probe"]
+                            self.assertEqual(probe["status"], "pass")
+                            self.assertEqual(json.loads(probe["body_excerpt"])["cmd"], command if local else masked)
+
+    def test_readiness_masks_nested_keys_values_and_secrets(self) -> None:
+        home = "/srv/profiles/Lee"
+        nested = [{home + "/config": [home + "/bin", "Bearer abcdefghij"], "access_token": "hidden"}]
+        payload = {"schema_version": 1, "ready": True, "nested": nested}
+        body = json.dumps(payload).replace("Lee", r"\u004cee").replace("token", r"t\u006fken")
+        with _ReadyServer(200, body.encode()) as server:
+            for local in (False, True):
+                homes = None if local else doctor.home_pattern(Path(home))
+                probe = doctor.check_daemon_probe(server.url, homes=homes)
+                self.assertEqual(probe["status"], "pass")
+                shown = home if local else "~"
+                expected = [{shown + "/config": [shown + "/bin", "Bearer " + doctor.REDACTED],
+                             "access_token": doctor.REDACTED}]
+                self.assertEqual(json.loads(probe["body_excerpt"])["nested"], expected)
+
+    def test_readiness_fallback_masks_raw_escaped_text(self) -> None:
+        home = "/srv/profiles/Lee"
+        standard = "/Users/" + "Maria"
+        cases = [(f"python{gap}{home}/hook.py", f"python{gap}~/hook.py")
+                 for gap in ("\t", r"\t", r"\n", r"\u0020")]
+        cases.append(("PATH=/usr/bin:" + standard + r"\u005c \u005c\u0028Work\u005c\u0029 python --version",
+                      "PATH=/usr/bin:~ python --version"))
+        with _ReadyServer() as server:
+            for text, masked in cases:
+                with self.subTest(text=text):
+                    server.body = (text + " Bearer abcdefghij").encode()
+                    probe = doctor.check_daemon_probe(server.url, homes=doctor.home_pattern(Path(home)))
+                    self.assertEqual(probe["reason"], "readiness_body_not_json")
+                    self.assertEqual(probe["body_excerpt"], masked + " Bearer " + doctor.REDACTED)
+
+    def test_unrenderable_excerpts_do_not_change_readiness_validation(self) -> None:
+        with _ReadyServer() as server:
+            for extra in (b"1e9999", b"NaN", b"[" * 2000 + b"]" * 2000):
+                with self.subTest(extra=extra[:10]):
+                    server.body = b'{"schema_version":1,"ready":true,"extra":' + extra + b"}"
+                    # JSON decoder nesting limits vary across Python versions.
+                    reason = doctor.validate_readiness_body(server.body)
+                    probe = doctor.check_daemon_probe(server.url)
+                    self.assertEqual(probe["reason"], reason)
+                    self.assertEqual(probe["status"], "pass" if reason is None else "fail")
+                    self.assertEqual(probe["body_excerpt"], doctor.REDACTED)
+
     def test_readiness_http_401_and_503_stay_http_status_failures(self) -> None:
         for code, body in (
             (401, b'{"schema_version":1,"error":{"code":"unauthorized"}}'),
@@ -576,6 +724,55 @@ class RustLiveDoctorTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(code, 2)
+
+    def test_relative_home_in_cli_json(self) -> None:
+        home = Path("profiles") / "example-user"
+        code, out, err = _run_cli(["--home", home.as_posix(), "--json"])
+        self.assertEqual((code, err), (1, ""))
+        self.assertNotIn("example-user", out)
+        self.assertEqual(json.loads(out)["checks"]["claude_mcp"]["path"], str(Path("~") / ".claude.json"))
+
+    def test_config_error_and_human_summary_mask_paths(self) -> None:
+        home = self.tmp / "custom profile"
+        problem = f"invalid profile ({home})"
+        with mock.patch.object(doctor, "run_doctor", side_effect=doctor.ConfigError(problem)):
+            code, out, err = _run_cli(["--home", str(home), "--json"])
+            self.assertEqual((code, err), (2, ""))
+            self.assertEqual(json.loads(out)["error"], "invalid profile (~)")
+            self.assertEqual(_run_cli(["--home", str(home)]), (2, "", "error: invalid profile (~)\n"))
+        manifest = _write_file(self.tmp / "rollback.json", json.dumps({"files": {str(home / "backup"): "bad"}}))
+        code, out, err = _run_cli(["--home", str(home), "--manifest", str(manifest)])
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(repr(str(Path("~") / "backup")), out)
+        self.assertNotIn("custom profile", out)
+
+    def test_json_hides_configured_home_unless_local_paths_requested(self) -> None:
+        home = self.tmp / "custom profile"
+        install = home / ".fleet-watch" / "bin"
+        for name in doctor.REQUIRED_BINARIES:
+            _write_file(install / name, b"fixture").chmod(0o755)
+        hook = f'python "{home / "hook.py"}" api_key=fixture-secret'
+        _write_file(home / ".claude" / "settings.json", json.dumps({"hooks": {"Stop": [{"command": hook}]}}))
+        manifest = home / "rollback.json"
+        args = ["--json", "--home", str(home), "--manifest", str(manifest)]
+        for local in (False, True):
+            with self.subTest(local=local):
+                code, out, err = _run_cli(args + (["--show-local-paths"] if local else []))
+                self.assertEqual((code, err), (1, ""))
+                self.assertNotIn("fixture-secret", out)
+                self.assertEqual("custom profile" in out, local)
+                root = home if local else Path("~")
+                checks = json.loads(out)["checks"]
+                bins = checks["binaries"]
+                expected_install = root / ".fleet-watch" / "bin"
+                self.assertEqual(bins["install_dir"], str(expected_install))
+                self.assertEqual(bins["binaries"]["fw-mcp"]["path"], str(expected_install / "fw-mcp"))
+                self.assertEqual(checks["claude_hooks"]["path"], str(root / ".claude" / "settings.json"))
+                command = checks["claude_hooks"]["legacy_python_hooks"][0]["command"]
+                self.assertIn(f'python "{root / "hook.py"}"', command)
+                self.assertIn(doctor.REDACTED, command)
+                self.assertEqual(checks["claude_mcp"]["path"], str(root / ".claude.json"))
+                self.assertEqual(checks["manifest"]["path"], str(root / manifest.name))
 
     def test_secret_redaction_never_leaks_tokens_or_authorization_or_api_key(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "redact")
