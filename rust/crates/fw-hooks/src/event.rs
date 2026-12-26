@@ -154,37 +154,54 @@ pub(crate) fn mcp_tool_id(tool: &str) -> Option<&str> {
     prefix.eq_ignore_ascii_case("mcp_").then_some(id)
 }
 
-// A native call supplies the server and tool separately. Keep both exact
-// spellings so an underscore in either component cannot move the boundary.
+// A native MCP pair retains its exact eager spelling. Null marks a direct
+// eager call whose tool_name already contains that spelling.
 const NATIVE_EAGER_NAME: &str = "native_mcp_eager_name";
+
+#[derive(Clone, Copy)]
+enum McpSource<'a> {
+    Flat,
+    Direct,
+    Pair(&'a str),
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ToolName<'a> {
     pub name: &'a str,
-    eager: Option<&'a str>,
+    source: McpSource<'a>,
 }
 
 impl<'a> ToolName<'a> {
     pub fn flat(name: &'a str) -> Self {
-        Self { name, eager: None }
+        Self {
+            name,
+            source: McpSource::Flat,
+        }
     }
 
     pub fn from_event(event: &'a Value) -> Option<Self> {
         Some(Self {
             name: event.get("tool_name")?.as_str()?,
-            eager: event.get(NATIVE_EAGER_NAME).and_then(Value::as_str),
+            source: match event.get(NATIVE_EAGER_NAME) {
+                None => McpSource::Flat,
+                Some(Value::Null) => McpSource::Direct,
+                Some(eager) => McpSource::Pair(eager.as_str()?),
+            },
         })
     }
 
     /// Native calls retain their exact eager name. Only a flattened
     /// mcp__server__tool can spend two extra characters on separators.
     pub fn within_limit(self, limit: usize) -> bool {
-        let name = self.eager.unwrap_or(self.name);
+        let name = match self.source {
+            McpSource::Pair(eager) => eager,
+            McpSource::Direct | McpSource::Flat => self.name,
+        };
         let len = name.chars().count();
         if len <= limit {
             return len != 0;
         }
-        self.eager.is_none()
+        matches!(self.source, McpSource::Flat)
             && len - limit <= 2
             && mcp_tool_id(name)
                 .and_then(|id| id.strip_prefix('_'))
@@ -193,16 +210,20 @@ impl<'a> ToolName<'a> {
     }
 
     pub fn matches(self, rule: &str) -> bool {
-        match self.eager {
-            Some(eager) => rule.eq_ignore_ascii_case(self.name) || rule.eq_ignore_ascii_case(eager),
-            None => rule == self.name || mcp_tool_matches(rule, self.name),
+        match self.source {
+            McpSource::Pair(eager) => {
+                rule.eq_ignore_ascii_case(self.name) || rule.eq_ignore_ascii_case(eager)
+            }
+            McpSource::Direct | McpSource::Flat => {
+                rule == self.name || mcp_tool_matches(rule, self)
+            }
         }
     }
 }
 
 /// A flattened lazy name has no authoritative server boundary. Each "__"
 /// may be the separator. Collapsing any pair within one run gives the same name.
-fn mcp_tool_matches(rule: &str, tool: &str) -> bool {
+fn mcp_tool_matches(rule: &str, tool: ToolName<'_>) -> bool {
     fn eager_mcp_tool(lazy: &str, eager: &str) -> bool {
         let Some(lazy) = lazy.strip_prefix('_') else {
             return false;
@@ -217,10 +238,12 @@ fn mcp_tool_matches(rule: &str, tool: &str) -> bool {
         })
     }
 
-    let (Some(a), Some(b)) = (mcp_tool_id(rule), mcp_tool_id(tool)) else {
+    let (Some(a), Some(b)) = (mcp_tool_id(rule), mcp_tool_id(tool.name)) else {
         return false;
     };
-    a.eq_ignore_ascii_case(b) || eager_mcp_tool(a, b) || eager_mcp_tool(b, a)
+    a.eq_ignore_ascii_case(b)
+        || eager_mcp_tool(a, b)
+        || matches!(tool.source, McpSource::Flat) && eager_mcp_tool(b, a)
 }
 
 fn rename(fields: &mut Map<String, Value>, from: &str, to: &str) -> Option<()> {
@@ -271,6 +294,9 @@ fn tool_call(event: &mut Map<String, Value>, mut call: Value) -> Option<()> {
             );
             args = fields.remove("Arguments")?;
             args.as_object()?;
+        }
+        _ if mcp_tool_id(&name).is_some() => {
+            event.insert(NATIVE_EAGER_NAME.into(), Value::Null);
         }
         _ => (),
     }
@@ -437,12 +463,12 @@ mod tests {
     fn flat_mcp_names_try_every_separator_in_both_directions() {
         let lazy = "mcp__a__b__c";
         for eager in ["mcp_a__b_c", "MCP_A_B__C"] {
-            assert!(mcp_tool_matches(lazy, eager));
-            assert!(mcp_tool_matches(eager, lazy));
+            assert!(ToolName::flat(eager).matches(lazy));
+            assert!(ToolName::flat(lazy).matches(eager));
         }
-        assert!(mcp_tool_matches("mcp__a___b__c", "mcp_a___b_c"));
-        assert!(!mcp_tool_matches(lazy, "mcp_a__b_d"));
-        assert!(!mcp_tool_matches(lazy, "mcp_a_b_c"));
+        assert!(ToolName::flat("mcp_a___b_c").matches("mcp__a___b__c"));
+        assert!(!ToolName::flat("mcp_a__b_d").matches(lazy));
+        assert!(!ToolName::flat("mcp_a_b_c").matches(lazy));
     }
 
     #[test]
@@ -467,9 +493,24 @@ mod tests {
 
     #[test]
     fn mcp_guard_limit_counts_the_eager_spelling_for_all_call_forms() {
+        check_mcp_guard_limit(&"s".repeat(48));
+    }
+
+    #[test]
+    fn direct_eager_name_resembling_a_lazy_name_gets_no_extra_space() {
+        // The eager prefix "mcp__a__b_" leaves exactly 90 characters for the tool.
+        check_mcp_guard_limit("_a__b");
+        let event = normalize(json!({"hookEventName":"PreToolUse",
+            "toolCall":{"name":"mcp__a__b_c","args":{}}}))
+        .unwrap();
+        let direct = ToolName::from_event(&event).unwrap();
+        assert!(direct.matches("mcp___a__b__c"));
+        assert!(!direct.matches("mcp_a_b_c"));
+    }
+
+    fn check_mcp_guard_limit(server: &str) {
         use crate::guards::{config, envelope, evaluate, Failure, PATHS};
 
-        let server = "s".repeat(48);
         let prefix = format!("mcp_{server}_");
         let eager = |len: usize| format!("{prefix}{}", "t".repeat(len - prefix.len()));
         let tools: Vec<_> = (98..=100).map(eager).collect();
@@ -517,11 +558,6 @@ mod tests {
         ] {
             assert!(!ToolName::flat(&name).within_limit(100), "{name}");
         }
-        // Even an eager spelling resembling a lazy one has a known native boundary.
-        let native = normalize(json!({"hookEventName":"PreToolUse","toolCall":{
-            "name":"call_mcp_tool","args":{"ServerName":"_a__b","ToolName":"t".repeat(91),"Arguments":{}}
-        }})).unwrap();
-        assert!(!ToolName::from_event(&native).unwrap().within_limit(100));
     }
 
     #[test]
