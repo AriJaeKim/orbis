@@ -106,7 +106,8 @@ impl ThreadStore {
         let _guard = self.thread_lock()?;
         // Probe live `.started` locks after acquiring `thread_lock` so a concurrent
         // shared-state daemon cannot create a delegate between the claim snapshot and scan.
-        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
+        let live_schedules =
+            crate::schedules::live_schedule_claims(self.state_dir(), &Default::default());
         let legacy: HashSet<_> = self.legacy_restart_threads()?.into_iter().collect();
         for thread_id in self.unsettled_restart_threads(&lineage, &legacy)? {
             self.reconcile_or_defer_recorded_run(&thread_id, now, legacy.contains(&thread_id));
@@ -151,6 +152,7 @@ impl ThreadStore {
         state_dir: &Path,
         orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
         now: DateTime<Utc>,
+        claim_log: &crate::logging::LogThrottle,
     ) -> Result<BTreeSet<String>, StoreError> {
         let sessions_dir = state_dir.join(super::model::SESSIONS_DIR);
         match fs::symlink_metadata(&sessions_dir) {
@@ -160,18 +162,19 @@ impl ThreadStore {
             Err(err) => return Err(err.into()),
         }
         let store = Self::open(state_dir)?;
-        store.reconcile_orphaned_schedule_runs(orphans, now)
+        store.reconcile_orphaned_schedule_runs(orphans, now, claim_log)
     }
 
     fn reconcile_orphaned_schedule_runs(
         &self,
         orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
         now: DateTime<Utc>,
+        claim_log: &crate::logging::LogThrottle,
     ) -> Result<BTreeSet<String>, StoreError> {
         // Connect before `thread_lock`; each reconcile below reuses the handle.
         self.lineage()?;
         let _guard = self.thread_lock()?;
-        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
+        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir(), claim_log);
         let mut retry = BTreeSet::new();
         let mut deferred = BTreeMap::new();
         orphans.retain(|_, orphan| live_schedules.retain_outstanding(orphan));

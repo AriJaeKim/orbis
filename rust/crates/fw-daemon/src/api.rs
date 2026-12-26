@@ -98,7 +98,7 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
 impl Api {
     #[cfg(test)]
     pub(crate) fn bind(dir: &Path) -> io::Result<Self> {
-        Ok(Self::bind_with_listeners(dir, "local-api.json", true, None, None)?.0)
+        Ok(Self::bind_with_listeners(dir, "local-api.json", true, None, None, || {})?.0)
     }
     /// Bind the line API and, when enabled, the bearer-authenticated loopback HTTP API
     /// and/or Phone PWA listener. All enabled listeners share the per-launch private
@@ -111,6 +111,7 @@ impl Api {
         allow_env_tls: bool,
         http_port: Option<u16>,
         phone_pwa_config: Option<&PhonePwaRuntimeConfig>,
+        before_publish: impl FnOnce(),
     ) -> io::Result<(Self, Option<LoopbackServer>, Option<PhonePwaServer>)> {
         verify_dir_no_reparse(dir)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -154,6 +155,7 @@ impl Api {
                 .transpose()?
                 .map(|a| a.port()),
         };
+        before_publish();
         atomic_private(&dir.join(descriptor), &serde_json::to_vec(&endpoint)?)?;
         Ok((Self { listener, endpoint }, http, phone_pwa))
     }
@@ -400,6 +402,26 @@ mod tests {
     use std::{fs, thread};
 
     const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn startup_record_runs_after_binding_and_before_descriptor_publication() {
+        let dir = crate::storage::tests::TempDir::new("api-ready");
+        let descriptor = dir.path().join("local-api.json");
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let bind = |port, record: &dyn Fn()| {
+            Api::bind_with_listeners(dir.path(), "local-api.json", false, Some(port), None, record)
+        };
+        assert!(bind(port, &|| panic!("failed bind must not log a launch")).is_err());
+        assert!(!descriptor.exists());
+        let recorded = std::cell::Cell::new(false);
+        let _listeners = bind(0, &|| {
+            assert!(!descriptor.exists());
+            recorded.set(true);
+        }).unwrap();
+        assert!(recorded.get());
+        assert!(descriptor.is_file());
+    }
 
     fn sample() -> Value {
         serde_json::json!({"pid":7,"session_pct":0.0,"weekly_pct":null,"error":null,

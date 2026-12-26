@@ -13,12 +13,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Disk {
     path: PathBuf,
+    pr_log: LogThrottle,
+    account_log: LogThrottle,
+    mailbox_log: LogThrottle,
 }
 
 impl Disk {
+    fn new(dir: &Path) -> Self {
+        Self {
+            path: dir.join("completion-outbox.json"),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn dir(&self) -> Option<&Path> {
         self.path.parent()
     }
@@ -285,28 +295,20 @@ impl Disk {
                 self.read_pr(&mut state, &path, keep)
             }
         };
-        let pr_available = match read_pr(2, self.pr_path(), terminal_pr)
-            .and_then(|()| read_pr(3, self.pr_events_path(), nonterminal_pr))
-        {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("warning: PR wake outbox unavailable: {err}");
-                false
-            }
-        };
+        // A degraded snapshot remains usable. Each unavailable sidecar retries
+        // independently, even while the overall refresh is successful.
+        let pr = read_pr(2, self.pr_path(), terminal_pr)
+            .and_then(|()| read_pr(3, self.pr_events_path(), nonterminal_pr));
+        self.pr_log.report("warning: PR wake outbox", pr.as_ref().err());
+        let pr_available = pr.is_ok();
         let account_result = if let Some(rows) = reuse(1, account::is_account) {
             state.last_account_batch = cache.and_then(|(old, _)| old.last_account_batch.clone());
             Self::join_rows(&mut state, rows, account::valid_row)
         } else {
             self.read_accounts(&mut state)
         };
-        let accounts = match account_result {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("warning: account wake outbox unavailable: {err}");
-                false
-            }
-        };
+        self.account_log.report("warning: account wake outbox", account_result.as_ref().err());
+        let accounts = account_result.is_ok();
         let mailbox_available = if let Some((old, same)) = cache.filter(|(_, same)| same[4]) {
             let _ = same;
             state.mailbox_discarded_through = old.mailbox_discarded_through;
@@ -315,13 +317,9 @@ impl Disk {
             state.loop_chain = old.loop_chain.clone();
             true
         } else {
-            match self.read_mailbox(&mut state) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("warning: mailbox outbox unavailable: {err}");
-                    false
-                }
-            }
+            let mailbox = self.read_mailbox(&mut state);
+            self.mailbox_log.report("warning: mailbox outbox", mailbox.as_ref().err());
+            mailbox.is_ok()
         };
         state.mailbox_unavailable = !mailbox_available;
         state.account_unavailable = !accounts;
@@ -496,7 +494,7 @@ impl InboxState {
 impl WakeInbox {
     pub(crate) fn pending_ml_for_thread(dir: &Path, id: &str) -> io::Result<bool> {
         use crate::dispatch_eval::ml_isolation::marker;
-        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let disk = Disk::new(dir);
         let _lock = disk.lock()?;
         let (state, sources) = disk.read()?;
         Ok(!sources.account_available || !sources.mailbox_available || !sources.pr_available
@@ -516,7 +514,7 @@ impl WakeInbox {
     // Delivery can only settle after confirmation. A stale queued snapshot
     // merely retains a receipt until the next prune.
     pub(crate) fn queued_t3_ids(dir: &Path) -> io::Result<Vec<String>> {
-        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let disk = Disk::new(dir);
         let mut state = disk.read_completion()?;
         disk.read_mailbox(&mut state)?;
         Ok(state.messages.into_iter()
@@ -530,9 +528,7 @@ impl WakeInbox {
     }
 
     pub(crate) fn open_for_role(dir: &Path, shared_state: bool) -> io::Result<Self> {
-        let disk = Disk {
-            path: dir.join("completion-outbox.json"),
-        };
+        let disk = Disk::new(dir);
         let _lock = disk.lock()?;
         let (mut state, previous) = disk.read()?;
         let all_available =

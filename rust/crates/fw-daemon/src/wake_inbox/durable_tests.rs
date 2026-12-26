@@ -30,6 +30,38 @@ fn repeated_refresh_errors_preserve_events_and_rearm_after_repair() {
 }
 
 #[test]
+fn sidecar_warnings_retry_independently_without_losing_completions() {
+    let dir = crate::storage::tests::TempDir::new("sidecar-retry");
+    let inbox = WakeInbox::open(dir.path()).unwrap();
+    complete(&inbox, "one").unwrap();
+    let disk = inbox.disk.as_ref().unwrap();
+    let paths = [disk.pr_events_path(), dir.path().join(account::FILE), disk.mailbox_path()];
+    let logs = [&disk.pr_log, &disk.account_log, &disk.mailbox_log];
+    for path in &paths {
+        std::fs::write(path, b"{").unwrap();
+    }
+    let poll = || {
+        let page = inbox.poll(Some("parent"), 0, 10);
+        assert_eq!(page.events[0].payload["run_id"], "one");
+        assert_eq!(inbox.refresh_log.suppressed(), 0);
+    };
+    for _ in 0..3 {
+        poll();
+    }
+    assert_eq!(logs.map(LogThrottle::suppressed), [2, 2, 2]);
+    for (index, path) in paths.iter().enumerate() {
+        let before = logs.map(LogThrottle::suppressed);
+        std::fs::remove_file(path).unwrap();
+        poll();
+        std::fs::write(path, b"{").unwrap();
+        poll();
+        for (other, log) in logs.iter().enumerate() {
+            assert_eq!(log.suppressed(), if other == index { 0 } else { before[other] + 2 });
+        }
+    }
+}
+
+#[test]
 fn another_producer_flushing_an_expired_batch_ends_the_warning() {
     let mut inbox = WakeInbox::new();
     let group = DelegateBatch::from_fields(Some("group".into()), Some(2)).unwrap().unwrap();
