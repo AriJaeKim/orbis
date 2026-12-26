@@ -417,6 +417,12 @@ fn main() {
                     ).into(),
                 );
             }
+            ("GET", "/v1/fleet/threads") => {
+                operation.insert("description", concat!(
+                    "Returns hosts with active threads grouped by computer. Unavailable hosts have null threads. ",
+                    "Set local_only=1 to exclude all linked computers. Other query values are rejected."
+                ).into());
+            }
             ("GET", "/v1/live") => {
                 operation.insert(
                     "description",
@@ -489,6 +495,7 @@ fn main() {
                 "/v1/traces" if removes_traces => &[("thread_id", "string")],
                 "/v1/traces" => &[("thread_id", "string"), ("before_id", "integer"), ("limit", "integer")],
                 "/v1/traces/{id}" => &[("offset", "integer"), ("limit", "integer")],
+                "/v1/fleet/threads" => &[("local_only", "integer")],
                 "/v1/live" => &[("view", "string"), ("refresh", "integer")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],

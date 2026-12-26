@@ -6,6 +6,7 @@ import { CollapsibleCard } from "../CollapsibleCard";
 import { AutoTaskRoutingSettings } from "../components/auto-task-routing/AutoTaskRoutingSettings";
 import { DelegationPolicy } from "../components/DaemonControls";
 import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "../components/dynamic-rag";
+import { FleetThreads } from "../components/FleetThreads";
 import { FleetMeshSharingCard } from "../components/FleetMeshSharingCard";
 import { PEER_CONFIG_SYNC_CARD_ID, PeerConfigSyncCard } from "../components/PeerConfigSyncCard";
 import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "../components/tailscale-qr";
@@ -129,6 +130,10 @@ export function FleetSettingsView(props: FleetSettingsViewProps) {
           description="Pair your phone or other computers, manage shared tools, and review parallel work limits."
           tier="everyday"
         >
+          <CollapsibleCard id="fleet-threads" title="Network activity"
+            minimized={Boolean(minimized["fleet-threads"])} onToggleMinimize={onToggleMinimize}>
+            {!minimized["fleet-threads"] && <FleetThreads />}
+          </CollapsibleCard>
           <TailscalePairingCard
             configuredHosts={envelope.tailscaleHosts}
             minimized={Boolean(minimized[TAILSCALE_PAIRING_CARD_ID])}

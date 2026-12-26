@@ -67,6 +67,7 @@ export const V1_ROUTES = Object.freeze({
   getFilePolicy: "/v1/file-policy",
   postFilePolicy: "/v1/file-policy",
   getFleetPeers: "/v1/fleet/peers",
+  getFleetThreads: "/v1/fleet/threads",
   getGlassesHud: "/v1/glasses/hud",
   getGrants: "/v1/grants",
   getHarnesses: "/v1/harnesses",
@@ -333,6 +334,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postFilePolicy); },
   async getFleetPeers<T>(request: Request<"GET", typeof V1_ROUTES.getFleetPeers, T>) {
     return request("GET", V1_ROUTES.getFleetPeers); },
+  async getFleetThreads<T>(request: Request<"GET", typeof V1_ROUTES.getFleetThreads, T>) {
+    return request("GET", V1_ROUTES.getFleetThreads); },
   async getGlassesHud<T>(request: Request<"GET", typeof V1_ROUTES.getGlassesHud, T>) {
     return request("GET", V1_ROUTES.getGlassesHud); },
   async getGrants<T>(request: Request<"GET", typeof V1_ROUTES.getGrants, T>) {

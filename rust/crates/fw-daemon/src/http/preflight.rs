@@ -262,7 +262,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::WorkspaceFile
                 | Resource::WorkspaceGit
                 | Resource::Live
-                | Resource::FleetPeers
+                | Resource::FleetPeers | Resource::FleetThreads
                 | Resource::ProvidersTest
                 | Resource::ProvidersScript
                 | Resource::RagContents

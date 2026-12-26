@@ -409,7 +409,7 @@ fn receive(
     ))
 }
 
-fn inbound_allowed(
+pub(super) fn inbound_allowed(
     token: Option<&BearerToken>,
     balancer: &WorkloadBalancer,
     live: Option<&LiveServices>,

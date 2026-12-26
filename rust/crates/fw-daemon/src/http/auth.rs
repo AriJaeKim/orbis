@@ -69,9 +69,10 @@ pub(super) fn scoped(
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
     if let Some(id) = peer_id(head)
-        && head.path == "/v1/peers" && head.cookie.is_none() && head.origin.is_none()
-        // Authenticate these sessions so preflight can explicitly deny local actions (403).
-        && (super::peers::peer_scope(head) || super::peers::local_transfer(head))
+        && head.cookie.is_none() && head.origin.is_none()
+        && ((head.path == "/v1/peers" && (super::peers::peer_scope(head) || super::peers::local_transfer(head)))
+            || (head.path == crate::live_routes::fleet_threads::PATH
+                && head.method == "GET" && head.query == Some("local_only=1")))
         && let Ok((true, _)) = auth_store::check_session(root, token.environment, source, now, Some(id), false, true)
     {
         scoped.browser = Browser::Peer(Sha256::digest(id).into(), match source {

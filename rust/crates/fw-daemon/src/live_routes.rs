@@ -8,6 +8,7 @@ mod backlog_schedules;
 mod coach_stores;
 pub(crate) mod colab;
 mod fleet_peers;
+pub(crate) mod fleet_threads;
 mod gate_queue;
 mod hardware;
 mod helpers;

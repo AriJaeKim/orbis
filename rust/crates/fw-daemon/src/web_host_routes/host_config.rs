@@ -233,7 +233,7 @@ impl WebHostConfig {
         }
     }
 
-    pub(super) fn is_thread_prompt_active(&self, id: &str) -> bool {
+    pub(crate) fn is_thread_prompt_active(&self, id: &str) -> bool {
         self.active_thread_prompts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -78,6 +78,46 @@
           "self.inbox.mark_applied_to_prompt("
         ]
       ]
+    },
+    {
+      "id": "fleet-threads",
+      "status": "Live & Wired",
+      "summary": "**Network activity** {status}. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides.",
+      "title": "Network activity",
+      "wiring_checks": [
+        [
+          "web/index.html",
+          "/assets/bundles/fleet-threads.js"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_bundles.rs",
+          "bundles/fleet-threads.js"
+        ],
+        [
+          "web/assets/bundles/fleet-threads.js",
+          "V1_ROUTES.getFleetThreads"
+        ],
+        [
+          "desktop/src/settings/FleetSettingsView.tsx",
+          "<FleetThreads />"
+        ],
+        [
+          "desktop/src/components/FleetThreads.tsx",
+          "V1_CLIENT.getFleetThreads(apiJson)"
+        ],
+        [
+          "desktop/src-tauri/src/panel_ipc.rs",
+          "/v1/fleet/threads"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "fleet_threads::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/live_routes/fleet_threads.rs",
+          "tailnet_dispatch::request::<()>("
+        ]
+      ]
     }
   ],
   "order": 40,

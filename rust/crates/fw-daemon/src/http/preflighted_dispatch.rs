@@ -583,6 +583,22 @@ pub(super) fn respond_preflighted(
         }
         return response;
     }
+    if res == Resource::FleetThreads {
+        if let Some(auth::Browser::Peer(_, source)) = token.map(|t| &t.browser) {
+            let allowed = head.method == "GET" && head.query == Some("local_only=1")
+                && workload_balancer.zip(*source).is_some_and(|(b, ip)| {
+                    b.linked_names_at(&ip.to_canonical().to_string()).len() == 1
+                        && peers::inbound_allowed(token, b, live_services,
+                            &crate::toggles::FleetSharingConfig::from_store(toggles), false)
+                });
+            if !allowed {
+                return error(403, "service_sharing_disabled");
+            }
+        }
+        return crate::live_routes::fleet_threads::respond(
+            head.query, sessions, live_services, web_host, workload_balancer, toggles,
+        );
+    }
     if let Some(response) = live_rag_routes::respond(
         res, head, snap, rw, sessions, toggles, live_services, effective_daemon_dir,
         custom_providers, coach_lessons_path, schedules, t3_quota, rag_policy, policy_dir, now,

@@ -318,6 +318,7 @@ pub(crate) struct WorkloadBalancer {
     claim_write: Mutex<()>,
     pub(crate) fence: crate::failover_leases::Fence,
     pub(crate) config_sync: crate::config_sync::ConfigSync,
+    pub(crate) fleet_threads: Arc<crate::live_routes::fleet_threads::Cache>,
 }
 
 impl WorkloadBalancer {
@@ -325,6 +326,7 @@ impl WorkloadBalancer {
         let cache = PeerCache::restore(&state_dir);
         Self {
             fence: crate::failover_leases::Fence::new(&state_dir),
+            fleet_threads: Arc::default(),
             config_sync: crate::config_sync::ConfigSync::new(&state_dir),
             state_dir,
             recent: Mutex::default(),

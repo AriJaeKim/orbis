@@ -208,6 +208,7 @@ pub(super) enum Resource<'a> {
     WorkspaceGit,
     Live,
     FleetPeers,
+    FleetThreads,
     ProvidersTest,
     ProvidersScript,
     RagContents,

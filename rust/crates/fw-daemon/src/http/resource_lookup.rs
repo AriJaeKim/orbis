@@ -100,6 +100,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::workspace_routes::WORKSPACE_FILE_PATH => Some(Resource::WorkspaceFile),
         crate::workspace_routes::WORKSPACE_GIT_PATH => Some(Resource::WorkspaceGit),
         crate::live_routes::LIVE_PATH => Some(Resource::Live),
+        crate::live_routes::fleet_threads::PATH => Some(Resource::FleetThreads),
         crate::live_routes::FLEET_PEERS_PATH => Some(Resource::FleetPeers),
         crate::live_routes::PROVIDERS_TEST_PATH => Some(Resource::ProvidersTest),
         crate::live_routes::PROVIDERS_SCRIPT_PATH => Some(Resource::ProvidersScript),

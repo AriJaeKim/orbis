@@ -97,7 +97,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::ProjectDesignDoc(_) | Resource::MemoryFiles | Resource::MemoryFile(_)
         | Resource::FilePolicy | Resource::FileCheck | Resource::FileSession | Resource::WorkspaceTree
         | Resource::LocalMedia | Resource::T3Attachment(_) | Resource::WorkspaceFile
-        | Resource::WorkspaceGit | Resource::Live | Resource::FleetPeers | Resource::RagContents
+        | Resource::WorkspaceGit | Resource::Live | Resource::FleetPeers | Resource::FleetThreads | Resource::RagContents
         | Resource::RagProbe | Resource::RagQuery | Resource::RagDocument | Resource::RagThreadsSearch
         | Resource::RagEngine | Resource::RagCollections | Resource::RagSyncConfig | Resource::RagPolicy
         | Resource::Cores | Resource::Grants | Resource::AgentRules | Resource::XWatch

@@ -35,6 +35,7 @@ const SCHEDULE_INCIDENT: &str = "/v1/schedules/incidents/{id}";
 
 fn panel_deadline(route: &str) -> std::time::Duration {
     match route {
+        "/v1/fleet/threads" => std::time::Duration::from_secs(4),
         "/v1/diagnostics/export" => DIAGNOSTICS_IO_DEADLINE,
         "/v1/worktrees/prune" => std::time::Duration::from_secs(60),
         _ => IO_DEADLINE,
@@ -73,6 +74,7 @@ fn matches_route(pattern: &str, route: &str) -> bool {
 
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
+    ("GET", "/v1/fleet/threads", true),
     ("GET", EVENTS, true),
     ("GET", SETTLEMENT, true),
     ("GET", WATCH, true),
