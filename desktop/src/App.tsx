@@ -12,6 +12,7 @@ import {
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
 import { DaemonRecoveryCard } from "./components/DaemonRecoveryCard";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
+import { restoreModalFocus } from "./modalFocus";
 import type { CreatedProjectPayload } from "./components/project-create";
 import { firstProjectPayload } from "./components/onboarding/readinessModel";
 import {
@@ -178,7 +179,7 @@ export async function loadResource<T>(
   return applyLoadResult(settled, previous, fallback, offlineEnv);
 }
 
-/// Use useLayoutEffect in browser/WebView2 (so `inert` clears before child useEffect restores focus)
+/// Use useLayoutEffect in browser/WebView2 (so the shell captures focus before modal effects run)
 /// while avoiding React SSR warnings in renderToStaticMarkup unit tests.
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -250,9 +251,8 @@ export function App(
   useFullDelegate(selectedSubagentId, workspace, setWorkspace, delegateSeqRef);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
   const [onboarding, setOnboarding] = useState<OnboardingState>(() => loadOnboardingState());
-  // Keep the modal mounted after its first open so it can restore focus on close.
-  const [onboardingOpen, setOnboardingOpen] = useState<boolean | null>(() =>
-    shouldShowOnboarding(loadOnboardingState(), getBrowserStorage() !== null) ? true : null,
+  const [onboardingOpen, setOnboardingOpen] = useState(() =>
+    shouldShowOnboarding(loadOnboardingState(), getBrowserStorage() !== null),
   );
   const [minimized, setMinimized] = useState<Record<string, boolean>>(() => loadMinimizedMap());
   const [guideDismissed, setGuideDismissed] = useState<boolean>(() => loadGuideDismissed());
@@ -282,6 +282,7 @@ export function App(
 
   const modeSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const shellBgRef = useRef<HTMLDivElement | null>(null);
+  const modalOpener = useRef<HTMLElement | null>(null);
 
   const handleSelectMode = useCallback((nextMode: ExperienceMode) => { setMode(nextMode); saveMode(nextMode); }, []);
 
@@ -311,17 +312,35 @@ export function App(
     setOnboardingOpen(false);
   }, []);
 
+  const modalOpen = onboardingOpen || addProviderOpen || newProjectOpen;
+  const shellInert = modalOpen || cmdkOpen;
   useIsomorphicLayoutEffect(() => {
-    const el = shellBgRef.current as (HTMLDivElement & { inert?: boolean }) | null;
-    if (el) {
-      el.inert = Boolean(onboardingOpen) || cmdkOpen || addProviderOpen || newProjectOpen;
+    const shell = shellBgRef.current;
+    if (!shell) return;
+    if (shellInert) {
+      const opener = document.activeElement;
+      // The Mode menu item disappears when selected. Its trigger remains in the shell.
+      modalOpener.current = opener instanceof HTMLElement && shell.contains(opener) ? opener : modeSwitcherBtnRef.current;
     }
-  }, [onboardingOpen, cmdkOpen, addProviderOpen, newProjectOpen]);
+    shell.inert = shellInert;
+    if (!shellInert && modalOpener.current) {
+      restoreModalFocus(modalOpener.current, modeSwitcherBtnRef.current);
+      modalOpener.current = null;
+    }
+  }, [shellInert]);
+
+  // Returning from a palette command also fires onFocus on the original tab or menu item.
+  const onViewIntent = (id: View) => {
+    if (!modalOpener.current) preloadView(id);
+  };
+  const onNewProjectIntent = useCallback(() => {
+    if (!modalOpener.current) preloadNewProject();
+  }, []);
 
   const toggleCommandPalette = useCallback(() => {
-    if (addProviderOpen || newProjectOpen) return;
+    if (modalOpen) return;
     setCmdkOpen((open) => !open);
-  }, [addProviderOpen, newProjectOpen]);
+  }, [modalOpen]);
   useCommandPaletteShortcut(toggleCommandPalette);
 
   const describeCreatedProject = useCallback((project: CreatedProjectPayload) =>
@@ -1023,10 +1042,6 @@ export function App(
     window.addEventListener(DEEP_LINK_EVENT, onLink);
     return () => window.removeEventListener(DEEP_LINK_EVENT, onLink);
   }, []);
-  // A modal's chunk is fetched the first time it opens; after that it stays mounted as before.
-  const openedModals = useRef({ addProvider: false, newProject: false });
-  openedModals.current.addProvider ||= addProviderOpen;
-  openedModals.current.newProject ||= newProjectOpen;
 
   const commandPaletteActions: CommandPaletteAction[] = [
     {
@@ -1184,10 +1199,10 @@ export function App(
 
   return (
     <div className="shell" data-mode={mode} style={themeCssVars}>
-      <div className="shell-main" ref={shellBgRef} aria-hidden={(onboardingOpen || cmdkOpen || addProviderOpen || newProjectOpen) || undefined}>
+      <div className="shell-main" ref={shellBgRef} aria-hidden={shellInert || undefined}>
         <nav className="nav" aria-label={PUBLIC_BRAND_TITLE}>
           <div className="brand"><span className="mark" aria-hidden />{PUBLIC_BRAND_TITLE}</div>
-          <NavTabs tabs={VIEWS} active={view} onSelect={selectView} onIntent={preloadView} label="Sections" orientation="horizontal" />
+          <NavTabs tabs={VIEWS} active={view} onSelect={selectView} onIntent={onViewIntent} label="Sections" orientation="horizontal" />
           <div className="nav-actions">
             <button
               type="button"
@@ -1241,7 +1256,7 @@ export function App(
               mode={mode}
               onSelectMode={handleSelectMode}
               onOpenOnboarding={() => setOnboardingOpen(true)}
-              onOnboardingIntent={preloadOnboarding}
+              onOnboardingIntent={() => { if (!modalOpener.current) preloadOnboarding(); }}
               triggerRef={modeSwitcherBtnRef}
             />
           </div>
@@ -1283,7 +1298,7 @@ export function App(
                     threadPills={threadsOpen ? undefined : prompterThreadPills}
                     onSelectThread={handleSelectThread}
                     executionStage={activeExecutionStage}
-                    disableEscape={!prompter.open || Boolean(onboardingOpen) || subagentsOpen || cmdkOpen || addProviderOpen || newProjectOpen}
+                    disableEscape={!prompter.open || shellInert || subagentsOpen}
                     onBack={() => setPrompter(closePrompter())}
                     sideChats={threadsOpen ? undefined : sideChatItems}
                     activeSideChatId={selectedThreadId}
@@ -1334,6 +1349,7 @@ export function App(
               tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
               onNewProject={() => setNewProjectOpen(true)}
+              onNewProjectIntent={onNewProjectIntent}
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
               createdProjects={createdProjects}
@@ -1349,7 +1365,7 @@ export function App(
                   data-testid="new-project-btn"
                   data-prominent={isDefaultUiMode(mode) ? "true" : "false"}
                   onClick={() => setNewProjectOpen(true)}
-                  {...intentProps(preloadNewProject)}
+                  {...intentProps(onNewProjectIntent)}
                 >
                   + New Project
                 </button>
@@ -1479,8 +1495,7 @@ export function App(
                 className={`bottom-tab${selected ? " active" : ""}`}
                 aria-current={selected ? "page" : undefined}
                 onClick={() => selectView(t.id)}
-                onMouseEnter={() => preloadView(t.id)}
-                onFocus={() => preloadView(t.id)}
+                {...intentProps(() => onViewIntent(t.id))}
               >
                 {t.label}
               </button>
@@ -1501,7 +1516,7 @@ export function App(
                   renderDetail={(id) => live && id.startsWith("t3:")
                     ? <PanelErrorBoundary key={id} name="Transcript"><T3ThreadTranscript threadId={id} /></PanelErrorBoundary>
                     : null}
-                  disableEscape={Boolean(onboardingOpen) || cmdkOpen || addProviderOpen}
+                  disableEscape={shellInert}
                   onClose={closeAgents}
                 />
               </Suspense>
@@ -1509,15 +1524,14 @@ export function App(
           </div>
         )}
       </div>
-      {onboardingOpen !== null && (
-        <PanelErrorBoundary name="Settings" onDismiss={handleCancelOnboarding}>
+      {onboardingOpen && (
+        <PanelErrorBoundary modal name="Settings" onDismiss={handleCancelOnboarding}>
           <Suspense fallback={null}>
             <OnboardingModal
               open={onboardingOpen}
               isReopen={onboarding.completed}
               initialMode={mode}
               initialEnvelope={onboarding.proEnvelope}
-              returnFocusRef={modeSwitcherBtnRef}
               onComplete={handleCompleteOnboarding}
               onSkip={handleSkipOnboarding}
               onCancel={handleCancelOnboarding}
@@ -1531,11 +1545,8 @@ export function App(
         onClose={() => setCmdkOpen(false)}
         actions={commandPaletteActions}
       />
-      {openedModals.current.addProvider && (
-        <PanelErrorBoundary name="Add provider" onDismiss={() => {
-          openedModals.current.addProvider = false;
-          setAddProviderOpen(false);
-        }}>
+      {addProviderOpen && (
+        <PanelErrorBoundary modal name="Add provider" onDismiss={() => setAddProviderOpen(false)}>
           <Suspense fallback={null}>
             <AddProviderModal
               open={addProviderOpen}
@@ -1545,11 +1556,8 @@ export function App(
           </Suspense>
         </PanelErrorBoundary>
       )}
-      {openedModals.current.newProject && (
-        <PanelErrorBoundary name="New project" onDismiss={() => {
-          openedModals.current.newProject = false;
-          setNewProjectOpen(false);
-        }}>
+      {newProjectOpen && (
+        <PanelErrorBoundary modal name="New project" onDismiss={() => setNewProjectOpen(false)}>
           <Suspense fallback={null}>
             <NewProjectModal
               open={newProjectOpen}
@@ -1584,6 +1592,7 @@ export function Overview(props: {
   /// Epoch ms when a localStorage-cached live snapshot was saved (null when live or uncached).
   cachedSnapshotAtMs?: number | null;
   onNewProject?: () => void;
+  onNewProjectIntent?: () => void;
   projectNotice?: string | null;
   onDismissProjectNotice?: () => void;
   createdProjects?: readonly CreatedProjectPayload[];
@@ -1606,6 +1615,7 @@ export function Overview(props: {
     tokenEconomics = null,
     cachedSnapshotAtMs = null,
     onNewProject,
+    onNewProjectIntent = preloadNewProject,
     projectNotice = null,
     onDismissProjectNotice,
     createdProjects = [],
@@ -1651,7 +1661,7 @@ export function Overview(props: {
               data-testid="new-project-btn"
               data-prominent={isDefaultUiMode(mode) ? "true" : "false"}
               onClick={onNewProject}
-              {...intentProps(preloadNewProject)}
+              {...intentProps(onNewProjectIntent)}
             >
               + New Project
             </button>

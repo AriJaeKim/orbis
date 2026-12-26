@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type Ref, type 
 import {
   focusModalOnOpen, handleModalKeyDown, restoreModalFocus,
   type FocusableElementLike,
-} from "../../OnboardingModal";
+} from "../../modalFocus";
 import {
   COHORT_BUNDLE_LIMITS, tryBuildCohortBundle, verifyExportText,
   type CohortBundle, type CohortBundleResult, type CohortReportKind,

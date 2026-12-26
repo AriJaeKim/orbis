@@ -16,10 +16,8 @@ import { App, FleetEnvelopeCard, Overview, SafetyEnvelopeCard, VIEWS, type LoadS
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner, guideTextFor } from "./CollapsibleCard";
 import { DEMO_PROVIDERS, DEMO_SNAPSHOT } from "./demo";
 import { ModeSwitcher } from "./ModeSwitcher";
-import {
-  commitAllGateDrafts, createGateEditorState, focusModalOnOpen, gateEditorReducer, handleModalKeyDown,
-  OnboardingModal, restoreModalFocus, type FocusableElementLike, type ModalContainerLike,
-} from "./OnboardingModal";
+import { commitAllGateDrafts, createGateEditorState, gateEditorReducer, OnboardingModal } from "./OnboardingModal";
+import { focusModalOnOpen, handleModalKeyDown, restoreModalFocus, type FocusableElementLike, type ModalContainerLike } from "./modalFocus";
 import {
   createDefaultOnboardingState, createDefaultProEnvelope, GUIDE_DISMISSED_STORAGE_KEY, loadGuideDismissed,
   loadMinimizedMap, loadMode, loadOnboardingState, MINIMIZED_STORAGE_KEY, MODE_LABELS, MODE_STORAGE_KEY,
