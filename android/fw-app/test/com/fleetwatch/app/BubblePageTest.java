@@ -3,6 +3,13 @@ package com.fleetwatch.app;
 public final class BubblePageTest {
     public static void main(String[] args) {
         String server = "https://fleet.example:8444";
+        String replacement = "https://fleet.example:8447";
+        check(BubblePage.isCurrent(server, server, null, true, false), "page on unchanged server");
+        check(BubblePage.isCurrent(server, server, "thread", false, true), "message independent of pages");
+        check(!BubblePage.isCurrent(server, replacement, null, true, true), "page after server switch");
+        check(!BubblePage.isCurrent(server, replacement, "thread", true, true), "message after server switch");
+        check(!BubblePage.isCurrent(server, server, null, false, true), "page disabled");
+        check(!BubblePage.isCurrent(server, server, "thread", true, false), "message disabled");
         for (BubblePage page : BubblePage.values()) {
             check(BubblePage.find(page.id) == page && BubblePage.find(page.title) == page, page.id);
         }
