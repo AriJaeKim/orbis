@@ -578,7 +578,8 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     assert_eq!(send(&post("/v1/delegates", &header, local)).0, 201);
     let (status, report) = send(&get("/v1/peers?scope=local", &peer));
     assert_eq!(status, 200, "{report}");
-    assert_eq!(report["capacity"]["active_heavy_jobs"], 2);
+    // Only the private write consumes a slot. del_peer is read-only.
+    assert_eq!(report["capacity"]["active_heavy_jobs"], 1);
     assert_eq!(report["agents"].as_array().unwrap().len(), 1);
     assert_eq!(report["agents"][0]["id"], "del_peer");
     assert!(!report.to_string().contains("Summarize"));

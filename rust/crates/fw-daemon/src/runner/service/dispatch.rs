@@ -464,9 +464,7 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         self.check_estop()?;
-        let Some(runner) = self.runner.as_ref() else {
-            return Err(ServiceError::RunnerUnconfigured);
-        };
+        let runner = self.require_runner()?;
         if let Some(ref id) = input.id {
             validate_id(id)?;
         }

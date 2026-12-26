@@ -590,6 +590,10 @@ impl SessionService {
         self.runner.as_ref()?.refill_occupancy(persisted, own_permit)
     }
 
+    pub(crate) fn require_runner(&self) -> Result<&Arc<dyn AgentRunner>, ServiceError> {
+        self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)
+    }
+
     pub(crate) fn active_write_count(&self) -> Option<usize> {
         // Read pending first. Promotion may briefly count twice, never zero.
         let pending = Arc::strong_count(&self.pending_writes) - 1;

@@ -279,7 +279,7 @@ fn live_runtime_wires_subprocess_runner_from_skill_config_when_enabled() {
     let (status, delegate_resp) = exchange(
         "POST",
         "/v1/delegates",
-        br#"{"id":"del_live_1","parent_thread_id":"thr_live","provider":"claude","model":"claude-opus-4-6","prompt":"Live dispatch check"}"#,
+        br#"{"id":"del_live_1","parent_thread_id":"thr_live","provider":"claude","model":"claude-opus-4-6","permission_mode":"read_only","prompt":"Live dispatch check"}"#,
     );
     // Must NOT return 501 runner_unconfigured: SubprocessAgentRunner is wired live.
     assert_eq!(status, 201, "{delegate_resp}");

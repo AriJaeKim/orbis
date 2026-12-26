@@ -25,6 +25,8 @@ impl super::WorkloadBalancer {
         svc: &'a crate::runner::SessionService,
         telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     ) -> Result<std::sync::MutexGuard<'a, ()>, super::Response> {
+        // A missing runner has no write count. Report 501 before checking capacity.
+        svc.require_runner().map_err(crate::http::map_service_error)?;
         let unavailable = || super::error(503, "balance_unavailable");
         let guard = svc.write_placement.lock().map_err(|_| unavailable())?;
         let policy = self.policy().map_err(|_| unavailable())?;
