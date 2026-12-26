@@ -341,11 +341,11 @@
       const done = effortSaves.get(String(id || ""))?.done;
       const queued = window.__fwPendingOfflinePrompts?.[0];
       if (!done || !queued?.sending || queued.id !== window.__fwActivePromptId) return done;
-      // The queued route was checked before this wait. The payload reads Backlog afterwards.
-      const backlog = !!window.__fwSaveBacklogOn;
+      // Some routing fields are read only after the effort save completes.
+      const route = window.__fwComposerSnapshot().route;
       return done.then(() => {
-        if (backlog !== !!window.__fwSaveBacklogOn) {
-          throw Error("Save to Backlog changed. Restore the original setting before retrying.");
+        if (window.__fwComposerSnapshot().route !== route) {
+          throw Error("Routing changed. Restore the original settings before retrying.");
         }
       });
     },

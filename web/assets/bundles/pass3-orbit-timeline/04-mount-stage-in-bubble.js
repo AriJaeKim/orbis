@@ -295,8 +295,8 @@
   let flushingOffline = false;
   window.__fwPendingOfflinePrompts = offlineQueue;
 
-  // Replies are appended after all the waiting rows. Keep each completed turn together
-  // before the next queued send reads the stream, without moving unrelated replies.
+  // The reply marks delivery order. A newer online turn may have finished while
+  // this queued prompt was paused, so move only the pending row.
   window.addEventListener("fw:orch-prompt-finished", ({ detail }) => {
     const item = offlineQueue[0];
     const row = item?.entry?.row;
@@ -306,7 +306,7 @@
     if (!reply || reply.dataset.rawMessage !== detail.reply ||
         (reply.dataset.replyId && reply.dataset.replyId !== String(detail.messageId))) return;
     if (row.nextElementSibling !== reply && (row.compareDocumentPosition(reply) & window.Node.DOCUMENT_POSITION_FOLLOWING)) {
-      row.after(reply);
+      reply.before(row);
     }
   });
 

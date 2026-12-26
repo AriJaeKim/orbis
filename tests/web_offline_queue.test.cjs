@@ -27,6 +27,7 @@ function offlineChat(t) {
     offlineStageCtl: null, mountStageInBubble: () => ({ refresh: noop, destroy: noop }),
     makeSvg: () => document.createElement("i"), PromptTraceStore: { setPendingConnection: noop },
     confirm: () => true, jumpToLatest: noop, showToast: noop, afterSendPaint: noop,
+    inline: document.createElement("textarea"), draft: document.createElement("textarea"),
     getDelegationSummary: noop, setOrchSendRunning: noop, setStatus: noop,
     fwResolvedRouteLabel: noop, activePromptAbort: null, apiProfiles: new Map(), autoDefaults: { Auto: "Auto" },
     fetch: async (url, init) => {
@@ -130,8 +131,7 @@ test("removing an unacknowledged prompt keeps it out of the next request", async
   ]);
 });
 
-test("changing Backlog during an effort save cannot execute the queued prompt", async t => {
-  const { window, queue, reconnect, click, requests, pending } = offlineChat(t);
+function startEffortSave(window) {
   const save = Promise.withResolvers();
   const thread = { id: "chat", provider: "codex", model: "gpt", effort: "low" };
   window.__fwAllThreads = [thread];
@@ -144,24 +144,57 @@ test("changing Backlog during an effort save cannot execute the queued prompt", 
     fetch: () => save.promise
   });
   window.fwThreadMainModel.show(thread);
-  window.__fwSaveBacklogOn = true;
-  const item = queue("save this");
   const saving = window.fwThreadMainModel.saveEffort("High");
+  return () => {
+    save.resolve(Response.json({ thread: { ...thread, effort: "high" } }));
+    return saving;
+  };
+}
+
+for (const setting of ["Backlog", "Clarify", "Ad-Hoc", "project", "delegation"]) {
+  test(`changing ${setting} during an effort save pauses the queued prompt`, async t => {
+    const { window, state, queue, reconnect, click, requests, pending } = offlineChat(t);
+    const routing = { adhocMode: "auto", projectMode: "none" };
+    window.__fwPromptRouting = routing;
+    state.delegation = { mode: "full", enabled: true };
+    const change = {
+      Backlog: changed => { window.__fwSaveBacklogOn = !changed; },
+      Clarify: changed => { state.askClarifyByMode.default = changed; },
+      "Ad-Hoc": changed => { routing.adhocMode = changed ? "adhoc" : "auto"; },
+      project: changed => { routing.projectMode = changed ? "auto_rag" : "none"; },
+      delegation: changed => { state.delegation.enabled = !changed; }
+    }[setting];
+    change(false);
+    const item = queue("save this");
+    const finishSave = startEffortSave(window);
+    const sent = reconnect();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(item.sending, true);
+    assert.equal(requests.length, 0);
+    change(true);
+    await Promise.all([finishSave(), sent]);
+    assert.deepEqual(requests, []);
+    assert.equal(pending[0], item);
+    assert.match(item.failed, /routing/i);
+    change(false);
+    await click("Retry");
+    assert.equal(requests.length, 1, item.failed);
+    assert.equal(!!requests[0].save_to_backlog, setting === "Backlog");
+    assert.equal(requests[0].prompt_id, item.id);
+    assert.equal(pending.length, 0);
+  });
+}
+
+test("a completed effort save with unchanged routing sends the queued prompt once", async t => {
+  const { window, queue, reconnect, requests, pending } = offlineChat(t);
+  const item = queue("keep the route");
+  const finishSave = startEffortSave(window);
   const sent = reconnect();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(item.sending, true);
   assert.equal(requests.length, 0);
-  window.__fwSaveBacklogOn = false;
-  save.resolve(Response.json({ thread: { ...thread, effort: "high" } }));
-  await Promise.all([saving, sent]);
-  assert.deepEqual(requests, []);
-  assert.equal(pending[0], item);
-  assert.match(item.failed, /Backlog changed/);
-  window.__fwSaveBacklogOn = true;
-  await click("Retry");
-  assert.equal(requests.length, 1, item.failed);
-  assert.equal(requests[0].save_to_backlog, true);
-  assert.equal(requests[0].prompt_id, item.id);
+  await Promise.all([finishSave(), sent]);
+  assert.deepEqual(requests.map(r => r.prompt_id), [item.id]);
   assert.equal(pending.length, 0);
 });
 
@@ -181,17 +214,40 @@ test("an identical confirmed prompt survives deduplication and queued text stays
   assert.deepEqual(copied, ["same", "same"]);
 });
 
+function assertDeliveryOrder(window, requests, messages) {
+  assert.deepEqual(requests.map(r => r.prompt), messages);
+  const turns = [];
+  for (const request of requests) {
+    assert.deepEqual(request.history, turns);
+    turns.push({ role: "user", content: request.prompt },
+      { role: "assistant", content: "reply to " + request.prompt });
+  }
+  const rows = window.document.querySelectorAll("#orchStream .orch-entry");
+  assert.deepEqual([...rows].map(row => ({ role: row.dataset.kind, content: row.dataset.rawMessage })), turns);
+}
+
+test("retry keeps a completed online turn ahead of both paused prompts", async t => {
+  const { window, state, queue, reconnect, click, requests, pending } = offlineChat(t);
+  const first = queue("A");
+  queue("B");
+  state.askClarifyByMode.default = true;
+  await reconnect();
+  assert.match(first.failed, /routing/);
+  assert.equal(requests.length, 0);
+  state.askClarifyByMode.default = false;
+  const result = await window.__fwOrchDispatchPrompt("X");
+  assert.equal(result.ok, true);
+  assert.equal(pending.length, 2);
+  await click("Retry");
+  assert.equal(pending.length, 0);
+  assertDeliveryOrder(window, requests, ["X", "A", "B"]);
+});
+
 test("three queued prompts retain conversational order in both the next request and the stream", async t => {
   const { window, queue, reconnect, requests } = offlineChat(t);
   for (const text of ["A", "B", "C"]) queue(text);
   await reconnect();
-  assert.deepEqual(requests.map(r => r.prompt), ["A", "B", "C"]);
-  const turns = ["A", "B", "C"].flatMap(text => [
-    { role: "user", content: text }, { role: "assistant", content: "reply to " + text }
-  ]);
-  assert.deepEqual(requests[2].history, turns.slice(0, 4));
-  const rows = window.document.querySelectorAll("#orchStream .orch-entry");
-  assert.deepEqual([...rows].map(row => ({ role: row.dataset.kind, content: row.dataset.rawMessage })), turns);
+  assertDeliveryOrder(window, requests, ["A", "B", "C"]);
 });
 
 test("bundled user styles apply to pending rows and exclude them from non-user styles", t => {
