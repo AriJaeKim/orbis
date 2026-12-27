@@ -257,6 +257,9 @@ class StoreRegistry(unittest.TestCase):
             ("estop_gen", "<parent>/.<state_dir>.estop-gen", "CanonicalJson", "estop"),
             ("estop_lock", "<parent>/.<state_dir>.estop-lock", "LockOrLog", "estop"),
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
+            # A blank profile has never received a keyed mutation.
+            ("idempotency_receipts", "idempotency-receipts.sqlite3", "CanonicalSqlite", "idempotency_receipts"),
+            ("idempotency_receipts_lock", "idempotency-receipts.lock", "LockOrLog", "idempotency_receipts"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
             ("delegate_structured", "sessions/delegates/*.structured",
              "CanonicalJson", "threads::structured_output"),

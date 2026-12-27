@@ -4,14 +4,13 @@
 //! The execution journal remains responsible for worker recovery and fencing.
 #![forbid(unsafe_code)]
 
-use crate::storage;
+use crate::{ports::maintenance, storage, store_registry};
 use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const DATABASE: &str = "idempotency-receipts.sqlite3";
 const TTL_SECS: i64 = 24 * 60 * 60;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
 const MAX_RECEIPTS: i64 = 65_536;
@@ -20,13 +19,30 @@ fn unavailable() -> Response {
     error(503, "idempotency_receipts_unavailable")
 }
 
+fn registered_path(id: &str) -> &'static str {
+    store_registry::active_stores()
+        .find(|spec| spec.id == id)
+        .expect("receipt store must be registered")
+        .rel_path
+}
+
+pub(crate) fn maintain_store(dir: &Path) -> maintenance::StoreOutcome {
+    maintenance::maintain_with_opener(
+        dir,
+        registered_path("idempotency_receipts"),
+        |path, flags| Connection::open_with_flags(path, flags),
+    )
+}
+
 fn open(dir: &Path) -> rusqlite::Result<Connection> {
-    let path = dir.join(DATABASE);
+    let database = registered_path("idempotency_receipts");
+    let path = dir.join(database);
     let invalid = |_| rusqlite::Error::InvalidPath(path.clone());
     storage::ensure_dir_no_reparse(dir).map_err(invalid)?;
-    let _init = storage::store_lock(&dir.join("idempotency-receipts.lock")).map_err(invalid)?;
+    let _init = storage::store_lock(&dir.join(registered_path("idempotency_receipts_lock")))
+        .map_err(invalid)?;
     for suffix in ["", "-wal", "-shm", "-journal"] {
-        storage::regular_exists_no_follow(&dir.join(format!("{DATABASE}{suffix}")))
+        storage::regular_exists_no_follow(&dir.join(format!("{database}{suffix}")))
             .map_err(invalid)?;
     }
     let db = Connection::open_with_flags(
@@ -250,6 +266,26 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_skips_missing_receipts_and_preserves_replay() {
+        let dir = TempDir::new("receipt-maintenance");
+        assert_eq!(
+            maintain_store(dir.path()),
+            maintenance::StoreOutcome::SkippedMissing
+        );
+        assert!(!dir.path().join("idempotency-receipts.sqlite3").exists());
+        let begin = || claim(dir.path(), "test", b"payload");
+        begin()
+            .unwrap()
+            .complete(201, &json!({"run_id":"worker"}))
+            .unwrap();
+        assert!(matches!(
+            maintain_store(dir.path()),
+            maintenance::StoreOutcome::Maintained(_)
+        ));
+        assert_eq!(begin().err().unwrap().status, 201);
+    }
+
+    #[test]
     fn wal_replay_survives_reopen_scope_conflict_and_no_plaintext() {
         let dir = TempDir::new("receipt-wal");
         let begin = |body: &[u8]| claim(dir.path(), "a", body);
@@ -276,7 +312,7 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
-        let bytes = std::fs::read(dir.path().join(DATABASE)).unwrap();
+        let bytes = std::fs::read(dir.path().join("idempotency-receipts.sqlite3")).unwrap();
         for text in ["private payload", "private-key"] {
             assert!(
                 !bytes

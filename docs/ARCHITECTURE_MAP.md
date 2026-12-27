@@ -669,7 +669,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (110 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (112 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -684,6 +684,8 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (110
 | `<parent>/.<state_dir>.estop-lock` | external | LockOrLog | `estop` |
 | `prompt-turns.lock` | state_dir | LockOrLog | `web_host_routes::durable_turn` |
 | `prompt-turns.sqlite3` | state_dir | CanonicalSqlite | `web_host_routes::durable_turn` |
+| `idempotency-receipts.lock` | state_dir | LockOrLog | `idempotency_receipts` |
+| `idempotency-receipts.sqlite3` | state_dir | CanonicalSqlite | `idempotency_receipts` |
 | `pairing.json` | state_dir | CanonicalJson | `pairing` |
 | `pairing.json.lock` | state_dir | LockOrLog | `pairing` |
 | `peer_identity/host_key.json` | state_dir | CanonicalJson | `peer_identity::keys` |

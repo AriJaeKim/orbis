@@ -320,6 +320,10 @@
         ],
         [
           "rust/crates/fw-daemon/src/tailnet_dispatch.rs",
+          "transport::request_head("
+        ],
+        [
+          "rust/crates/fw-daemon/src/tailnet_dispatch/transport.rs",
           "headers::sign("
         ],
         [

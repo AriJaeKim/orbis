@@ -49,6 +49,8 @@ pub const STORES: &[StoreSpec] = &[
     // sidecar while holding a SQLite write transaction.
     store!("prompt_turns_lock", "prompt-turns.lock", LockOrLog, "web_host_routes::durable_turn", None),
     store!("prompt_turns", "prompt-turns.sqlite3", CanonicalSqlite, "web_host_routes::durable_turn", None),
+    store!("idempotency_receipts_lock", "idempotency-receipts.lock", LockOrLog, "idempotency_receipts", None),
+    store!("idempotency_receipts", "idempotency-receipts.sqlite3", CanonicalSqlite, "idempotency_receipts", None),
     store!("pairing", "pairing.json", CanonicalJson, "pairing", None),
     store!("pairing_lock", "pairing.json.lock", LockOrLog, "pairing", None),
     store!("peer_identity_host_key", "peer_identity/host_key.json", CanonicalJson, "peer_identity::keys", None),
