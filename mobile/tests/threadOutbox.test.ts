@@ -46,7 +46,12 @@ function harness(timeoutMs?: number) {
     },
     async discard(id: string) { rows.delete(id); },
     async markFailed() {},
-    async requeue() {}, async setDelivery() {}, async resumeThread() {},
+    async requeue() {},
+    async setDelivery(id: string, deliveryMode: 'prompt' | 'steer', expectedRequestId?: string) {
+      if (disk.full) throw new Error('disk full');
+      rows.set(id, { ...rows.get(id)!, deliveryMode, expectedRequestId });
+    },
+    async resumeThread() {},
   };
   const box = (threadId: string) => new ThreadOutbox(threadId, { client, durable, now: () => clock.now });
   const a = box('thread:a');
@@ -108,7 +113,7 @@ test('Auto matches desktop single-line Unicode limits and excludes attachments',
 });
 
 test('short steers are serialized, scoped, and only acknowledged as queued', async () => {
-  const { a, calls, receipt } = harness();
+  const { a, calls, receipt, rows } = harness();
   await submit(a, 'first');
   await submit(a, 'second');
   await submit(a, 'third');
@@ -119,6 +124,8 @@ test('short steers are serialized, scoped, and only acknowledged as queued', asy
   assert.ok(expectedRequestId);
   assert.equal(expectedRequestId, calls[0].body.prompt_id);
   assert.notEqual(expectedRequestId, requestId);
+  assert.equal(rows.get(requestId)?.deliveryMode, 'steer');
+  assert.equal(rows.get(requestId)?.expectedRequestId, expectedRequestId);
   assert.deepEqual(calls[1].body, {
     thread_id: 'thread:a', message: 'second', requestId, whenIdle: 'reject', expectedRequestId,
   });
@@ -502,4 +509,46 @@ test('provisional submission waits for acceptance and retains its request ID and
   calls[2].finish({ ok: true, reply: 'done' });
   await flush();
   assert.equal(rows.size, 0);
+});
+
+test('a failed route write prevents transmission until the retry saves the steer', async () => {
+  const { a, calls, rows, disk, receipt } = harness();
+  await submit(a, 'parent');
+  await submit(a, 'first steer');
+  await submit(a, 'next');
+  const id = a.snapshot().queue[0].id;
+  disk.full = true;
+  calls[1].finish(receipt(1));
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(a.snapshot().failed[0].id, id);
+  assert.equal(rows.get(id)?.deliveryMode, 'prompt');
+  disk.full = false;
+  await a.retry(id);
+  await flush();
+  assert.equal(rows.get(id)?.deliveryMode, 'steer');
+  assert.equal(rows.get(id)?.expectedRequestId, calls[0].body.prompt_id);
+  assert.equal(calls[2].body.requestId, id);
+  calls[2].finish(receipt(2));
+  calls[0].finish({ ok: true, reply: 'done' });
+  await flush();
+});
+
+test('a provisional steer cannot clear the failed parent pause', async () => {
+  const { a, calls, clock, receipt } = harness();
+  await submit(a, 'parent');
+  await submit(a, 'follow up');
+  calls[0].finish({ ok: true });
+  await flush();
+  const client_request_id = calls[1].body.requestId;
+  calls[1].finish({ schema_version: 1, replayed: true, state: 'in_flight', client_request_id }, 202);
+  await flush();
+  assert.equal(a.snapshot().held, 'unconfirmed');
+  clock.now = AUTO_RETRY_MS;
+  a.nudge();
+  assert.equal(calls.length, 2);
+  await a.resume();
+  assert.deepEqual(calls[2].body, calls[1].body);
+  calls[2].finish(receipt(2));
+  await flush();
 });

@@ -417,8 +417,8 @@ impl ScheduleService {
                     // Only reuse a stamp this attempt actually replicated. A standalone busy
                     // attempt has no claim on a stamp transferred from a later owner.
                     if !reserved.get() || !b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms) {
-                        let Ok(claim) = b.reserve_for_epoch(
-                            "schedules", &run.schedule_id, run.scheduled_for_ms, Some(epoch),
+                        let Ok(claim) = b.reserve_for_epoch("schedules",
+                            &run.schedule_id, run.scheduled_for_ms, Some(epoch),
                         ) else {
                             attempt.fence();
                             return Err("lease_fenced".into());

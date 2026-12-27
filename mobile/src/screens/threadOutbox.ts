@@ -173,6 +173,9 @@ export class ThreadOutbox {
     const item: Submission = {
       id: 'saving-' + (++sequence), text: draft.trim(), previousId, uploadIds: uploadIds?.slice(),
       steerFor: auto ? prompt?.id : undefined,
+      // Persist an immediately eligible steer in the insert itself. A follow-up
+      // behind queued work is still a prompt until it actually gets a turn.
+      steer: auto && !!prompt && !steering && !held && !queue.length && !saving.length,
       // Only a standalone submission may target a turn started elsewhere.
       probeOnBusy: auto && !prompt && !steering && !held && !queue.length && !saving.length,
     };
@@ -321,9 +324,8 @@ export class ThreadOutbox {
     if (this.disposed || (!this.online && !this.forced) || held || steering || !item) return;
     if (prompt && item.steerFor !== prompt.id) return;
     if (prompt || item.steer) {
-      const steer = { ...item, steer: true };
-      this.update({ prompt: prompt && { ...prompt, probeOnBusy: false }, steering: steer, queue: rest });
-      void this.steer(steer, !item.steer);
+      this.update({ prompt: prompt && { ...prompt, probeOnBusy: false }, steering: item, queue: rest });
+      void this.steer(item);
     } else {
       this.update({ prompt: item, queue: rest });
       void this.send(item);
@@ -356,7 +358,14 @@ export class ThreadOutbox {
 
   private hold(item: Submission, held: 'busy' | 'unreached', heldReason?: string) {
     this.heldAt = this.now();
-    this.update({ held, heldReason, queue: [{ ...item, probeOnBusy: false }, ...this.state.queue] });
+    const queue = [...this.state.queue];
+    const afterParent = queue.findIndex(entry => entry.id === item.steerFor) + 1;
+    queue.splice(afterParent, 0, { ...item, probeOnBusy: false });
+    if (this.state.held === 'unconfirmed') {
+      this.update({ queue });
+      return;
+    }
+    this.update({ held, heldReason, queue });
     clearTimeout(this.timer);
     // A healthy stream can stay silent for minutes, so nudge() alone is not enough.
     // Offline and paused boxes keep no timer. setOnline(true) retries them.
@@ -403,11 +412,12 @@ export class ThreadOutbox {
     this.drain();
   }
 
-  private async steer(item: Submission, switching = false) {
+  private async steer(item: Submission) {
     try {
-      if (switching) {
+      if (!item.steer) {
         await this.durable.setDelivery(item.id, 'steer', item.steerFor);
         if (this.disposed) return;
+        item = { ...item, steer: true };
       }
       const { status } = await this.client.steerThread(this.threadId, item.text, item.id, item.steerFor);
       await this.discard(item.id);
@@ -432,7 +442,8 @@ export class ThreadOutbox {
         this.failed(item, error);
       }
     }
-    this.update({ steering: undefined, held: this.state.queue.length ? this.state.held : undefined });
+    const waiting = this.state.queue.length || this.state.saving.length;
+    this.update({ steering: undefined, held: waiting ? this.state.held : undefined });
     this.drain();
   }
 }
