@@ -77,8 +77,8 @@ function TraceId({ id }: { id: string }) {
 export function TraceInspectorCard({ load }: { load: Loader }) {
   const [generation, setGeneration] = useState(0);
   const [result, setResult] = useState<{ load: Loader; generation: number; data: Snapshot | null }>();
+  // eslint-disable-next-line no-restricted-syntax -- Fetch the daemon ring on mount or refresh and discard stale replies on cleanup.
   useEffect(() => {
-    setResult(undefined);
     const request = new AbortController();
     async function fetchHistory() {
       let data = null;
