@@ -1,3 +1,4 @@
+import type { Peer } from '../storage/types';
 import { finite } from './formatters';
 
 const DAEMON_SCHEMA_VERSION = 1;
@@ -98,7 +99,7 @@ function optionalString(value: unknown): string | null {
   return string(value);
 }
 
-export interface ThreadSummary { id: string; title: string; provider: string; role: string | null }
+export interface ThreadSummary { id: string; title: string; provider: string; role: string | null; updatedAt?: string }
 function threadSummary(value: unknown): ThreadSummary {
   const data = object(value);
   return {
@@ -106,9 +107,18 @@ function threadSummary(value: unknown): ThreadSummary {
     title: string(data.title),
     provider: string(data.provider),
     role: optionalString(data.role),
+    ...(data.updated_at == null ? {} : { updatedAt: string(data.updated_at) }),
   };
 }
-export function parseThreadListPage(value: unknown) {
+export function parsePeers(value: unknown): Peer[] {
+  const data = envelope(value);
+  return list(data.peers).map(item => {
+    const row = object(item);
+    return { id: string(row.node_id), status: string(row.status) };
+  });
+}
+
+export function parseThreadListPage(value: unknown, requireComplete = false) {
   const page = envelope(value);
   const rows = list(page.threads);
   const nextCursor = optionalString(page.next_cursor);
@@ -117,7 +127,12 @@ export function parseThreadListPage(value: unknown) {
     throw new InvalidDaemonResponse();
   }
   const threads = rows.filter(row => object(row).archived !== true).map(threadSummary);
-  return { threads, nextCursor };
+  if (requireComplete && (typeof page.has_more !== 'boolean' || threads.length !== rows.length
+      || threads.some(row => !row.id || row.id === '.' || row.id === '..')
+      || (page.total !== undefined && (!Number.isSafeInteger(page.total) || Number(page.total) < 0)))) {
+    throw new InvalidDaemonResponse();
+  }
+  return { threads, nextCursor, total: page.total };
 }
 export function parseThreads(value: unknown): ThreadSummary[] {
   return parseThreadListPage(value).threads;
@@ -141,9 +156,10 @@ export function t3ImageIds(attachments: unknown): string[] {
     item?.type === 'image' && isT3ImageId(item.id) ? [item.id] : []);
 }
 
-export function parseThreadPage(value: unknown): ThreadPage {
+export function parseThreadPage(value: unknown, expectedId?: string): ThreadPage {
   const page = envelope(value);
   const data = object(page.thread);
+  if (expectedId && data.id != null && data.id !== expectedId) throw new InvalidDaemonResponse();
   const messages = list(data.messages).map(message => {
     const item = object(message);
     const parsed: ThreadMessage = { id: string(item.id), role: string(item.role), content: string(item.content) };
