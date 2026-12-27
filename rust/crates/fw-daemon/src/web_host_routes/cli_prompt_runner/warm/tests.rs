@@ -105,7 +105,7 @@ impl Rig {
                 log.launches.len() - 1
             };
             let fake = *fakes.get(launch).or(fakes.last()).unwrap();
-            let (input, prompts) = mpsc::channel::<String>();
+            let (input, prompts) = mpsc::sync_channel::<String>(1);
             let (out, lines) = mpsc::sync_channel(64);
             let seen = Arc::clone(&seen);
             alive.fetch_add(1, Ordering::SeqCst);
@@ -492,8 +492,19 @@ fn agy_idle_processes_are_bounded_and_shutdown_is_final() {
 }
 
 #[test]
+fn warm_input_refuses_a_second_queued_turn() {
+    let (input, prompts) = mpsc::sync_channel(1);
+    let (_out, lines) = mpsc::sync_channel(1);
+    let proc = Proc::new(input, lines, Arc::default(), Box::new(()));
+    assert!(proc.send("first"));
+    assert!(!proc.send("second"));
+    assert!(prompts.recv().unwrap().contains("first"));
+    assert!(proc.send("retry"));
+}
+
+#[test]
 fn agy_session_totals_become_turn_usage() {
-    let (input, _prompts) = mpsc::channel();
+    let (input, _prompts) = mpsc::sync_channel(1);
     let (_out, lines) = mpsc::sync_channel(1);
     let mut proc = Proc::new(input, lines, Arc::default(), Box::new(()));
     let (mut first, mut second) = (result(1, "a"), result(2, "b"));

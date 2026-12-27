@@ -4,12 +4,13 @@
 //! the store write lock, so a rejected write never reaches the active snapshot. Readers
 //! clone one `Arc` and never touch the disk. [`ConfigHub::refresh`] picks up edits made
 //! outside this process. The HTTP dispatcher calls it once per heartbeat.
+use arc_swap::ArcSwap;
 use super::{ToggleError, ToggleState, ToggleStore, store::{WRITE_LOCK, WriteGuard}};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak,
+        Arc, Mutex, MutexGuard, LazyLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -48,7 +49,7 @@ struct Lifecycle {
 
 pub(crate) struct ConfigHub {
     store: ToggleStore,
-    active: RwLock<Arc<ConfigSnapshot>>,
+    active: ArcSwap<ConfigSnapshot>,
     /// The last disk read failed. The active snapshot is then the last good one.
     degraded: AtomicBool,
     lifecycle: Mutex<Lifecycle>,
@@ -57,8 +58,9 @@ pub(crate) struct ConfigHub {
 type HubKey = (PathBuf, PathBuf);
 // Routes, workers and settings handles build their own `ToggleStore` for one directory.
 // Sharing the hub lets a write through any of them reach every reader.
-// Lock order: WRITE_LOCK, the `toggles.json.lock` sidecar, HUBS, lifecycle, active.
-static HUBS: RwLock<BTreeMap<HubKey, Arc<ConfigHub>>> = RwLock::new(BTreeMap::new());
+// Only cold registration copies the map. WRITE_LOCK serializes insertions.
+type Registry = BTreeMap<HubKey, Arc<ConfigHub>>;
+static HUBS: LazyLock<ArcSwap<Registry>> = LazyLock::new(ArcSwap::default);
 
 fn key(store: &ToggleStore) -> HubKey {
     let dir = std::path::absolute(store.state_dir());
@@ -69,10 +71,7 @@ fn key(store: &ToggleStore) -> HubKey {
 }
 
 fn existing(key: &HubKey) -> Option<Arc<ConfigHub>> {
-    HUBS.read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(key)
-        .cloned()
+    HUBS.load().get(key).cloned()
 }
 
 /// Called by the store after each successful write, with a [`WriteGuard`] held.
@@ -111,10 +110,10 @@ impl ConfigHub {
         }
         let hub = Arc::new(Self {
             store: store.clone(),
-            active: RwLock::new(Arc::new(ConfigSnapshot {
+            active: ArcSwap::from_pointee(ConfigSnapshot {
                 generation: 1,
                 toggles: store.load()?,
-            })),
+            }),
             degraded: AtomicBool::new(false),
             lifecycle: Mutex::new(Lifecycle {
                 last_known_good: VecDeque::new(),
@@ -122,18 +121,15 @@ impl ConfigHub {
                 listeners: Vec::new(),
             }),
         });
-        HUBS.write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, hub.clone());
+        let mut registered = (**HUBS.load()).clone();
+        registered.insert(key, hub.clone());
+        HUBS.store(Arc::new(registered));
         Ok(hub)
     }
 
     /// The active settings, from memory. Still the last good ones if the store broke later.
     pub(crate) fn snapshot(&self) -> Arc<ConfigSnapshot> {
-        self.active
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.active.load_full()
     }
 
     /// Like [`Self::snapshot`], but fails while the store on disk is unreadable.
@@ -193,7 +189,7 @@ impl ConfigHub {
                 since: now,
                 faults: 0,
             };
-            *self.active.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+            self.active.store(next.clone());
             life.listeners
                 .retain(|listener| listener.strong_count() > 0);
             life.listeners.iter().filter_map(Weak::upgrade).collect()
@@ -288,6 +284,32 @@ mod tests {
             assert_eq!(hub.report_fault(Instant::now(), 2), Ok(false));
         }
         hub.report_fault(Instant::now(), 2)
+    }
+
+    #[test]
+    fn readers_see_whole_generations_during_writes() {
+        let dir = TempDir::new("hub-concurrent");
+        let store = ToggleStore::new(dir.path());
+        let hub = ConfigHub::for_store(&store).unwrap();
+        let first = hub.snapshot();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for n in 1..=10 {
+                    apply(&store, json!({"auto_clear": if n % 2 == 1 {
+                        !first.toggles.auto_clear
+                    } else { first.toggles.auto_clear }})).unwrap();
+                }
+            });
+            start.wait();
+            for _ in 0..SNAPSHOT_READS {
+                let snap = ConfigHub::for_store(&store).unwrap().confirmed().unwrap();
+                assert_eq!(snap.toggles.auto_clear != first.toggles.auto_clear,
+                           snap.generation.is_multiple_of(2));
+            }
+        });
+        assert_eq!(hub.snapshot().generation, first.generation + 10);
     }
 
     #[test]

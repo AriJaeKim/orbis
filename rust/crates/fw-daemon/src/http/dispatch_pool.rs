@@ -2,10 +2,11 @@
 //! header readers are bounded by the connection permits plus a small overflow
 //! reserve. Only ordinary requests enter the fixed handler pool.
 use super::*;
+use arc_swap::ArcSwap;
 use crate::toggles::{ConfigHub, ConfigListener};
 use std::{
     net::TcpStream,
-    sync::{PoisonError, RwLock, Weak, mpsc},
+    sync::{Weak, mpsc},
     thread::{self, JoinHandle},
 };
 
@@ -40,15 +41,45 @@ pub(super) struct Socket {
 struct View {
     status: Value,
     providers: Arc<Value>,
+    encoded: status_cache::Published,
 }
 
-fn read_view(view: &RwLock<Arc<View>>) -> Arc<View> {
-    view.read().unwrap_or_else(PoisonError::into_inner).clone()
+impl View {
+    fn new(status: &Value, providers: Arc<Value>, server: &LoopbackServer) -> Self {
+        Self {
+            status: status.clone(),
+            providers,
+            encoded: status_cache::Published::new(
+                status, server.status_fields(server.estop_store(None), "unknown"),
+            ),
+        }
+    }
+}
+
+/// Only pool requests have a published generation. Polling callers borrow raw snapshots.
+pub(super) struct Serving<'a> {
+    pub(super) snap: Snapshot<'a>,
+    pub(super) encoded: Option<&'a status_cache::Published>,
+}
+
+impl<'a> From<&Snapshot<'a>> for Serving<'a> {
+    fn from(snap: &Snapshot<'a>) -> Self {
+        Self { snap: *snap, encoded: None }
+    }
+}
+
+impl<'a> From<&'a View> for Serving<'a> {
+    fn from(view: &'a View) -> Self {
+        Self {
+            snap: Snapshot { status: &view.status, providers: &view.providers },
+            encoded: Some(&view.encoded),
+        }
+    }
 }
 
 pub(crate) struct Dispatch {
     server: Arc<LoopbackServer>,
-    view: Arc<RwLock<Arc<View>>>,
+    view: Arc<ArcSwap<View>>,
     _on_config_change: Arc<ConfigListener>,
     acceptor: Option<JoinHandle<io::Result<()>>>,
 }
@@ -60,16 +91,12 @@ impl Dispatch {
         if let Some(store) = &self.server.toggles {
             let _ = ConfigHub::for_store(store).and_then(|hub| hub.refresh());
         }
-        let served = read_view(&self.view).providers.clone();
+        let served = self.view.load().providers.clone();
         let providers = self
             .server
             .saved_providers(&served)
             .map_or(served, Arc::new);
-        let next = Arc::new(View {
-            status: status.clone(),
-            providers,
-        });
-        *self.view.write().unwrap_or_else(PoisonError::into_inner) = next;
+        self.view.store(Arc::new(View::new(status, providers, &self.server)));
     }
 
     pub(crate) fn check(&mut self) -> io::Result<()> {
@@ -154,10 +181,9 @@ impl LoopbackServer {
         let _ = thread::Builder::new()
             .name("fw-web-prewarm".into())
             .spawn(move || web_host.prewarm_index());
-        let view = Arc::new(RwLock::new(Arc::new(View {
-            status: initial.status.clone(),
-            providers: Arc::new(initial.providers.clone()),
-        })));
+        let view = Arc::new(ArcSwap::from_pointee(View::new(
+            initial.status, Arc::new(initial.providers.clone()), self,
+        )));
         let current = view.clone();
         // Peer sync and rollback change settings without a local write request.
         let live = self.live_services.clone();
@@ -191,14 +217,10 @@ impl LoopbackServer {
                                         break;
                                     }
                                     let serve = || {
-                                        let view = read_view(&current);
-                                        let snap = Snapshot {
-                                            status: &view.status,
-                                            providers: &view.providers,
-                                        };
+                                        let view = current.load_full();
                                         server.serve_request(
                                             request,
-                                            &snap,
+                                            view.as_ref(),
                                             sessions.as_deref(),
                                             sessions.clone(),
                                             worktrees.as_deref(),
@@ -485,7 +507,7 @@ mod config_tests {
         };
         let dispatch = server.start_dispatch(&initial, None, None, None).unwrap();
         dispatch.publish(&json!({"beat": 1}));
-        let view = read_view(&dispatch.view);
+        let view = dispatch.view.load_full();
         assert_eq!(view.status["beat"], 1);
         assert_eq!(&*view.providers, initial.providers, "no config.json");
 
@@ -505,13 +527,13 @@ mod config_tests {
         );
         assert!(config.providers.contains_key("codex_api_team"), "must be a valid profile");
         dispatch.publish(&json!({"beat": 2}));
-        let saved = read_view(&dispatch.view).providers.clone();
+        let saved = dispatch.view.load_full().providers.clone();
         assert_eq!(saved["claude"]["enabled"], false);
         assert!(saved.get("codex_api_team").is_none());
 
         save_providers(&dir, json!([]));
         dispatch.publish(&json!({"beat": 3}));
-        assert_eq!(read_view(&dispatch.view).providers, saved, "invalid config");
+        assert_eq!(dispatch.view.load_full().providers, saved, "invalid config");
     }
 
     #[test]

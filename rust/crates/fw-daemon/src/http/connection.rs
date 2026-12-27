@@ -5,15 +5,17 @@ use super::*;
 mod admission;
 
 impl LoopbackServer {
-    pub(super) fn serve_request(
+    pub(super) fn serve_request<'a>(
         &self,
         request: dispatch_pool::Request,
-        snap: &Snapshot,
+        serving: impl Into<dispatch_pool::Serving<'a>>,
         sessions: Option<&SessionService>,
         prompt_sessions: Option<Arc<SessionService>>,
         worktrees: Option<&WorktreeService>,
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) {
+        let serving = serving.into();
+        let snap = &serving.snap;
         let dispatch_pool::Request {
             mut stream, peer, secure, mut raw, mut conn_slot,
         } = request;
@@ -674,6 +676,19 @@ impl LoopbackServer {
                 }
                 return;
             }
+            // Authentication, admission and ESTOP checks have all run. Signed
+            // replies need an owned body for sealing, and demos depend on time.
+            if res == Resource::Status && head.method == "GET" && verified.is_none()
+                && !crate::demo::is_demo_query(head.query)
+                && !crate::demo::is_demo_snapshot(snap.status)
+                && let Some(encoded) = serving.encoded
+            {
+                let fields = self.status_fields(estop_store, head.tls_group);
+                let (response, body) = encoded.response(&head, fields);
+                let bytes = if response.status == 200 { &body[..] } else { &[] };
+                write_parts(&mut stream, response, bytes);
+                return;
+            }
             let removal = if let (Resource::Worktree(id), "DELETE") = (res, head.method) {
                 match self.worktree_activity.remove(id) {
                     Ok(permit) => Some(permit),
@@ -765,32 +780,5 @@ impl LoopbackServer {
             }
             write_response(&mut stream, response);
         }
-    }
-}
-
-/// Start an SSE writer on its own thread, answering `503` when none can start.
-fn dispatch_sse(
-    mut stream: crate::tls::HttpStream,
-    spawn: impl FnOnce(crate::tls::HttpStream) -> io::Result<std::thread::JoinHandle<()>>,
-) {
-    // Keep the original stream until the worker owns the reply.
-    if stream.try_clone().and_then(spawn).is_err() {
-        let mut response = error(503, "sse_unavailable");
-        response.headers.push(("Retry-After", "1".into()));
-        reject_from_head(&mut stream, &response);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn failed_sse_spawn_answers_503_with_retry_after() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let server = listener.accept().unwrap().0;
-        super::dispatch_sse(server.into(), |_| Err(std::io::ErrorKind::WouldBlock.into()));
-        let mut reply = String::new();
-        std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 503") && reply.contains("Retry-After: 1\r\n"), "{reply}");
     }
 }

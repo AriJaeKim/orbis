@@ -360,26 +360,7 @@ pub(super) fn respond(
         }
     }
     if !demo && res == Resource::Status {
-        if let Some(active) = estop_store.active() {
-            value["estop"] = json!({"active": active});
-        }
-        value["tls_group"] = json!(head.tls_group);
-        if let Some(store) = toggles && let Ok(state) = store.load() {
-            value["toggles"] = json!({
-                "prefer_local_colab_mesh_delegates": state.prefer_local_colab_mesh_delegates,
-            });
-        }
-    }
-    if !demo && res == Resource::Status
-        && let Some(slots) = web_host
-            .and_then(|cfg| cfg.prompt_executor.as_deref())
-            .and_then(PromptExecutor::provider_slot_snapshot)
-        && let Some(obj) = value.as_object_mut()
-    {
-        obj.insert(
-            "provider_slots".to_owned(),
-            serde_json::to_value(slots).expect("serializable provider_slots"),
-        );
+        status_cache::add_live_fields(&mut value, estop_store, head.tls_group, toggles, web_host);
     }
     let body = serde_json::to_vec(&value).expect("serializable snapshot");
     if res == Resource::Health {

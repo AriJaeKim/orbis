@@ -442,14 +442,14 @@ impl CliPromptRunner for StdCliPromptRunner {
         // open can never stall the caller past the deadline (no unbounded `join`).
         let saw_stdout_non_ws = Arc::new(AtomicBool::new(false));
         let saw_stderr_auth = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::channel::<StdoutMsg>();
+        let (out_tx, out_rx) = pipes::stdout_channel();
         let out_activity = Arc::clone(&last_activity_ms);
         let out_non_ws = Arc::clone(&saw_stdout_non_ws);
         thread::spawn(move || {
             let reader = NonWsTracker { inner: stdout, flag: out_non_ws };
             pump_stdout_pipe(reader, max_out, stream_json, streaming, started, &out_activity, &out_tx);
         });
-        let (err_tx, err_rx) = mpsc::channel::<(Vec<u8>, bool, bool)>();
+        let (err_tx, err_rx) = mpsc::sync_channel::<(Vec<u8>, bool, bool)>(1);
         // Background server diagnostics do not constitute interactive Gemini progress.
         let interactive_gemini = !self.scheduled && matches!(program, "agy" | "gemini");
         let err_activity = if interactive_gemini {

@@ -290,13 +290,86 @@ pub(super) fn dispatch_prune(
     }
 }
 
-pub(super) fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
-    if stream
-        .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
-        .is_ok()
-    {
-        let _ = stream.write_all(&api_sunset::wire_bytes(&response, &stream.response_headers));
+pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: Response) {
+    let body = std::mem::take(&mut response.body);
+    write_parts(stream, response, &body);
+}
+
+/// Keep the body out of the header buffer, including when CORS adds headers.
+pub(super) fn write_parts(stream: &mut crate::tls::HttpStream, response: Response, body: &[u8]) {
+    debug_assert!(response.body.is_empty());
+    let headers = api_sunset::wire_bytes(&response, &stream.response_headers);
+    if cfg!(windows) && body.len() >= 64 * 1024 {
+        // Winsock can leave an in-flight blocking send waiting for the entire
+        // write timeout after the acceptor shuts down its duplicate handle.
+        // Retry only unconsumed bytes so the next send observes shutdown.
+        let _ = write_interruptible(stream, &headers, body);
+    } else if stream.set_write_timeout(Some(RESPONSE_WRITE_DEADLINE)).is_ok() {
+        if stream.write_all(&headers).is_ok() {
+            let _ = stream.write_all(body);
+        }
         let _ = stream.flush();
     }
     let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn write_interruptible(
+    stream: &mut crate::tls::HttpStream,
+    headers: &[u8],
+    body: &[u8],
+) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let mut until = Instant::now() + RESPONSE_WRITE_DEADLINE;
+    for mut bytes in [headers, body] {
+        while !bytes.is_empty() {
+            match stream.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    until = Instant::now() + RESPONSE_WRITE_DEADLINE;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    // rustls may have accepted the last plaintext before the socket drained.
+    loop {
+        match stream.flush() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Start an SSE writer on its own thread, answering `503` when none can start.
+pub(super) fn dispatch_sse(
+    mut stream: crate::tls::HttpStream,
+    spawn: impl FnOnce(crate::tls::HttpStream) -> io::Result<std::thread::JoinHandle<()>>,
+) {
+    // Keep the original stream until the worker owns the reply.
+    if stream.try_clone().and_then(spawn).is_err() {
+        let mut response = error(503, "sse_unavailable");
+        response.headers.push(("Retry-After", "1".into()));
+        reject_from_head(&mut stream, &response);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failed_sse_spawn_answers_503_with_retry_after() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        super::dispatch_sse(server.into(), |_| Err(std::io::ErrorKind::WouldBlock.into()));
+        let mut reply = String::new();
+        std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503") && reply.contains("Retry-After: 1\r\n"), "{reply}");
+    }
 }

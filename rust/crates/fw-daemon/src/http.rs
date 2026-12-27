@@ -70,6 +70,7 @@ mod service_routes;
 mod session_helpers;
 mod session_routes;
 mod settings_io;
+mod status_cache;
 mod stream_io;
 mod t3_attachments;
 mod trace_history_routes;
