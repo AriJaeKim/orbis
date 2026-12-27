@@ -1,49 +1,20 @@
 //! Tailscale fleet peer discovery, caching, and bounded peer local-LLM TCP probing.
-use super::helpers::MIB_BYTES;
-#[cfg(windows)]
-use super::helpers::CREATE_NO_WINDOW;
+#![forbid(unsafe_code)]
+
 use super::probes::{DEFAULT_BONSAI_PORT, DEFAULT_LOCAL_LLM_PORT, DEFAULT_OLLAMA_PORT};
+use crate::tailscale::{SystemTailscaleProbe, TailscaleProbe, parse_json_object};
 use crate::toggles::{FleetCapability, FleetSharingConfig, ToggleStore};
-use fw_core::{
-    json::{Limits, parse_strict},
-    secrets::redact_string,
-};
+use fw_core::secrets::redact_string;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
-#[cfg(unix)]
-use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Cache TTL for `tailscale status --json` peer discovery (60 seconds).
+/// Cache TTL for LocalAPI peer discovery (60 seconds).
 pub const TAILSCALE_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Minimum interval between CLI fallback spawns when LocalAPI is unavailable.
-pub const TAILSCALE_CLI_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
-const TAILSCALE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const LOCALAPI_IO_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_TAILSCALE_OUTPUT_BYTES: usize = 2 * MIB_BYTES;
-const MAX_LOCALAPI_HEAD_BYTES: usize = 16 * 1024;
-const MAX_TAILSCALE_JSON_DEPTH: usize = 32;
 const MAX_DERP_TRACKED_PEERS: usize = 128;
-const LOCALAPI_STATUS_REQUEST: &[u8] =
-    b"GET /localapi/v0/status HTTP/1.0\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
-
-#[cfg(windows)]
-const WINDOWS_LOCALAPI_PIPE: &str =
-    r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
-
-#[cfg(unix)]
-const UNIX_LOCALAPI_SOCKETS: &[&str] = &[
-    "/var/run/tailscale/tailscaled.sock",
-    "/run/tailscale/tailscaled.sock",
-    "/var/run/tailscaled.socket",
-];
 
 /// Bounded TCP connect timeout per local-LLM port when probing online Tailscale peers.
 pub const LOCAL_LLM_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -115,6 +86,7 @@ impl FleetPeer {
     pub fn is_derp_relayed(&self) -> bool {
         self.active == Some(true)
             && !self.is_direct()
+            && self.peer_relay.as_deref().is_none_or(str::is_empty)
             && self.relay.as_deref().is_some_and(|s| !s.is_empty())
     }
 }
@@ -171,7 +143,7 @@ pub trait FleetPeersBackend: Send + Sync {
     fn list_peers(&self) -> Vec<FleetPeer>;
 }
 
-fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> FleetPeer {
+fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> Option<FleetPeer> {
     let field = |key: &str| {
         node.get(key)
             .and_then(Value::as_str)
@@ -187,7 +159,7 @@ fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> FleetPeer {
         .filter(|s| !s.is_empty())
         .map(redact_string);
     let os = field("OS").unwrap_or_else(|| "unknown".to_owned());
-    let online = node.get("Online").and_then(Value::as_bool).unwrap_or(false);
+    let online = node.get("Online")?.as_bool()?;
     let tailscale_ips: Vec<String> = node
         .get("TailscaleIPs")
         .and_then(Value::as_array)
@@ -204,7 +176,7 @@ fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> FleetPeer {
     let ip = tailscale_ips.iter().find(|s| s.contains('.')).or_else(|| tailscale_ips.first()).cloned();
     let last_seen = field("LastSeen").filter(|s| s != "0001-01-01T00:00:00Z");
 
-    FleetPeer {
+    Some(FleetPeer {
         host: hostname.clone(),
         hostname,
         dns: dns_name.clone(),
@@ -223,32 +195,26 @@ fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> FleetPeer {
         rx_bytes: node.get("RxBytes").and_then(Value::as_u64),
         tx_bytes: node.get("TxBytes").and_then(Value::as_u64),
         rtt_ms: crate::tailnet_dispatch::telemetry::status_rtt_ms(node),
-    }
+    })
 }
 
-/// Parse `tailscale status --json` output into sorted [`FleetPeer`] entries, failing closed to `[]`.
+/// Parse LocalAPI status into sorted [`FleetPeer`] entries, failing closed to `[]`.
 #[must_use]
 pub fn parse_tailscale_status_json(bytes: &[u8]) -> Vec<FleetPeer> {
-    if bytes.is_empty() || bytes.len() > MAX_TAILSCALE_OUTPUT_BYTES {
-        return Vec::new();
-    }
-    let Ok(Value::Object(root)) = parse_strict(
-        bytes,
-        Limits {
-            max_bytes: MAX_TAILSCALE_OUTPUT_BYTES,
-            max_depth: MAX_TAILSCALE_JSON_DEPTH,
-        },
-    ) else {
+    let Some(root) = parse_json_object(bytes) else {
         return Vec::new();
     };
+    if root.get("BackendState").is_some_and(|s| s != "Running") {
+        return Vec::new();
+    }
     let mut nodes = Vec::new();
     if let Some(Value::Object(self_node)) = root.get("Self") {
-        nodes.push(clean_tailscale_node(self_node, true));
+        nodes.extend(clean_tailscale_node(self_node, true));
     }
     if let Some(Value::Object(peers)) = root.get("Peer") {
         for peer_val in peers.values() {
             if let Value::Object(peer_node) = peer_val {
-                nodes.push(clean_tailscale_node(peer_node, false));
+                nodes.extend(clean_tailscale_node(peer_node, false));
             }
         }
     }
@@ -261,185 +227,9 @@ pub fn parse_tailscale_status_json(bytes: &[u8]) -> Vec<FleetPeer> {
     nodes
 }
 
-fn decode_chunked_body(mut raw: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let end = raw.windows(2).position(|w| w == b"\r\n")?;
-        let hex = std::str::from_utf8(&raw[..end]).ok()?.split(';').next()?.trim();
-        let len = usize::from_str_radix(hex, 16).ok()?;
-        raw = &raw[end + 2..];
-        if len == 0 {
-            return Some(out);
-        }
-        if out.len().saturating_add(len) > MAX_TAILSCALE_OUTPUT_BYTES
-            || raw.len() < len + 2
-            || &raw[len..len + 2] != b"\r\n"
-        {
-            return None;
-        }
-        out.extend_from_slice(&raw[..len]);
-        raw = &raw[len + 2..];
-    }
-}
-
-fn parse_localapi_http_response(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut resp = httparse::Response::new(&mut headers);
-    let httparse::Status::Complete(offset) = resp.parse(raw).ok()? else {
-        return None;
-    };
-    if resp.code != Some(200) || offset > MAX_LOCALAPI_HEAD_BYTES {
-        return None;
-    }
-    let body = &raw[offset..];
-    let mut chunked = false;
-    let mut content_len = None;
-    for h in resp.headers.iter() {
-        let val = std::str::from_utf8(h.value).ok()?;
-        if h.name.eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        } else if h.name.eq_ignore_ascii_case("content-length") {
-            content_len = Some(val.trim().parse::<usize>().ok()?);
-        }
-    }
-    if chunked {
-        return decode_chunked_body(body);
-    }
-    let len_bad = content_len.is_some_and(|n| n > MAX_TAILSCALE_OUTPUT_BYTES || body.len() != n);
-    if len_bad || body.len() > MAX_TAILSCALE_OUTPUT_BYTES {
-        return None;
-    }
-    Some(body.to_vec())
-}
-
-#[cfg(unix)]
-fn exchange_localapi_stream(mut stream: impl Read + Write) -> Option<Vec<u8>> {
-    stream.write_all(LOCALAPI_STATUS_REQUEST).ok()?;
-    stream.flush().ok()?;
-    let limit = (MAX_LOCALAPI_HEAD_BYTES + MAX_TAILSCALE_OUTPUT_BYTES + 1) as u64;
-    let mut raw = Vec::new();
-    stream.take(limit).read_to_end(&mut raw).ok()?;
-    (raw.len() as u64 <= MAX_LOCALAPI_HEAD_BYTES as u64 + MAX_TAILSCALE_OUTPUT_BYTES as u64)
-        .then(|| parse_localapi_http_response(&raw))
-        .flatten()
-}
-
-#[cfg(windows)]
-fn read_tailscale_localapi_status() -> Option<Vec<u8>> {
-    let raw = fw_core::tailnet_dispatch::exchange_tailscale_localapi_pipe(
-        WINDOWS_LOCALAPI_PIPE,
-        LOCALAPI_STATUS_REQUEST,
-        MAX_LOCALAPI_HEAD_BYTES + MAX_TAILSCALE_OUTPUT_BYTES,
-        LOCALAPI_IO_TIMEOUT,
-    )
-    .ok()?;
-    parse_localapi_http_response(&raw)
-}
-
-#[cfg(unix)]
-fn read_tailscale_localapi_status() -> Option<Vec<u8>> {
-    UNIX_LOCALAPI_SOCKETS.iter().find_map(|sock| {
-        let stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
-        let _ = stream.set_read_timeout(Some(LOCALAPI_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(LOCALAPI_IO_TIMEOUT));
-        exchange_localapi_stream(stream)
-    })
-}
-
-#[cfg(not(any(windows, unix)))]
-fn read_tailscale_localapi_status() -> Option<Vec<u8>> {
-    None
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ProbeOutcome {
-    Data(Vec<u8>),
-    Unavailable,
-    Throttled,
-}
-
-// Share the bounded snapshot across all backend instances. Charge failed
-// attempts too. Concurrent readers retain their own previous projection.
-#[derive(Default)]
-struct StatusCache(Mutex<Option<StatusSample>>);
-type StatusSample = (Instant, Option<Vec<u8>>);
-
-impl StatusCache {
-    fn read(
-        &self,
-        now: Instant,
-        localapi: impl FnOnce() -> Option<Vec<u8>>,
-        cli: impl FnOnce() -> Option<Vec<u8>>,
-    ) -> ProbeOutcome {
-        let mut cache = match self.0.try_lock() {
-            Ok(cache) => cache,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return ProbeOutcome::Throttled,
-        };
-        let interval = TAILSCALE_CACHE_TTL.max(TAILSCALE_CLI_FALLBACK_INTERVAL);
-        if let Some((last, bytes)) = &*cache
-            && now.saturating_duration_since(*last) < interval
-        {
-            return bytes.clone().map_or(ProbeOutcome::Throttled, ProbeOutcome::Data);
-        }
-        let bytes = localapi().or_else(cli);
-        *cache = Some((now, bytes.clone()));
-        bytes.map_or(ProbeOutcome::Unavailable, ProbeOutcome::Data)
-    }
-}
-
-fn read_tailscale_status_localapi_first() -> ProbeOutcome {
-    static CACHE: OnceLock<StatusCache> = OnceLock::new();
-    CACHE.get_or_init(StatusCache::default).read(
-        Instant::now(), read_tailscale_localapi_status, run_tailscale_status_command,
-    )
-}
-
 fn derp_relay_registry() -> &'static Mutex<BTreeMap<String, bool>> {
     static REGISTRY: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn run_tailscale_status_command() -> Option<Vec<u8>> {
-    let mut cmd = fw_core::child_env::command("tailscale", fw_core::child_env::Child::Tool);
-    cmd.args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::Builder::new()
-        .name("fw-tailscale-stdout".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut stdout)
-                .take(MAX_TAILSCALE_OUTPUT_BYTES as u64 + 1)
-                .read_to_end(&mut buf);
-            buf
-        })
-        .ok()?;
-    let deadline = Instant::now() + TAILSCALE_PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let bytes = reader.join().ok()?;
-                return (status.success() && bytes.len() <= MAX_TAILSCALE_OUTPUT_BYTES).then_some(bytes);
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    }
 }
 
 fn peer_cache_key(peer: &FleetPeer) -> String {
@@ -473,12 +263,29 @@ pub(super) fn effective_peer_local_llms(sharing: &FleetSharingConfig, peer: &Fle
 struct TailscaleCache {
     nodes: Vec<FleetPeer>,
     last_fetched: Option<Instant>,
+    last_failure: Option<Instant>,
     in_flight: bool,
     probed_peers: BTreeSet<String>,
 }
 
 impl TailscaleCache {
+    fn expire_after_failure(&mut self, ttl: Duration) {
+        // Allow one extra refresh interval on failure, measured from success.
+        if self.last_failure.is_some()
+            && self.last_fetched.is_some_and(|ts| ts.elapsed() >= ttl * 2)
+        {
+            self.nodes.clear();
+            self.probed_peers.clear();
+            self.last_fetched = None;
+            TailscalePeersBackend::record_peer_relay_state(&[]);
+        }
+    }
+
     fn begin_refresh(&mut self, ttl: Duration, sharing: &FleetSharingConfig) -> bool {
+        self.expire_after_failure(ttl);
+        if self.last_failure.is_some_and(|ts| ts.elapsed() < ttl.min(Duration::from_secs(5))) {
+            return false;
+        }
         let stale = self.last_fetched.is_none_or(|ts| ts.elapsed() >= ttl)
             || self.nodes.iter().any(|node| {
                 effective_peer_local_llms(sharing, node)
@@ -492,9 +299,7 @@ impl TailscaleCache {
     }
 }
 
-#[cfg(test)]
 type TailscaleProbeFn = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
-type ProbeOutcomeFn = Arc<dyn Fn() -> ProbeOutcome + Send + Sync>;
 type FleetSharingFn = Arc<dyn Fn() -> FleetSharingConfig + Send + Sync>;
 #[cfg(test)]
 type ShareLocalLlmsFn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -505,7 +310,7 @@ type TcpProbeFn = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
 pub struct TailscalePeersBackend {
     cache: Arc<Mutex<TailscaleCache>>,
     ttl: Duration,
-    probe: ProbeOutcomeFn,
+    probe: TailscaleProbeFn,
     fleet_sharing: FleetSharingFn,
     local_llm_ports: Vec<LocalLlmPortSpec>,
     tcp_probe: TcpProbeFn,
@@ -532,30 +337,34 @@ impl TailscalePeersBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 
-    /// Return `true` if the most recent LocalAPI/CLI snapshot observed `name` on DERP.
+    /// Mark the start of an exchange and return the latest observed DERP state.
     #[must_use]
     pub(crate) fn is_peer_derp_relayed(name: &str) -> bool {
         let key = name.trim().trim_end_matches('.').to_ascii_lowercase();
-        derp_relay_registry()
+        let relayed = derp_relay_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
             .copied()
-            .unwrap_or(false)
+            .unwrap_or(false);
+        // tailnet_dispatch::exchange reads this immediately before sending.
+        // Only successful capacity/report probes consume the timing sample.
+        Self::begin_peer_exchange(key);
+        relayed
     }
 
     fn with_sharing(fleet_sharing: FleetSharingFn) -> Self {
         Self {
             cache: Arc::new(Mutex::new(TailscaleCache::default())),
             ttl: TAILSCALE_CACHE_TTL,
-            probe: Arc::new(read_tailscale_status_localapi_first),
+            probe: Arc::new(|| SystemTailscaleProbe.status_json().ok()),
             fleet_sharing,
             local_llm_ports: DEFAULT_LOCAL_LLM_PORTS.to_vec(),
             tcp_probe: Arc::new(default_local_llm_tcp_probe),
         }
     }
 
-    /// Create a new `TailscalePeersBackend` using LocalAPI with `<= 1/60 s` CLI fallback.
+    /// Create a new `TailscalePeersBackend` using the local daemon only.
     #[must_use]
     pub fn new() -> Self {
         Self::with_sharing(Arc::new(FleetSharingConfig::default))
@@ -613,7 +422,7 @@ impl TailscalePeersBackend {
         Self {
             cache: Arc::new(Mutex::new(TailscaleCache::default())),
             ttl,
-            probe: Arc::new(move || probe().map_or(ProbeOutcome::Unavailable, ProbeOutcome::Data)),
+            probe,
             fleet_sharing,
             local_llm_ports,
             tcp_probe,
@@ -622,6 +431,7 @@ impl TailscalePeersBackend {
 
     fn spawn_refresh(&self) {
         let cache = Arc::clone(&self.cache);
+        let ttl = self.ttl;
         let probe = Arc::clone(&self.probe);
         let fleet_sharing = Arc::clone(&self.fleet_sharing);
         let local_llm_ports = self.local_llm_ports.clone();
@@ -630,19 +440,14 @@ impl TailscalePeersBackend {
             .name("fw-tailscale-probe".into())
             .spawn(move || {
                 let sharing = fleet_sharing();
-                let outcome = probe();
-                let mut nodes = match outcome {
-                    ProbeOutcome::Throttled => {
-                        let mut guard = cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.last_fetched = Some(Instant::now());
-                        guard.in_flight = false;
-                        return;
-                    }
-                    ProbeOutcome::Unavailable => Vec::new(),
-                    ProbeOutcome::Data(bytes) => parse_tailscale_status_json(&bytes),
+                let Some(bytes) = probe() else {
+                    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.last_failure = Some(Instant::now());
+                    guard.expire_after_failure(ttl);
+                    guard.in_flight = false;
+                    return;
                 };
+                let mut nodes = parse_tailscale_status_json(&bytes);
                 TailscalePeersBackend::record_peer_relay_state(&nodes);
                 let mut probed_peers = BTreeSet::new();
                 for node in &mut nodes {
@@ -657,6 +462,7 @@ impl TailscalePeersBackend {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.nodes = nodes;
                 guard.last_fetched = Some(Instant::now());
+                guard.last_failure = None;
                 guard.in_flight = false;
                 guard.probed_peers = probed_peers;
             })
@@ -709,7 +515,6 @@ impl FleetPeersBackend for TailscalePeersBackend {
 #[cfg(test)]
 mod localapi_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn parses_derp_and_transport_fields_and_prunes_stale_registry_entries() {
@@ -745,53 +550,58 @@ mod localapi_tests {
     }
 
     #[test]
-    fn parses_localapi_http_plain_and_chunked_and_rejects_errors() {
-        assert_eq!(parse_localapi_http_response(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}"), Some(b"{}".to_vec()));
-        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
-        assert_eq!(parse_localapi_http_response(chunked), Some(b"{}".to_vec()));
-        assert_eq!(parse_localapi_http_response(b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\n\r\n{}"), None);
+    fn idle_snapshot_survives_until_failed_probe_completes() {
+        let ttl = TAILSCALE_CACHE_TTL;
+        let backend = TailscalePeersBackend::with_probe_and_ttl(ttl, Arc::new(|| None));
+        {
+            let mut cache = backend.cache.lock().unwrap();
+            cache.nodes = parse_tailscale_status_json(
+                br#"{"Peer":{"p":{"HostName":"idle","Online":true}}}"#,
+            );
+            cache.last_fetched = Some(Instant::now() - ttl * 3);
+        }
+        assert_eq!(backend.list_peers()[0].hostname, "idle");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while backend.cache.lock().unwrap().in_flight {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let cache = backend.cache.lock().unwrap();
+        assert!(cache.last_failure.is_some());
+        assert!(cache.nodes.is_empty());
+        assert!(cache.last_fetched.is_none());
     }
 
     #[test]
-    fn throttled_cli_fallback_preserves_cached_peers_and_rate_limits_to_60s() {
-        let cli_calls = AtomicUsize::new(0);
-        let cache = StatusCache::default();
-        let t0 = Instant::now();
-        let local_calls = AtomicUsize::new(0);
-        let cli = || { cli_calls.fetch_add(1, Ordering::Relaxed); None };
-        let read = |secs| cache.read(t0 + Duration::from_secs(secs), || {
-            (local_calls.fetch_add(1, Ordering::Relaxed) == 0).then(|| b"{}".to_vec())
-        }, cli);
-        assert_eq!(read(0), ProbeOutcome::Data(b"{}".to_vec()));
-        assert_eq!(read(59), ProbeOutcome::Data(b"{}".to_vec()));
-        assert_eq!(local_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(cli_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(read(60), ProbeOutcome::Unavailable);
-        assert_eq!(read(119), ProbeOutcome::Throttled);
-        assert_eq!(local_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(cli_calls.load(Ordering::Relaxed), 1);
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
-        let backend = TailscalePeersBackend {
-            cache: Arc::new(Mutex::new(TailscaleCache::default())),
-            ttl: Duration::from_millis(1),
-            probe: Arc::new(move || if c.fetch_add(1, Ordering::Relaxed) == 0 {
-                ProbeOutcome::Data(br#"{"Peer":{"p":{"HostName":"kept","Online":true}}}"#.to_vec())
-            } else { ProbeOutcome::Throttled }),
-            fleet_sharing: Arc::new(FleetSharingConfig::default),
-            local_llm_ports: Vec::new(),
-            tcp_probe: Arc::new(|_, _| false),
-        };
+    fn failed_refresh_retains_peers_until_bounded_expiry() {
+        let ttl = TAILSCALE_CACHE_TTL;
+        let backend = TailscalePeersBackend::with_probe_and_ttl(ttl, Arc::new(|| None));
+        let fetched = Instant::now() - ttl;
+        backend.cache.lock().unwrap().last_fetched = Some(fetched);
+        backend.cache.lock().unwrap().nodes = parse_tailscale_status_json(
+            br#"{"Peer":{"p":{"HostName":"old","Online":true}}}"#,
+        );
+        assert_eq!(backend.cache.lock().unwrap().nodes.len(), 1);
         backend.trigger_refresh();
-        for _ in 0..40 { if !backend.list_peers().is_empty() { break; } std::thread::sleep(Duration::from_millis(10)); }
-        assert_eq!(backend.list_peers().len(), 1);
-        std::thread::sleep(Duration::from_millis(5));
-        backend.trigger_refresh();
-        for _ in 0..40 {
-            if calls.load(Ordering::Relaxed) >= 2 && !backend.cache.lock().unwrap().in_flight { break; }
-            std::thread::sleep(Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while backend.cache.lock().unwrap().in_flight {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(calls.load(Ordering::Relaxed) >= 2 && backend.list_peers()[0].hostname == "kept");
+        assert_eq!(backend.list_peers()[0].hostname, "old");
+        assert_eq!(backend.cache.lock().unwrap().last_fetched, Some(fetched));
+        backend.cache.lock().unwrap().last_fetched = Some(Instant::now() - ttl * 2);
+        assert!(backend.list_peers().is_empty());
+    }
+
+    #[test]
+    fn invalid_status_does_not_invent_offline_nodes() {
+        for bad in [
+            r#"{"Peer":{"p":{"HostName":"unknown"}}}"#,
+            r#"{"Peer":{"p":{"Online":"false"}}}"#,
+            r#"{"BackendState":"Stopped","Peer":{"p":{"Online":true}}}"#,
+        ] {
+            assert!(parse_tailscale_status_json(bad.as_bytes()).is_empty());
+        }
     }
 }

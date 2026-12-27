@@ -30,16 +30,21 @@ pub(crate) struct RefillPlan {
     head: Option<String>,
 }
 
-fn probe(repo: &Path, args: &[&str]) -> Option<String> {
+fn origin(repo: &Path) -> Option<String> {
+    let reader = fw_core::git_read::Repository::open(repo)?;
+    if !reader.has_includes() {
+        return reader.fetch_origin().filter(|url| url.len() < 4096);
+    }
+    // Git's conditional include rules affect both URL selection and rewriting.
     let mut cmd = git::git_command(repo);
-    cmd.args(args);
+    cmd.args(["remote", "get-url", "origin"]);
     let out = git::run_git_bounded_with_timeout(cmd, 4096, 1024, Duration::from_secs(2)).ok()?;
     (out.status.success() && !out.stdout_truncated).then_some(())?;
     Some(std::str::from_utf8(&out.stdout).ok()?.trim().to_owned())
 }
 
 fn slug(repo: &Path) -> Option<String> {
-    let url = probe(repo, &["remote", "get-url", "origin"])?.to_ascii_lowercase();
+    let url = origin(repo)?.to_ascii_lowercase();
     let name = [
         "https://github.com/",
         "git@github.com:",
@@ -133,11 +138,11 @@ impl RefillRepos {
             && self.owns(key, path)
             && branch.is_none_or(|name| {
                 super::validate_branch_name(name).is_ok()
-                    && probe(path, &["symbolic-ref", "--quiet", "HEAD"])
-                        == Some(format!("refs/heads/{name}"))
+                    && fw_core::git_read::Repository::open(path)
+                        .and_then(|repo| repo.branch()).as_deref() == Some(name)
             })
             && head.is_none_or(|sha| {
-                probe(path, &["rev-parse", "--verify", "HEAD^{commit}"])
+                fw_core::git_read::Repository::open(path).and_then(|repo| repo.commit("HEAD"))
                     .is_some_and(|tip| tip.eq_ignore_ascii_case(sha))
             })
     }
@@ -185,17 +190,9 @@ impl RefillPlan {
         if slug(&repo) != self.expected_slug {
             return Err(WorktreeError::Conflict("repository changed".into()));
         }
-        let resolve = |r: &str| {
-            probe(
-                &repo,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    &format!("{r}^{{commit}}"),
-                ],
-            )
-        };
+        let reader = fw_core::git_read::Repository::open(&repo)
+            .ok_or_else(|| WorktreeError::Conflict("repository changed".into()))?;
+        let resolve = |r: &str| reader.commit(r);
         if self.requested {
             let local = resolve(&format!("refs/heads/{}", self.branch));
             let tip = local

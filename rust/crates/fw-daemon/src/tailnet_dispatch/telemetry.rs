@@ -61,9 +61,9 @@ mod tests {
     fn direct_and_derp_status_preserve_observed_latency_and_unknowns() {
         let peers = crate::live_routes::parse_tailscale_status_json(
             br#"{"Peer":{
-            "a":{"HostName":"a","Active":true,"CurAddr":"10.0.0.1:1234","Relay":"tok","RTTMs":1.25},
-            "b":{"HostName":"b","Active":true,"Relay":"tok","RTTMs":0,"LatencySeconds":0.125},
-            "c":{"HostName":"c","Relay":"tok","RTTMs":-1}
+            "a":{"HostName":"a","Online":true,"Active":true,"CurAddr":"10.0.0.1:1234","Relay":"tok","RTTMs":1.25},
+            "b":{"HostName":"b","Online":true,"Active":true,"Relay":"tok","RTTMs":0,"LatencySeconds":0.125},
+            "c":{"HostName":"c","Online":true,"Relay":"tok","RTTMs":-1}
         }}"#,
         );
         assert_eq!(peers.len(), 3);

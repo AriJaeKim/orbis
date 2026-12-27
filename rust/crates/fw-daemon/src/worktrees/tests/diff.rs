@@ -148,14 +148,10 @@ fn run_worktree_diff_uses_single_git_diff_invocation() {
     )
     .unwrap();
 
-    // 1: rev-parse --is-inside-work-tree
-    // 2: config --name-only -z --get-regexp (filter drivers)
-    // 3: status --porcelain=v1
-    // 4: diff --patch-with-stat (single diff invocation for both stat and patch)
     assert_eq!(
         invocations.load(Ordering::SeqCst),
-        4,
-        "expected exactly 4 git invocations (1 rev-parse + 1 config + 1 status + 1 combined diff)"
+        3,
+        "expected config, status and one combined diff"
     );
     assert!(diff.diff_stat.contains("README.md"));
     assert!(diff.diff.contains("+single invocation"));

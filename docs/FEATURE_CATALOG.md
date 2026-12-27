@@ -142,6 +142,12 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 
 **Release patch verification** · Live & Wired. [Release builds](../tools/release.py) verify the previous manifest before reusing its history. [build_patch](../tools/release_archives.py) refuses a base archive if its signed identity is missing or the archive does not match.
 
+**Local Git reads** · Live & Wired. Workspace context and worktree listings read local Git data through gix. A broken linked checkout does not hide healthy checkouts.
+
+**Fleet peer routing** · Live & Wired. Peer discovery reads Tailscale LocalAPI. The balancer compares two eligible peers using peak EWMA latency, outstanding work and relay cost.
+
+**Native mobile host switching** · Live & Wired. Switch between saved daemon profiles, read cached threads offline and review held prompts before replay. Each host has a separate local history.
+
 With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. `ci_rerun` allows one rerun per run and head commit, then drafts a repair. The [PR Watch panel](../web/assets/pr_watch_panel.js) shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. The primary daemon saves `pr_watch.enabled` and applies it immediately.
 
 **Merge train v2** · Live & Wired. `fleet-watch ops merge-train-plan` orders candidate PRs that combine without a conflict. `merge-train-build` combines the plan into one unreferenced commit, checks it for leftover conflict markers and drops the PRs that fail. Bounded parallel checks and bisection isolate failures, including combinations of changes. Run CI separately. PRs that collide only in generated files stay in, and the answer lists the generators to run. Nothing is merged or pushed. Requires PR watching and worktrees.

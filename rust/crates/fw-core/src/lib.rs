@@ -19,6 +19,7 @@ pub mod elastic_pools;
 pub mod family_adapter;
 pub mod feedback_scrub;
 pub mod file_policy;
+pub mod git_read;
 pub mod gpu_memory;
 pub mod harness_adapter;
 pub mod headless_doctor;

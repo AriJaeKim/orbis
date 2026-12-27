@@ -24,6 +24,58 @@
   "domain": "platform-workspace-delivery",
   "entries": [
     {
+      "id": "local-git-reads",
+      "status": "Live & Wired",
+      "summary": "**Local Git reads** · {status}. Workspace context and worktree listings read local Git data through gix. A broken linked checkout does not hide healthy checkouts.",
+      "title": "Local Git reads",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/worktrees/git.rs",
+          "repo.worktrees(cap, deadline)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/workspace_routes.rs",
+          "Repository::open(checkout)"
+        ]
+      ]
+    },
+    {
+      "id": "fleet-peer-routing",
+      "status": "Live & Wired",
+      "summary": "**Fleet peer routing** · {status}. Peer discovery reads Tailscale LocalAPI. The balancer compares two eligible peers using peak EWMA latency, outstanding work and relay cost.",
+      "title": "Fleet peer routing",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/live_routes/fleet_peers.rs",
+          "SystemTailscaleProbe.status_json()"
+        ],
+        [
+          "rust/crates/fw-daemon/src/workload_balancer.rs",
+          "peer_health::ranked_nodes_with_derp("
+        ]
+      ]
+    },
+    {
+      "id": "mobile-host-switching",
+      "status": "Live & Wired",
+      "summary": "**Native mobile host switching** · {status}. Switch between saved daemon profiles, read cached threads offline and review held prompts before replay. Each host has a separate local history.",
+      "title": "Native mobile host switching",
+      "wiring_checks": [
+        [
+          "mobile/src/App.tsx",
+          "<HostBar"
+        ],
+        [
+          "mobile/src/App.tsx",
+          "<HeldPrompts"
+        ],
+        [
+          "mobile/src/App.tsx",
+          "openMobileStorage("
+        ]
+      ]
+    },
+    {
       "id": "pr-watch-and-ci-logs",
       "requires": {
         "tools": [

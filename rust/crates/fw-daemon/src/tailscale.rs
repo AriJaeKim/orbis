@@ -1,10 +1,7 @@
 //! Read-only `/v1/tailscale/status` route.
 //!
-//! Invokes `tailscale status --json` and `tailscale serve status --json` via
-//! [`TailscaleProbe`] with bounded stdout and bounded wall-clock timeout,
-//! redacts any secret-like values, derives MagicDNS pairing URLs and setup
-//! guidance, and fails closed when Tailscale is absent, logged out, times out,
-//! exits non-zero, or emits malformed JSON.
+//! Reads daemon status and Serve configuration via bounded local IPC, redacts
+//! sensitive values and derives MagicDNS pairing guidance.
 #![forbid(unsafe_code)]
 
 use crate::ports::sharing::FleetSharingConfig;
@@ -16,11 +13,7 @@ use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
-use std::io::Read;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const KIB_BYTES: usize = 1024;
 const MIB_BYTES: usize = 1024 * KIB_BYTES;
@@ -38,16 +31,17 @@ pub const HTTPS_STANDARD_PORT: u16 = 443;
 /// Maximum byte length accepted for an optional pairing `path` query parameter.
 pub const MAX_PAIRING_PATH_LEN: usize = 128;
 
-/// Subprocess timeout in seconds for `tailscale` CLI probes.
-pub const TAILSCALE_PROBE_TIMEOUT_SECS: u64 = 10;
-/// Maximum stdout bytes read from a single `tailscale` CLI invocation (2 MiB).
+/// Wall-clock budget for one LocalAPI request.
+pub const TAILSCALE_PROBE_TIMEOUT_SECS: u64 = 2;
+const LOCALAPI_TIMEOUT: Duration = Duration::from_secs(TAILSCALE_PROBE_TIMEOUT_SECS);
+const MAX_LOCALAPI_HEAD_BYTES: usize = 16 * KIB_BYTES;
+const MAX_LOCALAPI_BYTES: usize = MAX_LOCALAPI_HEAD_BYTES + MAX_TAILSCALE_OUTPUT_BYTES;
+/// Maximum decoded response body (2 MiB).
 pub const MAX_TAILSCALE_OUTPUT_BYTES: usize = 2 * MIB_BYTES;
 
 const MAX_TAILSCALE_JSON_DEPTH: usize = 32;
-const PROBE_POLL_INTERVAL_MS: u64 = 25;
 const MAX_TAILSCALE_PEERS: usize = 4096;
 const MAX_SERVE_PORTS: usize = 64;
-const ONE_BYTE: u64 = 1;
 const MAX_DNS_NAME_LEN: usize = 253;
 const MIN_DNS_LABEL_LEN: usize = 1;
 const MAX_DNS_LABEL_LEN: usize = 63;
@@ -79,37 +73,211 @@ const BACKEND_STATE_IN_USE_OTHER_USER: &str = "InUseOtherUser";
 const BACKEND_STATE_STOPPED: &str = "Stopped";
 const BACKEND_STATE_STARTING: &str = "Starting";
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Failure modes for [`TailscaleProbe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailscaleProbeError {
-    /// Binary missing, non-zero exit, timeout, or oversized stdout.
+    /// IPC, HTTP, deadline or size failure.
     Unavailable,
 }
 
-/// Pluggable probe for `tailscale status --json` and `tailscale serve status --json`.
+/// Read-only Tailscale status and Serve configuration.
 pub trait TailscaleProbe: Send + Sync {
-    /// Run `tailscale status --json` and return raw stdout bytes.
     fn status_json(&self) -> Result<Vec<u8>, TailscaleProbeError>;
-    /// Run `tailscale serve status --json` and return raw stdout bytes.
     fn serve_status_json(&self) -> Result<Vec<u8>, TailscaleProbeError>;
 }
 
-/// Production [`TailscaleProbe`] invoking the local `tailscale` CLI with bounded
-/// timeout ([`TAILSCALE_PROBE_TIMEOUT_SECS`]) and bounded stdout ([`MAX_TAILSCALE_OUTPUT_BYTES`]).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemTailscaleProbe;
+const STATUS_REQUEST: &[u8] =
+    b"GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
+const SERVE_REQUEST: &[u8] =
+    b"GET /localapi/v0/serve-config HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
 
-impl TailscaleProbe for SystemTailscaleProbe {
+trait LocalApiTransport: Send + Sync {
+    fn exchange(&self, request: &'static [u8]) -> Option<Vec<u8>>;
+
+    fn get(&self, request: &'static [u8]) -> Result<Vec<u8>, TailscaleProbeError> {
+        self.exchange(request)
+            .filter(|body| body.len() <= MAX_TAILSCALE_OUTPUT_BYTES)
+            .ok_or(TailscaleProbeError::Unavailable)
+    }
+}
+
+impl<T: LocalApiTransport> TailscaleProbe for T {
     fn status_json(&self) -> Result<Vec<u8>, TailscaleProbeError> {
-        run_tailscale_command(&["status", "--json"], "fw-tailscale-status-stdout")
+        self.get(STATUS_REQUEST)
     }
 
     fn serve_status_json(&self) -> Result<Vec<u8>, TailscaleProbeError> {
-        run_tailscale_command(&["serve", "status", "--json"], "fw-tailscale-serve-stdout")
+        self.get(SERVE_REQUEST)
     }
+}
+
+// A busy LocalAPI pipe (Win32 ERROR_PIPE_BUSY) has no available instance.
+// Spend only the remaining request budget on each read-only attempt.
+#[cfg(windows)]
+fn retry_busy_pipe(
+    deadline: std::time::Instant,
+    mut exchange: impl FnMut(Duration) -> std::io::Result<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    use std::time::Instant;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match exchange(remaining) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let delay = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(delay.min(Duration::from_millis(20)));
+            }
+            result => return result.ok(),
+        }
+    }
+    None
+}
+
+/// Production LocalAPI client with a Unix-only fallback for missing sockets.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemTailscaleProbe;
+
+impl LocalApiTransport for SystemTailscaleProbe {
+    #[cfg(windows)]
+    fn exchange(&self, request: &'static [u8]) -> Option<Vec<u8>> {
+        retry_busy_pipe(std::time::Instant::now() + LOCALAPI_TIMEOUT, |remaining| {
+            fw_core::tailnet_dispatch::exchange_tailscale_localapi_pipe(
+                r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled",
+                request,
+                MAX_LOCALAPI_BYTES,
+                remaining,
+            )
+        })
+        .and_then(|raw| parse_localapi_http_response(&raw))
+    }
+
+    #[cfg(unix)]
+    fn exchange(&self, request: &'static [u8]) -> Option<Vec<u8>> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        // UnixStream has no connect_timeout. Bound the caller even if the daemon's
+        // accept queue stalls, and cap the number of outstanding connects.
+        static PENDING: AtomicUsize = AtomicUsize::new(0);
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                PENDING.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
+        PENDING
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 4).then_some(n + 1)
+            })
+            .ok()?;
+        let permit = Permit;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + LOCALAPI_TIMEOUT;
+        std::thread::Builder::new()
+            .name("fw-localapi".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = tx.send(exchange_unix(request, deadline));
+            })
+            .ok()?;
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .ok()?
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn exchange(&self, _: &'static [u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn exchange_unix(request: &[u8], deadline: std::time::Instant) -> Option<Vec<u8>> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        time::Instant,
+    };
+    let remaining = || deadline.checked_duration_since(Instant::now());
+    let mut absent = true;
+    let stream = [
+        "/var/run/tailscale/tailscaled.sock",
+        "/run/tailscale/tailscaled.sock",
+        "/var/run/tailscaled.socket",
+    ]
+    .iter()
+    .find_map(|path| match UnixStream::connect(path) {
+        Ok(stream) => Some(stream),
+        Err(err) => {
+            absent &= err.kind() == std::io::ErrorKind::NotFound;
+            None
+        }
+    });
+    let Some(mut stream) = stream else {
+        return unix_cli_status(absent, request, deadline);
+    };
+    stream.set_write_timeout(Some(remaining()?)).ok()?;
+    stream.write_all(request).ok()?;
+    let mut raw = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        stream.set_read_timeout(Some(remaining()?)).ok()?;
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            return parse_localapi_http_response(&raw);
+        }
+        if raw.len() + n > MAX_LOCALAPI_BYTES {
+            return None;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+}
+
+// GUI installs on macOS may expose status only through the bundled CLI.
+// Never bypass socket permission, protocol or authentication failures.
+#[cfg(any(unix, test))]
+fn unix_cli_status(absent: bool, request: &[u8], deadline: std::time::Instant) -> Option<Vec<u8>> {
+    use std::{io::Read, path::Path, process::Stdio, time::Instant};
+    if !absent || Instant::now() >= deadline {
+        return None;
+    }
+    let args: &[&str] = match request {
+        STATUS_REQUEST => &["status", "--json"],
+        SERVE_REQUEST => &["serve", "status", "--json"],
+        _ => return None,
+    };
+    const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+    let path = [
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        MAC_APP,
+    ].into_iter().find(|path| Path::new(path).is_file())?;
+    deadline.checked_duration_since(Instant::now())?;
+    let mut command = fw_core::child_env::command(path, fw_core::child_env::Child::Tool);
+    if path == MAC_APP {
+        command.env("TAILSCALE_BE_CLI", "1");
+    }
+    let mut child = command
+        .args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.take(MAX_TAILSCALE_OUTPUT_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= MAX_TAILSCALE_OUTPUT_BYTES).then_some(bytes)
+    });
+    while reader.is_ok() && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return reader.ok()?.join().ok()?,
+            Ok(Some(_)) => return None,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 /// Options controlling pairing URL derivation and Serve port checks.
@@ -188,65 +356,77 @@ impl TailscaleStatus {
     }
 }
 
-fn run_tailscale_command(args: &[&str], thread_name: &str) -> Result<Vec<u8>, TailscaleProbeError> {
-    let mut cmd = fw_core::child_env::command("tailscale", fw_core::child_env::Child::Tool);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().map_err(|_| TailscaleProbeError::Unavailable)?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or(TailscaleProbeError::Unavailable)?;
-    let reader = std::thread::Builder::new()
-        .name(thread_name.into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut stdout)
-                .take(MAX_TAILSCALE_OUTPUT_BYTES as u64 + ONE_BYTE)
-                .read_to_end(&mut buf);
-            buf
-        })
-        .map_err(|_| TailscaleProbeError::Unavailable)?;
-
-    let deadline = Instant::now() + Duration::from_secs(TAILSCALE_PROBE_TIMEOUT_SECS);
-    let poll_interval = Duration::from_millis(PROBE_POLL_INTERVAL_MS);
+fn decode_chunked_body(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let bytes = reader
-                    .join()
-                    .map_err(|_| TailscaleProbeError::Unavailable)?;
-                if !status.success() || bytes.len() > MAX_TAILSCALE_OUTPUT_BYTES {
-                    return Err(TailscaleProbeError::Unavailable);
-                }
-                return Ok(bytes);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return Err(TailscaleProbeError::Unavailable);
-                }
-                std::thread::sleep(poll_interval);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(TailscaleProbeError::Unavailable);
-            }
+        let end = raw.windows(2).position(|w| w == b"\r\n")?;
+        let hex = std::str::from_utf8(&raw[..end])
+            .ok()?
+            .split(';')
+            .next()?
+            .trim();
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
+        let len = usize::from_str_radix(hex, 16).ok()?;
+        raw = &raw[end + 2..];
+        if len == 0 {
+            return (raw == b"\r\n").then_some(out);
+        }
+        if out.len().saturating_add(len) > MAX_TAILSCALE_OUTPUT_BYTES
+            || raw.len() < len + 2
+            || &raw[len..len + 2] != b"\r\n"
+        {
+            return None;
+        }
+        out.extend_from_slice(&raw[..len]);
+        raw = &raw[len + 2..];
     }
 }
 
-fn parse_json_object(bytes: &[u8]) -> Option<Map<String, Value>> {
+fn parse_localapi_http_response(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() > MAX_LOCALAPI_BYTES {
+        return None;
+    }
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut headers);
+    let httparse::Status::Complete(offset) = resp.parse(raw).ok()? else {
+        return None;
+    };
+    if resp.code != Some(200) || offset > MAX_LOCALAPI_HEAD_BYTES {
+        return None;
+    }
+    let body = &raw[offset..];
+    let mut chunked = false;
+    let mut content_len = None;
+    for h in resp.headers.iter() {
+        let val = std::str::from_utf8(h.value).ok()?;
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !val.trim().eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            chunked = true;
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            if content_len.is_some() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            content_len = Some(val.parse::<usize>().ok()?);
+        }
+    }
+    if chunked {
+        if content_len.is_some() {
+            return None;
+        }
+        return decode_chunked_body(body);
+    }
+    let len_bad = content_len.is_some_and(|n| n > MAX_TAILSCALE_OUTPUT_BYTES || body.len() != n);
+    if len_bad || body.len() > MAX_TAILSCALE_OUTPUT_BYTES {
+        return None;
+    }
+    Some(body.to_vec())
+}
+
+pub(crate) fn parse_json_object(bytes: &[u8]) -> Option<Map<String, Value>> {
     if bytes.is_empty() || bytes.len() > MAX_TAILSCALE_OUTPUT_BYTES {
         return None;
     }
@@ -257,7 +437,21 @@ fn parse_json_object(bytes: &[u8]) -> Option<Map<String, Value>> {
             max_depth: MAX_TAILSCALE_JSON_DEPTH,
         },
     ) {
-        Ok(Value::Object(obj)) => Some(obj),
+        Ok(Value::Object(obj)) => {
+            // A partial/malformed peer map must not become a count of zero
+            // or an offline peer. Serve configuration has no Peer field.
+            if let Some(peers) = obj.get("Peer").filter(|v| !v.is_null()) {
+                let peers = peers.as_object()?;
+                if peers.len() > MAX_TAILSCALE_PEERS
+                    || peers
+                        .values()
+                        .any(|peer| !peer.get("Online").is_some_and(Value::is_boolean))
+                {
+                    return None;
+                }
+            }
+            Some(obj)
+        }
         _ => None,
     }
 }
@@ -348,7 +542,7 @@ fn build_next_steps(
 ) -> Vec<String> {
     match state {
         STATE_UNAVAILABLE => vec![
-            "Install Tailscale and ensure the `tailscale` CLI is available on PATH.".to_owned(),
+            "Ensure Tailscale is running and its LocalAPI is accessible.".to_owned(),
             "Sign in to your private tailnet with `tailscale up`.".to_owned(),
             format!(
                 "Expose Orbis privately over HTTPS: `tailscale serve --bg --https={target_port} http://127.0.0.1:{target_port}`."

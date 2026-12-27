@@ -474,3 +474,138 @@ fn collect_status_with_sharing_preserves_flag_when_available_or_unavailable() {
     assert!(available_false.available);
     assert!(!available_false.share_tailscale_local_llms);
 }
+
+#[test]
+fn tailscale_cli_fallback_requires_absent_sockets_known_request_and_time_left() {
+    let now = std::time::Instant::now();
+    let deadline = now + LOCALAPI_TIMEOUT;
+    assert!(unix_cli_status(false, STATUS_REQUEST, deadline).is_none());
+    assert!(unix_cli_status(true, b"unexpected", deadline).is_none());
+    assert!(unix_cli_status(true, SERVE_REQUEST, now).is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn tailscale_busy_pipe_retries_within_original_budget() {
+    use std::time::Instant;
+    let deadline = Instant::now() + LOCALAPI_TIMEOUT;
+    let mut budgets = Vec::new();
+    let result = retry_busy_pipe(deadline, |remaining| {
+        budgets.push(remaining);
+        if budgets.len() == 1 {
+            Err(std::io::Error::from_raw_os_error(231))
+        } else {
+            Ok(vec![42])
+        }
+    });
+    assert_eq!(result, Some(vec![42]));
+    assert_eq!(budgets.len(), 2);
+    assert!(budgets[1] < budgets[0] && Instant::now() < deadline);
+    assert!(retry_busy_pipe(Instant::now() - Duration::from_secs(1), |_| panic!()).is_none());
+}
+
+struct InProcess<F>(F);
+
+impl<F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync> LocalApiTransport for InProcess<F> {
+    fn exchange(&self, request: &'static [u8]) -> Option<Vec<u8>> {
+        parse_localapi_http_response(&(self.0)(request)?)
+    }
+}
+
+fn response(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn thousand_localapi_probes_use_only_in_process_ipc() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let status = AtomicUsize::new(0);
+    let serve = AtomicUsize::new(0);
+    let transport = InProcess(|request: &[u8]| {
+        match request {
+            b"GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n" => {
+                let i = status.fetch_add(1, Ordering::Relaxed);
+                match i % 4 {
+                    0 => Some(response(r#"{"BackendState":"Running","Peer":{"p":{"Online":true}}}"#)),
+                    1 => None,
+                    2 => Some(b"HTTP/1.1 403 Forbidden\r\n\r\n{}".to_vec()),
+                    _ => Some(response("{bad")),
+                }
+            }
+            b"GET /localapi/v0/serve-config HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n" => {
+                serve.fetch_add(1, Ordering::Relaxed);
+                Some(response(r#"{"TCP":{"8444":{"HTTPS":true}}}"#))
+            }
+            _ => panic!("unexpected transport request"),
+        }
+    });
+    for i in 0..1000 {
+        let summary = collect_status(&transport);
+        if i % 4 == 0 {
+            assert!(summary.connected && summary.serve_active);
+            assert_eq!(
+                (summary.online_peers, summary.total_peers),
+                (Some(1), Some(1))
+            );
+        } else {
+            assert!(!summary.available && !summary.connected);
+            assert_eq!(
+                summary.state,
+                if i % 4 == 3 {
+                    STATE_UNKNOWN
+                } else {
+                    STATE_UNAVAILABLE
+                }
+            );
+            assert_eq!((summary.online_peers, summary.total_peers), (None, None));
+        }
+    }
+    assert_eq!(status.into_inner(), 1000);
+    assert_eq!(serve.into_inner(), 250);
+}
+
+#[test]
+fn localapi_rejects_ambiguous_truncated_and_oversized_responses() {
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    assert_eq!(parse_localapi_http_response(chunked).unwrap(), b"{}");
+    for raw in [
+        &chunked[..chunked.len() - 2],
+        b"HTTP/1.1 500 Error\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n",
+    ] {
+        assert!(parse_localapi_http_response(raw).is_none());
+    }
+    let big = response(&" ".repeat(MAX_TAILSCALE_OUTPUT_BYTES + 1));
+    assert!(parse_localapi_http_response(&big).is_none());
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nX: {}\r\n\r\n{{}}",
+        "a".repeat(MAX_LOCALAPI_HEAD_BYTES)
+    );
+    assert!(parse_localapi_http_response(head.as_bytes()).is_none());
+}
+
+#[test]
+fn malformed_peer_map_cannot_be_reported_as_zero_peers() {
+    for bad in [
+        "[]",
+        r#"{"p":null}"#,
+        r#"{"p":{"Online":1}}"#,
+        r#"{"p":{}}"#,
+    ] {
+        let transport = InProcess(|_: &[u8]| {
+            Some(response(&format!(
+                r#"{{"BackendState":"Running","Peer":{bad}}}"#
+            )))
+        });
+        let summary = collect_status(&transport);
+        assert_eq!(summary.state, STATE_UNKNOWN);
+        assert_eq!((summary.online_peers, summary.total_peers), (None, None));
+    }
+}

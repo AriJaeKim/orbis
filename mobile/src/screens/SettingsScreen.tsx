@@ -1,66 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Switch, View } from 'react-native';
+import { Alert, View } from 'react-native';
 import type { Connection } from '../api/connection';
 import type { DaemonClient } from '../api/daemonClient';
 import type { Grants } from '../api/contracts';
+import type { HostController, HostState } from '../components/hostController';
+import { HostManager } from '../components/HostManager';
 import { Button, Card, Copy, Field, Page, errorText, styles, type ThemeName } from '../ui';
 
-const emptyConnection: Connection = { serverUrl: '', token: '', allowPrivateHttp: false };
-
-export function SettingsScreen({ connection, client, makeClient, save, clear, theme, setTheme }: {
-  connection: Connection | null; client: DaemonClient | null;
-  makeClient: (connection: Connection) => DaemonClient;
-  save: (connection: Connection) => Promise<void>; clear: () => Promise<void>;
+export function SettingsScreen({ hosts, controller, test, loadSaved, theme, setTheme }: {
+  hosts: HostState; controller: HostController;
+  test: (connection: Connection) => Promise<void>; loadSaved: () => Promise<Connection | null>;
   theme: ThemeName; setTheme: (theme: ThemeName) => void;
 }) {
-  const [draft, setDraft] = useState(connection ?? emptyConnection);
-  const [notice, setNotice] = useState<{ text: string; failed: boolean }>();
-  const [busy, setBusy] = useState(false);
-  const lock = useRef(false);
-
-  async function act(task: () => Promise<void>, success: string) {
-    if (lock.current) return;
-    lock.current = true;
-    setBusy(true);
-    setNotice(undefined);
-    try {
-      await task();
-      setNotice({ text: success, failed: false });
-    } catch (failure) {
-      setNotice({ text: errorText(failure), failed: true });
-    } finally {
-      lock.current = false;
-      setBusy(false);
-    }
-  }
-
+  const { active } = hosts;
   return <Page title="Settings">
-    <Card title="Daemon connection">
-      <Field label="Server URL" value={draft.serverUrl} editable={!busy} keyboardType="url"
-        placeholder="https://orbis.example.org"
-        onChangeText={serverUrl => setDraft(previous => ({ ...previous, serverUrl }))} />
-      <Field label="Bearer token" value={draft.token} editable={!busy} secureTextEntry
-        onChangeText={token => setDraft(previous => ({ ...previous, token }))} />
-      <View style={styles.row}>
-        <Switch accessibilityLabel="Allow private HTTP" value={draft.allowPrivateHttp} disabled={busy}
-          onValueChange={allowPrivateHttp => setDraft(previous => ({ ...previous, allowPrivateHttp }))} />
-        <Copy>Allow private HTTP</Copy>
-      </View>
-      <Copy tone={draft.allowPrivateHttp ? 'error' : 'muted'}>
-        HTTP sends your bearer token without TLS. Use it only on a network you trust.
-      </Copy>
-      <View style={styles.row}>
-        <Button label="Test connection" disabled={busy} onPress={() => void act(
-          async () => { await makeClient(draft).fetchStatus(); }, 'Connected to the daemon.',
-        )} />
-        <Button label="Save connection" selected disabled={busy}
-          onPress={() => void act(() => save(draft), 'Connection saved.')} />
-        {connection && <Button label="Forget connection" disabled={busy} onPress={() => void act(
-          async () => { await clear(); setDraft(emptyConnection); }, 'Connection removed.',
-        )} />}
-      </View>
-      {notice && <Copy tone={notice.failed ? 'error' : undefined}>{notice.text}</Copy>}
-    </Card>
+    <HostManager state={hosts} {...{ controller, test, loadSaved }} />
     <Card title="Appearance">
       <View style={styles.row}>
         <Button label="Obsidian" selected={theme === 'dark'} onPress={() => setTheme('dark')} />
@@ -69,7 +23,8 @@ export function SettingsScreen({ connection, client, makeClient, save, clear, th
         <Button label="XREAL HUD" selected={theme === 'xreal-hud'} onPress={() => setTheme('xreal-hud')} />
       </View>
     </Card>
-    {client && <GrantsEditor client={client} />}
+    {/* Keyed by session, so text loaded from one host can never be saved to another. */}
+    {active && <GrantsEditor key={active.key} client={active.client} />}
   </Page>;
 }
 

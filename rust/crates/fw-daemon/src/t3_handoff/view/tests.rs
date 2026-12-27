@@ -6,7 +6,7 @@ use crate::{
 use std::sync::{Arc, mpsc};
 
 const LIMIT: Duration = Duration::from_secs(10);
-const SELF: &str = r#"{"Self":{"HostName":"source","DNSName":"source.tailnet.example.","TailscaleIPs":["100.64.0.2"]}}"#;
+const SELF: &str = r#"{"Self":{"HostName":"source","Online":true,"DNSName":"source.tailnet.example.","TailscaleIPs":["100.64.0.2"]}}"#;
 
 /// Blocks inside the refresh until the test drops its sender.
 struct Gate(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);

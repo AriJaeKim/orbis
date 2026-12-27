@@ -2,8 +2,8 @@ import { V1_CLIENT, V1_ROUTES } from '../generated/v1-client';
 import { type Connection, validateConnection } from './connection';
 import { threadImageRoute } from './threadImages';
 import {
-  daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants,
-  parsePrompt, parseResources, parseScheduleRun, parseSchedules, parseStatus, parseSteer, parseThreadPage,
+  daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants, parsePeers,
+  isPromptReplay, parsePrompt, parseResources, parseScheduleRun, parseSchedules, parseStatus, parseSteer, parseThreadPage,
   parseThreadListPage, parseThreads, type ThreadSummary,
 } from './contracts';
 
@@ -32,6 +32,7 @@ function promptFailureMessage(code: string | null, fallback = 'The daemon could 
     return 'A prompt is already running in this thread.';
   }
   if (code === 'prompt_interrupted') return 'Prompt was interrupted.';
+  if (code === 'prompt_outcome_unknown') return 'Delivery is uncertain. Check the thread before sending again.';
   return fallback;
 }
 
@@ -41,6 +42,7 @@ interface DaemonResponse {
   json(): Promise<unknown>;
   headers?: { get(name: string): string | null };
   arrayBuffer?(): Promise<ArrayBuffer>;
+  body?: { getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> } } | null;
 }
 
 export type DaemonFetch = (url: string, init: {
@@ -77,16 +79,23 @@ export class DaemonError extends Error {
   constructor(message: string, readonly status?: number, readonly code: string | null = null) { super(message); }
 }
 
+// A parsed negative prompt result is definitive even on an HTTP 2xx replay.
+export class PromptRejected extends DaemonError {}
+
 export function createDaemonClient(connection: Connection, transport: DaemonFetch,
-  requestTimeoutMs = DAEMON_REQUEST_TIMEOUT_MS) {
+  requestTimeoutMs = DAEMON_REQUEST_TIMEOUT_MS, lifetime?: AbortSignal) {
   const { serverUrl, token } = validateConnection(connection);
 
-  type RequestOptions = { method?: 'POST' | 'PUT'; body?: object; timeoutMs?: number; signal?: AbortSignal };
+  type RequestOptions = {
+    method?: 'POST' | 'PUT'; body?: object; timeoutMs?: number; signal?: AbortSignal;
+    isReplay?: (data: unknown) => boolean;
+  };
   async function read<T>(path: string, accept: string, decode: (response: DaemonResponse, signal: AbortSignal) => Promise<T>,
     options: RequestOptions): Promise<T> {
     const controller = new AbortController();
     const abort = () => controller.abort();
-    if (options.signal?.aborted) throw new DaemonError('Request cancelled.');
+    if (lifetime?.aborted || options.signal?.aborted) throw new DaemonError('Request cancelled.');
+    lifetime?.addEventListener('abort', abort);
     options.signal?.addEventListener('abort', abort);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -104,16 +113,22 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
         signal: controller.signal, redirect: 'error', credentials: 'omit',
       });
       if (!response.ok) {
-        let code: string | null = null;
-        try { code = daemonErrorCode(await response.json()); }
+        let data: unknown;
+        try { data = await response.json(); }
         catch { /* A proxy may return an empty or non-JSON error body. */ }
+        const code = daemonErrorCode(data);
         const fallback = httpErrorMessage(response.status);
+        if (options.isReplay?.(data)) {
+          throw new PromptRejected(promptFailureMessage(code, fallback), response.status, code);
+        }
         const message = response.status === 409 || response.status === 503
           ? promptFailureMessage(code, fallback) : fallback;
         throw new DaemonError(message, response.status, code);
       }
       if (controller.signal.aborted) throw new DaemonError('Request cancelled.');
-      return decode(response, controller.signal);
+      const result = await decode(response, controller.signal);
+      if (controller.signal.aborted) throw new DaemonError('Request cancelled.');
+      return result;
     };
     try {
       return await Promise.race([perform(), timeout]);
@@ -122,6 +137,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       throw new DaemonError('Could not reach the daemon. Check the server address and network.');
     } finally {
       clearTimeout(timer);
+      lifetime?.removeEventListener('abort', abort);
       options.signal?.removeEventListener('abort', abort);
     }
   }
@@ -136,10 +152,13 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
     }, options);
   }
 
-  async function fetchThreads(signal?: AbortSignal, onPage?: (rows: ThreadSummary[]) => void) {
+  async function fetchThreads(signal?: AbortSignal, onPage?: (rows: ThreadSummary[]) => void,
+    requireComplete = false) {
     const rows = new Map<string, ThreadSummary>();
     const seen = new Set<string>();
-    const readPage = (_method: 'GET', path: string) => request(path, parseThreadListPage, { signal });
+    let total: unknown;
+    const readPage = (_method: 'GET', path: string) =>
+      request(path, data => parseThreadListPage(data, requireComplete), { signal });
     let cursor: string | undefined;
     let restarted = false;
     for (let index = 0; index < MAX_THREAD_LIST_PAGES; index++) {
@@ -151,23 +170,30 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       } catch (error) {
         if (!(error instanceof DaemonError) || signal?.aborted) throw error;
         // Older daemons reject the view parameter and have no cursor support.
-        if (index === 0 && (error.status === 400 || error.status === 404)) {
+        if (!requireComplete && index === 0 && (error.status === 400 || error.status === 404)) {
           return request('/v1/threads?archived=false&limit=' + THREAD_LIST_LIMIT, parseThreads, { signal });
         }
         // Cursors are snapshot-bound. Never mix rows across a concurrent change.
         if (!cursor || restarted || error.status !== 409 || error.code !== 'cursor_expired') throw error;
         restarted = true;
         cursor = undefined;
+        total = undefined;
         rows.clear();
         seen.clear();
         continue;
       }
       if (signal?.aborted) throw new DaemonError('Request cancelled.');
+      if (requireComplete && total !== undefined && page.total !== total) throw new InvalidDaemonResponse();
+      total = page.total;
       const before = rows.size;
       for (const thread of page.threads) {
+        if (requireComplete && rows.has(thread.id)) throw new InvalidDaemonResponse();
         if (!rows.has(thread.id)) rows.set(thread.id, thread);
       }
-      if (!page.nextCursor) return [...rows.values()];
+      if (!page.nextCursor) {
+        if (requireComplete && total !== undefined && total !== rows.size) throw new InvalidDaemonResponse();
+        return [...rows.values()];
+      }
       if (rows.size > before) onPage?.([...rows.values()]);
       cursor = page.nextCursor;
       if (seen.has(cursor)) break;
@@ -178,7 +204,8 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
 
   function fetchThreadPage(id: string, cursor?: string, signal?: AbortSignal) {
     const path = '/v1/threads/' + encodeURIComponent(id) + '?max_bytes=' + THREAD_TAIL_BYTES;
-    return request(path + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''), parseThreadPage, { signal });
+    return request(path + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''),
+      data => parseThreadPage(data, id), { signal });
   }
 
   return {
@@ -187,7 +214,9 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       if (!path) throw new DaemonError('Invalid image reference.');
       return read(path, IMAGE_ACCEPT, imageDataUri, { signal });
     },
-    fetchStatus: () => V1_CLIENT.getStatus((_, path) => request(path, parseStatus)),
+    fetchStatus: (signal?: AbortSignal) => V1_CLIENT.getStatus((_, path) => request(path, parseStatus, { signal })),
+    fetchPeers: (signal?: AbortSignal) => V1_CLIENT.getPeers((_, path) => request(path, parsePeers, { signal })),
+    fetchCompleteThreads: (signal?: AbortSignal) => fetchThreads(signal, undefined, true),
     fetchThreads,
     fetchThreadPage,
     fetchThread: async (id: string) => (await fetchThreadPage(id)).messages,
@@ -203,10 +232,11 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
         prompt_id: options.requestId, client_request_id: options.requestId,
         attachments: options.uploadIds?.map(upload_id => ({ upload_id })),
       };
-      const result = await request(V1_ROUTES.postPrompt, parsePrompt, {
+      const result = await request(V1_ROUTES.postPrompt, data => parsePrompt(data, options.requestId, threadId), {
         method: 'POST', body, timeoutMs: DAEMON_PROMPT_TIMEOUT_MS,
+        isReplay: data => isPromptReplay(data, options.requestId, threadId),
       });
-      if (!result.ok) throw new DaemonError(promptFailureMessage(result.code), undefined, result.code);
+      if (!result.ok) throw new PromptRejected(promptFailureMessage(result.code), undefined, result.code);
       return result.reply;
     },
     fetchBacklog: (limit = BACKLOG_LIST_LIMIT, signal?: AbortSignal) =>

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { randomUUID } from 'node:crypto';
+import test, { afterEach } from 'node:test';
 import { createDaemonClient, type DaemonFetch } from '../src/api/daemonClient';
-import { canSteer, ThreadOutbox } from '../src/screens/threadOutbox';
+import { AUTO_RETRY_MS, canSteer, ThreadOutbox } from '../src/screens/threadOutbox';
+import type { DurableOutbox } from '../src/storage/types';
+
+type OutboxInput = Parameters<DurableOutbox['enqueue']>[0];
 
 const connection = { serverUrl: 'https://orbis.example.org', token: 'a'.repeat(32), allowPrivateHttp: false };
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -10,6 +14,10 @@ const steer = prompt + '/steer';
 const idle = { schema_version: 1, error: { code: 'thread_idle' } };
 const mismatch = { schema_version: 1, error: { code: 'steer_turn_mismatch' } };
 const busy = { schema_version: 1, error: { code: 'thread_prompt_already_running' } };
+
+// A held message keeps a retry timer, which would hold the process open.
+const boxes: ThreadOutbox[] = [];
+afterEach(() => { for (const box of boxes.splice(0)) box.dispose(); });
 
 function harness(timeoutMs?: number) {
   type Call = {
@@ -26,8 +34,26 @@ function harness(timeoutMs?: number) {
     });
   });
   const client = createDaemonClient(connection, transport, timeoutMs);
-  const a = new ThreadOutbox(client, 'thread:a');
-  const b = new ThreadOutbox(client, 'thread:b');
+  const rows = new Map<string, OutboxInput>();
+  const disk = { full: false };
+  const clock = { now: 0 };
+  const durable = {
+    async enqueue(item: OutboxInput) {
+      if (disk.full) throw new Error('disk full');
+      const id = randomUUID();
+      rows.set(id, item);
+      return id;
+    },
+    async discard(id: string) { rows.delete(id); },
+    async markFailed() {},
+    async requeue() {},
+  };
+  const box = (threadId: string) => new ThreadOutbox(threadId, { client, durable, now: () => clock.now });
+  const a = box('thread:a');
+  const b = box('thread:b');
+  boxes.push(a, b);
+  a.setOnline(true);
+  b.setOnline(true);
   function receipt(index: number) {
     const { thread_id, requestId } = calls[index].body;
     return {
@@ -35,24 +61,29 @@ function harness(timeoutMs?: number) {
       steer: { id: 'steer_abc', status: 'waiting', target_id: thread_id, requestId },
     };
   }
-  return { a, b, calls, receipt };
+  return { a, b, calls, receipt, rows, disk, clock };
 }
 
-function submit(box: ThreadOutbox, text: string, uploads?: string[]) {
+async function submit(box: ThreadOutbox, text: string, uploads?: string[]) {
   box.edit(text);
   const revision = box.snapshot().revision;
   box.submit(revision, 'before', uploads);
+  await flush();
   return revision;
 }
 
 test('switching threads isolates in-flight requests, identical edits, stale taps and replies', async () => {
   const { a, b, calls } = harness();
-  const revision = submit(a, 'same');
-  a.submit(revision);
   a.edit('same');
-  a.submit(revision);
+  const { revision } = a.snapshot();
+  // Both taps land before the first save finishes.
+  a.submit(revision, 'before');
+  a.submit(revision, 'before');
+  a.edit('same');
+  a.submit(revision, 'before');
+  await flush();
   assert.equal(calls.length, 1);
-  submit(b, 'other');
+  await submit(b, 'other');
   b.edit('next');
   assert.deepEqual(calls.map(x => [x.path, x.body.thread_id]), [[prompt, 'thread:a'], [prompt, 'thread:b']]);
   assert.notEqual(calls[0].body.prompt_id, calls[1].body.prompt_id);
@@ -78,9 +109,9 @@ test('Auto matches desktop single-line Unicode limits and excludes attachments',
 
 test('short steers are serialized, scoped, and only acknowledged as queued', async () => {
   const { a, calls, receipt } = harness();
-  submit(a, 'first');
-  submit(a, 'second');
-  submit(a, 'third');
+  await submit(a, 'first');
+  await submit(a, 'second');
+  await submit(a, 'third');
   assert.deepEqual(calls.map(call => call.path), [prompt, steer]);
   const requestId = a.snapshot().steering?.id;
   assert.ok(requestId);
@@ -108,11 +139,11 @@ test('short steers are serialized, scoped, and only acknowledged as queued', asy
 test('long turns and uploads cannot be overtaken by a short follow-up', async () => {
   const { a, calls } = harness();
   const ids = ['att-one.png'];
-  submit(a, 'first');
-  submit(a, 'x'.repeat(161));
-  submit(a, 'attachment', ids);
+  await submit(a, 'first');
+  await submit(a, 'x'.repeat(161));
+  await submit(a, 'attachment', ids);
   ids.pop();
-  submit(a, 'last');
+  await submit(a, 'last');
   const queued = a.snapshot().queue;
   assert.equal(queued.length, 3);
   for (let i = 0; i < 4; i++) {
@@ -130,9 +161,9 @@ test('long turns and uploads cannot be overtaken by a short follow-up', async ()
 for (const refusal of [idle, mismatch]) for (const replyFirst of [true, false]) {
   test(refusal.error.code + ' queues exactly once with original ID, reply first = ' + replyFirst, async () => {
     const { a, calls } = harness();
-    submit(a, 'first');
-    submit(a, 'second');
-    submit(a, 'third');
+    await submit(a, 'first');
+    await submit(a, 'second');
+    await submit(a, 'third');
     const reply = () => calls[0].finish({ ok: true, reply: 'first' });
     const reject = () => calls[1].finish(refusal, 409);
     (replyFirst ? reply : reject)();
@@ -155,8 +186,8 @@ for (const refusal of [idle, mismatch]) for (const replyFirst of [true, false]) 
 test('lost, ambiguous or mismatched steer receipts never fall back to a fresh prompt', async () => {
   for (const kind of ['lost', 'conflicting', 'wrong target', 'wrong ID', 'duplicate', 'invalid status', 'wrong schema']) {
     const { a, calls, receipt } = harness();
-    submit(a, 'first');
-    submit(a, 'unknown');
+    await submit(a, 'first');
+    await submit(a, 'unknown');
     a.edit('new draft');
     const data = receipt(1);
     switch (kind) {
@@ -173,32 +204,33 @@ test('lost, ambiguous or mismatched steer receipts never fall back to a fresh pr
     a.resume();
     assert.equal(calls.length, 2);
     assert.equal(a.snapshot().draft, 'new draft');
-    assert.match(a.snapshot().notices[0].error!, /unconfirmed/);
+    assert.match(a.snapshot().failed[0].error, /unconfirmed/);
   }
 });
 
 test('a timeout ignores even a late idle result', async () => {
-  const { a, calls } = harness(5);
-  submit(a, 'first');
-  submit(a, 'timeout');
+  const { a, calls } = harness(50);
+  await submit(a, 'first');
+  await submit(a, 'timeout');
   calls[0].finish({ ok: true, reply: 'ok' });
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await new Promise(resolve => setTimeout(resolve, 120));
   calls[1].finish(idle, 409);
   await flush();
   assert.equal(calls.length, 2);
-  assert.match(a.snapshot().notices[0].error!, /too long/);
+  assert.match(a.snapshot().failed[0].error, /too long/);
 });
 
-test('failed prompts never replay and only untouched queued work can resume', async () => {
+test('unconfirmed prompts never replay on their own and only untouched queued work can resume', async () => {
   const { a, calls } = harness();
-  submit(a, 'unknown');
-  submit(a, 'later\nturn');
+  await submit(a, 'unknown');
+  await submit(a, 'later\nturn');
   a.edit('keep');
-  calls[0].fail();
+  // Accepted, but without the reply that proves it finished.
+  calls[0].finish({ ok: true });
   await flush();
   assert.equal(calls.length, 1);
   assert.equal(a.snapshot().held, 'unconfirmed');
-  const failedId = a.snapshot().notices[0].id;
+  const failedId = a.snapshot().failed[0].id;
   a.copyToDraft(failedId);
   assert.equal(a.snapshot().draft, 'keep');
   a.edit('');
@@ -214,7 +246,7 @@ test('failed prompts never replay and only untouched queued work can resume', as
 
 test('a busy external turn can receive a steer without a busy-idle replay loop', async () => {
   const { a, calls } = harness();
-  submit(a, 'short');
+  await submit(a, 'short');
   calls[0].finish(busy, 409);
   await flush();
   assert.equal(calls[1].path, steer);
@@ -231,15 +263,15 @@ test('a busy external turn can receive a steer without a busy-idle replay loop',
 for (const busyFirst of [true, false]) {
   test('parent busy and steer mismatch preserve FIFO across repeated busy turns, busy first = ' + busyFirst, async () => {
     const { a, calls } = harness();
-    submit(a, 'parent');
-    submit(a, 'correction');
+    await submit(a, 'parent');
+    await submit(a, 'correction');
     const parentId = calls[0].body.client_request_id;
     const childId = calls[1].body.requestId;
     const refuseParent = () => calls[0].finish(busy, 409);
     const refuseSteer = () => calls[1].finish(mismatch, 409);
     (busyFirst ? refuseParent : refuseSteer)();
     await flush();
-    submit(a, 'later');
+    await submit(a, 'later');
     (busyFirst ? refuseSteer : refuseParent)();
     await flush();
     assert.equal(calls.length, 2);
@@ -271,11 +303,11 @@ for (const busyFirst of [true, false]) {
 
 test('a delayed follow-up during an unresolved steer cannot probe another active turn', async () => {
   const { a, calls, receipt } = harness();
-  submit(a, 'first');
-  submit(a, 'second');
+  await submit(a, 'first');
+  await submit(a, 'second');
   calls[0].finish({ ok: true, reply: 'done' });
   await flush();
-  submit(a, 'late');
+  await submit(a, 'late');
   assert.equal(calls.length, 2);
   calls[1].finish(receipt(1));
   await flush();
@@ -287,17 +319,17 @@ test('a delayed follow-up during an unresolved steer cannot probe another active
   assert.equal(a.snapshot().queue[0].id, calls[2].body.client_request_id);
 });
 
-test('a late mismatch after losing the parent response waits for manual continuation', async () => {
+test('a late mismatch after an unusable parent response waits for manual continuation', async () => {
   const { a, calls } = harness();
-  submit(a, 'parent');
-  submit(a, 'correction');
-  calls[0].fail();
+  await submit(a, 'parent');
+  await submit(a, 'correction');
+  calls[0].finish({ ok: true });
   await flush();
   calls[1].finish(mismatch, 409);
   await flush();
   assert.equal(calls.length, 2);
   assert.equal(a.snapshot().held, 'unconfirmed');
-  assert.deepEqual(a.snapshot().notices.map(item => item.text), ['parent']);
+  assert.deepEqual(a.snapshot().failed.map(item => item.text), ['parent']);
   a.resume();
   assert.equal(calls[2].body.prompt, 'correction');
   calls[2].finish({ ok: true, reply: 'done' });
@@ -307,8 +339,8 @@ test('a late mismatch after losing the parent response waits for manual continua
 
 test('busy first submission and idle steer stay in order when both were refused', async () => {
   const { a, calls } = harness();
-  submit(a, 'first');
-  submit(a, 'second');
+  await submit(a, 'first');
+  await submit(a, 'second');
   calls[0].finish(busy, 409);
   await flush();
   calls[1].finish(idle, 409);
@@ -329,12 +361,12 @@ test('busy first submission and idle steer stay in order when both were refused'
 
 test('an ambiguous steer pauses untouched work without blocking another thread', async () => {
   const { a, b, calls } = harness();
-  submit(a, 'first');
-  submit(a, 'uncertain');
-  submit(a, 'still queued');
+  await submit(a, 'first');
+  await submit(a, 'uncertain');
+  await submit(a, 'still queued');
   calls[1].fail();
   await flush();
-  submit(b, 'different');
+  await submit(b, 'different');
   assert.equal(calls[2].body.thread_id, 'thread:b');
   calls[2].finish({ ok: true, reply: 'reply to b' });
   calls[0].finish({ ok: true, reply: 'reply to a' });
@@ -352,10 +384,80 @@ test('an ambiguous steer pauses untouched work without blocking another thread',
 
 test('disconnect stops queued writes even when an old reply arrives', async () => {
   const { a, calls } = harness();
-  submit(a, 'first');
-  submit(a, 'another\nturn');
-  a.setEnabled(false);
+  await submit(a, 'first');
+  await submit(a, 'another\nturn');
+  a.setOnline(false);
   calls[0].finish({ ok: true, reply: 'done' });
   await flush();
   assert.equal(calls.length, 1);
+});
+
+test('a message is saved before it is sent and leaves the device only after the daemon has it', async () => {
+  const { a, calls, rows, disk } = harness();
+  a.setOnline(false);
+  await submit(a, 'offline', ['att-one.png']);
+  assert.equal(calls.length, 0);
+  const [id] = rows.keys();
+  assert.deepEqual(rows.get(id), { threadId: 'thread:a', prompt: 'offline', uploadIds: ['att-one.png'] });
+  a.setOnline(true);
+  assert.equal(calls[0].body.client_request_id, id);
+  assert.equal(rows.size, 1);
+  calls[0].finish({ ok: true, reply: 'done' });
+  await flush();
+  assert.equal(rows.size, 0);
+  assert.deepEqual(a.snapshot().sent.map(item => item.id), [id]);
+  a.settle([{ id: 'before', role: 'user', content: 'offline' }]);
+  assert.equal(a.snapshot().sent.length, 1, 'an older identical message is not this one');
+  a.settle([{ id: 'before', role: 'user', content: 'x' }, { id: 'new', role: 'user', content: 'offline' }]);
+  assert.equal(a.snapshot().sent.length, 0);
+
+  disk.full = true;
+  await submit(a, 'unsaved');
+  assert.equal(calls.length, 1);
+  assert.match(a.snapshot().notices[0].error!, /not sent/);
+});
+
+test('a lost connection keeps the message first and retries it with the same ID after a delay', async () => {
+  const { a, calls, clock } = harness();
+  await submit(a, 'first');
+  await submit(a, 'second\nturn');
+  calls[0].fail();
+  await flush();
+  assert.equal(a.snapshot().held, 'unreached');
+  assert.deepEqual(a.snapshot().queue.map(item => item.text), ['first', 'second\nturn']);
+  clock.now = AUTO_RETRY_MS - 1;
+  a.nudge();
+  assert.equal(calls.length, 1);
+  clock.now = AUTO_RETRY_MS;
+  a.nudge();
+  assert.equal(calls[1].body.prompt_id, calls[0].body.prompt_id);
+  calls[1].finish({ error: { code: 'duplicate_request_id' } }, 409);
+  await flush();
+  assert.equal(calls[2].body.prompt, 'second\nturn');
+  assert.deepEqual(a.snapshot().sent.map(item => item.text), ['first']);
+  calls[2].finish({ ok: true, reply: 'done' });
+  await flush();
+});
+
+test('manual retry reuses the ID, except after a conflict, and cancel deletes the saved row', async () => {
+  const { a, calls, rows } = harness();
+  await submit(a, 'one');
+  const original = calls[0].body.prompt_id;
+  calls[0].finish({}, 503);
+  await flush();
+  a.nudge();
+  assert.equal(calls.length, 1);
+  await a.retry(original);
+  assert.equal(calls[1].body.prompt_id, original);
+  calls[1].finish({ error: { code: 'prompt_id_conflict' } }, 409);
+  await flush();
+  await a.retry(original);
+  assert.notEqual(calls[2].body.prompt_id, original);
+  assert.deepEqual([...rows.keys()], [calls[2].body.prompt_id]);
+  calls[2].finish({}, 503);
+  await flush();
+  await a.cancel(calls[2].body.prompt_id);
+  assert.equal(rows.size, 0);
+  assert.deepEqual(a.snapshot().failed, []);
+  assert.equal(calls.length, 3);
 });
