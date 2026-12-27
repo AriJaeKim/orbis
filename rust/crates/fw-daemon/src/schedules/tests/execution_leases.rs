@@ -131,3 +131,71 @@ fn temporary_vote_loss_keeps_busy_manual_claim_until_same_term_retry() {
     assert_eq!(stored().run_history[0].status, OccurrenceStatus::Succeeded);
     assert!(dev.lock_retries().manual_claims.is_empty());
 }
+
+#[test]
+fn vote_loss_at_the_launch_guard_keeps_the_claim_and_retries_in_the_original_term() {
+    use crate::failover_leases::tests::{lose_vote, pair, poll};
+    let dir = crate::storage::tests::TempDir::new("launch-guard-vote-loss");
+    let dispatcher = Arc::new(DurableToggleDispatcher::default());
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(dispatcher.clone()))
+        .into_edit_only();
+    let (a, _b) = pair();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let term = a.schedule_epoch().unwrap();
+    let job = create_oneshot_schedule(dev.store(), "gap", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    let voter = a.clone();
+    ScheduleService::before_launch_guard(move || lose_vote(&voter));
+    let report = dev.drain_manual(now + 2);
+    assert_eq!((report.deferred_busy, report.failed), (1, 0));
+    assert!(dispatcher.runs.lock().unwrap().is_empty());
+    assert_eq!(dev.lock_retries().manual_claims.len(), 1);
+    assert_eq!(dev.lock_retries().waiting.len(), 1);
+    let stored = || dev.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored().run_history[0].status, OccurrenceStatus::Pending);
+    poll(&a).unwrap();
+    assert_eq!(a.schedule_epoch().unwrap(), term);
+    assert_eq!(dev.drain_manual(now + 3).succeeded, 1);
+    assert_eq!(stored().run_history[0].status, OccurrenceStatus::Succeeded);
+    assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);
+    assert!(dev.lock_retries().manual_claims.is_empty());
+}
+
+#[test]
+fn background_run_refused_in_a_vote_gap_still_times_out_and_drops_its_claim() {
+    use crate::failover_leases::tests::{lose_vote, pair, poll};
+    struct BusyAlways(Arc<crate::workload_balancer::WorkloadBalancer>, Mutex<bool>);
+    impl ScheduleDispatcher for BusyAlways {
+        fn durable_claim(&self) -> bool { true }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            if std::mem::take(&mut *self.1.lock().unwrap()) {
+                lose_vote(&self.0);
+            }
+            Err(CONSOLE_BUSY.into())
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("ready-busy-vote-loss");
+    let (a, _b) = pair();
+    let access = ScheduleAccess::open_with_dispatcher(
+        dir.path(), Box::new(BusyAlways(a.clone(), Mutex::new(true))),
+    );
+    access.bind_failover(a.clone());
+    let service = access.service().unwrap();
+    let clock = service.test_admission_clock();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(service.store(), "stuck", ExecutionMode::Console, now);
+    service.request_run(&job.id, now + 1).unwrap();
+    assert_eq!(service.tick(now + 2).deferred_busy, 1);
+    assert_eq!(service.lock_retries().manual_claims.len(), 1);
+    poll(&a).unwrap();
+    assert_eq!(service.tick(now + 3).deferred_busy, 1);
+    clock.advance(u64::try_from(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis()).unwrap());
+    assert_eq!(service.tick(now + 4).failed, 1);
+    let run = service.store().get(&job.id).unwrap().unwrap().run_history[0].clone();
+    assert_eq!(run.status, OccurrenceStatus::Failed);
+    assert_eq!(run.summary.as_deref(), Some("error: timed out waiting for console admission"));
+    assert!(service.lock_retries().manual_claims.is_empty());
+    assert!(service.lock_retries().waiting.is_empty());
+}

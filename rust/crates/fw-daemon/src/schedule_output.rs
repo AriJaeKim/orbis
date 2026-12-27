@@ -448,7 +448,7 @@ impl ScheduleService {
                     self.check_lease()?;
                 }
                 if backlog {
-                    let _guard = self.guard_writer(epoch)?;
+                    let _guard = self.guard_launch(epoch)?;
                     let dir = self.store.state_dir();
                     return attempt.launch(|| ObservedDispatch {
                         result: crate::backlog::enqueue_scheduled(dir, run),
@@ -471,14 +471,14 @@ impl ScheduleService {
                         return Err(admission_timeout(effective_mode).into());
                     }
                     self.check_lease()?;
-                    drop(self.guard_writer(epoch)?);
+                    drop(self.guard_launch(epoch)?);
                     let reply = attempt.launch(|| self.dispatcher.dispatch_observed(&task))?;
                     if evidence && !crate::cores::verified(&reply) {
                         return Err("core_evidence_missing".into());
                     }
                     return Ok(reply);
                 }
-                drop(self.guard_writer(epoch)?);
+                drop(self.guard_launch(epoch)?);
                 attempt.launch(|| self.dispatcher.dispatch_observed(run))
             }));
             // Anchor retry backoff to the dispatch result. Releasing the durable
@@ -502,6 +502,11 @@ impl ScheduleService {
                 continue;
             };
             let mut journal_release_failed = false;
+            // A vote gap at the launch guard submitted nothing, so it can be retried.
+            let deferrable = |reason: &str| {
+                is_deferrable_admission(effective_mode, reason)
+                    || (reason == "authority_unavailable" && !attempt.launched())
+            };
             if let Some(ticket) = ticket
                 && let Err(e) = receipts::settle(
                     ticket,
@@ -511,7 +516,7 @@ impl ScheduleService {
                 )
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
-                if matches!(&dispatched, Ok(Err(reason)) if is_deferrable_admission(effective_mode, reason))
+                if matches!(&dispatched, Ok(Err(reason)) if deferrable(reason))
                 {
                     journal_release_failed = true;
                 }
@@ -555,7 +560,7 @@ impl ScheduleService {
                     (OccurrenceStatus::Succeeded, receipt.append_to(text))
                 }
                 Ok(Err(reason)) => {
-                    if is_deferrable_admission(effective_mode, &reason) {
+                    if deferrable(&reason) {
                         // Admission failed before recording or submitting a turn.
                         // A vote gap prevents durable cleanup. Keep the claim
                         // for retry under this same term instead.

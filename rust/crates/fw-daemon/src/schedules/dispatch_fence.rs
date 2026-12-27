@@ -9,6 +9,21 @@ pub(super) fn by_epoch<T>(items: Vec<T>, epoch: impl Fn(&T) -> u64) -> impl Iter
     batches.into_values()
 }
 
+#[cfg(test)]
+thread_local!(static BEFORE_LAUNCH_GUARD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default());
+
+impl super::super::service::RetryState {
+    // The store settled this occurrence, so nothing is left to hold for it.
+    pub(in crate::schedules) fn forget_settled(&mut self, id: &str, active: bool) {
+        self.forget_busy(id);
+        self.attempted.remove(id);
+        self.manual_claims.remove(id);
+        if !active {
+            self.manual_occurrences.remove(id);
+        }
+    }
+}
+
 pub(super) enum CommitError {
     Fenced,
     Store(ScheduleError),
@@ -48,6 +63,23 @@ impl ScheduleService {
             return Err("term_changed");
         }
         self.failover.get().map(|b| b.schedule_writer(epoch)).transpose()
+    }
+
+    /// Run `hook` once, just before this thread's next launch guard.
+    #[cfg(test)]
+    pub(in crate::schedules) fn before_launch_guard(hook: impl FnOnce() + 'static) {
+        BEFORE_LAUNCH_GUARD.set(Some(Box::new(hook)));
+    }
+
+    /// The last writer check before a provider or backlog launch.
+    pub(super) fn guard_launch(
+        &self, epoch: u64,
+    ) -> Result<Option<fw_core::storage::SidecarLock>, &'static str> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_LAUNCH_GUARD.take() {
+            hook();
+        }
+        self.guard_writer(epoch)
     }
 
     // Manual drains and later runs in a batch can reach dispatch during

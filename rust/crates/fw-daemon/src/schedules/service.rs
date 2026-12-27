@@ -629,12 +629,15 @@ impl ScheduleService {
             self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
             return;
         }
-        match self.store.reconcile_pending(now_ms, &owned, &mut expired, report) {
+        // Our own claim on a refused run must not read as another owner's.
+        let self_held: BTreeSet<String> =
+            state.manual_claims.keys().filter(|id| !owned.contains(id)).cloned().collect();
+        match self.store.reconcile_pending(now_ms, &owned, &self_held, &mut expired, report) {
             Ok((failed, active, settled)) => {
                 report.failed += failed;
                 state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
-                for id in &expired {
-                    state.forget_busy(id);
+                for id in expired.union(&self_held) {
+                    state.forget_settled(id, active);
                 }
                 state.recover_orphans = active;
                 recovered.extend(settled);
