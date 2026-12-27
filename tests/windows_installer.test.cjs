@@ -39,6 +39,11 @@ test('WiX and NSIS stop before replacement and preserve user data on uninstall',
   assert.match(nsis, /NSIS_HOOK_PREINSTALL\s+!insertmacro OrbisControl stop/)
   assert.match(nsis, /NSIS_HOOK_POSTINSTALL\s+\$\{If\} \$OrbisRestart == "\$INSTDIR"\s+!insertmacro OrbisControl start/)
   assert.match(nsis, /NSIS_HOOK_PREUNINSTALL\s+!insertmacro OrbisControl stop/)
+  assert.match(
+    nsis,
+    /NSIS_HOOK_PREUNINSTALL[\s\S]*\$\{If\} \$0 == 10\s+WriteRegStr HKCU "Software\\Orbis\\Installer" "ResumeDir" "\$INSTDIR"\s+\$\{Else\}\s+DeleteRegValue HKCU "Software\\Orbis\\Installer" "ResumeDir"/
+  )
+  assert.doesNotMatch(nsis, /\$UpdateMode == 1/)
   assert.doesNotMatch(wix + nsis + read('target/installer/daemon.js'), /\.fleet-watch|RemoveFolder|RemoveFile|RMDir/i)
 })
 

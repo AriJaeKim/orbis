@@ -1,7 +1,24 @@
 //! W3C Trace Context v00. Only validated ASCII ever reaches a wire or child environment.
 use std::{
-    cell::RefCell, collections::VecDeque, marker::PhantomData, rc::Rc, sync::Mutex, time::Instant,
+    cell::RefCell,
+    collections::VecDeque,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
+
+static ALLOW_ENV_FALLBACK: AtomicBool = AtomicBool::new(true);
+
+/// Disables process-environment `TRACEPARENT`/`TRACESTATE` fallback for `Span::outbound`.
+/// Long-lived daemon processes call this at startup so contextless background spans
+/// never attach to a stale trace inherited from the launching shell or command.
+pub fn disable_env_fallback() {
+    ALLOW_ENV_FALLBACK.store(false, Ordering::Relaxed);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceContext {
@@ -249,7 +266,14 @@ impl Span {
         }
     }
     pub fn outbound(hop: Hop) -> Self {
-        Self::start(hop, current().or_else(TraceContext::from_env))
+        let parent = current().or_else(|| {
+            if ALLOW_ENV_FALLBACK.load(Ordering::Relaxed) {
+                TraceContext::from_env()
+            } else {
+                None
+            }
+        });
+        Self::start(hop, parent)
     }
     pub fn context(&self) -> &TraceContext {
         &self.context

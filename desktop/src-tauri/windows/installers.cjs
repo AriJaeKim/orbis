@@ -64,8 +64,9 @@ Var OrbisRestart
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro OrbisControl stop
   \${If} $0 == 10
-  \${AndIf} $UpdateMode == 1
     WriteRegStr HKCU "Software\\Orbis\\Installer" "ResumeDir" "$INSTDIR"
+  \${Else}
+    DeleteRegValue HKCU "Software\\Orbis\\Installer" "ResumeDir"
   \${EndIf}
 !macroend
 `

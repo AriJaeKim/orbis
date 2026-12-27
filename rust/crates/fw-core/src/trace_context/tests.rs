@@ -112,3 +112,23 @@ fn trace_context_burst_eviction() {
     assert_eq!(q.front().unwrap().span_id, 2 * CAPACITY as u64);
     assert_eq!(q.back().unwrap().span_id, 3 * CAPACITY as u64 - 1);
 }
+
+#[test]
+fn trace_context_disable_env_fallback_blocks_stale_env_but_keeps_active_parent() {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ALLOW_ENV_FALLBACK.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let _reset = Reset(ALLOW_ENV_FALLBACK.load(Ordering::Relaxed));
+    disable_env_fallback();
+    assert!(!ALLOW_ENV_FALLBACK.load(Ordering::Relaxed));
+
+    // Active thread-local context is still inherited when env fallback is disabled.
+    let parent = TraceContext::parse(VALID, "a=b").unwrap();
+    let _outer = Span::start(Hop::Hook, Some(parent.clone()));
+    let inner = Span::outbound(Hop::Hook);
+    assert_eq!(inner.context().trace, parent.trace);
+    assert_ne!(inner.context().span, parent.span);
+}
