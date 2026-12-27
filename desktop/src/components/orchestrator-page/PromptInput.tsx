@@ -1,8 +1,9 @@
-import { useEffect, useRef, useSyncExternalStore, type HTMLAttributes, type KeyboardEvent } from "react";
+import { ChatPrompt, FollowUpActions } from "../live-chat/ChatComposer";
+import { useEffect, useRef, useSyncExternalStore, type HTMLAttributes } from "react";
 import { isLiveTauri } from "../../api";
 import { COMPOSER_FILE_ACCEPT, composerFileType, readComposerFile } from "../../composerUploads";
 import type { OrchestratorPageViewProps } from "./OrchestratorPage";
-import { canSend, shouldSendOnKey } from "./orchestratorPageModel";
+import { canSend } from "./orchestratorPageModel";
 import { pendingReceipt, subscribeToReceipts } from "./recordedTurn";
 
 export function attachmentEvents(p: OrchestratorPageViewProps): HTMLAttributes<HTMLElement> {
@@ -72,30 +73,12 @@ export function PromptInput(p: Pick<OrchestratorPageViewProps,
         <button type="button" className="orch-pill-btn" disabled={locked}
           aria-label="Attach files" title="Attach files" onClick={() => picker.current?.click()}>+</button>
       </>}
-      <textarea
-        className="orch-textarea"
-        aria-label="Prompt"
-        value={p.draft}
-        readOnly={p.readOnly}
+      <ChatPrompt className="orch-textarea" draft={p.draft} readOnly={p.readOnly}
         placeholder={p.readOnly ? "Read-only" : p.sending ? "Send a short steer or queue a follow-up" : "Message the orchestrator"}
-        onChange={ev => p.onDraftChange?.(ev.target.value)}
-        onKeyDown={(ev: KeyboardEvent<HTMLTextAreaElement>) => {
-          if (p.sending && ev.key === "Enter" && (ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.nativeEvent.isComposing) {
-            ev.preventDefault();
-            if (enabled && !files.length && !ev.repeat) p.onSend?.("steer");
-          } else if (shouldSendOnKey({ key: ev.key, shiftKey: ev.shiftKey, isComposing: ev.nativeEvent.isComposing })) {
-            ev.preventDefault();
-            if (enabled) p.onSend?.();
-          }
-        }}
-      />
-      {p.sending && !p.readOnly && <>
-        <button type="button" className="orch-pill-btn" title="Send after the current turn"
-          onClick={() => p.onSend?.("queue")} disabled={!enabled}>Queue</button>
-        <button type="button" className="orch-pill-btn" disabled={!enabled || files.length > 0}
-          title={files.length ? "Files cannot join a running turn. Queue them instead." : "Send to the running turn (Ctrl+Enter)"}
-          onClick={() => p.onSend?.("steer")}>Steer</button>
-      </>}
+        change={text => p.onDraftChange?.(text)} canSteer={!!p.sending}
+        disabled={!enabled} hasFiles={files.length > 0} send={mode => p.onSend?.(mode)} />
+      {p.sending && !p.readOnly && <FollowUpActions className="orch-pill-btn"
+        disabled={!enabled} hasFiles={files.length > 0} send={mode => p.onSend?.(mode)} />}
       <button type="button" className="orch-send" onClick={() => p.onSend?.()} disabled={!enabled}>Send</button>
     </div>
   </>;

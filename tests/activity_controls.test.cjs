@@ -40,7 +40,9 @@ async function open(routes) {
 
 test("Activity & Controls only uses canonical endpoints and the project composer", () => {
   assert.doesNotMatch(sheet + projects, /Sample Web App|API Service|KNOWN_PROJECTS|\/api\/|https?:|localhost|demo|requestSubmit/i);
-  for (const path of ["threads", "projects", "toggles", "colab/settings", "prompt"])
+  assert.match(sheet, /window\.fwColabSettings\.patch\(/);
+  assert.match(html, /window\.fwColabSettings = \{\s*path: "\/v1\/colab\/settings"/);
+  for (const path of ["threads", "projects", "toggles", "prompt"])
     assert.ok((sheet + projectRequest).includes("/v1/" + path));
 });
 

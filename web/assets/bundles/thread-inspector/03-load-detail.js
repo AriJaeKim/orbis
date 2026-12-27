@@ -53,7 +53,7 @@
         barLeft.appendChild(parBtn);
       }
       const barRight = document.createElement("div");
-      barRight.style.cssText = "display:flex;align-items:center;gap:6px;";
+      barRight.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
       const refBtn = document.createElement("button");
       refBtn.type = "button";
       refBtn.className = "mini-btn";
@@ -103,10 +103,13 @@
       hTitle.textContent = th.title || th.thread_id;
       const hMeta = document.createElement("div");
       hMeta.className = "fw-ti-node-meta";
+      const host = window.fwHost?.node(th);
+      if (host) hMeta.appendChild(host);
       [
         th.status || "unknown",
         th.provider || "unknown",
         th.model || "",
+        deriveDelegateEffort(th),
         fmtTime(th.started_at) ? ("started " + fmtTime(th.started_at)) : "",
         fmtTime(th.completed_at) ? ("done " + fmtTime(th.completed_at)) : ""
       ].filter(Boolean).forEach((txt) => {
@@ -263,12 +266,7 @@
     currentDetailId = null;
   });
 
-  function openInspector() {
-    if (!dlg.open) dlg.showModal();
-    loadThreads();
-  }
-
-  if (openBtn) openBtn.addEventListener("click", (e) => { e.stopPropagation(); openInspector(); });
+  if (openBtn) openBtn.addEventListener("click", (e) => { e.stopPropagation(); window.fwOpenThreadOutput(); });
   if (closeBtn) closeBtn.addEventListener("click", () => { dlg.close(); popMenuHistoryIfNeeded(); });
   if (refreshBtn) refreshBtn.addEventListener("click", loadThreads);
   dlg.addEventListener("click", (e) => { if (e.target === dlg) { dlg.close(); popMenuHistoryIfNeeded(); } });
@@ -292,7 +290,7 @@
   if (agentsList) {
     agentsList.style.cursor = "pointer";
     agentsList.title = "Click to inspect ephemeral threads & subagents";
-    agentsList.addEventListener("click", openInspector);
+    agentsList.addEventListener("click", () => window.fwOpenThreadOutput());
   }
 
   // Wire T3-style Full-Chat header inspector button, floating pill & embedded subagent cards
@@ -348,14 +346,10 @@
   if (orchThreadsMinPill) orchThreadsMinPill.addEventListener("click", () => setOrchThreadsMinimized(false));
   window.__fwSetOrchThreadsMinimized = setOrchThreadsMinimized;
 
-  function openInspectorOverOrch(targetThreadId) {
-    if (!dlg.open) dlg.showModal();
-    if (targetThreadId) loadDetail(targetThreadId);
-    else loadThreads();
-  }
+  const openInspectorOverOrch = window.fwOpenThreadOutput;
   window.__fwOpenSubagentInspector = openInspectorOverOrch;
-  if (orchInspBtn) orchInspBtn.addEventListener("click", () => openInspectorOverOrch(null));
-  if (orchFloatPill) orchFloatPill.addEventListener("click", () => openInspectorOverOrch(null));
+  if (orchInspBtn) orchInspBtn.addEventListener("click", () => window.fwOpenThreadOutput());
+  if (orchFloatPill) orchFloatPill.addEventListener("click", () => window.fwOpenThreadOutput());
 
   let stripRequest = 0, stripVersion;
   window.__fwFetchSubs = (automatic = false) => {

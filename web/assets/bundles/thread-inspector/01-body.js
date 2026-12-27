@@ -186,7 +186,7 @@
     HTMLDialogElement.prototype.showModal = function () {
       const wasOpen = this.open;
       const res = _origShowModal.apply(this, arguments);
-      if (!wasOpen && this.id !== "orchPageDialog") {
+      if (!wasOpen && this.id !== "orchPageOverlay") {
         pushMenuHistory(this.id || "dialog");
       }
       return res;
@@ -208,7 +208,7 @@
       return true;
     }
     // 3. Any other open <dialog> menu (Settings, Fleet, Picker, etc.) -> close topmost
-    const openDialogs = Array.from(document.querySelectorAll("dialog[open]")).filter((d) => d.id !== "orchPageDialog");
+    const openDialogs = Array.from(document.querySelectorAll("dialog[open]")).filter((d) => d.id !== "orchPageOverlay");
     if (openDialogs.length) {
       menuHistoryDepth = Math.max(0, menuHistoryDepth - 1);
       const top = openDialogs[openDialogs.length - 1];
