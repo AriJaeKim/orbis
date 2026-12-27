@@ -158,7 +158,7 @@ impl ScheduleStore {
                 legacy_target: record.legacy_target,
                 execution_mode: record.execution_mode,
                 routing: ScheduleRouting {
-                    fence_epoch: self.fleet_epoch.unwrap_or_default(),
+                    fence_epoch: self.fleet_epoch().unwrap_or_default(),
                     ..ScheduleRouting::of(record)
                 },
                 use_schedule_provider: record.use_schedule_provider,
@@ -542,7 +542,16 @@ impl ScheduleStore {
                     .run_history
                     .iter()
                     .any(|entry| entry.run_number == next_run_count);
-                let (next_status, next_run_at_ms) = if record
+                let epoch = self.fleet_epoch();
+                let occurrence_id = if epoch.is_some() {
+                    fleet_once_id(&record.id, scheduled_for_ms)
+                } else {
+                    occurrence_id_for(&record.id, next_run_count, scheduled_for_ms)
+                };
+                // A duplicate consumes no iteration, even at the iteration limit.
+                let duplicate = epoch.is_some()
+                    && record.run_history.iter().any(|run| run.occurrence_id == occurrence_id);
+                let (next_status, next_run_at_ms) = if !duplicate && record
                     .max_iterations
                     .is_some_and(|max| next_run_count.saturating_sub(record.free_runs) >= max)
                 {
@@ -570,16 +579,9 @@ impl ScheduleStore {
                 {
                     continue;
                 }
-                let occurrence_id = if self.fleet_epoch.is_some() {
-                    fleet_once_id(&record.id, scheduled_for_ms)
-                } else {
-                    occurrence_id_for(&record.id, next_run_count, scheduled_for_ms)
-                };
                 // A clock rewind or a restored deadline must not reissue a slot.
-                if self.fleet_epoch.is_some()
-                    && record.run_history.iter().any(|run| run.occurrence_id == occurrence_id)
-                {
-                    record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
+                if duplicate {
+                    record.next_run_at_ms = next_run_at_ms;
                     record.retry = None;
                     changed = true;
                     continue;
@@ -624,7 +626,7 @@ impl ScheduleStore {
                     legacy_target: record.legacy_target,
                     execution_mode: record.execution_mode,
                     routing: ScheduleRouting {
-                        fence_epoch: self.fleet_epoch.unwrap_or_default(),
+                        fence_epoch: epoch.unwrap_or_default(),
                         ..ScheduleRouting::of(record)
                     },
                     use_schedule_provider: record.use_schedule_provider,

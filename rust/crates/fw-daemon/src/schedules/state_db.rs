@@ -186,7 +186,8 @@ impl ScheduleStore {
     /// SQLite may be ahead after a state-only write or a restored JSON backup.
     /// This read never replaces the CAS in the IMMEDIATE write transaction.
     pub(super) fn check_writer(&self, snapshot_epoch: u64) -> Result<(), ScheduleError> {
-        let incoming = self.fleet_epoch.unwrap_or_default();
+        let epoch = self.fleet_epoch();
+        let incoming = epoch.unwrap_or_default();
         let mut current = snapshot_epoch;
         if self.path.is_some() {
             let stored = self.transact(Access::Read, |conn| {
@@ -198,7 +199,7 @@ impl ScheduleStore {
             match stored {
                 Ok(Some(epoch)) => current = current.max(epoch),
                 // Legacy local schedules can operate without the optional notes DB.
-                Err(StateError::Unreadable(_)) if self.fleet_epoch.is_none() => {}
+                Err(StateError::Unreadable(_)) if epoch.is_none() => {}
                 Err(err) => return Err(err.into()),
                 Ok(None) => {}
             }
@@ -230,7 +231,7 @@ impl ScheduleStore {
         let run = |conn: &mut Connection| {
             let tx = conn.transaction_with_behavior(access.behavior())?;
             if access != Access::Read
-                && let Some(stale) = crate::backlog::fencing::advance(&tx, self.fleet_epoch.unwrap_or_default())?
+                && let Some(stale) = crate::backlog::fencing::advance(&tx, self.fleet_epoch().unwrap_or_default())?
             {
                 return Err(StateError::Failed(ScheduleError::stale_epoch(stale)));
             }
@@ -274,7 +275,7 @@ impl ScheduleStore {
             .filter_map(|(id, old)| new.get(id).filter(|new| new.monitor != old.monitor))
             .collect();
         let changes = incidents::changes(old, new);
-        let fenced = self.fleet_epoch.is_some();
+        let fenced = self.fleet_epoch().is_some();
         if !fenced && removed.is_empty() && reset.is_empty() {
             return self.persist_with_incidents(&changes, persist);
         }

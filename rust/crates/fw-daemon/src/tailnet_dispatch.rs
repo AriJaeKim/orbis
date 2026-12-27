@@ -123,7 +123,8 @@ pub(crate) fn dispatch_outcome(
         if matches!(body["error"]["code"].as_str(), Some("delegation_saturated" | "runner_at_capacity"
             | "hard_cap" | "provider_pacing_denied" | "engine_count_unavailable" | "engine_settings_unavailable"
             | "ram_guard" | "cpu_guard" | "handlers_busy" | "too_many_connections"
-            | "execution_journal_full" | "pacing_settings_unavailable" | "delegate_program_disabled"
+            | "execution_journal_full" | "idempotency_receipts_full"
+            | "pacing_settings_unavailable" | "delegate_program_disabled"
             | "sessions_unavailable" | "store_unavailable" | "threads_unavailable" | "estop_unavailable"
             | "balance_policy_unavailable" | "balance_claims_unavailable" | "balance_claims_at_capacity"
             | "projects_unavailable" | "invalid_project_store" | "unsafe_project_store"
@@ -501,6 +502,18 @@ mod tests {
             ip: "100.64.0.12".into(),
             config: PeerConfig { port: 8444 },
         }
+    }
+
+    #[test]
+    fn only_full_receipts_allow_failover_without_lookup() {
+        let endpoint = test_endpoint();
+        let denial = |code: &str| Some((503, json!({"error":{"code":code}}).to_string().into_bytes()));
+        let full = dispatch_outcome(denial("idempotency_receipts_full"), &endpoint, "id", || panic!());
+        assert!(matches!(full, Attempt::RejectedUnavailable(_)));
+        let unavailable = dispatch_outcome(denial("idempotency_receipts_unavailable"), &endpoint, "id", || {
+            dispatch_error(502, "peer_dispatch_outcome_unknown", &endpoint, "id")
+        });
+        assert!(matches!(unavailable, Attempt::Final(response) if response.status == 502));
     }
 
     #[test]

@@ -21,6 +21,7 @@ impl ScheduleStore {
         } else {
             run
         };
+        self.check_writer(self.snapshot(true)?.max_fence_epoch)?;
         match Ticket::begin_submitted(
             dir,
             "occurrence",

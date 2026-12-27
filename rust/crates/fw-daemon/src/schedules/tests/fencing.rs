@@ -127,6 +127,83 @@ fn stale_schedule_writer_cannot_tick_edit_notes_or_overwrite_a_new_owner() {
 }
 
 #[test]
+fn stale_store_cannot_reserve_tickets_and_can_refresh_its_lease_in_place() {
+    let dir = TempDir::new("schedule-ticket-fence");
+    let path = dir.path().join(SCHEDULES_FILE_NAME);
+    let old = ScheduleStore::open_fleet_once(&path, 1).unwrap();
+    let owner = ScheduleStore::open_fleet_once(&path, 2).unwrap();
+    let job = owner
+        .create(interval_req("owner", 60), OUTCOME_TEST_START_MS)
+        .unwrap();
+    let run = owner
+        .tick_due(job.next_run_at_ms.unwrap())
+        .unwrap()
+        .remove(0);
+    let stale = Some(StaleFenceEpoch {
+        incoming: 1,
+        current: 2,
+    });
+    let error = old.reserve_execution(&run).expect_err("stale reservation");
+    assert_eq!(error.stale_fence_epoch(), stale);
+    let submit = |name| {
+        old.submit(
+            CreateScheduleBody {
+                schedule: interval_req(name, 60),
+                client_request_id: Some("epoch-create".into()),
+                auto_retire: false,
+            },
+            OUTCOME_TEST_START_MS,
+        )
+    };
+    assert_eq!(submit("old").unwrap_err().stale_fence_epoch(), stale);
+    old.set_fleet_epoch(3);
+    old.reserve_execution(&run)
+        .unwrap()
+        .unwrap()
+        .confirm(200)
+        .unwrap();
+    let created = submit("new").unwrap();
+    let due = old.tick_due(created.next_run_at_ms.unwrap()).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].routing.fence_epoch, 3);
+    assert_eq!(
+        owner.pause(&job.id).unwrap_err().stale_fence_epoch(),
+        Some(StaleFenceEpoch {
+            incoming: 2,
+            current: 3
+        })
+    );
+}
+
+#[test]
+fn duplicate_at_iteration_limit_isolates_deadline_overflow_from_other_jobs() {
+    let store = ScheduleStore::in_memory();
+    store.set_fleet_epoch(1);
+    let mut req = interval_req("rewound", 60);
+    req.max_iterations = Some(2);
+    let job = store.create(req, OUTCOME_TEST_START_MS).unwrap();
+    let slot = job.next_run_at_ms.unwrap();
+    assert_eq!(store.tick_due(slot).unwrap().len(), 1);
+    let mut other = interval_req("healthy", 60);
+    other.max_iterations = Some(1);
+    let healthy = store.create(other, slot).unwrap();
+    store
+        .mutate_and_persist(|items| {
+            items.get_mut(&job.id).unwrap().next_run_at_ms = Some(slot);
+            Ok((true, ()))
+        })
+        .unwrap();
+    let due = store.tick_due(i64::MAX).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].schedule_id, healthy.id);
+    let paused = store.get(&job.id).unwrap().unwrap();
+    assert_eq!(paused.status, ScheduleStatus::Paused);
+    assert_eq!(paused.run_count, 1);
+    assert!(paused.next_run_at_ms.is_none());
+    assert!(paused.last_outcome.unwrap().contains("overflow"));
+}
+
+#[test]
 fn sqlite_fence_survives_snapshot_rollback_and_failed_cron_commit() {
     let dir = TempDir::new("schedule-sqlite-fence");
     let path = dir.path().join(SCHEDULES_FILE_NAME);

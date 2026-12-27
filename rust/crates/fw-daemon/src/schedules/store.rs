@@ -2,7 +2,7 @@
 
 use super::monitor::StoredMonitor;
 use super::validation::{
-    apply_routing, explicit_target, validate_core_id, validate_display_timezone,
+    apply_routing, explicit_target, schedule_target, validate_core_id, validate_display_timezone,
     validate_optional_id, validate_prompt, validate_requested_status,
 };
 use super::*;
@@ -32,7 +32,7 @@ pub(super) struct PersistedSchedules {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ScheduleSnapshot {
-    max_fence_epoch: u64,
+    pub(super) max_fence_epoch: u64,
     pub(super) records: BTreeMap<String, ScheduleRecord>,
     // Delegate root -> remaining thread targets. An empty list still needs a delegate scan.
     orphan_retries: BTreeMap<String, Vec<String>>,
@@ -57,7 +57,7 @@ fn generate_schedule_id(
 
 #[derive(Debug)]
 pub struct ScheduleStore {
-    pub(super) fleet_epoch: Option<u64>,
+    fleet_epoch: Mutex<Option<u64>>,
     pub(super) path: Option<PathBuf>,
     items: Mutex<ScheduleSnapshot>,
     // Guarded in items -> revision order. Never use metadata as evidence of equality.
@@ -90,7 +90,7 @@ impl ScheduleStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            fleet_epoch: None,
+            fleet_epoch: Mutex::default(),
             revision: Mutex::default(),
             memory_state: Default::default(),
             #[cfg(test)]
@@ -120,7 +120,7 @@ impl ScheduleStore {
     fn open_at(path: &Path, fleet_epoch: Option<u64>) -> Result<Self, ScheduleError> {
         let store = Self {
             path: Some(path.to_owned()),
-            fleet_epoch,
+            fleet_epoch: Mutex::new(fleet_epoch),
             ..Self::in_memory()
         };
         let current = store.snapshot(true)?.max_fence_epoch;
@@ -132,6 +132,16 @@ impl ScheduleStore {
             eprintln!("warning: stale schedule notes and monitor rows were not removed: {err}");
         }
         Ok(store)
+    }
+
+    pub(super) fn fleet_epoch(&self) -> Option<u64> {
+        *self.fleet_epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep one epoch across the writer check, occurrence IDs and durable commit.
+    pub fn set_fleet_epoch(&self, epoch: u64) {
+        let _items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        *self.fleet_epoch.lock().unwrap_or_else(|e| e.into_inner()) = Some(epoch);
     }
 
     fn read_records(path: &Path) -> Result<ScheduleSnapshot, ScheduleError> {
@@ -336,7 +346,7 @@ impl ScheduleStore {
         let mut map = self.snapshot(true)?;
         self.check_writer(map.max_fence_epoch)?;
         let mut staged = map.clone();
-        staged.max_fence_epoch = self.fleet_epoch.unwrap_or_default();
+        staged.max_fence_epoch = self.fleet_epoch().unwrap_or_default();
         let (changed, result) = f(&mut staged)?;
         if changed {
             self.cascade_state(&map.records, &staged.records, || self.persist_locked(&staged))?;
@@ -387,6 +397,7 @@ impl ScheduleStore {
         let id = generate_schedule_id(&BTreeMap::new())?;
         let target = schedule_target(&body.schedule)?;
         let scope = format!("schedule/{}", target.as_deref().unwrap_or_default());
+        self.check_writer(self.snapshot(true)?.max_fence_epoch)?;
         let admission = if body.auto_retire {
             Ticket::begin_submitted(dir, &scope, &key, &(&body.schedule, true), &id, None)?
         } else {
@@ -769,12 +780,6 @@ impl ScheduleRecord {
         };
         since.is_some_and(|at| now_ms.saturating_sub(at) >= GRACE_MS)
     }
-}
-
-fn schedule_target(req: &CreateScheduleRequest) -> Result<Option<String>, ScheduleError> {
-    (req.route == RunRoute::Thread)
-        .then(|| schedule_output::target(req.target_thread_id.clone().unwrap_or_default()))
-        .transpose()
 }
 
 #[test]

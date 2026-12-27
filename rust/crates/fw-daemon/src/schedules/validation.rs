@@ -3,6 +3,12 @@
 use super::preview::parse_preview_timezone;
 use super::*;
 
+pub(super) fn schedule_target(req: &CreateScheduleRequest) -> Result<Option<String>, ScheduleError> {
+    (req.route == RunRoute::Thread)
+        .then(|| schedule_output::target(req.target_thread_id.clone().unwrap_or_default()))
+        .transpose()
+}
+
 pub(super) fn validate_short_label(
     label: &str,
     field: &str,
