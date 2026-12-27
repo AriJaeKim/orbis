@@ -89,10 +89,7 @@ fn prune(dir: &Path, current: &Path, now: SystemTime, reserve: bool) -> io::Resu
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(number) = stem.parse::<u64>() else {
-            continue;
-        };
-        if number == 0 || number.to_string() != stem {
+        if !crate::schedules::occurrence::valid_artifact_stem(stem) {
             continue;
         }
         if path.extension().and_then(|s| s.to_str()) != Some("full")

@@ -10,12 +10,12 @@ pub(super) fn validate_short_label(
 ) -> Result<String, ScheduleError> {
     let trimmed = label.trim();
     if trimmed.is_empty() || trimmed.len() > max_len {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "{field} must be 1..={max_len} chars"
         )));
     }
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "{field} must not contain control characters"
         )));
     }
@@ -38,7 +38,7 @@ pub(super) fn validate_optional_id(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
             {
-                return Err(ScheduleError::InvalidInput(format!("invalid {field}")));
+                return Err(ScheduleError::invalid_input(format!("invalid {field}")));
             }
             Ok(Some(trimmed.to_owned()))
         }
@@ -48,7 +48,7 @@ pub(super) fn validate_optional_id(
 pub(super) fn validate_prompt(raw: &str) -> Result<String, ScheduleError> {
     let prompt = raw.trim();
     if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "prompt must be 1..={MAX_PROMPT_BYTES} bytes"
         )));
     }
@@ -90,7 +90,7 @@ pub fn validate_reasoning_effort(raw: Option<String>) -> Result<Option<String>, 
             if VALID_REASONING_EFFORTS.contains(&normalized.as_str()) {
                 Ok(Some(normalized))
             } else {
-                Err(ScheduleError::InvalidInput(format!(
+                Err(ScheduleError::invalid_input(format!(
                     "reasoning_effort must be one of: {}",
                     VALID_REASONING_EFFORTS.join(", ")
                 )))
@@ -229,12 +229,12 @@ pub(super) fn apply_routing(
         RunRoute::Backlog => "backlog",
     };
     if target_given {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "target_thread_id cannot be set when route is {label}"
         )));
     }
     if record.category == ScheduleCategory::ModelCalibration || record.core_id.is_some() {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "route {label} is not available for calibration or core schedules"
         )));
     }

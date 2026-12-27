@@ -334,8 +334,22 @@ impl ScheduleStore {
         update: ScheduleIncidentUpdate,
         now_ms: i64,
     ) -> Result<ScheduleIncident, ScheduleError> {
+        self.mutate_and_persist(|records| {
+            let mut row = self.edit_incident(id, update, now_ms)?;
+            row.schedule_name = records.get(&row.schedule_id)
+                .ok_or_else(|| ScheduleError::NotFound(id.to_string()))?.name.clone();
+            Ok((false, row))
+        })
+    }
+
+    fn edit_incident(
+        &self,
+        id: i64,
+        update: ScheduleIncidentUpdate,
+        now_ms: i64,
+    ) -> Result<ScheduleIncident, ScheduleError> {
         let missing = || ScheduleError::NotFound(id.to_string());
-        let mut row = self
+        self
             .with_state_db(Access::Edit, |conn| {
                 if !sql(table_exists(conn))? {
                     return Err(missing());
@@ -364,8 +378,6 @@ impl ScheduleStore {
                 sql(trim_resolved(conn, &row.schedule_id))?;
                 Ok(row)
             })?
-            .ok_or_else(missing)?;
-        row.schedule_name = self.get(&row.schedule_id)?.ok_or_else(missing)?.name;
-        Ok(row)
+            .ok_or_else(missing)
     }
 }

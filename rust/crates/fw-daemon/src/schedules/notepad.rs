@@ -20,7 +20,7 @@ fn validate_key(raw: &str) -> Result<&str, ScheduleError> {
         || key.chars().count() > MAX_NOTEPAD_KEY_CHARS
         || key.chars().any(char::is_control)
     {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "notepad key must be 1..={MAX_NOTEPAD_KEY_CHARS} characters without control characters"
         )));
     }

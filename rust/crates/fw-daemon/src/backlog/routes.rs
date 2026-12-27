@@ -44,6 +44,9 @@ pub(super) fn failure(err: Error) -> Response {
     match err {
         Error::Invalid => error(400, "invalid_backlog_request"),
         Error::Conflict => error(409, "backlog_conflict"),
+        Error::StaleFenceEpoch(epoch) => json_response(409, &json!({
+            "error": "stale_fence_epoch", "incoming": epoch.incoming, "current": epoch.current,
+        })),
         Error::Missing => error(404, "backlog_not_found"),
         Error::Unavailable => error(503, "backlog_unavailable"),
     }
