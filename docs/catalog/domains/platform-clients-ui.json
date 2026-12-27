@@ -82,7 +82,7 @@
     {
       "id": "fleet-threads",
       "status": "Live & Wired",
-      "summary": "**Network activity** · {status}. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides.",
+      "summary": "**Network activity** · {status}. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides. Web pauses polling when Fleet is inactive or the page is hidden and refreshes on return.",
       "title": "Network activity",
       "wiring_checks": [
         [
@@ -116,6 +116,70 @@
         [
           "rust/crates/fw-daemon/src/live_routes/fleet_threads.rs",
           "tailnet_dispatch::request::<()>("
+        ],
+        [
+          "web/assets/bundles/fleet-threads.js",
+          "fwVisibleInterval(refresh, POLL_MS)"
+        ],
+        [
+          "web/assets/bundles/fleet-threads.js",
+          "return pause()"
+        ]
+      ]
+    },
+    {
+      "id": "desktop-window-recovery",
+      "status": "Live & Wired",
+      "summary": "**Desktop window and recovery** · {status}. Closing the [desktop window](../desktop/src-tauri/src/window_shell.rs) hides it when the Windows or macOS tray is ready. On Linux, closing quits. Periodic refresh pauses while hidden and resumes on return. The app offers a daemon recovery card and records the latest redacted panic locally in `desktop-last-panic.txt`.",
+      "title": "Desktop window and recovery",
+      "wiring_checks": [
+        [
+          "desktop/src-tauri/src/lib.rs",
+          "window_shell::setup(app, instance)"
+        ],
+        [
+          "desktop/src-tauri/src/window_shell.rs",
+          "build_tray(app).is_ok()"
+        ],
+        [
+          "desktop/src/App.tsx",
+          "startVisibleInterval("
+        ],
+        [
+          "desktop/src/App.tsx",
+          "<DaemonRecoveryCard"
+        ],
+        [
+          "desktop/src-tauri/src/lib.rs",
+          "crash_report::install()"
+        ],
+        [
+          "desktop/src-tauri/src/crash_report.rs",
+          "desktop-last-panic.txt"
+        ]
+      ]
+    },
+    {
+      "id": "android-server-reconnect",
+      "status": "Live & Wired",
+      "summary": "**Android reconnect** · {status}. The `com.fleetwatch.app` shell rechecks connectivity on VPN and network changes. [MainActivity](../android/fw-app/src/com/fleetwatch/app/MainActivity.java) also probes saved servers after a transport failure on the same network. Certificate and HTTP errors do not trigger that retry.",
+      "title": "Android reconnect",
+      "wiring_checks": [
+        [
+          "android/fw-app/src/com/fleetwatch/app/MainActivity.java",
+          "connectionState.onVpnLost("
+        ],
+        [
+          "android/fw-app/src/com/fleetwatch/app/MainActivity.java",
+          "if (decision.retryTransport) probeServers("
+        ],
+        [
+          "android/fw-app/src/com/fleetwatch/app/MainActivity.java",
+          "connectionState.beginProbe("
+        ],
+        [
+          "android/fw-app/src/com/fleetwatch/app/ConnectionStateDecider.java",
+          "!failure.retryTransport && decision.retryTransport"
         ]
       ]
     }
