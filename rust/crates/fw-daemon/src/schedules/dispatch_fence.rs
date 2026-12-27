@@ -11,6 +11,22 @@ pub(super) fn by_epoch<T>(items: Vec<T>, epoch: impl Fn(&T) -> u64) -> impl Iter
 
 #[cfg(test)]
 thread_local!(static BEFORE_LAUNCH_GUARD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default());
+#[cfg(test)]
+thread_local!(static BEFORE_WRITER_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default());
+
+/// Name a refused reservation at its source: the vote can recover before the
+/// writer is checked again, so that check cannot tell why it was refused.
+/// Only a claim that may exist, or can never be granted, spends the run.
+pub(super) fn reservation_refusal(
+    attempt: &prompt_context::Attempt,
+    error: crate::failover_leases::ReservationError,
+) -> String {
+    if error == crate::failover_leases::ReservationError::Unavailable {
+        return "authority_unavailable".into();
+    }
+    attempt.fence();
+    "lease_fenced".into()
+}
 
 impl super::super::service::RetryState {
     // The store settled this occurrence, so nothing is left to hold for it.
@@ -40,6 +56,32 @@ impl ScheduleService {
             self.store.set_fleet_epoch(epoch);
         }
         Ok(())
+    }
+
+    /// A lease check after reservation. Nothing was submitted, so losing the
+    /// vote here is a gap to wait out. Lost terms are caught by the writer.
+    pub(super) fn recheck_lease(&self) -> Result<(), &'static str> {
+        self.check_lease().map_err(|reason| match reason {
+            "lease_fenced" => "authority_unavailable",
+            other => other,
+        })
+    }
+
+    /// The writer check that settles a finished dispatch attempt.
+    pub(super) fn settle_writer(
+        &self, epoch: u64,
+    ) -> Result<Option<fw_core::storage::SidecarLock>, &'static str> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_WRITER_CHECK.take() {
+            hook();
+        }
+        self.guard_writer(epoch)
+    }
+
+    /// Run `hook` once, after this thread's next attempt and before its writer check.
+    #[cfg(test)]
+    pub(in crate::schedules) fn before_writer_check(hook: impl FnOnce() + 'static) {
+        BEFORE_WRITER_CHECK.set(Some(Box::new(hook)));
     }
 
     // A previously standalone busy attempt never held a fleet reservation.

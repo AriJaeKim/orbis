@@ -428,12 +428,9 @@ impl ScheduleService {
                     // Only reuse a stamp this attempt actually replicated. A standalone busy
                     // attempt has no claim on a stamp transferred from a later owner.
                     if !reserved.get() || !b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms) {
-                        let Ok(claim) = b.reserve_for_epoch("schedules",
-                            &run.schedule_id, run.scheduled_for_ms, Some(epoch),
-                        ) else {
-                            attempt.fence();
-                            return Err("lease_fenced".into());
-                        };
+                        let claim = b
+                            .reserve_for_epoch("schedules", &run.schedule_id, run.scheduled_for_ms, Some(epoch))
+                            .map_err(|error| dispatch_fence::reservation_refusal(&attempt, error))?;
                         reserved.set(claim == crate::failover_leases::Reservation::Replicated);
                     }
                 }
@@ -446,7 +443,7 @@ impl ScheduleService {
                     if admission_expired() {
                         return Err(admission_timeout(effective_mode).into());
                     }
-                    self.check_lease()?;
+                    self.recheck_lease()?;
                 }
                 if backlog {
                     let _guard = self.guard_launch(epoch)?;
@@ -471,7 +468,7 @@ impl ScheduleService {
                     if admission_expired() {
                         return Err(admission_timeout(effective_mode).into());
                     }
-                    self.check_lease()?;
+                    self.recheck_lease()?;
                     drop(self.guard_launch(epoch)?);
                     let reply = attempt.launch(|| self.dispatcher.dispatch_observed(&task))?;
                     if evidence && !crate::cores::verified(&reply) {
@@ -492,7 +489,7 @@ impl ScheduleService {
                 retries.running.remove(&run.occurrence_id);
                 retries.boot_ms()
             };
-            let writer = self.guard_writer(epoch);
+            let writer = self.settle_writer(epoch);
             if matches!(writer, Err("term_changed")) {
                 if let Some(ticket) = ticket {
                     let _ = if attempt.launched() { ticket.unknown() } else { ticket.release() };
@@ -506,9 +503,7 @@ impl ScheduleService {
             // A vote gap at the launch guard submitted nothing, so it can be retried.
             let deferrable = |reason: &str| {
                 is_deferrable_admission(effective_mode, reason)
-                    || (!attempt.launched()
-                        && (reason == "authority_unavailable"
-                            || (reason == "lease_fenced" && writer.is_err())))
+                    || (!attempt.launched() && reason == "authority_unavailable")
             };
             if let Some(ticket) = ticket
                 && let Err(e) = receipts::settle(

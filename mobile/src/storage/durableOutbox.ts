@@ -14,6 +14,11 @@ export function permanentRejection(error: DaemonError) {
     || (error.status === 409 && PERMANENT_CONFLICTS.has(error.code ?? ''));
 }
 
+/** A steer with no turn ID would land in whatever turn is running now, so never replay one unasked. */
+export const unboundSteer = (row: OutboxItem) =>
+  row.state === 'pending' && row.deliveryMode === 'steer' && !row.expectedRequestId;
+export const UNBOUND_STEER = 'Not sent. The turn it was meant for may have ended. Retry sends it now.';
+
 /** `settle` still writes after the session ended. Only writes that stop a send may use it. */
 export function durableOutbox(access: Access, settle: Access, client: DaemonClient, url: string, uuid: () => string,
   onTransient?: () => void): DurableOutbox {
@@ -77,9 +82,15 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
       const pending = await access(db => db.getAllAsync(
         "SELECT 1 FROM durable_outbox WHERE client_request_id=? AND state='pending'", requestId));
       if (!pending.length) continue;
+      if (unboundSteer(item)) {
+        const followUps = rows.some(r => r !== item && r.state === 'pending' && r.threadId === threadId);
+        await markFailed(requestId, UNBOUND_STEER, followUps);
+        if (followUps) blocked.add(threadId);
+        continue;
+      }
       try {
         if (item.deliveryMode === 'steer') {
-          await client.steerThread(threadId, prompt, requestId, item.expectedRequestId ?? undefined);
+          await client.steerThread(threadId, prompt, requestId, item.expectedRequestId!);
         } else {
           await client.sendPrompt(threadId, prompt, { requestId, uploadIds });
         }

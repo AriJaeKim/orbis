@@ -473,3 +473,17 @@ fn byte_limited_summary_resumes_at_first_whole_row_that_did_not_fit() {
         assert!(threads_list_query(Some(invalid)).is_err());
     }
 }
+
+#[test]
+fn empty_page_envelope_is_held_to_max_bytes() {
+    let query = |max_bytes| ThreadsListQuery {
+        max_bytes: Some(max_bytes),
+        summary: true,
+        ..Default::default()
+    };
+    let rows: [u8; 0] = [];
+    let size = page(&rows, &query(usize::MAX), 0).ok().unwrap().len();
+    assert_eq!(page(&rows, &query(size), 0).ok().unwrap().len(), size);
+    let refused = page(&rows, &query(size - 1), 0).err().unwrap();
+    assert_eq!(refused.status, 413);
+}

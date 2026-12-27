@@ -414,14 +414,28 @@ impl WorkloadBalancer {
         if !self.fence.exists()? {
             return None;
         }
-        let (peer, next) = self.begin_drain()?;
-        let peer = peer?;
+        // An outstanding renewal may already be persisted by the peer but not
+        // here, so a drain cut now could reuse its epoch and be rejected.
+        let ready = match self.fence.outgoing.try_lock() {
+            Ok(_serial) => {
+                let (peer, next) = self.begin_drain()?;
+                Some((peer?, next))
+            }
+            Err(_) => None,
+        };
         let (done, completion) = std::sync::mpsc::sync_channel(1);
         let b = self.clone();
         std::thread::Builder::new()
             .name("lease-handoff".into())
             .spawn(move || {
-                let _ = b.fence.send(&peer, Some(&next), || {});
+                let handoff = ready.or_else(|| {
+                    let _serial = b.fence.outgoing.lock().ok()?;
+                    let (peer, next) = b.begin_drain()?;
+                    Some((peer?, next))
+                });
+                if let Some((peer, next)) = handoff {
+                    let _ = b.fence.send(&peer, Some(&next), || {});
+                }
                 drop(b);
                 let _ = done.send(());
             })

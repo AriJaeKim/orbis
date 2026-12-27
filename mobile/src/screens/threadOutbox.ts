@@ -1,7 +1,7 @@
 import { InvalidDaemonResponse, type DeliveredMode, type ThreadMessage } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { threadImages } from '../api/threadImages';
-import { permanentRejection } from '../storage/durableOutbox';
+import { permanentRejection, UNBOUND_STEER, unboundSteer } from '../storage/durableOutbox';
 import type { DurableOutbox, OutboxItem } from '../storage/types';
 import type { PendingReply } from './threadPreviews';
 
@@ -115,12 +115,15 @@ export class ThreadOutbox {
     // A failure that could not be written, such as one that raced the switch, still counts.
     const unwritten = (row: OutboxItem) =>
       row.state === 'pending' ? carried?.failed.find(item => item.id === row.clientRequestId) : undefined;
+    const stranded = rows.filter(row => unboundSteer(row) && !unwritten(row));
+    const queue = rows.filter(row => row.state === 'pending' && !unwritten(row) && !unboundSteer(row)).map(fromRow);
     this.state = {
-      draft: carried?.draft ?? '', revision: 0, saving: [], sent: [],
-      queue: rows.filter(row => row.state === 'pending' && !unwritten(row)).map(fromRow),
+      draft: carried?.draft ?? '', revision: 0, saving: [], sent: [], queue,
       blocked: rows.filter(row => row.state === 'held').map(fromRow),
-      failed: rows.flatMap(row => row.state === 'failed' ? failedRow(row) : unwritten(row) ?? []),
-      held: rows.some(row => row.unconfirmed || unwritten(row))
+      failed: rows.flatMap(row => row.state === 'failed' ? failedRow(row) : unwritten(row)
+        ?? (stranded.includes(row) ? { ...fromRow(row), needsNewId: false, error: UNBOUND_STEER } : [])),
+      // Follow-ups must not overtake a stranded steer without the user.
+      held: rows.some(row => row.unconfirmed || unwritten(row)) || (stranded.length && queue.length)
         ? 'unconfirmed' : undefined,
       notices: carried?.notices.filter(item => item.error) ?? [],
     };
@@ -128,6 +131,7 @@ export class ThreadOutbox {
       const item = unwritten(row);
       if (item) void this.persistFailure(item.id, item.needsNewId ? 'prompt_id_conflict' : item.error);
     }
+    for (const row of stranded) void this.persistFailure(row.clientRequestId, UNBOUND_STEER);
   }
 
   snapshot = () => this.state;
@@ -321,7 +325,12 @@ export class ThreadOutbox {
     this.forced = false;
   }
 
-  private async discard(id: string) {
+  private async discard(id: string, releasePause = false) {
+    if (releasePause) {
+      // Both changes commit together. An ended session keeps the pause.
+      try { return await this.durable.discard(id, { threadId: this.threadId, action: 'release' }); }
+      catch { /* Still remove the delivered row below. */ }
+    }
     // A row that outlives its delivery is resent with the same ID and refused as a duplicate.
     try { await this.durable.discard(id); } catch { /* The daemon already has it. */ }
   }
@@ -421,6 +430,10 @@ export class ThreadOutbox {
   }
 
   private async steer(item: Submission) {
+    // Set when a pause covered this follow-up and nothing else is waiting on it.
+    let release = false;
+    const finalPause = () => this.state.held === 'unconfirmed'
+      && !this.state.queue.length && !this.state.saving.length;
     try {
       if (!item.steer) {
         await this.durable.setDelivery(item.id, 'steer', item.steerFor);
@@ -428,7 +441,10 @@ export class ThreadOutbox {
         item = { ...item, steer: true };
       }
       const { status } = await this.client.steerThread(this.threadId, item.text, item.id, item.steerFor);
-      await this.discard(item.id);
+      const atomic = finalPause();
+      // Drop the hold before the await, so a message submitted meanwhile is not covered by it.
+      if (atomic) this.update({ held: undefined });
+      await this.discard(item.id, atomic);
       this.update({ notices: [...this.state.notices, { id: item.id, text: item.text, deliveredMode: status }] });
     } catch (error) {
       if (conflict(error, 'thread_idle') || conflict(error, 'steer_turn_mismatch')) {
@@ -447,11 +463,18 @@ export class ThreadOutbox {
       } else if (error instanceof DaemonError && error.code === 'prompt_pending') {
         this.hold(item, 'busy', error.message);
       } else {
+        release = this.state.held === 'unconfirmed';
         this.failed(item, error);
       }
     }
+    release ||= this.state.held === 'unconfirmed';
     const waiting = this.state.queue.length || this.state.saving.length;
     this.update({ steering: undefined, held: waiting ? this.state.held : undefined });
+    // The pause also covers a parent that failed while this follow-up was settling.
+    if (release && !waiting) {
+      try { await this.durable.resumeThread(this.threadId); }
+      catch { /* A restart pauses the thread again, which is safe. */ }
+    }
     this.drain();
   }
 }

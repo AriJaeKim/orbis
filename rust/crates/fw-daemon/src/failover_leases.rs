@@ -263,6 +263,8 @@ pub(crate) enum Reservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReservationError {
     Refused,
+    /// No authority or no peer, and nothing was written. Safe to retry.
+    Unavailable,
     /// A voter may already have persisted the claim. Never retry it blindly.
     Unknown,
 }
@@ -487,23 +489,23 @@ impl WorkloadBalancer {
     pub(crate) fn reserve_for_epoch(
         &self, scope: &str, id: &str, stamp: i64, epoch: Option<u64>,
     ) -> Result<Reservation, ReservationError> {
-        use ReservationError::{Refused, Unknown};
+        use ReservationError::{Refused, Unavailable, Unknown};
         let f = &self.fence;
-        let _serial = f.outgoing.lock().map_err(|_| Refused)?;
-        let group = self.lease_links().ok_or(Refused)?;
-        let Some(state) = self.admission(&group).ok_or(Refused)? else {
+        let _serial = f.outgoing.lock().map_err(|_| Unavailable)?;
+        let group = self.lease_links().ok_or(Unavailable)?;
+        let Some(state) = self.admission(&group).ok_or(Unavailable)? else {
             return if epoch.unwrap_or_default() == 0 { Ok(Reservation::Standalone) } else { Err(Refused) };
         };
-        let old = state.local.lease.as_ref().ok_or(Refused)?;
+        let old = state.local.lease.as_ref().ok_or(Unavailable)?;
         // Check the same snapshot used for replication, after waiting for
         // any prior outgoing vote. A stale run cannot spend a new owner's slot.
         if epoch.is_some_and(|term| term != state.owner_epoch.unwrap_or(old.epoch)) {
             return Err(Refused);
         }
-        let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Refused)?;
+        let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Unavailable)?;
         next.reserve(scope, id, stamp).ok_or(Refused)?;
         // Replication can write locally, to the witness or to a peer before failing.
-        let mut failure = Refused;
+        let mut failure = Unavailable;
         f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;
         if self.lease_links().as_ref() != Some(&group) || !self.holds_reservation(scope, id, stamp) {
             return Err(Unknown);

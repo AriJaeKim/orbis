@@ -408,3 +408,82 @@ test('retrying a failed final discard clears the hold when the queue empties', a
   assert.equal(box.snapshot().held, undefined);
   assert.equal((await outbox.list())[0].unconfirmed, undefined);
 });
+
+test('an unbound steer is not replayed into a later turn after restart until retried', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async url => {
+    sent.push(url);
+    return response({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+      delivered_mode: 'steered', queued_count: 1 });
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const steer = await outbox.enqueue(prompt);
+  await outbox.setDelivery(steer, 'steer');
+  const followUp = await outbox.enqueue(prompt);
+  const restored = (await (await f.open()).active())!;
+  const box = new ThreadOutbox(prompt.threadId, {
+    client: restored.client, durable: restored.outbox, rows: await restored.outbox.list(),
+  });
+  t.after(() => box.dispose());
+  box.setOnline(true);
+  await restored.outbox.flush();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(box.snapshot().failed.map(item => item.id), [steer]);
+  assert.deepEqual(box.snapshot().queue.map(item => item.id), [followUp]);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  const [row] = await restored.outbox.list();
+  assert.equal(row.state, 'failed');
+  assert.equal(row.unconfirmed, true);
+});
+
+test('flush never replays an unbound steer', async t => {
+  let sends = 0;
+  const f = fixture(t, async () => { sends++; return response({ ok: true, reply: 'done' }); });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  await outbox.setDelivery(await outbox.enqueue(prompt), 'steer');
+  await outbox.flush();
+  assert.equal(sends, 0);
+  assert.equal((await outbox.list())[0].state, 'failed');
+});
+
+test('a delivered final follow-up clears the durable pause its failed parent set', async t => {
+  let fail!: () => void;
+  let accept!: () => void;
+  const parentGate = new Promise<void>(done => { fail = done; });
+  const steerGate = new Promise<void>(done => { accept = done; });
+  const f = fixture(t, async (url, init) => {
+    if (url.endsWith('/steer')) {
+      await steerGate;
+      return response({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+        delivered_mode: 'steered', queued_count: 1,
+        steer: { target_id: prompt.threadId, requestId: JSON.parse(init.body!).requestId, status: 'waiting', id: 'steer_abc' } });
+    }
+    await parentGate;
+    return conflict('boom', 500);
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox });
+  t.after(() => box.dispose());
+  box.setOnline(true);
+  const until = async (done: () => boolean | Promise<boolean>) => {
+    for (let i = 0; i < 500 && !await done(); i++) await new Promise(next => setTimeout(next, 5));
+    assert.ok(await done());
+  };
+  box.edit('parent');
+  box.submit(box.snapshot().revision);
+  await until(() => !!box.snapshot().prompt);
+  box.edit('follow up');
+  box.submit(box.snapshot().revision);
+  await until(() => !!box.snapshot().steering);
+  fail();
+  await until(() => box.snapshot().held === 'unconfirmed');
+  accept();
+  await until(async () => !box.snapshot().steering
+    && (await outbox.list()).every(row => !row.unconfirmed));
+  assert.equal(box.snapshot().held, undefined);
+  const rows = await (await (await f.open()).active())!.outbox.list();
+  assert.deepEqual(rows.map(row => [row.state, row.unconfirmed]), [['failed', undefined]]);
+});

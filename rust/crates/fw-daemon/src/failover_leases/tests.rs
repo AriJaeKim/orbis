@@ -34,7 +34,7 @@ fn machine(id: &str) -> Arc<WorkloadBalancer> {
     b
 }
 
-fn connect(a: &Arc<WorkloadBalancer>, b: &Arc<WorkloadBalancer>) {
+pub(crate) fn connect(a: &Arc<WorkloadBalancer>, b: &Arc<WorkloadBalancer>) {
     *a.fence.remote.lock().unwrap() = Some(Arc::downgrade(b));
     *b.fence.remote.lock().unwrap() = Some(Arc::downgrade(a));
 }
@@ -276,7 +276,7 @@ fn missing_ack_denies_launch_and_stale_cas_cannot_resurrect_owner() {
     let (a, b) = pair();
     let s = a.fence.read().unwrap();
     *a.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
-    assert_eq!(a.reserve_launch("schedules", "a", 123), Err(ReservationError::Refused));
+    assert_eq!(a.reserve_launch("schedules", "a", 123), Err(ReservationError::Unavailable));
     assert_eq!(a.fence.read().unwrap(), s);
     connect(&a, &b);
     transfer(&a, &b);
@@ -376,6 +376,34 @@ fn no_election_on_cold_partition_or_ambiguous_membership() {
     connect(&a, &b);
     assert!(poll(&a).is_none());
     assert!(poll(&b).is_none());
+}
+
+/// The peer stops answering while this computer's last vote is still fresh.
+pub(crate) fn unreach(b: &WorkloadBalancer) {
+    *b.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
+}
+
+#[test]
+fn drain_waits_for_a_renewal_the_peer_persisted_but_this_computer_has_not() {
+    let (a, b) = pair();
+    let (entered, in_vote) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    after_vote(&a, move || {
+        entered.send(()).unwrap();
+        released.recv_timeout(std::time::Duration::from_secs(20)).is_ok()
+    });
+    let renewing = a.clone();
+    let renewal = std::thread::spawn(move || poll(&renewing));
+    in_vote.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert!(current(&b).epoch > current(&a).epoch);
+    // Shutdown fences at once, without waiting for the renewal.
+    let completion = a.drain_lease().unwrap();
+    assert!(!a.can_dispatch());
+    release.send(()).unwrap();
+    completion.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    renewal.join().unwrap();
+    assert!(current(&b).draining);
+    assert_eq!(current(&b), current(&a));
 }
 
 pub(crate) fn lose_vote(b: &WorkloadBalancer) {

@@ -200,26 +200,27 @@ fn background_run_refused_in_a_vote_gap_still_times_out_and_drops_its_claim() {
     assert!(service.lock_retries().waiting.is_empty());
 }
 
+// `durable_claim` runs between the first writer check and the reservation.
+struct Gap {
+    voter: Arc<crate::workload_balancer::WorkloadBalancer>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    runs: Arc<DurableToggleDispatcher>,
+}
+impl ScheduleDispatcher for Gap {
+    fn durable_claim(&self) -> bool {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            crate::failover_leases::tests::lose_vote(&self.voter);
+        }
+        true
+    }
+    fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+        self.runs.dispatch(run)
+    }
+}
+
 #[test]
 fn vote_loss_before_reservation_or_a_later_batch_run_stays_pending_in_the_original_term() {
-    use crate::failover_leases::tests::{lose_vote, pair, poll};
-    // `durable_claim` runs between the first writer check and the reservation.
-    struct Gap {
-        voter: Arc<crate::workload_balancer::WorkloadBalancer>,
-        armed: Arc<std::sync::atomic::AtomicBool>,
-        runs: Arc<DurableToggleDispatcher>,
-    }
-    impl ScheduleDispatcher for Gap {
-        fn durable_claim(&self) -> bool {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                lose_vote(&self.voter);
-            }
-            true
-        }
-        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
-            self.runs.dispatch(run)
-        }
-    }
+    use crate::failover_leases::tests::{pair, poll};
     let dir = crate::storage::tests::TempDir::new("reservation-vote-loss");
     let runs = Arc::new(DurableToggleDispatcher::default());
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -250,4 +251,54 @@ fn vote_loss_before_reservation_or_a_later_batch_run_stays_pending_in_the_origin
     assert_eq!(dev.drain_manual(now + 3).succeeded, 2);
     assert_eq!(runs.runs.lock().unwrap().len(), 2);
     assert!(dev.lock_retries().manual_claims.is_empty());
+}
+
+#[test]
+fn unreachable_peer_at_reservation_defers_while_the_vote_is_still_fresh() {
+    use crate::failover_leases::tests::{connect, pair, unreach};
+    let dir = crate::storage::tests::TempDir::new("unreachable-reservation");
+    let runs = Arc::new(DurableToggleDispatcher::default());
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(runs.clone()))
+        .into_edit_only();
+    let (a, b) = pair();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "offline", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    unreach(&a);
+    let report = dev.drain_manual(now + 2);
+    assert_eq!((report.deferred_busy, report.failed), (1, 0));
+    assert!(a.schedule_epoch().is_ok(), "the owner's vote has not lapsed");
+    let stored = || dev.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored().run_history[0].status, OccurrenceStatus::Pending);
+    connect(&a, &b);
+    assert_eq!(dev.drain_manual(now + 3).succeeded, 1);
+    assert_eq!(runs.runs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn vote_recovering_before_the_writer_check_still_defers() {
+    use crate::failover_leases::tests::{pair, poll};
+    let dir = crate::storage::tests::TempDir::new("recovered-reservation");
+    let runs = Arc::new(DurableToggleDispatcher::default());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (a, _b) = pair();
+    let gap = Gap { voter: a.clone(), armed: armed.clone(), runs: runs.clone() };
+    let access =
+        ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(gap)).into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "recovered", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let voter = a.clone();
+    ScheduleService::before_writer_check(move || poll(&voter).unwrap());
+    let report = dev.drain_manual(now + 2);
+    assert_eq!((report.deferred_busy, report.failed), (1, 0));
+    let stored = || dev.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored().run_history[0].status, OccurrenceStatus::Pending);
+    assert_eq!(dev.drain_manual(now + 3).succeeded, 1);
+    assert_eq!(runs.runs.lock().unwrap().len(), 1);
 }
