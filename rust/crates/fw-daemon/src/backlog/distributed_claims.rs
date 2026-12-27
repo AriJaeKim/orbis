@@ -399,7 +399,7 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     Ok(Some((200, json!({
         "ok": true, "item": caller.view(tx, id)?, "lease_id": lease,
         "claimed_by_host": by.host, "worker_id": by.id, "expires_at": timestamp(expires)?,
-        "claim_fence_epoch": schema::fence_epoch(tx, id)?,
+        "claim_fence_epoch": fencing::fence_epoch(tx, id)?,
     }))))
 }
 
@@ -751,9 +751,9 @@ pub(super) fn execute<A: LedgerAccess>(
         _ => access.with_ledger(|db| {
             db.write(|tx| {
                 let now = sweep(tx, clock())?;
-                if op != Op::SplitSlice && let Some(token) = schema::take_fence(&mut request)? {
+                if op != Op::SplitSlice && let Some(token) = fencing::take_fence(&mut request)? {
                     load(tx, req_id()?, &caller)?;
-                    if let Some(stale) = schema::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
+                    if let Some(stale) = fencing::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
                 }
                 match op {
                     Op::SplitSlice => split(tx, body(request)?, now, &caller),

@@ -16,6 +16,7 @@ impl State {
         let ids = self.ids();
         let mut epoch = 1;
         let mut claims = BTreeMap::new();
+        let mut backlog = None;
         let mut witness = store.map(String::from);
         if let Some(old) = &self.local.lease {
             let witnessed = missing.is_some() && old.witness.is_some();
@@ -66,6 +67,12 @@ impl State {
             }
             epoch = old.epoch.checked_add(1)?;
             claims.clone_from(&old.claims);
+            backlog.clone_from(&old.backlog);
+            if &old.owner_node != me
+                && let Some(log) = &mut backlog
+            {
+                log.term = epoch;
+            }
         } else if missing.is_some() || ids.first()? != me {
             return None;
         }
@@ -82,6 +89,7 @@ impl State {
             witness,
             scopes: SCOPES.map(String::from).into(),
             claims,
+            backlog,
         })
     }
 
@@ -146,7 +154,7 @@ impl Fence {
                 if s.local.lease.as_ref().is_some_and(behind) {
                     s = self.change(|state| {
                         let lease = state.local.lease.as_mut().filter(|l| behind(l))?;
-                        lease.absorb(&next.claims);
+                        lease.absorb(next);
                         Some(())
                     })?;
                     continue;

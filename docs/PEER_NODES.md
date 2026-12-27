@@ -287,6 +287,39 @@ while any child is unfinished. A split without a parent has no such check, so lo
 Main before you repeat it. Schedule failover does not move Main. To change Main, stop the workers and
 run `backlog main` again on every computer.
 
+### Claims that follow the failover lease
+
+Optionally, the holder of the schedule and backlog failover lease can grant
+claims, so that claims survive a replaced computer. Upgrade every member, set up
+failover as above, then run this on each one.
+
+```sh
+fleet-watch backlog main lease_leader
+```
+
+The leader sends each claim, renewal, release and completion to every eligible
+successor before it reports success. Replies carry `leader_epoch`, which changes
+only when leadership does. Send it back to have a request from before a
+replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
+`claim_fence_epoch` is refused with 409 `stale_fencing_token`.
+
+- Every member needs the same items under the same IDs, repositories and titles.
+  Items are not copied. A difference refuses claims with `leader_ledger_diverged`.
+- Without a lease holder, claims are refused (`lease_fenced`). Two computers need
+  a witness to replace an offline leader.
+- `replication_unconfirmed` means that a successor did not confirm. Retry after
+  the next lease poll. An unconfirmed claim expires unless the retry replicates it.
+- A new leader gives each held claim the time it had left when last replicated.
+- `split-slice` and automatic refill are off in this mode. Closing an item with
+  `PATCH` or a collector is not replicated.
+- Only the leader's ledger is current. Lists on other computers can lag.
+- Linked computers that can read the lease can read claim lease IDs.
+- The lease holds a limited number of claimed items, roughly a thousand. Entries
+  are never removed, and a full log refuses further claims.
+- To opt out, run `fleet-watch backlog main clear` or choose a fixed Main. A lease
+  that has a claim log keeps it, so do not downgrade a member without removing
+  its `failover-leases.json` while all members are stopped.
+
 ## Check results
 
 Choose **View result** for a worker on its peer card or use

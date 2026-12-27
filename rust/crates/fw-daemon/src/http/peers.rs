@@ -663,7 +663,7 @@ pub(super) fn respond(
                 let name = linked_peer("unlinked_peer")?;
                 let store = toggles.ok_or_else(|| error(503, "backlog_unavailable"))?;
                 let projects = shared_projects(toggles, &sharing.shared_project_ids)?;
-                Ok(crate::backlog::receive(store, &name, &projects, head.body))
+                Ok(crate::backlog::receive(store, b, &name, &projects, head.body))
             }
             ("GET", Some("scope=projects")) => {
                 bind_linked_if_present()?;

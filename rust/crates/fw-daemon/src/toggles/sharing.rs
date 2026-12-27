@@ -57,6 +57,8 @@ impl PeerSharingOverrides {
 
 /// `backlog_main` value of the computer that owns the shared backlog.
 pub const LOCAL_MAIN: &str = "local";
+/// `backlog_main` value that lets the failover lease owner grant claims.
+pub const LEASE_LEADER: &str = "lease_leader";
 
 impl FleetSharingConfig {
     /// Require explicit per-peer enrollment even when services default to on.

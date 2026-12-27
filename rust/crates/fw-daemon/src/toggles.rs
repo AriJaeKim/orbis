@@ -50,7 +50,7 @@ pub(crate) use routes::{map_toggle_error, pace_models, respond_toggles};
 pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
 pub use sharing_patch::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
-    PeerSharingOverridesPatch, LOCAL_MAIN,
+    PeerSharingOverridesPatch, LEASE_LEADER, LOCAL_MAIN,
 };
 pub use state::{
     AutoDelegationSettings, MaximizeUsageModules, MaximizeUsageSettings, PaceGoal, TogglePatch,

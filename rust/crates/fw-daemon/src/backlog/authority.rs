@@ -5,9 +5,11 @@
 use super::{
     Ledger,
     distributed_claims::{self, Caller, Op},
+    replication,
 };
 use crate::http::{Head, Response, error, json_response, parse_json_body_with_limit};
-use crate::toggles::{LOCAL_MAIN, ToggleStore};
+use crate::toggles::{LEASE_LEADER, LOCAL_MAIN, ToggleStore};
+use crate::failover_leases::backlog_log::LeaderRoute;
 use crate::workload_balancer::{WorkloadBalancer, linked::SharedProject};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,8 @@ const MAX_BODY_BYTES: usize = crate::feature_requests::MAX_FEATURE_REQUEST_BODY_
 enum Authority {
     Main,
     Peer(String),
+    /// Whoever holds the failover lease.
+    Leader,
 }
 
 fn resolve(dir: &Path) -> Result<Authority, &'static str> {
@@ -30,6 +34,7 @@ fn resolve(dir: &Path) -> Result<Authority, &'static str> {
         .backlog_main;
     match main {
         Some(name) if name == LOCAL_MAIN => Ok(Authority::Main),
+        Some(name) if name == LEASE_LEADER => Ok(Authority::Leader),
         Some(name) => Ok(Authority::Peer(name)),
         // A computer without links has nobody to collide with.
         None if WorkloadBalancer::has_stored_links(dir) == Some(false) => Ok(Authority::Main),
@@ -37,16 +42,18 @@ fn resolve(dir: &Path) -> Result<Authority, &'static str> {
     }
 }
 
-/// True when this computer must ask Main, which can block on the network.
+/// True when the request can block on the network: Main is another computer,
+/// or the lease leader has to replicate before it answers.
 pub(crate) fn forwards(store: &ToggleStore) -> bool {
-    matches!(resolve(store.state_dir()), Ok(Authority::Peer(_)))
+    matches!(resolve(store.state_dir()), Ok(Authority::Peer(_) | Authority::Leader))
 }
 
 /// Automatic refill leases tasks too. A computer that follows Main never starts its own.
 /// `main_not_configured` does not hold refill: linked computers used refill on their own ledgers
 /// before Main existed, and no computer grants claims from those ledgers until Main is chosen.
 pub(super) fn refill_held(dir: &Path) -> bool {
-    matches!(resolve(dir), Ok(Authority::Peer(_)) | Err("backlog_unavailable"))
+    // Refill claims are not in the leader's log, so it could lease a task twice.
+    matches!(resolve(dir), Ok(Authority::Peer(_) | Authority::Leader) | Err("backlog_unavailable"))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -93,7 +100,7 @@ pub(super) fn respond(head: &Head, dir: &Path) -> Response {
             Ok(asked) => grant(dir, asked, Caller::Local),
             Err(response) => response,
         },
-        Ok(Authority::Peer(_)) => error(503, "main_unreachable"),
+        Ok(Authority::Peer(_) | Authority::Leader) => error(503, "main_unreachable"),
         Err(code) => error(503, code),
     }
 }
@@ -101,7 +108,12 @@ pub(super) fn respond(head: &Head, dir: &Path) -> Response {
 /// Runs on the bounded peer worker. Never falls back to the local ledger.
 pub(crate) fn forward(head: &Head, balancer: &WorkloadBalancer) -> Response {
     let main = match resolve(balancer.state_dir()) {
-        Ok(Authority::Peer(name)) => name,
+        Ok(Authority::Peer(name)) => Some(name),
+        Ok(Authority::Leader) => match balancer.leader_route() {
+            Some(LeaderRoute::Peer(name)) => Some(name),
+            Some(LeaderRoute::Local) => None,
+            None => return error(503, "lease_fenced"),
+        },
         // The setting changed after the request was routed here.
         Ok(Authority::Main) => return error(503, "main_changed"),
         Err(code) => return error(503, code),
@@ -114,7 +126,22 @@ pub(crate) fn forward(head: &Head, balancer: &WorkloadBalancer) -> Response {
     if matches!(asked.op, Op::Claim | Op::ClaimNext) && crate::estop::active(balancer.state_dir()) {
         return error(503, crate::estop::BLOCKED);
     }
+    let Some(main) = main else {
+        return lead(balancer, asked, Caller::Local);
+    };
     relay(balancer.ask_backlog_main(&main, &serde_json::json!(asked)))
+}
+
+/// Grants as the lease leader. Refuses when this computer does not hold the lease.
+fn lead(balancer: &WorkloadBalancer, asked: Envelope, caller: Caller) -> Response {
+    let dir = balancer.state_dir();
+    if matches!(asked.op, Op::Claim | Op::ClaimNext) && crate::estop::active(dir) {
+        return error(503, crate::estop::BLOCKED);
+    }
+    match replication::execute(balancer, asked.op, asked.id.as_deref(), asked.request, caller, &Utc::now) {
+        Ok((status, body)) => json_response(status, &body),
+        Err(err) => super::routes::failure(err),
+    }
 }
 
 fn relay(answer: Option<(u16, Vec<u8>)>) -> Response {
@@ -134,10 +161,13 @@ fn relay(answer: Option<(u16, Vec<u8>)>) -> Response {
 }
 
 /// Handles a request from the authenticated linked computer `host`.
-pub(crate) fn receive(store: &ToggleStore, host: &str, projects: &[SharedProject], body: &[u8]) -> Response {
+pub(crate) fn receive(
+    store: &ToggleStore, balancer: &WorkloadBalancer, host: &str, projects: &[SharedProject], body: &[u8],
+) -> Response {
     let dir = store.state_dir();
     // Requests are never relayed again, so two computers cannot forward in a loop.
-    if resolve(dir) != Ok(Authority::Main) {
+    let authority = resolve(dir);
+    if !matches!(authority, Ok(Authority::Main | Authority::Leader)) {
         return error(503, "not_main");
     }
     let Ok(asked) = parse_json_body_with_limit::<Envelope>(body, MAX_BODY_BYTES) else {
@@ -146,7 +176,12 @@ pub(crate) fn receive(store: &ToggleStore, host: &str, projects: &[SharedProject
     if asked.op == Op::Release && asked.request["force"] == true {
         return error(403, "force_requires_main");
     }
-    grant(dir, asked, Caller::Peer { host, repos: &shared_repos(projects) })
+    let repos = shared_repos(projects);
+    let caller = Caller::Peer { host, repos: &repos };
+    if authority == Ok(Authority::Leader) {
+        return lead(balancer, asked, caller);
+    }
+    grant(dir, asked, caller)
 }
 
 /// Backlog repository names of explicitly shared projects.
@@ -364,7 +399,7 @@ mod fencing_tests {
         db.0.execute_batch("ALTER TABLE backlog_items DROP COLUMN claim_fence_epoch").unwrap();
         for _ in 0..2 {
             crate::backlog::schema::initialize(&db.0).unwrap();
-            assert_eq!(crate::backlog::schema::fence_epoch(&db.0, &id).unwrap(), 0);
+            assert_eq!(crate::backlog::fencing::fence_epoch(&db.0, &id).unwrap(), 0);
         }
     }
 

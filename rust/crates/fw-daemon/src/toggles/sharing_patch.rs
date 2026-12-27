@@ -1,7 +1,8 @@
 use super::*;
 
 pub use crate::ports::sharing::{
-    FleetCapability, FleetSharingConfig, FleetSharingPatch, LOCAL_MAIN, PeerSharingOverrides,
+    FleetCapability, FleetSharingConfig, FleetSharingPatch, LEASE_LEADER, LOCAL_MAIN,
+    PeerSharingOverrides,
     PeerSharingOverridesPatch,
 };
 impl FleetSharingConfig {
@@ -64,7 +65,9 @@ impl FleetSharingConfig {
             return Err(ToggleError::InvalidInput("invalid_shared_projects"));
         }
         if self.backlog_main.as_deref().is_some_and(|name| {
-            name != LOCAL_MAIN && !crate::workload_balancer::linked::valid_host(name)
+            name != LOCAL_MAIN
+                && name != LEASE_LEADER
+                && !crate::workload_balancer::linked::valid_host(name)
         }) {
             return Err(ToggleError::InvalidInput("invalid_backlog_main"));
         }

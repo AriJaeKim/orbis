@@ -139,9 +139,10 @@ fn a_peer_reaches_only_main_and_its_shared_projects() {
     let dir = dir.path();
     let (private, shared) = (add(dir, "private"), add(dir, "books"));
     let store = ToggleStore::new(dir);
+    let balancer = crate::failover_leases::tests::alone();
     let projects = [SharedProject { id: "lib".into(), name: "Library".into(), repo_tag: "books".into() }];
     let ask = |op: &str, id: &str, request: Value| {
-        receive(&store, "pc-b", &projects, json!({"op": op, "id": id, "request": request}).to_string().as_bytes())
+        receive(&store, &balancer, "pc-b", &projects, json!({"op": op, "id": id, "request": request}).to_string().as_bytes())
     };
     let worker = || json!({"host_id": "pretend", "worker_id": "w"});
     assert_eq!(ask("claim", &private, worker()).status, 404);
@@ -149,7 +150,7 @@ fn a_peer_reaches_only_main_and_its_shared_projects() {
     assert_eq!(won.status, 200);
     assert_eq!(serde_json::from_slice::<Value>(&won.body).unwrap()["claimed_by_host"], "pc-b");
     assert_eq!(code(&ask("release", &shared, json!({"force": true}))), (403, "force_requires_main".into()));
-    assert_eq!(receive(&store, "pc-b", &projects, b"{}").status, 400);
+    assert_eq!(receive(&store, &balancer, "pc-b", &projects, b"{}").status, 400);
     set_main(dir, json!("main.example.org"));
     assert_eq!(code(&ask("claim", &shared, worker())), (503, "not_main".into()));
 }

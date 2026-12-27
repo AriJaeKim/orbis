@@ -1,6 +1,5 @@
 use fw_core::boot_clock::{BootClock, ClockReading, SystemBootClock, boot_session};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::{Value, json};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::sync::LazyLock;
 
 // updated_at also changes on lease renewal. Keep it out of replica versions.
@@ -105,48 +104,6 @@ pub(super) fn receipt_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str
     })
 }
 
-/// Tables from before fencing get the column without a rebuild.
-fn add_fence_column(conn: &Connection) -> rusqlite::Result<()> {
-    let missing = || {
-        conn.prepare("SELECT 1 FROM pragma_table_info('backlog_items') WHERE name='claim_fence_epoch'")?
-            .exists([])
-            .map(|found| !found)
-    };
-    if !missing()? {
-        return Ok(());
-    }
-    // Another process may have added it while this one waited for the lock.
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if missing()? {
-        tx.execute_batch("ALTER TABLE backlog_items ADD COLUMN claim_fence_epoch INTEGER NOT NULL DEFAULT 0")?;
-    }
-    tx.commit()
-}
-
-/// Goes up by one with every claim of an item, and never down.
-pub(super) fn fence_epoch(conn: &Connection, id: &str) -> rusqlite::Result<i64> {
-    conn.query_row("SELECT claim_fence_epoch FROM backlog_items WHERE id=?", [id], |r| r.get(0))
-}
-
-/// Takes the optional fencing token out of a request. Clients from before fencing send none.
-pub(super) fn take_fence(request: &mut Value) -> super::Result<Option<i64>> {
-    match request.as_object_mut().and_then(|r| r.remove("claim_fence_epoch")) {
-        None | Some(Value::Null) => Ok(None),
-        Some(token) => token.as_i64().filter(|n| *n > 0).map(Some).ok_or(super::Error::Invalid),
-    }
-}
-
-/// Refuses a write from an earlier claim. Runs in the transaction that does the write.
-pub(super) fn stale_fence(tx: &Transaction, id: &str, token: i64) -> super::Result<Option<(u16, Value)>> {
-    let current = fence_epoch(tx, id)?;
-    if token == current {
-        return Ok(None);
-    }
-    let status: String = tx.query_row("SELECT status FROM backlog_items WHERE id=?", [id], |r| r.get(0))?;
-    let body = json!({"error": "stale_fencing_token", "id": id, "status": status, "claim_fence_epoch": current});
-    Ok(Some((409, body)))
-}
-
 /// Often enough that normal clock correction never adds up to a step.
 const CLOCK_ANCHOR_MAX_AGE_MS: u64 = 60_000;
 
@@ -238,7 +195,7 @@ pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     };
     if !legacy()? {
         conn.execute_batch(SCHEMA)?;
-        return add_fence_column(conn);
+        return super::fencing::migrate_claims(conn);
     }
     // SQLite cannot alter CHECK constraints. Keep dependent rows and immutable
     // receipt bytes intact, and serialize competing upgrades across processes.
@@ -262,7 +219,8 @@ pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         }
     }
     tx.commit()?;
-    conn.pragma_update(None, "foreign_keys", true)
+    conn.pragma_update(None, "foreign_keys", true)?;
+    super::fencing::migrate_claims(conn)
 }
 
 #[cfg(test)]

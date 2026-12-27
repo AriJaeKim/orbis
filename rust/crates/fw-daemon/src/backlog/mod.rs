@@ -9,6 +9,7 @@ pub use fencing::StaleFenceEpoch;
 pub(crate) use distributed_claims::is_lease_path;
 pub(crate) mod file_scope;
 mod queue;
+pub(crate) mod replication;
 pub(crate) use queue::QueueSync;
 mod routes;
 pub(crate) mod scheduled_actions;
