@@ -34,7 +34,15 @@ export interface DurableOutbox {
   flush(): Promise<void>;
   confirmHeld(url: string): Promise<void>;
   discard(clientRequestId: string): Promise<void>;
+  /** Stops a pending prompt from ever being sent again until requeue. */
+  markFailed(clientRequestId: string, error: string): Promise<void>;
+  /** The user asked to resend a failed prompt with its original ID. */
+  requeue(clientRequestId: string): Promise<void>;
 }
+export type WatchOptions = Readonly<{
+  /** Default true. False leaves every send to the caller. */
+  autoFlush?: boolean;
+}>;
 export interface HostSession {
   readonly profile: HostProfile;
   readonly client: DaemonClient;
@@ -43,7 +51,7 @@ export interface HostSession {
   tail(threadId: string): Promise<ThreadPage | null>;
   sync(): Promise<void>;
   /** Runs until aborted or invalidated. A transient error is reported before retry. */
-  watch(signal: AbortSignal, onChange: (error?: unknown) => void): Promise<void>;
+  watch(signal: AbortSignal, onChange: (error?: unknown) => void, options?: WatchOptions): Promise<void>;
 }
 export interface HostProfiles {
   list(): Promise<HostProfile[]>;

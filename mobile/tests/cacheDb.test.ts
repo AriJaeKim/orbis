@@ -51,7 +51,10 @@ test('three caches persist independent threads, messages, quotas, peers and sync
   await reopened.edit(ids[0], input(4));
   const moved = await reopened.switchTo(ids[0]);
   assert.equal((await moved.snapshot()).lastSyncedAt, null);
-  assert.equal((await moved.tail('shared'))!.messages[0].content, input(1).url);
+  // Nothing the old address said may render under the new one.
+  assert.deepEqual(await moved.snapshot(),
+    { threads: [], quotas: [], peers: [], lastEventId: null, lastSyncedAt: null });
+  assert.equal(await moved.tail('shared'), null);
   await moved.sync();
   assert.equal((await moved.tail('shared'))!.messages[0].content, input(4).url);
 });

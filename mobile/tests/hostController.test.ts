@@ -195,6 +195,8 @@ test('background stops every request; foreground resumes from the last event and
   assert.equal(streams[1].lastEventId, 'epoch-7');
   await until(() => posts.length, 'the prompt written while paused');
   assert.equal(posts[0].body.prompt, 'written while paused');
+  await settle();
+  assert.equal(posts.length, 1, 'one sender: the stream never flushes the same row');
   posts[0].reply({ ok: true, reply: 'done' });
   await until(() => view().unsent === 0, 'delivery');
 });
@@ -246,4 +248,132 @@ test('a failed switch keeps the current host, and deleting the active host moves
   await controller.remove(one.uuid);
   assert.equal(controller.snapshot().active, undefined);
   assert.deepEqual(controller.snapshot().profiles, []);
+});
+
+type App = Awaited<ReturnType<ReturnType<typeof network>['launch']>>;
+const openBox = ({ view }: App) => view().boxes.find(box => box.threadId === view().threadId)!;
+const send = (app: App, text: string) => {
+  const box = openBox(app);
+  box.edit(text);
+  box.submit(box.snapshot().revision);
+};
+
+test('a 403, an unknown outcome and an ID conflict stay failed across restart and host switch', async t => {
+  const { posts, launch, seeded } = network(t);
+  let app = await seeded(2);
+  const refusals = [
+    { data: () => ({}), status: 403, error: /./ },
+    { data: (id: string) => ({ schema_version: 1, prompt_id: id, phase: 'outcome_unknown', replayed: true }),
+      status: 202, error: /uncertain/ },
+    { data: () => ({ schema_version: 1, error: { code: 'client_request_id_conflict' } }), status: 409, error: /new one/ },
+  ];
+  for (const [i, { data, status }] of refusals.entries()) {
+    send(app, 'prompt ' + i);
+    app.controller.snapshot().active!.boxes[0].resume();
+    await until(() => posts.length === i + 1, 'send ' + i);
+    posts[i].reply(data(posts[i].body.client_request_id), status);
+    await until(() => openBox(app).snapshot().failed.length === i + 1, 'refusal ' + i);
+  }
+  const ids = posts.map(post => post.body.client_request_id);
+  const check = async (what: string) => {
+    await until(() => app.view().connection === 'live', what);
+    await settle();
+    assert.equal(posts.length, 3, what + ' must not send');
+    const { failed, queue } = openBox(app).snapshot();
+    assert.deepEqual(failed.map(item => item.id), ids);
+    failed.forEach((item, i) => {
+      assert.match(item.error, refusals[i].error);
+      assert.doesNotMatch(item.error, /unconfirmed/);
+    });
+    assert.deepEqual(failed.map(item => item.needsNewId), [false, false, true]);
+    assert.equal(queue.length, 0);
+  };
+  const [one, two] = app.controller.snapshot().profiles;
+  await app.controller.switchTo(one.uuid);
+  await app.controller.switchTo(two.uuid);
+  await check('a host switch');
+  app = await launch();
+  await check('a restart');
+  app = await launch();
+  await check('a second restart');
+  // Only the user sends it again: the same ID, unless the daemon refused that ID.
+  await openBox(app).retry(ids[0]);
+  await until(() => posts.length === 4, 'retry');
+  assert.equal(posts[3].body.client_request_id, ids[0]);
+  posts[3].reply({ ok: true, reply: 'done' });
+  await until(() => openBox(app).snapshot().failed.length === 2 && !openBox(app).snapshot().prompt, 'delivery');
+  await openBox(app).retry(ids[2]);
+  await until(() => posts.length === 5, 'retry with a new ID');
+  assert.equal(ids.includes(posts[4].body.client_request_id), false);
+  posts[4].reply({ ok: true, reply: 'done' });
+  await until(() => app.view().unsent === 1, 'second delivery');
+});
+
+test('a changed URL drops the old cache and drafts, and holds failed messages too', async t => {
+  const { net, posts, launch, seeded } = network(t);
+  let app = await seeded(1);
+  send(app, 'refused by the old address');
+  await until(() => posts.length, 'send');
+  posts[0].reply({}, 403);
+  await until(() => openBox(app).snapshot().failed.length, 'refusal');
+  openBox(app).edit('draft for the old address');
+  net.mode = 'down';
+  app.states.length = 0;
+  await app.controller.edit(app.view().profile.uuid, input(4));
+  const check = () => {
+    const { snapshot, tail, boxes, held } = app.view();
+    assert.deepEqual([snapshot.threads, snapshot.quotas, snapshot.peers, snapshot.lastSyncedAt, tail], [[], [], [], null, null]);
+    assert.ok(boxes.every(box => !box.snapshot().draft && !box.snapshot().failed.length));
+    assert.deepEqual(held.map(item => item.text), ['refused by the old address']);
+  };
+  check();
+  for (const { active } of app.states) {
+    if (active?.profile.url === input(4).url) assert.equal(active.tail, null);
+  }
+  app = await launch();
+  check();
+  net.mode = 'up';
+  app = await launch();
+  await until(() => app.view().snapshot.lastSyncedAt, 'sync');
+  assertOwnData(app.controller.snapshot());
+  await settle();
+  assert.equal(posts.length, 1);
+});
+
+test('a switch whose cache cannot be read returns to a working previous host', async t => {
+  const { posts, seeded, f } = network(t);
+  const app = await seeded(2);
+  const { controller, view } = app;
+  const [one, two] = controller.snapshot().profiles;
+  openBox(app).edit('keep this draft');
+  const { openDatabaseAsync } = f.sqlite;
+  f.sqlite.openDatabaseAsync = async name => {
+    const db = await openDatabaseAsync(name);
+    if (!name.includes(one.uuid)) return db;
+    return { ...db, getAllAsync: async () => { throw new Error('disk image is malformed'); } };
+  };
+  await assert.rejects(controller.switchTo(one.uuid), /malformed/);
+  assert.equal(view().profile.uuid, two.uuid);
+  assert.match(controller.snapshot().error, /malformed/);
+  assert.equal(openBox(app).snapshot().draft, 'keep this draft');
+  await until(() => view().connection === 'live', 'recovered session');
+  send(app, 'still works');
+  await until(() => posts.length, 'send');
+  assert.equal(posts[0].host, 2);
+  posts[0].reply({ ok: true, reply: 'done' });
+  await until(() => view().unsent === 0, 'delivery');
+});
+
+test('two syncs in the same millisecond both reach the screen', async t => {
+  const { net, streams, seeded } = network(t);
+  const { view } = await seeded(1);
+  const { lastSyncedAt } = view().snapshot;
+  await settle();
+  t.mock.method(Date, 'now', () => lastSyncedAt!);
+  net.revision = 2;
+  streams[0].push('id: epoch-2\nevent: local_reading_updated\ndata: {}\n\n');
+  await settle();
+  await settle();
+  assert.equal(view().snapshot.lastSyncedAt, lastSyncedAt);
+  assert.equal(view().tail?.messages[0].content, 'host 1 r2');
 });

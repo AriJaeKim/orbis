@@ -1,16 +1,20 @@
 import { formatCapabilities, formatPercent, UNKNOWN } from '../api/formatters';
 import { useClock } from '../components/HostBar';
-import type { HostView } from '../components/hostController';
+import type { HostController, HostView } from '../components/hostController';
 import { AGE_TICK_MS, savedCopy } from '../components/staleness';
 import { Button, Card, Copy, Metric, Page, useReading } from '../ui';
 
-export function FleetScreen({ view, active }: { view: HostView; active: boolean }) {
+export function FleetScreen({ view, controller, active }: {
+  view: HostView; controller: HostController; active: boolean;
+}) {
   const { client, snapshot, connection } = view;
   const balance = useReading(client.fetchDelegationBalance, undefined, active);
   const live = connection === 'live';
   const now = useClock(AGE_TICK_MS, active && !live);
-  return <Page title="Fleet" busy={balance.busy} refresh={balance.refresh}>
-    <Button label="Refresh fleet" onPress={balance.refresh} disabled={balance.busy} />
+  // Peers come from the synced cache, machines from their own request.
+  const refresh = () => { void balance.refresh(); void controller.refresh(); };
+  return <Page title="Fleet" busy={balance.busy} refresh={refresh}>
+    <Button label="Refresh fleet" onPress={refresh} disabled={balance.busy} />
     {!!balance.error && <Copy tone="error">{balance.error}</Copy>}
     {balance.data?.length === 0 && <Copy tone="muted">No machines reported.</Copy>}
     {balance.data?.map(node => <Card key={node.id} title={node.id === 'local' ? 'Daemon host' : node.id}>

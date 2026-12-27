@@ -1,7 +1,7 @@
 import { cacheDb } from '../storage/cacheDb';
 import { durableOutbox } from '../storage/durableOutbox';
 import { type Access, serial } from '../storage/sql';
-import type { HostProfile, HostSession } from '../storage/types';
+import type { HostProfile, HostSession, WatchOptions } from '../storage/types';
 import { validateConnection } from './connection';
 import { InvalidDaemonResponse } from './contracts';
 import { createDaemonClient, DaemonError, type DaemonFetch } from './daemonClient';
@@ -88,7 +88,8 @@ export function bindHost(
     } else if (id) await cache.checkpoint(id);
   }
 
-  async function watch(stop: AbortSignal, onChange: (error?: unknown) => void) {
+  async function watch(stop: AbortSignal, onChange: (error?: unknown) => void,
+    { autoFlush = true }: WatchOptions = {}) {
     if (watching) throw new Error('Already watching this profile.');
     watching = true;
     const signal = AbortSignal.any([lifetime, stop]);
@@ -112,6 +113,7 @@ export function bindHost(
             await synchronize(() => reconcile(signal));
             if (signal.aborted) return;
             onChange();
+            if (!autoFlush) return;
             // A prompt can run for minutes. Keep consuming the event stream.
             scheduleRetry = () => {
               if (signal.aborted || timer !== undefined) return;

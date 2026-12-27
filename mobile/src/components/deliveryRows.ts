@@ -1,4 +1,4 @@
-import type { OutboxState } from '../screens/threadOutbox';
+import { DISCARD_FAILED, type OutboxState } from '../screens/threadOutbox';
 
 export type DeliveryStatus = 'queued' | 'sending' | 'held' | 'failed' | 'sent';
 export type DeliveryRow = Readonly<{
@@ -24,7 +24,8 @@ export function deliveryRows(state: OutboxState, live: boolean): DeliveryRow[] {
   return [
     ...sent.map(item => row(item, 'sent', 'The daemon has this message.', { canDismiss: true })),
     ...failed.map(item => row(item, 'failed', item.error, { canRetry: true, canCancel: true })),
-    ...blocked.map(item => row(item, 'held', 'The server address changed. Confirm the new address to send.',
+    ...blocked.map(item => row(item, 'held', (item.discardFailed ? DISCARD_FAILED + ' ' : '')
+      + 'The server address changed. Confirm the new address to send.',
       { canCancel: true })),
     ...(prompt ? [row(prompt, 'sending', 'Waiting for reply.')] : []),
     ...(steering ? [row(steering, 'sending', 'Adding to the current turn.')] : []),

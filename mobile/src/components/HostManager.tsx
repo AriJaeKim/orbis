@@ -17,6 +17,8 @@ export function HostManager({ state, controller, test, loadSaved }: {
   const [draft, setDraft] = useState<HostDraft>(emptyDraft);
   const [notice, setNotice] = useState<{ text: string; failed: boolean }>();
   const [busy, setBusy] = useState(false);
+  const activeId = active?.profile.uuid;
+  const [owner, setOwner] = useState(activeId);
   const lock = useRef(false);
   const isActive = (host: HostProfile) => host.uuid === active?.profile.uuid;
   const unsent = (host: HostProfile) => isActive(host) ? active?.unsent : undefined;
@@ -46,6 +48,14 @@ export function HostManager({ state, controller, test, loadSaved }: {
     setEditing(undefined);
     // Do not keep a typed token in memory after the form is gone.
     setDraft(emptyDraft);
+  }
+
+  // A half-typed edit or token belongs to the host that was active when it was opened.
+  // An action started here reports its own result after this.
+  if (activeId && activeId !== owner) {
+    setOwner(activeId);
+    close();
+    setNotice(undefined);
   }
 
   function save() {

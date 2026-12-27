@@ -41,6 +41,8 @@ export class ThreadHistory {
   private running?: AbortController;
   private timer?: ReturnType<typeof setTimeout>;
   private active = false;
+  /** Counts synced tails, so a read that began before one can tell. */
+  private revision = 0;
 
   constructor(private readonly read: DaemonClient['fetchThreadPage'], private readonly id: string,
     cached?: ThreadPage | null) {
@@ -51,7 +53,9 @@ export class ThreadHistory {
   receive(tail: ThreadPage | null | undefined) {
     if (!tail || (tail.olderCursor && !tail.messages.length)) return;
     const page = refreshTail(this.value.page, tail);
-    if (page !== this.value.page) this.publish({ ...this.value, page });
+    if (page === this.value.page) return;
+    this.revision++;
+    this.publish({ ...this.value, page });
   }
 
   snapshot = () => this.value;
@@ -90,16 +94,17 @@ export class ThreadHistory {
     clearTimeout(this.timer);
     this.running?.abort();
     const controller = this.running = new AbortController();
+    const { revision } = this;
     if (kind !== 'poll') this.publish({ ...this.value, busy: true });
     try {
       const result = await this.read(this.id, cursor ?? undefined, controller.signal);
       if (controller.signal.aborted) return;
       // A synced tail can arrive during the request. Never overwrite it with an older copy.
       const latest = this.value.page;
-      const page = !cursor || !latest ? refreshTail(latest, result)
-        : latest.olderCursor === cursor ? prepend(latest, result) : latest;
+      const page = cursor && latest ? (latest.olderCursor === cursor ? prepend(latest, result) : latest)
+        : revision === this.revision ? refreshTail(latest, result) : latest;
       if (kind === 'poll' && page === latest && !this.value.error) return;
-      if (cursor && latest && page.messages.length > latest.messages.length) this.anchor.capture();
+      if (cursor && latest && page && page.messages.length > latest.messages.length) this.anchor.capture();
       this.publish({ page, busy: false, error: '' });
     } catch (error) {
       if (controller.signal.aborted) return;

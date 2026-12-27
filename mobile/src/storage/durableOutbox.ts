@@ -9,7 +9,7 @@ const PERMANENT_CONFLICTS = new Set([
   'client_request_id_conflict', 'prompt_id_already_used', 'prompt_id_conflict',
   'prompt_interrupted', 'claude_ml_context_excluded', 'read_only_unavailable',
 ]);
-function permanent(error: DaemonError) {
+export function permanentRejection(error: DaemonError) {
   return error instanceof PromptRejected || [400, 403, 404, 413, 422].includes(error.status ?? 0)
     || (error.status === 409 && PERMANENT_CONFLICTS.has(error.code ?? ''));
 }
@@ -24,6 +24,15 @@ export function durableOutbox(access: Access, client: DaemonClient, url: string,
   });
   const discard = (id: string) => access(async db => {
     await db.runAsync('DELETE FROM durable_outbox WHERE client_request_id=?', id);
+  });
+  // A held row belongs to another address. Only confirmHeld or discard may move it.
+  const markFailed = (id: string, error: string) => access(async db => {
+    await db.runAsync(
+      "UPDATE durable_outbox SET state='failed',error=? WHERE client_request_id=? AND state='pending'", error, id);
+  });
+  const requeue = (id: string) => access(async db => {
+    await db.runAsync(
+      "UPDATE durable_outbox SET state='pending',error=NULL WHERE client_request_id=? AND state='failed'", id);
   });
 
   async function flush() {
@@ -40,10 +49,9 @@ export function durableOutbox(access: Access, client: DaemonClient, url: string,
         await client.sendPrompt(threadId, prompt, { requestId, uploadIds });
       } catch (error) {
         if (!(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
-        if (error instanceof DaemonError && permanent(error)) {
+        if (error instanceof DaemonError && permanentRejection(error)) {
           const code = error.code ?? (error.status ? 'http_' + error.status : 'prompt_failed');
-          await access(db => db.runAsync(
-            "UPDATE durable_outbox SET state='failed',error=? WHERE client_request_id=?", code, requestId));
+          await markFailed(requestId, code);
           continue;
         }
         if (!(error instanceof DaemonError && error.status === 409 && error.code === 'duplicate_request_id')) {
@@ -70,7 +78,7 @@ export function durableOutbox(access: Access, client: DaemonClient, url: string,
         return id;
       });
     },
-    list, discard,
+    list, discard, markFailed, requeue,
     flush: () => drain(flush),
     confirmHeld(destination) {
       return access(async db => {

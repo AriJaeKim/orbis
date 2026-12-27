@@ -1,6 +1,6 @@
 import { formatMemory, formatPercent, formatReset, UNKNOWN } from '../api/formatters';
 import { useClock } from '../components/HostBar';
-import type { HostView } from '../components/hostController';
+import type { HostController, HostView } from '../components/hostController';
 import { savedCopy } from '../components/staleness';
 import { Card, Copy, Metric, Page, useReading } from '../ui';
 
@@ -9,7 +9,9 @@ const CLOCK_TICK_MS = 1_000;
 const MAX_SAMPLE_AGE_MS = 30_000;
 const PROVIDER_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 
-export function MonitorScreen({ view, active }: { view: HostView; active: boolean }) {
+export function MonitorScreen({ view, controller, active }: {
+  view: HostView; controller: HostController; active: boolean;
+}) {
   const { client, snapshot } = view;
   const quotas = useReading(client.fetchStatus, MONITOR_REFRESH_MS, active);
   const resources = useReading(client.fetchResources, MONITOR_REFRESH_MS, active);
@@ -19,7 +21,7 @@ export function MonitorScreen({ view, active }: { view: HostView; active: boolea
   // useReading drops its value on failure, so a live reading always wins and never lingers.
   const shown = quotas.data ?? snapshot.quotas;
   return <Page title="Monitor" busy={quotas.busy || resources.busy}
-    refresh={() => { void quotas.refresh(); void resources.refresh(); }}>
+    refresh={() => { void quotas.refresh(); void resources.refresh(); void controller.refresh(); }}>
     <Card title="Daemon resources">
       <Metric label="CPU" value={formatPercent(fresh ? sample.cpu : null)} />
       <Metric label="Resident memory" value={formatMemory(fresh ? sample.ramBytes : null)} />

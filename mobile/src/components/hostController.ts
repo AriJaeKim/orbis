@@ -1,6 +1,6 @@
 import type { ThreadPage } from '../api/contracts';
 import type { DaemonClient } from '../api/daemonClient';
-import { ThreadOutbox } from '../screens/threadOutbox';
+import { DISCARD_FAILED, ThreadOutbox } from '../screens/threadOutbox';
 import type { ProfileStorage } from '../storage/hostProfiles';
 import { serial } from '../storage/sql';
 import type { CacheSnapshot, HostInput, HostProfile, HostSession } from '../storage/types';
@@ -31,26 +31,9 @@ export type HostState = Readonly<{
   error: string;
 }>;
 
-class DeliveryOwned extends Error {}
-type Delivery = Pick<DaemonClient, 'sendPrompt' | 'steerThread'>;
-const deliveries = new WeakMap<DaemonClient, Delivery>();
-// watch() flushes every thread through one queue, so a turn that runs for minutes
-// in one thread would hold back the others, and it cannot see what a ThreadOutbox
-// already has on the wire. Give each thread's box the only way to send: same rows,
-// same request IDs. The flush in watch() then stops at its first row.
-function takeDelivery(client: DaemonClient): Delivery {
-  let delivery = deliveries.get(client);
-  if (!delivery) {
-    delivery = { sendPrompt: client.sendPrompt, steerThread: client.steerThread };
-    deliveries.set(client, delivery);
-    client.sendPrompt = () => Promise.reject(new DeliveryOwned('The thread outbox sends this prompt.'));
-  }
-  return delivery;
-}
-
 type Boxes = Map<string, ThreadOutbox>;
 type Host = {
-  session: HostSession; delivery: Delivery; view: HostView; boxes: Boxes; previous?: Boxes;
+  session: HostSession; view: HostView; boxes: Boxes; previous?: Boxes;
   closed: boolean; stop?: AbortController; watching: Promise<void>; reading: boolean; stale: boolean;
 };
 const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
@@ -100,17 +83,24 @@ export class HostController {
 
   switchTo = (uuid: string) => this.change(uuid, async storage => {
     if (this.host?.view.profile.uuid === uuid) return;
-    // A failed switch leaves the current session, and therefore its view, alive.
-    await this.bind(await storage.switchTo(uuid));
+    await this.enter(storage, uuid);
   });
   add = (input: HostInput) => this.change(undefined, async storage => {
     const { uuid } = await storage.add(input);
     this.update({ profiles: await storage.list() });
-    await this.bind(await storage.switchTo(uuid));
+    await this.enter(storage, uuid);
   });
   edit = (uuid: string, changes: Partial<HostInput>) => this.change(undefined, async storage => {
     // An edit ends the active session even when a later step of it fails.
-    try { await storage.edit(uuid, changes); }
+    const url = this.state.profiles.find(profile => profile.uuid === uuid)?.url;
+    try {
+      if ((await storage.edit(uuid, changes)).url !== url) {
+        // Drafts, notices and the open thread belong to the old address, like its cache.
+        if (this.host?.view.profile.uuid === uuid) this.unbind();
+        this.boxes.delete(uuid);
+        this.selected.delete(uuid);
+      }
+    }
     finally { await this.rebind(storage); }
   });
   remove = (uuid: string) => this.change(undefined, async storage => {
@@ -130,6 +120,20 @@ export class HostController {
         throw error;
       } finally { this.update({ switchingTo: undefined }); }
     });
+  }
+
+  // Opening a session closes the previous one, so its cache can fail to read only
+  // after there is nothing left to stay on. Open the previous host again instead.
+  private async enter(storage: ProfileStorage, uuid: string) {
+    const previous = this.host?.view.profile.uuid;
+    try { await this.bind(await storage.switchTo(uuid)); }
+    catch (error) {
+      try {
+        if (previous) await this.bind(await storage.switchTo(previous));
+        else this.unbind();
+      } catch { this.unbind(); }
+      throw error;
+    }
   }
 
   private async rebind(storage: ProfileStorage) {
@@ -170,7 +174,7 @@ export class HostController {
     const tail = threadId ? await session.tail(threadId) : null;
     this.retire();
     const host: Host = {
-      session, delivery: takeDelivery(session.client), boxes: new Map(), previous: this.boxes.get(uuid),
+      session, boxes: new Map(), previous: this.boxes.get(uuid),
       closed: false, watching: Promise.resolve(), reading: false, stale: false,
       view: {
         key: uuid + ':' + (++sessions), profile: session.profile, client: session.client, snapshot, threadId, tail,
@@ -191,7 +195,7 @@ export class HostController {
   private addBox(host: Host, threadId: string, rows?: Awaited<ReturnType<HostSession['outbox']['list']>>) {
     if (host.boxes.has(threadId)) return;
     const box = new ThreadOutbox(threadId, {
-      client: host.delivery, durable: host.session.outbox, rows, previous: host.previous?.get(threadId), now: this.now,
+      client: host.session.client, durable: host.session.outbox, rows, previous: host.previous?.get(threadId), now: this.now,
     });
     host.boxes.set(threadId, box);
     box.setOnline(host.view.connection === 'live');
@@ -234,7 +238,9 @@ export class HostController {
     await host.session.outbox.confirmHeld(url);
     host.boxes.forEach(box => box.release('blocked'));
   };
-  discardHeld = async ({ id, threadId }: HeldPrompt) => { await this.host?.boxes.get(threadId)?.cancel(id); };
+  discardHeld = async ({ id, threadId }: HeldPrompt) => {
+    if (await this.host?.boxes.get(threadId)?.cancel(id) === false) throw new Error(DISCARD_FAILED);
+  };
 
   setForeground = (foreground: boolean) => {
     if (this.state.foreground === foreground) return;
@@ -261,7 +267,10 @@ export class HostController {
     if (host.closed || host.stop || !this.state.foreground) return;
     const stop = host.stop = new AbortController();
     this.connection(host, 'connecting');
-    host.watching = host.session.watch(stop.signal, error => this.changed(host, stop, error)).catch(error => {
+    // watch() would send through one queue, blind to what a box already has on the
+    // wire. The boxes own delivery, so one slow thread never holds back another.
+    host.watching = host.session.watch(stop.signal, error => this.changed(host, stop, error),
+      { autoFlush: false }).catch(error => {
       if (stop.signal.aborted || host.closed) return;
       host.stop = undefined;
       this.connection(host, 'offline', message(error));
@@ -269,7 +278,7 @@ export class HostController {
   }
 
   private changed(host: Host, stop: AbortController, error?: unknown) {
-    if (stop.signal.aborted || host.closed || error instanceof DeliveryOwned) return;
+    if (stop.signal.aborted || host.closed) return;
     if (error) {
       this.connection(host, 'offline', message(error));
       return;
@@ -288,8 +297,9 @@ export class HostController {
       while (host.stale && !host.closed) {
         host.stale = false;
         const snapshot = await host.session.snapshot();
-        // Only a committed sync moves this. A heartbeat leaves the content alone.
-        if (snapshot.lastSyncedAt === host.view.snapshot.lastSyncedAt) continue;
+        // Two syncs can commit in one millisecond. The event ID tells them apart.
+        const shown = host.view.snapshot;
+        if (snapshot.lastSyncedAt === shown.lastSyncedAt && snapshot.lastEventId === shown.lastEventId) continue;
         const selected = host.view.threadId;
         let threadId = selected;
         if (!snapshot.threads.some(thread => thread.id === threadId)) threadId = snapshot.threads[0]?.id;

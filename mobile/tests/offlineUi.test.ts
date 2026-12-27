@@ -94,6 +94,13 @@ test('the app has no WebView and polls only in the foreground', () => {
   for (const screen of ['MonitorScreen', 'FleetScreen']) {
     assert.match(app, new RegExp('<' + screen + '[^>]*active=\\{foreground\\}'));
   }
+  for (const screen of ['MonitorScreen', 'FleetScreen']) {
+    assert.match(app, new RegExp('<' + screen + '[^>]*controller=\\{controller\\}'));
+    const source = readFileSync(join(root, 'screens', screen + '.tsx'), 'utf8');
+    assert.match(source, /refresh=\{[\s\S]*controller\.refresh\(\)|const refresh = [^\n]*controller\.refresh\(\)/);
+  }
+  const manager = readFileSync(join(root, 'components/HostManager.tsx'), 'utf8');
+  assert.match(manager, /if \(activeId && activeId !== owner\) \{\s*setOwner\(activeId\);\s*close\(\);\s*setNotice\(undefined\);/);
   assert.match(app, /active=\{tab === 'Console' && foreground\}/);
   assert.match(readFileSync(join(root, 'screens/SettingsScreen.tsx'), 'utf8'), /<GrantsEditor key=\{active\.key\}/);
 });

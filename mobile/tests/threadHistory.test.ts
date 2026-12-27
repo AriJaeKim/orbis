@@ -239,3 +239,27 @@ test('a saved tail is the first frame, survives a failed read, and merges later 
   assert.equal(reader.snapshot().page, before);
   assert.equal(reader.snapshot().error, '');
 });
+
+test('a refresh or poll that began before a newer synced tail cannot overwrite it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const reads: ((result: ThreadPage) => void)[] = [];
+  const reader = new ThreadHistory(() => new Promise(resolve => { reads.push(resolve); }), 't', page(['1']));
+  const ids = () => reader.snapshot().page?.messages.map(message => message.id);
+  void reader.start();
+  reader.receive(page(['1', '2']));
+  reads[0](page(['1']));
+  await flush();
+  assert.deepEqual(ids(), ['1', '2']);
+  assert.equal(reader.snapshot().busy, false);
+  t.mock.timers.tick(THREAD_POLL_MS);
+  assert.equal(reads.length, 2, 'polling continues after a dropped result');
+  reader.receive(page(['1', '2', '3']));
+  reads[1](page(['1', '2']));
+  await flush();
+  assert.deepEqual(ids(), ['1', '2', '3']);
+  t.mock.timers.tick(THREAD_POLL_MS);
+  reads[2](page(['1', '2', '3', '4']));
+  await flush();
+  assert.deepEqual(ids(), ['1', '2', '3', '4']);
+  reader.pause();
+});

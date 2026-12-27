@@ -85,8 +85,10 @@ export default function App() {
             {!active && tab !== 'Settings' && <Page title={tab}><Copy>{NOT_CONNECTED}</Copy>
               <Button label="Open Settings" onPress={() => setTab('Settings')} />
             </Page>}
-            {active && tab === 'Monitor' && <MonitorScreen key={'monitor:' + active.key} view={active} active={foreground} />}
-            {active && tab === 'Fleet' && <FleetScreen key={'fleet:' + active.key} view={active} active={foreground} />}
+            {active && tab === 'Monitor' && <MonitorScreen key={'monitor:' + active.key} view={active}
+              controller={controller} active={foreground} />}
+            {active && tab === 'Fleet' && <FleetScreen key={'fleet:' + active.key} view={active}
+              controller={controller} active={foreground} />}
           </View>
           <View accessibilityRole="tablist" style={[styles.tabs, { borderColor: colors.line }]}>
             {tabs.map(item => <Button key={item} tab label={item} selected={item === tab}

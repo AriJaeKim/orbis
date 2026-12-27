@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import { createDaemonClient, type DaemonFetch } from '../src/api/daemonClient';
 import { AUTO_RETRY_MS, canSteer, ThreadOutbox } from '../src/screens/threadOutbox';
 import type { DurableOutbox } from '../src/storage/types';
@@ -14,6 +14,10 @@ const steer = prompt + '/steer';
 const idle = { schema_version: 1, error: { code: 'thread_idle' } };
 const mismatch = { schema_version: 1, error: { code: 'steer_turn_mismatch' } };
 const busy = { schema_version: 1, error: { code: 'thread_prompt_already_running' } };
+
+// A held message keeps a retry timer, which would hold the process open.
+const boxes: ThreadOutbox[] = [];
+afterEach(() => { for (const box of boxes.splice(0)) box.dispose(); });
 
 function harness(timeoutMs?: number) {
   type Call = {
@@ -41,10 +45,13 @@ function harness(timeoutMs?: number) {
       return id;
     },
     async discard(id: string) { rows.delete(id); },
+    async markFailed() {},
+    async requeue() {},
   };
   const box = (threadId: string) => new ThreadOutbox(threadId, { client, durable, now: () => clock.now });
   const a = box('thread:a');
   const b = box('thread:b');
+  boxes.push(a, b);
   a.setOnline(true);
   b.setOnline(true);
   function receipt(index: number) {

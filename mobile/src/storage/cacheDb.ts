@@ -23,10 +23,15 @@ export async function initializeCache(db: Database) {
   `);
 }
 
+/** Another address can be another daemon. Drop what the old one said and hold what was written for it. */
 export async function holdForUrlChange(db: Database) {
   await transaction(db, async () => {
     await db.execAsync(`
-      UPDATE durable_outbox SET state='held' WHERE state='pending';
+      UPDATE durable_outbox SET state='held',error=NULL WHERE state IN ('pending','failed');
+      DELETE FROM messages;
+      DELETE FROM threads;
+      DELETE FROM quotas;
+      DELETE FROM peers;
       UPDATE sync_cursors SET lastEventId=NULL, lastSyncedAt=NULL;
     `);
   });
