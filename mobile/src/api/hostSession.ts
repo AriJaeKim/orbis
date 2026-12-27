@@ -24,13 +24,13 @@ function pause(ms: number, signal: AbortSignal) {
 
 export function bindHost(
   profile: HostProfile, token: string, transport: DaemonFetch, uuid: () => string,
-  lifetime: AbortSignal, access: Access, markConnected: () => Promise<HostProfile>,
+  lifetime: AbortSignal, access: Access, settle: Access, markConnected: () => Promise<HostProfile>,
 ): HostSession {
   const connection = validateConnection({ serverUrl: profile.url, token, allowPrivateHttp: profile.allowPrivateHttp });
   const client = createDaemonClient(connection, transport, undefined, lifetime);
   const cache = cacheDb(access);
   let scheduleRetry: (() => void) | undefined;
-  const outbox = durableOutbox(access, client, profile.url, uuid, () => scheduleRetry?.());
+  const outbox = durableOutbox(access, settle, client, profile.url, uuid, () => scheduleRetry?.());
   const synchronize = serial();
   let watching = false;
   let connectedProfile = profile;

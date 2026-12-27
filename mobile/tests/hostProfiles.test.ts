@@ -202,3 +202,33 @@ test('a corrupt legacy key that cannot be removed still allows replacement and c
   assert.equal(await (await f.open()).connection.load(), null);
   assert.equal(f.secrets.size, 0);
 });
+
+test('an ended session can only stop its own prompts, never add, resend or revive a deleted host', async t => {
+  let sends = 0;
+  const f = fixture(t, async () => { sends++; throw new Error('offline'); });
+  const store = await f.open();
+  const [a, b] = [await store.add(input()), await store.add(input(2))];
+  const old = (await store.active())!;
+  const ids: string[] = [];
+  for (const prompt of ['one', 'two', 'three']) ids.push(await old.outbox.enqueue({ threadId: 't', prompt }));
+  const other = await store.switchTo(b.uuid);
+  const kept = await other.outbox.enqueue({ threadId: 't', prompt: 'other host' });
+  await old.outbox.markFailed(ids[0], 'refused');
+  await old.outbox.discard(ids[1]);
+  await old.outbox.markFailed(kept, 'refused');
+  await old.outbox.discard(kept);
+  await assert.rejects(old.outbox.requeue(ids[0]), /Inactive profile/);
+  await assert.rejects(old.outbox.enqueue({ threadId: 't', prompt: 'late' }), /Inactive profile/);
+  await assert.rejects(old.outbox.flush(), /Inactive profile/);
+  await assert.rejects(old.client.sendPrompt('t', 'late'));
+  assert.equal(sends, 0);
+  assert.deepEqual((await other.outbox.list()).map(row => [row.clientRequestId, row.state]), [[kept, 'pending']]);
+  // Selected again, the late write shares the open connection and leaves it usable.
+  const again = await store.switchTo(a.uuid);
+  await old.outbox.markFailed(ids[2], 'refused');
+  assert.deepEqual((await again.outbox.list()).map(row => [row.clientRequestId, row.state]),
+    [[ids[0], 'failed'], [ids[2], 'failed']]);
+  await store.remove(a.uuid);
+  await assert.rejects(old.outbox.markFailed(ids[2], 'refused'), /Unknown host/);
+  assert.equal(existsSync(f.path(a.uuid)), false);
+});

@@ -14,7 +14,8 @@ export function permanentRejection(error: DaemonError) {
     || (error.status === 409 && PERMANENT_CONFLICTS.has(error.code ?? ''));
 }
 
-export function durableOutbox(access: Access, client: DaemonClient, url: string, uuid: () => string,
+/** `settle` still writes after the session ended. Only writes that stop a send may use it. */
+export function durableOutbox(access: Access, settle: Access, client: DaemonClient, url: string, uuid: () => string,
   onTransient?: () => void): DurableOutbox {
   const drain = serial();
   const list = () => access(async db => {
@@ -22,11 +23,11 @@ export function durableOutbox(access: Access, client: DaemonClient, url: string,
       payload,createdAt,state,error FROM durable_outbox ORDER BY rowid`);
     return rows.map(({ payload, ...row }): OutboxItem => ({ ...JSON.parse(payload), ...row }));
   });
-  const discard = (id: string) => access(async db => {
+  const discard = (id: string) => settle(async db => {
     await db.runAsync('DELETE FROM durable_outbox WHERE client_request_id=?', id);
   });
   // A held row belongs to another address. Only confirmHeld or discard may move it.
-  const markFailed = (id: string, error: string) => access(async db => {
+  const markFailed = (id: string, error: string) => settle(async db => {
     await db.runAsync(
       "UPDATE durable_outbox SET state='failed',error=? WHERE client_request_id=? AND state='pending'", error, id);
   });

@@ -309,6 +309,52 @@ test('a 403, an unknown outcome and an ID conflict stay failed across restart an
   await until(() => app.view().unsent === 1, 'second delivery');
 });
 
+test('a refusal and a cancel that overlap a host switch are both on disk after a cold restart', async t => {
+  const { posts, launch, seeded, f } = network(t);
+  let app = await seeded(2);
+  const [one, two] = app.controller.snapshot().profiles;
+  send(app, 'refused');
+  await until(() => posts.length === 1, 'the send');
+  // Two lines, so it queues instead of steering the running turn.
+  send(app, 'cancelled\nmessage');
+  await until(() => openBox(app).snapshot().queue.length === 1, 'the queued message');
+  const box = openBox(app);
+  const id = posts[0].body.client_request_id;
+  // Stop inside the switch. It owns the storage queue, so both writes land behind it.
+  const open = f.sqlite.openDatabaseAsync;
+  let resume!: () => void;
+  let switching = false;
+  f.sqlite.openDatabaseAsync = async name => {
+    if (name.includes(one.uuid)) {
+      switching = true;
+      await new Promise<void>(resolve => { resume = resolve; });
+      f.sqlite.openDatabaseAsync = open;
+    }
+    return open(name);
+  };
+  const switched = app.controller.switchTo(one.uuid);
+  await until(() => switching, 'the switch');
+  const cancelled = box.cancel(box.snapshot().queue[0].id);
+  posts[0].reply({}, 403);
+  await until(() => box.snapshot().failed.length === 1, 'the refusal');
+  resume();
+  await switched;
+  assert.equal(await cancelled, true);
+  app = await launch();
+  const db = await open('orbis.host.' + two.uuid + '.db');
+  const rows = await db.getAllAsync<{ id: string; state: string }>(
+    'SELECT client_request_id AS id, state FROM durable_outbox');
+  await db.closeAsync();
+  assert.deepEqual(rows.map(row => ({ ...row })), [{ id, state: 'failed' }]);
+  assert.doesNotMatch(box.snapshot().failed[0].error, /Could not record/);
+  await app.controller.switchTo(two.uuid);
+  await until(() => app.view().connection === 'live', 'the restarted host');
+  await settle();
+  assert.equal(posts.length, 1, 'a restart must not send');
+  assert.deepEqual(openBox(app).snapshot().failed.map(item => item.id), [id]);
+  assert.equal(openBox(app).snapshot().queue.length, 0);
+});
+
 test('a changed URL drops the old cache and drafts, and holds failed messages too', async t => {
   const { net, posts, launch, seeded } = network(t);
   let app = await seeded(1);

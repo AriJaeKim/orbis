@@ -33,6 +33,7 @@ export interface DurableOutbox {
   list(): Promise<OutboxItem[]>;
   flush(): Promise<void>;
   confirmHeld(url: string): Promise<void>;
+  /** Like markFailed, still commits when the session ends first. Neither can cause a send. */
   discard(clientRequestId: string): Promise<void>;
   /** Stops a pending prompt from ever being sent again until requeue. */
   markFailed(clientRequestId: string, error: string): Promise<void>;

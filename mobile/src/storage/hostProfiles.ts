@@ -130,6 +130,17 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
     return find(id);
   }
 
+  // Local only: the ended session's client can no longer send. A deleted host stays deleted.
+  async function settleLate<T>(id: string, work: (db: Database) => Promise<T>) {
+    await find(id);
+    if (current?.session.profile.uuid === id) return work(current.cache);
+    const cache = await sqlite.openDatabaseAsync(key(id) + '.db');
+    try {
+      await initializeCache(cache);
+      return await work(cache);
+    } finally { await cache.closeAsync(); }
+  }
+
   async function selected() {
     const [row] = await db.getAllAsync<Row>('SELECT ' + fields + ' FROM profiles WHERE active=1 AND deleting=0');
     return row ? profile(row) : null;
@@ -154,7 +165,10 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
         if (abort.signal.aborted) throw new Error('Inactive profile.');
         return work(cache);
       });
-      const session = bindHost(host, token, deps.transport, deps.uuid, abort.signal, access, () =>
+      // A refusal or a cancel can queue behind the switch that ends this session.
+      // Dropping that write would leave the row pending, and a restart would send it.
+      const settle: Access = work => run(() => abort.signal.aborted ? settleLate(id, work) : work(cache));
+      const session = bindHost(host, token, deps.transport, deps.uuid, abort.signal, access, settle, () =>
         access(async () => {
           await db.runAsync('UPDATE profiles SET lastConnectedAt=? WHERE uuid=?', Date.now(), id);
           return find(id);
