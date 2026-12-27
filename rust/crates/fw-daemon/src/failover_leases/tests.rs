@@ -151,17 +151,6 @@ fn shutdown_selects_healthy_peer_and_handoff_prevents_replays() {
     assert!(b.reserve_launch("schedules", "daily", 43).is_ok());
 }
 
-fn expire(b: &WorkloadBalancer) {
-    b.fence
-        .change(|state| {
-            let l = state.local.lease.as_mut()?;
-            l.updated_at_secs -= TTL_SECS as i64;
-            l.expires_at_secs -= TTL_SECS as i64;
-            Some(())
-        })
-        .unwrap();
-}
-
 #[test]
 fn same_epoch_requires_local_surrender_and_preserved_reservations() {
     let (a, b) = pair();
@@ -187,9 +176,10 @@ fn same_epoch_requires_local_surrender_and_preserved_reservations() {
 }
 
 #[test]
-fn undelivered_drain_rejoins_same_epoch_takeover_without_duplicate_runs() {
+fn undelivered_drain_rejoins_witnessed_takeover_without_duplicate_runs() {
     for owner_polls_first in [false, true] {
-        let (a, b) = pair();
+        let (owner, standby, wa, _) = coordinator::boot_clock_tests::witnessed();
+        let (a, b) = (owner.b.clone(), standby.b.clone());
         assert!(a.reserve_launch("schedules", "daily", 42).is_ok());
         assert!(a.reserve_launch("backlog", "item", 0).is_ok());
         let old = current(&b);
@@ -204,16 +194,21 @@ fn undelivered_drain_rejoins_same_epoch_takeover_without_duplicate_runs() {
         *b.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
         drop(a);
         assert!(poll(&b).is_none());
-        expire(&b);
+        coordinator::boot_clock_tests::advance(&owner, &standby, TTL_SECS * MS_PER_SEC);
+        assert!(!standby.poll());
+        coordinator::boot_clock_tests::wait_ttl(&owner, &standby, &[&standby]);
         poll(&b).unwrap();
         let takeover = current(&b);
-        assert_eq!(takeover.epoch, old.epoch + 1);
+        assert_eq!(takeover.epoch, old.epoch + 2);
         assert_eq!(takeover.excluded, Some(old.owner_node));
 
-        let boot = Arc::new(WorkloadBalancer::new(root));
+        drop(owner);
+        let mut rebooted = WorkloadBalancer::new(root);
+        rebooted.fence.witness = Some(wa);
+        let boot = Arc::new(rebooted);
         boot.simulated_link();
         connect(&boot, &b);
-        assert_eq!(current(&boot).epoch, takeover.epoch);
+        assert_eq!(current(&boot).epoch + 1, takeover.epoch);
         assert!(!boot.can_dispatch());
         if !owner_polls_first {
             assert!(poll(&boot).is_none());
@@ -235,7 +230,8 @@ fn undelivered_drain_rejoins_same_epoch_takeover_without_duplicate_runs() {
 
 #[test]
 fn expires_only_when_offline_then_rejoining_primary_yields() {
-    let (a, b) = pair();
+    let (owner, standby, wa, _) = coordinator::boot_clock_tests::witnessed();
+    let (a, b) = (owner.b.clone(), standby.b.clone());
     assert!(a.reserve_launch("backlog", "item", 0).is_ok());
     let old = current(&a);
     let s = b.fence.read().unwrap();
@@ -246,12 +242,16 @@ fn expires_only_when_offline_then_rejoining_primary_yields() {
     assert!(s.proposal(old.expires_at_secs, None).is_none());
     *b.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
     assert!(poll(&b).is_none());
-    expire(&b);
+    coordinator::boot_clock_tests::advance(&owner, &standby, TTL_SECS * MS_PER_SEC);
+    assert!(!standby.poll());
+    coordinator::boot_clock_tests::wait_ttl(&owner, &standby, &[&standby]);
     poll(&b).unwrap();
-    assert_eq!(current(&b).epoch, old.epoch + 1);
+    assert_eq!(current(&b).epoch, old.epoch + 2);
     assert!(b.reserve_launch("backlog", "item", 0).is_err());
     assert!(b.reserve_launch("backlog", "other", 0).is_ok());
-    let boot = Arc::new(WorkloadBalancer::new(a.fence.root.clone()));
+    let mut rebooted = WorkloadBalancer::new(a.fence.root.clone());
+    rebooted.fence.witness = Some(wa);
+    let boot = Arc::new(rebooted);
     boot.simulated_link();
     assert!(!boot.can_dispatch());
     connect(&boot, &b);
