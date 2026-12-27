@@ -2,6 +2,8 @@ use super::*;
 use crate::storage::tests::temp_root;
 use PeerRole::{Backup, Main, Worker};
 
+mod transfers;
+
 const MAIN: &str = "main.example.org";
 const BACKUP: &str = "backup.example.org";
 const WORKER: &str = "worker.example.org";

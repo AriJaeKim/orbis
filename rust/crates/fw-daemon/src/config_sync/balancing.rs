@@ -87,32 +87,13 @@ impl WorkloadBalancer {
                 PeerRole::Worker => None,
             },
             snapshot: state.and_then(|s| s.snapshot),
+            delta: None,
         })
     }
 
     /// HTTP response for `GET /v1/peers?scope=config_sync` with `ETag` and `304 Not Modified`.
     pub(crate) fn serve_config_http(&self, head: &Head<'_>) -> Result<Response, Code> {
-        let wire = self.serve_config()?;
-        let body = serde_json::to_vec(&wire).map_err(|_| UNAVAILABLE)?;
-        let tag = etag(&body);
-        if head
-            .if_none_match
-            .is_some_and(|inm| if_none_match_matches(inm, &tag))
-        {
-            return Ok(Response {
-                status: 304,
-                headers: vec![
-                    ("Cache-Control", "no-store".into()),
-                    ("X-Content-Type-Options", "nosniff".into()),
-                    ("Connection", "close".into()),
-                    ("ETag", tag),
-                ],
-                body: Vec::new(),
-            });
-        }
-        let mut response = json_bytes_response(200, body);
-        response.headers.push(("ETag", tag));
-        Ok(response)
+        self.config_sync.response(head, self.serve_config()?)
     }
 
     /// Accept a push only from the linked peer selected as Main on this computer.

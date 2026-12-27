@@ -71,7 +71,7 @@ pub(super) fn peer_scope(head: &Head<'_>) -> bool {
         ("GET", Some("scope=local" | "scope=projects" | "scope=lease" | "scope=config_sync"))
         | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync"
             | "scope=backlog_claim")) => true,
-        ("GET", Some(query)) => result_id(query).is_some(),
+        ("GET", Some(query)) => result_id(query).is_some() || crate::config_sync::ref_prefix(query).is_some(),
         _ => false,
     }
 }
@@ -534,7 +534,7 @@ pub(super) fn respond(
         };
         let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
         match (head.method, head.query) {
-            ("GET", Some("scope=config_sync")) => {
+            ("GET", Some(query)) if query == "scope=config_sync" || crate::config_sync::ref_prefix(query).is_some() => {
                 let names = peer_names()?;
                 match names.as_slice() {
                     [name] => peer_verify::check_sender(toggles, verified, name, head)?,
@@ -551,7 +551,19 @@ pub(super) fn respond(
                         format!("source address matches {} linked peers", names.len()),
                     )?,
                 }
-                b.serve_config_http(head).map_err(sync_error)
+                let mut response = b.serve_config_http(head).map_err(sync_error)?;
+                // The outer pipeline seals only the original exact query. Keep
+                // its reply signature domain for explicit delta requests too.
+                if query != "scope=config_sync" {
+                    let target = Head {
+                        query: Some("scope=config_sync"),
+                        accept: head.accept.clone(),
+                        accept_encoding: head.accept_encoding.clone(),
+                        ..*head
+                    };
+                    peer_verify::seal_reply(toggles, verified, &target, &mut response);
+                }
+                Ok(response)
             }
             ("POST", Some("scope=config_sync")) => {
                 let name = linked_peer("unlinked_peer")?;
