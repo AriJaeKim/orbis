@@ -1,3 +1,4 @@
+import { shareSnapshot } from "./pollSnapshot";
 import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -154,19 +155,14 @@ export function applyLoadResult<T>(
   offlineEnv: boolean,
 ): LoadState<T> {
   if (result.status === "fulfilled") {
-    // Native and browser reads both return JSON. Preserve identity on reconnect,
-    // but still clear old errors and let the runtime update receipt timestamps.
-    const same = previous && previous.offline === null && previous.data !== null
-      && (previous.data === result.value || JSON.stringify(previous.data) === JSON.stringify(result.value));
-    if (same && previous.error === null && previous.errorCode === null) return previous;
-    return { data: same ? previous.data : result.value, offline: null, error: null, errorCode: null };
+    return shareSnapshot(previous, { data: result.value, offline: null, error: null, errorCode: null })!;
   }
   const err = result.reason;
   if (offlineEnv && isOfflineError(err)) {
     return { data: fallback(), offline: errorText(err), error: null, errorCode: null };
   }
   const preservedLive = previous !== null && previous.offline === null && previous.data !== null ? previous.data : null;
-  return { data: preservedLive, offline: null, error: errorText(err), errorCode: errorCode(err) };
+  return shareSnapshot(previous, { data: preservedLive, offline: null, error: errorText(err), errorCode: errorCode(err) })!;
 }
 
 export async function loadResource<T>(
@@ -429,7 +425,8 @@ export function App(
       else if (outcome === null) connection.current.cancel();
       else if (outcome.ok) connection.current.deliver(outcome.dataAsOfMs);
       else connection.current.fail(outcome.kind);
-      setConn(connection.current.snapshot());
+      const nextConnection = connection.current.snapshot();
+      setConn(prev => shareSnapshot(prev, nextConnection));
       rearmRetry();
     }
     const completedAtMs = Date.now();
@@ -442,7 +439,7 @@ export function App(
       }
     }
     setSnap((prev) => applyLoadResult(dashRes, prev, () => demoSnapshot(), offlineEnv));
-    setSource((prev) => sourceFromResult(sourcedRes, prev, offlineEnv));
+    setSource((prev) => shareSnapshot(prev, sourceFromResult(sourcedRes, prev, offlineEnv)));
     setProviders((prev) => applyLoadResult(provRes, prev, () => DEMO_PROVIDERS, offlineEnv));
     if (readRevision === pacingRevision.current) {
       setPacing((prev) => offlineEnv && prev?.offline
@@ -1403,7 +1400,7 @@ export function App(
           {view === "graph" && (
             <PanelErrorBoundary name="Orbit">
               <Suspense fallback={null}>
-                <FleetGraphPanel snap={snap} source={source} />
+                <StableFleetGraph snap={snap} source={source} />
               </Suspense>
             </PanelErrorBoundary>
           )}
@@ -1739,12 +1736,12 @@ export function Overview(props: {
           {s.error && <div className="banner warn">{s.error}</div>}
           <div className="grid">
             {s.meters.map((m) => (
-              <MeterCard
+              <StableMeterCard
                 key={m.source}
                 row={m}
                 even={s.weekly_elapsed_pct}
                 burn={burnFor(m)}
-                now={now}
+                resetIn={countdown(m.resets_at, now)}
                 mode={mode}
                 minimized={Boolean(minimized[`meter-${m.source}`])}
                 onToggleMinimize={onToggleMinimize}
@@ -1876,7 +1873,7 @@ function MeterCard({
   row,
   even,
   burn,
-  now,
+  resetIn,
   mode,
   minimized,
   onToggleMinimize,
@@ -1884,7 +1881,7 @@ function MeterCard({
   row: MeterRow;
   even: number | null;
   burn: BurnPolicy | null;
-  now: number;
+  resetIn: string;
   mode: ExperienceMode;
   minimized: boolean;
   onToggleMinimize: (id: string) => void;
@@ -1909,7 +1906,7 @@ function MeterCard({
       <Bar label="Weekly" value={row.week} />
       <Bar label="5 hours" value={row.five_hour} />
       <div className="card-foot">
-        <span>5h reset in {countdown(row.resets_at, now)}</span>
+        <span>5h reset in {resetIn}</span>
         <span>{row.live ? (row.note ?? "Live") : (row.note ?? "Not live")}</span>
       </div>
     </CollapsibleCard>
@@ -2113,5 +2110,7 @@ export function ProjectThreads({ projects, mode, onOpen }: {
   );
 }
 
+const StableFleetGraph = memo(FleetGraphPanel);
+const StableMeterCard = memo(MeterCard);
 const StableProviders = memo(Providers);
 const StableGuideBanner = memo(GuideBanner);

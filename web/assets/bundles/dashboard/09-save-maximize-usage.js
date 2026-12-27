@@ -38,6 +38,7 @@
       }
     } finally {
       maxUsageSaving = false;
+      liveRenderFp.snapshot = null;
     }
   }
 
@@ -72,6 +73,8 @@
         showToast("Could not save " + label + ". Restored the previous setting.");
       } finally {
         saving = button.disabled = false;
+        // A poll may have seen the applied PATCH while hydration was blocked.
+        liveRenderFp.snapshot = null;
       }
     });
     return { hydrate, revision: () => revision };

@@ -4,7 +4,10 @@
   "private": true,
   "main": "index.ts",
   "expo": {
-    "autolinking": { "exclude": ["@expo/dom-webview"] }
+    "autolinking": {
+      "exclude": ["@expo/dom-webview"],
+      "android": { "exclude": ["@expo/dom-webview", "react-native-webview"] }
+    }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

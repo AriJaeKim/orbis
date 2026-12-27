@@ -283,6 +283,23 @@ describe("manual refresh", () => {
     expect(refresh(previous, { ...FILE_SNAPSHOT, demo: !FILE_SNAPSHOT.demo }).data).not.toBe(previous.data);
   });
 
+  it("shares equal meters across reordered status keys and age ticks, then renders a nested change", () => {
+    const data = liveViewToSnapshot(LIVE_VIEW, NOW);
+    const previous = loaded(data);
+    const refresh = (value: DashboardSnapshot) =>
+      applyLoadResult({ status: "fulfilled", value }, previous, demoSnapshot, false);
+    const reordered = { ...structuredClone(data), meters: data.meters.map(({ week, ...rest }) => ({ week, ...rest })) };
+    expect(refresh(reordered)).toBe(previous);
+    const aged = refresh({ ...reordered, snapshot_age_s: 99 });
+    expect(aged.data?.meters).toBe(data.meters);
+    expect(aged.data?.snapshot_age_s).toBe(99);
+    reordered.meters[0].week = 78;
+    const changed = refresh(reordered);
+    expect(overview(changed, { kind: "live", reason: null })).toContain("78%");
+    expect(data.meters[0].week).toBe(55);
+    expect(refresh({ ...reordered, meters: [] }).data?.meters).toEqual([]);
+  });
+
   it("a failed refresh keeps the last live data and source", () => {
     const prev = loaded(liveViewToSnapshot(LIVE_VIEW));
     const next = applyLoadResult<DashboardSnapshot>({ status: "rejected", reason: { code: "timeout", message: "late" } },

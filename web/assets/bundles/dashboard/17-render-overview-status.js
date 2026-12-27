@@ -177,8 +177,7 @@
 
   function renderQuotas(force) {
     const simpleMount = $("simpleQuotasMount");
-    window.refreshPaceGoal?.(state.providers);
-    if (!simpleMount) return;
+    if (!simpleMount) return window.refreshPaceGoal?.(state.providers);
     const quotasFp = state.mode + "|" + fwSliceFingerprint({
       providers: state.providers,
       colab: window.__fwColabPacingCache || null
@@ -186,6 +185,7 @@
     if (!force && liveRenderFp.quotas === quotasFp && simpleMount.childElementCount > 0) {
       return;
     }
+    window.refreshPaceGoal?.(state.providers);
     liveRenderFp.quotas = quotasFp;
     simpleMount.innerHTML = "";
 

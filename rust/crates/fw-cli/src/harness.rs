@@ -318,8 +318,12 @@ pub(crate) fn exchange(
         ("GET", "/v1/analytics/export?format=csv") => Some("text/csv"),
         _ => None,
     };
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Cli);
+    trace.set_success(false);
+    let trace_headers = trace.context().headers();
     let accept = text_media.unwrap_or("application/json");
-    write!(stream, "{method} {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: {accept}\r\nConnection: close\r\n")
+    write!(stream, "{method} {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: {accept}\r\n{trace_headers}Connection: close\r\n")
         .map_err(|_| Failure::Transport)?;
     if !body.is_empty() {
         write!(
@@ -333,7 +337,9 @@ pub(crate) fn exchange(
         .write_all(b"\r\n")
         .and_then(|()| stream.write_all(body.as_bytes()))
         .map_err(|_| Failure::Transport)?;
-    read_response(&mut stream, Instant::now() + timeout, keep_refusals, text_media)
+    let response = read_response(&mut stream, Instant::now() + timeout, keep_refusals, text_media);
+    trace.set_success(response.as_ref().is_ok_and(|(status, _)| *status < 400));
+    response
 }
 
 fn read_response(

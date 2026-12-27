@@ -140,3 +140,26 @@ test("Fleet renders host badges and live work, pauses hidden polls and never inv
   await tick();
   assert.equal(requests.length, 1);
 });
+
+test("unchanged Fleet responses leave the DOM untouched through recovery", async t => {
+  let name = "Desk";
+  const { root, tab, tick } = await setup(t, async () => name ? reading(name) : { ok: false });
+  tab.classList.add("is-active");
+  await flush();
+  const mutations = [];
+  const observer = new root.ownerDocument.defaultView.MutationObserver(rows => mutations.push(...rows));
+  observer.observe(root, { attributes: true, childList: true, characterData: true, subtree: true });
+  await tick();
+  await tick();
+  assert.equal(mutations.length, 0);
+  name = "Laptop";
+  await tick();
+  assert.match(root.textContent, /Laptop/);
+  name = null;
+  await tick();
+  assert.match(root.textContent, /unavailable/);
+  name = "Laptop";
+  await tick();
+  assert.match(root.textContent, /Laptop/);
+  observer.disconnect();
+});

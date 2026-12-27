@@ -116,9 +116,11 @@ impl LoopbackServer {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
             return;
         };
+        let parent = fw_core::trace_context::current();
         if std::thread::Builder::new()
             .name("fw-peer-change".into())
             .spawn(move || {
+                let _trace = fw_core::trace_context::WorkerContext::enter(parent);
                 let _guards = (conn_slot, slot);
                 let response = parse_head(&raw).map(|head| {
                     let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
@@ -187,9 +189,11 @@ impl LoopbackServer {
         let events = self.events.clone();
         let history = self.web_host.prompt_trace_store.history().cloned();
         let live = self.live_services.clone();
+        let parent = fw_core::trace_context::current();
         let worker = std::thread::Builder::new()
             .name("fw-peer-dispatch".into())
             .spawn(move || {
+                let _trace = fw_core::trace_context::WorkerContext::enter(parent);
                 let _conn_slot = conn_slot;
                 let _slot = slot;
                 let response = job.dispatch(&balancer, &store, false, &mut || Ok(()), |input, route| {
@@ -243,9 +247,11 @@ impl LoopbackServer {
                 return;
             }
         };
+        let parent = fw_core::trace_context::current();
         let _ = std::thread::Builder::new()
             .name("fw-harness-prompt".into())
             .spawn(move || {
+                let _trace = fw_core::trace_context::WorkerContext::enter(parent);
                 let _conn_slot = conn_slot;
                 let _slot = slot;
                 let response = service.execute(prepared);
@@ -258,6 +264,7 @@ impl LoopbackServer {
 /// only already available bytes (bounded by the global body cap) to avoid a reset that
 /// could hide the response from clients that sent a body with the headers.
 pub(super) fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
+    fw_core::trace_context::response_status(response.status);
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
         || stream.write_all(&api_sunset::wire_bytes(response, &stream.response_headers)).is_err()
     {
@@ -297,6 +304,7 @@ pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: 
 
 /// Keep the body out of the header buffer, including when CORS adds headers.
 pub(super) fn write_parts(stream: &mut crate::tls::HttpStream, response: Response, body: &[u8]) {
+    fw_core::trace_context::response_status(response.status);
     debug_assert!(response.body.is_empty());
     let headers = api_sunset::wire_bytes(&response, &stream.response_headers);
     if cfg!(windows) && body.len() >= 64 * 1024 {

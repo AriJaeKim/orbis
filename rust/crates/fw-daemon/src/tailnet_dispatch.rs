@@ -507,6 +507,10 @@ fn exchange(
         "{method} {path} {version}\r\nHost: {}:{port}\r\nConnection: {conn_hdr}\r\n",
         endpoint.name,
     );
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Peer);
+    trace.set_success(false);
+    request.push_str(&trace.context().headers());
     config_sync_headers(&mut request, path, !has_payload);
     if let Some(tag) = if_none_match.filter(|t| !t.is_empty() && !t.contains(['\r', '\n'])) {
         request.push_str(&format!("If-None-Match: {tag}\r\n"));
@@ -543,6 +547,7 @@ fn exchange(
     if path.starts_with("/v1/peers?scope=") && endpoint.session.is_some() {
         crate::peer_identity::session::learn(store.state_dir(), &endpoint.name, reply.status, &reply.head);
     }
+    trace.set_success(reply.status < 400);
     Ok(reply)
 }
 

@@ -728,6 +728,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/estop_banner.js"),
     ),
+    (
+        "trace_inspector.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/trace_inspector.js"),
+    ),
 ];
 
 #[cfg(test)]

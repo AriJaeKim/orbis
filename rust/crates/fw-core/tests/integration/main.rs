@@ -1,6 +1,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod trace_context;
+
 #[path = "../child_env.rs"]
 mod child_env;
 

@@ -20,6 +20,12 @@ export interface TokenState {
   demo: boolean;
 }
 
+import { TraceInspectorCard } from "./components/TraceInspectorCard";
+import { apiJson } from "./panelWorkbench/panelFeeds";
+import { V1_ROUTES } from "./generated/v1-client";
+
+const loadSpans = () => apiJson("GET", V1_ROUTES.getTracesId.replace("{id}", "spans"));
+
 export interface LicenseDiagnosticsState {
   details: LoadState<LicenseDetails> | null;
   token: string;
@@ -150,6 +156,7 @@ export function LicenseDiagnosticsView(props: { state: LicenseDiagnosticsState; 
         <LicenseStatusCard details={state.details} />
         <ActivationCard state={state} onTokenChange={onTokenChange} onVerify={onVerify} onActivate={onActivate}
                         onUseDemoToken={onUseDemoToken} />
+        <TraceInspectorCard load={loadSpans} />
         <DiagnosticsCard report={state.report} error={state.reportError} busy={state.busy.export} onExport={onExport} />
       </div>
     </section>

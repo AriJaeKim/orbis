@@ -1,4 +1,23 @@
 #[test]
+fn trace_context_loopback_links_existing_parent() {
+    use fw_core::trace_context::{Hop, Span, records};
+    let cli = Span::start(Hop::Cli, None);
+    let parent = cli.context().traceparent();
+    let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+    let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.write_all(&get("/v1/cores", &cli.context().headers())).unwrap();
+    assert!(server.serve_one(&Snapshot { status: &status(), providers: &providers() }).unwrap());
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    let record = records().into_iter().find(|r| r.hop == Hop::Daemon
+        && format!("{:032x}", r.trace_id) == parent[3..35]).unwrap();
+    assert_eq!(format!("{:016x}", record.parent_span_id.unwrap()), parent[36..52]);
+    assert_eq!(record.status, "error");
+}
+
+#[test]
 fn core_routes_preserve_presets_and_reopen_saved_records() {
     let dir = crate::storage::tests::temp_root("fw-cores-http");
     let status = status();

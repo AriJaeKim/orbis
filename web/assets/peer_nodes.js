@@ -300,8 +300,11 @@
     configArea.append(button("Sync Now", () => change({action: "sync_config"})));
   }
 
-  function render(peers, t3, config) {
+  let renderedPeers;
+  function render(peers, t3, config, force = true) {
+    const key = JSON.stringify([peers, t3, config]);
     window.fwPairing?.failover?.remember(peers);
+    if (!force && key === renderedPeers) return;
     renderConfig(config, peers);
     list.replaceChildren();
     if (!peers.length) list.append(element("p", "No computers linked.", "lane-sub"));
@@ -338,6 +341,7 @@
       list.append(row);
     }
     threads(t3, peers);
+    renderedPeers = key;
   }
   async function request(url, body, method = "POST", signal) {
     const options = {credentials: "same-origin", cache: "no-store", redirect: "error", signal};
@@ -399,9 +403,13 @@
       const { V1_ROUTES } = await routes();
       if (!current()) return;
       const result = await request(V1_ROUTES.getPeers, null, "GET", controller.signal);
-      if (current()) render(result.peers, result.t3, result.config_sync);
+      if (current()) render(result.peers, result.t3, result.config_sync, force);
     } catch {
-      if (current()) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
+      if (current()) {
+        renderedPeers = null;
+        const message = "Peer status unavailable.";
+        if (list.children.length !== 1 || list.children[0].textContent !== message) list.replaceChildren(element("p", message, "lane-sub"));
+      }
     } finally {
       window.clearTimeout(timer);
       if (peerRequest === controller) peerRequest = null;
@@ -450,12 +458,8 @@
       save.disabled = false;
     } catch { options.textContent = "Project sharing unavailable."; }
   }
-  const startVisibleInterval = typeof window.fwVisibleInterval === "function"
-    ? window.fwVisibleInterval
-    : (typeof fwVisibleInterval === "function" ? fwVisibleInterval : null); // eslint-disable-line no-undef
-  const stopVisibleInterval = typeof window.fwStopInterval === "function"
-    ? window.fwStopInterval
-    : (typeof fwStopInterval === "function" ? fwStopInterval : null); // eslint-disable-line no-undef
+  const startVisibleInterval = window.fwVisibleInterval ?? (typeof fwVisibleInterval === "function" && fwVisibleInterval);
+  const stopVisibleInterval = window.fwStopInterval ?? (typeof fwStopInterval === "function" && fwStopInterval);
   let stopInterval = null;
   function stopPolling() {
     cancelRefresh();
@@ -466,13 +470,9 @@
     if (!section.open || document.hidden) return stopPolling();
     if (stopInterval) return;
     const tick = () => !section.open || document.hidden ? stopPolling() : refresh();
-    if (startVisibleInterval && stopVisibleInterval) {
-      const handle = startVisibleInterval(tick, intervalMs);
-      stopInterval = () => stopVisibleInterval(handle);
-    } else {
-      const handle = window.setInterval(tick, intervalMs);
-      stopInterval = () => window.clearInterval?.(handle);
-    }
+    const paced = startVisibleInterval && stopVisibleInterval;
+    const handle = paced ? startVisibleInterval(tick, intervalMs) : window.setInterval(tick, intervalMs);
+    stopInterval = paced ? () => stopVisibleInterval(handle) : () => window.clearInterval?.(handle);
   }
   section.ontoggle = async () => {
     if (!section.open) {

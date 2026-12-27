@@ -26,7 +26,6 @@ duplicate entry.
 Exit 0 on success, 1 on any validation or verification failure, 2 on bad arguments.
 """
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -38,6 +37,9 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_tauri_bundle_config as bundle_gate  # noqa: E402
 
+from release_checksums import checksums, sha256_file  # noqa: E402
+
+SUMS = "SHA256SUMS.txt"
 MANIFEST_NAME = "release-manifest.json"
 MANIFEST_VERSION = 1
 MANIFEST_KIND = "fleet-watch-tauri-release"
@@ -47,7 +49,6 @@ WINDOWS_TARGET_MARKER = "-windows-"
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SOURCE_DATE_EPOCH_ENV = "SOURCE_DATE_EPOCH"
-HASH_CHUNK_BYTES = 1 << 20
 JSON_INDENT = 2
 
 # Files a Windows Tauri release may carry. Anything else in a stage dir is unexpected (fail closed).
@@ -138,7 +139,7 @@ def validate(root):
 
 def _safe_rel(rel):
     """Return rel as a normalized relative POSIX path; ReleaseError for absolute, drive, backslash or .. paths."""
-    if not isinstance(rel, str) or not rel or "\\" in rel or "\0" in rel or ":" in rel:
+    if not isinstance(rel, str) or not rel or "\\" in rel or "\0" in rel or "\n" in rel or "\r" in rel or ":" in rel:
         raise ReleaseError(f"unsafe path {rel!r}")
     posix = PurePosixPath(rel)
     if posix.is_absolute() or any(part in ("", ".", "..") for part in rel.split("/")):
@@ -177,16 +178,8 @@ def _walk_files(base):
     return sorted(out)
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(HASH_CHUNK_BYTES), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _artifact_paths(base):
-    files = [p for p in _walk_files(base) if p != MANIFEST_NAME]
+    files = [p for p in _walk_files(base) if p not in (MANIFEST_NAME, SUMS)]
     unexpected = [p for p in files if PurePosixPath(p).suffix.lower() not in ARTIFACT_SUFFIXES]
     if unexpected:
         raise ReleaseError("unexpected files (not release artifacts): " + ", ".join(unexpected))
@@ -280,6 +273,7 @@ def stage(root, stage_dir, artifacts_dir=None, target=DEFAULT_TARGET, commit=Non
     manifest = build_manifest(conf, tauri_dir, base, files, target, commit, source_date_epoch)
     text = serialize(manifest)
     if not dry_run:
+        (stage_dir / SUMS).write_bytes(checksums({f["path"]: f["sha256"] for f in manifest["files"]}))
         (stage_dir / MANIFEST_NAME).write_text(text, encoding="utf-8", newline="\n")
     return text
 
@@ -373,8 +367,11 @@ def verify(verify_dir):
             raise ReleaseError(f"{MANIFEST_NAME} is malformed: {error}") from None
         _check_schema(manifest)
         _check_redaction(raw_text)
-        present = set(_walk_files(base)) - {MANIFEST_NAME}
-    except ReleaseError as error:
+        present = set(_walk_files(base)) - {MANIFEST_NAME, SUMS}
+        expected = checksums({f["path"]: f["sha256"] for f in manifest["files"]})
+        if (base / SUMS).read_bytes() != expected:
+            return ["SHA256SUMS.txt mismatch"]
+    except (ReleaseError, OSError) as error:
         return [str(error)]
     problems = []
     listed = {entry["path"] for entry in manifest["files"]}

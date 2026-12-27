@@ -45,11 +45,24 @@ fn trace_history_routes_read_delete_and_bound_stored_traces() {
         body(&response)
     };
 
-    for path in ["/v1/traces", "/v1/traces/1", "/v1/traces/policy"] {
+    for path in ["/v1/traces", "/v1/traces/1", "/v1/traces/spans", "/v1/traces/policy"] {
         let raw = get(path, "");
         assert_eq!(route_with_auth(&raw, &snapshot, None).status, 401, "{path}");
         assert_eq!(send("PATCH", path, b"{}").status, 405, "{path}");
     }
+
+    use fw_core::trace_context::{CAPACITY, Hop, Span};
+    let span = Span::start(Hop::Daemon, None);
+    let parent = span.context().traceparent();
+    drop(span);
+    let ring = read("GET", "/v1/traces/spans", b"");
+    let rows = ring["records"].as_array().unwrap();
+    assert_eq!(ring["retention"]["capacity"], CAPACITY);
+    assert_eq!(ring["retention"]["retained_count"], rows.len());
+    assert!(rows.iter().any(|row| row["trace_id"] == parent[3..35]
+        && row["span_id"] == parent[36..52] && row["hop"] == "Daemon"));
+    assert_eq!(send("DELETE", "/v1/traces/spans", b"").status, 405);
+    assert_eq!(send("GET", "/v1/traces/spans?limit=1", b"").status, 400);
 
     let listed = read("GET", "/v1/traces?limit=2", b"");
     assert_eq!(listed["traces"].as_array().unwrap().len(), 2);

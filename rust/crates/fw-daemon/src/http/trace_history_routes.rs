@@ -23,6 +23,9 @@ pub(super) fn respond(
     web_host: Option<&WebHostConfig>,
     dir: Option<&Path>,
 ) -> Response {
+    if matches!(res, Resource::Trace("spans")) {
+        return span_snapshot(head).unwrap_or_else(|response| response);
+    }
     // The handle the daemon records into, so a saved policy applies at once.
     let history = web_host
         .and_then(|web| web.prompt_trace_store.history().cloned())
@@ -77,6 +80,31 @@ fn unavailable(_: rusqlite::Error) -> Response {
 fn ok(body: &impl Serialize) -> Result<Response, Response> {
     let value = serde_json::to_value(body).map_err(|_| error(500, "internal_error"))?;
     Ok(json_response(200, &value))
+}
+
+// This ring belongs to the daemon process and is independent of persisted tool output.
+fn span_snapshot(head: &Head) -> Result<Response, Response> {
+    use fw_core::trace_context::{CAPACITY, records};
+    query(head, &[])?;
+    let rows = records();
+    let spans: Vec<_> = rows.iter().map(|row| serde_json::json!({
+        "trace_id": format!("{:032x}", row.trace_id),
+        "span_id": format!("{:016x}", row.span_id),
+        "parent_span_id": row.parent_span_id.map(|id| format!("{id:016x}")),
+        "hop": format!("{:?}", row.hop),
+        "duration_ms": row.duration_ms,
+        "status": row.status,
+    })).collect();
+    ok(&serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "retention": {
+            "capacity": CAPACITY,
+            "retained_count": rows.len(),
+            "oldest": rows.first().map(|row| row.finished_at),
+            "newest": rows.last().map(|row| row.finished_at),
+        },
+        "records": spans,
+    }))
 }
 
 fn list(head: &Head, history: &TraceHistory) -> Result<Response, Response> {

@@ -19,9 +19,11 @@ use std::{
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value as TomlValue, value};
 
 /// Environment variables Codex must forward to stdio `fw-mcp` / Orbis MCP servers.
-pub(super) const CODEX_FW_MCP_ENV_VARS: [&str; 2] = [
+pub(super) const CODEX_FW_MCP_ENV_VARS: [&str; 4] = [
     "FW_PERMISSION_MODE",
     fw_contract::tool_profile::TOOL_PROFILE_ENV,
+    "TRACEPARENT",
+    "TRACESTATE",
 ];
 
 const TOOL_PROFILE_FLAG: &str = "--tool-profile";

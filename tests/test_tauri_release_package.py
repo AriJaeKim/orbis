@@ -177,6 +177,15 @@ class ValidateTests(Fixture):
 
 
 class StageTests(Fixture):
+    def test_sorted_installer_checksums_and_tamper_detection(self):
+        self.staged()
+        sums = self.stage_dir / "SHA256SUMS.txt"
+        expected = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                           for name, data in sorted(ARTIFACTS.items()))
+        self.assertEqual(sums.read_bytes(), expected.encode())
+        sums.write_bytes(b"changed")
+        self.assertIn("SHA256SUMS.txt mismatch", trp.verify(self.stage_dir))
+
     def test_stage_writes_manifest_with_hashes_and_metadata(self):
         text = self.staged(source_date_epoch="1700000000")
         manifest = json.loads((self.stage_dir / trp.MANIFEST_NAME).read_text(encoding="utf-8"))

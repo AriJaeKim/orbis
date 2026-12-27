@@ -23,6 +23,8 @@ impl LoopbackServer {
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
         let peer_ip = source.clone();
+        use fw_core::trace_context::{Hop, Span, TraceContext};
+        let _trace = Span::start(Hop::Daemon, TraceContext::from_headers(&raw));
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
@@ -379,9 +381,11 @@ impl LoopbackServer {
                 let feature_requests_owned = self.feature_requests.clone();
                 let raw_owned = raw;
                 let gate = self.rw_options.as_ref().map(|rw| rw.restart.gate().clone());
+                let parent = fw_core::trace_context::current();
                 if std::thread::Builder::new()
                     .name("fw-web-prompt".into())
                     .spawn(move || {
+                        let _trace = fw_core::trace_context::WorkerContext::enter(parent);
                         if let Some(gate) = &gate { crate::runtime::interrupt::install(gate); }
                         let _conn_slot = conn_slot;
                         let _slot = slot;

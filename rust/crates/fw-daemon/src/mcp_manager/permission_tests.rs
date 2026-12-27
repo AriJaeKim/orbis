@@ -108,7 +108,7 @@ fn every_way_to_start_fw_mcp_is_recognized() {
 #[test]
 fn codex_launch_forwards_limits_through_wrappers_and_custom_names() {
     let home = Home::new();
-    let forwarded = "env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]";
+    let forwarded = "env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]";
     for (name, config) in [
         ("tools", "[mcp_servers.tools]\ncommand = \"fw-mcp.cmd\"\n"),
         (
@@ -153,7 +153,7 @@ fn codex_launch_refuses_limits_saved_on_the_command_line() {
         let config = format!("[mcp_servers.tools]\n{line}");
         // Forwarding both variables does not make the saved value safe.
         let forwarding =
-            format!("{config}env_vars = [\"FW_PERMISSION_MODE\", \"FW_MCP_TOOL_PROFILE\"]\n");
+            format!("{config}env_vars = [\"FW_PERMISSION_MODE\", \"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]\n");
         for access in LIMITED {
             assert_eq!(home.codex(&config, access), Err(code), "{config} {access:?}");
             assert_eq!(home.codex(&forwarding, access), Err(code), "{forwarding} {access:?}");
@@ -176,7 +176,7 @@ fn codex_env_vars_keep_table_entries_and_replace_redirected_permission_vars() {
     );
     let expected = concat!(
         "[\"KEEP\",{ name = \"TOKEN\", source = \"remote\" },",
-        "\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]"
+        "\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]"
     );
     assert_eq!(
         home.codex(config, Supervised).unwrap(),
@@ -197,7 +197,7 @@ fn codex_env_vars_keep_table_entries_and_replace_redirected_permission_vars() {
     for path in [staged.join("config.toml"), Target::Codex.path(&home.0)] {
         let doc: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
         let vars = doc["mcp_servers"]["tools"]["env_vars"].as_array().unwrap();
-        assert_eq!(vars.len(), 4, "{path:?}: {vars}");
+        assert_eq!(vars.len(), 6, "{path:?}: {vars}");
         assert_eq!(vars.get(1).unwrap().as_inline_table().unwrap()["name"].as_str(), Some("TOKEN"));
         // A second pass changes nothing.
         assert_eq!(forward_permission_env_vars(Some(vars)).to_string(), vars.to_string().trim());
@@ -459,7 +459,7 @@ fn redirected_provider_homes_are_checked_and_staged_homes_are_not() {
 const FW_SERVER: &str = "command = \"fw-mcp\"\n";
 
 fn forwarded(name: &str) -> [String; 2] {
-    let vars = "env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]";
+    let vars = "env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]";
     ["-c".to_owned(), format!("mcp_servers.{name}.{vars}")]
 }
 
