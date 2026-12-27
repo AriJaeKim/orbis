@@ -40,9 +40,12 @@ test("status polls keep heartbeats but skip unchanged pipeline and badge writes"
   assert.match(win.document.body.textContent, /Connected.*30%/);
 });
 
-test("live polls skip hydration and quota writes until nested readings change or recover", async t => {
-  const { win, run } = fixture(t, '<button id="liveRefreshBtn"></button><main id="simpleQuotasMount"></main><output></output>');
-  const data = { generated_at: "fixed", providers: { rows: [] }, active_prompts: [{ phase: "idle" }] };
+test("timestamp-only live polls keep current data without DOM writes and recover after errors", async t => {
+  const { win, run } = fixture(t, `
+    <button id="fleetDelegatePreference"></button><button id="ossReuseCheck"></button>
+    <span id="simpleStatusBadge"></span><span id="liveRefreshAge"></span>
+    <main id="simpleQuotasMount"></main><output></output>`);
+  const data = { generated_at: "2026-01-01T00:00:00Z", toggles: { oss_reuse_check: true }, providers: { rows: [] }, active_prompts: [{ phase: "idle" }] };
   let offline = false;
   const output = win.document.querySelector("output");
   const noop = () => {};
@@ -51,29 +54,55 @@ test("live polls skip hydration and quota writes until nested readings change or
     $: id => win.document.getElementById(id), state: { mode: "default", maximizeUsage: {} },
     fwDemoActive: no, fwSyntheticSnapshot: no, shouldSkipBackgroundHydrate: no, isPollResponseStale: no,
     async fwPanelRead() { if (offline) throw Error("offline"); return { data: structuredClone(data) }; },
-    hydrateDelegatePreference: noop, ossSwitch: { hydrate: noop }, renderFallbackModels: noop,
-    openPrView: () => ({ recent: [] }), capturePollUiState: noop, restorePollUiState: noop,
+    updateProGuideCountdown: noop, updateTailscaleReconnectPill: noop, renderFallbackModels: noop,
+    openPrView: () => ({ recent: [], conflicts: [] }), capturePollUiState: noop, restorePollUiState: noop,
     buildLiveProviders: d => d.providers.rows, applySavedProviderCustomization: rows => rows,
     buildLiveInbox: () => [], buildLiveMachines: () => [], populateComposerComputers: noop,
     guardModules: () => [], computeMaxUsageProjection: () => ({}), updateLivePrioritizationItems: noop,
-    renderOverviewStatus: noop, renderLiveOverviewStream: noop, swimlaneZoom: 1, swimlaneGroupMode: "",
+    renderProGuidance: noop, applyOverviewBlockVisibility: noop, renderLiveOverviewStream: noop, swimlaneZoom: 1, swimlaneGroupMode: "",
     renderLiveSwimlanes: noop, renderPrioritizationPanel: noop, renderMaximizeUsage: noop, renderPipeline: noop,
     renderHooksControl: noop, renderSafety: noop, renderFleet: noop, renderInbox: noop, renderCustomizeModal: noop, renderCompanionWidget: noop,
     syncPromptConsoleWithLive(d) { output.textContent = d.active_prompts[0].phase; },
-    orbitEngine: null, updateLiveHeaderStatus: noop, renderGuardSettings() { output.textContent = "error"; },
+    orbitEngine: null, renderGuardSettings() { output.textContent = "error"; },
     renderOverviewProviders: noop, fmtClockShort: String, fmtPctOrUnknown: n => n + "%", escapeHtml: String,
     syncTimelineQuotaSummary: noop, saveLiveSnapshotCache: noop, fwSliceFingerprint: JSON.stringify, liveRenderFp: {},
   });
   run(section("  const LIVE_POLL_VISIBLE_MS =", "  let swimlaneZoom =") +
-    section("  function renderQuotas(force)", "  function renderPipeline()") +
-    section("  function hydrateFromLive(", "  function buildAuxFetchInit"));
+    section("  const delegatePreference =", "  async function hydrateLiveMaximizeUsage()") +
+    section("  function renderOverviewStatus(force)", "  function renderPipeline()") +
+    section("  function updateLiveHeaderStatus()", "  function buildAuxFetchInit"));
   const poll = () => win.fetchLive(false);
   await poll();
   assert.equal(output.textContent, "idle");
+  assert.equal(win.$("simpleStatusBadge").textContent, "Check Meter");
+  assert.equal(win.$("ossReuseCheck").getAttribute("aria-checked"), "true");
+  assert.equal(win.$("liveRefreshAge").textContent, "0s");
   const writes = observe(win);
-  await poll();
+  data.generated_at = "2026-01-01T00:00:05Z";
   await poll();
   assert.equal(writes(), 0);
+  assert.equal(run("liveData.generated_at"), data.generated_at);
+  assert.equal(win.liveData, win.__fwLiveSnapshot);
+  assert.equal(win.liveData.generated_at, data.generated_at);
+  data.snapshot_age_s = 5;
+  await poll();
+  assert.equal(writes(), 0);
+  // The server applied the PATCH, but the first confirming poll arrived mid-save.
+  const patch = Promise.withResolvers();
+  const rolledBack = Promise.withResolvers();
+  win.fetch = () => patch.promise;
+  win.showToast = () => rolledBack.resolve();
+  const toggle = win.$("ossReuseCheck");
+  toggle.click();
+  data.toggles.oss_reuse_check = false;
+  await poll();
+  assert.equal(toggle.disabled, true);
+  patch.reject(new Error("timeout"));
+  await rolledBack.promise;
+  assert.equal(toggle.getAttribute("aria-checked"), "true");
+  await poll();
+  assert.equal(toggle.getAttribute("aria-checked"), "false");
+
   data.providers.rows.push({ id: "local", win5h: 12 });
   await poll();
   assert.match(win.document.body.textContent, /12%/);

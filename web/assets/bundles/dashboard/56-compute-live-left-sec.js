@@ -169,7 +169,7 @@
         ageEl.textContent = liveFetchErr ? "RETRY" : "…";
       } else {
         const ageS = Math.max(0, Math.round((Date.now() - liveLastOkMs) / 1000));
-        ageEl.textContent = ageS + "s";
+        if (ageEl.textContent !== ageS + "s") ageEl.textContent = ageS + "s";
       }
     }
     if (badge) {
@@ -191,26 +191,25 @@
 
   function hydrateFromLive(data, opts) {
     if (fwDemoActive() || fwSyntheticSnapshot(data)) return;
-    // Include every field, even when timestamps and list lengths are unchanged.
+    // The header timer tracks poll freshness independently of rendered content.
     // A background pass must never count as a completed foreground render.
     const forceRender = !!(opts && opts.force);
     const background = !forceRender && shouldSkipBackgroundHydrate();
     const prItemsSnap = openPrView(data?.open_prs);
-    const snapFp = JSON.stringify([state.mode, background, prItemsSnap.recent.length, data]);
+    const { generated_at, snapshot_age_s, ...content } = data;
+    const snapFp = JSON.stringify([state.mode, background, prItemsSnap.recent.length, content]);
+    liveData = data;
+    window.liveData = window.__fwLiveSnapshot = data;
     if (!forceRender && liveRenderFp.snapshot === snapFp) return false;
     hydrateDelegatePreference(data?.toggles);
     ossSwitch.hydrate(data?.toggles);
     renderFallbackModels(data);
     if (background) {
-      liveData = data;
-      window.liveData = window.__fwLiveSnapshot = data;
       updateLiveHeaderStatus();
       liveRenderFp.snapshot = snapFp;
       return;
     }
     try { if (window.fwUx5 && typeof window.fwUx5.onLive === "function") window.fwUx5.onLive(data); } catch (_) {}
-    liveData = data;
-    window.liveData = window.__fwLiveSnapshot = data;
     if (data && data.rag && typeof data.rag === "object") {
       window.__fwLastLiveRag = data.rag;
       if (window.FW_RAG_VISUAL && typeof window.FW_RAG_VISUAL.setLiveRag === "function") {

@@ -495,6 +495,22 @@ test("only unfinished local mirrors and completed transfers offer removal", asyn
   }
 });
 
+test("malformed peer data restores the unavailable message after clearing the list", async () => {
+  const {section, window, list, set, fail} = mount();
+  fail();
+  await section.ontoggle();
+  await new Promise(resolve => setImmediate(resolve));
+  const error = list.children[0];
+  assert.equal(error.textContent, "Peer status unavailable.");
+  await window.poll();
+  assert.equal(list.children[0], error);
+  fail(false);
+  set([{node_id: "broken", capacity: {}}]);
+  await window.poll();
+  assert.notEqual(list.children[0], error);
+  assert.equal(list.children[0].textContent, "Peer status unavailable.");
+});
+
 test("peer polls skip equal lists and refresh nested capacity after failure", async () => {
   const {section, window, list, configArea, set, fail} = mount();
   await section.ontoggle();

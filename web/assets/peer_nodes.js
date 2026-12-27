@@ -404,9 +404,10 @@
       const result = await request(V1_ROUTES.getPeers, null, "GET", controller.signal);
       if (current()) render(result.peers, result.t3, result.config_sync, force);
     } catch {
-      if (current() && renderedPeers !== null) {
+      if (current()) {
         renderedPeers = null;
-        list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
+        const message = "Peer status unavailable.";
+        if (list.children.length !== 1 || list.children[0].textContent !== message) list.replaceChildren(element("p", message, "lane-sub"));
       }
     } finally {
       window.clearTimeout(timer);
