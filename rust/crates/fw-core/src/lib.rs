@@ -51,6 +51,7 @@ pub mod rag_mrl_funnel;
 pub mod redact;
 pub mod remote_refill;
 pub mod repetition_guard;
+pub mod replica_clock;
 pub mod repo_integrity;
 pub mod resource_scaling;
 pub mod routing_receipt;

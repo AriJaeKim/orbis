@@ -3,6 +3,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
+// updated_at also changes on lease renewal. Keep it out of replica versions.
+pub(super) const REPLICA_METADATA: &str =
+    "SELECT id, priority FROM backlog_items WHERE repo = ?1";
+
 pub(super) const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS backlog_items (
  seq INTEGER PRIMARY KEY AUTOINCREMENT,
