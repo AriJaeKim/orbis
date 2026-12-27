@@ -17,10 +17,17 @@ pub(crate) fn maintain_store(dir: &Path) -> crate::ports::maintenance::StoreOutc
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db =
         fw_core::coach_sqlite::open(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    // The persisted big-endian suffix is the exact LWW version (HLC including
+    // replica, then value). Expose it without duplicating state or rewriting
+    // legacy winners. Origin is an opaque tie-breaker, never authorization.
     db.execute_batch("PRAGMA trusted_schema=OFF;
         PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS state (scope BLOB PRIMARY KEY, clock BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS winners (scope BLOB NOT NULL, id BLOB NOT NULL, winner BLOB NOT NULL, local INTEGER, PRIMARY KEY(scope,id)) WITHOUT ROWID;")?;
+        CREATE TABLE IF NOT EXISTS winners (scope BLOB NOT NULL, id BLOB NOT NULL, winner BLOB NOT NULL, local INTEGER, PRIMARY KEY(scope,id)) WITHOUT ROWID;
+        CREATE VIEW IF NOT EXISTS winner_metadata AS
+            SELECT scope, id, substr(winner,17,13) AS version,
+                   substr(winner,17,12) AS hlc, substr(winner,27,2) AS origin
+            FROM winners WHERE typeof(winner)='blob' AND length(winner)=29;")?;
     Ok(db)
 }
 

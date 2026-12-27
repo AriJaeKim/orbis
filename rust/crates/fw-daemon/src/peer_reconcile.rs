@@ -5,8 +5,8 @@
 #![forbid(unsafe_code)]
 
 mod persistence;
-pub(crate) use persistence::{database, maintain_store};
 use fw_core::replica_clock::ReplicaClock;
+pub(crate) use persistence::{database, maintain_store};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,7 @@ pub(crate) const PROJECT_TAG: usize = 32;
 pub(crate) const MAX_RECORDS: usize = 32_768;
 const MAX_DELTA: usize = 12;
 const TOMBSTONE: u8 = 6;
-const SKEW: u64 = 300_000;
+const SKEW: u64 = 5_000;
 const BUCKET_LIMIT: usize = 256;
 const SHIFT: u32 = 120;
 
@@ -138,7 +138,11 @@ impl View {
                 return Err(Error::Storage);
             }
         }
-        if saved.local.keys().any(|k| !replica.records.contains_key(k)) {
+        if saved
+            .local
+            .iter()
+            .any(|(k, &v)| v >= TOMBSTONE || !replica.records.contains_key(k))
+        {
             return Err(Error::Storage);
         }
         replica.rebuild(0..=255)?;
@@ -353,6 +357,7 @@ impl Replica {
         added: &[Record],
         root: &[u8],
         reply: bool,
+        now: u64,
     ) -> Result<(), Error> {
         if added.len() > MAX_DELTA
             || removed
@@ -362,7 +367,6 @@ impl Replica {
             return Err(Error::InvalidFrame);
         }
         self.capacity(added)?;
-        let now = now();
         let mut seen = BTreeSet::new();
         let mut clock = self.clock;
         for r in added {
@@ -371,7 +375,7 @@ impl Replica {
             if !(range.start..=range.end()).contains(&id)
                 || r[28] > TOMBSTONE
                 || !seen.insert(id)
-                || remote.millis > now + SKEW
+                || remote.millis > now.saturating_add(SKEW)
                 || self.records.get(&id).is_some_and(|old| {
                     if reply {
                         old >= r
@@ -461,6 +465,7 @@ impl Replica {
             &added,
             &frame[HEADER..HEADER + ROOT],
             false,
+            now(),
         )?;
         let mut out = vec![1];
         out.extend(range.root(self));
@@ -506,7 +511,7 @@ impl Replica {
                 return Err(Error::InvalidFrame);
             }
             let records = reply[1 + ROOT..].as_chunks::<SIZE>().0;
-            self.receive(range, &[], records, &reply[1..1 + ROOT], true)?;
+            self.receive(range, &[], records, &reply[1..1 + ROOT], true, now())?;
         }
         Ok(())
     }

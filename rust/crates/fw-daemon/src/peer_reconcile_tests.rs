@@ -149,7 +149,7 @@ fn restart_remembers_remote_winner_and_next_local_edit_is_causal() {
     let mut local = View::restore(Saved::default(), "a").unwrap();
     local.refresh(row("a", 1), 100).unwrap();
     let mut remote = View::restore(Saved::default(), "b").unwrap();
-    remote.refresh(row("a", 2), now() + 10_000).unwrap();
+    remote.refresh(row("a", 2), now() + 4_000).unwrap();
     local
         .replica
         .reconcile(|q| remote.replica.respond(q))
@@ -229,7 +229,7 @@ fn removed_outside_range_is_rejected_without_mutation() {
     let range = Range { start: 0, bits: 1 };
     let root = range.root(&replica);
     assert_eq!(
-        replica.receive(range, &[r], &[], &root, false),
+        replica.receive(range, &[r], &[], &root, false, 100),
         Err(Error::InvalidFrame)
     );
     assert_eq!(replica, before);
@@ -255,4 +255,108 @@ fn commit_only_changed_rows_and_restore_clock() {
         assert_eq!(loaded.local, view.local);
         view = loaded;
     }
+}
+
+#[test]
+fn fixed_clock_skew_boundary_for_request_and_reply() {
+    let now = 1_000_000;
+    for reply in [false, true] {
+        for offset in [5_000, 5_001] {
+            let mut sender = Replica::default();
+            sender.insert(
+                "shared",
+                "id",
+                ReplicaClock {
+                    millis: now + offset,
+                    ..Default::default()
+                },
+                2,
+            );
+            let mut receiver = Replica::default();
+            let r = *sender.records.values().next().unwrap();
+            let result = receiver.receive(
+                Range::default(),
+                &[],
+                &[r],
+                &sender.fingerprint(),
+                reply,
+                now,
+            );
+            if offset == 5_000 {
+                result.unwrap();
+                assert_eq!(receiver.records, sender.records);
+                assert!(receiver.clock > stamp(&r));
+            } else {
+                assert_eq!(result, Err(Error::InvalidFrame));
+                assert_eq!(receiver, Replica::default());
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrent_bookmark_edits_converge_and_keep_writer_after_restart() {
+    let dir = crate::storage::tests::TempDir::new("replica-concurrent");
+    let path = dir.path().join(database());
+    let mut a = View::restore(Saved::default(), "a").unwrap();
+    let mut b = View::restore(Saved::default(), "b").unwrap();
+    // Each peer edits all 100 shared keys independently before exchanging.
+    let mut left = Projection::default();
+    let mut right = Projection::default();
+    let start = now() - 100;
+    for i in 0..100 {
+        let id = i.to_string();
+        left.add("", "bookmarks", &id, 4).unwrap();
+        right.add("", "bookmarks", &id, 5).unwrap();
+        a.refresh(Projection(left.0.clone()), start + i).unwrap();
+        b.refresh(Projection(right.0.clone()), start + 4_999 + i)
+            .unwrap();
+    }
+    let expected = b.replica.records.clone();
+    a.replica.reconcile(|q| b.replica.respond(q)).unwrap();
+    b.replica.reconcile(|q| a.replica.respond(q)).unwrap();
+    assert_eq!(expected.len(), 100);
+    for (view, scope, origin, rows) in [(&mut a, [1; 32], "a", left), (&mut b, [2; 32], "b", right)]
+    {
+        assert_eq!(view.replica.records, expected);
+        view.persist(&path, &scope).unwrap();
+        let mut restored = View::load(&path, &scope, origin).unwrap();
+        assert!(!restored.refresh(rows, start + 10_000).unwrap());
+        assert_eq!(restored.replica, view.replica);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut stmt = db
+            .prepare("SELECT id,version,hlc,origin FROM winner_metadata WHERE scope=?1")
+            .unwrap();
+        let mut rows = stmt.query([scope]).unwrap();
+        let mut count = 0;
+        while let Some(row) = rows.next().unwrap() {
+            let id = u128::from_be_bytes(row.get(0).unwrap());
+            let r = expected[&id];
+            assert_eq!(row.get::<_, Vec<u8>>(1).unwrap(), &r[16..]);
+            assert_eq!(row.get::<_, Vec<u8>>(2).unwrap(), &r[16..28]);
+            assert_eq!(
+                row.get::<_, Vec<u8>>(3).unwrap(),
+                stamp(&r).replica.to_be_bytes()
+            );
+            count += 1;
+        }
+        assert_eq!(count, 100);
+    }
+}
+
+#[test]
+fn invalid_local_metadata_is_rejected_on_reload() {
+    let dir = crate::storage::tests::TempDir::new("replica-invalid-local");
+    let path = dir.path().join(database());
+    let mut view = View::load(&path, &[1; 32], "origin").unwrap();
+    view.refresh(row("origin", 1), 100).unwrap();
+    view.persist(&path, &[1; 32]).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE winners SET local=?1", [TOMBSTONE])
+        .unwrap();
+    assert!(matches!(
+        View::load(&path, &[1; 32], "origin"),
+        Err(Error::Storage)
+    ));
 }
