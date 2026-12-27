@@ -143,14 +143,10 @@ def family_status(routes, registered, called):
 
 def jsx_uses(name, source):
     """Follow a memo wrapper only when the wrapper itself appears in JSX."""
-    def rendered(component):
-        return re.search(rf"<{re.escape(component)}(?=[\s/>])", source)
-    if rendered(name):
+    if re.search(rf"<{re.escape(name)}(?=[\s/>])", source):
         return True
-    if "memo(" not in source:
-        return False
-    aliases = re.findall(rf"\bconst\s+(\w+)\s*=\s*memo\(\s*{re.escape(name)}\s*\)", source)
-    return any(rendered(alias) for alias in aliases)
+    wrapper = rf"\bconst\s+(\w+)\s*=\s*memo\(\s*{re.escape(name)}\s*\)"
+    return "memo(" in source and any(re.search(rf"<{alias}(?=[\s/>])", source) for alias in re.findall(wrapper, source))
 
 
 def mounted(entry):
