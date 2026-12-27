@@ -302,6 +302,7 @@ fn loop_polymath_investigation_is_listed_opt_in_and_toggles_over_http() {
     for must in [
         "docs/ARCHITECTURE_MAP.md",
         "docs/FEATURE_CATALOG.md",
+        "headings", "executive summary", "targeted searches", "sections and tests", "only for unresolved",
         "/v1/backlog",
         "Advisory only",
         "never edit files",

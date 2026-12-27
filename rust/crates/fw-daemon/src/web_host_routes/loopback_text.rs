@@ -27,6 +27,38 @@ fn strip_loopback_tail(text: &str) -> &str {
     &text[..end]
 }
 
+/// Derived under the recording lock from the persisted thread and effective clear boundary.
+/// Keep this out of caller-controlled history and the model-visible prompt.
+pub(super) struct RecordedWindow([u8; 32]);
+
+impl RecordedWindow {
+    pub(super) fn new(thread: &str, generation: &str) -> Self {
+        Self(Sha256::new().chain_update(thread).chain_update([0]).chain_update(generation)
+            .finalize().into())
+    }
+}
+
+// As with live CLI steering, scope the identity to this synchronous dispatch, including
+// endpoint retries and fallback. A nested unrecorded dispatch masks the outer identity.
+type Binding = (RecordedWindow, Option<String>);
+thread_local! {
+    static RECORDED: RefCell<Option<Binding>> = const { RefCell::new(None) };
+}
+
+pub(super) struct WindowScope(Option<Binding>);
+
+impl WindowScope {
+    pub(super) fn enter(window: Option<RecordedWindow>, prompt: Option<String>) -> Self {
+        Self(RECORDED.replace(window.map(|window| (window, prompt))))
+    }
+}
+
+impl Drop for WindowScope {
+    fn drop(&mut self) {
+        RECORDED.set(self.0.take());
+    }
+}
+
 /// Derive a per-thread / per-generation KV-cache window key for local loopback sessions
 /// so consecutive turns of one thread share a generation nonce while distinct threads never do.
 fn loopback_prompt_window(
@@ -45,6 +77,14 @@ fn loopback_prompt_window(
         hasher.update(project.as_bytes());
     }
     hasher.update(b"\0");
+    if let Some(identity) = RECORDED.with_borrow(|binding| {
+        let (window, prompt) = binding.as_ref()?;
+        (*prompt == request.prompt_id).then_some(window.0)
+    }) {
+        hasher.update(b"recorded\0");
+        hasher.update(identity);
+        return format!("loopback:{:x}", hasher.finalize());
+    }
     hasher.update(prefix.as_bytes());
     hasher.update(b"\0");
     if let Some(first) = history.first() {

@@ -28,6 +28,8 @@ pub(super) const POLYMATH_PROMPT: &str = concat!(
     "Read-only cross-disciplinary investigation. ",
     "Cross-check the Polymath Packs listed below against docs/ARCHITECTURE_MAP.md ",
     "and docs/FEATURE_CATALOG.md to find ideas Orbis lacks or does only partly. ",
+    "Start with headings and the executive summary. Use targeted searches to read relevant ",
+    "sections and tests. Expand to full documents only for unresolved questions. ",
     "File at most 3 proposals into the Orbis backlog (POST /v1/backlog), each concrete and bounded: ",
     "the problem, the evidence (doc section or file:line), one smallest change, how to verify it, ",
     "and the licence (MIT or Apache-2.0 only for any crate). ",

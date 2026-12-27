@@ -149,6 +149,10 @@ pub fn descriptors() -> Vec<Value> {
                 "properties": {
                     "id": id_schema("Watch id."),
                     "run_id": run_id_schema("Only this workflow run (default: every failed run)."),
+                    "view": {
+                        "type": "string", "enum": ["full", "diagnostic"],
+                        "description": "diagnostic returns up to 2 KiB of failure evidence and next actions. Default full returns redacted logs."
+                    },
                     "max_bytes": {
                         "type": "integer",
                         "minimum": MIN_LOG_BYTES,
@@ -329,7 +333,7 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
             })
         }
         CI_LOGS => {
-            reject_unknown(args, &["id", "run_id", "max_bytes"])?;
+            reject_unknown(args, &["id", "run_id", "max_bytes", "view"])?;
             let id = required_id(args, "id", "id must be a watch id")?;
             let run_id = optional_u64(args, "run_id", 1..=u64::MAX, "run_id must be a positive integer")?;
             let max_bytes = optional_u64(
@@ -342,6 +346,11 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
             let mut route = format!("/v1/prs/{id}/ci-logs?max_bytes={max_bytes}");
             if let Some(run) = run_id {
                 route.push_str(&format!("&run_id={run}"));
+            }
+            match args.get("view").map(Value::as_str) {
+                None | Some(Some("full")) => {}
+                Some(Some("diagnostic")) => route.push_str("&view=diagnostic"),
+                _ => return Err(bad("view must be full or diagnostic")),
             }
             Ok(PrRequest {
                 method: "GET",
@@ -571,6 +580,12 @@ mod tests {
 
         let logs = build_request(CI_LOGS, &args(json!({"id": "pr_1"}))).unwrap();
         assert_eq!(logs.route, "/v1/prs/pr_1/ci-logs?max_bytes=32768");
+        let view = |v: Value| build_request(CI_LOGS, &args(json!({"id":"pr_1","view":v})));
+        assert_eq!(view(json!("full")).unwrap().route, logs.route);
+        assert_eq!(view(json!("diagnostic")).unwrap().route, format!("{}&view=diagnostic", logs.route));
+        for bad in [json!("both"), json!(true), Value::Null] {
+            assert!(view(bad).is_err());
+        }
         let logs = build_request(CI_LOGS, &args(json!({"id": "pr_1", "run_id": 99, "max_bytes": 1024}))).unwrap();
         assert_eq!(logs.route, "/v1/prs/pr_1/ci-logs?max_bytes=1024&run_id=99");
 

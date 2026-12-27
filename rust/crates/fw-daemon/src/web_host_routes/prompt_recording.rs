@@ -186,6 +186,7 @@ pub(super) fn record_prompt<'a>(
                         // `.restore.lock` is held, before prepare/journal/log side effects.
                         plan.commit_with_user(store, None)?;
                     }
+                    turn.recorded_window = Some(loopback_text::RecordedWindow::new(&thread.id, &generation));
                     prepare(resolved, generation, history_window, restore_window)?;
                     // Placement may send only the raw task, or late model validation may fail.
                     // Keep compaction and the user write atomic while deferring the

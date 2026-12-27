@@ -380,15 +380,20 @@ impl Session {
                     break;
                 }
                 Some("thread/tokenUsage/updated") => {
-                    let tokens = &params["tokenUsage"]["last"];
+                    // Each exchange starts a fresh ephemeral thread. Its totals cover
+                    // all model steps, including those before tool calls.
+                    let tokens = &params["tokenUsage"];
                     for (field, source) in [
                         ("input_tokens", "inputTokens"),
                         ("cached_input_tokens", "cachedInputTokens"),
                         ("output_tokens", "outputTokens"),
                         ("total_tokens", "totalTokens"),
                     ] {
-                        if let Some(count) = tokens[source].as_u64() {
+                        if let Some(count) = tokens["total"][source].as_u64() {
                             usage[field] = json!(count);
+                        } else if let Some(delta) = tokens["last"][source].as_u64() {
+                            let count = usage[field].as_u64().unwrap_or_default();
+                            usage[field] = json!(count.saturating_add(delta));
                         }
                     }
                 }
@@ -460,13 +465,11 @@ impl Session {
             Ok(secrets::redact_string(reply.trim()))
         };
         let reply = outputs.merge(parsed, &images, runner.media_state.as_deref())?;
-        if let Some(actual) = model.as_deref() {
-            usage["model"] = json!(actual);
-        }
         let ms = elapsed_millis_u64(started);
         store.push_event(
             &self.prompt,
-            PromptTraceEvent::new("done", "Done", "", "ok", ms).with_execution(usage),
+            PromptTraceEvent::new("done", "Done", "", "ok", ms)
+                .with_execution(json!({"model": model, "usage": usage})),
         );
         Ok(PromptExecutionOutput {
             reply,

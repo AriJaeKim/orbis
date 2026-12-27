@@ -185,10 +185,12 @@ fn all_catalog_tools_including_preview_snapshot_and_fetch_url_are_discoverable_a
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert!(
-            found.contains(name),
-            "tool {name} not discoverable via tool_search: {found:?}"
-        );
+        assert_eq!(found, [*name], "exact lookup of {name}");
+        if *name == "ci_logs" {
+            let schema = &body["tools"][0]["inputSchema"];
+            assert_eq!(schema["properties"]["view"]["enum"], json!(["full", "diagnostic"]));
+            assert_eq!(schema["required"], json!(["id"]));
+        }
     }
     let after_list = rpc(&mut server, 999, "tools/list", json!({}));
     assert_eq!(

@@ -69,11 +69,21 @@ fn app_server_steers_a_started_turn_without_replaying_it_in_the_reply() {
             json!({"method":"item/completed","params":{"threadId":"t","turnId":"a",
                 "item":{"type":"agentMessage","text":"stopped"}}}),
         );
+        reply(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"a",
+            "tokenUsage":{"last":{"inputTokens":123,"cachedInputTokens":100,"outputTokens":7,
+                "totalTokens":130,"unexpected":42}}}}));
+        reply(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"a",
+            "tokenUsage":{
+                "last":{"inputTokens":150,"cachedInputTokens":120,"outputTokens":9,"totalTokens":159},
+                "total":{"inputTokens":273,"cachedInputTokens":220,"outputTokens":16,"totalTokens":289}
+            }}}));
         reply(json!({"method":"turn/completed","params":{"threadId":"t",
                 "turn":{"id":"a","status":"completed"}}}));
         queue
     });
     let store = PromptTraceStore::new();
+    store.push_event("prompt_1", PromptTraceEvent::new("status", "Run", "", "running", 0)
+        .with_execution(json!({"provider":"codex","effort":"persistent"})));
     let mut handed = 0;
     let observed = session.clone();
     let result = session
@@ -95,6 +105,12 @@ fn app_server_steers_a_started_turn_without_replaying_it_in_the_reply() {
     assert!(server.join().unwrap().list("prompt_1").is_empty());
     let trace = store.snapshot("prompt_1", None);
     assert!(trace.done);
+    let fields = store.execution("prompt_1", "codex");
+    assert_eq!(fields["model"], "gpt-6.3-astra");
+    assert_eq!(fields["effort"], "persistent");
+    assert_eq!(fields["usage"], json!({
+        "input_tokens":273,"cached_input_tokens":220,"output_tokens":16,"total_tokens":289
+    }));
     assert!(
         trace
             .events

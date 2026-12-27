@@ -11,6 +11,8 @@
 //! by [`MAX_REQUEST_GH_BUDGET`] and the per-call `gh` timeout.
 #![forbid(unsafe_code)]
 
+mod diagnostic;
+pub(crate) use diagnostic::diagnostic_view;
 mod gh;
 mod heal;
 mod model;

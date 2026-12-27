@@ -44,6 +44,7 @@ pub(super) fn thread_system(
     )
     .map_err(|code| error(413, code))?;
     let obs_tail = core.take_observation_tail().unwrap_or_default();
+    let frozen_bytes = core.len();
     if let Some(prefix) = core.freeze(
         Some(&thread.id),
         crate::frozen_context::generation(thread),
@@ -72,7 +73,7 @@ pub(super) fn thread_system(
         {
             return Err(error(400, "protected_context_too_large"));
         }
-        system.insert_str(0, &split.stable_header);
+        split.insert_after_frozen(&mut system, frozen_bytes);
         volatile_tail = split.volatile_tail;
     } else if !obs_tail.is_empty() {
         if system.len() + obs_tail.len() + input.prompt.len() > budget {
@@ -738,7 +739,7 @@ mod volatile_tail_tests {
             Capture::parse(Some(&dir), pref_cmd, Some("demo"), Some(&thread.id)).unwrap().save(1_000, None).unwrap();
             save_obs(&mem_files, &slot, obs_text);
             let body = serde_json::json!({
-                "target": "local", "model": "m", "thread_id": thread.id,
+                "target": "local", "model": "m", "thread_id": thread.id, "system": "Caller text",
                 "prompt": format!("User turn{}\nretrieved excerpt", crate::dynamic_rag::RAG_TAIL_MARKER_BEGIN)
             });
             let prepared = service.prepare_with_sessions(&serde_json::to_vec(&body).unwrap(), Some(&sessions)).unwrap();
@@ -753,6 +754,10 @@ mod volatile_tail_tests {
         let (msgs2, budget2) = run_turn("For this project, I prefer bullet points.", "obs digest 2");
 
         assert_eq!(msgs1[0].role, ChatRole::System);
+        let system = &msgs1[0].content;
+        let revision = system.find("Orbis context revision").unwrap();
+        assert!(system.find("Keep Bands 0-1 frozen").unwrap() < revision);
+        assert!(revision < system.find("Caller text").unwrap());
         assert_eq!(msgs1[0].content.as_bytes(), msgs2[0].content.as_bytes());
         assert!(!msgs1[0].content.contains("branch-alpha") && !msgs1[0].content.contains("obs digest 1"));
 

@@ -51,6 +51,14 @@ pub(crate) struct SplitPacket {
     pub(crate) volatile_tail: String,
 }
 
+impl SplitPacket {
+    /// Only a daemon-assembled prefix may precede revision metadata. Never infer its
+    /// boundary from markers in caller text, which can imitate the frozen envelope.
+    pub(crate) fn insert_after_frozen(&self, system: &mut String, frozen_bytes: usize) {
+        system.insert_str(frozen_bytes, &self.stable_header);
+    }
+}
+
 pub(crate) struct Packet {
     identity: serde_json::Value,
     volatile_git: Option<serde_json::Value>,

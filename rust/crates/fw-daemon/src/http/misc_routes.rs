@@ -58,13 +58,15 @@ pub(super) fn wake_inbox_query(query: Option<&str>) -> Result<WakeInboxQuery, &'
 }
 
 pub(super) struct CiLogsQuery {
+    diagnostic: Option<bool>,
     pub(super) run_id: Option<u64>,
     pub(super) max_bytes: Option<usize>,
 }
 
-/// `?run_id=&max_bytes=` for `GET /v1/prs/{id}/ci-logs`.
+/// `?run_id=&max_bytes=&view=` for `GET /v1/prs/{id}/ci-logs`.
 pub(super) fn ci_logs_query(query: Option<&str>) -> Result<CiLogsQuery, &'static str> {
     let mut out = CiLogsQuery {
+        diagnostic: None,
         run_id: None,
         max_bytes: None,
     };
@@ -76,6 +78,13 @@ pub(super) fn ci_logs_query(query: Option<&str>) -> Result<CiLogsQuery, &'static
         let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
         let value = decode_query_component(raw)?;
         match key {
+            "view" => {
+                out.diagnostic = Some(match (out.diagnostic, value.as_str()) {
+                    (None, "diagnostic") => true,
+                    (None, "full") => false,
+                    _ => return Err("invalid_view"),
+                });
+            }
             "run_id" => {
                 let run: u64 = value.parse().map_err(|_| "invalid_run_id")?;
                 if run == 0 || out.run_id.replace(run).is_some() {
@@ -200,7 +209,11 @@ pub(super) fn respond_pr_watch(
             };
             watcher
                 .ci_logs(id, query.run_id, query.max_bytes)
-                .map(|body| (200, body))
+                .map(|body| (200, if query.diagnostic == Some(true) {
+                    crate::pr_watch::diagnostic_view(body)
+                } else {
+                    body
+                }))
         }
         (Resource::PrCiRerun(id), "POST") => {
             if validate_id(id).is_err() {
