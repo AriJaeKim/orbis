@@ -13,8 +13,21 @@
     "rust/Cargo.toml",
     "rust/Cargo.lock",
     "rust/crates/fw-daemon/src/lib.rs",
+    "rust/crates/fw-daemon/src/http.rs",
+    "rust/crates/fw-daemon/src/http/resource.rs",
+    "rust/crates/fw-daemon/src/http/resource_lookup.rs",
+    "rust/crates/fw-daemon/src/http/method_policy.rs",
+    "rust/crates/fw-daemon/src/http/request_policy.rs",
+    "rust/crates/fw-daemon/src/http/representation.rs",
+    "rust/crates/fw-daemon/src/http/preflight.rs",
+    "rust/crates/fw-daemon/src/http/connection.rs",
+    "rust/crates/fw-daemon/src/db_maintenance.rs",
+    "rust/crates/fw-daemon/src/store_registry.rs",
     "rust/crates/fw-core/src/lib.rs",
-    "rust/crates/fw-contract/src/lib.rs"
+    "rust/crates/fw-contract/src/lib.rs",
+    "rust/crates/fw-contract/examples/openapi.rs",
+    "tools/generate_v1_clients.py",
+    "tests/test_store_registry.py"
   ],
   "hard_source": [],
   "regenerators": {

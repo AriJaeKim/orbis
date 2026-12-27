@@ -220,6 +220,22 @@ def _clean_heading(raw):
     return value if re.fullmatch(r"[\w &+()/,-]{1,80}", value) else None
 
 
+def _fold_has_label(lines, start):
+    """A leading label in the fold body takes precedence over the summary."""
+    in_comment = False
+    for index in range(start, len(lines)):
+        row = lines[index].strip()
+        while in_comment or row.startswith("<!--"):
+            _, end, row = row.partition("-->")
+            in_comment = not end
+            if in_comment:
+                break
+            row = row.lstrip()
+        if row and row != '<div class="settings-fold-body">':
+            return setting_label(row) is not None
+    return False
+
+
 def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
@@ -250,7 +266,7 @@ def web_inventory():
             pending_fold = False
             pending_companion = False
         elif pending_fold and "<summary>" in line:
-            if not any('class="setting-group-label"' in row for row in lines[number:number + 3]):
+            if not _fold_has_label(lines, number):
                 if m := re.search(r"<summary>(?:<span>)?([^<]+)<", line):
                     if label := _clean_heading(m[1]):
                         settings.setdefault(label, number)
