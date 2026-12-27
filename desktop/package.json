@@ -1,7 +1,7 @@
 {
   "name": "fleet-watch-desktop",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.8.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "pretest": "npm run lint",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "node ../tools/tauri.cjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

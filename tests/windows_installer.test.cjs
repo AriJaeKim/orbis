@@ -1,0 +1,61 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const vm = require('node:vm')
+const path = require('node:path')
+const { bundleArgs } = require('../tools/tauri.cjs')
+const config = require('../desktop/src-tauri/tauri.conf.json')
+const root = path.resolve(__dirname, '../desktop/src-tauri')
+const windows = config.bundle.windows
+
+test('release build maps Rust executables beside desktop and keeps Cargo arguments', t => {
+  const args = ['build', '--bundles', 'msi,nsis', '--', '--locked']
+  assert.deepEqual(bundleArgs(args, 'linux'), args)
+  assert.deepEqual(bundleArgs(['dev'], 'win32'), ['dev'])
+  const fake = t.mock.method(fs, 'statSync', () => ({ isFile: () => true, size: 1 }))
+  const result = bundleArgs(args, 'win32')
+  assert.deepEqual(result.slice(3), args.slice(1))
+  assert.equal(result[1], '--config')
+  const files = JSON.parse(result[2]).bundle.resources
+  const names = ['fw-daemon.exe', 'fleet-watch.exe', 'fw-hook-shim.exe', 'fw-mcp.exe']
+  assert.deepEqual(Object.values(files), names)
+  for (const name of names) assert.equal(files[path.resolve(root, '../../rust/target/release', name)], name)
+  fake.mock.mockImplementation(() => ({ isFile: () => true, size: 0 }))
+  assert.throws(() => bundleArgs(args, 'win32'), /Invalid Windows/)
+})
+
+test('WiX and NSIS stop before replacement and preserve user data on uninstall', t => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'orbis-'))
+  t.after(() => fs.rmSync(dir, { recursive: true }))
+  const { prepareInstallers } = require('../desktop/src-tauri/windows/installers.cjs')
+  prepareInstallers(path.join(dir, 'target/installer'))
+  const read = file => fs.readFileSync(path.join(dir, file), 'utf8')
+  const wix = read(windows.wix.fragmentPaths[0])
+  const nsis = read(windows.nsis.installerHooks)
+  assert.ok(wix.includes('ComponentGroup Id="' + windows.wix.componentGroupRefs[0] + '"'))
+  assert.match(wix, /StopOrbisDaemon" Before="InstallValidate"/)
+  assert.match(wix, /After="InstallFinalize">OrbisRestart AND NOT \(REMOVE~="ALL"\)/)
+  assert.match(nsis, /NSIS_HOOK_PREINSTALL\s+!insertmacro OrbisControl stop/)
+  assert.match(nsis, /NSIS_HOOK_POSTINSTALL\s+\$\{If\} \$OrbisRestart == "\$INSTDIR"\s+!insertmacro OrbisControl start/)
+  assert.match(nsis, /NSIS_HOOK_PREUNINSTALL\s+!insertmacro OrbisControl stop/)
+  assert.doesNotMatch(wix + nsis + read('target/installer/daemon.js'), /\.fleet-watch|RemoveFolder|RemoveFile|RMDir/i)
+})
+
+test('upgrade resumes only an active local daemon, and aborts on stop failure', () => {
+  const exe = 'C:\\Program Files\\Orbis\\fw-daemon.exe'
+  const calls = []
+  const context = vm.createContext({})
+  vm.runInContext(fs.readFileSync(path.join(root, 'windows/daemon.js'), 'utf8'), context)
+  let active = false
+  context.running = file => active && file === exe
+  context.control = (file, action) => { calls.push([file, action]); active = action === 'start' }
+  assert.equal(context.stopRunning(exe), false)
+  active = true
+  assert.equal(context.stopRunning('D:\\other\\fw-daemon.exe'), false)
+  assert.equal(context.stopRunning(exe), true)
+  context.Session = { Property: () => 'C:\\Program Files\\Orbis\\' }
+  context.msiStart()
+  assert.deepEqual(calls, [[exe, 'stop'], [exe, 'start']])
+  context.control = () => { throw Error('failed') }
+  assert.throws(() => context.stopRunning(exe), /failed/)
+})
