@@ -43,6 +43,7 @@ function mount(hasBackdrop = true) {
     nextPeer = { started, response };
     return { started: started.promise, resolve: response.resolve, reject: response.reject };
   }
+  let failure;
   const fetch = async (url, opts) => {
     calls.push({url,opts});
     if (url === "/v1/peers" && (opts.method ?? "GET") === "GET" && nextPeer) {
@@ -51,6 +52,7 @@ function mount(hasBackdrop = true) {
       started.resolve(opts);
       return response.promise; // Deliberately allow late completion after abort.
     }
+    if (!ok && failure) return {ok, status:409, json:async () => failure};
     return {ok, json:async () => ({
       pairing_code:"a".repeat(32), expires_in_s:300,
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
@@ -64,7 +66,7 @@ function mount(hasBackdrop = true) {
   });
   assert.equal(panel.children[0],section);
   return {document, deferPeer, button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea,
-    fail: (failed = true) => {ok = !failed;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
+    fail: (failed = true) => {ok = !failed; failure = typeof failed === "object" ? failed : null;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
 }
 test("settings without a backdrop skip the close observer", () => {
   assert.equal(mount(false).backdrop.close, undefined);
@@ -492,6 +494,20 @@ test("only unfinished local mirrors and completed transfers offer removal", asyn
     const post = calls.filter(c => c.opts.method === "POST").at(-1);
     assert.equal(post.url, "/v1/peers?scope=t3_forget");
     assert.deepEqual(JSON.parse(post.opts.body), {source_node: primary, source_thread_id: mirror.source_thread_id, epoch: mirror.epoch});
+  }
+});
+
+test("a pending cancellation is explained and other failures stay generic", async () => {
+  const {window, list, status, set, fail} = mount();
+  const checkpoint = {...mirror, tombstone_target_node: null, resumed_thread_id: null};
+  set([], {local_node: primary, checkpoints: [{standby, stopping: false, checkpoint}]});
+  await window.poll();
+  const cancel = list.children.at(-1).children[1].children.find(n => n.textContent === "Cancel mirror");
+  for (const [code, message] of [["t3_cancel_pending", /earlier cancellation/], ["t3_busy", /Transfer unconfirmed/]]) {
+    fail({error: {code}});
+    await cancel.onclick();
+    assert.match(status.textContent, message);
+    fail(false);
   }
 });
 

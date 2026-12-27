@@ -125,6 +125,14 @@ fn unlinked_peer_cancel_expires_and_stale_reply_is_terminal() {
     assert!(outbox::read(root).unwrap().is_empty());
 
     queue(root, B, "thread-a");
+    for code in ["stale_t3_epoch_history", "t3_busy: stale_t3_epoch"] {
+        let body = serde_json::to_vec(&serde_json::json!({"error":{"code":code}})).unwrap();
+        assert_eq!(outbox::classify(Some((409, body))), Delivery::Refused);
+    }
+    let elsewhere = br#"{"error":{"code":"t3_busy","message":"stale_t3_epoch"}}"#.to_vec();
+    assert_eq!(outbox::classify(Some((409, elsewhere))), Delivery::Refused);
+    let unparsed = b"stale_t3_epoch".to_vec();
+    assert_eq!(outbox::classify(Some((409, unparsed))), Delivery::Refused);
     let body = crate::http::error(409, "stale_t3_epoch").body;
     assert_eq!(outbox::classify(Some((409, body))), Delivery::Stale);
     let busy = crate::http::error(409, "t3_busy").body;
@@ -185,6 +193,131 @@ fn unreachable_peer_is_tried_once_backs_off_and_keeps_earlier_acks() {
         &mut tried
     ));
     assert!(tried.is_empty());
+}
+
+#[test]
+fn immediate_cancels_share_the_workers_backoff() {
+    let dir = TempDir::new("cancel-shared-backoff");
+    let root = dir.path();
+    let start = Instant::now();
+    let mut attempts = 0;
+    for id in ["b-1", "b-2"] {
+        queue(root, B, id);
+        let pending = outbox::read(root).unwrap().pop().unwrap();
+        outbox::deliver_shared(root, A, Some(&pending), start, |_, _| {
+            attempts += 1;
+            Delivery::Unreachable
+        })
+        .unwrap();
+    }
+    outbox::deliver_shared(root, A, None, start, |_, _| panic!("still backing off")).unwrap();
+    assert_eq!(attempts, 1);
+    assert_eq!(outbox::read(root).unwrap().len(), 2);
+    let later = start + Duration::from_secs(30);
+    assert!(outbox::deliver_shared(root, A, None, later, |_, _| Delivery::Acked).unwrap());
+    assert!(outbox::read(root).unwrap().is_empty());
+}
+
+#[test]
+fn a_rolled_back_clock_still_allocates_above_cancelled_epochs() {
+    let (source, standby) = (TempDir::new("floor-source"), TempDir::new("floor-standby"));
+    let (root, peer) = (source.path(), standby.path());
+    let mut first = mirror(B, &record().checkpoint.source_thread_id);
+    first.checkpoint.epoch = 1_000;
+    persist(root, first.clone());
+    deliver_message(peer, Message::Checkpoint(Box::new(first.clone()))).unwrap();
+    outbox::enqueue(root, A, &first).unwrap();
+    assert!(pass(root, A, |_, c| {
+        deliver_message(peer, Message::Cancel { cancel: c }).unwrap();
+        Delivery::Acked
+    }));
+    // The clock now reads earlier than the cancelled epoch.
+    let mut next = first.clone();
+    next.checkpoint.epoch = 500;
+    assert_eq!(
+        deliver_message(peer, Message::Checkpoint(Box::new(next.clone()))),
+        Err(STALE)
+    );
+    let added = update(root, |rows| runtime::insert_mirror(root, rows, next.clone())).unwrap();
+    assert_eq!(added.checkpoint.epoch, 1_001);
+    deliver_message(peer, Message::Checkpoint(Box::new(added.clone()))).unwrap();
+    // A released and resumed mirror raises the floor when it is forgotten too.
+    let mut finished = added;
+    finished.checkpoint.epoch = 2_000;
+    finished.checkpoint.tombstone_target_node = Some(B.into());
+    finished.checkpoint.active_node = B.into();
+    finished.checkpoint.resumed_thread_id = Some("continued".into());
+    // Recent, so retention keeps the finished row.
+    finished.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
+    update(root, |rows| {
+        rows[0] = finished.clone();
+        Ok(())
+    })
+    .unwrap();
+    forget(root, A, &finished).unwrap();
+    let added = update(root, |rows| runtime::insert_mirror(root, rows, next)).unwrap();
+    assert_eq!(added.checkpoint.epoch, 2_001);
+}
+
+#[test]
+fn a_stale_first_publication_is_an_error_and_drops_the_mirror() {
+    let dir = TempDir::new("publish-stale");
+    let root = dir.path();
+    let added = update(root, |rows| {
+        runtime::insert_mirror(root, rows, mirror(B, "thread-a"))
+    })
+    .unwrap();
+    for delivery in [Delivery::Acked, Delivery::Refused, Delivery::Unreachable] {
+        assert!(runtime::confirm_mirror(root, &added, delivery).is_ok());
+    }
+    assert_eq!(load(root).unwrap().len(), 1);
+    assert_eq!(
+        runtime::confirm_mirror(root, &added, Delivery::Stale),
+        Err(STALE)
+    );
+    assert!(load(root).unwrap().is_empty());
+    let retry = update(root, |rows| {
+        runtime::insert_mirror(root, rows, mirror(B, "thread-a"))
+    })
+    .unwrap();
+    assert!(retry.checkpoint.epoch > added.checkpoint.epoch);
+}
+
+#[test]
+fn stalled_receipt_delivery_does_not_delay_the_next_takeover() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let limit = Duration::from_secs(3);
+    let running = Arc::new(AtomicBool::new(true));
+    let (resumed, resumes) = mpsc::channel();
+    let (entered, stalls) = mpsc::channel();
+    let (release, stalled) = mpsc::channel::<()>();
+    let alive = running.clone();
+    wake::spawn_workers(
+        move || alive.load(Ordering::Acquire),
+        move || {
+            let _ = resumed.send(());
+        },
+        move || {
+            let _ = entered.send(());
+            let _ = stalled.recv_timeout(Duration::from_secs(20));
+        },
+    );
+    wake::signal();
+    resumes.recv_timeout(limit).unwrap();
+    stalls.recv_timeout(limit).unwrap();
+    // Receipt delivery is now blocked, as on a slow peer.
+    while resumes.try_recv().is_ok() {}
+    let started = Instant::now();
+    wake::signal();
+    resumes.recv_timeout(limit).unwrap();
+    assert!(started.elapsed() < limit);
+    running.store(false, Ordering::Release);
+    drop(release);
+    wake::signal();
 }
 
 fn deliver_message(root: &Path, message: Message) -> Result<()> {

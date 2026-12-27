@@ -294,6 +294,8 @@ on either computer after a successful resume. This removes the local checkpoint 
 both T3 threads intact. The source sends a cancellation to the standby when linked. An undelivered cancellation
 expires after seven days. Until then, that thread cannot be mirrored again to the same standby.
 The standby remembers recent cancellations and rejects older checkpoints for them.
+The source also keeps the last forgotten epoch, so a new mirror ranks above it after a clock correction.
+If the standby still answers a new mirror as stale, mirroring fails and the local entry is removed.
 Finished entries expire after 30 days on the next store update. Shutdown waits up to
 1.5 seconds for transfers. The next start retries pending stops.
 

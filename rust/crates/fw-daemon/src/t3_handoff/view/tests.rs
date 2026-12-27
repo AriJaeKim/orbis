@@ -77,3 +77,17 @@ fn an_expensive_scan_is_repeated_less_often() {
     lock(&cache.state).scanned = Some((ago(Duration::from_secs(6)), Duration::from_secs(1)));
     assert!(!cache.due(POLL_REFRESH));
 }
+
+#[test]
+fn an_older_scan_cannot_overwrite_a_newer_one() {
+    let cache = ViewCache::default();
+    let older = cache.begin_scan();
+    let newer = cache.begin_scan();
+    cache.publish_scan(newer, Some(json!(["resumed"])), Duration::ZERO);
+    let scanned = lock(&cache.state).scanned;
+    cache.publish_scan(older, Some(json!(["stale"])), Duration::from_secs(1));
+    assert_eq!(lock(&cache.state).threads, Some(json!(["resumed"])));
+    assert_eq!(lock(&cache.state).scanned, scanned);
+    cache.publish_scan(cache.begin_scan(), None, Duration::ZERO);
+    assert_eq!(lock(&cache.state).threads, None);
+}

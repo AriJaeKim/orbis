@@ -70,6 +70,22 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_sync_snapshot_previews_like_a_missing_store() {
+        let temp = TempDir::new("archive-empty-snapshot");
+        let root = temp.path();
+        HostKeyStore::load_or_create(root, "host.example", 42).unwrap();
+        let snapshot = seed(root, 1);
+        let content = pack(root, 42).unwrap();
+        let empty = serde_json::to_vec(&json!({"schema_version":1,"snapshot":null})).unwrap();
+        storage::atomic_private(&root.join("config-sync.json"), &empty).unwrap();
+        let preview = restore(root, serde_json::from_str(&content).unwrap()).unwrap();
+        assert_eq!(preview.snapshot, snapshot);
+        assert_eq!(preview.current_revision, None);
+        assert!(!preview.stale);
+        assert!(pack(root, 42).is_none(), "there is nothing to export");
+    }
+
+    #[test]
     fn modified_payload_digest_signature_and_other_host_fail_closed() {
         let temp = TempDir::new("archive-tamper");
         let root = temp.path();

@@ -44,7 +44,7 @@ fn current(root: &Path) -> Option<Option<Config>> {
     #[derive(Deserialize)]
     struct Stored {
         schema_version: u8,
-        snapshot: Config,
+        snapshot: Option<Config>,
     }
     storage::verify_dir_no_reparse(root).ok()?;
     let path = root.join("config-sync.json");
@@ -56,8 +56,11 @@ fn current(root: &Path) -> Option<Option<Config>> {
     if stored.schema_version != fw_core::config_sync::SCHEMA_VERSION {
         return None;
     }
-    validate(&stored.snapshot)?;
-    Some(Some(stored.snapshot))
+    // Sync initialization and authority changes persist an empty snapshot.
+    if let Some(snapshot) = &stored.snapshot {
+        validate(snapshot)?;
+    }
+    Some(stored.snapshot)
 }
 
 struct Preview {

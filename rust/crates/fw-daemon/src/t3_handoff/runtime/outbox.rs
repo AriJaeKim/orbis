@@ -1,7 +1,11 @@
 //! Write intent before forgetting. A crash between the two writes leaves the
 //! mirror authoritative, so never deliver while its source record still exists.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError, TryLockError},
+};
 
 const QUEUE: &str = "t3-handoff-cancels.json";
 /// An undeliverable cancel is dropped after this long.
@@ -44,7 +48,10 @@ pub(in crate::t3_handoff) enum Delivery {
 pub(in crate::t3_handoff) fn classify(reply: Option<(u16, Vec<u8>)>) -> Delivery {
     match reply {
         Some((200, _)) => Delivery::Acked,
-        Some((409, body)) if body.windows(STALE.len()).any(|w| w == STALE.as_bytes()) => {
+        Some((409, body))
+            if serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|v| v["error"]["code"] == STALE) =>
+        {
             Delivery::Stale
         }
         Some(_) => Delivery::Refused,
@@ -126,6 +133,7 @@ pub(in crate::t3_handoff) fn enqueue(root: &Path, node: &str, r: &Record) -> Res
         items.retain(|p| p.id != pending.id || p.standby != pending.standby);
         items.push(pending.clone());
         save(root, &items)?;
+        watermark::record(root, node, &pending.id, pending.epoch)?;
         rows.remove(i);
         Ok(pending)
     })
@@ -218,14 +226,37 @@ pub(in crate::t3_handoff) fn deliver(
     Ok(acked)
 }
 
+// One backoff per state directory, so immediate cancels and the worker agree.
+pub(in crate::t3_handoff) fn deliver_shared(
+    root: &Path,
+    node: &str,
+    only: Option<&Pending>,
+    now: Instant,
+    notify: impl FnMut(&str, Cancel) -> Delivery,
+) -> Result<bool> {
+    static SHARED: Mutex<BTreeMap<PathBuf, Arc<Mutex<Backoff>>>> = Mutex::new(BTreeMap::new());
+    let shared = SHARED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(root.to_path_buf())
+        .or_default()
+        .clone();
+    // Never queue a request behind a pass that is waiting on the network.
+    let mut backoff = match shared.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err("t3_busy"),
+    };
+    deliver(root, node, only, &mut backoff, now, notify)
+}
+
 pub(super) fn retry(
     b: &WorkloadBalancer,
     root: &Path,
     node: &str,
     only: Option<&Pending>,
-    backoff: &mut Backoff,
 ) -> bool {
-    deliver(root, node, only, backoff, Instant::now(), |peer, cancel| {
+    deliver_shared(root, node, only, Instant::now(), |peer, cancel| {
         send(b, root, peer, &json!({"cancel":cancel}), false, || true)
     })
     .unwrap_or(false)
@@ -237,13 +268,12 @@ pub(super) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
         .name("fw-t3-cancels".into())
         .spawn(move || {
             let Ok(root) = root(&live) else { return };
-            let mut backoff = Backoff::default();
             while let Some(b) = weak.upgrade() {
                 if read(root).is_ok_and(|items| !items.is_empty())
                     && let Ok(node) = local(&live)
                 {
                     b.refresh_links();
-                    retry(&b, root, &node, None, &mut backoff);
+                    retry(&b, root, &node, None);
                 }
                 drop(b);
                 std::thread::sleep(Duration::from_secs(15));

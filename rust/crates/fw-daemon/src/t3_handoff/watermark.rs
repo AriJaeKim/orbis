@@ -1,5 +1,7 @@
-//! Receiver-side memory of cancellations. A checkpoint that was delayed or
-//! reordered behind its cancel must not recreate the mirror, even after restart.
+//! Memory of cancelled epochs. A checkpoint that was delayed or reordered
+//! behind its cancel must not recreate the mirror, even after restart. A source
+//! files its own forgotten mirrors under its own name, as a floor that keeps new
+//! epochs increasing when its clock moves backwards. A peer is never `self`.
 use super::*;
 
 pub(super) const WATERMARKS: &str = "t3-handoff-cancel-watermarks.json";
@@ -47,6 +49,16 @@ pub(super) fn record(root: &Path, source: &str, id: &str, epoch: u64) -> Result<
         }
         marks.remove(0);
     }
+}
+
+/// The highest epoch ever recorded for `(source, id)`, or zero.
+pub(super) fn floor(root: &Path, source: &str, id: &str) -> Result<u64> {
+    Ok(read(root)?
+        .iter()
+        .filter(|m| m.source == source && m.id == id)
+        .map(|m| m.epoch)
+        .max()
+        .unwrap_or(0))
 }
 
 pub(super) fn cancelled(root: &Path, source: &str, id: &str, epoch: u64) -> Result<bool> {

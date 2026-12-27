@@ -265,6 +265,10 @@ fn forget(root: &Path, local: &str, expected: &Record) -> Result<()> {
         {
             return Err("t3_forget_fenced");
         }
+        if r.originated_here {
+            let c = &r.checkpoint;
+            watermark::record(root, local, &c.source_thread_id, c.epoch)?;
+        }
         rows.remove(i);
         Ok(())
     })

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,6 +28,8 @@ struct State {
     node: Option<String>,
     threads: Option<Value>,
     scanned: Option<(Instant, Duration)>,
+    /// Ticket of the scan that produced `threads`.
+    published: u64,
 }
 
 #[derive(Default)]
@@ -36,6 +38,8 @@ pub(crate) struct ViewCache {
     // Held across load and publish so that an older file read never lands last.
     writer: Mutex<()>,
     refreshing: AtomicBool,
+    /// Issued in scan start order, so a slow older scan cannot publish last.
+    scans: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -47,6 +51,19 @@ impl ViewCache {
         lock(&self.state).scanned.is_none_or(|(at, cost)| {
             at.elapsed() >= max_age.max(cost.saturating_mul(COST_FACTOR))
         })
+    }
+
+    fn begin_scan(&self) -> u64 {
+        self.scans.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn publish_scan(&self, ticket: u64, threads: Option<Value>, cost: Duration) {
+        let mut state = lock(&self.state);
+        if ticket > state.published {
+            state.published = ticket;
+            state.threads = threads;
+            state.scanned = Some((Instant::now(), cost));
+        }
     }
 
     fn render(&self, has_links: bool) -> Option<Value> {
@@ -101,15 +118,15 @@ fn reload_rows(live: &LiveServices) {
 /// Reload everything on the calling thread. Never call this from a GET handler.
 pub(crate) fn reload(live: &LiveServices, has_links: bool) {
     reload_rows(live);
+    let ticket = live.t3_view.begin_scan();
     let started = Instant::now();
     let threads = live
         .bridge_userdata
         .as_deref()
         .filter(|_| has_links)
         .and_then(transfer::discover);
-    let mut state = lock(&live.t3_view.state);
-    state.threads = threads.map(|threads| json!(threads));
-    state.scanned = Some((Instant::now(), started.elapsed()));
+    live.t3_view
+        .publish_scan(ticket, threads.map(|threads| json!(threads)), started.elapsed());
 }
 
 /// Called by the checkpoint thread after each tick, which may itself have changed rows.

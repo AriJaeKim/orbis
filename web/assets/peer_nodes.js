@@ -165,9 +165,9 @@
       } else {
         status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
       }
-    } catch {
-      submittedInput = null;
-      status.textContent = "Transfer unconfirmed. Check the peer link, T3 and local project before retrying.";
+    } catch (error) {
+      status.textContent = error?.code === "t3_cancel_pending" ? "An earlier cancellation has not reached that computer. Try again after it reconnects." :
+        "Transfer unconfirmed. Check the peer link, T3 and local project before retrying."; submittedInput = null;
     } finally {
       busy = false;
       await refresh(true, submittedInput);
@@ -347,7 +347,7 @@
     const options = {credentials: "same-origin", cache: "no-store", redirect: "error", signal};
     if (body) Object.assign(options, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const response = await fetch(url, options);
-    if (!response.ok) throw new Error("HTTP " + response.status);
+    if (!response.ok) throw Object.assign(new Error("HTTP " + response.status), {code: (await response.json?.().catch(() => null))?.error?.code});
     return response.json();
   }
   async function change(body) {

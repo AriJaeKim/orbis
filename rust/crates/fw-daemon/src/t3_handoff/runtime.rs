@@ -10,7 +10,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Weak, mpsc},
+    sync::{Arc, Mutex, PoisonError, Weak, mpsc},
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,30 @@ const SHUTDOWN_DRAIN_BUDGET_MS: u64 = 1500;
 
 const NO_LINK: &str = "t3_link_unavailable";
 const NO_T3: &str = "t3_unavailable";
+
+/// Threads whose first publication is in flight. The checkpoint thread skips
+/// them: a duplicate delivery would make the standby answer the original stale.
+static PUBLISHING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn publishing() -> std::sync::MutexGuard<'static, Vec<String>> {
+    PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Publishing(String);
+impl Publishing {
+    fn begin(id: &str) -> Self {
+        publishing().push(id.to_owned());
+        Self(id.to_owned())
+    }
+}
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        let mut ids = publishing();
+        if let Some(i) = ids.iter().position(|id| *id == self.0) {
+            ids.swap_remove(i);
+        }
+    }
+}
 
 pub(super) fn local(live: &LiveServices) -> Result<String> {
     let peers = live.fleet_peers.as_ref().ok_or(NO_LINK)?.list_peers();
@@ -119,23 +143,17 @@ pub(crate) fn action(
             pending_project: None,
             profile_pending: false,
         };
-        update(root, |rows| {
-            if rows.iter().any(|r| r.checkpoint.source_thread_id == *id) {
-                return Err(STALE);
-            }
-            outbox::check_new(root, id, &record.standby)?;
-            rows.push(record.clone());
-            Ok(())
-        })?;
-        push(b, root, &record);
-        return Ok(json!({"mirroring":true}));
+        let _publishing = Publishing::begin(id);
+        let record = update(root, |rows| insert_mirror(root, rows, record))?;
+        let delivery = push(b, root, &record);
+        return confirm_mirror(root, &record, delivery);
     }
     let mut rows = load(root)?;
     let r = find(&mut rows, &a.source_node, id, a.epoch)?;
     if scope == "scope=t3_forget" {
         let notified = if !r.released() {
             let pending = outbox::enqueue(root, &node, r)?;
-            outbox::retry(b, root, &node, Some(&pending), &mut Default::default())
+            outbox::retry(b, root, &node, Some(&pending))
         } else {
             forget(root, &node, r)?;
             // The user can forget before the first periodic receipt push.
@@ -181,6 +199,44 @@ pub(crate) fn action(
         }
         _ => Err(INVALID),
     }
+}
+
+/// Add a new mirror above every epoch this source has already retired, even if
+/// its clock has since moved backwards. Callers hold the checkpoint lock.
+pub(super) fn insert_mirror(
+    root: &Path,
+    rows: &mut Vec<Record>,
+    mut record: Record,
+) -> Result<Record> {
+    let c = &mut record.checkpoint;
+    if rows
+        .iter()
+        .any(|r| r.checkpoint.source_thread_id == c.source_thread_id)
+    {
+        return Err(STALE);
+    }
+    outbox::check_new(root, &c.source_thread_id, &record.standby)?;
+    let floor = watermark::floor(root, &c.source_node, &c.source_thread_id)?;
+    c.epoch = c.epoch.max(floor.checked_add(1).ok_or(STALE)?);
+    rows.push(record.clone());
+    Ok(record)
+}
+
+/// A standby that answers the first publication as stale will reject the release
+/// too, so drop the mirror and report the failure.
+pub(super) fn confirm_mirror(root: &Path, record: &Record, delivery: Delivery) -> Result<Value> {
+    if delivery != Delivery::Stale {
+        return Ok(json!({"mirroring":true}));
+    }
+    update(root, |rows| {
+        if let Some(i) = rows.iter().position(|r| r == record) {
+            let c = &record.checkpoint;
+            watermark::record(root, &c.source_node, &c.source_thread_id, c.epoch)?;
+            rows.remove(i);
+        }
+        Ok(())
+    })?;
+    Err(STALE)
 }
 
 fn takeover(
@@ -291,7 +347,7 @@ pub(super) fn drain_local(
     })
 }
 
-fn push(b: &WorkloadBalancer, root: &Path, r: &Record) {
+fn push(b: &WorkloadBalancer, root: &Path, r: &Record) -> Delivery {
     let name = if r.checkpoint.resumed_thread_id.is_some() {
         &r.checkpoint.source_node
     } else {
@@ -299,7 +355,7 @@ fn push(b: &WorkloadBalancer, root: &Path, r: &Record) {
     };
     send(b, root, name, r, true, || {
         load(root).is_ok_and(|rows| rows.contains(r))
-    });
+    })
 }
 
 fn send(
@@ -373,6 +429,7 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
             } else if r.stopping {
                 let _ = drain(live, b, &r, None);
             } else if linked(b, root, &r.standby, true)
+                && !publishing().contains(&c.source_thread_id)
                 && let Ok(updated) = refresh(live, &r)
             {
                 push(b, root, &updated);
