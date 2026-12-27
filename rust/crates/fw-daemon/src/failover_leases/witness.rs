@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     io::{Read, Write},
     net::TcpStream,
     sync::Arc,
@@ -100,6 +101,9 @@ impl Fence {
     ) -> Option<Lease> {
         let store = self.witness.as_ref().filter(|w| Some(w.id()) == next.witness.as_deref())?;
         let old = state.local.lease.as_ref()?;
+        if old.witness != next.witness {
+            return None;
+        }
         let me = &state.local.node_id;
         let failed = |e| eprintln!("fw-daemon: failover witness unavailable: {e:?}");
         let group = cluster(&next.members);
@@ -257,8 +261,9 @@ fn https(method: &str, url: &Url, headers: &Headers, body: &[u8], deadline: Inst
         &url[Position::BeforePath..Position::AfterQuery],
         body.len()
     ));
+    wire.reserve(2 + headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>());
     for (name, value) in headers {
-        wire.push_str(&format!("{name}: {value}\r\n"));
+        write!(&mut *wire, "{name}: {value}\r\n").map_err(|_| WitnessError::InvalidReply)?;
     }
     wire.push_str("\r\n");
     stream.write_all(wire.as_bytes()).map_err(down)?;
@@ -281,9 +286,7 @@ fn read_reply(stream: &mut impl Read) -> Result<Reply> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return Err(WitnessError::Unreachable),
         }
-        if raw.len() > MAX_REPLY_BYTES {
-            return Err(WitnessError::InvalidReply);
-        }
+        if raw.len() > MAX_REPLY_BYTES { return Err(WitnessError::InvalidReply); }
     }
 }
 
@@ -375,7 +378,7 @@ impl R2 {
                 ("x-amz-content-sha256", digest.as_str()),
                 ("x-amz-date", stamp.as_str()),
             ];
-            let auth = sign_v4(&self.key, &self.secret, "auto", method, url.path(), &headers);
+            let auth = Zeroizing::new(sign_v4(&self.key, &self.secret, "auto", method, url.path(), &headers));
             // `https` writes Host itself.
             headers.remove(0);
             headers.push(("authorization", &auth));
@@ -392,21 +395,26 @@ impl R2 {
     }
 }
 
+// A wildcard or list would allow the PUT to replace a different version.
+fn strong_etag(tag: &str) -> bool {
+    tag.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| header_safe(s) && !s.contains('"'))
+}
+
 impl WitnessClient for R2 {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    fn id(&self) -> &str { &self.id }
     fn read(&self, cluster: &str) -> Result<Option<Record>> {
         let reply = self.call("GET", cluster, None, b"")?;
         match (reply.status, reply.etag) {
-            (200, Some(tag)) => Ok(Some(Record { tag, body: reply.body })),
-            (200, None) => Err(WitnessError::InvalidReply),
+            (200, Some(tag)) if strong_etag(&tag) => Ok(Some(Record { tag, body: reply.body })),
+            (200, _) => Err(WitnessError::InvalidReply),
             // A missing bucket is also 404. The swap then fails, so nobody is elected.
             (404, _) => Ok(None),
             (status, _) => Err(WitnessError::Refused(status)),
         }
     }
     fn swap(&self, cluster: &str, expected: Option<&str>, body: &[u8]) -> Result<bool> {
+        if !expected.is_none_or(strong_etag) { return Err(WitnessError::InvalidReply); }
         let when = expected.map_or(("if-none-match", "*"), |tag| ("if-match", tag));
         match self.call("PUT", cluster, Some(when), body)?.status {
             200 => Ok(true),
@@ -445,13 +453,9 @@ struct GitHub {
 }
 
 #[derive(Deserialize)]
-struct Sha {
-    sha: String,
-}
+struct Sha { sha: String }
 #[derive(Deserialize)]
-struct Ref {
-    object: Sha,
-}
+struct Ref { object: Sha }
 
 fn sha<T: serde::de::DeserializeOwned>(body: &[u8], pick: impl FnOnce(T) -> String) -> Result<String> {
     let sha = serde_json::from_slice(body).map(pick).map_err(|_| WitnessError::InvalidReply)?;
@@ -484,9 +488,7 @@ impl GitHub {
 
     fn create(&self, path: &str, body: Value, by: Instant) -> Result<String> {
         let reply = self.call("POST", path, GITHUB_JSON, Some(body), by)?;
-        if reply.status != 201 {
-            return Err(WitnessError::Refused(reply.status));
-        }
+        if reply.status != 201 { return Err(WitnessError::Refused(reply.status)); }
         sha(&reply.body, |s: Sha| s.sha)
     }
 }
@@ -495,9 +497,7 @@ const GITHUB_JSON: &str = "application/vnd.github+json";
 const GITHUB_RAW: &str = "application/vnd.github.raw+json";
 
 impl WitnessClient for GitHub {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    fn id(&self) -> &str { &self.id }
     fn read(&self, cluster: &str) -> Result<Option<Record>> {
         let by = Instant::now() + CALL_TIMEOUT;
         let head = self.call("GET", &format!("git/ref/heads/orbis-lease-{cluster}"), GITHUB_JSON, None, by)?;
@@ -529,8 +529,9 @@ impl WitnessClient for GitHub {
             let create = json!({"ref": format!("refs/{branch}"), "sha": next});
             self.call("POST", "git/refs", GITHUB_JSON, Some(create), by)?
         };
+        let success = if expected.is_some() { 200 } else { 201 };
         match reply.status {
-            200 | 201 => Ok(true),
+            status if status == success => Ok(sha(&reply.body, |r: Ref| r.object.sha)? == next),
             // Not a fast-forward, or the branch already exists.
             409 | 422 => Ok(false),
             status => Err(WitnessError::Refused(status)),
@@ -683,6 +684,15 @@ mod tests {
     }
 
     #[test]
+    fn r2_requires_one_strong_etag() {
+        for tag in [None, Some("*"), Some("W/\"v1\""), Some("\"a\",\"b\"")] {
+            let (store, _) = r2(vec![(200, tag, String::new())]);
+            assert_eq!(store.read("c"), Err(WitnessError::InvalidReply));
+            if tag.is_some() { assert_eq!(store.swap("c", tag, b"next"), Err(WitnessError::InvalidReply)); }
+        }
+    }
+
+    #[test]
     fn r2_signs_again_once_when_the_wall_clock_is_wrong() {
         let (store, log) = r2(vec![(403, None, String::new()), (404, None, String::new())]);
         assert_eq!(store.read("c1"), Ok(None));
@@ -700,14 +710,17 @@ mod tests {
             (200, None, "body".into()),
             (201, None, object("b")),
             (201, None, object("c")),
-            (200, None, String::new()),
+            (200, None, json!({"object":{"sha":sha("c")}}).to_string()),
             (201, None, object("b")),
             (201, None, object("c")),
             (422, None, String::new()),
             (404, None, String::new()),
             (201, None, object("b")),
             (201, None, object("c")),
-            (201, None, String::new()),
+            (201, None, json!({"object":{"sha":sha("c")}}).to_string()),
+            (201, None, object("b")),
+            (201, None, object("c")),
+            (200, None, json!({"object":{"sha":sha("d")}}).to_string()),
             (401, None, String::new()),
         ]);
         let record = store.read("c1").unwrap().unwrap();
@@ -716,6 +729,7 @@ mod tests {
         assert_eq!(store.swap("c1", Some(&record.tag), b"late"), Ok(false));
         assert_eq!(store.read("c1"), Ok(None));
         assert_eq!(store.swap("c1", None, b"first"), Ok(true));
+        assert_eq!(store.swap("c1", Some(&record.tag), b"wrong tip"), Ok(false));
         assert_eq!(store.swap("c1", None, b"first"), Err(WitnessError::Refused(401)));
         let log = log.lock().unwrap();
         assert!(log[1].contains(&format!("/contents/lease.json?ref={}", sha("a"))));

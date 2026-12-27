@@ -8,6 +8,7 @@
 //! holders inside a short `BEGIN IMMEDIATE` grant transaction.
 use super::*;
 use fw_contract::backlog_claims::*;
+use fw_core::boot_clock::{BootClock, ClockReading};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -20,9 +21,9 @@ const MAX_CHILDREN: usize = 50;
 const MAX_CLAIM_PROBE_RETRIES: usize = 4;
 
 /// An item that nobody works on. Leases, refill runs and unfinished children exclude it.
-/// Callers sweep first, but the expiry test keeps this safe on its own. `?1` is now.
+/// Only a sweep can release an expired lease. Refill must never bypass one.
 const OPEN: &str = "status='todo' AND terminal_receipt_json IS NULL
- AND (claim_lease_id IS NULL OR claim_expires_at<=?1)
+ AND claim_lease_id IS NULL
  AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)
  AND NOT EXISTS (SELECT 1 FROM backlog_items AS child
    WHERE child.parent_id=q.id AND child.terminal_receipt_json IS NULL)";
@@ -129,10 +130,7 @@ fn label(text: String, max: usize) -> Result<String> {
 }
 fn ttl_ms(ttl: Option<i64>) -> Result<i64> {
     let ttl = ttl.unwrap_or(DEFAULT_LEASE_TTL_S);
-    if !(MIN_LEASE_TTL_S..=MAX_LEASE_TTL_S).contains(&ttl) {
-        return Err(Error::Invalid);
-    }
-    Ok(ttl * 1000)
+    (MIN_LEASE_TTL_S..=MAX_LEASE_TTL_S).contains(&ttl).then(|| ttl * 1000).ok_or(Error::Invalid)
 }
 pub(super) fn timestamp(ms: i64) -> Result<String> {
     Ok(DateTime::from_timestamp_millis(ms).ok_or(Error::Unavailable)?.to_rfc3339())
@@ -156,7 +154,7 @@ struct Row {
     slice: Option<String>, scope: Vec<String>, git: GitLoc,
     lease: Option<String>, host: Option<String>, worker: Option<String>, expires: Option<i64>,
 }
-fn load_conn(conn: &Connection, id: &str, caller: &Caller) -> Result<Row> {
+fn load(conn: &Connection, id: &str, caller: &Caller) -> Result<Row> {
     let (row, scope) = conn
         .query_row(
             "SELECT repo,status,priority,terminal_receipt_json IS NOT NULL,slice_id,claim_lease_id,
@@ -179,7 +177,6 @@ fn load_conn(conn: &Connection, id: &str, caller: &Caller) -> Result<Row> {
         .ok_or(Error::Missing)?;
     Ok(Row { scope: file_scope::parse(scope)?, ..row })
 }
-fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> { load_conn(tx, id, caller) }
 
 type Reply = (u16, Value);
 
@@ -322,21 +319,34 @@ fn probe_git_conflict<'a>(
 
 /// Whether automatic refill must leave `id` alone.
 /// Runs inside SQLite `BEGIN IMMEDIATE`, so it checks static policy scopes only (never spawns git).
-pub(super) fn refill_conflict(tx: &Transaction, id: &str, now: DateTime<Utc>) -> Result<bool> {
-    let open = tx
-        .prepare(&format!("SELECT 1 FROM backlog_items AS q WHERE {OPEN} AND id=?2"))?
-        .exists(params![now.timestamp_millis(), id])?;
-    if !open {
-        return Ok(true);
-    }
+pub(super) fn refill_conflict(tx: &Transaction, id: &str, _now: DateTime<Utc>) -> Result<bool> {
+    let sql = format!("SELECT 1 FROM backlog_items AS q WHERE {OPEN} AND id=?1");
+    if !tx.prepare(&sql)?.exists([id])? { return Ok(true); }
     let row = load(tx, id, &Caller::Local)?;
     let active = holders_conn(tx, &row.repo)?;
     Ok(find_static_conflict(&active, id, &row.scope).is_some())
 }
 
-/// Reopens tasks whose lease ran out. The event keeps the last holder.
-pub(super) fn sweep(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
-    schema::follow_clock(tx)?;
+/// The shared anchor and expiries use the same scale, even if the caller
+/// sampled UTC before a correction. A failed boot tick returns Unavailable.
+fn lease_now(db: &Connection, _label: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    #[cfg(test)]
+    let Some(clock) = schema::TEST_CLOCK.with_borrow(Clone::clone) else { return Ok(_label) };
+    #[cfg(not(test))]
+    let clock = fw_core::boot_clock::SystemBootClock;
+    let (boot, wall_ms): (i64, i64) = db.query_row(
+        "SELECT boot_ms,wall_ms FROM backlog_lease_clock", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let anchor = ClockReading { boot_ms: boot.try_into().map_err(|_| Error::Unavailable)?, wall_ms };
+    anchor.projected_wall_ms(clock.boot_ms()).and_then(DateTime::from_timestamp_millis).ok_or(Error::Unavailable)
+}
+
+/// Keep the same anchor while leases are live unless the schema moves all
+/// deadlines together. The transaction uses one tick for sweep and mutation.
+pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    if schema::clock_due(tx)? || !tx.prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL")?.exists([])? {
+        schema::follow_clock(tx)?;
+    }
+    let now = lease_now(tx, label)?;
     let expired = tx
         .prepare("SELECT id FROM backlog_items WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?")?
         .query_map([now.timestamp_millis()], |r| r.get::<_, String>(0))?
@@ -344,15 +354,19 @@ pub(super) fn sweep(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
     for id in expired {
         reopen(tx, &id, now, "lease_expired")?;
     }
-    Ok(())
+    Ok(now)
 }
-/// Skips the write lock when there is nothing to reopen.
+/// Skip the write lock unless a deadline or the shared clock needs attention.
 pub(super) fn sweep_expired(db: &mut Ledger, now: DateTime<Utc>) -> Result<()> {
-    let due = db
-        .0
-        .prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?")?
-        .exists([now.timestamp_millis()])?;
-    if due || schema::clock_due(&db.0)? { db.write(|tx| sweep(tx, now)) } else { Ok(()) }
+    // A concurrent clock correction must not separate the expiry from its anchor.
+    let tx = db.0.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let first: Option<i64> = tx.query_row(
+        "SELECT min(claim_expires_at) FROM backlog_items WHERE claim_lease_id IS NOT NULL", [], |r| r.get(0))?;
+    let Some(end) = first else { return Ok(()) };
+    let due = schema::clock_due(&tx)? || end <= lease_now(&tx, now)?.timestamp_millis();
+    tx.commit()?;
+    if due { db.write(|tx| sweep(tx, now))?; }
+    Ok(())
 }
 fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<()> {
     let stamp = now.to_rfc3339();
@@ -367,28 +381,20 @@ fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<
     Ok(())
 }
 
-fn new_lease_id() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
-    Ok(hex::encode(bytes))
-}
-
 /// The conditional update is the claim. One writer sees it change a row.
 fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &Caller) -> Result<Option<Reply>> {
-    let lease = new_lease_id()?;
+    let lease = crate::storage::nonce().map_err(|_| Error::Unavailable)?;
     let expires = now.timestamp_millis() + by.ttl;
     let stamp = now.to_rfc3339();
     let changed = tx.execute(
         &format!(
-            "UPDATE backlog_items AS q SET status='in_progress',claim_lease_id=?3,claim_owner_host=?4,
-             claim_worker_id=?5,claim_expires_at=?6,claim_pr_url=NULL,updated_at=?7,
-             claim_fence_epoch=claim_fence_epoch+1 WHERE id=?2 AND {OPEN}"
+            "UPDATE backlog_items AS q SET status='in_progress',claim_lease_id=?2,claim_owner_host=?3,
+             claim_worker_id=?4,claim_expires_at=?5,claim_pr_url=NULL,updated_at=?6,
+             claim_fence_epoch=claim_fence_epoch+1 WHERE id=?1 AND {OPEN}"
         ),
-        params![now.timestamp_millis(), id, lease, by.host, by.id, expires, stamp],
+        params![id, lease, by.host, by.id, expires, stamp],
     )?;
-    if changed == 0 {
-        return Ok(None);
-    }
+    if changed == 0 { return Ok(None); }
     event(tx, id, &stamp, "lease_claimed")?;
     Ok(Some((200, json!({
         "ok": true, "item": caller.view(tx, id)?, "lease_id": lease,
@@ -401,22 +407,14 @@ enum ClaimSnapshot {
     Immediate(Reply),
     Probe { repo: String, git: GitLoc, active: Vec<Holder>, sig: HolderSig },
 }
-enum CommitOutcome {
-    Done(Reply),
-    Retry,
-}
 
 fn claim_precheck(id: &str, row: &Row, active: &[Holder]) -> Result<Option<Reply>> {
     if row.lease.is_some() {
-        return Ok(Some(held_by("already_claimed", id, &row.host, &row.worker, row.expires)?));
+        return held_by("already_claimed", id, &row.host, &row.worker, row.expires).map(Some);
     }
-    if row.terminal {
-        return Ok(Some(refused("already_terminal", id, row)?));
-    }
-    if let Some((holder, conflicts)) = find_static_conflict(active, id, &row.scope) {
-        return Ok(Some(file_scope_conflict_reply(holder, &conflicts, "file_scope")?));
-    }
-    Ok(None)
+    if row.terminal { return refused("already_terminal", id, row).map(Some); }
+    find_static_conflict(active, id, &row.scope)
+        .map(|(holder, conflicts)| file_scope_conflict_reply(holder, &conflicts, "file_scope")).transpose()
 }
 
 fn claim_with_probe_access<A: LedgerAccess>(
@@ -427,7 +425,7 @@ fn claim_with_probe_access<A: LedgerAccess>(
     for _ in 0..MAX_CLAIM_PROBE_RETRIES {
         let snapshot = access.with_ledger(|db| {
             sweep_expired(db, clock())?;
-            let row = load_conn(&db.0, id, caller)?;
+            let row = load(&db.0, id, caller)?;
             let active = holders_conn(&db.0, &row.repo)?;
             if let Some(reply) = claim_precheck(id, &row, &active)? {
                 return Ok(ClaimSnapshot::Immediate(reply));
@@ -445,27 +443,24 @@ fn claim_with_probe_access<A: LedgerAccess>(
         }
         let outcome = access.with_ledger(|db| {
             db.write(|tx| {
-                let now = clock();
-                sweep(tx, now)?;
+                let now = sweep(tx, clock())?;
                 let row = load(tx, id, caller)?;
                 let live = holders_conn(tx, &repo)?;
                 if let Some(reply) = claim_precheck(id, &row, &live)? {
-                    return Ok(CommitOutcome::Done(reply));
+                    return Ok(Some(reply));
                 }
                 if (explicit_probe.is_some() || row.git.git_ref().is_some())
                     && (row.git != git || holder_signature(&live) != sig)
                 {
-                    return Ok(CommitOutcome::Retry);
+                    return Ok(None);
                 }
-                Ok(CommitOutcome::Done(match grant(tx, id, by, now, caller)? {
+                Ok(Some(match grant(tx, id, by, now, caller)? {
                     Some(reply) => reply,
                     None => refused("not_claimable", id, &row)?,
                 }))
             })
         })?;
-        if let CommitOutcome::Done(reply) = outcome {
-            return Ok(reply);
-        }
+        if let Some(reply) = outcome { return Ok(reply); }
     }
     Err(Error::Conflict)
 }
@@ -501,13 +496,12 @@ fn claim_next_access<A: LedgerAccess>(
     for _ in 0..MAX_CLAIM_PROBE_RETRIES {
         let step = access.with_ledger(|db| {
             db.write(|tx| {
-                let now = clock();
-                sweep(tx, now)?;
+                let now = sweep(tx, clock())?;
                 let mut stmt = tx.prepare(&format!(
                     "SELECT id,repo,file_scope,worktree,head_sha,branch FROM backlog_items AS q WHERE {OPEN}
-                     AND (?2 IS NULL OR repo=?2) AND (?3 IS NULL OR slice_id=?3) ORDER BY priority,seq"
+                     AND (?1 IS NULL OR repo=?1) AND (?2 IS NULL OR slice_id=?2) ORDER BY priority,seq"
                 ))?;
-                let mut rows = stmt.query(params![now.timestamp_millis(), repo_filter, slice])?;
+                let mut rows = stmt.query(params![repo_filter, slice])?;
                 let mut probe_list = Vec::new();
                 let mut busy: HashMap<String, Vec<Holder>> = HashMap::new();
                 let mut overlapped: Option<Reply> = None;
@@ -570,29 +564,23 @@ fn claim_next_access<A: LedgerAccess>(
 
         let outcome = access.with_ledger(|db| {
             db.write(|tx| {
-                let now = clock();
-                sweep(tx, now)?;
+                let now = sweep(tx, clock())?;
                 if let Some((ref id, ref repo, ref snap_git, ref sig)) = selected {
                     let row = load(tx, id, caller)?;
                     let live = holders_conn(tx, repo)?;
                     if find_static_conflict(&live, id, &row.scope).is_some()
                         || (row.git.git_ref().is_some() && (row.git != *snap_git || holder_signature(&live) != *sig))
                     {
-                        return Ok(CommitOutcome::Retry);
+                        return Ok(None);
                     }
-                    return Ok(match grant(tx, id, by, now, caller)? {
-                        Some(reply) => CommitOutcome::Done(reply),
-                        None => CommitOutcome::Retry,
-                    });
+                    return grant(tx, id, by, now, caller);
                 }
-                if let Some(ref conflict) = overlapped { return Ok(CommitOutcome::Done(conflict.clone())); }
+                if let Some(ref conflict) = overlapped { return Ok(Some(conflict.clone())); }
                 if probe_failed { return Err(Error::Unavailable); }
-                Ok(CommitOutcome::Done(find_leased_or_empty(tx, &repo_filter, &slice, caller)?))
+                Ok(Some(find_leased_or_empty(tx, &repo_filter, &slice, caller)?))
             })
         })?;
-        if let CommitOutcome::Done(reply) = outcome {
-            return Ok(reply);
-        }
+        if let Some(reply) = outcome { return Ok(reply); }
     }
     Err(Error::Conflict)
 }
@@ -613,22 +601,15 @@ fn holding(tx: &Transaction, id: &str, lease: &str, caller: &Caller) -> Result<s
     refused(code, id, &row).map(Err)
 }
 fn last_lease_event(tx: &Transaction, id: &str) -> Result<Option<String>> {
-    Ok(tx
-        .query_row(
-            "SELECT event_kind FROM backlog_events WHERE item_id=? AND event_kind IN
-             ('lease_claimed','lease_expired','lease_released','lease_force_released')
-             ORDER BY event_id DESC LIMIT 1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?)
+    let sql = "SELECT event_kind FROM backlog_events WHERE item_id=? AND event_kind IN
+        ('lease_claimed','lease_expired','lease_released','lease_force_released')
+        ORDER BY event_id DESC LIMIT 1";
+    Ok(tx.query_row(sql, [id], |r| r.get(0)).optional()?)
 }
 
 fn heartbeat(tx: &Transaction, id: &str, r: HeartbeatBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
     let ttl = ttl_ms(r.extend_ttl_s)?;
-    if let Err(reply) = holding(tx, id, &r.lease_id, caller)? {
-        return Ok(reply);
-    }
+    if let Err(reply) = holding(tx, id, &r.lease_id, caller)? { return Ok(reply); }
     let at = now.timestamp_millis();
     let expires: i64 = tx.query_row(
         "UPDATE backlog_items SET claim_expires_at=max(claim_expires_at,?1)
@@ -642,19 +623,13 @@ fn heartbeat(tx: &Transaction, id: &str, r: HeartbeatBacklogRequest, now: DateTi
 fn release(tx: &Transaction, id: &str, r: ReleaseBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
     if r.force {
         // The peer route refuses this first, with a clearer error.
-        if !matches!(caller, Caller::Local) {
-            return Err(Error::Invalid);
-        }
+        if !matches!(caller, Caller::Local) { return Err(Error::Invalid); }
         let row = load(tx, id, caller)?;
-        if row.lease.is_none() {
-            return refused("not_claimed", id, &row);
-        }
+        if row.lease.is_none() { return refused("not_claimed", id, &row); }
         reopen(tx, id, now, "lease_force_released")?;
     } else {
         let lease = r.lease_id.ok_or(Error::Invalid)?;
-        if let Err(reply) = holding(tx, id, &lease, caller)? {
-            return Ok(reply);
-        }
+        if let Err(reply) = holding(tx, id, &lease, caller)? { return Ok(reply); }
         reopen(tx, id, now, "lease_released")?;
     }
     Ok((200, json!({"ok": true, "item": caller.view(tx, id)?})))
@@ -691,9 +666,7 @@ fn complete(tx: &Transaction, id: &str, r: CompleteBacklogRequest, now: DateTime
          WHERE id=?5 AND claim_lease_id=?6 AND claim_expires_at>?7 AND terminal_receipt_json IS NULL",
         params![receipt, r.pr_url, r.head_sha, stamp, id, r.lease_id, now.timestamp_millis()],
     )?;
-    if changed != 1 {
-        return Err(Error::Conflict);
-    }
+    if changed != 1 { return Err(Error::Conflict); }
     event(tx, id, &stamp, "lease_completed")?;
     Ok((200, json!({"ok": true, "item": caller.view(tx, id)?})))
 }
@@ -777,8 +750,7 @@ pub(super) fn execute<A: LedgerAccess>(
         }
         _ => access.with_ledger(|db| {
             db.write(|tx| {
-                let now = clock();
-                sweep(tx, now)?;
+                let now = sweep(tx, clock())?;
                 if op != Op::SplitSlice && let Some(token) = schema::take_fence(&mut request)? {
                     load(tx, req_id()?, &caller)?;
                     if let Some(stale) = schema::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
@@ -793,6 +765,32 @@ pub(super) fn execute<A: LedgerAccess>(
             })
         }),
     }
+}
+
+#[test]
+fn stale_request_time_cannot_shorten_or_extend_a_claim() {
+    use fw_core::boot_clock::FakeBootClock;
+    let dir = crate::storage::tests::TempDir::new("claim-boot");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = db.upsert(&Entry { repo: "fw".into(), title: "task".into(), ..Entry::default() }).unwrap();
+    let clock = Arc::new(FakeBootClock::new(10_000, 1_780_000_000_000));
+    struct Restore(Option<Arc<FakeBootClock>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { schema::TEST_CLOCK.set(self.0.take()); }
+    }
+    let _restore = Restore(schema::TEST_CLOCK.replace(Some(clock.clone())));
+    let stale = DateTime::from_timestamp_millis(clock.wall_ms()).unwrap();
+    let mut run = |op, body| execute(&mut db, op, Some(&id), body, Caller::Local, &|| stale).unwrap();
+    let claim = run(Op::Claim, json!({"host_id":"pc","worker_id":"w","lease_ttl_s":60}));
+    assert_eq!(claim.0, 200);
+    let lease = &claim.1["lease_id"];
+    clock.advance(59_999);
+    clock.step_wall(-3_600_000);
+    assert_eq!(run(Op::Heartbeat, json!({"lease_id":lease,"extend_ttl_s":60})).0, 200);
+    clock.advance(60_000);
+    clock.step_wall(7_200_000);
+    let late = run(Op::Complete, json!({"lease_id":lease}));
+    assert_eq!((late.0, late.1["error"].as_str()), (409, Some("lease_expired")));
 }
 
 #[cfg(test)]

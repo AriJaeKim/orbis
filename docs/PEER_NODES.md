@@ -171,7 +171,11 @@ A full or damaged store, changed membership or revoked sharing blocks launches.
 Shutdown drains the owner and allows up to 1.5 seconds for handoff to the
 highest-ranked healthy peer. To yield before sleep, send `{"action":"yield_lease"}`
 to `POST /v1/peers` with local operator authorization. `notified` reports whether
-the target acknowledged the drain. An abrupt sleep uses the offline path.
+the target acknowledged the drain. In a two-computer group without a witness,
+the named successor can take over and renew while the former owner is offline,
+even if it goes offline before the next poll. The former owner stays fenced
+across restarts. Once both computers resynchronize, a new outage needs a new
+handoff or a witness. An abrupt sleep uses the offline path.
 
 Without renewal, the owner stops launching work 26 seconds after it starts
 asking for votes. The first eligible standby by node ID waits at least 32 seconds
@@ -179,9 +183,23 @@ from receipt of the last lease (45 seconds for legacy leases) before it can take
 over with the other surviving members. Each computer uses its own boot clock,
 which counts time asleep and ignores wall-clock changes.
 
-If the lease names an optional witness (R2 or GitHub), renewing or taking over
-with a member missing also requires that witness's vote. This can delay takeover.
-When all members can reach each other, they do not contact the witness.
+**Two-computer expiry takeover requires a witness.** Without a named handoff
+or an agreed witness, neither computer can renew or take over alone. The daemon
+logs a degraded, unwitnessed state. If a lease names a witness, its vote is
+required whenever a member is missing. Takeover may require an additional
+32 seconds of observing an unchanged witness record. Healthy linked members
+make no witness requests.
+
+Configure the same store on both daemons while they are linked. Set one
+complete group of environment variables.
+
+- Cloudflare R2 uses `ORBIS_WITNESS_R2_ACCOUNT_ID`, `ORBIS_WITNESS_R2_BUCKET`,
+  `ORBIS_WITNESS_R2_ACCESS_KEY_ID` and `ORBIS_WITNESS_R2_SECRET_ACCESS_KEY`.
+- A private GitHub repository uses `ORBIS_WITNESS_GITHUB_REPO` (`owner/repo`)
+  and `ORBIS_WITNESS_GITHUB_TOKEN`.
+
+R2 takes precedence. To use GitHub, unset all R2 settings. The daemon never
+switches stores during an outage because separate stores could elect two owners.
 
 If the handoff was lost, the returning owner can adopt a takeover at
 the same epoch as its own drain when membership matches and all reservations

@@ -258,7 +258,7 @@ pub(super) fn parse_preview_timezone(raw: &str) -> Result<(TimeZone, String), Sc
     {
         return Ok((tz, trimmed));
     }
-    Err(ScheduleError::InvalidInput(format!(
+    Err(ScheduleError::invalid_input(format!(
         "unknown time_zone: {trimmed}"
     )))
 }
@@ -416,7 +416,7 @@ pub fn preview_schedule_local_times(
     count: usize,
 ) -> Result<SchedulePreview, ScheduleError> {
     if count == 0 || count > MAX_PREVIEW_COUNT {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "preview count must be 1..={MAX_PREVIEW_COUNT}"
         )));
     }

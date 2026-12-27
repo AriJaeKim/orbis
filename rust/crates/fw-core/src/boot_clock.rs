@@ -157,12 +157,22 @@ pub struct ClockReading {
 }
 
 impl ClockReading {
+    /// Project a later boot tick onto this anchor's timestamp scale. Both
+    /// readings must belong to the same boot session. Never use a failed tick.
+    #[must_use]
+    pub fn projected_wall_ms(&self, boot_ms: u64) -> Option<i64> {
+        if self.boot_ms == 0 {
+            return None;
+        }
+        let elapsed = i64::try_from(boot_ms.checked_sub(self.boot_ms)?).ok()?;
+        self.wall_ms.checked_add(elapsed)
+    }
+
     /// How far the wall clock was set forward (+) or back (-) since `earlier`.
     /// `None` within the threshold, or when a reboot separates the readings.
     #[must_use]
     pub fn step_since(&self, earlier: &Self) -> Option<i64> {
-        let boot = i64::try_from(self.boot_ms.checked_sub(earlier.boot_ms)?).ok()?;
-        let step = self.wall_ms.checked_sub(earlier.wall_ms)?.checked_sub(boot)?;
+        let step = self.wall_ms.checked_sub(earlier.projected_wall_ms(self.boot_ms)?)?;
         (step.unsigned_abs() > CLOCK_STEP_THRESHOLD_MS).then_some(step)
     }
 }
@@ -230,6 +240,19 @@ mod tests {
         clock.step_wall(-HOUR_MS);
         assert_eq!(clock.boot_ms(), 60_005);
         assert_eq!(clock.wall_ms(), WALL + 60_000 - HOUR_MS);
+    }
+
+    #[test]
+    fn projection_uses_elapsed_boot_time_or_fails_closed() {
+        let clock = FakeBootClock::new(100, WALL);
+        let anchor = clock.reading();
+        clock.step_wall(-HOUR_MS);
+        clock.advance(60_000);
+        assert_eq!(anchor.projected_wall_ms(clock.boot_ms()), Some(WALL + 60_000));
+        assert_eq!(anchor.projected_wall_ms(99), None);
+        assert_eq!(anchor.projected_wall_ms(u64::MAX), None);
+        assert_eq!(ClockReading { boot_ms: 0, ..anchor }.projected_wall_ms(100), None);
+        assert_eq!(ClockReading { wall_ms: i64::MAX, ..anchor }.projected_wall_ms(101), None);
     }
 
     #[test]

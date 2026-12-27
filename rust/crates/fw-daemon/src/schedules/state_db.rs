@@ -182,6 +182,37 @@ impl ScheduleStore {
             .map(|path| path.with_file_name(STATE_DB_FILE_NAME))
     }
 
+    /// Check both durable copies before a closure can change claim files.
+    /// SQLite may be ahead after a state-only write or a restored JSON backup.
+    /// This read never replaces the CAS in the IMMEDIATE write transaction.
+    pub(super) fn check_writer(&self, snapshot_epoch: u64) -> Result<(), ScheduleError> {
+        let epoch = self.fleet_epoch();
+        let incoming = epoch.unwrap_or_default();
+        let mut current = snapshot_epoch;
+        if self.path.is_some() {
+            let stored = self.transact(Access::Read, |conn| {
+                if conn.table_exists(None, "writer_fence")? {
+                    return Ok(sql(crate::backlog::fencing::current(conn))?);
+                }
+                Ok(0)
+            });
+            match stored {
+                Ok(Some(epoch)) => current = current.max(epoch),
+                // Legacy local schedules can operate without the optional notes DB.
+                Err(StateError::Unreadable(_)) if epoch.is_none() => {}
+                Err(err) => return Err(err.into()),
+                Ok(None) => {}
+            }
+        }
+        if incoming < current {
+            return Err(ScheduleError::stale_epoch(crate::backlog::StaleFenceEpoch {
+                incoming,
+                current,
+            }));
+        }
+        Ok(())
+    }
+
     /// Run `f` in one transaction. Returns `None` without calling `f` when no
     /// database exists yet and `access` does not create it.
     pub(super) fn with_state_db<T>(
@@ -199,6 +230,11 @@ impl ScheduleStore {
     ) -> Result<Option<T>, StateError> {
         let run = |conn: &mut Connection| {
             let tx = conn.transaction_with_behavior(access.behavior())?;
+            if access != Access::Read
+                && let Some(stale) = crate::backlog::fencing::advance(&tx, self.fleet_epoch().unwrap_or_default())?
+            {
+                return Err(StateError::Failed(ScheduleError::stale_epoch(stale)));
+            }
             let value = f(&tx)?;
             tx.commit()?;
             Ok(value)
@@ -239,11 +275,17 @@ impl ScheduleStore {
             .filter_map(|(id, old)| new.get(id).filter(|new| new.monitor != old.monitor))
             .collect();
         let changes = incidents::changes(old, new);
-        if removed.is_empty() && reset.is_empty() {
+        let fenced = self.fleet_epoch().is_some();
+        if !fenced && removed.is_empty() && reset.is_empty() {
             return self.persist_with_incidents(&changes, persist);
         }
         let mut persist = Some(persist);
-        let cascaded = self.transact(Access::Edit, |conn| {
+        // Fleet writes must never fall through the local best-effort path.
+        let access = if fenced { Access::Create } else { Access::Edit };
+        let cascaded = self.transact(access, |conn| {
+            if fenced {
+                incidents::apply(conn, &changes)?;
+            }
             for table in job_tables(conn)? {
                 let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE job_id = ?1"))?;
                 for id in &removed {
@@ -256,6 +298,10 @@ impl ScheduleStore {
             }
             Ok(persist.take().map_or(Ok(()), |persist| persist())?)
         });
+        if fenced {
+            cascaded?;
+            return Ok(());
+        }
         match cascaded {
             Ok(_) => {}
             Err(StateError::Unreadable(err))
@@ -294,6 +340,7 @@ impl ScheduleStore {
             Ok(())
         });
         match recorded {
+            Err(StateError::Failed(err)) if err.stale_fence_epoch().is_some() => return Err(err),
             Err(err) if persisted || persist.is_some() => {
                 let err = ScheduleError::from(err);
                 eprintln!("warning: schedule incidents were not recorded: {err}");

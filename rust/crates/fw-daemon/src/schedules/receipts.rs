@@ -11,6 +11,17 @@ impl ScheduleStore {
             .ok_or_else(|| ScheduleError::Io("missing schedule directory".into()))?;
         let builtin = run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
         let root = schedule_root(&run.occurrence_id);
+        // The journal compares both the token and the payload. A host-local
+        // counter must not turn a retry of the same fleet slot into a conflict.
+        let mut normalized;
+        let run = if run.occurrence_id.starts_with("fleet_once:") {
+            normalized = run.clone();
+            normalized.run_number = 0;
+            &normalized
+        } else {
+            run
+        };
+        self.check_writer(self.snapshot(true)?.max_fence_epoch)?;
         match Ticket::begin_submitted(
             dir,
             "occurrence",

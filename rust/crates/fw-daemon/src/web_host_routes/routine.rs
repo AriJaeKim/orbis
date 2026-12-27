@@ -80,6 +80,7 @@ impl PromptTurn<'_> {
         {
             created.discard();
         }
+        let release_claim = receipt.is_none() || (response.status >= 400 && !dispatched && !mutated);
         if let Some(ticket) = receipt {
             let saved = match response.status {
                 400..=599 if !dispatched && !mutated => ticket.release(),
@@ -103,6 +104,20 @@ impl PromptTurn<'_> {
             }
             let missing_reply = passive && running.reply_id.is_none();
             running.finish(response, missing_reply);
+        }
+        // Publish only after the record and reply are durable. An ambiguous
+        // dispatch stays fenced while the journal reconciles its outcome.
+        if let Some(claim) = self.replay_claim {
+            let saved = if release_claim {
+                claim.release()
+            } else if response.status >= 500 {
+                Ok(())
+            } else {
+                claim.finish_prompt(response, self.delegate_id.as_deref())
+            };
+            if saved.is_err() {
+                eprintln!("prompt replay receipt persistence failed");
+            }
         }
         if let Some((queue, pid, tid)) = steer_carry_over {
             let _ = queue.carry_over(&pid, &tid);

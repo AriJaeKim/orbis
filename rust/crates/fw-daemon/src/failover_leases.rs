@@ -155,6 +155,10 @@ pub(crate) struct View {
 struct State {
     local: View,
     peers: Members,
+    // Local only. An exclusion by itself (including a legacy one) is no
+    // evidence that the other member yielded. Clear on rejoin or drain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_epoch: Option<u64>,
 }
 
 impl State {
@@ -177,6 +181,19 @@ impl State {
                 .is_none_or(|l| l.valid() && l.members == self.ids())
     }
 
+    /// Only a persisted, named drain or its uninterrupted renewals let a
+    /// two-member group operate without the other member or a witness.
+    fn has_handoff(&self, missing: Option<&str>) -> bool {
+        let (Some(peer), Some(old)) = (missing, &self.local.lease) else { return false };
+        let me = &self.local.node_id;
+        self.peers.len() == 1 && old.witness.is_none() && if old.draining {
+            old.owner_node == peer && old.successor.as_ref() == Some(me)
+        } else {
+            old.owner_node == *me && old.excluded.as_deref() == Some(peer)
+                && self.handoff_epoch == Some(old.epoch)
+        }
+    }
+
     fn accept(&mut self, next: Lease) -> Option<()> {
         if !next.valid()
             || next.members != self.ids()
@@ -188,6 +205,9 @@ impl State {
         {
             return None;
         }
+        self.handoff_epoch = (next.owner_node == self.local.node_id
+            && !next.draining && next.witness.is_none() && self.has_handoff(next.excluded.as_deref()))
+            .then_some(next.epoch);
         self.local.lease = Some(next);
         Some(())
     }
@@ -240,6 +260,7 @@ pub(crate) struct Fence {
     root: PathBuf,
     stopping: AtomicBool,
     polling: AtomicBool,
+    unwitnessed: AtomicBool,
     outgoing: Mutex<()>,
     ready: Mutex<Option<Authority>>,
     clock: Arc<dyn BootClock>,
@@ -259,6 +280,7 @@ impl Fence {
             root: root.into(),
             stopping: AtomicBool::new(false),
             polling: AtomicBool::new(false),
+            unwitnessed: AtomicBool::new(false),
             outgoing: Mutex::new(()),
             ready: Mutex::new(None),
             clock: Arc::new(SystemBootClock),
@@ -344,6 +366,7 @@ impl Fence {
                     lease: None,
                 },
                 peers: Members::new(),
+                handoff_epoch: None,
             }
         };
         apply(&mut state)?;

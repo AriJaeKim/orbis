@@ -33,6 +33,7 @@ fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> 
             state_dir,
         )),
         "project_memory" => Some(crate::project_memory::maintain_store(state_dir)),
+        "idempotency_receipts" => Some(crate::idempotency_receipts::maintain_store(state_dir)),
         "backlog" => Some(crate::backlog::maintain_store(state_dir)),
         "provider_outages" => Some(crate::provider_outage::maintain_store(state_dir)),
         "schedule_state" => Some(crate::schedules::state_db::maintain_store(state_dir)),
