@@ -149,3 +149,56 @@ test('existing Settings load, save and forget operate on the selected UUID after
   assert.deepEqual(await reopened.connection.load(), saved);
   assert.equal(f.secrets.has(legacy), false);
 });
+
+test('corrupt v2 or invalid v1 does not lock out startup, saving or forgetting', async t => {
+  for (const [k, value] of [[legacy, '{broken'], ['orbis.connection.v1', '{"token":"bad"}']]) {
+    const f = fixture(t, offline);
+    f.secrets.set(k, value);
+    const store = await f.open();
+    assert.deepEqual(await store.list(), []);
+    assert.equal(await store.connection.load(), null);
+    assert.equal(f.secrets.has(k), false);
+    const saved = { serverUrl: input().url, token: input().token, allowPrivateHttp: true };
+    await store.connection.save(saved);
+    const reopened = await f.open();
+    assert.deepEqual(await reopened.connection.load(), saved);
+    await reopened.connection.clear();
+    assert.equal(f.secrets.size, 0);
+  }
+});
+
+test('unavailable secure storage does not trigger corrupt credential cleanup', async t => {
+  const f = fixture(t, offline);
+  f.secrets.set(legacy, 'unread');
+  f.secure.getItemAsync = async () => { throw new Error('locked'); };
+  await assert.rejects(f.open(), /locked/);
+  assert.equal(f.secrets.get(legacy), 'unread');
+});
+
+test('malformed profile credential has a safe error and can be replaced', async t => {
+  const f = fixture(t, offline);
+  const store = await f.open();
+  const host = await store.add(input());
+  f.secrets.set(key(host.uuid), 'invalid-private-value');
+  await assert.rejects(store.active(), { message: 'Re-enter this host credential.' });
+  await store.edit(host.uuid, { token: input().token });
+  assert.equal((await store.active())?.profile.uuid, host.uuid);
+});
+
+test('a corrupt legacy key that cannot be removed still allows replacement and clear', async t => {
+  const f = fixture(t, offline);
+  f.secrets.set(legacy, '{');
+  const del = f.secure.deleteItemAsync;
+  f.secure.deleteItemAsync = async k => {
+    if (k === legacy) throw new Error('unavailable');
+    await del(k);
+  };
+  const store = await f.open();
+  await store.connection.save({ serverUrl: input().url, token: input().token, allowPrivateHttp: true });
+  const reopened = await f.open();
+  assert.equal((await reopened.connection.load())?.serverUrl, input().url);
+  await reopened.connection.clear();
+  f.secure.deleteItemAsync = del;
+  assert.equal(await (await f.open()).connection.load(), null);
+  assert.equal(f.secrets.size, 0);
+});

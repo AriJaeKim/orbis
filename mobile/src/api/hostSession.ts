@@ -29,14 +29,15 @@ export function bindHost(
   const connection = validateConnection({ serverUrl: profile.url, token, allowPrivateHttp: profile.allowPrivateHttp });
   const client = createDaemonClient(connection, transport, undefined, lifetime);
   const cache = cacheDb(access);
-  const outbox = durableOutbox(access, client, profile.url, uuid);
+  let scheduleRetry: (() => void) | undefined;
+  const outbox = durableOutbox(access, client, profile.url, uuid, () => scheduleRetry?.());
   const synchronize = serial();
   let watching = false;
   let connectedProfile = profile;
 
   async function reconcile(signal: AbortSignal, reset = false, eventId?: string, changedId?: string) {
     const previous = await cache.snapshot();
-    const revisions = new Map(previous.threads.map(row => [row.id, row.updatedAt]));
+    const revisions = new Map(previous.threads.filter(row => !row.tailStale).map(row => [row.id, row.updatedAt]));
     await cache.clear();
     const [threads, quotas, peers] = await Promise.all([
       client.fetchCompleteThreads(signal), client.fetchStatus(signal), client.fetchPeers(signal),
@@ -44,7 +45,15 @@ export function bindHost(
     for (const thread of threads) {
       if (!reset && previous.lastSyncedAt && thread.id !== changedId && thread.updatedAt
         && revisions.get(thread.id) === thread.updatedAt) continue;
-      await cache.stage(thread.id, await client.fetchThreadPage(thread.id, undefined, signal));
+      let page;
+      try { page = await client.fetchThreadPage(thread.id, undefined, signal); }
+      catch (error) {
+        if (signal.aborted || !(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
+        // Keep the last tail until a later sync, even if updated_at hasn't moved.
+        thread.tailStale = true;
+        continue;
+      }
+      await cache.stage(thread.id, page);
     }
     if (signal.aborted) return;
     await cache.publish(reset ? null : eventId ?? previous.lastEventId, { threads, quotas, peers });
@@ -57,7 +66,9 @@ export function bindHost(
       return reconcile(signal, true);
     }
     if (event === 'thread_message_delta') {
-      const data = JSON.parse(frame.data);
+      let data;
+      try { data = JSON.parse(frame.data); }
+      catch { throw new InvalidDaemonResponse(); }
       const thread = data?.thread_id;
       if (typeof thread !== 'string' || !thread || !id) throw new InvalidDaemonResponse();
       // The canonical tail is idempotent even when replay repeats a partial delta.
@@ -84,6 +95,16 @@ export function bindHost(
     let retry = RETRY_MS;
     try {
       while (!signal.aborted) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let delay = RETRY_MS;
+        const flush = () => {
+          timer = undefined;
+          if (signal.aborted) return;
+          void outbox.flush().then(() => {
+            delay = RETRY_MS;
+            if (!signal.aborted) onChange();
+          }, error => { if (!signal.aborted) onChange(error); });
+        };
         try {
           const { lastEventId } = await cache.snapshot();
           let reset = false;
@@ -92,12 +113,16 @@ export function bindHost(
             if (signal.aborted) return;
             onChange();
             // A prompt can run for minutes. Keep consuming the event stream.
-            void outbox.flush().then(() => { if (!signal.aborted) onChange(); },
-              error => { if (!signal.aborted) onChange(error); });
+            scheduleRetry = () => {
+              if (signal.aborted || timer !== undefined) return;
+              timer = setTimeout(flush, delay);
+              delay = Math.min(delay * 2, MAX_RETRY_MS);
+            };
+            flush();
           }, async frame => {
-            // The daemon pairs stream_reset with resnapshot_required.
+            // Both reset controls may be followed by resnapshot_required.
             if (reset && frame.event === 'resnapshot_required') return;
-            reset = frame.event === 'stream_reset';
+            reset = frame.event === 'stream_reset' || frame.event === 'lagged';
             await synchronize(() => apply(frame, signal));
             retry = RETRY_MS;
             if (!signal.aborted) onChange();
@@ -105,6 +130,9 @@ export function bindHost(
           if (!signal.aborted) onChange(new DaemonError('Event stream disconnected.'));
         } catch (error) {
           if (!signal.aborted) onChange(error);
+        } finally {
+          scheduleRetry = undefined;
+          clearTimeout(timer);
         }
         await pause(retry, signal);
         retry = Math.min(retry * 2, MAX_RETRY_MS);

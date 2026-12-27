@@ -13,6 +13,8 @@ export interface SecureStorage {
 const LEGACY_KEY = 'orbis.connection.v1';
 const KEY = 'orbis.connection.v2';
 
+export class InvalidLegacyConnection extends Error {}
+
 function parseStoredConnection(stored: string): Connection {
   try {
     const value: unknown = JSON.parse(stored);
@@ -26,7 +28,7 @@ function parseStoredConnection(stored: string): Connection {
       allowPrivateHttp: 'allowPrivateHttp' in value && value.allowPrivateHttp === true,
     });
   } catch {
-    throw new Error('The saved connection is invalid. Enter your connection again.');
+    throw new InvalidLegacyConnection('The saved connection is invalid. Enter your connection again.');
   }
 }
 

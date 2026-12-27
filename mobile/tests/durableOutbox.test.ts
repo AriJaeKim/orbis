@@ -129,3 +129,85 @@ test('a late response after profile switch cannot dequeue another host or contin
   assert.equal((await other.outbox.list()).length, 1);
   assert.equal((await (await store.switchTo(a.uuid)).outbox.list()).length, 2);
 });
+
+test('journal and durable turn receipts without replies settle only the matching request', async t => {
+  const replies = [
+    { phase: 'submitted' }, { phase: 'confirmed' }, { phase: 'running' },
+    { phase: 'accepted', ok: true, accepted: true },
+    { phase: 'completed', ok: true, accepted: true },
+    { phase: 'failed' }, { phase: 'interrupted', ok: true, accepted: true },
+    { phase: 'cancelled', ok: false, accepted: true }, { phase: 'running', ok: false, accepted: true },
+  ];
+  let sends = 0;
+  const f = fixture(t, async (_, init) => {
+    const { prompt_id, thread_id } = JSON.parse(init.body!);
+    const receipt = replies[sends++];
+    return response({ schema_version: 1, prompt_id, replayed: true,
+      ...(receipt.accepted ? { thread_id } : {}), ...receipt }, receipt.phase === 'confirmed' ? 200 : 202);
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const ids = [];
+  for (const _ of replies) ids.push(await outbox.enqueue(prompt));
+  await outbox.flush();
+  const restored = (await (await f.open()).active())!.outbox;
+  await restored.flush();
+  assert.equal(sends, replies.length);
+  const rows = await restored.list();
+  assert.deepEqual(rows.map(row => row.clientRequestId), ids.slice(5));
+  assert.ok(rows.every(row => row.state === 'failed'));
+  assert.deepEqual(rows.map(row => row.error),
+    ['prompt_failed', 'prompt_interrupted', 'prompt_cancelled', 'prompt_failed']);
+});
+
+test('ambiguous or mismatched replays cannot acknowledge the pending prompt', async t => {
+  const replies = [
+    { phase: 'outcome_unknown' }, { phase: 'completed', prompt_id: 'another' },
+    { phase: 'running', thread_id: 'another' }, { phase: 'accepted', schema_version: 2 },
+  ];
+  const f = fixture(t, async (_, init) => response({
+    schema_version: 1, replayed: true, prompt_id: JSON.parse(init.body!).prompt_id, ...replies.shift(),
+  }, 202));
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const id = await outbox.enqueue(prompt);
+  for (const _ of replies.slice()) {
+    await assert.rejects(outbox.flush());
+    assert.equal((await outbox.list())[0].clientRequestId, id);
+  }
+});
+
+test('permanent rejections are retained without blocking later sends', async t => {
+  const replies = [response({}, 400), response({}, 404), response({}, 413),
+    conflict('client_request_id_conflict'), conflict('prompt_id_already_used'), conflict('prompt_id_conflict'),
+    response({ ok: true, accepted: true, replayed: true, phase: 'running' }, 202)];
+  const f = fixture(t, async () => replies.shift()!);
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  for (const _ of replies) await outbox.enqueue(prompt);
+  await outbox.flush();
+  assert.equal(replies.length, 0);
+  const rows = await outbox.list();
+  assert.ok(rows.every(row => row.state === 'failed'));
+  assert.deepEqual(rows.map(row => row.error), ['http_400', 'http_404', 'http_413',
+    'client_request_id_conflict', 'prompt_id_already_used', 'prompt_id_conflict']);
+});
+
+test('a busy thread preserves FIFO while unrelated threads continue draining', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async (_, init) => {
+    sent.push(JSON.parse(init.body!).client_request_id);
+    return sent.length === 1 ? conflict('thread_prompt_already_running') : response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const first = await outbox.enqueue(prompt);
+  const next = await outbox.enqueue(prompt);
+  const other = await outbox.enqueue({ ...prompt, threadId: 'independent' });
+  await assert.rejects(outbox.flush());
+  assert.deepEqual(sent, [first, other]);
+  assert.deepEqual((await outbox.list()).map(row => row.clientRequestId), [first, next]);
+  await outbox.flush();
+  assert.deepEqual(sent, [first, other, first, next]);
+  assert.deepEqual(await outbox.list(), []);
+});

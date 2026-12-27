@@ -2,7 +2,7 @@ import { type Connection, validateConnection, validateServerUrl } from '../api/c
 import type { DaemonFetch } from '../api/daemonClient';
 import { bindHost } from '../api/hostSession';
 import { holdForUrlChange, initializeCache } from './cacheDb';
-import { createLegacyConnectionStore, type SecureStorage, type SecureStorageOptions } from './legacyConnection';
+import { createLegacyConnectionStore, InvalidLegacyConnection, type SecureStorage, type SecureStorageOptions } from './legacyConnection';
 import { type Access, type Database, type SQLite, serial, transaction } from './sql';
 import type { HostInput, HostProfile, HostProfiles, HostSession } from './types';
 
@@ -65,7 +65,9 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
 
   async function credential(host: HostProfile) {
     const raw = await secure.getItemAsync(key(host.uuid), options);
-    const saved = raw && JSON.parse(raw);
+    let saved;
+    try { saved = raw && JSON.parse(raw); }
+    catch { throw new Error('Re-enter this host credential.'); }
     // If an edit was interrupted between stores, never send the new token to the old URL.
     if (saved?.url !== host.url || typeof saved.token !== 'string') throw new Error('Re-enter this host credential.');
     return saved.token as string;
@@ -77,7 +79,10 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
     const file = key(id) + '.db';
     // Expo rejects deletion of a missing file. Materialize even a never-opened
     // profile, making recovery after an interrupted deletion idempotent.
-    await (await sqlite.openDatabaseAsync(file)).closeAsync();
+    const cache = await sqlite.openDatabaseAsync(file);
+    // Force SQLite to recover a hot rollback journal before Android unlinks the file.
+    try { await cache.getAllAsync('PRAGMA user_version'); }
+    finally { await cache.closeAsync(); }
     await sqlite.deleteDatabaseAsync(file);
     await db.runAsync('DELETE FROM profiles WHERE uuid=?', id);
   }
@@ -176,7 +181,13 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
     `);
     for (const row of await db.getAllAsync<Row>('SELECT uuid FROM profiles WHERE deleting=1')) await purge(row.uuid);
     const legacy = createLegacyConnectionStore(secure, options);
-    const saved = await legacy.load();
+    const saved = await legacy.load().catch(async error => {
+      // Invalid saved bytes can be replaced. A locked keystore must still surface.
+      if (!(error instanceof InvalidLegacyConnection)) throw error;
+      try { await legacy.clear(); }
+      catch { /* Retry invalid-record cleanup on next open without blocking Settings. */ }
+      return null;
+    });
     if (saved) {
       // Keep the marker until both old keys are gone, even across a process kill.
       const migrated = await db.getAllAsync('SELECT uuid FROM profiles WHERE migrated=1');

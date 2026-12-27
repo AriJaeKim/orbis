@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { InvalidDaemonResponse } from '../src/api/contracts';
+import { transaction } from '../src/storage/sql';
 import type { DaemonFetch } from '../src/api/daemonClient';
 import { fixture, input, response } from '../src/storage/nodeSqlite';
 
@@ -99,7 +101,7 @@ test('paging skips unchanged tails and only a complete snapshot can delete threa
   } finally { db.close(); }
 });
 
-test('failed tail or SQL constraint rolls back every staged page and freshness marker', async t => {
+test('SQL constraint rolls back staged pages, isolated tail failures keep stale content', async t => {
   let revision = 'base';
   const f = fixture(t, async raw => {
     const url = new URL(raw);
@@ -118,11 +120,15 @@ test('failed tail or SQL constraint rolls back every staged page and freshness m
   const host = await store.switchTo((await store.add(input())).uuid);
   await host.sync();
   const before = await host.snapshot();
-  for (revision of ['network', 'duplicate']) {
-    await assert.rejects(host.sync());
-    assert.deepEqual(await host.snapshot(), before);
-    assert.equal((await host.tail('a'))!.messages[0].content, 'base');
-  }
+  revision = 'duplicate';
+  await assert.rejects(host.sync());
+  assert.deepEqual(await host.snapshot(), before);
+  assert.equal((await host.tail('a'))!.messages[0].content, 'base');
+  revision = 'network';
+  await host.sync();
+  assert.equal((await host.tail('a'))!.messages[0].content, 'network');
+  assert.equal((await host.tail('b'))!.messages[0].content, 'base');
+  assert.equal((await host.snapshot()).threads[1].tailStale, true);
   revision = 'recovered';
   await host.sync();
   assert.equal((await host.tail('a'))!.messages[0].content, 'recovered');
@@ -205,4 +211,87 @@ test('a failed delta leaves the prior committed replay ID intact', { timeout: 40
   await host.watch(stop.signal, error => { if (error) stop.abort(); });
   assert.equal((await host.snapshot()).lastEventId, 'abc-4');
   assert.equal((await host.tail('a'))!.messages[0].content, 'old');
+});
+
+test('404 on one tail still drains the outbox and retries while the same SSE connection stays open',
+  { timeout: 6000 }, async t => {
+    const stop = new AbortController();
+    let streams = 0;
+    let missing = true;
+    const attempts: string[] = [];
+    const f = fixture(t, async (raw, init) => {
+      const url = new URL(raw);
+      if (url.pathname === '/v1/events/stream') {
+        streams++;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init.signal.addEventListener('abort', () => controller.close(), { once: true });
+          },
+        });
+        return { ...response({}), body, headers: new Headers({ 'content-type': 'Text/Event-Stream; charset=utf-8' }) };
+      }
+      if (init.method === 'POST') {
+        attempts.push(JSON.parse(init.body!).client_request_id);
+        return attempts.length === 1 ? response({ error: { code: 'thread_prompt_already_running' } }, 409)
+          : response({ ok: true, reply: 'sent' });
+      }
+      if (url.pathname === '/v1/threads') return page([summary('missing'), summary('ready')]);
+      if (url.pathname === '/v1/threads/missing') return missing ? response({}, 404) : tail('missing', 'restored');
+      if (url.pathname === '/v1/threads/ready') return tail('ready', 'synced');
+      return metadata(url);
+    });
+    const store = await f.open();
+    const host = await store.switchTo((await store.add(input())).uuid);
+    const id = await host.outbox.enqueue({ prompt: 'queued', threadId: 'ready' });
+    await host.watch(stop.signal, error => { if (!error && attempts.length === 2) stop.abort(); });
+    assert.equal(streams, 1);
+    assert.deepEqual(attempts, [id, id]);
+    assert.deepEqual(await host.outbox.list(), []);
+    assert.equal((await host.tail('ready'))!.messages[0].content, 'synced');
+    assert.equal((await host.snapshot()).threads[0].tailStale, true);
+    missing = false;
+    const reopened = (await (await f.open()).active())!;
+    await reopened.sync();
+    assert.equal((await reopened.snapshot()).threads[0].tailStale, undefined);
+    assert.equal((await reopened.tail('missing'))!.messages[0].content, 'restored');
+  });
+
+test('lagged and resnapshot_required share one reset, malformed delta preserves the cursor',
+  { timeout: 4000 }, async t => {
+    const stop = new AbortController();
+    let lists = 0;
+    let tails = 0;
+    const f = fixture(t, async raw => {
+      const url = new URL(raw);
+      if (url.pathname === '/v1/events/stream') return stream(
+        'event: lagged\ndata: {"reason":"subscriber_lagged"}\n\nevent: resnapshot_required\ndata: {}\n\n'
+        + 'id: abc-8\nevent: heartbeat\ndata: {}\n\nid: abc-9\nevent: thread_message_delta\ndata: {bad\n\n');
+      if (url.pathname === '/v1/threads') {
+        lists++;
+        return page([summary('a')]);
+      }
+      if (url.pathname === '/v1/threads/a') return tail('a', String(++tails));
+      return metadata(url);
+    });
+    const store = await f.open();
+    const host = await store.switchTo((await store.add(input())).uuid);
+    let failure: unknown;
+    await host.watch(stop.signal, error => {
+      if (error) {
+        failure = error;
+        stop.abort();
+      }
+    });
+    assert.ok(failure instanceof InvalidDaemonResponse);
+    assert.equal(lists, 2);
+    assert.equal(tails, 2);
+    assert.equal((await host.snapshot()).lastEventId, 'abc-8');
+  });
+
+test('rollback failure cannot mask the original transaction error', async () => {
+  const original = new Error('insert failed');
+  await assert.rejects(transaction({
+    async execAsync(sql) { if (sql === 'ROLLBACK') throw new Error('already rolled back'); },
+    async runAsync() {}, async getAllAsync() { return []; }, async closeAsync() {},
+  }, async () => { throw original; }), error => error === original);
 });

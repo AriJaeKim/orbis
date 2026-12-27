@@ -99,7 +99,11 @@ function optionalString(value: unknown): string | null {
   return string(value);
 }
 
-export interface ThreadSummary { id: string; title: string; provider: string; role: string | null; updatedAt?: string }
+export interface ThreadSummary {
+  id: string; title: string; provider: string; role: string | null; updatedAt?: string;
+  /** The latest listing succeeded but this thread's cached tail could not be refreshed. */
+  tailStale?: boolean;
+}
 function threadSummary(value: unknown): ThreadSummary {
   const data = object(value);
   return {
@@ -221,8 +225,27 @@ export function daemonErrorCode(value: unknown): string | null {
     ? error.code : null;
 }
 
-export function parsePrompt(value: unknown): PromptResult {
+export function parsePrompt(value: unknown, requestId?: string, threadId?: string): PromptResult {
   const data = object(value);
+  if (data.replayed === true) {
+    if ((data.schema_version !== undefined && data.schema_version !== DAEMON_SCHEMA_VERSION)
+        || (data.prompt_id !== undefined && (!string(data.prompt_id) || (requestId && data.prompt_id !== requestId)))
+        || (data.thread_id != null && threadId && data.thread_id !== threadId)
+        || (data.ok !== undefined && typeof data.ok !== 'boolean')) throw new InvalidDaemonResponse();
+    const phase = string(data.phase);
+    if (data.ok === false || ['failed', 'interrupted', 'cancelled'].includes(phase)) {
+      const reason = phase === 'interrupted' || phase === 'cancelled' ? phase : 'failed';
+      return { ok: false, code: daemonErrorCode(data) ?? 'prompt_' + reason };
+    }
+    // Execution journal receipts have no ok/reply. Durable turns report accepted
+    // and ok. An unknown outcome or mismatched identity must never acknowledge.
+    if ((data.prompt_id === undefined && !(data.ok === true && data.accepted === true))
+        || (data.accepted !== undefined && data.accepted !== true)
+        || !['submitted', 'confirmed', 'accepted', 'running', 'completed'].includes(phase)) {
+      throw new InvalidDaemonResponse();
+    }
+    return { ok: true, reply: data.reply === undefined ? '' : string(data.reply) };
+  }
   if (data.ok === true) return { ok: true, reply: string(data.reply) };
   if (data.ok === false) return { ok: false, code: daemonErrorCode(data) };
   throw new InvalidDaemonResponse();

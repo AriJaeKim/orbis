@@ -1,10 +1,18 @@
-import { type DaemonClient, DaemonError } from '../api/daemonClient';
+import { InvalidDaemonResponse } from '../api/contracts';
+import { type DaemonClient, DaemonError, PromptRejected } from '../api/daemonClient';
 import { type Access, serial } from './sql';
 import type { DurableOutbox, OutboxItem, Prompt } from './types';
 
 type Row = Omit<OutboxItem, keyof Prompt> & { payload: string };
 
-export function durableOutbox(access: Access, client: DaemonClient, url: string, uuid: () => string): DurableOutbox {
+const CONFLICTS = new Set(['client_request_id_conflict', 'prompt_id_already_used', 'prompt_id_conflict']);
+function permanent(error: DaemonError) {
+  return error instanceof PromptRejected || [400, 404, 413].includes(error.status ?? 0)
+    || (error.status === 409 && CONFLICTS.has(error.code ?? ''));
+}
+
+export function durableOutbox(access: Access, client: DaemonClient, url: string, uuid: () => string,
+  onTransient?: () => void): DurableOutbox {
   const drain = serial();
   const list = () => access(async db => {
     const rows = await db.getAllAsync<Row>(`SELECT client_request_id AS clientRequestId,
@@ -16,8 +24,10 @@ export function durableOutbox(access: Access, client: DaemonClient, url: string,
   });
 
   async function flush() {
+    const blocked = new Set<string>();
+    let transient: Error | undefined;
     for (const item of await list()) {
-      if (item.state !== 'pending') continue;
+      if (item.state !== 'pending' || blocked.has(item.threadId)) continue;
       const { clientRequestId: requestId, threadId, prompt, uploadIds } = item;
       // A queued discard can happen while an earlier prompt is in flight.
       const pending = await access(db => db.getAllAsync(
@@ -26,15 +36,24 @@ export function durableOutbox(access: Access, client: DaemonClient, url: string,
       try {
         await client.sendPrompt(threadId, prompt, { requestId, uploadIds });
       } catch (error) {
-        if (!(error instanceof DaemonError)) throw error;
-        if (error.code === 'prompt_id_conflict') {
+        if (!(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
+        if (error instanceof DaemonError && permanent(error)) {
+          const code = error.code ?? (error.status ? 'http_' + error.status : 'prompt_failed');
           await access(db => db.runAsync(
-            "UPDATE durable_outbox SET state='failed',error=? WHERE client_request_id=?", error.code, requestId));
+            "UPDATE durable_outbox SET state='failed',error=? WHERE client_request_id=?", code, requestId));
           continue;
         }
-        if (error.status !== 409 || error.code !== 'duplicate_request_id') throw error;
+        if (!(error instanceof DaemonError && error.status === 409 && error.code === 'duplicate_request_id')) {
+          blocked.add(threadId);
+          transient ??= error;
+          continue;
+        }
       }
       await discard(requestId);
+    }
+    if (transient) {
+      onTransient?.();
+      throw transient;
     }
   }
 

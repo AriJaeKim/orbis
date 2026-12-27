@@ -27,7 +27,8 @@ export async function transaction(db: Database, work: () => Promise<void>) {
     await work();
     await db.execAsync('COMMIT');
   } catch (error) {
-    await db.execAsync('ROLLBACK');
+    try { await db.execAsync('ROLLBACK'); }
+    catch { /* SQLite may already have rolled back. Preserve the original failure. */ }
     throw error;
   }
 }

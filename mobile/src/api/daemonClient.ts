@@ -78,6 +78,9 @@ export class DaemonError extends Error {
   constructor(message: string, readonly status?: number, readonly code: string | null = null) { super(message); }
 }
 
+// A parsed negative prompt result is definitive even on an HTTP 2xx replay.
+export class PromptRejected extends DaemonError {}
+
 export function createDaemonClient(connection: Connection, transport: DaemonFetch,
   requestTimeoutMs = DAEMON_REQUEST_TIMEOUT_MS, lifetime?: AbortSignal) {
   const { serverUrl, token } = validateConnection(connection);
@@ -221,10 +224,10 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
         prompt_id: options.requestId, client_request_id: options.requestId,
         attachments: options.uploadIds?.map(upload_id => ({ upload_id })),
       };
-      const result = await request(V1_ROUTES.postPrompt, parsePrompt, {
+      const result = await request(V1_ROUTES.postPrompt, data => parsePrompt(data, options.requestId, threadId), {
         method: 'POST', body, timeoutMs: DAEMON_PROMPT_TIMEOUT_MS,
       });
-      if (!result.ok) throw new DaemonError(promptFailureMessage(result.code), undefined, result.code);
+      if (!result.ok) throw new PromptRejected(promptFailureMessage(result.code), undefined, result.code);
       return result.reply;
     },
     fetchBacklog: (limit = BACKLOG_LIST_LIMIT, signal?: AbortSignal) =>

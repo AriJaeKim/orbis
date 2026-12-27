@@ -46,7 +46,7 @@ export async function streamOnce(
     });
     clearTimeout(timer);
     if (!response.ok) throw new DaemonError('Unable to open the event stream.', response.status);
-    if (!response.body || response.headers?.get('content-type')?.split(';')[0].trim() !== 'text/event-stream') {
+    if (!response.body || response.headers?.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
       throw new InvalidDaemonResponse();
     }
     const reader = response.body.getReader();
