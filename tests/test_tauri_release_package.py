@@ -255,6 +255,13 @@ class StageTests(Fixture):
                 trp.stage(self.root, self.tmp / "s", self.bundle, dry_run=True, **{"commit": COMMIT, **kw})
         self.assertEqual(json.loads(self.staged(target="aarch64-pc-windows-msvc"))["target"], "aarch64-pc-windows-msvc")
 
+    def test_nested_installers_do_not_satisfy_bundle_requirements(self):
+        for folder, suffix in (("nsis/", ".exe"), ("msi/", ".msi")):
+            entries = [("extra/" + name if name.startswith(folder) else name, len(data))
+                       for name, data in ARTIFACTS.items()]
+            with self.subTest(folder=folder), self.assertRaisesRegex(trp.ReleaseError, "missing installer types: " + suffix):
+                trp._require_installers(entries)
+
     def test_raw_binary_or_empty_setup_cannot_replace_nsis(self):
         setup = next((self.bundle / "nsis").glob("*.exe"))
         setup.write_bytes(b"")

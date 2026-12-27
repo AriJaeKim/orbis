@@ -278,10 +278,12 @@ export class ThreadOutbox {
     const item = failure ?? queue.find(entry => entry.id === id);
     if (!item) return true;
     const rest = without(queue, id);
+    const releasePause = !failure && !rest.length && !this.state.saving.length
+      && !this.state.steering && this.state.held === 'unconfirmed';
     // Leave the queue before any await, so no drain can pick this message up.
     this.update({ queue: rest, failed: without(failed, id),
-      ...(!rest.length && { held: undefined, heldReason: undefined }) });
-    try { await this.durable.discard(id); }
+      ...(!rest.length && this.state.held !== 'unconfirmed' && { held: undefined, heldReason: undefined }) });
+    try { await this.durable.discard(id, releasePause ? this.threadId : undefined); }
     catch {
       this.update({ failed: [...this.state.failed, {
         ...item, needsNewId: failure?.needsNewId ?? false, error: DISCARD_FAILED,
@@ -289,6 +291,7 @@ export class ThreadOutbox {
       if (!failure) void this.persistFailure(id, DISCARD_FAILED);
       return false;
     }
+    if (releasePause) this.release('held');
     return true;
   };
 

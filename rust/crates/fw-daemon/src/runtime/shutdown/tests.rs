@@ -18,7 +18,7 @@ use serde_json::json;
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    sync::{Mutex, mpsc::Sender},
+    sync::{Mutex, mpsc::{Receiver, Sender}},
 };
 
 const BUDGET: Duration = Duration::from_secs(30);
@@ -258,4 +258,48 @@ fn a_running_ad_hoc_prompt_blocks_idle_and_a_drain_refuses_new_ones() {
     wait_until(STARTED, || reading().is_idle());
     assert!(reading().is_idle());
     assert!(began.elapsed() < STARTED, "the worker did not see the restart");
+}
+
+#[test]
+fn graceful_shutdown_commits_in_flight_runs_before_handoff() {
+    use crate::failover_leases::tests::{alone, pair};
+    use crate::schedules::{OccurrenceStatus, ScheduleAccess};
+    struct InFlight(Sender<()>, Mutex<Receiver<()>>);
+    impl ScheduleDispatcher for InFlight {
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            self.0.send(()).unwrap();
+            // finish drops the serving pool while the dispatch is in flight.
+            let _ = self.1.lock().unwrap().recv_timeout(BUDGET);
+            Ok("finished".into())
+        }
+    }
+    let (owner, _peer) = pair();
+    for balancer in [alone(), owner] {
+        let dir = crate::storage::tests::TempDir::new("shutdown-schedule");
+        let (started, waiting) = mpsc::channel();
+        let (serving, stopped) = mpsc::channel();
+        let access = ScheduleAccess::open_with_dispatcher(
+            dir.path(), Box::new(InFlight(started, Mutex::new(stopped))),
+        );
+        access.bind_failover(balancer.clone());
+        let service = access.service().unwrap();
+        let request = json!({
+            "name": "shutdown", "prompt": "p", "provider": "gemini",
+            "cadence": ScheduleCadence::Interval { interval_secs: 3_000 },
+        });
+        let job = service.store().create(serde_json::from_value(request).unwrap(), an_hour_ago()).unwrap();
+        let gate = AdmissionGate::default();
+        let worker = SchedulerWorker::spawn_gated(service.clone(), TICK, gate.clone()).unwrap();
+        waiting.recv_timeout(STARTED).unwrap();
+        let stop = AtomicBool::new(true);
+        let exit = Exit {
+            dir: dir.path(), stop: &stop, restarting: false, gate: &gate,
+            sessions: None, http: None, handoff: Some(balancer.clone()),
+        };
+        finish(exit, serving, Workers { scheduler: Some(worker), ..workers() });
+        assert!(!balancer.can_dispatch());
+        let stored = service.store().get(&job.id).unwrap().unwrap();
+        assert_eq!(stored.run_history[0].status, OccurrenceStatus::Succeeded);
+        assert_eq!(stored.last_outcome.as_deref(), Some("finished"));
+    }
 }

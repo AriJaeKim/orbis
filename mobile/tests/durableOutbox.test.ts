@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import test from 'node:test';
+import { ThreadOutbox } from '../src/screens/threadOutbox';
 import { fixture, input, response } from '../src/storage/nodeSqlite';
 
 const prompt = { threadId: 'shared', prompt: 'send once', uploadIds: ['att-1'] };
@@ -330,4 +331,27 @@ test('SQLite preserves a paused thread and a steer target through failure, resta
   await restored.flush();
   assert.deepEqual(sent, ['other', 'shared']);
   assert.deepEqual(await restored.list(), []);
+});
+
+test('cancelling the final follow-up releases the failed parent across restart', async t => {
+  const f = fixture(t, async () => response({ ok: true, reply: 'done' }));
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  assert.equal(await box.cancel(first), true);
+  assert.equal((await outbox.list())[0].unconfirmed, true);
+  assert.equal(await box.cancel(last), true);
+  const restored = (await (await f.open()).active())!.outbox;
+  const rows = await restored.list();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'failed');
+  assert.equal(rows[0].unconfirmed, undefined);
+  await restored.enqueue(prompt);
+  await restored.flush();
+  assert.deepEqual(await restored.list(), rows);
 });

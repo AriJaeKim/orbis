@@ -61,11 +61,13 @@ pub(super) struct RetryState {
     pub(super) attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
     pub(super) pending_commits: Vec<(DispatchedOccurrenceOutcome, super::schedule_output::Output)>,
+    /// Reply effects withheld while the original lease vote was unavailable.
+    pub(super) pending_effects: BTreeMap<String, (DueScheduleRun, String, Option<super::prompt_context::Seen>)>,
     /// Output files whose atomic write failed and should be retried without re-dispatching.
     pub(super) pending_outputs: Vec<(String, String, super::schedule_output::Output)>,
     /// Manual occurrences enqueued on this service via `request_manual_run` (scoped recovery).
     pub(super) manual_occurrences: BTreeSet<String>,
-    /// Pre-acquired `.started` locks held by this service for its own manual occurrences.
+    /// Pre-acquired manual claims and locks awaiting a terminal commit.
     pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
 }
 

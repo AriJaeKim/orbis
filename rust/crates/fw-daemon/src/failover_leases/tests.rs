@@ -377,3 +377,28 @@ fn no_election_on_cold_partition_or_ambiguous_membership() {
     assert!(poll(&a).is_none());
     assert!(poll(&b).is_none());
 }
+
+pub(crate) fn lose_vote(b: &WorkloadBalancer) {
+    *b.fence.ready.lock().unwrap() = None;
+}
+
+#[test]
+fn same_owner_reacquiring_at_expiry_starts_a_new_term() {
+    let (a, _b) = pair();
+    let state = a.fence.read().unwrap();
+    let old = state.local.lease.as_ref().unwrap();
+    let term = a.schedule_epoch().unwrap().unwrap();
+    let next = state.proposal(old.expires_at_secs, None).unwrap();
+    let renewed = a.fence.commit(&state, next.clone()).unwrap();
+    assert_eq!(renewed.owner_epoch, Some(next.epoch));
+    assert!(next.epoch > term);
+    assert!(matches!(a.schedule_writer(term), Err("term_changed")));
+}
+
+#[test]
+fn standalone_writer_can_finish_after_admission_stops() {
+    let a = alone();
+    a.drain_lease();
+    assert!(!a.can_dispatch());
+    assert!(a.schedule_writer(0).is_ok());
+}

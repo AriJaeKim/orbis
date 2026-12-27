@@ -168,12 +168,20 @@ impl ScheduleStore {
 mod dispatch_fence;
 use dispatch_fence::CommitError;
 
+fn by_epoch<T>(items: Vec<T>, epoch: impl Fn(&T) -> u64) -> impl Iterator<Item = Vec<T>> {
+    let mut batches = BTreeMap::<u64, Vec<T>>::new();
+    for item in items {
+        batches.entry(epoch(&item)).or_default().push(item);
+    }
+    batches.into_values()
+}
+
 impl ScheduleService {
     pub(super) fn flush_pending_commits(&self, report: &mut ScheduleTickReport) {
         let pending = std::mem::take(&mut self.lock_retries().pending_commits);
-        if !pending.is_empty() {
-            let (outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-            match self.commit_outputs(&outcomes, &outputs) {
+        for pending in by_epoch(pending, |(_, output)| output.fence_epoch) {
+            let (mut outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+            match self.commit_outputs(&mut outcomes, &outputs) {
                 Ok(failed_outputs) => {
                     let mut retries = self.lock_retries();
                     for item in &outcomes {
@@ -195,18 +203,24 @@ impl ScheduleService {
             }
         }
         let pending_out = std::mem::take(&mut self.lock_retries().pending_outputs);
-        if !pending_out.is_empty()
-            && let Some(path) = self.store.path.as_deref()
-        {
+        let Some(path) = self.store.path.as_deref() else { return };
+        for pending_out in by_epoch(pending_out, |(_, _, output)| output.fence_epoch) {
             let epoch = pending_out[0].2.fence_epoch;
-            let Ok(_guard) = self.guard_writer(epoch) else {
-                report.store_error = Some("lease_fenced".into());
-                return;
+            let _guard = match self.guard_writer(epoch) {
+                Ok(guard) => guard,
+                Err("term_changed") => {
+                    report.store_error = Some("lease_fenced".into());
+                    continue;
+                }
+                Err(reason) => {
+                    report.store_error = Some(reason.into());
+                    self.lock_retries().pending_outputs.extend(pending_out);
+                    continue;
+                }
             };
             match self.store.mutate_and_persist(|staged| {
                 let mut still_failed = Vec::new();
                 for (schedule_id, occurrence_id, output) in &pending_out {
-                    if output.fence_epoch != epoch { continue; }
                     let retained = staged.get(schedule_id).is_some_and(|r| {
                         r.run_history
                             .iter()
@@ -328,7 +342,7 @@ impl ScheduleService {
                     retries.attempted.remove(&run.occurrence_id);
                     retries.forget_busy(&run.occurrence_id);
                     drop(retries);
-                    let outcome = DispatchedOccurrenceOutcome {
+                    let mut outcome = DispatchedOccurrenceOutcome {
                         schedule_id: run.schedule_id.clone(),
                         occurrence_id: run.occurrence_id.clone(),
                         status: OccurrenceStatus::Failed,
@@ -339,9 +353,8 @@ impl ScheduleService {
                     };
                     let mut output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
                     output.fence_epoch = epoch;
-                    let Ok(_guard) = self.guard_writer(epoch) else { continue };
-                    match self.store.record_with_outputs(
-                        std::slice::from_ref(&outcome),
+                    match self.commit_outputs(
+                        std::slice::from_mut(&mut outcome),
                         std::slice::from_ref(&output),
                     ) {
                         Ok(failed_outputs) => {
@@ -354,7 +367,8 @@ impl ScheduleService {
                                 retries.pending_outputs.extend(failed_outputs);
                             }
                         }
-                        Err(rec_err) => {
+                        Err(CommitError::Fenced) => report.store_error = Some("lease_fenced".into()),
+                        Err(CommitError::Store(rec_err)) => {
                             report
                                 .store_error
                                 .get_or_insert_with(|| format_error_outcome(&rec_err));
@@ -481,7 +495,8 @@ impl ScheduleService {
                 retries.running.remove(&run.occurrence_id);
                 retries.boot_ms()
             };
-            let Ok(_writer) = self.guard_writer(epoch) else {
+            let writer = self.guard_writer(epoch);
+            if matches!(writer, Err("term_changed")) {
                 if let Some(ticket) = ticket {
                     let _ = if attempt.launched() { ticket.unknown() } else { ticket.release() };
                 }
@@ -505,7 +520,7 @@ impl ScheduleService {
                     journal_release_failed = true;
                 }
             }
-            if matches!(
+            if writer.is_ok() && matches!(
                 &dispatched,
                 Ok(Ok(detail)) if !crate::web_host_routes::schedule_runner::bounded_text::is_skip(run, detail)
             ) && let Err(e) = attempt.commit_baseline(&self.store)
@@ -525,14 +540,15 @@ impl ScheduleService {
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
                     outputs.push(Output::new(&detail));
-                    let receipt = match self.live_actions_mode(run) {
-                        ActionsMode::Off => Default::default(),
-                        mode => {
-                            let mut current = run.clone();
-                            current.routing.actions_mode = mode;
-                            crate::backlog::scheduled_actions::materialize_reply_actions(
-                                self.store.path.as_deref().and_then(Path::parent), &current, &detail)
+                    let receipt = if writer.is_ok() {
+                        self.reply_actions(run, &detail)
+                    } else {
+                        if attempt.monitored() || run.routing.actions_mode != ActionsMode::Off {
+                            self.lock_retries().pending_effects.insert(
+                                run.occurrence_id.clone(), (run.clone(), detail.clone(), attempt.take_seen()),
+                            );
                         }
+                        Default::default()
                     };
                     let detail = sanitize_outcome(&crate::harness_api::redact_text(&detail));
                     let text = if detail.is_empty() {
@@ -545,7 +561,7 @@ impl ScheduleService {
                 Ok(Err(reason)) => {
                     if is_deferrable_admission(effective_mode, &reason) {
                         // Admission failed before recording or submitting a turn.
-                        let mut release_ok = !journal_release_failed;
+                        let mut release_ok = writer.is_ok() && !journal_release_failed;
                         let mut settled_in_place = false;
                         if release_ok
                             && !was_preclaimed
@@ -694,7 +710,7 @@ impl ScheduleService {
             });
         }
         if !outcomes.is_empty() {
-            match self.commit_outputs(&outcomes, &outputs) {
+            match self.commit_outputs(&mut outcomes, &outputs) {
                 Ok(failed_outputs) => {
                     let mut retries = self.lock_retries();
                     for item in &outcomes {
@@ -714,9 +730,7 @@ impl ScheduleService {
                         .get_or_insert_with(|| format_error_outcome(&err));
                     let mut retries = self.lock_retries();
                     for (occ_id, lock) in commit_claims.drain(..) {
-                        if retries.manual_occurrences.contains(&occ_id) {
-                            retries.manual_claims.insert(occ_id, lock);
-                        }
+                        retries.manual_claims.insert(occ_id, lock);
                     }
                     retries
                         .pending_commits

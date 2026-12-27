@@ -21,13 +21,13 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
 };
 
-// Overlaps the one-second peer RPC with worker shutdown.
+// Allow the final peer RPC a bounded wait after scheduler shutdown.
 const HANDOFF_BUDGET: Duration = Duration::from_millis(1500);
 /// How long a restart waits for its workers. The process then exits anyway, long before the
 /// relaunch helper gives up.
@@ -121,7 +121,7 @@ pub(super) struct Exit<'a> {
     pub(super) gate: &'a AdmissionGate,
     pub(super) sessions: Option<&'a Arc<SessionService>>,
     pub(super) http: Option<&'a Arc<LoopbackServer>>,
-    pub(super) handoff: Option<Receiver<()>>,
+    pub(super) handoff: Option<Arc<crate::workload_balancer::WorkloadBalancer>>,
 }
 
 /// Ends the run. `server.announce_shutdown` is the terminal event for clients, so it is
@@ -132,7 +132,6 @@ pub(super) fn finish<T: Send + 'static>(
     serving: T,
     workers: Workers,
 ) -> RunOutcome {
-    let deadline = Instant::now() + HANDOFF_BUDGET;
     if !exit.restarting {
         relaunch::withdraw(exit.dir);
     }
@@ -160,8 +159,9 @@ pub(super) fn finish<T: Send + 'static>(
     } else {
         work();
     }
-    if let Some(done) = exit.handoff {
-        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    // Keep the lease through the scheduler's final commit and retry flush.
+    if let Some(done) = exit.handoff.and_then(|b| b.drain_lease()) {
+        let _ = done.recv_timeout(HANDOFF_BUDGET);
     }
     outcome(exit.restarting, exit.stop, exit.dir)
 }

@@ -37,7 +37,7 @@ impl ScheduleService {
         &self, epoch: u64,
     ) -> Result<Option<fw_core::storage::SidecarLock>, &'static str> {
         if self.store.fleet_epoch().unwrap_or_default() != epoch {
-            return Err("lease_fenced");
+            return Err("term_changed");
         }
         self.failover.get().map(|b| b.schedule_writer(epoch)).transpose()
     }
@@ -48,23 +48,57 @@ impl ScheduleService {
         let mut retries = self.lock_retries();
         retries.forget_busy(id);
         retries.manual_claims.remove(id);
-        retries.manual_occurrences.remove(id);
+        retries.pending_effects.remove(id);
+        // Manual recovery needs this ID to settle only our own orphan.
         retries.attempted.remove(id);
         retries.recover_orphans = true;
     }
 
+    pub(super) fn reply_actions(
+        &self, run: &DueScheduleRun, detail: &str,
+    ) -> crate::backlog::scheduled_actions::Receipt {
+        let mode = self.live_actions_mode(run);
+        if mode == ActionsMode::Off {
+            return Default::default();
+        }
+        let mut current = run.clone();
+        current.routing.actions_mode = mode;
+        crate::backlog::scheduled_actions::materialize_reply_actions(
+            self.store.path.as_deref().and_then(Path::parent), &current, detail)
+    }
+
     pub(super) fn commit_outputs(
         &self,
-        outcomes: &[DispatchedOccurrenceOutcome],
+        outcomes: &mut [DispatchedOccurrenceOutcome],
         outputs: &[Output],
     ) -> Result<Vec<(String, String, Output)>, CommitError> {
         let epoch = outputs[0].fence_epoch;
-        let guard = self.guard_writer(epoch);
-        if guard.is_err() || outputs.iter().any(|o| o.fence_epoch != epoch) {
-            for item in outcomes {
-                self.discard_fenced(&item.occurrence_id);
+        // A vote can change mid-batch. Retry mixed results grouped by term.
+        if outputs.iter().any(|o| o.fence_epoch != epoch) {
+            return Err(CommitError::Store(ScheduleError::Io("mixed lease terms".into())));
+        }
+        let _guard = match self.guard_writer(epoch) {
+            Ok(guard) => guard,
+            Err("term_changed") => {
+                for item in outcomes {
+                    self.discard_fenced(&item.occurrence_id);
+                }
+                return Err(CommitError::Fenced);
             }
-            return Err(CommitError::Fenced);
+            Err(reason) => return Err(CommitError::Store(ScheduleError::Io(reason.into()))),
+        };
+        // Consume effects only once under the original term, even when the
+        // subsequent schedule-store write itself needs another retry.
+        for item in outcomes.iter_mut() {
+            let effects = self.lock_retries().pending_effects.remove(&item.occurrence_id);
+            if let Some((run, detail, seen)) = effects {
+                let attempt = prompt_context::Attempt::resuming(seen);
+                if let Err(err) = attempt.commit_baseline(&self.store) {
+                    eprintln!("fw-daemon: schedule baseline write failed: {err}");
+                }
+                let receipt = self.reply_actions(&run, &detail);
+                item.outcome = receipt.append_to(std::mem::take(&mut item.outcome));
+            }
         }
         let result = self.store.record_with_outputs(outcomes, outputs);
         if result.is_err()

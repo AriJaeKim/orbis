@@ -216,7 +216,8 @@ impl State {
             None
         } else {
             Some(self.local.lease.as_ref()
-                .filter(|old| !old.draining && old.owner_node == next.owner_node)
+                .filter(|old| !old.draining && old.owner_node == next.owner_node
+                    && next.updated_at_secs < old.expires_at_secs)
                 .map_or(next.epoch, |old| self.owner_epoch.unwrap_or(old.epoch)))
         };
         self.handoff_epoch = (next.owner_node == self.local.node_id
@@ -457,9 +458,22 @@ impl WorkloadBalancer {
     // this lock during lease replication or while waiting for a provider.
     pub(crate) fn schedule_writer(&self, epoch: u64) -> Result<fw_core::storage::SidecarLock, &'static str> {
         let lock = storage::store_lock(&self.fence.root.join(FILE).with_extension("json.lock"))
-            .map_err(|_| "lease_fenced")?;
-        if self.schedule_epoch()?.unwrap_or_default() != epoch {
-            return Err("lease_fenced");
+            .map_err(|_| "authority_unavailable")?;
+        // A standalone completion needs no vote, even after admission stops.
+        if !self.fence.exists().ok_or("authority_unavailable")? {
+            return if epoch == 0 { Ok(lock) } else { Err("authority_unavailable") };
+        }
+        // Read the durable term independently of the short-lived vote. Only
+        // positive evidence of lost ownership invalidates completed work.
+        let state = self.fence.read().ok_or("authority_unavailable")?;
+        let lease = state.local.lease.as_ref().ok_or("authority_unavailable")?;
+        if lease.draining || lease.owner_node != state.local.node_id
+            || state.owner_epoch.unwrap_or(lease.epoch) != epoch
+        {
+            return Err("term_changed");
+        }
+        if self.schedule_epoch() != Ok(Some(epoch)) {
+            return Err("authority_unavailable");
         }
         Ok(lock)
     }

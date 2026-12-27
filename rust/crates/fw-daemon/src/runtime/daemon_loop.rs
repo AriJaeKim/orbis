@@ -785,10 +785,7 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
-    let handoff = failover
-        .as_ref()
-        .filter(|_| !options.shared_state)
-        .and_then(|b| b.drain_lease());
+    let handoff = failover.filter(|_| !options.shared_state);
     let (sessions, http) = (sessions.as_ref(), http.as_ref());
     let exit = shutdown::Exit { dir, stop, restarting, gate, sessions, http, handoff };
     Ok(shutdown::finish(exit, (coach_worker, dispatch), workers))

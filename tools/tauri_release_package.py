@@ -183,9 +183,9 @@ def _require_installers(entries):
     suffixes = set()
     for name, size in entries:
         path = PurePosixPath(name.lower())
-        if size and path.match("nsis/*-setup.exe"):
+        if size and len(path.parts) == 2 and path.match("nsis/*-setup.exe"):
             suffixes.add(".exe")
-        if size and path.match("msi/*.msi"):
+        if size and len(path.parts) == 2 and path.match("msi/*.msi"):
             suffixes.add(".msi")
     missing = [s for s in REQUIRED_INSTALLER_SUFFIXES if s not in suffixes]
     if missing:

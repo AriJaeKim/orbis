@@ -393,3 +393,30 @@ fn transferred_owner_cannot_publish_a_delayed_reply_or_actions_after_reacquiring
     assert!(stored.last_outcome.is_none());
     assert!(!dir.path().join("backlog.sqlite3").exists());
 }
+
+#[test]
+fn reply_actions_wait_for_the_original_vote_to_return() {
+    use crate::failover_leases::tests::{lose_vote, pair, poll};
+    struct Delayed(Arc<crate::workload_balancer::WorkloadBalancer>);
+    impl ScheduleDispatcher for Delayed {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            lose_vote(&self.0);
+            ActionReply.dispatch(run)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("delayed-actions");
+    let (a, _b) = pair();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(Delayed(a.clone())));
+    access.bind_failover(a.clone());
+    let service = access.service().unwrap();
+    let mut req = routed("delayed", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Backlog;
+    req.backlog_repo = Some("owner/repo".into());
+    let job = service.store().create(req, 0).unwrap();
+    service.tick(job.next_run_at_ms.unwrap());
+    assert!(!dir.path().join("backlog.sqlite3").exists());
+    poll(&a).unwrap();
+    service.flush_pending_commits(&mut ScheduleTickReport::default());
+    assert!(outcome_of(service, &job.id).unwrap().ends_with("actions: +1 todo, +0 approval"));
+}

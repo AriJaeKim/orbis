@@ -1,6 +1,6 @@
 import { InvalidDaemonResponse } from '../api/contracts';
 import { type DaemonClient, DaemonError, PromptRejected } from '../api/daemonClient';
-import { type Access, serial } from './sql';
+import { type Access, type Database, serial, transaction } from './sql';
 import type { DurableOutbox, OutboxItem, Prompt } from './types';
 
 type Row = Omit<OutboxItem, keyof Prompt> & { payload: string };
@@ -23,9 +23,21 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
       payload,createdAt,state,error FROM durable_outbox ORDER BY rowid`);
     return rows.map(({ payload, ...row }): OutboxItem => ({ ...JSON.parse(payload), ...row }));
   });
-  const discard = (id: string) => settle(async db => {
-    await db.runAsync('DELETE FROM durable_outbox WHERE client_request_id=?', id);
-  });
+  const clearPause = async (db: Database, thread: string) => {
+    await db.runAsync(`UPDATE durable_outbox SET payload=json_remove(payload,'$.unconfirmed')
+      WHERE state='failed' AND json_extract(payload,'$.threadId')=?`, thread);
+  };
+  const discard = (id: string, releaseThread?: string) => {
+    const remove = async (db: Database) => {
+      await db.runAsync('DELETE FROM durable_outbox WHERE client_request_id=?', id);
+    };
+    if (releaseThread === undefined) return settle(remove);
+    // Only the active session may resume sends. Commit both changes together.
+    return access(db => transaction(db, async () => {
+      await remove(db);
+      await clearPause(db, releaseThread);
+    }));
+  };
   // A held row belongs to another address. Only confirmHeld or discard may move it.
   const markFailed = (id: string, error: string, pause = false) => settle(async db => {
     await db.runAsync(
@@ -43,10 +55,7 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
        WHERE client_request_id=? AND state='pending' RETURNING client_request_id`, mode, expected ?? null, id);
     if (!rows.length) throw new Error('Message is no longer pending.');
   });
-  const resumeThread = (thread: string) => access(async db => {
-    await db.runAsync(`UPDATE durable_outbox SET payload=json_remove(payload,'$.unconfirmed')
-      WHERE state='failed' AND json_extract(payload,'$.threadId')=?`, thread);
-  });
+  const resumeThread = (thread: string) => access(db => clearPause(db, thread));
 
   async function flush() {
     const rows = await list();
