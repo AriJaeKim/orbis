@@ -10,6 +10,8 @@ use crate::{
 use fw_core::peer_envelope::{CanonicalRequest, PeerEnvelope, decode_hex_exact};
 
 pub(super) const SERVICE: &str = "config_archive";
+// Archive signatures have their own audience and cannot be replayed as peer RPCs.
+const AUDIENCE: &str = "orbis.config-archive.v1";
 const TARGET: &str = "/v1/import/service/config-archive-v1";
 
 #[derive(Deserialize)]
@@ -68,7 +70,7 @@ fn restore(root: &Path, archive: Archive) -> Option<Config> {
         method: "ARCHIVE".into(),
         path: TARGET.into(),
         sender_peer_id: identity.peer_id.clone(),
-        receiver_peer_id: identity.peer_id.clone(),
+        receiver_peer_id: AUDIENCE.into(),
         key_id: identity.active_key_id,
         body_sha256: decode_hex_exact(&archive.sha256).ok()?,
         timestamp_secs: archive.timestamp,
@@ -77,7 +79,7 @@ fn restore(root: &Path, archive: Archive) -> Option<Config> {
     };
     let key = decode_hex_exact(&identity.public_key_hex).ok()?;
     envelope
-        .verify(request(&payload), &identity.peer_id, &key)
+        .verify(request(&payload), AUDIENCE, &key)
         .ok()?;
     let raw = zstd::bulk::decompress(&payload, MAX_BYTES).ok()?;
     let snapshot: Config = serde_json::from_slice(&raw).ok()?;
@@ -95,9 +97,8 @@ fn restore(root: &Path, archive: Archive) -> Option<Config> {
 
 fn pack(root: &Path, now: u64) -> Option<String> {
     let snapshot = current(root)??;
-    let identity = HostKeyStore::load_public_view(root).ok()??;
     let payload = zstd::bulk::compress(&serde_json::to_vec(&snapshot).ok()?, 3).ok()?;
-    let signed = headers::sign(root, &identity.peer_id, request(&payload), now)?;
+    let signed = headers::sign(root, AUDIENCE, request(&payload), now)?;
     let content = json!({
         "service": SERVICE, "zstd_hex":hex::encode(payload), "timestamp":now,
         "sha256":hex::encode(signed.body_sha256), "nonce":hex::encode(signed.nonce),
