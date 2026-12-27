@@ -17,6 +17,7 @@ test("quota subtitle uses the displayed meters through a raw background refresh"
     { id: "claude", win5h: 0 }, { id: "codex", win7d: 2 }, { id: "gemini", win7d: 95.6 }
   ], maximizeUsage: { enabled: true, modules: { spillover: true } } };
   const ctx = vm.createContext({ state, liveData: { providers: { claude: {} } },
+    liveFetchErr: null, liveLastOkMs: Date.now(), liveUsingCachedSnapshot: false, LIVE_STALE_MS: 20000,
     MAX_USAGE_LEVERS: [{ key: "spillover", gain: 1 }], $: id => elements[id] ??= {} });
   vm.runInContext(section("function fmtPctOrUnknown(", "function buildLiveProviders(") +
     section("function cloudQuota(", "function setMaxUsageEnabled("), ctx);
@@ -35,6 +36,31 @@ test("quota subtitle uses the displayed meters through a raw background refresh"
   ctx.syncTimelineQuotaSummary();
   assert.match(sub.textContent, /All cloud readings unknown/);
   assert.doesNotMatch(pill.textContent, /0%/);
+});
+
+test("numeric cloud quotas stay on HOLD for stale meters, failed polls and cached snapshots", () => {
+  const providers = ["codex", "claude", "gemini"].map(id => ({ id, win7d: 12, win5h: 23 }));
+  const state = { providers, maximizeUsage: { enabled: true, modules: { spillover: true } } };
+  const liveData = { providers: { claude: {}, codex: {}, gemini: {} } };
+  const fresh = { liveData, liveFetchErr: null, liveLastOkMs: Date.now(), liveUsingCachedSnapshot: false };
+  const ctx = vm.createContext({ ...fresh, state, LIVE_STALE_MS: 20000, MAX_USAGE_LEVERS: [{ key: "spillover" }] });
+  vm.runInContext(section("function fmtPctOrUnknown(", "function buildLiveProviders(") +
+    section("function cloudQuota(", "function setMaxUsageEnabled("), ctx);
+  const cloud = () => ctx.computeMaxUsageProjection().providers.slice(0, 3);
+  for (const condition of [{ liveData: null }, { liveUsingCachedSnapshot: true }, { liveFetchErr: "offline" },
+    { liveLastOkMs: Date.now() - 21000 }, { liveLastOkMs: 0 }]) {
+    Object.assign(ctx, fresh, condition);
+    for (const p of cloud()) {
+      assert.equal(p.eligible, false);
+      assert.match(p.stateLabel, /HOLD/);
+    }
+  }
+  Object.assign(ctx, fresh);
+  assert.ok(cloud().every(p => p.eligible));
+  providers[0].stale = true;
+  liveData.providers.claude.cached = true;
+  liveData.providers.gemini.stale = true;
+  assert.ok(cloud().every(p => p.unknown && !p.eligible));
 });
 
 test("Qwen4 shows independent host and commit measurements and keeps port in footer", () => {
@@ -114,6 +140,26 @@ test("native composer reads and replies to the same encoded T3 thread", async ()
   assert.equal(ctx.draft.value, "");
   await ctx.loadThread("main-console");
   assert.equal(ctx.window.__fwCurrentT3(), null);
+});
+
+test("failed T3 navigation restores the previous native reply target and signal", async () => {
+  const sent = [];
+  const ctx = nativeChat(async (url, init) => {
+    if (url.includes("/broken?")) throw Error("offline");
+    if (init.method === "POST") {
+      sent.push(url);
+      return { ok: true, json: async () => ({ accepted: true }) };
+    }
+    return { ok: true, json: async () => ({ messages: [{ role: "assistant", content: "Previous" }] }) };
+  });
+  ctx.AbortController = AbortController;
+  await ctx.loadThread("t3:original", null, { id: "original" });
+  assert.equal(await ctx.loadThread("t3:broken", null, { id: "broken" }), false);
+  assert.equal(ctx.window.__fwCurrentT3().id, "original");
+  assert.equal(ctx.window.__fwCurrentT3().signal.aborted, false);
+  ctx.draft.value = "Continue";
+  await ctx.submit();
+  assert.deepEqual(sent, ["/v1/integrations/t3/threads/original/send"]);
 });
 
 function replyHarness(post) {

@@ -292,6 +292,7 @@ test("setMaxUsageEnabled toast reports HOLD · UNKNOWN when all telemetry is unk
     },
     liveData: null,
     MAX_USAGE_LEVERS: [{ key: "kickoff", gain: 16 }],
+    maxUsageLive: () => true, maxUsagePhase: "confirmed",
     persistMaximizeUsage() {},
     renderMaximizeUsage() {},
     renderOverviewStatus() {},
@@ -300,6 +301,7 @@ test("setMaxUsageEnabled toast reports HOLD · UNKNOWN when all telemetry is unk
   });
   vm.runInContext(
     section("function fmtPctOrUnknown(", "function buildLiveProviders(") +
+    section("function maxUsageEditable(", "function maxUsageScope(") +
     section("function cloudQuota(", "function toggleMaxUsageModule("),
     ctx
   );

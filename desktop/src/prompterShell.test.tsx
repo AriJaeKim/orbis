@@ -132,9 +132,9 @@ describe("prompter shell state", () => {
     expect(html).toMatch(/<button[^>]*class="orch-send"[^>]*disabled/);
   });
 
-  it("real <App /> renders the Prompter toggle closed (aria-pressed=false) with the underlying view visible", () => {
+  it("real <App /> renders the Chats tab unselected with the underlying view visible", () => {
     const html = renderToStaticMarkup(<App />);
-    expect(html).toMatch(/class="nav-item prompter-open"[^>]*aria-pressed="false"/);
+    expect(html).toMatch(/id="tab-chats"[^>]*aria-selected="false"/);
     expect(html).not.toContain("prompter-host");
   });
 

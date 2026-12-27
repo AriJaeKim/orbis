@@ -1,5 +1,5 @@
 /**
- * Interface Style selection: applies `[data-interface-style]` on the root element
+ * Interface Style selection: applies `[data-design-theme]` on the root element
  * and persists through the daemon theme endpoint.
  *
  * The native Tauri shell has no IPC route for the daemon theme endpoint and its CSP blocks
@@ -32,11 +32,17 @@ function isStoredStyle(value: unknown): value is StoredInterfaceStyle {
 }
 
 export function currentInterfaceStyle(): StoredInterfaceStyle {
-  const applied = document.documentElement.getAttribute("data-interface-style");
-  return isStoredStyle(applied) ? applied : "glass";
+  const root = document.documentElement;
+  const applied = root.getAttribute("data-design-theme") ?? root.getAttribute("data-interface-style");
+  return isStoredStyle(applied) && applied !== "gallery" ? applied : "glass";
 }
 
 export function applyInterfaceStyle(style: StoredInterfaceStyle): void {
+  // Never write the desktop fallback back to the shared Gallery preference.
+  if (style === "gallery") {
+    style = "glass";
+  }
+  document.documentElement.setAttribute("data-design-theme", style);
   document.documentElement.setAttribute("data-interface-style", style);
   try {
     localStorage.setItem(INTERFACE_STYLE_STORAGE_KEY, style);
@@ -57,16 +63,18 @@ export async function loadInterfaceStyle(): Promise<StoredInterfaceStyle> {
   if (isLiveTauri()) return currentInterfaceStyle();
 
   const startedAt = selectionRevision;
-  try {
-    await saveQueue;
+  // Serialize the read with writes. A click during startup applies immediately,
+  // but needs the daemon's Gallery flag before deciding where to save.
+  saveQueue = saveQueue.then(async () => {
     const saved = await browserDaemonFetchJson({ method: "GET", path: V1_ROUTES.getUiTheme });
-    // Revision 0 is the never-written default; a newer click also wins over this reply.
-    if (startedAt === selectionRevision && Number(saved.revision) > 0 && isStoredStyle(saved.interface_style)) {
-      applyInterfaceStyle(saved.interface_style);
+    const style = saved.interface_style;
+    if (style !== "gallery" && startedAt === selectionRevision && Number(saved.revision) > 0 && isStoredStyle(style)) {
+      applyInterfaceStyle(style);
     }
-  } catch {
-    // Offline or signed out: keep the cached style.
-  }
+  }).catch(() => {
+    // Offline or signed out: keep the cached style and leave Web untouched.
+  });
+  await saveQueue;
   return currentInterfaceStyle();
 }
 
@@ -74,13 +82,23 @@ export async function loadInterfaceStyle(): Promise<StoredInterfaceStyle> {
 export async function saveInterfaceStyle(style: StoredInterfaceStyle): Promise<StyleStorageScope> {
   selectionRevision += 1;
   applyInterfaceStyle(style);
-  if (isLiveTauri()) return "device";
-  const write = saveQueue.then(() => browserDaemonFetchJson({
-    method: "PATCH",
-    path: V1_ROUTES.patchUiTheme,
-    body: { interface_style: style },
-  }));
+  if (isLiveTauri() || style === "gallery") return "device";
+  const write = saveQueue.then(async (): Promise<StyleStorageScope> => {
+    // Re-read inside the queue. Gallery may have changed on Web since mount,
+    // or the initial read may have happened while this computer was offline.
+    const current = await browserDaemonFetchJson({ method: "GET", path: V1_ROUTES.getUiTheme });
+    if (current.interface_style === "gallery") return "device";
+    const revision = current.revision;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
+        !isStoredStyle(current.interface_style)) throw Error("Cannot verify the current interface style");
+    const saved = await browserDaemonFetchJson({
+      method: "PATCH",
+      path: V1_ROUTES.patchUiTheme,
+      body: { interface_style: style, expected_revision: revision },
+    });
+    if (saved.interface_style !== style || saved.revision !== revision + 1) throw Error("Style change unconfirmed");
+    return "daemon";
+  });
   saveQueue = write.catch(() => {});
-  await write;
-  return "daemon";
+  return write;
 }

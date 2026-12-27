@@ -426,6 +426,32 @@
       }
     }
 
+    // OrbitControls dispatches change synchronously during update.
+    let updatingControls = false;
+    function updateOrbitControls() {
+      updatingControls = true;
+      try { controls.update(); } finally { updatingControls = false; }
+    }
+
+    function finishCameraMotion() {
+      if (view2d.tween) {
+        const { endPanX, endPanY, endZoom } = view2d.tween;
+        Object.assign(view2d, { panX: endPanX, panY: endPanY, zoom: endZoom, tween: null });
+        sync2DStageVisual();
+      }
+      if (controls) {
+        controls.autoRotate = false;
+        controls.enableDamping = !oState.reducedMotion;
+      }
+      if (!oState.tween || !camera || !controls) return;
+      camera.position.copy(oState.tween.endPos);
+      controls.target.copy(oState.tween.endTarget);
+      camera.fov = oState.tween.endFov;
+      camera.updateProjectionMatrix();
+      oState.tween = null;
+      updateOrbitControls();
+    }
+
     function startCameraTween(targetPosArr, targetLookArr, targetFov, duration) {
       if (!oState.webglActive || !camera || !controls || !THREE) return;
       oState.tween = {
@@ -439,12 +465,7 @@
         endFov: targetFov
       };
       if (isAnimationPaused()) {
-        camera.position.copy(oState.tween.endPos);
-        controls.target.copy(oState.tween.endTarget);
-        camera.fov = targetFov;
-        camera.updateProjectionMatrix();
-        controls.update();
-        oState.tween = null;
+        finishCameraMotion();
         if (oState.isActive) renderWebGLFrame(0);
       }
     }

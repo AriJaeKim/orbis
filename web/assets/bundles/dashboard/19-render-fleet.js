@@ -1,3 +1,40 @@
+  // Static placeholders and subsequent overview refreshes share these nodes.
+  // Keep unknown readings neutral even when a renderer only updates their text.
+  function watchPendingFleetReadings(doc) {
+    const pending = /loading|syncing|connecting|unknown|unavailable|^—|^live$|\?/i;
+    const targets = [
+      ["dfhSummaryTag", "dfhStatusLed"], ["dfhDevicesCountTag"], ["dfhPendingCountTag"],
+      ["obPillarDevicesTag"], ["obPillarAgentsTag"], ["obPillarReviewsTag"],
+      ["simpleStatusSentence", "simpleStatusLed"], ["timelineQuotaSummaryPill"], ["timelineMaxUsageBadge"],
+      ["kpiRamSub", "kpiRamLed"], ["kpiPrsSub", "kpiPrsLed"], ["kpiRagSub", "kpiRagLed"],
+    ];
+    for (const [id, ledId] of targets) {
+      const el = doc.getElementById(id);
+      if (!el?.classList) continue;
+      const neutralize = () => {
+        if (!pending.test(el.textContent.trim()) && !/\bHOLD\b/.test(el.textContent)) return;
+        if (el.classList.contains("ok")) el.classList.remove("ok");
+        if (ledId) doc.getElementById(ledId)?.classList.remove("ok");
+        if (id.startsWith("obPillar") && el.textContent === "Live") el.textContent = "Checking…";
+      };
+      neutralize();
+      if (doc.defaultView?.MutationObserver) {
+        new doc.defaultView.MutationObserver(neutralize).observe(el, {
+          childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["class"],
+        });
+      }
+    }
+  }
+  if (typeof document !== "undefined" && document.getElementById) watchPendingFleetReadings(document);
+
+  function storeStatus(store) {
+    if (store.available === false) return { tone: "danger", text: "MISSING" };
+    if (store.available !== true || !Number.isFinite(store.age_s) || store.age_s < 0) {
+      return { tone: "", text: "UNKNOWN" };
+    }
+    return store.age_s < 180 ? { tone: "ok", text: "LIVE" } : { tone: "amber", text: "STALE" };
+  }
+
   function renderFleet(force) {
     const mEl = $("fleet-machines");
     const rawStores = (liveData && Array.isArray(liveData.local_stores)) ? liveData.local_stores : [];
@@ -6,10 +43,9 @@
       stores: rawStores.map((st) => ({
         name: st.name,
         desc: st.desc,
-        available: !!st.available,
+        status: storeStatus(st).text,
         bytes: st.bytes,
-        ageLabel: st.available ? fmtDurShort(st.age_s) : "missing",
-        fresh: !!(st.available && st.age_s != null && st.age_s < 180)
+        ageLabel: Number.isFinite(st.age_s) ? fmtDurShort(st.age_s) : "unknown"
       })),
       schedules: state.schedules,
       plugins: state.plugins,
@@ -59,7 +95,7 @@
           '<div class="list-row fw-section-head">' +
             '<div class="list-row-main">' +
               '<div class="list-row-title"><span>Local Telemetry Stores (Read-Only)</span></div>' +
-              '<div class="list-row-sub">' + stores.filter((s) => s.available).length + ' / ' + stores.length + ' local files live on this host</div>' +
+              '<div class="list-row-sub">' + stores.filter((s) => storeStatus(s).text === "LIVE").length + ' / ' + stores.length + ' local files live on this host</div>' +
             '</div>' +
             '<button class="mini-btn is-accent" type="button" id="fleetReindexBtn">Refresh</button>' +
           '</div>' +
@@ -67,9 +103,11 @@
             '<div class="list-row">' +
               '<div class="list-row-main">' +
                 '<div class="list-row-title"><span class="mono">' + escapeHtml(st.name) + '</span></div>' +
-                '<div class="list-row-sub">' + escapeHtml(st.desc) + (st.available ? (' · ' + fmtBytes(st.bytes) + ' · age ' + fmtDurShort(st.age_s)) : ' · missing') + '</div>' +
+                '<div class="list-row-sub">' + escapeHtml(st.desc) +
+                  (storeStatus(st).text === "UNKNOWN" ? " · unknown" :
+                    st.available ? (' · ' + fmtBytes(st.bytes) + ' · age ' + fmtDurShort(st.age_s)) : ' · missing') + '</div>' +
               '</div>' +
-              '<span class="tag ' + (st.available ? (st.age_s != null && st.age_s < 180 ? "ok" : "accent") : "danger") + '">' + (st.available ? "LIVE" : "MISSING") + '</span>' +
+              '<span class="tag ' + storeStatus(st).tone + '">' + storeStatus(st).text + '</span>' +
             '</div>'
           ).join("");
         if ($("fleetReindexBtn")) {
@@ -128,7 +166,7 @@
             '<div class="list-row-title"><span>' + escapeHtml(sc.name) + '</span></div>' +
             '<div class="list-row-sub mono">' + escapeHtml(sc.cron) + ' · ' + escapeHtml(sc.next) + '</div>' +
           '</div>' +
-          '<span class="tag ' + (sc.active ? "ok" : "") + ' mono">' + (sc.active ? "ACTIVE" : "IDLE") + '</span>';
+          '<span class="tag ' + (sc.active === true ? "ok" : "") + ' mono">' + (sc.active === true ? "ACTIVE" : sc.active === false ? "IDLE" : "UNKNOWN") + '</span>';
         pEl.appendChild(row);
       });
       state.plugins.forEach((pl) => {
@@ -332,8 +370,7 @@
     }
     if (low.includes("maximize usage")) {
       const next = low.includes("off") || low.includes("disable") ? false : true;
-      setMaxUsageEnabled(next, true);
-      changes.push("Maximize Usage Mode -> " + (next ? "ON" : "OFF"));
+      if (setMaxUsageEnabled(next, true)) changes.push("Maximize Usage Mode · " + maxUsageScope());
     }
 
     if (changes.length > 0) {
@@ -452,4 +489,3 @@
     const pill = row.querySelector(".fw-infra-off-pill");
     if (pill) pill.hidden = on;
   }
-

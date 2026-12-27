@@ -40,6 +40,19 @@ fn sparse_toggle_patch_does_not_overwrite_other_settings() {
 }
 
 #[test]
+fn maximize_usage_preserves_absent_null_and_observed_preconditions() {
+    let current = json!({"enabled":true,"modules":{},"cache_quote":{"model":"tiny"}});
+    for expected in [None, Some(Value::Null), Some(current.clone())] {
+        let mut body = json!({"maximize_usage": current});
+        if let Some(value) = expected {
+            body["expected_maximize_usage"] = value;
+        }
+        let patch: TogglePatch = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(patch).unwrap(), body);
+    }
+}
+
+#[test]
 fn backlog_accepts_creation_aliases_and_disjoint_transitions() {
     let create = json!({"project_id": "org/project", "prompt": "title"});
     let request: BacklogRequest = serde_json::from_value(create).unwrap();

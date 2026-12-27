@@ -136,6 +136,9 @@ where
 impl TogglePatch {
     /// Validate partial settings before applying them to the store.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if self.expected_maximize_usage.is_some() && self.maximize_usage.is_none() {
+            return Err(ToggleError::InvalidInput("missing_maximize_usage"));
+        }
         if let Some(ids) = &self.oss_reuse_licenses {
             crate::oss_reuse::validate(ids)?;
         }

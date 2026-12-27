@@ -66,6 +66,7 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     for (path, fields) in [
         ("/engine_settings/slot_refill", refill.as_slice()),
         ("/maximize_usage/cache_quote", quote.as_slice()),
+        ("/expected_maximize_usage/cache_quote", quote.as_slice()),
     ] {
         if let Some(serde_json::Value::Object(obj)) = value.pointer(path)
             && obj.keys().any(|key| !fields.contains(&key.as_str()))
@@ -102,6 +103,7 @@ pub(crate) fn map_toggle_error(err: ToggleError) -> Response {
     match err {
         ToggleError::ManagedSettingLocked => error(403, "managed_setting_locked"),
         ToggleError::StoreUnavailable => error(503, "store_unavailable"),
+        ToggleError::InvalidInput("maximize_usage_changed") => error(409, "maximize_usage_changed"),
         ToggleError::InvalidInput(code) => error(400, code),
         ToggleError::TooManyProviders => error(400, "too_many_providers"),
     }

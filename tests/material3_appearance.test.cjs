@@ -13,7 +13,7 @@ const desktopCss = read("desktop/src/components/glass-theme/materialTokens.css")
 const html = read("web/index.html");
 const picker = read("web/assets/bundles/dashboard/46-target-btn.js");
 
-const ROOT = ':root[data-interface-style="material"]';
+const ROOT = ':root[data-design-theme="material"]';
 
 /** Color roles declared by the block whose first selector is `selector`. */
 function roles(css, selector) {
@@ -85,6 +85,16 @@ describe("Material 3 shape, type, motion and blur", () => {
       assert.doesNotMatch(css, /backdrop-filter:\s*blur/);
       assert.equal(css.split("{").length, css.split("}").length, "balanced braces");
     });
+  }
+});
+
+it("keeps neutral Map controls and pending states legible in light and dark themes", () => {
+  const css = read("web/assets/styles/settings-overhaul.css");
+  const pairs = [...css.matchAll(/--fw-neutral-bg: (#[a-f0-9]+);\s*--fw-neutral-text: (#[a-f0-9]+);\s*--fw-neutral-edge: (#[a-f0-9]+);/g)];
+  assert.equal(pairs.length, 2);
+  for (const [, surface, text, edge] of pairs) {
+    assert.ok(contrast(surface, text) >= 4.5);
+    assert.ok(contrast(surface, edge) >= 3);
   }
 });
 

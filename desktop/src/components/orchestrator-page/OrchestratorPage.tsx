@@ -1,3 +1,4 @@
+import { ChatTarget } from "../live-chat/ChatTarget";
 import { PromptInput, attachmentEvents } from "./PromptInput";
 import { usePromptQueue } from "./usePromptQueue";
 import { ThreadRouteFields, type RouteChoice } from "./ThreadRouteFields";
@@ -50,6 +51,7 @@ import {
 
 export interface OrchestratorPageViewProps {
   route?: RouteChoice;
+  target?: OrchestratorPageProps["routeThread"];
   changeRoute?: (patch: RouteChoice) => void;
   modelPinned?: boolean;
   effortLevels?: readonly string[];
@@ -101,7 +103,7 @@ export interface OrchestratorPageViewProps {
 
 export interface OrchestratorPageProps {
   syncDelegation?: boolean;
-  routeThread?: { id: string; model: string; provider: string; host_name?: string; effort?: string };
+  routeThread?: { id: string; title?: string; model: string; provider: string; host_name?: string; effort?: string };
   /** Saves a thread's reasoning level. Null restores the default. Absent => the choice stays in this window. */
   onSaveEffort?: (id: string, effort: string | null) => Promise<void>;
   state: OrchestratorState;
@@ -145,7 +147,9 @@ const StreamRow = memo(function StreamRow({ entry: e, density, ...disclosure }: 
 
 export function OrchestratorPageView(p: OrchestratorPageViewProps) {
   const entries = capStream(p.entries);
-  const thread = p.threadPills?.find(pill => pill.active)?.id ?? "";
+  const pill = p.threadPills?.find(item => item.active);
+  const thread = p.activeSideChatId ?? p.target?.id ?? pill?.id ?? "";
+  const side = p.sideChats?.find(item => item.id === thread);
   const replyKey = (entry: StreamEntry) => entry.replyId ?? JSON.stringify([thread, entry.seq]);
   const output = useReplyDisclosure(
     "",
@@ -265,6 +269,9 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
         />
       )}
       <footer className="orch-composer" {...attachmentEvents(p)}>
+        <ChatTarget id={thread} host={p.hostName} title={p.target?.title || side?.title || (pill?.id === thread ? pill.title : null)}
+          route={lockedAuto ? AUTOMATIC_ORCHESTRATOR_LABEL : [p.target?.provider,
+            p.route?.model?.trim() || p.target?.model || side?.model || p.state.model, p.route?.effort ?? p.target?.effort].filter(Boolean).join(" · ")} />
         <div className="orch-pills" style={{ display: "flex", flexWrap: "nowrap", overflowX: "auto" }}>
           <button type="button" className="orch-pill-btn" aria-pressed={p.clarify} onClick={p.onToggleClarify} disabled={p.readOnly}>
             {formatClarifyLabel(p.clarify)}
@@ -335,7 +342,8 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
 export function OrchestratorPage(props: OrchestratorPageProps) {
   const readOnly = isReadOnly(props.onSendPrompt);
   const [choices, setChoices] = useState<Record<string, RouteChoice>>({});
-  const thread = props.routeThread;
+  const thread = !props.activeSideChatId || props.activeSideChatId === props.routeThread?.id
+    ? props.routeThread : undefined;
   const id = thread && ["auto", "codex", "claude", "agy", "gemini"].includes(thread.provider) ? thread.id : undefined;
   const typed = id ? choices[id] : undefined;
   const effort = useThreadEffort(id ? thread : undefined, typed?.model, props.onSaveEffort);
@@ -443,7 +451,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     <OrchestratorPageView
       layout={pageLayout(props.viewportWidthPx ?? width)}
       state={props.state}
-      route={route}
+      route={route} target={thread}
       modelPinned={thread?.model !== "auto"}
       effortLevels={effort.levels}
       changeRoute={id ? patch => effort.saves && patch.effort !== undefined ? effort.pick(patch.effort)

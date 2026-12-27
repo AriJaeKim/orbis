@@ -239,7 +239,8 @@ def _fold_has_label(lines, start):
 def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
-    scripts, settings, tabs = [], {}, {}
+    scripts, settings = [], {}
+    tabs = atlas_inventory.primary_tabs(lines)
     current = None
     pending_fold = False
     pending_companion = False
@@ -255,8 +256,6 @@ def web_inventory():
             exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
             scripts.append([name, codes(exports) or "—"])
             current = None
-        for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
-            tabs.setdefault(tab, number)
         if 'class="setting-group is-fold-card"' in line:
             pending_fold = True
         elif 'id="settingsCompanionGroup"' in line:
@@ -291,7 +290,7 @@ def web():
     if dyn := dynamic_assets(page):
         on_demand += "\n\nDynamic ES module imports: " + codes(dyn) + "."
     return "\n\n".join([
-        "Tab IDs (Orbis uses the constellation ID) · " + codes(tabs),
+        "Tab IDs (Settings opens from the header, Orbit from Fleet) · " + codes(tabs),
         "### Dashboard assets in document order",
         codes(web_assets(page)),
         "### Named scripts",

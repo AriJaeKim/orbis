@@ -378,6 +378,9 @@ impl Default for ToggleState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TogglePatch {
+    /// Missing means legacy update. Explicit null requires an absent record.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_maximize_usage: Option<Option<MaximizeUsageSettings>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_tls: Option<crate::tls::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -484,6 +487,21 @@ pub struct TogglePatch {
     /// Pool IDs whose `refill_mode` was omitted by an older client; existing saved modes stay.
     #[serde(skip)]
     pub preserve_pool_refill_modes: std::collections::BTreeSet<String>,
+}
+
+impl ToggleState {
+    /// Called against the latest stored state while the store holds its write guard.
+    pub(super) fn apply_maximize_usage(&mut self, patch: &TogglePatch) -> Result<(), ToggleError> {
+        if let Some(expected) = &patch.expected_maximize_usage
+            && expected != &self.maximize_usage
+        {
+            return Err(ToggleError::InvalidInput("maximize_usage_changed"));
+        }
+        if let Some(settings) = &patch.maximize_usage {
+            self.maximize_usage = Some(settings.clone());
+        }
+        Ok(())
+    }
 }
 
 include!("state/validation.rs");

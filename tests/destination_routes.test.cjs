@@ -1,0 +1,103 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { JSDOM } = require("../desktop/node_modules/jsdom");
+const read = name => readFileSync(join(__dirname, "../web", name), "utf8");
+const html = read("index.html");
+const dashboard = name => read("assets/bundles/dashboard/" + name + ".js");
+const navigation = dashboard("16-render-companion-widget");
+const buttons = dashboard("47-handle-overview-block-toggle-click");
+function shell(saved) {
+  const dom = new JSDOM(html, { runScripts: "outside-only", url: "https://orbis.test" });
+  const w = dom.window;
+  const $ = id => w.document.getElementById(id);
+  Object.assign(w, {
+    $, state: {}, liveData: null, orbitEngine: null, prefsHydrating: true,
+    readLivePrefs: () => saved, saveLivePrefs() {}, liveFetchErr: null, liveUsingCachedSnapshot: false,
+    fwDemoActive: () => false, fwAfterPaint: fn => fn(), requestAnimationFrame: fn => fn(),
+    closeSettings: () => $("settingsBackdrop").classList.remove("is-open"),
+    FW_PROJECTS_API: { list: () => [{ id: "one", name: "<One>", pinnedOverview: true },
+      { id: "two", name: "Two" }], open: id => { w.selected = id; } },
+  });
+  w.eval(navigation.slice(navigation.indexOf("window.switchTab =")));
+  w.eval(buttons.slice(buttons.indexOf("    wireDestinations();"), buttons.indexOf('    $("maxuMasterToggle")')));
+  w.switchTab("overview");
+  w.prefsHydrating = false;
+  return { w, $, dom };
+}
+test("both navigation bars start on Home, with Settings available from the header", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  for (const bar of [".desktop-nav", ".bottom-nav"]) {
+    assert.deepEqual([...w.document.querySelectorAll(bar + " [data-tab]")].map(b => b.textContent.trim()),
+      ["Home", "Chats", "Work", "Fleet", "Usage"]);
+  }
+  assert.equal(w.state.tab, "home");
+  assert.ok($("openSettingsBtn"));
+  assert.equal($("homeJobs").textContent, "Prompts Unknown · Gates Unknown");
+  w.dispatchEvent(new w.CustomEvent("fw:live-connected", { detail: {
+    gate_queue: { running: [{}] }, active_prompts: [], providers: { codex: { ok: true, weekly_pct: 0 } },
+  }}));
+  assert.equal($("homeJobs").textContent, "Prompts 0 · Gates 1");
+  assert.equal($("homeUsage").textContent, "codex 0% weekly");
+  assert.equal($("homeProjects").textContent, "<One>");
+  assert.ok(!$("homeProjects").querySelector("one"));
+});
+test("restore uses the original Web keys, including overview, quotas and timeline", t => {
+  const saved = { tab: "overview" };
+  const { w, dom } = shell(saved);
+  t.after(() => dom.window.close());
+  assert.equal(w.state.tab, "overview");
+  w.prefsHydrating = true;
+  for (const [key, tab, active] of [
+    ["overview", "overview", "chats"], ["quotas", "quotas", "work"], ["timeline", "quotas", "work"],
+    ["constellation", "constellation", "fleet"], ["monitor", "monitor", "usage"], ["fleet", "fleet", "fleet"],
+    ["__proto__", "home", "home"],
+  ]) {
+    saved.tab = key;
+    w.switchTab("overview");
+    assert.equal(w.document.querySelector(".tab-panel.is-active").id, "tab-" + tab);
+    assert.equal(w.document.querySelector(".desktop-nav .is-active").dataset.tab, active);
+  }
+});
+test("both quota shortcuts leave Project or pipeline and reveal Usage limits in every mode", t => {
+  const { w, $, dom } = shell({ tab: "timeline" });
+  t.after(() => dom.window.close());
+  for (const id of ["ovMaxTokenOpenTimelineBtn", "settingsOpenQuotasBtn"]) {
+    w.switchMonitorSub("pipeline");
+    $("timelineQuotaDetails").open = false;
+    $("settingsBackdrop").classList.add("is-open");
+    $(id).click();
+    assert.equal(w.state.tab, "monitor");
+    assert.equal(w.state.monitorSub, "compute");
+    assert.ok($("timelineQuotaDetails").open);
+    assert.ok(!$("timelineQuotaDetails").closest(".pro-only"));
+    assert.ok(!$("settingsBackdrop").classList.contains("is-open"));
+  }
+  assert.doesNotMatch(html, /~40%|~96%|maxu-mod-gain|Preview Selector|class="tag ok mono"[^>]*>Loading/);
+});
+test("Work uses the existing project detail editor and all-projects action", t => {
+  const { w, $, dom } = shell({ tab: "quotas" });
+  t.after(() => dom.window.close());
+  for (const section of ["schedules", "loops", "pipeline"]) {
+    w.document.querySelector('[data-work-section="' + section + '"]').click();
+    const panel = $("fleet-" + section);
+    assert.ok(panel.closest(".tab-panel.is-active"));
+    assert.ok(panel.classList.contains("is-active"));
+    assert.ok(panel.closest(".work-expanded"));
+    w.switchTab("work");
+    assert.ok(!panel.closest(".work-expanded"));
+  }
+  const picker = $("workProjectScope");
+  assert.equal(picker.options.length, 3);
+  picker.value = "two";
+  picker.dispatchEvent(new w.Event("change"));
+  assert.equal(w.selected, "two");
+  $("fwProjBackBtn").onclick = () => { w.selected = null; };
+  picker.value = "";
+  picker.dispatchEvent(new w.Event("change"));
+  assert.equal(w.selected, null);
+  for (const id of ["fwProjDetGoalInput", "fwProjectMemory", "fwProjDetailSectionPills", "fwProjPrompterTarget",
+    "parallelLanesList", "fwApprovalInbox"]) assert.ok($(id).closest("#tab-quotas"), id);
+});

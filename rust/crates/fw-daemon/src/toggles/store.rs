@@ -153,9 +153,7 @@ impl ToggleStore {
         let guard = self.write_guard()?;
         let policy = self.policy()?;
         let mut next = self.load_with_policy(policy.as_ref())?;
-        if let Some(settings) = &patch.maximize_usage {
-            next.maximize_usage = Some(settings.clone());
-        }
+        next.apply_maximize_usage(patch)?;
         if let Some(v) = patch.auto_clear {
             next.auto_clear = v;
         }

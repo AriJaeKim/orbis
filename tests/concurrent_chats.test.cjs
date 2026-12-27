@@ -158,6 +158,25 @@ test("switching A, B and idle C keeps each live bubble and its own timer", async
   assert.equal(turns.get("b").startedAt, START_MS + TICK_MS);
 });
 
+test("Open in Full Chat selects the inspector target and preserves the previous active turn", async () => {
+  const { ctx, window, turns, start } = harness();
+  start("a", "pa");
+  start("b", "pb");
+  ctx.dlg = { open: true, close() { this.open = false; } };
+  window.__fwLoadChatThread = ctx.loadThread;
+  vm.runInContext(section("async function openThreadInFullChat(th)", "async function loadDetail("), ctx);
+  await ctx.openThreadInFullChat({ thread_id: "a", title: "Thread A" });
+  assert.equal(ctx.dlg.open, false);
+  assert.equal(window.__fwActiveChatThreadId, "a");
+  assert.equal(window.__fwWorkingTurn, turns.get("a"));
+  assert.equal(turns.get("b").abortController.signal.aborted, false);
+  const selected = [];
+  window.__fwLoadChatThread = id => selected.push(id);
+  ctx.openThreadInFullChat({ thread_id: "worker", delegate_id: "worker" });
+  ctx.openThreadInFullChat({ thread_id: "t3:abc" });
+  assert.deepEqual(selected, ["delegate:worker", "t3:abc"]);
+});
+
 test("the trace store follows the thread on screen and replays what it missed", async () => {
   const { ctx, store, start, emit } = harness();
   start("a", "pa");

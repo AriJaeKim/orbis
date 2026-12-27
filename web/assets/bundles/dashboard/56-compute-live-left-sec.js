@@ -157,6 +157,12 @@
       if (badge && badge.textContent !== "DEMO MODE") badge.textContent = "DEMO MODE";
       return;
     }
+    const stale = !liveLastOkMs || Date.now() - liveLastOkMs > LIVE_STALE_MS;
+    const hold = Boolean(stale || liveUsingCachedSnapshot || liveFetchErr || !liveData);
+    if (quotaOnHold !== hold) {
+      quotaOnHold = hold;
+      renderMaximizeUsage();
+    }
     window.__fwRefreshOrchPipeline?.();
     updateProGuideCountdown();
     updateTailscaleReconnectPill();
@@ -175,7 +181,6 @@
     if (badge) {
       const cached = liveUsingCachedSnapshot || (liveFetchErr && liveData);
       const stopped = !cached && liveData && String(liveData.providers?.level || "").toUpperCase() === "STOP";
-      const stale = liveLastOkMs && Date.now() - liveLastOkMs > 20000;
       const label = cached ? "CACHED" : !liveData ? (liveFetchErr ? "RECONNECTING" : "CONNECTING")
         : stopped ? "LIVE · STOP" : stale ? "LIVE · STALE" : "LIVE";
       if (badge.textContent !== label) badge.textContent = label;

@@ -52,8 +52,6 @@ export {
   MaximizeUsageControl,
   MaximizeUsageControlView,
   MAX_USAGE_STORAGE_KEY,
-  MAX_USAGE_BASELINE_PCT,
-  MAX_USAGE_MAX_PCT,
   MAX_USAGE_LEVERS,
   createDefaultMaximizeUsageState,
   loadMaximizeUsageState,

@@ -1,8 +1,47 @@
 /* Settings overhaul: section headers, subtitles, spacing and the Login & Remote Access card.
    Pairs with assets/settings_sections.js (collapse) and assets/remote_access_status.js.
    Collapse mechanics (.fw-sg-*) stay in polish-batch-8items.css; this file only sets
-   hierarchy, spacing and readability. Colors come from theme variables, so all three
-   interface styles (gallery, instrument, glass) and light/dark inherit them. */
+   hierarchy, spacing and readability. */
+
+/* Match desktop antiSlopTokens. Neutral status pairs stay opaque over glass. */
+:root {
+  --fw-space-1: 4px;
+  --fw-space-2: 8px;
+  --fw-space-3: 12px;
+  --fw-space-4: 16px;
+  --fw-space-6: 24px;
+  --fw-row-pad-y: var(--fw-space-2);
+  --fw-row-pad-x: var(--fw-space-3);
+  --fw-neutral-bg: #181b21;
+  --fw-neutral-text: #c9d0d9;
+  --fw-neutral-edge: #96a1b2;
+}
+:root[data-theme="light"] {
+  --fw-neutral-bg: #f5f6fa;
+  --fw-neutral-text: #303845;
+  --fw-neutral-edge: #606b7b;
+}
+:root[data-design-theme="glass"] { --fw-control-radius: var(--fw-space-3); }
+:root[data-design-theme="gallery"] { --fw-control-radius: var(--fw-space-2); }
+:root[data-design-theme="instrument"] { --fw-control-radius: var(--fw-space-1); }
+:root[data-design-theme="material"] { --fw-control-radius: 999px; }
+
+#orbStageShell:not(:has(#fw5VizModeSelect)) #fwxVizModes { display: flex !important; }
+#orb-title-bar .fw5-viz-head { gap: var(--fw-space-2); }
+#fw5VizModeSelect, #fwxVizModes .fwx-viz-btn, #settingsSheetBody [data-design-theme-pick] {
+  border-radius: var(--fw-control-radius);
+  padding: var(--fw-row-pad-y) var(--fw-row-pad-x);
+}
+#fw5VizModeSelect, #fwxVizModes .fwx-viz-btn,
+:is(#simpleFleetQueueTag, #timelineQuotaSummaryPill, #pipelineGateTag).ok:not([data-fw-measured]),
+:is(.tag, .badge, .chip):is(.loading, .unknown, [data-status="unknown"], [data-status="loading"]) {
+  color: var(--fw-neutral-text) !important;
+  background: var(--fw-neutral-bg) !important;
+  border-color: var(--fw-neutral-edge) !important;
+}
+#fwxVizModes .fwx-viz-btn[aria-selected="true"] {
+  box-shadow: inset 0 0 0 2px currentColor;
+}
 
 /* ── 1. Section header: title + 1-line subtitle ───────────────────────── */
 #settingsSheetBody .fw-sg-head {
@@ -52,8 +91,8 @@
 
 /* Expanded body: one gap above the first row, consistent row rhythm. */
 #settingsSheetBody .setting-group:not(.is-collapsed) > .fw-sg-body > .fw-sg-body-inner {
-  padding-top: 10px;
-  gap: 12px;
+  padding-top: var(--fw-space-3);
+  gap: var(--fw-space-3);
 }
 
 /* ── 2. Fold cards: subtitle under the summary title, chevron stays on line 1 ── */
@@ -77,9 +116,8 @@
 
 /* ── 3. Readable rows inside cards ────────────────────────────────────── */
 #settingsSheetBody .setting-row {
-  gap: 10px;
+  gap: var(--fw-space-2) var(--fw-space-3);
   flex-wrap: wrap;
-  row-gap: 6px;
 }
 #settingsSheetBody .setting-row > .setting-name,
 #settingsSheetBody .setting-row > div > .setting-name {

@@ -98,7 +98,7 @@ describe("TimelinePanel composition", () => {
     expect(html).toContain("Prioritization &amp; MVP Timeline");
     expect(html).toContain("Agent-First Work Swimlanes");
     expect(html).toContain("Quota &amp; Maximize Usage Details");
-    expect(html).toContain("Maximize Usage: ON");
+    expect(html).toContain("Reading local daemon");
   });
 
   it("renders remaining, overdue, queued, and unknown demo ETAs from the snapshot clock", () => {
@@ -167,7 +167,7 @@ describe("TimelinePanel composition", () => {
     const html = renderToStaticMarkup(
       <TimelinePanel maximizeUsage={{ providers: [{ id: "claude", name: "Claude", usedPct: 0, live: true }] }} />,
     );
-    expect(html).toContain("Maximize Usage: ON");
+    expect(html).toContain("Reading local daemon");
     expect(html).toContain("Claude 0%");
   });
 });

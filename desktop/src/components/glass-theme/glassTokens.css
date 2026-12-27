@@ -6,8 +6,8 @@
  */
 
 :root,
-[data-interface-style="glass"],
-[data-interface-style="glass"][data-theme-mode="dark"],
+[data-design-theme="glass"],
+[data-design-theme="glass"][data-theme-mode="dark"],
 [data-theme-mode="dark"] {
   color-scheme: dark;
   --surface: #0b0f17;
@@ -28,7 +28,7 @@
 }
 
 [data-theme-mode="light"],
-[data-interface-style="glass"][data-theme-mode="light"] {
+[data-design-theme="glass"][data-theme-mode="light"] {
   color-scheme: light;
   --surface: #edf2f9;
   --glass-bg: rgba(255, 255, 255, 0.78);
@@ -48,7 +48,7 @@
 }
 
 [data-theme-mode="high-contrast"],
-[data-interface-style="glass"][data-theme-mode="high-contrast"] {
+[data-design-theme="glass"][data-theme-mode="high-contrast"] {
   color-scheme: dark;
   --surface: #000000;
   --glass-bg: rgba(10, 14, 22, 0.94);
@@ -110,13 +110,13 @@
 /* Reduced transparency fallback: solid opaque surfaces and zero backdrop blur */
 @media (prefers-reduced-transparency: reduce) {
   :root,
-  [data-interface-style="glass"],
+  [data-design-theme="glass"],
   [data-theme-mode="dark"],
   [data-theme-mode="light"],
   [data-theme-mode="high-contrast"],
-  [data-interface-style="glass"][data-theme-mode="dark"],
-  [data-interface-style="glass"][data-theme-mode="light"],
-  [data-interface-style="glass"][data-theme-mode="high-contrast"] {
+  [data-design-theme="glass"][data-theme-mode="dark"],
+  [data-design-theme="glass"][data-theme-mode="light"],
+  [data-design-theme="glass"][data-theme-mode="high-contrast"] {
     --glass-bg: var(--glass-bg-opaque);
     --glass-border: var(--glass-border-opaque);
     --glass-blur: 0px;
@@ -134,13 +134,13 @@
 /* Reduced motion fallback: zero transition durations and disabled animations */
 @media (prefers-reduced-motion: reduce) {
   :root,
-  [data-interface-style="glass"],
+  [data-design-theme="glass"],
   [data-theme-mode="dark"],
   [data-theme-mode="light"],
   [data-theme-mode="high-contrast"],
-  [data-interface-style="glass"][data-theme-mode="dark"],
-  [data-interface-style="glass"][data-theme-mode="light"],
-  [data-interface-style="glass"][data-theme-mode="high-contrast"] {
+  [data-design-theme="glass"][data-theme-mode="dark"],
+  [data-design-theme="glass"][data-theme-mode="light"],
+  [data-design-theme="glass"][data-theme-mode="high-contrast"] {
     --glass-transition-fast: 0ms;
     --glass-transition-base: 0ms;
   }

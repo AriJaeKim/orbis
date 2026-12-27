@@ -316,6 +316,7 @@
 
     function updateMotionUi() {
       const paused = isAnimationPaused();
+      dom.btnPause.disabled = oState.reducedMotion;
       dom.btnPause.setAttribute("aria-pressed", paused ? "true" : "false");
       dom.ledMotion.classList.toggle("is-paused", paused);
 

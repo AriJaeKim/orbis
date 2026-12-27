@@ -122,6 +122,7 @@ impl SidebarRowPatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiThemePatch {
+    pub expected_revision: Option<u64>,
     pub reset: Option<bool>,
     pub theme_preset: Option<String>,
     pub interface_style: Option<String>,
@@ -143,6 +144,7 @@ impl UiThemePatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiThemeError {
     Invalid(&'static str),
+    Conflict,
     TooLarge,
     Corrupt,
     Busy,
@@ -153,6 +155,7 @@ impl UiThemeError {
     pub fn response(self) -> Response {
         match self {
             Self::Invalid(code) => error(400, code),
+            Self::Conflict => error(409, "theme_changed"),
             Self::TooLarge => error(413, "payload_too_large"),
             Self::Corrupt => error(500, "ui_theme_store_corrupt"),
             Self::Busy => error(503, "ui_theme_store_busy"),
@@ -282,6 +285,9 @@ impl UiThemeStore {
             .map_err(|_| UiThemeError::Busy)?;
 
         let current = self.load()?;
+        if patch.expected_revision.is_some_and(|revision| revision != current.revision) {
+            return Err(UiThemeError::Conflict);
+        }
         let mut next = if patch.reset == Some(true) {
             UiThemeState {
                 revision: current.revision,

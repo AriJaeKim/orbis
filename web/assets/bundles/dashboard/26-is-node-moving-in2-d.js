@@ -62,6 +62,7 @@
           flowSvg += '<polygon points="4.2,0 -2.6,-2.5 -1.1,0 -2.6,2.5" fill="' + pktCss +
             '" fill-opacity="0.72" transform="translate(' + mxRev.toFixed(1) + ',' + myRev.toFixed(1) + ') rotate(' + (ang + 180).toFixed(1) + ')"/>';
 
+          if (oState.reducedMotion) continue;
           // Bidirectional luminous comet particles (outbound source->target + inbound return)
           const pathD = "M " + x1 + " " + y1 + " L " + x2 + " " + y2;
           const pathRev = "M " + x2 + " " + y2 + " L " + x1 + " " + y1;
@@ -191,7 +192,7 @@
         const y = yn.toFixed(1);
         const mutedOff = isNodeMutedOffline(n, rd);
         const col = hexToCss(mutedOff ? p.edgeOff : (p[rd.colorKey] || p.info));
-        const pulseSvg = (moving && !mutedOff)
+        const pulseSvg = (moving && !mutedOff && !oState.reducedMotion)
           ? '<circle cx="' + x + '" cy="' + y + '" r="' + (r + 4.5).toFixed(1) + '" fill="none" stroke="' + col + '" stroke-width="1.4" stroke-opacity="0.72">' +
             '<animate attributeName="r" values="' + (r + 2).toFixed(1) + ';' + (r + 8).toFixed(1) + '" dur="2.1s" repeatCount="indefinite"/>' +
             '<animate attributeName="stroke-opacity" values="0.75;0.05" dur="2.1s" repeatCount="indefinite"/>' +
@@ -338,12 +339,12 @@
       camera.position.set(initCam.pos[0], initCam.pos[1], initCam.pos[2]);
 
       controls = new OrbitControls(camera, dom.canvas);
-      controls.enableDamping = true;
+      controls.enableDamping = !oState.reducedMotion;
       controls.dampingFactor = 0.065;
       controls.enablePan = true;
       controls.minDistance = 8.5;
       controls.maxDistance = 54;
-      controls.autoRotate = oState.autoOrbit;
+      controls.autoRotate = oState.autoOrbit && !oState.reducedMotion;
       controls.autoRotateSpeed = 0.52;
       controls.target.set(0, 0, 0);
       controls.touches = {
@@ -361,7 +362,7 @@
         dom.canvas.classList.remove("is-dragging");
       });
       controls.addEventListener("change", () => {
-        if (oState.isActive && isAnimationPaused()) {
+        if (oState.isActive && isAnimationPaused() && !updatingControls) {
           renderWebGLFrame(0);
         }
       });

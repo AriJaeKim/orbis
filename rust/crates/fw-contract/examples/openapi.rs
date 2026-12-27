@@ -494,8 +494,13 @@ fn main() {
         }
         let removes_note = route.method == "DELETE" && route.path == schedule_state::NOTEPAD;
         let removes_traces = route.method == "DELETE" && route.path == "/v1/traces";
-        if route.method == "GET" || removes_note || removes_traces {
+        let resumes = route.method == "DELETE" && route.path == "/v1/estop";
+        if resumes {
+            operation.insert("description", "Supply activated_at and activated_by together, in that order, to resume only the confirmed stop. A changed record returns 409.".into());
+        }
+        if route.method == "GET" || removes_note || removes_traces || resumes {
             let query: &[(&str, &str)] = match route.path {
+                "/v1/estop" if resumes => &[("activated_at", "string"), ("activated_by", "string")],
                 schedule_state::NOTEPAD if removes_note => &[("key", "string"), ("all", "boolean")],
                 EVENT_STREAM => &[("since", "string")],
                 "/v1/analytics/digest/weekly" => &[("end_day", "integer")],

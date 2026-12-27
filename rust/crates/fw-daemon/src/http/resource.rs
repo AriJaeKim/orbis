@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod estop_input;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Resource<'a> {
     Approvals,
@@ -409,18 +411,11 @@ impl Resource<'_> {
         if admission {
             return estop::active(dir).then(|| error(503, estop::BLOCKED));
         }
-        if head.query.is_some() {
-            return Some(error(400, "estop_query_not_allowed"));
-        }
-        let mutation = matches!(head.method, "POST" | "DELETE");
-        let reason = if head.method == "POST" && !head.body.is_empty() {
-            match serde_json::from_slice::<fw_contract::operations::EstopRequest>(head.body) {
-                Ok(input) => input.reason,
-                Err(_) => return Some(error(400, "invalid_estop_request")),
-            }
-        } else {
-            None
+        let estop_input::EstopInput { reason, expected } = match estop_input::parse(self, head) {
+            Ok(input) => input,
+            Err(response) => return Some(response),
         };
+        let mutation = matches!(head.method, "POST" | "DELETE");
         let result = if self == Self::PeerEstop {
             if head.method != "POST" { return Some(error(405, "method_not_allowed")); }
             let peer = match signer() {
@@ -428,6 +423,13 @@ impl Resource<'_> {
                 Err(response) => return Some(response),
             };
             estop::audit::engage_peer(dir, peer, reason, now)
+        } else if let Some((at, by)) = expected {
+            match estop::audit::clear_if_current(dir, &at, &by, now) {
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                    return Some(error(409, "estop_changed"));
+                }
+                result => result,
+            }
         } else if mutation {
             estop::audit::mutate(dir, head.method == "POST", reason, now)
         } else {

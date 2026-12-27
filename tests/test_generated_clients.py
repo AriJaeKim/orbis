@@ -251,6 +251,16 @@ class GeneratedClients(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual({verb for verb, route in routes if route == path}, methods)
 
+    def test_conditional_stop_identity_is_delete_only(self):
+        spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
+        routes = spec["paths"]["/v1/estop"]
+        self.assertEqual(routes["delete"]["parameters"], [
+            {"in": "query", "name": name, "required": False, "schema": {"type": "string"}}
+            for name in ("activated_at", "activated_by")
+        ])
+        for method in ("get", "post"):
+            self.assertFalse(routes[method].get("parameters"))
+
     def test_local_media_path_query(self):
         path = "/v1/media/local"
         self.assertEqual(expected_routes()["getMediaLocal"], ["GET", path])

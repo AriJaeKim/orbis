@@ -243,6 +243,7 @@ export type TogglePatch = {
   default_schedule_model?: string | null;
   default_schedule_provider?: string | null;
   engine_settings?: EngineSettings | null;
+  expected_maximize_usage?: unknown;
   experience_level?: ExperienceLevel;
   fleet_sharing?: unknown;
   gate_queue_enabled?: boolean | null;

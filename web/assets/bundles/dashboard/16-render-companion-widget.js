@@ -198,35 +198,44 @@
 
   window.switchTab = switchTab;
   function switchTab(tabName) {
-    let targetTab = tabName;
-    let jumpSafety = false;
-    if (targetTab === "chats" || targetTab === "overview") {
-      targetTab = "overview";
-    } else if (targetTab === "project" || targetTab === "timeline" || targetTab === "quotas") {
-      targetTab = "quotas";
-    } else if (targetTab === "orbit" || targetTab === "constellation") {
-      targetTab = "constellation";
-    } else if (targetTab === "monitor" || targetTab === "usage" || targetTab === "devices" || targetTab === "queues") {
-      targetTab = "monitor";
-      if (tabName === "devices") switchMonitorSub("machines");
-      else if (tabName === "queues") switchMonitorSub("pipeline");
-    } else if (targetTab === "safety") {
-      targetTab = "fleet";
-      jumpSafety = true;
-      switchFleetSub("safety");
-    } else if (targetTab === "pipeline") {
-      targetTab = "monitor";
-      switchMonitorSub("pipeline");
+    // The boot loader normalizes older preferences before calling us. Recover
+    // newer keys here, without interpreting an explicit "overview" as Home.
+    if (typeof prefsHydrating !== "undefined" && prefsHydrating) {
+      tabName = readLivePrefs()?.tab || "home";
     }
-    const navTabKey = targetTab === "overview" ? "chats" : (targetTab === "quotas" ? "project" : targetTab);
+    if (tabName === "settings" || tabName === "panels") {
+      window.fwOpenSettings?.();
+      return;
+    }
+    const routes = {
+      home: "home", overview: "overview", chats: "overview",
+      project: "quotas", timeline: "quotas", quotas: "quotas", work: "quotas",
+      orbit: "constellation", constellation: "constellation",
+      fleet: "fleet", safety: "fleet",
+      monitor: "monitor", usage: "monitor", limits: "monitor",
+      devices: "monitor", queues: "monitor", pipeline: "monitor"
+    };
+    const targetTab = Object.hasOwn(routes, tabName) ? routes[tabName] : "home";
+    const navTabKey = { overview: "chats", quotas: "work", constellation: "fleet", monitor: "usage" }[targetTab] || targetTab;
+    const jumpSafety = tabName === "safety";
+    if (jumpSafety) switchFleetSub("safety");
+    if (targetTab === "monitor") {
+      switchMonitorSub(tabName === "devices" ? "machines" :
+        tabName === "queues" || tabName === "pipeline" ? "pipeline" : "compute");
+    }
+    document.querySelectorAll(".work-expanded").forEach(el => el.classList.remove?.("work-expanded"));
+    if (tabName === "pipeline" || tabName === "queues" || tabName === "devices") {
+      $("fleet-" + state.monitorSub)?.closest(".pro-only")?.classList.add("work-expanded");
+    }
     state.tab = targetTab;
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("is-active", p.id === "tab-" + targetTab);
     });
     document.querySelectorAll("[data-tab]").forEach((btn) => {
       const bt = btn.getAttribute("data-tab");
-      btn.classList.toggle("is-active", bt === navTabKey || bt === targetTab);
+      btn.classList.toggle("is-active", bt === navTabKey);
     });
+    if (targetTab === "home") renderHome(liveData);
     if (jumpSafety) {
       window.requestAnimationFrame(() => {
         const el = [$("fleetSafetySimpleSection"), $("fleetSafetyProSection")].find((n) => n && n.offsetParent !== null);
@@ -250,6 +259,79 @@
       window.dispatchEvent(new CustomEvent("fw-tab-change", { detail: { tab: targetTab } }));
     } catch (_) {}
     saveLivePrefs();
+  }
+
+  function renderHome(data) {
+    if (state.tab !== "home" || !$("homeHealth")) return;
+    const connected = data && !liveFetchErr && !liveUsingCachedSnapshot && !fwDemoActive();
+    $("homeHealth").textContent = fwDemoActive() ? "Demo" : liveFetchErr ? "Disconnected" :
+      connected ? "Daemon connected" : "Unknown";
+    const active = connected && data.active_prompts;
+    const gates = connected && data.gate_queue?.running;
+    const count = rows => Array.isArray(rows) ? rows.length : "Unknown";
+    $("homeJobs").textContent = "Prompts " + count(active) + " · Gates " + count(gates);
+    const meters = Object.entries(connected && data.providers || {}).flatMap(([name, row]) => {
+      if (!row?.ok) return [];
+      const weekly = Number.isFinite(row.weekly_pct);
+      const value = weekly ? row.weekly_pct : row.session_pct;
+      return Number.isFinite(value) ? [name + " " + value + (weekly ? "% weekly" : "% session")] : [];
+    });
+    $("homeUsage").textContent = meters.join(" · ") || "Unknown";
+    $("homeDecisions").textContent = connected && $("fwApprovalCount")?.textContent.trim() || "Unknown";
+  }
+
+  function syncWorkProjects() {
+    const picker = $("workProjectScope");
+    const api = window.FW_PROJECTS_API;
+    if (!picker || !api) return;
+    const current = $("fwProjectDetailView").classList.contains("fw-proj-hidden") ? "" :
+      $("fwProjDetPrioBadge").querySelector("[data-project-priority]")?.dataset.projectPriority;
+    const projects = api.list().filter(p => !p.archived || p.id === current);
+    picker.replaceChildren(new Option("All projects", ""), ...projects.map(p => new Option(p.name, p.id)));
+    picker.value = current || "";
+    const pins = projects.filter(p => p.pinnedOverview && !p.archived);
+    $("homeProjects").replaceChildren(...pins.map(p => {
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "chip-btn";
+      link.textContent = p.name;
+      link.onclick = () => api.open(p.id);
+      return link;
+    }));
+    if (!pins.length) $("homeProjects").textContent = "No pinned projects";
+  }
+
+  function wireDestinations() {
+    const picker = $("workProjectScope");
+    if (!picker) return;
+    picker.addEventListener("change", () => {
+      if (picker.value) window.FW_PROJECTS_API?.open(picker.value);
+      else $("fwProjBackBtn").click();
+    });
+    // Cards, pinned links and the back button share the project editor's
+    // actual selection, including projects with identical display names.
+    const observer = new MutationObserver(syncWorkProjects);
+    observer.observe($("fwProjDetPrioBadge"), { childList: true });
+    observer.observe($("fwProjectDetailView"), { attributes: true, attributeFilter: ["class"] });
+    window.addEventListener("fw:projects-updated", syncWorkProjects);
+    window.addEventListener("DOMContentLoaded", syncWorkProjects, { once: true });
+    syncWorkProjects();
+    window.addEventListener("fw:live-connected", e => renderHome(e.detail));
+    window.addEventListener("fw:live-disconnected", () => renderHome(null));
+    new MutationObserver(() => renderHome(liveData)).observe($("fwApprovalCount"), { childList: true });
+    document.querySelectorAll("[data-work-section]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const section = btn.dataset.workSection;
+        const pipeline = section === "pipeline";
+        switchTab(pipeline ? "pipeline" : "fleet");
+        if (!pipeline) switchFleetSub(section);
+        const panel = $("fleet-" + section);
+        if (panel) {
+          panel.closest(".pro-only")?.classList.add("work-expanded");
+          panel.scrollIntoView?.({ block: "start" });
+        }
+      });
+    });
   }
 
   function updateOrbitLauncherSummary() {

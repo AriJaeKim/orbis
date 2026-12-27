@@ -57,14 +57,19 @@ for (const width of [390, 1440]) {
       const errors = [];
       window.addEventListener("error", event => errors.push(event.error));
       const calls = [];
+      const childQueries = [];
       let initialSignal;
       window.fetch = async (input, init) => {
-        const { pathname } = new URL(input, window.location.href);
+        const { pathname, searchParams } = new URL(input, window.location.href);
         if (pathname === "/") {
           calls.push(init.method + " /");
           return response(200);
         }
         if (pathname === "/v1/threads") {
+          if (searchParams.get("view") === "summary") {
+            childQueries.push([init.method || "GET", searchParams.get("include_children"), searchParams.get("archived")]);
+            return response(200, { threads: [] });
+          }
           calls.push((init.method || "GET") + " " + pathname);
           if (calls.length === 1) {
             initialSignal = init.signal;
@@ -109,6 +114,8 @@ for (const width of [390, 1440]) {
       }
       const expected = first === 401 ? [get, "HEAD /", get] : first === 200 ? [get] : [get, get];
       assert.deepEqual(calls, expected);
+      const childQuery = ["GET", "1", "false"];
+      assert.deepEqual(childQueries, first === 503 || first === "timeout" ? [childQuery, childQuery] : [childQuery]);
       assert.equal(banner.hidden, true);
       assert.equal(list.hidden, false);
       assert.doesNotMatch(list.textContent, /Loading threads/);
@@ -502,7 +509,9 @@ test("All opens a nested delegate run and returns to its native parent", async t
   get('[data-chat-filter="all"]').click();
   await tick();
   const child = get('#chatsThreadList [data-chat-tid="delegate:del_2"]');
-  assert.equal(child.previousElementSibling.dataset.chatTid, "a");
+  const parent = child.previousElementSibling;
+  assert.equal(parent.querySelector("[data-chat-tid]").dataset.chatTid, "a");
+  assert.equal(parent.querySelector("[data-chat-toggle-children]").getAttribute("aria-expanded"), "true");
   child.click();
   await tick();
   assert.equal(w.__fwActiveChatThreadId, "delegate:del_2");

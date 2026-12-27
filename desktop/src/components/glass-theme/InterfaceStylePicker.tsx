@@ -15,14 +15,23 @@ export function InterfaceStylePicker() {
   const latestRequest = useRef(0);
   const mounted = useRef(true);
 
-  // eslint-disable-next-line no-restricted-syntax -- loads the saved style from the daemon/device store once on mount
+  // eslint-disable-next-line no-restricted-syntax -- Read saved style on mount and after reconnect
   useEffect(() => {
     let cancelled = false;
     mounted.current = true;
-    void loadInterfaceStyle().then((style) => {
-      if (!cancelled) setSelected(style);
-    });
+    const refresh = () => {
+      const request = latestRequest.current;
+      void loadInterfaceStyle().then((style) => {
+        if (!cancelled && request === latestRequest.current) {
+          setSelected(style);
+          setNotice("");
+        }
+      });
+    };
+    refresh();
+    window.addEventListener("online", refresh);
     return () => {
+      window.removeEventListener("online", refresh);
       cancelled = true;
       mounted.current = false;
     };
@@ -39,7 +48,7 @@ export function InterfaceStylePicker() {
         if (!isCurrent()) return;
         setNotice(scope === "daemon"
           ? "Interface style saved."
-          : "Saved on this device only. The desktop app cannot write it to the daemon yet.");
+          : "Saved on this device only.");
       },
       (cause: unknown) => {
         if (isCurrent()) setError(formatDaemonError(cause, "Applied here, but the daemon did not save it."));
@@ -49,7 +58,7 @@ export function InterfaceStylePicker() {
 
   return (
     <div className="stack">
-      <div role="group" aria-label="Interface style" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+      <div role="group" aria-label="Interface style" className="fw-style-options">
         {INTERFACE_STYLE_OPTIONS.map((option) => (
           <button
             key={option.id}
@@ -62,6 +71,7 @@ export function InterfaceStylePicker() {
           </button>
         ))}
       </div>
+      <p className="muted small">Gallery is Web-only. While it’s selected on Web, desktop changes stay on this device.</p>
       {notice ? <p className="muted small" role="status">{notice}</p> : null}
       {error ? <p className="muted small" role="alert">{error}</p> : null}
     </div>

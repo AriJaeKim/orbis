@@ -31,7 +31,7 @@
     [/antigravity|gemini|google/i, "AG", "Antigravity"],
     [/local|ollama|bonsai/i, "LO", "Local"]
   ];
-  let agentStopError = "";
+  const agentStopErrors = new Map();
   let threadLoadSequence = 0;
   let detailLoadSequence = 0;
   let agentClock = null;
@@ -186,7 +186,7 @@
     HTMLDialogElement.prototype.showModal = function () {
       const wasOpen = this.open;
       const res = _origShowModal.apply(this, arguments);
-      if (!wasOpen && this.id !== "orchPageDialog") {
+      if (!wasOpen && this.id !== "orchPageOverlay") {
         pushMenuHistory(this.id || "dialog");
       }
       return res;
@@ -208,7 +208,7 @@
       return true;
     }
     // 3. Any other open <dialog> menu (Settings, Fleet, Picker, etc.) -> close topmost
-    const openDialogs = Array.from(document.querySelectorAll("dialog[open]")).filter((d) => d.id !== "orchPageDialog");
+    const openDialogs = Array.from(document.querySelectorAll("dialog[open]")).filter((d) => d.id !== "orchPageOverlay");
     if (openDialogs.length) {
       menuHistoryDepth = Math.max(0, menuHistoryDepth - 1);
       const top = openDialogs[openDialogs.length - 1];
@@ -396,7 +396,7 @@
 
   function redactAgentPreview(value) {
     return String(value || "")
-      .replace(/-----BEGIN(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY-----[\s\S]*?(?:-----END(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY-----|$)/gi, "[REDACTED]")
+      .replace(/-----BEGIN(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY(?:\s+BLOCK)?-----[\s\S]*?(?:-----END(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY(?:\s+BLOCK)?-----|$)/gi, "[REDACTED]")
       .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
       .replace(/(Authorization\s*[:=]\s*["']?Basic\s+)[A-Za-z0-9+/=-]+/gi, "$1[REDACTED]")
       .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/@:]+:[^\s/@]+@)/g, "$1[REDACTED]@")

@@ -237,22 +237,30 @@ textarea.token { width: 100%; box-sizing: border-box; resize: vertical; margin-t
 .graph-canvas { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; overflow-x: auto; }
 .graph-canvas svg { display: block; width: 100%; height: auto; min-width: 560px; }
 .graph-col { fill: var(--muted); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; dominant-baseline: middle; }
-.graph-edge { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.graph-edge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
 .graph-edge.active { stroke: var(--info); stroke-width: 2; }
 .graph-node { cursor: pointer; }
 .status-ok { --status: var(--ok); }
 .status-warn { --status: var(--warn); }
 .status-bad { --status: var(--bad); }
 .status-unknown { --status: var(--muted); }
-.graph-node rect { fill: var(--panel-2); stroke: var(--line); stroke-width: 1; }
-.graph-node:hover rect { stroke: var(--muted); }
+.graph-node rect { fill: var(--panel-2); stroke: var(--muted); stroke-width: 1; }
+.graph-node:hover rect { stroke: var(--text); }
 .graph-node.selected rect { stroke: var(--status); stroke-width: 2; }
 .graph-node:focus { outline: none; }
 .graph-node:focus-visible rect { stroke: var(--info); stroke-width: 2.5; }
 .graph-dot { fill: var(--status); }
 .graph-label { fill: var(--text); font-size: 13px; font-weight: 600; }
 .graph-metric { fill: var(--muted); font-size: 12px; }
-.graph-inspector { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.graph-inspector {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--fw-space-3) var(--fw-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--fw-space-3);
+}
 .graph-inspector .fact { display: contents; }
 .graph-status { color: var(--status); border-color: var(--status); }
 .graph-links h3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin: 4px 0 6px; }
@@ -311,11 +319,11 @@ textarea.token { width: 100%; box-sizing: border-box; resize: vertical; margin-t
 }
 
 /* Mobile section navigation */
-.bottom-nav { display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 35; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 2px; background: var(--panel); border-top: 1px solid var(--line); padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px)); }
+.bottom-nav { display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 35; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; background: var(--panel); border-top: 1px solid var(--line); padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px)); }
 .bottom-tab { background: none; border: 1px solid transparent; border-radius: 8px; padding: 8px 4px; color: var(--muted); font-size: 12px; font-weight: 500; cursor: pointer; text-align: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bottom-tab.active, .bottom-tab[aria-current="page"] { background: var(--panel-2); color: var(--text); border-color: var(--accent); }
 @media (max-width: 760px) {
-  .bottom-nav { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); overflow-x: auto; }
+  .bottom-nav { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); overflow-x: auto; }
 }
 
 /* Universal CollapsibleCard primitive (strictly stacked column layout, zero right-edge overflow) */

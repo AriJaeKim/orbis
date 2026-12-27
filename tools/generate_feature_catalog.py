@@ -7,7 +7,7 @@ import sys
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import feature_reality, generate_architecture_map as atlas
+from tools import atlas_inventory, feature_reality, generate_architecture_map as atlas
 
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
@@ -341,9 +341,7 @@ def settings_rows(labels):
 
 
 def desktop():
-    app = atlas.read(DESKTOP / "App.tsx")
-    views = app.split("export const VIEWS:", 1)[1].split("];", 1)[0]
-    labels = re.findall(r'label:\s*"([\w -]+)"', views)
+    labels = list(atlas_inventory.desktop_view_ids(atlas.read(DESKTOP / "routeRegistry.tsx")).values())
     groups = defaultdict(list)
     for path in sorted(DESKTOP.rglob("*.tsx"), key=lambda p: p.as_posix()):
         if (re.fullmatch(r"[A-Za-z]\w*", path.stem) and path.stem != "main"
@@ -399,6 +397,11 @@ def render():
     commands = atlas.cli_commands()
     tabs, settings, _, _ = atlas.web_inventory()
     views, components = desktop()
+    registry = atlas.read(DESKTOP / "routeRegistry.tsx")
+    destinations = registry.partition("export const DESTINATIONS = [")[2].partition("] as const")[0]
+    navigation = re.findall(r'label:\s*"([^"]+)"', destinations)
+    if not navigation:
+        raise ValueError("Desktop destinations missing from route registry")
     panels = desktop_panels(components)
     tests = suites()
     matrix, gaps, signals, advisories = feature_reality.classify(
@@ -444,11 +447,13 @@ def render():
     sections.extend([
         "## Client Surfaces",
         "### Web tabs & Settings groups",
-        "The Orbis tab uses the internal ID constellation.",
+        "Home, Chats, Work, Fleet and Usage share navigation with Desktop. Settings opens from the header. "
+        "Legacy links to Project and Monitor open Work and Usage. Constellation opens Orbit under Fleet.",
         "Tab IDs · " + codes(tabs),
         table(["Catalog category", "Settings labels"], settings_rows(settings)),
         "### Desktop Tauri views, panels & components",
-        "Navigation · " + codes(views),
+        "Navigation · " + codes(navigation),
+        "The desktop view inventory counts legacy views separately from navigation destinations.",
         f"Tauri IPC · {len(matrix['Tauri commands'])} registered `#[tauri::command]` handlers (see [Architecture Map](ARCHITECTURE_MAP.md)).",
         "Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEvents`, `AccountWatch`). Paths are relative to `desktop/src`.",
         table(["Folder", "TSX components"], [[k, codes(v)] for k, v in components.items()]),

@@ -11,6 +11,18 @@ fn decode_body(resp: Response) -> (u16, Value) {
 }
 
 #[test]
+fn stale_desktop_change_cannot_replace_web_gallery() {
+    let tmp = temp_dir("ui-theme-conflict");
+    let web = br#"{"interface_style":"gallery"}"#;
+    let desktop = br#"{"interface_style":"material","expected_revision":0}"#;
+    assert_eq!(respond_ui_theme_patch(&tmp, web).status, 200);
+    assert_eq!(respond_ui_theme_patch(&tmp, desktop).status, 409);
+    let (_, saved) = decode_body(respond_ui_theme_get(&tmp));
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["interface_style"], "gallery");
+}
+
+#[test]
 fn get_returns_defaults_before_first_write() {
     let tmp = temp_dir("ui-theme-defaults");
     let (status, body) = decode_body(respond_ui_theme_get(&tmp));

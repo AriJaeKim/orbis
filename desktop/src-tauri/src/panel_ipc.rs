@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+mod estop;
 mod settings_put;
 mod monitoring;
 use monitoring::{EVENTS, SETTLEMENT, WATCH};
@@ -15,6 +16,7 @@ use crate::daemon_client::{
     encode_json_body, request_object_client_deadline, DIAGNOSTICS_IO_DEADLINE, IO_DEADLINE, DaemonClientError, DaemonErrorCode, LocalApi,
 };
 
+const LOCAL_ESTOP: &str = "/v1/estop";
 const THREAD_PROXY: &str = "/v1/peers?scope=thread_proxy";
 const DECIDE: &str = "/v1/approvals/{id}/decide";
 const RUNTIME_CANCEL: &str = "/v1/runtime-requests/{id}/cancel";
@@ -76,6 +78,9 @@ fn matches_route(pattern: &str, route: &str) -> bool {
 
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
+    ("GET", LOCAL_ESTOP, false),
+    ("POST", LOCAL_ESTOP, false),
+    ("DELETE", LOCAL_ESTOP, false),
     ("GET", "/v1/fleet/threads", true),
     ("GET", "/v1/traces/spans", true),
     ("POST", THREAD_PROXY, true),
@@ -298,6 +303,7 @@ fn valid_post(route: &str, payload: &Value) -> bool {
         payload[*key].as_str().is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
     });
     match route {
+        LOCAL_ESTOP => body.is_empty(),
         "/v1/peers/identity/host" => body.len() == 2 && body.contains_key("peer_id") &&
             match payload["action"].as_str() {
                 Some("init") => fields(&["action", "peer_id"]),
@@ -364,7 +370,13 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
     else {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     };
+    let mut target = request.route;
     let body = match (method, request.body) {
+        ("DELETE", payload) if route == LOCAL_ESTOP => {
+            target.push('?');
+            target.push_str(&estop::resume_query(payload)?);
+            None
+        }
         ("PATCH", Some(ref payload)) if route == "/v1/toggles"
             && ["observe", "require"].iter().any(|mode| payload == &serde_json::json!({"peer_verify_mode": mode})) => {
             Some(encode_json_body(payload)?)
@@ -415,11 +427,12 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         }
         _ => return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput)),
     };
-    request_object_client_deadline(api, method, &request.route, body.as_deref(), schema, panel_deadline(route)).map(Value::Object)
+    request_object_client_deadline(api, method, &target, body.as_deref(), schema, panel_deadline(route)).map(Value::Object)
 }
 
 #[cfg(test)]
 mod tests {
+    include!("panel_ipc/tests/estop.rs");
     use super::*;
     use crate::daemon_client::test_support::{serve_once, unused_port};
     use crate::daemon_client::validate_local_api;
@@ -490,21 +503,7 @@ mod tests {
         assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
     }
 
-    #[test]
-    fn thread_proxy_is_local_only_and_pinned_to_one_route() {
-        let payload = json!({"peer_id":"pc","source":"t3","thread_id":"chat"});
-        assert!(valid_post(THREAD_PROXY, &payload));
-        let mut send = payload.clone();
-        send["client_request_id"] = json!("send-1");
-        send["message"] = json!("follow up");
-        assert!(valid_post(THREAD_PROXY, &send));
-        send["mode"] = json!("steer");
-        assert!(!valid_post(THREAD_PROXY, &send));
-        assert!(!matches_route(THREAD_PROXY, "/v1/peers?scope=thread_send"));
-        let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"messages":[]}"#));
-        daemon_request(&api(port), request(json!({"method":"POST","route":THREAD_PROXY,"body":payload}))).unwrap();
-        assert!(handle.join().unwrap().starts_with("POST /v1/peers?scope=thread_proxy HTTP/1.1"));
-    }
+    include!("panel_ipc/tests/thread_proxy.rs");
 
     #[test]
     fn writes_a_loop_toggle_body() {

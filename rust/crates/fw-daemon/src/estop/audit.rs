@@ -101,7 +101,16 @@ pub(crate) fn mutate(
     reason: Option<String>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> io::Result<super::EstopStatus> {
-    mutate_as(dir, engage, reason, now, "local_api")
+    mutate_as(dir, engage, reason, now, "local_api", None)
+}
+
+pub(crate) fn clear_if_current(
+    dir: &Path,
+    activated_at: &str,
+    activated_by: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> io::Result<super::EstopStatus> {
+    mutate_as(dir, false, None, now, "local_api", Some((activated_at, activated_by)))
 }
 
 /// The receipt is the committed sentinel read under the mutation lock. Only
@@ -113,7 +122,7 @@ pub(crate) fn engage_peer(
     now: chrono::DateTime<chrono::Utc>,
 ) -> io::Result<super::EstopStatus> {
     let actor = format!("peer:{}:{}", peer.sender_peer_id, peer.key_id);
-    let status = mutate_as(dir, true, reason, now, &actor)?;
+    let status = mutate_as(dir, true, reason, now, &actor, None)?;
     if !status.active || status.corrupt {
         return Err(io::Error::other("peer ESTOP receipt unavailable"));
     }
@@ -126,6 +135,7 @@ fn mutate_as(
     reason: Option<String>,
     now: chrono::DateTime<chrono::Utc>,
     actor: &str,
+    expected: Option<(&str, &str)>,
 ) -> io::Result<super::EstopStatus> {
     if engage {
         storage::ensure_dir_no_reparse(dir)?;
@@ -142,6 +152,14 @@ fn mutate_as(
         }
     };
     let prior = super::status(dir);
+    // Compare under the same OS lock that protects the intent and the clear.
+    if let Some((at, by)) = expected
+        && (!prior.active || prior.corrupt
+            || prior.activated_at.as_deref() != Some(at)
+            || prior.activated_by.as_deref() != Some(by))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "estop_changed"));
+    }
     let mut record = EstopAuditRecord {
         timestamp: now.to_rfc3339(),
         action: if engage { "engage" } else { "clear" }.into(),

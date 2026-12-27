@@ -129,12 +129,13 @@ test("successful status heartbeats cannot hide live failures or change snapshot 
   const { win, run } = fixture(t, '<span id="liveRefreshAge"></span><div id="demoBrandBadge"></div>' +
     '<div id="fwTailscaleReconnectPill" hidden><span id="fwTailscaleReconnectAge"></span></div>');
   let now = 100000, offline = false;
+  const quotaStates = [];
   const events = [];
   win.Date.now = () => now;
   for (const name of ["fw:live-connected", "fw:live-disconnected"]) win.addEventListener(name, () => events.push(name));
   Object.assign(win, {
     $: id => win.document.getElementById(id), fwDemoActive: () => false, fwSyntheticSnapshot: () => false,
-    isPollResponseStale: () => false, updateProGuideCountdown() {}, renderOverviewProviders() {}, renderGuardSettings() {},
+    isPollResponseStale: () => false, renderMaximizeUsage() { quotaStates.push(run("quotaOnHold")); }, updateProGuideCountdown() {}, renderOverviewProviders() {}, renderGuardSettings() {},
     liveRenderFp: {}, hydrateFromLive(data) { run("liveData = " + JSON.stringify(data) + "; updateLiveHeaderStatus()"); },
     async fwPanelRead() { if (offline) throw Error("no telemetry"); return { data: { generated_at: now } }; },
     tracePollInFlight: false, current: () => true, pollPromptTrace: async () => {}, threadId: "", chatPromptId: "",
@@ -173,6 +174,7 @@ test("successful status heartbeats cannot hide live failures or change snapshot 
   assert.equal(win.__fwTailscaleOffline, false);
   assert.equal(win.$("liveRefreshAge").textContent, "0s");
   assert.equal(events.at(-1), "fw:live-connected");
+  assert.deepEqual(quotaStates, [false, true, false]);
 });
 
 function colab(t) {

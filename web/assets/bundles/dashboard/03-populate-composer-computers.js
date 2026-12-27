@@ -383,11 +383,11 @@
   };
 
   const MAX_USAGE_LEVERS = [
-    { key: "kickoff", label: "5h Window Kickoff", gain: 16 },
-    { key: "glidePath", label: "Weekly Glide Path", gain: 14 },
-    { key: "endBurn", label: "End-of-Window Burn", gain: 11 },
-    { key: "cacheBatch", label: "Cache-Warmth Batching", gain: 8 },
-    { key: "spillover", label: "Cross-Provider Spillover", gain: 7 }
+    { key: "kickoff", label: "5h Window Kickoff" },
+    { key: "glidePath", label: "Weekly Glide Path" },
+    { key: "endBurn", label: "End-of-Window Burn" },
+    { key: "cacheBatch", label: "Cache-Warmth Batching" },
+    { key: "spillover", label: "Cross-Provider Spillover" }
   ];
 
   const CUSTOMIZE_STORAGE_KEY = "fw_live_customize_v1";

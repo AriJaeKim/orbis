@@ -153,9 +153,15 @@
 
     if (win && typeof win.__fwApplyDesignTheme === "function") {
       win.__fwApplyDesignTheme(state.interface_style, true);
-    } else if (doc && doc.documentElement) {
-      doc.documentElement.setAttribute("data-design-theme", state.interface_style);
-      doc.documentElement.setAttribute("data-interface-style", state.interface_style);
+    }
+    // Older picker hooks may only set one attribute.
+    const root = doc && doc.documentElement;
+    if (root) {
+      for (const attr of ["data-design-theme", "data-interface-style"]) {
+        if (root.getAttribute?.(attr) !== state.interface_style) {
+          root.setAttribute(attr, state.interface_style);
+        }
+      }
     }
 
     applySidebarRows(state.sidebar_rows, doc);

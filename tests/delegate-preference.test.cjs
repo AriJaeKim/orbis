@@ -23,7 +23,8 @@ test(key + " hydrates, saves immediately and rolls back a rejected change", asyn
   };
   const ctx = {
     $: name => name === id ? button : { addEventListener() {} },
-    window: {}, liveRenderFp: {}, maxUsageLive: () => true, maxUsageRevision: 0,
+    window: {}, liveRenderFp: {}, maxUsageLive: () => true, maxUsageRevision: 0, maxUsagePhase: "loading",
+    renderMaximizeUsage() {}, renderOverviewStatus() {}, usageRecord: () => null, showUsage() {},
     showToast: msg => errors.push(msg),
     fetch(url, options) { calls.push([url, options]); return reply; }
   };

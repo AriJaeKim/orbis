@@ -8,12 +8,8 @@
     applyRingMotion(oState.ringMotion);
 
     dom.btnPause.addEventListener("click", () => {
-      if (oState.reducedMotion && !oState.manualPaused) {
-        oState.reducedMotion = false;
-        oState.manualPaused = false;
-      } else {
-        oState.manualPaused = !oState.manualPaused;
-      }
+      if (oState.reducedMotion) return;
+      oState.manualPaused = !oState.manualPaused;
       updateMotionUi();
       if (isAnimationPaused()) {
         stopLoop();
@@ -33,6 +29,7 @@
       updateMotionUi();
       if (isAnimationPaused()) {
         stopLoop();
+        if (!oState.docHidden) requestRenderOnce();
       } else if (oState.webglActive && isOrbisTabActive()) {
         startLoop();
       }
@@ -41,13 +38,14 @@
     if (reducedMotionMQ && reducedMotionMQ.addEventListener) {
       reducedMotionMQ.addEventListener("change", (ev) => {
         oState.reducedMotion = ev.matches;
-        updateMotionUi();
-        if (isAnimationPaused()) {
+        if (ev.matches) {
           stopLoop();
-          if (oState.isActive && oState.webglActive) renderWebGLFrame(0);
-        } else if (oState.webglActive) {
-          startLoop();
+          finishCameraMotion();
+        } else if (controls) {
+          controls.enableDamping = true;
         }
+        updateMotionUi();
+        requestRenderOnce();
       });
     }
 
