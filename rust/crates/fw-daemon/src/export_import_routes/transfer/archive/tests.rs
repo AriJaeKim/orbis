@@ -5,9 +5,51 @@ mod tests {
     fn seed(root: &Path, revision: u64) -> Config {
         let config = json!(SyncableConfigSnapshot::project(&Default::default()));
         let snapshot = Config::seal(config, revision, 42, &"a".repeat(32)).unwrap();
-        let bytes = serde_json::to_vec(&json!({"schema_version":1,"snapshot":snapshot})).unwrap();
-        storage::atomic_private(&root.join("config-sync.json"), &bytes).unwrap();
+        store(root, json!(snapshot));
         snapshot
+    }
+
+    fn store(root: &Path, snapshot: Value) {
+        let state = json!({
+            "schema_version":1, "node_id":"a".repeat(32), "role":"main", "peers":{},
+            "snapshot":snapshot, "last_sync_at_ms":null
+        });
+        let bytes = serde_json::to_vec(&state).unwrap();
+        storage::atomic_private(&root.join("config-sync.json"), &bytes).unwrap();
+    }
+
+    #[test]
+    fn an_incomplete_sync_store_is_rejected_not_read_as_empty() {
+        let temp = TempDir::new("archive-incomplete");
+        let root = temp.path();
+        HostKeyStore::load_or_create(root, "host.example", 42).unwrap();
+        seed(root, 1);
+        let content = pack(root, 42).unwrap();
+        storage::atomic_private(&root.join("config-sync.json"), br#"{"schema_version":1}"#)
+            .unwrap();
+        assert!(current(root).is_none());
+        assert!(restore(root, serde_json::from_str(&content).unwrap()).is_none());
+        assert_eq!(pack(root, 42), Err(UNAVAILABLE));
+    }
+
+    #[test]
+    fn an_oversized_archive_is_reported_as_too_large() {
+        let temp = TempDir::new("archive-too-large");
+        let root = temp.path();
+        HostKeyStore::load_or_create(root, "host.example", 42).unwrap();
+        let mut config = json!(SyncableConfigSnapshot::project(&Default::default()));
+        // Names that do not compress well.
+        let mut seed = 1u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed >> 32
+        };
+        for _ in 0..1_500 {
+            let name = format!("m-{:08x}{:08x}", next(), next());
+            config["pace_models"][name] = json!(true);
+        }
+        store(root, json!(Config::seal(config, 1, 42, &"a".repeat(32)).unwrap()));
+        assert_eq!(pack(root, 42), Err(TOO_LARGE));
     }
 
     #[test]
@@ -15,7 +57,7 @@ mod tests {
         let temp = TempDir::new("archive-round-trip");
         let root = temp.path();
         let snapshot = seed(root, 1);
-        assert!(pack(root, 42).is_none());
+        assert!(pack(root, 42).is_err());
         HostKeyStore::load_or_create(root, "host.example", 42).unwrap();
         let live = LiveServices::new().with_daemon_dir(root);
         let bearer = "0123456789abcdef0123456789abcdef";
@@ -76,13 +118,12 @@ mod tests {
         HostKeyStore::load_or_create(root, "host.example", 42).unwrap();
         let snapshot = seed(root, 1);
         let content = pack(root, 42).unwrap();
-        let empty = serde_json::to_vec(&json!({"schema_version":1,"snapshot":null})).unwrap();
-        storage::atomic_private(&root.join("config-sync.json"), &empty).unwrap();
+        store(root, Value::Null);
         let preview = restore(root, serde_json::from_str(&content).unwrap()).unwrap();
         assert_eq!(preview.snapshot, snapshot);
         assert_eq!(preview.current_revision, None);
         assert!(!preview.stale);
-        assert!(pack(root, 42).is_none(), "there is nothing to export");
+        assert!(pack(root, 42).is_err(), "there is nothing to export");
     }
 
     #[test]

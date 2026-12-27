@@ -112,6 +112,18 @@ impl State {
     }
 }
 
+/// The one reading of `config-sync.json`. An incomplete or unverifiable store
+/// is rejected, never treated as empty.
+fn decode_state(bytes: &[u8]) -> Option<State> {
+    let state: State = serde_json::from_slice(bytes).ok()?;
+    state.valid().then_some(state)
+}
+
+/// The stored snapshot, for read-only consumers of the sync store.
+pub(crate) fn stored_snapshot(bytes: &[u8]) -> Option<Option<Snapshot>> {
+    decode_state(bytes).map(|state| state.snapshot)
+}
+
 /// Reply to a peer. `authority_source` is absent when this computer isn't an authority.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -24,8 +24,7 @@ impl ConfigSync {
                 return Some(None);
             }
             let bytes = storage::read(&path, MAX_BYTES + 16 * 1024).ok()?;
-            let state: State = serde_json::from_slice(&bytes).ok()?;
-            state.valid().then_some(Some(state))
+            decode_state(&bytes).map(Some)
         };
         load().ok_or(UNAVAILABLE)
     }

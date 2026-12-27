@@ -12,7 +12,7 @@ fn pass(root: &Path, node: &str, mut notify: impl FnMut(&str, Cancel) -> Deliver
         node,
         None,
         &mut Backoff::default(),
-        Instant::now(),
+        Instant::now,
         &mut notify,
     )
     .unwrap()
@@ -154,7 +154,7 @@ fn unreachable_peer_is_tried_once_backs_off_and_keeps_earlier_acks() {
     let mut backoff = Backoff::default();
     let mut tried = Vec::new();
     let pass = |backoff: &mut Backoff, at, tried: &mut Vec<String>| {
-        outbox::deliver(root, A, None, backoff, at, |peer, cancel| {
+        outbox::deliver(root, A, None, backoff, || at, |peer, cancel| {
             tried.push(cancel.source_thread_id.clone());
             // Every earlier acknowledgement is already on disk.
             let queued = outbox::read(root).unwrap().len();
@@ -204,17 +204,17 @@ fn immediate_cancels_share_the_workers_backoff() {
     for id in ["b-1", "b-2"] {
         queue(root, B, id);
         let pending = outbox::read(root).unwrap().pop().unwrap();
-        outbox::deliver_shared(root, A, Some(&pending), start, |_, _| {
+        outbox::deliver_shared(root, A, Some(&pending), || start, |_, _| {
             attempts += 1;
             Delivery::Unreachable
         })
         .unwrap();
     }
-    outbox::deliver_shared(root, A, None, start, |_, _| panic!("still backing off")).unwrap();
+    outbox::deliver_shared(root, A, None, || start, |_, _| panic!("still backing off")).unwrap();
     assert_eq!(attempts, 1);
     assert_eq!(outbox::read(root).unwrap().len(), 2);
     let later = start + Duration::from_secs(30);
-    assert!(outbox::deliver_shared(root, A, None, later, |_, _| Delivery::Acked).unwrap());
+    assert!(outbox::deliver_shared(root, A, None, || later, |_, _| Delivery::Acked).unwrap());
     assert!(outbox::read(root).unwrap().is_empty());
 }
 
@@ -244,6 +244,7 @@ fn a_rolled_back_clock_still_allocates_above_cancelled_epochs() {
     // A released and resumed mirror raises the floor when it is forgotten too.
     let mut finished = added;
     finished.checkpoint.epoch = 2_000;
+    finished.unacked = false;
     finished.checkpoint.tombstone_target_node = Some(B.into());
     finished.checkpoint.active_node = B.into();
     finished.checkpoint.resumed_thread_id = Some("continued".into());
@@ -267,7 +268,7 @@ fn a_stale_first_publication_is_an_error_and_drops_the_mirror() {
         runtime::insert_mirror(root, rows, mirror(B, "thread-a"))
     })
     .unwrap();
-    for delivery in [Delivery::Acked, Delivery::Refused, Delivery::Unreachable] {
+    for delivery in [Delivery::Refused, Delivery::Unreachable] {
         assert!(runtime::confirm_mirror(root, &added, delivery).is_ok());
     }
     assert_eq!(load(root).unwrap().len(), 1);

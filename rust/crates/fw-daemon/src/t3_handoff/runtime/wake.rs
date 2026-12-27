@@ -1,6 +1,6 @@
 //! Coalesce release notifications without waiting behind periodic checkpoint I/O.
-use super::*;
-use std::sync::{Condvar, Mutex};
+use super::{outbox::Backoff, *};
+use std::sync::{Condvar, Mutex, atomic::Ordering};
 
 static CHANGED: Condvar = Condvar::new();
 static GENERATION: Mutex<u64> = Mutex::new(0);
@@ -44,16 +44,41 @@ fn resume_released(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
     Ok(())
 }
 
-fn publish_receipts(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
-    let root = root(live)?;
-    let node = local(live)?;
-    for r in load(root)?.iter().filter(|r| {
+/// Deliver unacknowledged receipts, newest first. An unreachable peer backs off
+/// as a whole, a refusal backs off only that receipt.
+pub(in crate::t3_handoff) fn deliver_receipts(
+    root: &Path,
+    node: &str,
+    backoff: &mut Backoff,
+    clock: impl Fn() -> Instant,
+    mut notify: impl FnMut(&Record) -> Delivery,
+) -> Result<()> {
+    let mut rows = load(root)?;
+    rows.retain(|r| {
         !r.originated_here
             && r.standby == node
             && r.checkpoint.resumed_thread_id.is_some()
             && !r.profile_pending
-    }) {
-        push(b, root, r);
+            && !r.receipt_acked
+    });
+    rows.sort_by_key(|r| std::cmp::Reverse(r.checkpoint.updated_at_secs));
+    for r in &rows {
+        let peer = &r.checkpoint.source_node;
+        let item = format!("{peer}#{}", r.checkpoint.source_thread_id);
+        if backoff.blocked(peer, clock()) || backoff.blocked(&item, clock()) {
+            continue;
+        }
+        let delivery = notify(r);
+        // The delay starts when the attempt fails, not when the pass began.
+        match delivery {
+            Delivery::Unreachable => backoff.fail(peer, clock()),
+            Delivery::Refused => backoff.fail(&item, clock()),
+            Delivery::Acked | Delivery::Stale => {
+                backoff.clear(peer);
+                backoff.clear(&item);
+                let _ = receipt_delivered(root, r, delivery);
+            }
+        }
     }
     Ok(())
 }
@@ -69,7 +94,8 @@ fn spawn(
         .spawn(move || {
             while alive() {
                 let next = wait(seen);
-                if next != seen {
+                // Shutdown can begin while this thread sleeps.
+                if next != seen && alive() {
                     seen = next;
                     job();
                 }
@@ -89,17 +115,23 @@ pub(in crate::t3_handoff) fn spawn_workers(
 
 pub(super) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
     let alive = weak.clone();
+    let view = live.t3_view.clone();
+    let mut backoff = Backoff::default();
     let (resume_weak, resume_live) = (weak.clone(), live.clone());
     spawn_workers(
-        move || alive.strong_count() != 0,
+        move || alive.strong_count() != 0 && !view.stopping.load(Ordering::Acquire),
         move || {
             if let Some(b) = resume_weak.upgrade() {
                 let _ = resume_released(&resume_live, &b);
             }
         },
         move || {
-            if let Some(b) = weak.upgrade() {
-                let _ = publish_receipts(&live, &b);
+            if let Some(b) = weak.upgrade()
+                && let (Ok(root), Ok(node)) = (root(&live), local(&live))
+            {
+                let _ = deliver_receipts(root, &node, &mut backoff, Instant::now, |r| {
+                    push(&b, root, r)
+                });
             }
         },
     );

@@ -498,14 +498,20 @@ test("only unfinished local mirrors and completed transfers offer removal", asyn
 });
 
 test("a pending cancellation is explained and other failures stay generic", async () => {
-  const {window, list, status, set, fail} = mount();
-  const checkpoint = {...mirror, tombstone_target_node: null, resumed_thread_id: null};
-  set([], {local_node: primary, checkpoints: [{standby, stopping: false, checkpoint}]});
+  const {window, list, status, set, fail, calls} = mount();
+  set([{node_id: standby, status: "online"}],
+    {local_node: primary, checkpoints: [], threads: [{source_thread_id: mirror.source_thread_id, title: "Tests"}]});
   await window.poll();
-  const cancel = list.children.at(-1).children[1].children.find(n => n.textContent === "Cancel mirror");
+  const area = list.children.at(-1);
+  area.children.find(n => n["aria-label"] === "Local T3 thread").value = mirror.source_thread_id;
+  const send = area.children.find(n => n.textContent === "Mirror to " + standby);
   for (const [code, message] of [["t3_cancel_pending", /earlier cancellation/], ["t3_busy", /Transfer unconfirmed/]]) {
     fail({error: {code}});
-    await cancel.onclick();
+    await send.onclick();
+    const post = calls.filter(c => c.opts.method === "POST").at(-1);
+    assert.equal(post.url, "/v1/peers?scope=t3_mirror");
+    assert.deepEqual(JSON.parse(post.opts.body), {source_node: primary,
+      source_thread_id: mirror.source_thread_id, epoch: 0, standby});
     assert.match(status.textContent, message);
     fail(false);
   }

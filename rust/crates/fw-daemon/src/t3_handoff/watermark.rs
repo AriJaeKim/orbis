@@ -1,11 +1,21 @@
 //! Memory of cancelled epochs. A checkpoint that was delayed or reordered
 //! behind its cancel must not recreate the mirror, even after restart. A source
-//! files its own forgotten mirrors under its own name, as a floor that keeps new
-//! epochs increasing when its clock moves backwards. A peer is never `self`.
+//! keeps one high-water mark over every epoch it has retired, so new epochs keep
+//! increasing when its clock moves backwards. No peer can evict that mark.
 use super::*;
 
 pub(super) const WATERMARKS: &str = "t3-handoff-cancel-watermarks.json";
+/// Receiver cancellations kept for each sending peer.
 pub(super) const MAX_WATERMARKS: usize = 1024;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Store {
+    #[serde(default)]
+    floor: u64,
+    #[serde(default)]
+    marks: Vec<Watermark>,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -16,53 +26,77 @@ struct Watermark {
 }
 
 // Callers hold the checkpoint lock.
-fn read(root: &Path) -> Result<Vec<Watermark>> {
+fn read(root: &Path) -> Result<Store> {
     let path = root.join(WATERMARKS);
     if !storage::regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
-        return Ok(Vec::new());
+        return Ok(Store::default());
     }
     let bytes = storage::read(&path, MAX_BYTES).map_err(|_| UNAVAILABLE)?;
     serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)
 }
 
-/// Raise the watermark for `(source, id)`. The least recently cancelled entry
-/// is evicted once the store is full.
+fn save(root: &Path, store: &mut Store) -> Result<()> {
+    loop {
+        let bytes = serde_json::to_vec(store).map_err(|_| UNAVAILABLE)?;
+        if bytes.len() <= MAX_BYTES {
+            return storage::atomic_private(&root.join(WATERMARKS), &bytes)
+                .map_err(|_| UNAVAILABLE);
+        }
+        // Take space from whichever peer holds the most.
+        let mut held = std::collections::BTreeMap::<&str, usize>::new();
+        for m in &store.marks {
+            *held.entry(&m.source).or_default() += 1;
+        }
+        let largest = held
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(peer, _)| peer.to_owned())
+            .ok_or(UNAVAILABLE)?;
+        let i = store.marks.iter().position(|m| m.source == largest);
+        store.marks.remove(i.ok_or(UNAVAILABLE)?);
+    }
+}
+
+/// Raise the source's own high-water mark.
+pub(super) fn retire(root: &Path, epoch: u64) -> Result<()> {
+    let mut store = read(root)?;
+    store.floor = store.floor.max(epoch);
+    save(root, &mut store)
+}
+
+/// Raise a receiver watermark for `(peer, id)`. A full peer evicts only its own
+/// least recently cancelled entry.
 pub(super) fn record(root: &Path, source: &str, id: &str, epoch: u64) -> Result<()> {
     if !host(source) || !identifier(id) {
         return Err(INVALID);
     }
-    let mut marks = read(root)?;
+    let mut store = read(root)?;
     let mut mark = Watermark {
         source: source.into(),
         id: id.into(),
         epoch,
     };
+    let marks = &mut store.marks;
     if let Some(i) = marks.iter().position(|m| m.source == source && m.id == id) {
         mark.epoch = mark.epoch.max(marks.remove(i).epoch);
     }
     marks.push(mark);
-    loop {
-        let bytes = serde_json::to_vec(&marks).map_err(|_| UNAVAILABLE)?;
-        if marks.len() <= MAX_WATERMARKS && bytes.len() <= MAX_BYTES {
-            return storage::atomic_private(&root.join(WATERMARKS), &bytes)
-                .map_err(|_| UNAVAILABLE);
-        }
-        marks.remove(0);
+    if marks.iter().filter(|m| m.source == source).count() > MAX_WATERMARKS
+        && let Some(i) = marks.iter().position(|m| m.source == source)
+    {
+        marks.remove(i);
     }
+    save(root, &mut store)
 }
 
-/// The highest epoch ever recorded for `(source, id)`, or zero.
-pub(super) fn floor(root: &Path, source: &str, id: &str) -> Result<u64> {
-    Ok(read(root)?
-        .iter()
-        .filter(|m| m.source == source && m.id == id)
-        .map(|m| m.epoch)
-        .max()
-        .unwrap_or(0))
+/// The highest epoch this source has retired, or zero.
+pub(super) fn floor(root: &Path) -> Result<u64> {
+    Ok(read(root)?.floor)
 }
 
 pub(super) fn cancelled(root: &Path, source: &str, id: &str, epoch: u64) -> Result<bool> {
     Ok(read(root)?
+        .marks
         .iter()
         .any(|m| m.source == source && m.id == id && epoch <= m.epoch))
 }

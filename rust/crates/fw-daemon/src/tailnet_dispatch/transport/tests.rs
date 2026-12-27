@@ -332,3 +332,32 @@ fn stale_get_resigns_the_retry_with_a_fresh_nonce() {
     server.join().unwrap();
     keepalive::global_pool().take(&rpc.key, Instant::now());
 }
+
+#[test]
+fn a_connection_invalidated_after_checkout_is_redialed_before_writing() {
+    let (listener, rpc) = fixture();
+    let server = std::thread::spawn(move || {
+        let mut first = accept(&listener);
+        read_head(&mut first);
+        first.write_all(OK).unwrap();
+        first.flush().unwrap();
+        let mut fresh = accept(&listener);
+        read_head(&mut fresh);
+        fresh.write_all(OK).unwrap();
+        fresh.flush().unwrap();
+        // Nothing was written to the invalidated connection.
+        assert!(!matches!(first.read(&mut [0]), Ok(n) if n > 0));
+    });
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let head = || b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let sent = rpc.send_on(&pool, head, &[], false, || Some(()));
+    assert_eq!(sent.unwrap().status, 200);
+    assert_eq!(pool.len(), 1);
+    let resumed = || {
+        pool.observe_gap(Ok(Duration::from_secs(60)));
+        Some(())
+    };
+    let sent = rpc.send_on(&pool, head, &[], false, resumed);
+    assert_eq!(sent.unwrap().status, 200);
+    server.join().unwrap();
+}

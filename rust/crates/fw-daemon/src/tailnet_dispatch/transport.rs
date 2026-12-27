@@ -122,6 +122,21 @@ impl Rpc {
         get: bool,
         before_send: impl FnOnce() -> Option<()>,
     ) -> Result<HttpReply, Failure> {
+        let pool = keepalive::global_pool();
+        if self.keep_alive {
+            keepalive::watch_resume(pool);
+        }
+        self.send_on(pool, head, body, get, before_send)
+    }
+
+    fn send_on(
+        &self,
+        pool: &keepalive::KeepAlivePool,
+        head: impl Fn() -> Vec<u8>,
+        body: &[u8],
+        get: bool,
+        before_send: impl FnOnce() -> Option<()>,
+    ) -> Result<HttpReply, Failure> {
         // Busy pooled channels are not a failed health check. Overflow uses
         // a one-shot connection that cannot enter the idle pool.
         let permit = self
@@ -129,9 +144,7 @@ impl Rpc {
             .then(|| Permit::acquire(&self.key))
             .flatten();
         let pooled = permit.is_some();
-        let pool = keepalive::global_pool();
-        if pooled { keepalive::watch_resume(pool); }
-        let generation = pool.generation();
+        let mut generation = pool.generation();
         let until = Instant::now() + self.timeout;
         let dial = |budget| {
             keepalive::dial_tls(
@@ -146,7 +159,7 @@ impl Rpc {
             .then(|| pool.take(&self.key, until))
             .flatten()
             .and_then(|mut stream| idle_socket_open(&mut stream).then_some(stream));
-        let reused = warm.is_some();
+        let mut reused = warm.is_some();
         let mut stream = match warm {
             Some(s) => s,
             None => dial(self.timeout)?,
@@ -156,6 +169,15 @@ impl Rpc {
                 pool.put_if_current(self.key.clone(), stream, generation);
             }
             return Err(Failure::Refused);
+        }
+        // A suspend can land after checkout. Nothing is written yet, so redial.
+        if reused {
+            pool.check_beat();
+            if pool.generation() != generation {
+                generation = pool.generation();
+                stream = dial(self.timeout)?;
+                reused = false;
+            }
         }
         let until = Instant::now() + self.timeout;
         stream.sock.until = until;

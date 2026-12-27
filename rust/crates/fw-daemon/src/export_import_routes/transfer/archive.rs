@@ -41,26 +41,18 @@ fn validate(snapshot: &Config) -> Option<()> {
 }
 
 fn current(root: &Path) -> Option<Option<Config>> {
-    #[derive(Deserialize)]
-    struct Stored {
-        schema_version: u8,
-        snapshot: Option<Config>,
-    }
     storage::verify_dir_no_reparse(root).ok()?;
     let path = root.join("config-sync.json");
     if !storage::regular_exists_no_follow(&path).ok()? {
         return Some(None);
     }
     let bytes = storage::read(&path, MAX_BYTES + 16 * 1024).ok()?;
-    let stored: Stored = serde_json::from_slice(&bytes).ok()?;
-    if stored.schema_version != fw_core::config_sync::SCHEMA_VERSION {
-        return None;
-    }
     // Sync initialization and authority changes persist an empty snapshot.
-    if let Some(snapshot) = &stored.snapshot {
+    let snapshot = crate::config_sync::stored_snapshot(&bytes)?;
+    if let Some(snapshot) = &snapshot {
         validate(snapshot)?;
     }
-    Some(stored.snapshot)
+    Some(snapshot)
 }
 
 struct Preview {
@@ -113,10 +105,14 @@ fn restore(root: &Path, archive: Archive) -> Option<Preview> {
     })
 }
 
-fn pack(root: &Path, now: u64) -> Option<String> {
-    let snapshot = current(root)??;
-    let payload = zstd::bulk::compress(&serde_json::to_vec(&snapshot).ok()?, 3).ok()?;
-    let signed = headers::sign(root, AUDIENCE, request(&payload), now)?;
+const UNAVAILABLE: &str = "config_archive_unavailable";
+const TOO_LARGE: &str = "config_archive_too_large";
+
+fn pack(root: &Path, now: u64) -> Result<String, &'static str> {
+    let snapshot = current(root).flatten().ok_or(UNAVAILABLE)?;
+    let raw = serde_json::to_vec(&snapshot).map_err(|_| UNAVAILABLE)?;
+    let payload = zstd::bulk::compress(&raw, 3).map_err(|_| UNAVAILABLE)?;
+    let signed = headers::sign(root, AUDIENCE, request(&payload), now).ok_or(UNAVAILABLE)?;
     let content = json!({
         "service": SERVICE, "zstd_hex":hex::encode(payload), "timestamp":now,
         "sha256":hex::encode(signed.body_sha256), "nonce":hex::encode(signed.nonce),
@@ -124,20 +120,24 @@ fn pack(root: &Path, now: u64) -> Option<String> {
     })
     .to_string();
     // Never offer a download that this route cannot read back.
-    if content.len() > MAX_EXPORT_BODY_BYTES
-        || restore(root, serde_json::from_str(&content).ok()?)?.snapshot != snapshot
-    {
-        return None;
+    if content.len() > MAX_EXPORT_BODY_BYTES {
+        return Err(TOO_LARGE);
     }
-    Some(content)
+    let archive = serde_json::from_str(&content).map_err(|_| UNAVAILABLE)?;
+    if restore(root, archive).is_none_or(|preview| preview.snapshot != snapshot) {
+        return Err(UNAVAILABLE);
+    }
+    Ok(content)
 }
 
 pub(super) fn export(live: Option<&LiveServices>, now: DateTime<Utc>) -> Response {
-    let Some(content) = live
+    let packed = live
         .and_then(|l| l.daemon_dir.as_deref())
-        .and_then(|root| pack(root, now.timestamp().max(0) as u64))
-    else {
-        return error(422, "config_archive_unavailable");
+        .ok_or(UNAVAILABLE)
+        .and_then(|root| pack(root, now.timestamp().max(0) as u64));
+    let content = match packed {
+        Ok(content) => content,
+        Err(code) => return error(422, code),
     };
     export_result_response(
         "config-archive.json",

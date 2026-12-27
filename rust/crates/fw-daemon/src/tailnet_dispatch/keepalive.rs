@@ -128,12 +128,16 @@ impl KeepAlivePool {
         *self.beat.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
     }
 
-    pub(super) fn take(&self, key: &PoolKey, until: Instant) -> Option<PeerTlsStream> {
-        // After a suspend, a request can run before the watcher thread does.
+    /// After a suspend, a request can run before the watcher thread does.
+    pub(super) fn check_beat(&self) {
         let beat = *self.beat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(beat) = beat {
             self.observe_gap(std::time::SystemTime::now().duration_since(beat));
         }
+    }
+
+    pub(super) fn take(&self, key: &PoolKey, until: Instant) -> Option<PeerTlsStream> {
+        self.check_beat();
         let now = Instant::now();
         let mut map = self
             .inner

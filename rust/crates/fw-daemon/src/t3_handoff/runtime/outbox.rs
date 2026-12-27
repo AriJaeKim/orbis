@@ -47,7 +47,14 @@ pub(in crate::t3_handoff) enum Delivery {
 
 pub(in crate::t3_handoff) fn classify(reply: Option<(u16, Vec<u8>)>) -> Delivery {
     match reply {
-        Some((200, _)) => Delivery::Acked,
+        // Only an explicit acknowledgement settles a durable entry.
+        Some((200, body))
+            if serde_json::from_slice::<Value>(&body).is_ok_and(|v| {
+                v["schema_version"] == crate::http::SCHEMA_VERSION && v["accepted"] == true
+            }) =>
+        {
+            Delivery::Acked
+        }
         Some((409, body))
             if serde_json::from_slice::<Value>(&body)
                 .is_ok_and(|v| v["error"]["code"] == STALE) =>
@@ -59,16 +66,20 @@ pub(in crate::t3_handoff) fn classify(reply: Option<(u16, Vec<u8>)>) -> Delivery
     }
 }
 
-/// Per-peer delay after transport failures. In memory: a restart probes again.
+/// Delay after failures, by peer or by entry. In memory: a restart probes again.
 #[derive(Default)]
 pub(in crate::t3_handoff) struct Backoff(BTreeMap<String, (u32, Instant)>);
 
 impl Backoff {
-    fn blocked(&self, peer: &str, now: Instant) -> bool {
+    pub(super) fn clear(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    pub(super) fn blocked(&self, peer: &str, now: Instant) -> bool {
         self.0.get(peer).is_some_and(|(_, until)| now < *until)
     }
 
-    fn fail(&mut self, peer: &str, now: Instant) {
+    pub(super) fn fail(&mut self, peer: &str, now: Instant) {
         let entry = self.0.entry(peer.into()).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         let secs = BACKOFF_BASE_SECS << (entry.0 - 1).min(8);
@@ -133,7 +144,7 @@ pub(in crate::t3_handoff) fn enqueue(root: &Path, node: &str, r: &Record) -> Res
         items.retain(|p| p.id != pending.id || p.standby != pending.standby);
         items.push(pending.clone());
         save(root, &items)?;
-        watermark::record(root, node, &pending.id, pending.epoch)?;
+        watermark::retire(root, pending.epoch)?;
         rows.remove(i);
         Ok(pending)
     })
@@ -166,7 +177,7 @@ pub(in crate::t3_handoff) fn deliver(
     node: &str,
     only: Option<&Pending>,
     backoff: &mut Backoff,
-    now: Instant,
+    clock: impl Fn() -> Instant,
     mut notify: impl FnMut(&str, Cancel) -> Delivery,
 ) -> Result<bool> {
     storage::verify_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
@@ -190,10 +201,12 @@ pub(in crate::t3_handoff) fn deliver(
     let mut down = BTreeSet::new();
     let mut acked = false;
     for p in &items {
+        let item = format!("{}#{}", p.standby, p.id);
         if p.source != node
             || only.is_some_and(|one| one != p)
             || down.contains(&p.standby)
-            || backoff.blocked(&p.standby, now)
+            || backoff.blocked(&p.standby, clock())
+            || backoff.blocked(&item, clock())
             || rows.iter().any(|r| {
                 r.originated_here
                     && r.checkpoint.same(node, &p.id)
@@ -216,10 +229,16 @@ pub(in crate::t3_handoff) fn deliver(
         );
         if outcome == Delivery::Unreachable {
             down.insert(p.standby.clone());
-            backoff.fail(&p.standby, now);
+            // The delay starts when the attempt fails, not when the pass began.
+            backoff.fail(&p.standby, clock());
             continue;
         }
-        backoff.0.remove(&p.standby);
+        backoff.clear(&p.standby);
+        if outcome == Delivery::Refused {
+            backoff.fail(&item, clock());
+        } else {
+            backoff.clear(&item);
+        }
         settle(root, p, outcome == Delivery::Refused)?;
         acked |= outcome == Delivery::Acked;
     }
@@ -231,7 +250,7 @@ pub(in crate::t3_handoff) fn deliver_shared(
     root: &Path,
     node: &str,
     only: Option<&Pending>,
-    now: Instant,
+    clock: impl Fn() -> Instant,
     notify: impl FnMut(&str, Cancel) -> Delivery,
 ) -> Result<bool> {
     static SHARED: Mutex<BTreeMap<PathBuf, Arc<Mutex<Backoff>>>> = Mutex::new(BTreeMap::new());
@@ -247,7 +266,7 @@ pub(in crate::t3_handoff) fn deliver_shared(
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return Err("t3_busy"),
     };
-    deliver(root, node, only, &mut backoff, now, notify)
+    deliver(root, node, only, &mut backoff, clock, notify)
 }
 
 pub(super) fn retry(
@@ -256,7 +275,7 @@ pub(super) fn retry(
     node: &str,
     only: Option<&Pending>,
 ) -> bool {
-    deliver_shared(root, node, only, Instant::now(), |peer, cancel| {
+    deliver_shared(root, node, only, Instant::now, |peer, cancel| {
         send(b, root, peer, &json!({"cancel":cancel}), false, || true)
     })
     .unwrap_or(false)

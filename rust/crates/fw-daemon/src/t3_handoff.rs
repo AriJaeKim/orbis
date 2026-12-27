@@ -65,6 +65,16 @@ pub(crate) struct Record {
     // Local outbox, committed atomically with the confirmed launch ID.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     profile_pending: bool,
+    // Local delivery state, never sent to a peer (see `wire`).
+    // The source has no acknowledgement of the first publication yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unacked: bool,
+    // The standby's completed receipt reached the source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    receipt_acked: bool,
+    // Forgotten on the standby, kept only until its receipt is delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dismissed: bool,
 }
 
 pub(crate) fn host(name: &str) -> bool {
@@ -146,6 +156,16 @@ impl Record {
         self.checkpoint.tombstone_target_node.is_some()
     }
 
+    /// The record as peers know it. Older peers reject unknown fields.
+    fn wire(&self) -> Self {
+        Self {
+            unacked: false,
+            receipt_acked: false,
+            dismissed: false,
+            ..self.clone()
+        }
+    }
+
     fn valid(&self) -> bool {
         let c = &self.checkpoint;
         let mut clean = c.clone();
@@ -159,6 +179,9 @@ impl Record {
             && (!self.profile_pending || (!self.originated_here && c.resumed_thread_id.is_some()))
             && (!self.stopping || !self.released())
             && (!self.snapshot_pending || (self.originated_here && self.stopping))
+            && (!self.unacked || (self.originated_here && !self.released() && !self.stopping))
+            && (!(self.receipt_acked || self.dismissed)
+                || (!self.originated_here && c.resumed_thread_id.is_some()))
             && (if c.resumed_thread_id.is_some() {
                 self.released() && c.active_node == self.standby && self.pending_project.is_none()
             } else {
@@ -215,6 +238,13 @@ fn save_rows(root: &Path, rows: &mut Vec<Record>) -> Result<()> {
     rows.retain(|r| {
         r.profile_pending || r.checkpoint.resumed_thread_id.is_none() || r.checkpoint.updated_at_secs >= cutoff
     });
+    // A forgotten receipt is already fenced, so it yields to live checkpoints.
+    while rows.len() > MAX_ROWS {
+        let Some(i) = rows.iter().position(|r| r.dismissed) else {
+            break;
+        };
+        rows.remove(i);
+    }
     validate(rows)?;
     let bytes = serde_json::to_vec(rows).map_err(|_| UNAVAILABLE)?;
     if bytes.len() > MAX_BYTES {
@@ -226,7 +256,9 @@ fn save_rows(root: &Path, rows: &mut Vec<Record>) -> Result<()> {
 // Before the launch result is durably recorded its thread ID is unknown.
 // Fence restricted transfers until replay of the same request identifies it.
 fn awaiting_profile(r: &Record, id: &str) -> bool {
-    (r.pending_project.is_some() && t3_chat::transfer::excluded(&r.checkpoint))
+    (!r.dismissed
+        && r.pending_project.is_some()
+        && t3_chat::transfer::excluded(&r.checkpoint))
         || (r.profile_pending && r.checkpoint.resumed_thread_id.as_deref() == Some(id))
 }
 
@@ -265,11 +297,18 @@ fn forget(root: &Path, local: &str, expected: &Record) -> Result<()> {
         {
             return Err("t3_forget_fenced");
         }
+        let c = &r.checkpoint;
         if r.originated_here {
-            let c = &r.checkpoint;
-            watermark::record(root, local, &c.source_thread_id, c.epoch)?;
+            watermark::retire(root, c.epoch)?;
+        } else {
+            // The source may replay its release until it has the receipt.
+            watermark::record(root, &c.source_node, &c.source_thread_id, c.epoch)?;
         }
-        rows.remove(i);
+        if r.originated_here || r.receipt_acked {
+            rows.remove(i);
+        } else {
+            rows[i].dismissed = true;
+        }
         Ok(())
     })
 }
@@ -325,6 +364,14 @@ fn apply(
             {
                 return Err(STALE);
             }
+            // A receipt for a mirror this source already forgot is complete.
+            if c.source_node == local
+                && c.resumed_thread_id.is_some()
+                && c.epoch <= watermark::floor(root)?
+                && !rows.iter().any(|r| r.checkpoint.source_thread_id == c.source_thread_id)
+            {
+                return Ok(());
+            }
             accept(rows, local, sender, *record)
         }
         Message::Cancel { cancel } => {
@@ -342,10 +389,21 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
     // Older peers carry the restriction only in the checkpoint text.
     incoming.checkpoint.ml_tainted |= t3_chat::transfer::excluded(&incoming.checkpoint);
     incoming.checkpoint.sanitize()?;
+    incoming.unacked = false;
+    incoming.receipt_acked = false;
+    incoming.dismissed = false;
     if !incoming.valid() || incoming.profile_pending || incoming.stopping || incoming.pending_project.is_some() {
         return Err(INVALID);
     }
     let c = &incoming.checkpoint;
+    if rows.iter().any(|r| duplicate(r, &incoming, local, sender)) {
+        return Ok(());
+    }
+    rows.retain(|r| {
+        !(r.dismissed
+            && r.checkpoint.source_thread_id == c.source_thread_id
+            && r.checkpoint.epoch < c.epoch)
+    });
     let old = rows
         .iter_mut()
         .find(|r| r.checkpoint.source_thread_id == c.source_thread_id);
@@ -394,6 +452,32 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
         return Err(INVALID);
     }
     Ok(())
+}
+
+/// An authenticated replay of what is already stored: another daemon sharing the
+/// state directory published first, or the reply was lost. Acknowledge it.
+fn duplicate(stored: &Record, incoming: &Record, local: &str, sender: &str) -> bool {
+    let (old, c) = (&stored.checkpoint, &incoming.checkpoint);
+    if !old.same(&c.source_node, &c.source_thread_id)
+        || old.epoch != c.epoch
+        || stored.standby != incoming.standby
+    {
+        return false;
+    }
+    if c.source_node == local && incoming.standby == sender {
+        stored.originated_here
+            && c.resumed_thread_id.is_some()
+            && old.resumed_thread_id == c.resumed_thread_id
+            && old.active_node == c.active_node
+    } else if c.source_node == sender && incoming.standby == local {
+        // Auto-resume is the standby's own choice and restrictions only accumulate.
+        let mut payload = c.clone();
+        payload.auto_failover = old.auto_failover;
+        payload.ml_tainted |= t3_chat::transfer::excluded(old);
+        !stored.originated_here && c.resumed_thread_id.is_none() && *old == payload
+    } else {
+        false
+    }
 }
 
 /// Hold the cross-process lock through launch. Pin the project before crossing

@@ -91,3 +91,16 @@ fn an_older_scan_cannot_overwrite_a_newer_one() {
     cache.publish_scan(cache.begin_scan(), None, Duration::ZERO);
     assert_eq!(lock(&cache.state).threads, None);
 }
+
+#[test]
+fn a_scheduled_refresh_takes_its_ticket_before_it_runs() {
+    let dir = TempDir::new("t3-view-ticket");
+    let live = LiveServices::new().with_daemon_dir(dir.path());
+    // Scheduled while there were no links, then delayed.
+    let delayed = scheduled_refresh(&live, false);
+    let newer = live.t3_view.begin_scan();
+    live.t3_view
+        .publish_scan(newer, Some(json!(["linked"])), Duration::ZERO);
+    delayed();
+    assert_eq!(lock(&live.t3_view.state).threads, Some(json!(["linked"])));
+}

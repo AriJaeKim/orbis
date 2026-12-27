@@ -116,6 +116,24 @@ The state is in `config-sync.json` in the daemon state directory. Do not copy it
 computer. `GET /v1/peers` returns the status under `config_sync`. `POST /v1/peers` accepts the
 actions `set_role` and `sync_config`. Peer sessions use `/v1/peers?scope=config_sync`.
 
+### Preview a config archive
+
+You can download a signed copy of the current config snapshot and check it later on the same
+computer. This works through the local API only. It never applies settings.
+
+The computer needs an active signing key. Create one with `POST /v1/peers/identity/host` and
+`{"action":"init","peer_id":"desk.example.ts.net"}`, using its own name.
+
+1. Send `POST /v1/export/info` with `{"sections":["config_archive"]}` and save the `content`
+   field of the reply.
+2. Send that content, unchanged, to `POST /v1/import/service`. The reply holds `config`,
+   `revision`, `current_revision`, `stale` and `applied: false`. `stale` is true when the archive
+   is older than the stored snapshot.
+
+The archive is limited to 16 KiB. A larger one fails with `config_archive_too_large`. Without a
+key or a readable snapshot, export fails with `config_archive_unavailable`. A changed archive, or
+one signed by another computer or an earlier key, fails with `invalid_config_archive`.
+
 ## Signed peer requests
 
 Use Peer security on the web dashboard or desktop to manage keys and choose a verification mode.
@@ -296,6 +314,7 @@ expires after seven days. Until then, that thread cannot be mirrored again to th
 The standby remembers recent cancellations and rejects older checkpoints for them.
 The source also keeps the last forgotten epoch, so a new mirror ranks above it after a clock correction.
 If the standby still answers a new mirror as stale, mirroring fails and the local entry is removed.
+Until the standby acknowledges a new mirror, the source resends it and will not stop the thread.
 Finished entries expire after 30 days on the next store update. Shutdown waits up to
 1.5 seconds for transfers. The next start retries pending stops.
 

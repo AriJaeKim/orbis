@@ -38,8 +38,10 @@ pub(crate) struct ViewCache {
     // Held across load and publish so that an older file read never lands last.
     writer: Mutex<()>,
     refreshing: AtomicBool,
-    /// Issued in scan start order, so a slow older scan cannot publish last.
+    /// Issued when a scan is requested, so an older request cannot publish last.
     scans: AtomicU64,
+    /// Set once, when this daemon begins shutting down.
+    pub(super) stopping: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,7 +70,7 @@ impl ViewCache {
 
     fn render(&self, has_links: bool) -> Option<Value> {
         let state = lock(&self.state);
-        let rows = state.rows.as_ref()?;
+        let rows: Vec<&Record> = state.rows.as_ref()?.iter().filter(|r| !r.dismissed).collect();
         if !has_links && rows.is_empty() {
             return None;
         }
@@ -84,15 +86,10 @@ pub(crate) fn view(live: &LiveServices, has_links: bool) -> Option<Value> {
         && cache.due(POLL_REFRESH)
         && !cache.refreshing.swap(true, Ordering::AcqRel)
     {
-        let owned = live.clone();
-        // A failed spawn drops the closure, and the guard with it.
-        let guard = Refreshing(live.clone());
+        let refresh = scheduled_refresh(live, has_links);
         let _ = std::thread::Builder::new()
             .name("fw-t3-view".into())
-            .spawn(move || {
-                let _guard = guard;
-                reload(&owned, has_links);
-            });
+            .spawn(refresh);
     }
     cache.render(has_links)
 }
@@ -101,6 +98,18 @@ struct Refreshing(LiveServices);
 impl Drop for Refreshing {
     fn drop(&mut self) {
         self.0.t3_view.refreshing.store(false, Ordering::Release);
+    }
+}
+
+/// The ticket is taken now, while `has_links` is current, not when the thread runs.
+fn scheduled_refresh(live: &LiveServices, has_links: bool) -> impl FnOnce() + Send + 'static {
+    let owned = live.clone();
+    // A failed spawn drops the closure, and the guard with it.
+    let guard = Refreshing(live.clone());
+    let ticket = live.t3_view.begin_scan();
+    move || {
+        let _guard = guard;
+        scan(&owned, has_links, ticket);
     }
 }
 
@@ -117,8 +126,11 @@ fn reload_rows(live: &LiveServices) {
 
 /// Reload everything on the calling thread. Never call this from a GET handler.
 pub(crate) fn reload(live: &LiveServices, has_links: bool) {
+    scan(live, has_links, live.t3_view.begin_scan());
+}
+
+fn scan(live: &LiveServices, has_links: bool, ticket: u64) {
     reload_rows(live);
-    let ticket = live.t3_view.begin_scan();
     let started = Instant::now();
     let threads = live
         .bridge_userdata
