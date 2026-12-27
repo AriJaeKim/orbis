@@ -552,3 +552,19 @@ test('retrying an unrelated failure leaves another failure\'s pause in memory an
   assert.deepEqual(sent, [unrelated, owner, followUp]);
   assert.deepEqual(await outbox.list(), []);
 });
+
+test('cancelling a follow-up leaves the pause with the row that owns it', async t => {
+  const f = fixture(t, async () => response({ ok: true, reply: 'done' }));
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  assert.equal(await box.cancel(first), true);
+  const rows = await outbox.list();
+  assert.deepEqual(rows.map(row => [row.clientRequestId, row.unconfirmed]), [[parent, true], [last, undefined]]);
+  assert.equal((await outbox.requeue(parent)).paused, false);
+});

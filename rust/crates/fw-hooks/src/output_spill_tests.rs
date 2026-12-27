@@ -436,3 +436,18 @@ fn final_envelope_counts_escaped_bytes_and_newline() {
     assert!(envelope["hookSpecificOutput"]["additionalContext"].as_str().unwrap().starts_with('日'));
     assert!(fit_context(&mut envelope, 2).is_none());
 }
+
+#[test]
+fn bracketed_spill_directory_is_never_cut_into_a_partial_path() {
+    use crate::core_compat::json::to_python_json_compact;
+    let header = r"[x output truncated — 9 chars; full content saved to C:\[dev]\spill\a.txt]";
+    let text = format!("{header}\n--- head ---\nabc");
+    let fit = |end: usize| {
+        let cap = to_python_json_compact(&serde_json::json!(&text[..end])).len();
+        let mut envelope = serde_json::json!({"hookSpecificOutput": {"additionalContext": text}});
+        fit_context(&mut envelope, cap).unwrap();
+        envelope["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(fit(header.find(r"\spill").unwrap()), "[output truncated]");
+    assert_eq!(fit(header.len()), header);
+}

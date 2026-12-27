@@ -27,8 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Allow the final peer RPC a bounded wait after scheduler shutdown.
-const HANDOFF_BUDGET: Duration = Duration::from_millis(1500);
+/// How long shutdown waits for the lease handoff. A renewal already under way has
+/// to finish first (peer and witness calls, each bounded), and the drain, its
+/// acknowledgment and the lost-reply recovery need up to three more peer calls.
+const HANDOFF_BUDGET: Duration = Duration::from_secs(15);
 /// How long a restart waits for its workers. The process then exits anyway, long before the
 /// relaunch helper gives up.
 const RESTART_JOIN_BUDGET: Duration = Duration::from_secs(20);
@@ -36,7 +38,8 @@ const RESTART_JOIN_BUDGET: Duration = Duration::from_secs(20);
 const DETACHED_BUDGET: Duration = Duration::from_secs(3);
 const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
 const _: () = assert!(
-    RESTART_JOIN_BUDGET.as_secs() + DETACHED_BUDGET.as_secs() < relaunch::RELAUNCH_WAIT_S / 2
+    RESTART_JOIN_BUDGET.as_secs() + DETACHED_BUDGET.as_secs() + HANDOFF_BUDGET.as_secs()
+        < relaunch::RELAUNCH_WAIT_S / 2
 );
 
 /// Background workers of the loop, stopped in field order.
@@ -180,8 +183,10 @@ pub(super) fn finish<T: Send + 'static>(
         }
     });
     // Keep the lease through the scheduler's final commit and retry flush.
-    if let Some(done) = exit.handoff.and_then(|b| b.drain_lease()) {
-        let _ = done.recv_timeout(HANDOFF_BUDGET);
+    if let Some(done) = exit.handoff.and_then(|b| b.drain_lease())
+        && done.recv_timeout(HANDOFF_BUDGET) == Err(RecvTimeoutError::Timeout)
+    {
+        eprintln!("fw-daemon: failover handoff timed out; the peer may have to wait for the lease to expire");
     }
     outcome(exit.restarting, exit.stop, exit.dir)
 }

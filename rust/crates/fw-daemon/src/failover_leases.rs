@@ -456,6 +456,14 @@ impl WorkloadBalancer {
         (term > 0 && term <= lease.epoch).then_some(Some(term)).ok_or("lease_fenced")
     }
 
+    /// The term this computer owns on disk, whether or not its vote is current.
+    pub(crate) fn owned_term(&self) -> Option<u64> {
+        let state = self.fence.read()?;
+        let lease = state.local.lease.as_ref()?;
+        (!lease.draining && lease.owner_node == state.local.node_id)
+            .then(|| state.owner_epoch.unwrap_or(lease.epoch))
+    }
+
     // Serialize a local sink commit with durable ownership changes. Never hold
     // this lock during lease replication or while waiting for a provider.
     pub(crate) fn schedule_writer(&self, epoch: u64) -> Result<fw_core::storage::SidecarLock, &'static str> {

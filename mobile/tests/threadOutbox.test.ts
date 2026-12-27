@@ -559,3 +559,90 @@ test('a provisional steer cannot clear the failed parent pause', async () => {
   calls[2].finish(receipt(2));
   await flush();
 });
+
+// Runs a box whose route write can be delayed or failed on demand.
+function routedBox() {
+  const calls: { path: string; body: Record<string, string>; finish(data: unknown, status?: number): void }[] = [];
+  const transport: DaemonFetch = (url, init) => new Promise(resolve => {
+    calls.push({
+      path: new URL(url).pathname, body: JSON.parse(init.body!),
+      finish: (data, status = 200) => resolve({ ok: status >= 200 && status < 300, status, json: async () => data }),
+    });
+  });
+  const route = { write: async () => {} };
+  const durable = {
+    async enqueue() { return randomUUID(); },
+    async discard() {}, async markFailed() {}, async resumeThread() {},
+    async requeue(id: string) { return { id, paused: false, ahead: [] }; },
+    async setDelivery() { await route.write(); },
+  };
+  const clock = { now: 0 };
+  const box = new ThreadOutbox('thread:a', { client: createDaemonClient(connection, transport), durable, now: () => clock.now });
+  boxes.push(box);
+  box.setOnline(true);
+  return { box, calls, route, clock };
+}
+
+test('a follow-up cannot pass a message that is still being turned into a steer', async () => {
+  const { box, calls, route } = routedBox();
+  let saved = () => {};
+  route.write = () => new Promise<void>(resolve => { saved = resolve; });
+  await submit(box, 'first');
+  calls[0].finish(busy, 409);
+  await flush();
+  route.write = async () => {};
+  await submit(box, 'second');
+  assert.equal(calls.length, 1);
+  saved();
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].path, steer);
+  assert.equal(calls[1].body.message, 'first');
+});
+
+test('an unbound provisional steer waits for an explicit retry', async () => {
+  const { box, calls, clock } = routedBox();
+  await submit(box, 'first');
+  calls[0].finish(busy, 409);
+  await flush();
+  const id = calls[1].body.requestId;
+  calls[1].finish({ schema_version: 1, replayed: true, state: 'in_flight', client_request_id: id }, 202);
+  await flush();
+  clock.now = AUTO_RETRY_MS;
+  box.nudge();
+  assert.equal(calls.length, 2);
+  assert.equal(box.snapshot().failed[0].id, id);
+  await box.retry(id);
+  assert.equal(calls[2].body.requestId, id);
+});
+
+test('a storage error on a message that was never admitted reads as not sent', async () => {
+  const full = async () => { throw new Error('disk full'); };
+  // Refused as busy, then the steer route cannot be saved.
+  const busyRoute = routedBox();
+  busyRoute.route.write = full;
+  await submit(busyRoute.box, 'first');
+  busyRoute.calls[0].finish(busy, 409);
+  await flush();
+  // A steer definitively refused, then the prompt route cannot be saved.
+  const refused = routedBox();
+  await submit(refused.box, 'first');
+  refused.calls[0].finish(busy, 409);
+  await flush();
+  refused.route.write = full;
+  refused.calls[1].finish(idle, 409);
+  await flush();
+  // A queued follow-up whose steer route cannot be saved.
+  const queued = routedBox();
+  queued.route.write = full;
+  await submit(queued.box, 'parent');
+  await submit(queued.box, 'follow up');
+  await submit(queued.box, 'next');
+  const { thread_id, requestId } = queued.calls[1].body;
+  queued.calls[1].finish({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+    queued_count: 1, steer: { id: 'steer_abc', status: 'waiting', target_id: thread_id, requestId } });
+  await flush();
+  for (const { box } of [busyRoute, refused, queued]) {
+    assert.equal(box.snapshot().failed[0].error, 'disk full Not sent.');
+  }
+});

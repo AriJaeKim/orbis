@@ -359,3 +359,27 @@ fn pages_are_selected_against_the_configured_answer_cap() {
     assert_eq!(page.unwrap(), json!({"preview":true}));
     assert_eq!(paths, ["/v1/threads/t?max_bytes=1024", "/v1/threads/t?preview=1"]);
 }
+
+#[test]
+fn oversized_preview_is_shortened_and_keeps_its_cursor() {
+    let cap = 1024;
+    let args = validated("thread_read", json!({"id":"t"}));
+    let read = |preview: Value| {
+        let mut calls = 0;
+        read_page("/v1/threads/t", &args, cap, |_| {
+            calls += 1;
+            if calls == 1 { Err(http_error(413)) } else { Ok(preview.clone()) }
+        })
+    };
+    let preview = json!({"preview":true,"content_truncated":false,"older_cursor":"ef01",
+        "thread":{"messages":[{"id":"m","content":"界".repeat(768)}]}});
+    let page = read(preview).unwrap();
+    assert!(page.to_string().len() <= cap);
+    assert_eq!(page["older_cursor"], "ef01");
+    assert_eq!(page["content_truncated"], true);
+    assert!(page["thread"]["messages"][0]["content"].as_str().unwrap().starts_with('界'));
+    let (_, structured) = crate::compact::bound_tool_answer(page.clone(), page.to_string(), cap);
+    assert_eq!(structured, page);
+    let unfittable = read(json!({"older_cursor":"ef01","delegates":["x".repeat(cap)]}));
+    assert_eq!(unfittable.unwrap_err().payload["reason"], "thread_preview_too_large");
+}

@@ -124,13 +124,14 @@ impl ScheduleService {
 
     /// The writer check that settles a finished dispatch attempt.
     pub(super) fn settle_writer(
-        &self, epoch: u64,
+        &self, epoch: &mut u64,
     ) -> Result<Option<fw_core::storage::SidecarLock>, &'static str> {
         #[cfg(test)]
         if let Some(hook) = BEFORE_WRITER_CHECK.take() {
             hook();
         }
-        self.guard_writer(epoch)
+        *epoch = self.adopt_first_term(*epoch);
+        self.guard_writer(*epoch)
     }
 
     /// Run `hook` once, after this thread's next attempt and before its writer check.
@@ -139,18 +140,17 @@ impl ScheduleService {
         BEFORE_WRITER_CHECK.set(Some(Box::new(hook)));
     }
 
-    // A previously standalone busy attempt never held a fleet reservation.
-    // Acquire its first term once for the batch. Never retag a fleet attempt.
-    pub(super) fn bind_standalone_retries(&self, runs: &mut [DueScheduleRun]) {
-        if self.failover.get().is_some()
-            && runs.iter().any(|run| run.routing.fence_epoch == 0)
-            && self.check_lease().is_ok()
-            && let Some(epoch) = self.store.fleet_epoch()
+    /// Epoch 0 was never part of a term. If pairing has since made this computer
+    /// the owner, the run or its result moves to that first term, including one
+    /// already in flight. A bound term is never retagged.
+    pub(super) fn adopt_first_term(&self, epoch: u64) -> u64 {
+        if epoch == 0
+            && let Some(term) = self.failover.get().and_then(|b| b.owned_term())
         {
-            for run in runs.iter_mut().filter(|r| r.routing.fence_epoch == 0) {
-                run.routing.fence_epoch = epoch;
-            }
+            self.store.set_fleet_epoch(term);
+            return term;
         }
+        epoch
     }
 
     pub(super) fn guard_writer(
@@ -175,6 +175,11 @@ impl ScheduleService {
         #[cfg(test)]
         if let Some(hook) = BEFORE_LAUNCH_GUARD.take() {
             hook();
+        }
+        // Paired after this run was prepared as standalone. Nothing was
+        // submitted, so retry it with a reservation in the first term.
+        if epoch == 0 && self.adopt_first_term(epoch) != 0 {
+            return Err("authority_unavailable");
         }
         self.guard_writer(epoch)
     }
@@ -228,7 +233,7 @@ impl ScheduleService {
         if outputs.iter().any(|o| o.fence_epoch != epoch) {
             return Err(CommitError::Store(ScheduleError::Io("mixed lease terms".into())));
         }
-        let _guard = match self.guard_writer(epoch) {
+        let _guard = match self.guard_writer(self.adopt_first_term(epoch)) {
             Ok(guard) => guard,
             Err("term_changed") => {
                 for item in outcomes {

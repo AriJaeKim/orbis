@@ -200,7 +200,31 @@ fn read_page(
         Ok(page) if page.to_string().len() > budget => {}
         result => return result,
     }
-    get(&format!("{route}?preview=1{cursor}"))
+    fit_preview(get(&format!("{route}?preview=1{cursor}"))?, budget)
+}
+
+// Generic truncation would drop `older_cursor`, so shorten the message itself.
+fn fit_preview(mut page: Value, budget: usize) -> Result<Value, ToolOutput> {
+    const CONTENT: &str = "/thread/messages/0/content";
+    if page.to_string().len() <= budget {
+        return Ok(page);
+    }
+    let too_large = || tool_error("thread_preview_too_large");
+    let content = page.pointer(CONTENT).and_then(Value::as_str).ok_or_else(too_large)?.to_owned();
+    page["content_truncated"] = json!(true);
+    let set = |page: &mut Value, end: usize| {
+        if let Some(slot) = page.pointer_mut(CONTENT) {
+            *slot = json!(&content[..end]);
+        }
+    };
+    let ends: Vec<usize> = content.char_indices().map(|(end, _)| end).collect();
+    let fitting = ends.partition_point(|&end| {
+        set(&mut page, end);
+        page.to_string().len() <= budget
+    });
+    let end = *fitting.checked_sub(1).and_then(|i| ends.get(i)).ok_or_else(too_large)?;
+    set(&mut page, end);
+    Ok(page)
 }
 
 fn run_prompt(

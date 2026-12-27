@@ -344,3 +344,34 @@ fn an_ordinary_stop_admits_no_new_scheduled_work_while_the_serving_pool_drops() 
     assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
     assert!(gate.try_enter(crate::runtime::admission::WorkKind::Schedule).is_err());
 }
+
+#[test]
+fn shutdown_waits_out_a_slow_renewal_and_still_hands_the_lease_off() {
+    use crate::failover_leases::tests::{after_vote, draining, pair, poll};
+    let (a, b) = pair();
+    let (persisted, waiting) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    after_vote(&a, move || {
+        persisted.send(()).unwrap();
+        // Longer than the 1.5 s handoff wait that used to include this renewal.
+        let _ = held.recv_timeout(BUDGET);
+        true
+    });
+    let renewing = a.clone();
+    let renewal = thread::spawn(move || poll(&renewing));
+    waiting.recv_timeout(STARTED).unwrap();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(2_500));
+        release.send(()).unwrap();
+    });
+    let dir = temp_root("fw-shutdown-handoff");
+    let (stop, gate) = (AtomicBool::new(true), AdmissionGate::default());
+    let exit = Exit {
+        dir: &dir, stop: &stop, restarting: false, gate: &gate,
+        sessions: None, http: None, handoff: Some(a.clone()),
+    };
+    finish(exit, (), workers());
+    assert!(draining(&b), "the daemon would have exited before the peer got the drain");
+    releaser.join().unwrap();
+    renewal.join().unwrap();
+}

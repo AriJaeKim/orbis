@@ -40,7 +40,14 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
       // The failed parent may be the only durable evidence of the pause.
       // Transfer it atomically so a restart cannot replay its follow-ups.
       return settle(db => transaction(db, async () => {
+        const owned = (await db.getAllAsync(`SELECT 1 FROM durable_outbox
+          WHERE client_request_id=? AND json_extract(payload,'$.unconfirmed')`, id)).length;
         await remove(db);
+        // Another row may still hold the pause. If none does, as after a failed
+        // write of the failure itself, the follow-ups have to take it over.
+        if (!owned && (await db.getAllAsync(`SELECT 1 FROM durable_outbox
+          WHERE json_extract(payload,'$.threadId')=? AND json_extract(payload,'$.unconfirmed')`,
+          pause.threadId)).length) return;
         await db.runAsync(`UPDATE durable_outbox SET payload=json_set(payload,'$.unconfirmed',json('true'))
           WHERE state='pending' AND json_extract(payload,'$.threadId')=?`, pause.threadId);
       }));

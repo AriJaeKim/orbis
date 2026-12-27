@@ -261,7 +261,7 @@ impl ScheduleService {
 
     pub(super) fn dispatch_runs(
         &self,
-        mut runs: Vec<DueScheduleRun>,
+        runs: Vec<DueScheduleRun>,
         now_ms: i64,
         started: std::time::Instant,
         mut report: ScheduleTickReport,
@@ -276,9 +276,12 @@ impl ScheduleService {
         let mut commit_claims: Vec<(String, crate::storage::FileLock)> = Vec::new();
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
-        self.bind_standalone_retries(&mut runs);
         for run in &runs {
-            let epoch = run.routing.fence_epoch;
+            // Pairing can arrive at any point in a batch: bind just before the check.
+            let mut run = run.clone();
+            run.routing.fence_epoch = self.adopt_first_term(run.routing.fence_epoch);
+            let run = &run;
+            let mut epoch = run.routing.fence_epoch;
             if self.awaits_first_term(epoch) {
                 self.requeue_vote_gap(run, now_ms);
                 report.deferred_busy += 1;
@@ -493,7 +496,7 @@ impl ScheduleService {
                 retries.running.remove(&run.occurrence_id);
                 retries.boot_ms()
             };
-            let writer = self.settle_writer(epoch);
+            let writer = self.settle_writer(&mut epoch);
             if matches!(writer, Err("term_changed")) {
                 if let Some(ticket) = ticket {
                     let _ = if attempt.launched() { ticket.unknown() } else { ticket.release() };

@@ -346,12 +346,13 @@ export class ThreadOutbox {
     }
   }
 
-  private failed(item: Submission, error: unknown) {
+  // notSent: the daemon never got this message, or definitively refused it.
+  private failed(item: Submission, error: unknown, notSent = false) {
     const conflictCode = idConflict(error);
     const detail = conflictCode ? ID_CONFLICT_TEXT
       : error instanceof InvalidDaemonResponse ? 'The daemon answered without a usable receipt.'
       : error instanceof Error ? error.message : 'Request failed.';
-    const text = detail + (selfExplanatory(error) ? '' : UNCONFIRMED);
+    const text = detail + (selfExplanatory(error) ? '' : notSent ? ' Not sent.' : UNCONFIRMED);
     this.update({
       failed: [...this.state.failed, { ...item, needsNewId: !!conflictCode, error: text }],
       // A pending steer can still be refused and return to the queue.
@@ -407,14 +408,16 @@ export class ThreadOutbox {
         // A turn may have started on another device. No local promise tracks its end.
         if (this.online && !this.disposed && this.state.prompt?.probeOnBusy) {
           const steer = { ...item, steer: true, probeOnBusy: false };
-          try {
-            await this.durable.setDelivery(item.id, 'steer');
-            this.update({ prompt: undefined, steering: steer });
-            if (!this.disposed) void this.steer(steer);
-          } catch (failure) {
-            this.update({ prompt: undefined });
-            this.failed(item, failure);
+          // Take the steering slot before any await, so no follow-up can pass this message.
+          this.update({ prompt: undefined, steering: steer });
+          try { await this.durable.setDelivery(item.id, 'steer'); }
+          catch (failure) {
+            this.update({ steering: undefined });
+            this.failed(item, failure, true);
+            this.drain();
+            return;
           }
+          if (!this.disposed) void this.steer(steer);
           return;
         }
         this.hold(item, 'busy');
@@ -431,12 +434,14 @@ export class ThreadOutbox {
     let release = false;
     const finalPause = () => this.state.held === 'unconfirmed'
       && !this.state.queue.length && !this.state.saving.length;
+    let transmitting = false;
     try {
       if (!item.steer) {
         await this.durable.setDelivery(item.id, 'steer', item.steerFor);
         if (this.disposed) return;
         item = { ...item, steer: true };
       }
+      transmitting = true;
       const { status } = await this.client.steerThread(this.threadId, item.text, item.id, item.steerFor);
       const atomic = finalPause();
       // Drop the hold before the await, so a message submitted meanwhile is not covered by it.
@@ -449,7 +454,7 @@ export class ThreadOutbox {
         try { await this.durable.setDelivery(item.id, 'prompt'); }
         catch (failure) {
           this.update({ steering: undefined });
-          this.failed(item, failure);
+          this.failed(item, failure, true);
           return;
         }
         const queue = [...this.state.queue];
@@ -457,11 +462,13 @@ export class ThreadOutbox {
         const afterParent = queue.findIndex(entry => entry.id === item.steerFor) + 1;
         queue.splice(afterParent, 0, { ...item, steer: false, steerFor: undefined, probeOnBusy: false });
         this.update({ queue });
-      } else if (error instanceof DaemonError && error.code === 'prompt_pending') {
+      } else if (item.steerFor && error instanceof DaemonError && error.code === 'prompt_pending') {
+        // Only a turn-bound steer is safe to repeat unattended. An unbound one could
+        // land in a later turn, so it waits for an explicit Retry.
         this.hold(item, 'busy', error.message);
       } else {
         release = this.state.held === 'unconfirmed';
-        this.failed(item, error);
+        this.failed(item, error, !transmitting);
       }
     }
     release ||= this.state.held === 'unconfirmed';

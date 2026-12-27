@@ -431,3 +431,59 @@ fn a_run_deferred_before_pairing_waits_out_a_vote_gap() {
     assert_eq!(dev.drain_manual(now + 4).succeeded, 1);
     assert_eq!(stored().run_history[0].status, OccurrenceStatus::Succeeded);
 }
+
+#[test]
+fn pairing_during_a_batch_keeps_every_standalone_run() {
+    use crate::failover_leases::tests::{alone, join};
+    /// Pairs while the first run is in flight, so the second is still queued.
+    struct PairDuringDispatch(Arc<crate::workload_balancer::WorkloadBalancer>, Mutex<bool>);
+    impl ScheduleDispatcher for PairDuringDispatch {
+        fn durable_claim(&self) -> bool { true }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            if std::mem::take(&mut *self.1.lock().unwrap()) {
+                std::mem::forget(join(&self.0));
+            }
+            Ok("accepted".into())
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("pair-mid-batch");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(
+        dir.path(), Box::new(PairDuringDispatch(a.clone(), Mutex::new(true))),
+    )
+    .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let jobs = ["first", "second"]
+        .map(|name| create_oneshot_schedule(dev.store(), name, ExecutionMode::Direct, now));
+    for job in &jobs {
+        dev.request_manual_run(&job.id, now + 1).unwrap();
+    }
+    let report = dev.drain_manual(now + 2);
+    assert_eq!((report.succeeded, report.failed), (2, 0), "{report:?}");
+    for job in &jobs {
+        let stored = dev.store().get(&job.id).unwrap().unwrap();
+        assert_eq!(stored.run_history[0].status, OccurrenceStatus::Succeeded, "{}", job.name);
+    }
+}
+
+#[test]
+fn pairing_before_the_launch_guard_retries_the_run_in_the_first_term() {
+    use crate::failover_leases::tests::{alone, join};
+    let dir = crate::storage::tests::TempDir::new("pair-before-launch");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(DurableToggleDispatcher::default()))
+        .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "late-pair", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    let pairing = a.clone();
+    ScheduleService::before_launch_guard(move || std::mem::forget(join(&pairing)));
+    let report = dev.drain_manual(now + 2);
+    assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");
+    let report = dev.drain_manual(now + 3);
+    assert_eq!((report.succeeded, report.failed), (1, 0), "{report:?}");
+}

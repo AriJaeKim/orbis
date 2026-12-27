@@ -580,7 +580,9 @@ pub(crate) fn fit_context(envelope: &mut Value, quoted_bytes: usize) -> Option<(
     let end = *ends.get(count.checked_sub(1)?)?;
     if end == 0 { return None; }
     let mut prefix = &text[..end];
-    if text.lines().next()?.contains("full content saved to ") && !prefix.contains(']') {
+    // The path may itself hold brackets: keep it only if the whole header line fits.
+    let header = text.lines().next()?;
+    if header.contains("full content saved to ") && end < header.len() {
         prefix = "[output truncated]";
         if prefix.len() + 2 > quoted_bytes { return None; }
     }

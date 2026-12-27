@@ -406,6 +406,10 @@ fn drain_waits_for_a_renewal_the_peer_persisted_but_this_computer_has_not() {
     assert_eq!(current(&b), current(&a));
 }
 
+pub(crate) fn draining(b: &WorkloadBalancer) -> bool {
+    current(b).draining
+}
+
 pub(crate) fn lose_vote(b: &WorkloadBalancer) {
     *b.fence.ready.lock().unwrap() = None;
 }
