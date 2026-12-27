@@ -350,6 +350,10 @@ fn delegate_task_descriptor() -> Value {
         super::delegate_lineage::schema_properties(),
     ) {
         props.extend(extra);
+        props.insert("sections".to_owned(), json!({
+            "type": "object", "additionalProperties": {"type": "string"},
+            "description": "Batch only. Optional text selected by each item's include list. Keep common objectives, constraints and criteria in prompt."
+        }));
         props.insert(super::delegate_batch::ITEMS.to_owned(), super::delegate_batch::schema_property());
     }
     let mut properties = super::dispatch_evaluate::task_properties();

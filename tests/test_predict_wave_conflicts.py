@@ -80,6 +80,27 @@ class WavePreflightTests(unittest.TestCase):
         self.assertEqual(report["pairs"][0]["status"], "clean")
         self.assertEqual(report["pairs"][0]["merge_conflicts"], [])
 
+    def test_compact_preserves_non_clean_records_and_counts_only_git_probes(self):
+        for refs, code in [(("first", "second", "other"), 1), (("docs-a", "docs-b", "other"), 0)]:
+            scopes = {"planned": ["new.rs"]}
+            full = self.run_plan(*refs, scopes=scopes, code=code)
+            compact = self.run_plan("--compact", *refs, scopes=scopes, code=code)
+            self.assertEqual(compact, {
+                "base": full["base"], "heads": full["heads"],
+                "candidates": sorted([*refs, "planned"]), "total_pairs": 6,
+                "probed_pairs": 3, "clean_count": 5, "ready": full["ready"],
+                "pairs": [p for p in full["pairs"] if p["status"] != "clean"],
+            })
+
+    def test_compact_clean_plan_and_invalid_input(self):
+        report = self.run_plan("--compact", scopes={"a": ["a"], "b": ["b"]})
+        self.assertEqual(report["pairs"], [])
+        self.assertEqual(report["clean_count"], 1)
+        self.assertEqual(report["probed_pairs"], 0)
+        self.assertIsNone(report["base"])
+        self.assertEqual(report["heads"], {})
+        self.assertEqual(self.run_plan("--compact", "first", code=2), self.run_plan("first", code=2))
+
     def test_all_pairs_and_all_conflicts_in_stable_order(self):
         refs = ["second", "other", "first"]
         report = self.run_plan(*refs, code=1)

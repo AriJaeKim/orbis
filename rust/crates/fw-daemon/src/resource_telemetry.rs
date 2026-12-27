@@ -19,6 +19,14 @@ pub(crate) fn empty_history() -> Value {
     json!({ "schema_version": SCHEMA_VERSION, "samples": [] })
 }
 
+pub(crate) fn latest(history: &Value, now_ms: u64) -> Value {
+    let sample = history["samples"].as_array().and_then(|samples| samples.last());
+    let age_ms = sample
+        .and_then(|sample| sample["sampled_at_ms"].as_u64())
+        .map(|timestamp| now_ms.saturating_sub(timestamp));
+    json!({"schema_version": SCHEMA_VERSION, "sample": sample, "age_ms": age_ms})
+}
+
 struct HostLoad {
     sampled_at: std::time::Instant,
     ram_pct: Option<f64>,
@@ -203,6 +211,16 @@ mod tests {
         AnalyticsStore, AnalyticsWorker, GroupBy, ScorecardQuery, day_range_to_utc_ms,
     };
     use crate::storage::tests::TempDir;
+
+    #[test]
+    fn latest_reports_age_without_history() {
+        assert_eq!(latest(&empty_history(), 20),
+            json!({"schema_version": SCHEMA_VERSION, "sample": null, "age_ms": null}));
+        let history = json!({"samples": [{"sampled_at_ms": 5}, {"sampled_at_ms": 12, "pid": 9}]});
+        assert_eq!(latest(&history, 20),
+            json!({"schema_version": SCHEMA_VERSION, "sample": history["samples"][1], "age_ms": 8}));
+        assert_eq!(latest(&history, 10)["age_ms"], 0);
+    }
 
     #[test]
     fn host_sample_emission_persists_fairness_and_fails_open() {

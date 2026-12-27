@@ -285,6 +285,10 @@ pub(super) fn respond(
         let value = resource_telemetry
             .map(crate::resource_telemetry::ResourceTelemetry::snapshot)
             .unwrap_or_else(|| Arc::new(crate::resource_telemetry::empty_history()));
+        if head.query == Some("view=latest") {
+            let now_ms = now.timestamp_millis().max(0) as u64;
+            return json_response(200, &crate::resource_telemetry::latest(&value, now_ms));
+        }
         return json_response(200, &value);
     }
     let analytics = |handler: fn(&Head, Option<&crate::analytics_sqlite::AnalyticsStore>, Option<&str>, DateTime<Utc>) -> Response| {
