@@ -166,15 +166,7 @@ impl ScheduleStore {
 }
 #[path = "schedules/dispatch_fence.rs"]
 mod dispatch_fence;
-use dispatch_fence::CommitError;
-
-fn by_epoch<T>(items: Vec<T>, epoch: impl Fn(&T) -> u64) -> impl Iterator<Item = Vec<T>> {
-    let mut batches = BTreeMap::<u64, Vec<T>>::new();
-    for item in items {
-        batches.entry(epoch(&item)).or_default().push(item);
-    }
-    batches.into_values()
-}
+use dispatch_fence::{CommitError, by_epoch};
 
 impl ScheduleService {
     pub(super) fn flush_pending_commits(&self, report: &mut ScheduleTickReport) {
@@ -287,7 +279,11 @@ impl ScheduleService {
         self.bind_standalone_retries(&mut runs);
         for run in &runs {
             let epoch = run.routing.fence_epoch;
-            if self.guard_writer(epoch).is_err() {
+            if let Err(reason) = self.guard_writer(epoch) {
+                if reason == "authority_unavailable" && self.requeue_refusal(run, now_ms) {
+                    report.deferred_busy += 1;
+                    continue;
+                }
                 self.discard_fenced(&run.occurrence_id);
                 report.failed += 1;
                 report.store_error = Some("lease_fenced".into());
@@ -561,9 +557,12 @@ impl ScheduleService {
                 Ok(Err(reason)) => {
                     if is_deferrable_admission(effective_mode, &reason) {
                         // Admission failed before recording or submitting a turn.
-                        let mut release_ok = writer.is_ok() && !journal_release_failed;
+                        // A vote gap prevents durable cleanup. Keep the claim
+                        // for retry under this same term instead.
+                        let mut release_ok = !journal_release_failed;
                         let mut settled_in_place = false;
                         if release_ok
+                            && writer.is_ok()
                             && !was_preclaimed
                             && has_file_claim
                             && let Some(path) = self.store.path.as_deref()
@@ -629,7 +628,7 @@ impl ScheduleService {
                         }
                         if release_ok {
                             let mut state = self.lock_retries();
-                            if was_preclaimed && let Some(lock) = run_claim.take() {
+                            if let Some(lock) = run_claim.take() {
                                 state.manual_claims.insert(run.occurrence_id.clone(), lock);
                             }
                             state.record_refusal(&run.occurrence_id, failed_boot_ms);
@@ -753,7 +752,7 @@ pub(super) fn admission_timeout(mode: ExecutionMode) -> &'static str {
 
 #[path = "schedules/artifacts.rs"]
 mod artifacts;
-pub(super) use artifacts::Output;
+pub(super) use artifacts::{Output, output_path};
 use artifacts::*;
 #[path = "schedules/stored_outputs.rs"]
 mod stored_outputs;
@@ -772,38 +771,6 @@ pub(super) fn target(raw: String) -> Result<String, ScheduleError> {
     crate::threads::validate_id(&raw)
         .map_err(|_| ScheduleError::InvalidInput("invalid target_thread_id".into()))?;
     Ok(raw)
-}
-
-fn sanitize_full(raw: &str) -> String {
-    let mut text = String::with_capacity(raw.len().min(LIMIT));
-    for ch in raw
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-    {
-        if text.len() + ch.len_utf8() > LIMIT {
-            while text.len() > LIMIT - MARKER.len() {
-                text.pop();
-            }
-            text.push_str(MARKER);
-            break;
-        }
-        text.push(ch);
-    }
-    text
-}
-
-// Canonical occurrence tokens contain colons, illegal in Windows file names.
-// The monotonic run number is unique within a schedule.
-pub(super) fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid schedule output id");
-    crate::threads::validate_id(id).map_err(|_| invalid())?;
-    let (_, number) = parse_occurrence_id(occ)
-        .filter(|(owner, _)| *owner == id)
-        .ok_or_else(invalid)?;
-    Ok(store
-        .with_file_name("schedule-outputs")
-        .join(id)
-        .join(format!("{number}.txt")))
 }
 
 #[cfg(test)]

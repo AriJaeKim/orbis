@@ -142,23 +142,40 @@ pub(super) fn finish<T: Send + 'static>(
         drop(serving);
         workers.shutdown();
     };
-    if exit.restarting {
-        let sessions = exit.sessions;
-        let cancel = || {
-            if let Some(sessions) = sessions {
-                sessions.cancel_all_running();
-            }
-        };
-        let settled = || {
-            exit.gate.held_work() == 0
-                && sessions.is_none_or(|sessions| sessions.drain_delegate_count() == Some(0))
-                && exit.http.is_none_or(|server| server.running_work().0 == Some(0))
-        };
-        interrupt_and_join(exit.gate, RESTART_JOIN_BUDGET, cancel, work);
-        wait_until(DETACHED_BUDGET, settled);
-    } else {
-        work();
-    }
+    // Keep renewing during joins, including when the serving pool is slow
+    // to drop. Disconnect wakes the poller immediately before handoff.
+    let (stop_polling, stopped) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        if let Some(balancer) = &exit.handoff {
+            scope.spawn(move || {
+                let interval = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(10) };
+                loop {
+                    balancer.poll_lease();
+                    if stopped.recv_timeout(interval) != Err(RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                }
+            });
+        }
+        let _stop_polling = stop_polling;
+        if exit.restarting {
+            let sessions = exit.sessions;
+            let cancel = || {
+                if let Some(sessions) = sessions {
+                    sessions.cancel_all_running();
+                }
+            };
+            let settled = || {
+                exit.gate.held_work() == 0
+                    && sessions.is_none_or(|sessions| sessions.drain_delegate_count() == Some(0))
+                    && exit.http.is_none_or(|server| server.running_work().0 == Some(0))
+            };
+            interrupt_and_join(exit.gate, RESTART_JOIN_BUDGET, cancel, work);
+            wait_until(DETACHED_BUDGET, settled);
+        } else {
+            work();
+        }
+    });
     // Keep the lease through the scheduler's final commit and retry flush.
     if let Some(done) = exit.handoff.and_then(|b| b.drain_lease()) {
         let _ = done.recv_timeout(HANDOFF_BUDGET);

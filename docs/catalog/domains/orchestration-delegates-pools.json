@@ -159,7 +159,7 @@
           "server.announce_shutdown()"
         ],
         [
-          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "rust/crates/fw-daemon/src/runtime/shutdown.rs",
           "b.drain_lease()"
         ],
         [

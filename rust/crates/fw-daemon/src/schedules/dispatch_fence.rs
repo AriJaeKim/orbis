@@ -1,6 +1,14 @@
 //! Bind dispatch, completion and delayed writes to one lease ownership term.
 use super::*;
 
+pub(super) fn by_epoch<T>(items: Vec<T>, epoch: impl Fn(&T) -> u64) -> impl Iterator<Item = Vec<T>> {
+    let mut batches = BTreeMap::<u64, Vec<T>>::new();
+    for item in items {
+        batches.entry(epoch(&item)).or_default().push(item);
+    }
+    batches.into_values()
+}
+
 pub(super) enum CommitError {
     Fenced,
     Store(ScheduleError),
@@ -40,6 +48,21 @@ impl ScheduleService {
             return Err("term_changed");
         }
         self.failover.get().map(|b| b.schedule_writer(epoch)).transpose()
+    }
+
+    // Manual drains and later runs in a batch can reach dispatch during
+    // a vote gap. Leave an existing refusal and its claim in the original term.
+    pub(super) fn requeue_refusal(&self, run: &DueScheduleRun, now_ms: i64) -> bool {
+        let mut state = self.lock_retries();
+        if !state.busy_since.contains_key(&run.occurrence_id) {
+            return false;
+        }
+        state.waiting.push(RetryEntry {
+            run: run.clone(),
+            ready_at_ms: now_ms,
+            admission_retry_boot_ms: None,
+        });
+        true
     }
 
     // Retries carry the original admission, even if this process lost and

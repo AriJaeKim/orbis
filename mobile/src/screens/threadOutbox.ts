@@ -120,7 +120,7 @@ export class ThreadOutbox {
       queue: rows.filter(row => row.state === 'pending' && !unwritten(row)).map(fromRow),
       blocked: rows.filter(row => row.state === 'held').map(fromRow),
       failed: rows.flatMap(row => row.state === 'failed' ? failedRow(row) : unwritten(row) ?? []),
-      held: rows.some(row => (row.state === 'failed' && row.unconfirmed) || unwritten(row))
+      held: rows.some(row => row.unconfirmed || unwritten(row))
         ? 'unconfirmed' : undefined,
       notices: carried?.notices.filter(item => item.error) ?? [],
     };
@@ -278,13 +278,18 @@ export class ThreadOutbox {
     const item = failure ?? queue.find(entry => entry.id === id);
     if (!item) return true;
     const rest = without(queue, id);
-    const releasePause = !failure && !rest.length && !this.state.saving.length
-      && !this.state.steering && this.state.held === 'unconfirmed';
+    const paused = this.state.held === 'unconfirmed';
+    const releasePause = paused && !rest.length && !this.state.saving.length
+      && !this.state.steering;
     // Leave the queue before any await, so no drain can pick this message up.
     this.update({ queue: rest, failed: without(failed, id),
       ...(!rest.length && this.state.held !== 'unconfirmed' && { held: undefined, heldReason: undefined }) });
-    try { await this.durable.discard(id, releasePause ? this.threadId : undefined); }
-    catch {
+    try {
+      if (paused && this.state.saving.length) await this.saves;
+      await this.durable.discard(id, paused ? {
+        threadId: this.threadId, action: releasePause ? 'release' : 'keep',
+      } : undefined);
+    } catch {
       this.update({ failed: [...this.state.failed, {
         ...item, needsNewId: failure?.needsNewId ?? false, error: DISCARD_FAILED,
       }] });

@@ -25,17 +25,26 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
   });
   const clearPause = async (db: Database, thread: string) => {
     await db.runAsync(`UPDATE durable_outbox SET payload=json_remove(payload,'$.unconfirmed')
-      WHERE state='failed' AND json_extract(payload,'$.threadId')=?`, thread);
+      WHERE json_extract(payload,'$.threadId')=?`, thread);
   };
-  const discard = (id: string, releaseThread?: string) => {
+  const discard: DurableOutbox['discard'] = (id, pause) => {
     const remove = async (db: Database) => {
       await db.runAsync('DELETE FROM durable_outbox WHERE client_request_id=?', id);
     };
-    if (releaseThread === undefined) return settle(remove);
+    if (pause?.action === 'keep') {
+      // The failed parent may be the only durable evidence of the pause.
+      // Transfer it atomically so a restart cannot replay its follow-ups.
+      return settle(db => transaction(db, async () => {
+        await remove(db);
+        await db.runAsync(`UPDATE durable_outbox SET payload=json_set(payload,'$.unconfirmed',json('true'))
+          WHERE state='pending' AND json_extract(payload,'$.threadId')=?`, pause.threadId);
+      }));
+    }
+    if (!pause) return settle(remove);
     // Only the active session may resume sends. Commit both changes together.
     return access(db => transaction(db, async () => {
       await remove(db);
-      await clearPause(db, releaseThread);
+      await clearPause(db, pause.threadId);
     }));
   };
   // A held row belongs to another address. Only confirmHeld or discard may move it.
@@ -59,7 +68,7 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
 
   async function flush() {
     const rows = await list();
-    const blocked = new Set(rows.filter(r => r.state === 'failed' && r.unconfirmed).map(r => r.threadId));
+    const blocked = new Set(rows.filter(r => r.unconfirmed).map(r => r.threadId));
     let transient: Error | undefined;
     for (const item of rows) {
       if (item.state !== 'pending' || blocked.has(item.threadId)) continue;

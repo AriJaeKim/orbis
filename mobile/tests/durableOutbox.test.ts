@@ -355,3 +355,56 @@ test('cancelling the final follow-up releases the failed parent across restart',
   await restored.flush();
   assert.deepEqual(await restored.list(), rows);
 });
+
+test('cancelling the failed parent keeps follow-ups paused across restart until resume', async t => {
+  let sends = 0;
+  const f = fixture(t, async () => {
+    sends++;
+    return response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  assert.equal(await box.cancel(parent), true);
+  box.dispose();
+  const restored = (await (await f.open()).active())!;
+  await restored.outbox.flush();
+  assert.equal(sends, 0);
+  const rows = await restored.outbox.list();
+  assert.deepEqual(rows.map(row => row.clientRequestId), [first, last]);
+  const reopened = new ThreadOutbox(prompt.threadId, { client: restored.client, durable: restored.outbox, rows });
+  t.after(() => reopened.dispose());
+  assert.equal(reopened.snapshot().held, 'unconfirmed');
+  assert.equal(await reopened.cancel(first), true);
+  await restored.outbox.flush();
+  assert.equal(sends, 0);
+  await reopened.resume();
+  assert.ok((await restored.outbox.list()).every(row => !row.unconfirmed));
+  assert.equal(sends, 1);
+});
+
+test('retrying a failed final discard clears the hold when the queue empties', async t => {
+  const f = fixture(t, async () => response({ ok: true, reply: 'done' }));
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const last = await outbox.enqueue(prompt);
+  let fail = true;
+  const durable = { ...outbox, async discard(...args: Parameters<typeof outbox.discard>) {
+    if (fail) throw new Error('disk full');
+    await outbox.discard(...args);
+  } };
+  const box = new ThreadOutbox(prompt.threadId, { client, durable, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  assert.equal(await box.cancel(last), false);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  fail = false;
+  assert.equal(await box.cancel(last), true);
+  assert.equal(box.snapshot().held, undefined);
+  assert.equal((await outbox.list())[0].unconfirmed, undefined);
+});

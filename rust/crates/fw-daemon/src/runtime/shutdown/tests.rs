@@ -262,24 +262,27 @@ fn a_running_ad_hoc_prompt_blocks_idle_and_a_drain_refuses_new_ones() {
 
 #[test]
 fn graceful_shutdown_commits_in_flight_runs_before_handoff() {
-    use crate::failover_leases::tests::{alone, pair};
+    use crate::failover_leases::tests::{alone, slow_shutdown_pair};
     use crate::schedules::{OccurrenceStatus, ScheduleAccess};
-    struct InFlight(Sender<()>, Mutex<Receiver<()>>);
+    struct InFlight(Sender<()>, Mutex<Receiver<()>>, Option<Box<dyn Fn() + Send + Sync>>);
     impl ScheduleDispatcher for InFlight {
         fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
             self.0.send(()).unwrap();
             // finish drops the serving pool while the dispatch is in flight.
-            let _ = self.1.lock().unwrap().recv_timeout(BUDGET);
+            assert!(matches!(self.1.lock().unwrap().recv_timeout(BUDGET), Err(RecvTimeoutError::Disconnected)));
+            if let Some(advance) = &self.2 {
+                advance();
+            }
             Ok("finished".into())
         }
     }
-    let (owner, _peer) = pair();
-    for balancer in [alone(), owner] {
+    let (owner, advance) = slow_shutdown_pair();
+    for (balancer, clock) in [(alone(), None), (owner, Some(advance))] {
         let dir = crate::storage::tests::TempDir::new("shutdown-schedule");
         let (started, waiting) = mpsc::channel();
         let (serving, stopped) = mpsc::channel();
         let access = ScheduleAccess::open_with_dispatcher(
-            dir.path(), Box::new(InFlight(started, Mutex::new(stopped))),
+            dir.path(), Box::new(InFlight(started, Mutex::new(stopped), clock.map(|f| Box::new(f) as _))),
         );
         access.bind_failover(balancer.clone());
         let service = access.service().unwrap();

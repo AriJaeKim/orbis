@@ -402,3 +402,19 @@ fn standalone_writer_can_finish_after_admission_stops() {
     assert!(!a.can_dispatch());
     assert!(a.schedule_writer(0).is_ok());
 }
+
+/// Advance both linked clocks only after each asynchronous renewal lands.
+pub(crate) fn slow_shutdown_pair() -> (Arc<WorkloadBalancer>, impl Fn() + Send + Sync) {
+    use super::coordinator::boot_clock_tests::{advance, witnessed, POLL_MS};
+    let (a, b, _, _) = witnessed();
+    (a.b.clone(), move || {
+        for _ in 0..3 {
+            advance(&a, &b, POLL_MS);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while a.b.fence.authority().map(|v| v.started_ms) != a.b.fence.boot_ms() {
+                assert!(std::time::Instant::now() < deadline, "missed shutdown renewal");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    })
+}
