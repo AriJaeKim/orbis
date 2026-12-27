@@ -36,7 +36,7 @@ Anything in Orbis that is configurable **must** be both directly editable and al
 
 ## 3. Code & Architecture Standards
 
-- **Memory safety:** Every Rust crate and module uses `#![forbid(unsafe_code)]`.
+- **Memory safety:** Use `#![forbid(unsafe_code)]` by default. Where platform FFI requires `unsafe`, isolate it behind a safe Rust interface and document each block's safety assumptions in a `// SAFETY:` comment. See the [boot clock](../rust/crates/fw-core/src/boot_clock.rs) for examples on Windows, Linux and Apple platforms.
 - **No magic numbers:** Never write unexplained numeric literals (timeouts, limits, thresholds, intervals, ports, weights, byte caps). Always declare clearly named constants with units and intent (e.g., `CLAUDE_PRE_RESET_BURN_WINDOW_MINS`, `MAX_PAGE_BYTES`).
 - **Fail closed at untrusted boundaries:** Validate all HTTP inputs (`#[serde(deny_unknown_fields)]`), file paths (canonicalize, reject traversal and reparse/symlinks where required), MIME types (magic-byte sniffing via `html_render_safety`, never trust extensions), and subprocess arguments (`windows_spawn` verbatim quoting on Windows; reject `\r`, `\n`, `\0`, `%` for batch shims).
 - **Bounded resources:** Cap request bodies, file reads, log buffers, history rings, and SQLite maintenance slices.
