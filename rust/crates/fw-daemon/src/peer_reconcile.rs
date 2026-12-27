@@ -4,16 +4,23 @@
 //! XOR cancels common records. Peel singletons, splitting dense ranges by ID.
 #![forbid(unsafe_code)]
 
-use crate::{
-    backlog::Ledger,
-    backlog_bookmarks::{BookmarkStore, Verdict},
-    toggles::FleetSharingConfig,
-};
 use fw_core::replica_clock::ReplicaClock;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-const SIZE: usize = 29; // opaque ID, big-endian HLC, priority (0..3) or verdict (4..5)
+pub(crate) const PROJECT_TAG: usize = 32;
+pub(crate) const MAX_RECORDS: usize = 32_768;
+const MAX_DELTA: usize = 12;
+const TOMBSTONE: u8 = 6;
+const SKEW: u64 = 300_000;
+const BUCKET_LIMIT: usize = 256;
+const SHIFT: u32 = 120;
+
+fn now() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+const SIZE: usize = 29; // opaque ID, big-endian HLC, priority (0..3), verdict (4..5), tombstone (6)
 type Record = [u8; SIZE];
 const WIDTH: usize = 7;
 const CELLS: usize = 3 * WIDTH;
@@ -31,7 +38,143 @@ pub enum Error {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct Replica(BTreeMap<u128, Record>);
+pub struct Replica {
+    records: BTreeMap<u128, Record>,
+    // Indexed by the first byte of the opaque ID. Validate tentative changes
+    // against only the affected buckets, even for a full-range request.
+    buckets: BTreeMap<u8, Bucket>,
+    clock: ReplicaClock,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bucket {
+    digest: [u8; ROOT],
+    sketch: Sketch,
+}
+
+fn stamp(r: &Record) -> ReplicaClock {
+    ReplicaClock {
+        millis: u64::from_be_bytes(r[16..24].try_into().unwrap()),
+        logical: u16::from_be_bytes(r[24..26].try_into().unwrap()),
+        replica: u16::from_be_bytes(r[26..28].try_into().unwrap()),
+    }
+}
+
+fn record(id: u128, c: ReplicaClock, value: u8) -> Record {
+    let mut r = [0; SIZE];
+    r[..16].copy_from_slice(&id.to_be_bytes());
+    r[16..24].copy_from_slice(&c.millis.to_be_bytes());
+    r[24..26].copy_from_slice(&c.logical.to_be_bytes());
+    r[26..28].copy_from_slice(&c.replica.to_be_bytes());
+    r[28] = value;
+    r
+}
+
+#[derive(Default)]
+pub(crate) struct Projection(BTreeMap<u128, u8>);
+
+impl Projection {
+    pub(crate) fn add(
+        &mut self,
+        project: &str,
+        origin: &str,
+        id: &str,
+        value: u8,
+    ) -> Result<(), Error> {
+        if self.0.len() >= MAX_RECORDS
+            || origin.is_empty()
+            || value > 5
+            || (value < 4 && project.trim().is_empty())
+            || (value >= 4 && !project.is_empty())
+        {
+            return Err(Error::InvalidFrame);
+        }
+        let mut h = Sha256::new();
+        for part in [project, origin, id] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        self.0.insert(
+            u128::from_be_bytes(h.finalize()[..16].try_into().unwrap()),
+            value,
+        );
+        Ok(())
+    }
+}
+
+/// Save both the last observed local values and the merged winners. A restart
+/// or an unchanged local row is not a new write.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Saved {
+    local: BTreeMap<u128, u8>,
+    winners: Vec<Record>,
+    clock: ReplicaClock,
+}
+
+#[derive(Default)]
+pub(crate) struct View {
+    pub(crate) replica: Replica,
+    local: BTreeMap<u128, u8>,
+}
+
+impl View {
+    pub(crate) fn restore(saved: Saved, origin: &str) -> Result<Self, Error> {
+        if saved.local.len() > MAX_RECORDS || saved.winners.len() > MAX_RECORDS {
+            return Err(Error::Storage);
+        }
+        let mut replica = Replica {
+            clock: saved.clock,
+            ..Default::default()
+        };
+        replica.clock.replica = u16::from_be_bytes(Sha256::digest(origin)[..2].try_into().unwrap());
+        for r in saved.winners {
+            if r[28] > TOMBSTONE
+                || stamp(&r) > replica.clock
+                || replica.records.insert(key(&r), r).is_some()
+            {
+                return Err(Error::Storage);
+            }
+        }
+        if saved.local.keys().any(|k| !replica.records.contains_key(k)) {
+            return Err(Error::Storage);
+        }
+        replica.rebuild(0..=255)?;
+        Ok(Self {
+            replica,
+            local: saved.local,
+        })
+    }
+    pub(crate) fn save(&self) -> Saved {
+        Saved {
+            local: self.local.clone(),
+            winners: self.replica.records.values().copied().collect(),
+            clock: self.replica.clock,
+        }
+    }
+    pub(crate) fn refresh(&mut self, projection: Projection, now: u64) -> Result<bool, Error> {
+        if self.local == projection.0 {
+            return Ok(false);
+        }
+        let c = self.replica.clock.tick(now, None).ok_or(Error::Storage)?;
+        let mut changes = Vec::new();
+        for (&id, &value) in &projection.0 {
+            if self.local.get(&id) != Some(&value) {
+                changes.push(record(id, c, value));
+            }
+        }
+        for id in self
+            .local
+            .keys()
+            .filter(|id| !projection.0.contains_key(id))
+        {
+            changes.push(record(*id, c, TOMBSTONE));
+        }
+        self.replica.apply(&changes)?;
+        self.replica.clock = c;
+        self.local = projection.0;
+        Ok(true)
+    }
+}
 
 fn key(r: &Record) -> u128 {
     u128::from_be_bytes(r[..16].try_into().unwrap())
@@ -63,7 +206,7 @@ fn peel(mut table: Sketch) -> Option<Vec<Record>> {
             break;
         };
         let r: Record = cell[..SIZE].try_into().ok()?;
-        if r[SIZE - 1] > 5 {
+        if r[SIZE - 1] > TOMBSTONE {
             return None;
         }
         toggle(&mut table, &r);
@@ -83,19 +226,38 @@ impl Range {
         self.start | u128::MAX.checked_shr(self.bits.into()).unwrap_or(0)
     }
     fn records(self, set: &Replica) -> impl Iterator<Item = &Record> {
-        set.0.range(self.start..=self.end()).map(|(_, r)| r)
+        set.records.range(self.start..=self.end()).map(|(_, r)| r)
     }
     fn root(self, set: &Replica) -> [u8; ROOT] {
         let mut h = Sha256::new();
-        for r in self.records(set) {
-            h.update(r);
+        if self.bits > 8 {
+            for r in self.records(set) {
+                h.update(r);
+            }
+        } else {
+            for (&prefix, b) in set
+                .buckets
+                .range((self.start >> SHIFT) as u8..=(self.end() >> SHIFT) as u8)
+            {
+                h.update([prefix]);
+                h.update(b.digest);
+            }
         }
         h.finalize().into()
     }
     fn sketch(self, set: &Replica) -> Sketch {
         let mut table = [[0; CELL]; CELLS];
-        for r in self.records(set) {
-            toggle(&mut table, r);
+        if self.bits > 8 {
+            for r in self.records(set) {
+                toggle(&mut table, r);
+            }
+        } else {
+            for (_, b) in set
+                .buckets
+                .range((self.start >> SHIFT) as u8..=(self.end() >> SHIFT) as u8)
+            {
+                xor(table.as_flattened_mut(), b.sketch.as_flattened());
+            }
         }
         table
     }
@@ -109,70 +271,134 @@ impl Range {
 }
 
 impl Replica {
-    /// Snapshot a locally resolved shared project. Global bookmarks require
-    /// separate explicit opt-in by the caller. Refresh from the previous local
-    /// projection so unchanged records retain their individual timestamps.
-    pub fn snapshot(
-        &self,
-        sharing: &FleetSharingConfig,
-        peer: &str,
-        (project, repo): (&str, &str),
-        ledger: &Ledger,
-        bookmarks: Option<&BookmarkStore>,
-        stamp: ReplicaClock,
-    ) -> Result<Self, Error> {
-        if !sharing.shares_metadata(peer)
-            || !sharing.shared_project_ids.iter().any(|id| id == project)
-        {
-            return Err(Error::Disabled);
-        }
-        let mut set = Self::default();
-        ledger
-            .project_metadata(repo, |id, p| set.insert(project, id, stamp, p))
-            .map_err(|_| Error::Storage)?;
-        if let Some(store) = bookmarks {
-            store
-                .visit_metadata(|id, v| {
-                    set.insert(
-                        "",
-                        id,
-                        stamp,
-                        match v {
-                            Verdict::Build => 4,
-                            Verdict::Bookmark => 5,
-                        },
-                    )
-                })
-                .map_err(|_| Error::Storage)?;
-        }
-        for (id, record) in &mut set.0 {
-            if let Some(old) = self.0.get(id).filter(|old| old[28] == record[28]) {
-                *record = *old;
+    pub(crate) fn clock(&self) -> ReplicaClock {
+        self.clock
+    }
+
+    fn rebuild(&mut self, prefixes: impl IntoIterator<Item = u8>) -> Result<(), Error> {
+        for p in prefixes {
+            let start = u128::from(p) << SHIFT;
+            let mut h = Sha256::new();
+            let mut sketch = [[0; CELL]; CELLS];
+            let mut count = 0;
+            for (_, r) in self.records.range(start..=start | (u128::MAX >> 8)) {
+                count += 1;
+                if count > BUCKET_LIMIT {
+                    return Err(Error::InvalidFrame);
+                }
+                h.update(r);
+                toggle(&mut sketch, r);
+            }
+            if count == 0 {
+                self.buckets.remove(&p);
+            } else {
+                self.buckets.insert(
+                    p,
+                    Bucket {
+                        digest: h.finalize().into(),
+                        sketch,
+                    },
+                );
             }
         }
-        Ok(set)
+        Ok(())
     }
 
-    fn insert(&mut self, scope: &str, id: &str, c: ReplicaClock, value: u8) {
-        let hash = Sha256::new()
-            .chain_update(scope)
-            .chain_update([0])
-            .chain_update(id)
-            .finalize();
-        let mut r = [0; SIZE];
-        r[..16].copy_from_slice(&hash[..16]);
-        r[16..24].copy_from_slice(&c.millis.to_be_bytes());
-        r[24..26].copy_from_slice(&c.logical.to_be_bytes());
-        r[26..28].copy_from_slice(&c.replica.to_be_bytes());
-        r[28] = value;
-        self.merge(r);
+    fn capacity(&self, added: &[Record]) -> Result<(), Error> {
+        let new = added
+            .iter()
+            .filter(|r| !self.records.contains_key(&key(r)))
+            .count();
+        if self.records.len() + new > MAX_RECORDS {
+            return Err(Error::InvalidFrame);
+        }
+        Ok(())
     }
 
-    fn merge(&mut self, r: Record) {
-        self.0
-            .entry(key(&r))
-            .and_modify(|old| *old = (*old).max(r))
-            .or_insert(r);
+    fn apply(&mut self, added: &[Record]) -> Result<(), Error> {
+        self.capacity(added)?;
+        let mut prefixes = BTreeSet::new();
+        let mut undo = Vec::new();
+        for &r in added {
+            if self.records.get(&key(&r)).is_none_or(|old| *old < r) {
+                prefixes.insert(r[0]);
+                undo.push((key(&r), self.records.insert(key(&r), r)));
+            }
+        }
+        if let Err(err) = self.rebuild(prefixes.iter().copied()) {
+            for (id, old) in undo {
+                self.records.remove(&id);
+                if let Some(r) = old {
+                    self.records.insert(id, r);
+                }
+            }
+            self.rebuild(prefixes)?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    // Reconstruct the sender's range temporarily. Undo before committing any
+    // LWW winners, including on a bad digest or an overfull bucket.
+    fn receive(
+        &mut self,
+        range: Range,
+        removed: &[Record],
+        added: &[Record],
+        root: &[u8],
+        reply: bool,
+    ) -> Result<(), Error> {
+        if added.len() > MAX_DELTA {
+            return Err(Error::InvalidFrame);
+        }
+        self.capacity(added)?;
+        let now = now();
+        let mut seen = BTreeSet::new();
+        let mut clock = self.clock;
+        for r in added {
+            let id = key(r);
+            let remote = stamp(r);
+            if !(range.start..=range.end()).contains(&id)
+                || r[28] > TOMBSTONE
+                || !seen.insert(id)
+                || remote.millis > now + SKEW
+                || self.records.get(&id).is_some_and(|old| {
+                    if reply {
+                        old >= r
+                    } else {
+                        !removed.contains(old)
+                    }
+                })
+            {
+                return Err(Error::InvalidFrame);
+            }
+            clock = clock.tick(now, Some(remote)).ok_or(Error::InvalidFrame)?;
+        }
+        let prefixes: BTreeSet<_> = added.iter().chain(removed).map(|r| r[0]).collect();
+        let mut undo = Vec::new();
+        for r in removed {
+            self.records.remove(&key(r));
+        }
+        for &r in added {
+            undo.push((key(&r), self.records.insert(key(&r), r)));
+        }
+        let valid = self.rebuild(prefixes.iter().copied()).is_ok() && range.root(self) == root;
+        for (id, old) in undo {
+            self.records.remove(&id);
+            if let Some(r) = old {
+                self.records.insert(id, r);
+            }
+        }
+        for &r in removed {
+            self.records.insert(key(&r), r);
+        }
+        self.rebuild(prefixes)?;
+        if !valid {
+            return Err(Error::Mismatch);
+        }
+        self.apply(added)?;
+        self.clock = clock;
+        Ok(())
     }
 
     pub fn fingerprint(&self) -> [u8; ROOT] {
@@ -213,30 +439,23 @@ impl Replica {
             }
             None => return Ok(vec![0]),
         };
-        let mut remote = Replica(range.records(self).map(|r| (key(r), *r)).collect());
         let (removed, added): (Vec<_>, Vec<_>) = delta
             .into_iter()
-            .partition(|r| self.0.get(&key(r)) == Some(r));
-        for r in &removed {
-            remote.0.remove(&key(r));
+            .partition(|r| self.records.get(&key(r)) == Some(r));
+        if added.len() > MAX_DELTA || removed.len() > MAX_DELTA {
+            return Ok(vec![0]);
         }
-        for r in &added {
-            if !(range.start..=range.end()).contains(&key(r))
-                || remote.0.insert(key(r), *r).is_some()
-            {
-                return Err(Error::InvalidFrame);
-            }
-        }
-        if range.root(&remote) != frame[HEADER..HEADER + ROOT] {
-            return Err(Error::Mismatch);
-        }
-        for r in added {
-            self.merge(r);
-        }
+        self.receive(
+            range,
+            &removed,
+            &added,
+            &frame[HEADER..HEADER + ROOT],
+            false,
+        )?;
         let mut out = vec![1];
         out.extend(range.root(self));
         for r in removed {
-            if self.0[&key(&r)] == r {
+            if self.records[&key(&r)] == r {
                 out.extend(r);
             }
         }
@@ -276,116 +495,13 @@ impl Replica {
             {
                 return Err(Error::InvalidFrame);
             }
-            let mut merged = Replica(range.records(self).map(|r| (key(r), *r)).collect());
             let records = reply[1 + ROOT..].as_chunks::<SIZE>().0;
-            for &r in records {
-                if r[28] > 5 || !(range.start..=range.end()).contains(&key(&r)) {
-                    return Err(Error::InvalidFrame);
-                }
-                merged.merge(r);
-            }
-            if range.root(&merged) != reply[1..1 + ROOT] {
-                return Err(Error::Mismatch);
-            }
-            for &r in records {
-                self.merge(r);
-            }
+            self.receive(range, &[], records, &reply[1..1 + ROOT], true)?;
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn five_changes_in_ten_thousand() {
-        let mut a = Replica::default();
-        let stamp = ReplicaClock::default();
-        for id in 0..10_000 {
-            a.insert("shared", &format!("BL-{id:04}"), stamp, 1);
-        }
-        let mut b = a.clone();
-        let mut expected = a.clone();
-        for (i, id) in [0, 2500, 5000, 7500, 9999].iter().enumerate() {
-            let target = if i % 2 == 0 { &mut b } else { &mut a };
-            let id = format!("BL-{id:04}");
-            let clock = stamp.tick(100, None).unwrap();
-            target.insert("shared", &id, clock, 2);
-            expected.insert("shared", &id, clock, 2);
-        }
-        let (mut rounds, mut bytes) = (0, 0);
-        a.reconcile(|request| {
-            let reply = b.respond(request)?;
-            rounds += 1;
-            bytes += request.len() + reply.len();
-            Ok(reply)
-        })
-        .unwrap();
-        eprintln!("5/10000: {rounds} rounds, {bytes} wire bytes");
-        assert!(rounds <= 3);
-        assert!(bytes <= 1024);
-        assert!(a == expected && b == expected);
-    }
-
-    #[test]
-    fn same_id_cell_collision_and_invalid_reply() {
-        let version = |millis| {
-            let mut set = Replica::default();
-            set.insert(
-                "shared",
-                "same",
-                ReplicaClock {
-                    millis,
-                    ..Default::default()
-                },
-                1,
-            );
-            set
-        };
-        // Both hashes land in buckets 0, 6, 3.
-        let mut a = version(23);
-        let mut b = version(29);
-        let mut diff = Range::default().sketch(&a);
-        xor(
-            diff.as_flattened_mut(),
-            Range::default().sketch(&b).as_flattened(),
-        );
-        assert!(peel(diff).is_none());
-        a.reconcile(|request| b.respond(request)).unwrap();
-        assert_eq!(a, version(29));
-        assert_eq!(b, a);
-        let mut empty = Replica::default();
-        let result = empty.reconcile(|request| {
-            let mut reply = b.respond(request)?;
-            *reply.last_mut().unwrap() = 6;
-            Ok(reply)
-        });
-        assert_eq!(result, Err(Error::InvalidFrame));
-        assert_eq!(empty, Replica::default());
-    }
-
-    #[test]
-    fn dense_ranges_split_and_corruption_is_atomic() {
-        let mut a = Replica::default();
-        for i in 0..64 {
-            a.insert("shared", &i.to_string(), ReplicaClock::default(), 0);
-        }
-        let mut b = Replica::default();
-        let mut rounds = 0;
-        a.reconcile(|request| {
-            rounds += 1;
-            b.respond(request)
-        })
-        .unwrap();
-        assert!(rounds > 1);
-        assert_eq!(a, b);
-        let mut bad = Range::default().request(&a);
-        bad[HEADER] ^= 1;
-        assert_eq!(b.respond(&bad), Err(Error::Mismatch));
-        bad.extend(b"lease=secret");
-        assert_eq!(b.respond(&bad), Err(Error::InvalidFrame));
-        assert_eq!(a, b);
-    }
-}
+#[path = "peer_reconcile_tests.rs"]
+mod tests;

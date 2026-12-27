@@ -160,7 +160,7 @@ fn corrupt_store_is_reported_not_reset() {
 #[test]
 fn peer_reconcile_rejects_authority_and_ignores_free_text() {
     use crate::backlog::{Entry, Ledger};
-    use crate::peer_reconcile::{Error, Replica};
+    use crate::peer_reconcile::{Error, View};
     use crate::toggles::{FleetSharingConfig, PeerSharingOverrides};
     let tmp = TempDir::new("fw-replica");
     let dir = tmp.path();
@@ -169,14 +169,12 @@ fn peer_reconcile_rejects_authority_and_ignores_free_text() {
     let mut sharing = FleetSharingConfig::default();
     sharing.shared_project_ids.push("shared".into());
     let snapshot = |cfg: &FleetSharingConfig, ledger: &Ledger| {
-        Replica::default().snapshot(
-            cfg,
-            "peer",
-            ("shared", "fw"),
-            ledger,
-            Some(&store),
-            Default::default(),
-        )
+        let rows = crate::http::peers::reconciliation::project(
+            cfg, "peer", ("shared", "fw"), "origin", ledger, Some(&store),
+        )?;
+        let mut view = View::default();
+        view.refresh(rows, 1)?;
+        Ok::<_, Error>(view.replica)
     };
     assert_eq!(snapshot(&sharing, &db), Err(Error::Disabled));
     sharing.peers.insert(

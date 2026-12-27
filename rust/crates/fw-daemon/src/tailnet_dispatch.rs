@@ -261,6 +261,7 @@ fn try_request_full<T: serde::Serialize>(
     if_none_match: Option<&str>,
     before_send: impl FnOnce() -> Option<()>,
 ) -> Result<keepalive::HttpReply, Failure> {
+    let payload = payload.map(serde_json::to_vec).transpose().map_err(|_| Failure::Refused)?;
     if let Some(token) = &endpoint.session {
         if path != "/v1/auth/logout" && !crate::toggles::FleetSharingConfig::from_store(Some(store))
             .effective(&[&endpoint.name], crate::toggles::FleetCapability::Services) {
@@ -282,7 +283,8 @@ pub(crate) fn login(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: &Value,
 ) -> Result<BearerToken, Response> {
     let unavailable = || crate::http::error(502, "peer_login_unavailable");
-    let reply = exchange(store, endpoint, "/v1/auth/login", Some(payload), None, || Some(()), None)
+    let body = serde_json::to_vec(payload).map_err(|_| unavailable())?;
+    let reply = exchange(store, endpoint, "/v1/auth/login", Some(body), None, || Some(()), None)
         .map_err(|_| unavailable())?;
     let (status, body) = (reply.status, reply.body);
     match status {
@@ -401,8 +403,19 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn exchange<T: serde::Serialize>(
-    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<&T>,
+/// Binary frames stay below the wire budget. Require a linked session and
+/// signed traffic in both directions even when other scopes only observe.
+pub(crate) fn reconcile(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, body: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let token = endpoint.session.as_ref()?;
+    let reply = exchange(store, endpoint, crate::peer_identity::config::RECONCILE, Some(body),
+        None, || Some(()), Some(("Peer", token))).ok()?;
+    (reply.status == HTTPS_OK).then_some(reply.body)
+}
+
+fn exchange(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<Vec<u8>>,
     if_none_match: Option<&str>, before_send: impl FnOnce() -> Option<()>,
     authorization: Option<(&str, &BearerToken)>,
 ) -> Result<keepalive::HttpReply, Failure> {
@@ -415,8 +428,9 @@ fn exchange<T: serde::Serialize>(
     let is_derp = crate::live_routes::TailscalePeersBackend::is_peer_derp_relayed(&endpoint.name);
     let timeout = keepalive::adaptive_timeout(path, payload.is_some(), is_derp);
     let keep_alive = keepalive::keepalive_enabled();
+    let has_payload = payload.is_some();
     let (method, body) = match payload {
-        Some(value) => ("POST", serde_json::to_vec(value).map_err(|_| Failure::Refused)?),
+        Some(value) => ("POST", value),
         None => ("GET", Vec::new()),
     };
     let (version, conn_hdr) = if keep_alive { ("HTTP/1.1", "keep-alive") } else { ("HTTP/1.0", "close") };
@@ -430,13 +444,21 @@ fn exchange<T: serde::Serialize>(
     if let Some((scheme, token)) = authorization {
         request.push_str(&format!("Authorization: {scheme} {}\r\n", token.raw_token()));
     }
-    if payload.is_some() {
-        request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+    if has_payload {
+        let mime = if path == crate::peer_identity::config::RECONCILE {
+            "application/octet-stream"
+        } else {
+            "application/json"
+        };
+        request.push_str(&format!("Content-Type: {mime}\r\nContent-Length: {}\r\n", body.len()));
     }
     let now = chrono::Utc::now().timestamp().max(0) as u64;
     if authorization.is_some() {
         let signed = fw_core::peer_envelope::CanonicalRequest { method, path, raw_body: &body };
         let envelope = crate::peer_identity::headers::sign(store.state_dir(), &endpoint.name, signed, now);
+        if envelope.is_none() && path == crate::peer_identity::config::RECONCILE {
+            return Err(Failure::Refused);
+        }
         if let Some(envelope) = envelope {
             for (name, value) in crate::peer_identity::headers::encode(&envelope) {
                 request.push_str(&format!("{name}: {value}\r\n"));
@@ -446,7 +468,7 @@ fn exchange<T: serde::Serialize>(
     request.push_str("\r\n");
 
     let key = keepalive::PoolKey { host: endpoint.name.clone(), ip: endpoint.ip.clone(), port, mode };
-    let can_pool_reuse = keep_alive && payload.is_none() && path != crate::live_routes::fleet_threads::LOCAL_PATH;
+    let can_pool_reuse = keep_alive && !has_payload && path != crate::live_routes::fleet_threads::LOCAL_PATH;
     if can_pool_reuse
         && let Some(mut pooled) = keepalive::global_pool().take(&key, Instant::now() + timeout)
         && pooled.write_all(request.as_bytes()).is_ok()
@@ -480,6 +502,12 @@ fn exchange<T: serde::Serialize>(
         } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {
             return Err(Failure::Refused);
         }
+    }
+    if path == crate::peer_identity::config::RECONCILE && reply.status == HTTPS_OK {
+        crate::peer_identity::config::verify_for(
+            crate::peer_identity::config::RECONCILE, store.state_dir(), &endpoint.name,
+            &reply.head, &reply.body, chrono::Utc::now().timestamp().max(0) as u64,
+        ).map_err(|_| Failure::Refused)?;
     }
     Ok(reply)
 }

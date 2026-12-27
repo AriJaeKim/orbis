@@ -28,7 +28,7 @@ mod dispatch_pool;
 mod peer_identity_routes;
 mod peer_source;
 pub(crate) mod peer_verify;
-mod peers;
+pub(crate) mod peers;
 pub(crate) mod project_counts;
 pub(crate) mod projects;
 mod thread_ownership;

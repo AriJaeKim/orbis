@@ -1,7 +1,18 @@
 //! Hybrid logical time. Replica IDs break ties between simultaneous writers.
 #![forbid(unsafe_code)]
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct ReplicaClock {
     pub millis: u64,
     pub logical: u16,
