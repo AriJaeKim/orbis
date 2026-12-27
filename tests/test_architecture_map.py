@@ -151,26 +151,31 @@ class ArchitectureMapTests(unittest.TestCase):
         rust_targets = {
             (ROOT / rel).resolve()
             for rel in (
-                "rust/crates/fw-cli/src/main.rs",
-                "rust/crates/fw-core/src/lib.rs",
+                "rust/crates/fw-daemon/src/main.rs",
+                "rust/crates/fw-cli/src/lib.rs",
                 "rust/crates/fw-daemon/src/http.rs",
                 "rust/crates/fw-daemon/src/store_registry.rs",
             )
         }
         html_target = (ROOT / "web/index.html").resolve()
         orig_read_text = Path.read_text
+        shifted_files = set()
 
         def shifted_read_text(path_obj, *args, **kwargs):
             text = orig_read_text(path_obj, *args, **kwargs)
-            resolved = path_obj.resolve()
-            if resolved in rust_targets:
+            if path_obj in rust_targets:
+                shifted_files.add(path_obj)
                 return ("// volatile comment line\n" * 500) + text
-            if resolved == html_target:
-                return ("<!-- volatile comment line -->\n" * 50) + text
+            if path_obj == html_target:
+                # Pad inside fold cards too, between the summary and its first label.
+                padding = "\n<!-- volatile comment line -->\n" * 5
+                shifted_files.add(path_obj)
+                return padding + text.replace("</summary>", "</summary>" + padding)
             return text
 
         with mock.patch.object(Path, "read_text", autospec=True, side_effect=shifted_read_text):
             shifted = atlas.render().encode("utf-8")
+        self.assertEqual(shifted_files, rust_targets | {html_target})
         self.assertEqual(shifted, baseline, "Inserting comment lines must produce a 0-byte diff in ARCHITECTURE_MAP.md")
 
     def test_gitattributes_marks_generated_monolithic_docs(self):
@@ -187,7 +192,7 @@ class ArchitectureMapTests(unittest.TestCase):
 
     def test_panel_routes_counts_literals_and_constants(self):
         total, _, panel_routes = atlas_inventory.tauri_ipc_summary(ROOT, atlas.production)
-        self.assertEqual(panel_routes, 65)
+        self.assertEqual(panel_routes, 66)
         self.assertIn(f"`daemon_panel_request`, {panel_routes} allowlisted `PANEL_ROUTES`", atlas.read(MAP))
         self.assertGreater(total, 0)
         with tempfile.TemporaryDirectory() as directory:

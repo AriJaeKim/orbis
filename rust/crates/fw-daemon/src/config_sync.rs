@@ -16,11 +16,11 @@ use crate::{
 };
 use chrono::Utc;
 use fw_core::config_sync::{Envelope, MAX_REVISION, PeerRole, SCHEMA_VERSION, valid_node_id};
-use fw_http_proto::{Head, Response, etag, json_bytes_response};
+use fw_http_proto::{Head, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -29,6 +29,8 @@ use std::{
     time::SystemTime,
 };
 
+mod transfer;
+pub(crate) use transfer::ref_prefix;
 #[cfg(test)]
 mod tests;
 
@@ -119,6 +121,9 @@ pub(crate) struct Wire {
     role: PeerRole,
     authority_source: Option<AuthoritySource>,
     snapshot: Option<Snapshot>,
+    /// When present, snapshot.config contains just the changed fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delta: Option<transfer::Delta>,
 }
 
 enum Reply {
@@ -137,22 +142,12 @@ struct Live {
     peers: BTreeMap<String, Seen>,
     /// Cached verified `(ETag, Wire)` per peer for `If-None-Match` / `304 Not Modified`.
     peer_etags: BTreeMap<String, (String, Wire)>,
+    /// Previous revisions available as bases, newest last. Never persisted.
+    bases: VecDeque<Snapshot>,
     /// The peer that supplied the current copy, when Main did not.
     fallback: bool,
     synced: Option<i64>,
     error: Option<Code>,
-}
-
-fn if_none_match_matches(header: &str, current_tag: &str) -> bool {
-    let trimmed = header.trim();
-    if trimmed == "*" {
-        return true;
-    }
-    trimmed.split(',').any(|candidate| {
-        let token = candidate.trim();
-        let normalized = token.strip_prefix("W/").unwrap_or(token);
-        normalized == current_tag
-    })
 }
 
 /// Simulated peers, each with the name it knows this computer by.

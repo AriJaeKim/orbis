@@ -8,7 +8,7 @@ import "./fleetMeshSharing.css";
 
 const POLL_MS = 5000;
 
-type Activity = {
+export type Activity = {
   thread_id: string;
   source: string;
   title: string;
@@ -17,13 +17,15 @@ type Activity = {
   provider: string | null;
   current_activity: string | null;
 };
-type Computer = {
+export type Computer = {
   host_id: string;
+  peer_id?: string;
   host_name: string;
   is_local: boolean;
   status: string;
   partial?: boolean;
   threads: Activity[] | null;
+  recent?: Activity[];
 };
 type Network = { hosts: Computer[]; links_available: boolean };
 
@@ -33,15 +35,15 @@ async function loadActivity(): Promise<Network> {
   const data = await V1_CLIENT.getFleetThreads(apiJson);
   const hosts = data.hosts;
   if (!Array.isArray(hosts) || !hosts.length || !hosts.every((h: Computer) =>
-    h && typeof h.host_id === "string" && typeof h.host_name === "string" && typeof h.status === "string" &&
-    (h.status === "online" ? Array.isArray(h.threads) && h.threads.every((t: Activity) =>
+    h && typeof h.host_id === "string" && (h.peer_id === undefined || h.peer_id === h.host_id) && typeof h.host_name === "string" && typeof h.status === "string" &&
+    (h.status === "online" ? Array.isArray(h.threads) && (h.recent === undefined || Array.isArray(h.recent)) && [...h.threads, ...(h.recent ?? [])].every((t: Activity) =>
       t && typeof t.thread_id === "string" && typeof t.title === "string" && typeof t.status === "string" &&
       typeof t.source === "string" && nullableText(t.model) && nullableText(t.provider) && nullableText(t.current_activity))
       : h.threads === null))) throw new Error("Invalid fleet activity");
   return { hosts, links_available: data.links_available !== false };
 }
 
-export function FleetThreads() {
+export function useFleetActivity() {
   const active = useViewActive();
   const hidden = usePageHidden();
   const visible = active && !hidden;
@@ -68,6 +70,11 @@ export function FleetThreads() {
     const timer = window.setInterval(refresh, POLL_MS);
     return () => { disposed = true; window.clearInterval(timer); };
   }, [visible]);
+  return { network, stale };
+}
+
+export function FleetThreads() {
+  const { network, stale } = useFleetActivity();
   if (!network) return <p className="muted">{network === null ? "Network activity unavailable." : "Loading live threads..."}</p>;
   return <div className="fms-card-body">
     {stale && <p className="muted" role="status">Refreshing network activity. Showing previous results.</p>}

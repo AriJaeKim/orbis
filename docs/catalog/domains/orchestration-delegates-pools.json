@@ -375,7 +375,7 @@
     {
       "id": "elastic-worker-pools",
       "status": "Live & Wired",
-      "summary": "**Dynamic multi-project elastic worker pools** · {status}. Set each project's minimum, optional maximum, priority, stretching, preferred computers and refill mode (`always` or `burn_until_on_pace`) under Multi-Project Elastic Pools in web Engine settings or the desktop Refill Hook panel. A busy project borrows idle slots. When another project gets work, budgets change and extra workers finish normally. Projects in `burn_until_on_pace` mode only admit new refill starts on providers in explicit `burn` mode or behind weekly pace (`catch_up`), fail closed on `even`, `step_down`, `hold` or unknown weekly posture, and balance across healthy eligible providers by pace deficit and headroom; empty backlogs pause refill with `empty_backlog_paused`. Computer limits hold new work at a CPU or RAM percentage. An unknown reading also holds new work when a limit is set. GET /v1/slot-refill/pools reports budgets, stretched slots, limits, `empty_backlog_paused` and placement recommendations for local and linked computers. PATCH /v1/toggles saves `project_pools` and `host_guards` in `engine_settings.slot_refill` and preserves saved `refill_mode` values when omitted by older clients. Automatic refill runs implementation tasks locally with `AutoAcceptEdits`. With Full Fleet, it can send eligible portable reviews, audits and research to linked computers. Peer runs are always read-only. Without saved pools, refill keeps its normal target.",
+      "summary": "**Dynamic multi-project elastic worker pools** · {status}. Set each project's minimum, optional maximum, priority, stretching, preferred computers and refill mode (`always` or `burn_until_on_pace`) under Multi-Project Elastic Pools in web Engine settings or the desktop Refill Hook panel. A busy project borrows idle slots. When another project gets work, budgets change and extra workers finish normally. Projects in `burn_until_on_pace` mode only admit new refill starts on providers in explicit `burn` mode or behind weekly pace (`catch_up`), fail closed on `even`, `step_down`, `hold` or unknown weekly posture, and balance across healthy eligible providers by pace deficit and headroom; empty backlogs pause refill with `empty_backlog_paused`. Automatic refill allows at most two heavy jobs per computer. Computer limits hold new work at a CPU or RAM percentage. An unknown reading also holds new work when a limit is set. GET /v1/slot-refill/pools reports budgets, stretched slots, limits, `empty_backlog_paused` and placement recommendations for local and linked computers. PATCH /v1/toggles saves `project_pools` and `host_guards` in `engine_settings.slot_refill` and preserves saved `refill_mode` values when omitted by older clients. Automatic refill runs implementation tasks locally with `AutoAcceptEdits`. With Full Fleet, it can send eligible portable reviews, audits and research to linked computers. Peer runs are always read-only. Without saved pools, refill keeps its normal target.",
       "title": "Dynamic multi-project elastic worker pools",
       "wiring_checks": [
         [
@@ -401,6 +401,14 @@
         [
           "rust/crates/fw-daemon/src/http/dispatch_evaluate.rs",
           "plan.project_budget"
+        ],
+        [
+          "rust/crates/fw-core/src/pacing/burn_plan.rs",
+          "pub const MAX_HEAVY: usize = 2;"
+        ],
+        [
+          "rust/crates/fw-daemon/src/slot_refill_burn_plan.rs",
+          "jobs().is_none_or(|n| n >= MAX_HEAVY)"
         ]
       ]
     },

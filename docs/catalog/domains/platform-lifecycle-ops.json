@@ -68,6 +68,82 @@
           "--restart-when-idle"
         ]
       ]
+    },
+    {
+      "id": "windows-install-rollback",
+      "status": "Live & Wired",
+      "summary": "**Windows install rollback** · {status}. [install.ps1](../install.ps1) checks the archive for all required binaries before replacing files. If a copy fails, it attempts to restore backups and remove new files in reverse order. It reports rollback failures and stops the install.",
+      "title": "Windows install rollback",
+      "wiring_checks": [
+        [
+          "install.ps1",
+          "Release archive is missing required binary"
+        ],
+        [
+          "install.ps1",
+          "$changes.Push("
+        ],
+        [
+          "install.ps1",
+          "Move-Item -LiteralPath $change.Backup"
+        ],
+        [
+          "install.ps1",
+          "Remove-Item -LiteralPath $change.Path"
+        ]
+      ]
+    },
+    {
+      "id": "live-install-doctor",
+      "status": "Live & Wired",
+      "summary": "**Installation diagnostics** · {status}. [rust_live_doctor.py](../tools/rust_live_doctor.py) masks home paths in JSON unless you pass `--show-local-paths`. The optional `--probe-daemon` check reads the loopback readiness endpoint with one deadline and rejects truncated responses. The separate [cutover smoke test](../tools/rust_live_cutover_smoke.py) requires nonempty `UserPromptSubmit` context from its synthetic usage fixture.",
+      "title": "Installation diagnostics",
+      "wiring_checks": [
+        [
+          "tools/rust_live_doctor.py",
+          "homes = None if show_local_paths else home_pattern(home)"
+        ],
+        [
+          "tools/rust_live_doctor.py",
+          "check_daemon_probe(probe_daemon_url"
+        ],
+        [
+          "tools/doctor_probe.py",
+          "_DeadlineHandler(deadline)"
+        ],
+        [
+          "tools/doctor_probe.py",
+          "raise http.client.IncompleteRead"
+        ],
+        [
+          "tools/rust_live_cutover_smoke.py",
+          "if not _has_prompt_context(out)"
+        ]
+      ]
+    },
+    {
+      "id": "release-patch-bases",
+      "status": "Live & Wired",
+      "summary": "**Release patch verification** · {status}. [Release builds](../tools/release.py) verify the previous manifest before reusing its history. [build_patch](../tools/release_archives.py) refuses a base archive if its signed identity is missing or the archive does not match.",
+      "title": "Release patch verification",
+      "wiring_checks": [
+        [
+          "tools/release.py",
+          "load_old_manifest(out, pkg_pub, profile)"
+        ],
+        [
+          "tools/release.py",
+          "build_patch(out, stage, prev"
+        ],
+        [
+          "tools/release_archives.py",
+          "UU.verify_manifest(m, pub)"
+        ],
+        [
+          "tools/release_archives.py",
+          "patch base does not match the signed manifest"
+        ]
+      ]
     }
   ],
   "order": 20,

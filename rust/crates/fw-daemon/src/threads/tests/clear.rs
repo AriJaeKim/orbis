@@ -356,6 +356,27 @@ fn ambiguous_clear_commit_retains_both_logs_and_reconciles_under_lock() {
 }
 
 #[test]
+fn thread_proxy_history_keeps_post_clear_rows_beyond_both_tail_limits() {
+    let root = temp_root("fw-peer-clear-tail");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = fixed_time("2026-12-06T10:00:00Z");
+    new_thread(&store, "thr_peer");
+    store.append_message("thr_peer", input("msg_old", "private".into()), now).unwrap();
+    store.clear_with_handoff("thr_peer", "msg_old", "handoff", now).unwrap();
+    for i in 0..24 {
+        let id = format!("msg_{i}");
+        store.append_message("thr_peer", input(&id, "x".repeat(3500)), now).unwrap();
+    }
+    for (bytes, rows) in [(65536, 20), (131072, 20), (65536, 100)] {
+        let page = store.peer_history("thr_peer", bytes, rows).unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.thread.messages.last().unwrap().id, "msg_23");
+        assert!(page.thread.messages.len() <= rows && page.page_bytes <= bytes);
+        assert!(page.thread.messages.iter().all(|m| m.content.starts_with('x')));
+    }
+}
+
+#[test]
 fn cleared_thread_stays_readable_and_appendable_by_base_format_reader() {
     let root = temp_root("fw-threads-clear-base-format");
     let store = ThreadStore::open(&root).unwrap();

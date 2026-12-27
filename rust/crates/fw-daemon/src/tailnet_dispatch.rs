@@ -1,6 +1,8 @@
 //! Authenticated delegation calls to a configured Tailscale Serve peer.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod config_sync_tests;
 mod keepalive;
 pub(crate) mod telemetry;
 mod transport;
@@ -363,6 +365,28 @@ fn classify_config_sync_fetch(
     Ok(ConfigSyncFetch::Body { body, etag })
 }
 
+fn config_sync_path(conditional: Option<&str>, require: bool) -> std::borrow::Cow<'static, str> {
+    let target = crate::peer_identity::config::TARGET;
+    if require && let Some((_, suffix)) = conditional.and_then(|tag| tag.rsplit_once(", W/\"ref_prefix="))
+        && let Some(hash) = suffix.strip_suffix('"')
+        && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("{target}&ref_prefix={hash}").into();
+    }
+    target.into()
+}
+
+fn is_config_sync(path: &str) -> bool {
+    path == crate::peer_identity::config::TARGET
+        || path.strip_prefix("/v1/peers?").and_then(crate::config_sync::ref_prefix).is_some()
+}
+
+fn config_sync_headers(request: &mut String, path: &str, get: bool) {
+    if get && is_config_sync(path) {
+        request.push_str("Accept-Encoding: zstd\r\n");
+    }
+}
+
 /// Conditional config-sync exchange supporting `If-None-Match` / `ETag` / `304 Not Modified`.
 /// Only [`Failure::Unreachable`] may start a backup fallback.
 pub(crate) fn config_sync_conditional(
@@ -377,8 +401,25 @@ pub(crate) fn config_sync_conditional(
         return Err(Failure::Refused);
     }
     let inm = effective_config_sync_inm(store, payload.is_some(), if_none_match)?;
-    let reply = try_request_full(store, endpoint, "/v1/peers?scope=config_sync", payload, inm, || Some(()))?;
-    classify_config_sync_fetch(store, payload.is_some(), reply.status, reply.body, reply.etag)
+    config_sync_request(if_none_match, payload.is_none() && inm.is_none(), |path| {
+        let reply = try_request_full(store, endpoint, path, payload, inm, || Some(()))?;
+        classify_config_sync_fetch(store, payload.is_some(), reply.status, reply.body, reply.etag)
+    })
+}
+
+fn config_sync_request(
+    conditional: Option<&str>,
+    require_get: bool,
+    mut request: impl FnMut(&str) -> Result<ConfigSyncFetch, Failure>,
+) -> Result<ConfigSyncFetch, Failure> {
+    let path = config_sync_path(conditional, require_get);
+    let plain = crate::peer_identity::config::TARGET;
+    match request(&path) {
+        // Older peers only accept the exact target. Re-sign the plain GET once.
+        // A retry timeout must not turn an explicit refusal into failover.
+        Err(Failure::Refused) if path != plain => request(plain).map_err(|_| Failure::Refused),
+        result => result,
+    }
 }
 
 /// Tailscale Serve answers 502 or 504 when the daemon behind it is stopped. A running
@@ -425,6 +466,7 @@ fn exchange<T: serde::Serialize>(
         "{method} {path} {version}\r\nHost: {}:{port}\r\nConnection: {conn_hdr}\r\n",
         endpoint.name,
     );
+    config_sync_headers(&mut request, path, payload.is_none());
     if let Some(tag) = if_none_match.filter(|t| !t.is_empty() && !t.contains(['\r', '\n'])) {
         request.push_str(&format!("If-None-Match: {tag}\r\n"));
     }
@@ -439,7 +481,7 @@ fn exchange<T: serde::Serialize>(
     let key = keepalive::PoolKey { host: endpoint.name.clone(), ip: endpoint.ip.clone(), port, mode };
     let rpc = transport::Rpc { key, config, addr, timeout, keep_alive };
     let reply = rpc.send(head, &body, payload.is_none(), before_send)?;
-    if path == crate::peer_identity::config::TARGET {
+    if is_config_sync(path) {
         if reply.status == HTTPS_OK {
             check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
         } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {

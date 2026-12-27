@@ -15,6 +15,7 @@ use crate::daemon_client::{
     encode_json_body, request_object_client_deadline, DIAGNOSTICS_IO_DEADLINE, IO_DEADLINE, DaemonClientError, DaemonErrorCode, LocalApi,
 };
 
+const THREAD_PROXY: &str = "/v1/peers?scope=thread_proxy";
 const DECIDE: &str = "/v1/approvals/{id}/decide";
 const RUNTIME_CANCEL: &str = "/v1/runtime-requests/{id}/cancel";
 const BACKLOG_RELEASE: &str = "/v1/backlog/{id}/release";
@@ -35,6 +36,7 @@ const SCHEDULE_INCIDENT: &str = "/v1/schedules/incidents/{id}";
 
 fn panel_deadline(route: &str) -> std::time::Duration {
     match route {
+        THREAD_PROXY => std::time::Duration::from_secs(25),
         "/v1/fleet/threads" => std::time::Duration::from_secs(4),
         "/v1/diagnostics/export" => DIAGNOSTICS_IO_DEADLINE,
         "/v1/worktrees/prune" => std::time::Duration::from_secs(60),
@@ -75,6 +77,7 @@ fn matches_route(pattern: &str, route: &str) -> bool {
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/fleet/threads", true),
+    ("POST", THREAD_PROXY, true),
     ("GET", EVENTS, true),
     ("GET", SETTLEMENT, true),
     ("GET", WATCH, true),
@@ -274,6 +277,15 @@ fn valid_post(route: &str, payload: &Value) -> bool {
         payload[*key].as_str().is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
     });
     match route {
+        THREAD_PROXY => {
+            let target = ["peer_id", "thread_id", "source"];
+            target.iter().all(|key| payload[*key].as_str().is_some_and(|s|
+                !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)))
+                && matches!(payload["source"].as_str(), Some("t3" | "daemon"))
+                && (body.len() == 3 || (body.len() == 5 && payload["source"] == "t3"
+                    && payload["message"].as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 16384)
+                    && payload["client_request_id"].as_str().is_some_and(item_id)))
+        }
         DECIDE => fields(&["decision", "revision", "attemptId", "actor"])
             && matches!(payload["decision"].as_str(), Some("approve" | "reject"))
             && payload["actor"] == "desktop",
@@ -432,6 +444,22 @@ mod tests {
         let head = handle.join().unwrap();
         assert!(head.starts_with("GET /v1/rag/contents HTTP/1.1\r\n"));
         assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+    }
+
+    #[test]
+    fn thread_proxy_is_local_only_and_pinned_to_one_route() {
+        let payload = json!({"peer_id":"pc","source":"t3","thread_id":"chat"});
+        assert!(valid_post(THREAD_PROXY, &payload));
+        let mut send = payload.clone();
+        send["client_request_id"] = json!("send-1");
+        send["message"] = json!("follow up");
+        assert!(valid_post(THREAD_PROXY, &send));
+        send["mode"] = json!("steer");
+        assert!(!valid_post(THREAD_PROXY, &send));
+        assert!(!matches_route(THREAD_PROXY, "/v1/peers?scope=thread_send"));
+        let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"messages":[]}"#));
+        daemon_request(&api(port), request(json!({"method":"POST","route":THREAD_PROXY,"body":payload}))).unwrap();
+        assert!(handle.join().unwrap().starts_with("POST /v1/peers?scope=thread_proxy HTTP/1.1"));
     }
 
     #[test]

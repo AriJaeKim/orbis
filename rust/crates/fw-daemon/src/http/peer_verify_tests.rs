@@ -1,7 +1,8 @@
 // Included in `http::tests`, after `peer_config_sync_tests.rs`.
 
 const PEER_SYNC: &str = "/v1/peers?scope=config_sync";
-const RECEIVER_ID: &str = "receiver.example.org";
+// Use a valid MagicDNS host for production TLS client requests.
+const RECEIVER_ID: &str = "receiver.test.ts.net";
 const SENDER_ID: &str = "linked.example.org";
 
 /// A socket server with a selected Main, its pinned key, and a signed-in peer session.
