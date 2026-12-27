@@ -608,11 +608,7 @@ impl SchedulerWorker {
                         break;
                     }
                 }
-                run_guarded(&|| {
-                    let mut r = ScheduleTickReport::default();
-                    worker_service.flush_pending_commits(&mut r);
-                    r
-                });
+                run_guarded(&|| worker_service.flush_before_handoff());
             })?;
         Ok(Self {
             service,
@@ -676,11 +672,7 @@ impl SchedulerWorker {
                 run_guarded(&|| {
                     worker_service.settle_manual_shutdown(Utc::now().timestamp_millis())
                 });
-                run_guarded(&|| {
-                    let mut r = ScheduleTickReport::default();
-                    worker_service.flush_pending_commits(&mut r);
-                    r
-                });
+                run_guarded(&|| worker_service.flush_before_handoff());
                 if worker_service.has_manual_orphans() {
                     run_guarded(&|| {
                         worker_service.settle_manual_shutdown(Utc::now().timestamp_millis())

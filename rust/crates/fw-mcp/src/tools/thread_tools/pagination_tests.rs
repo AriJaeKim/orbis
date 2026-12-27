@@ -147,7 +147,7 @@ fn read_keeps_delegates_by_default_and_on_explicit_true() {
     ] {
         let args = validated("thread_read", args);
         let page = json!({"thread":{"id":"t"},"delegates":[{"id":"child"}]});
-        let result = read_page("/v1/threads/t", &args, |route| {
+        let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |route| {
             assert_eq!(route, path);
             Ok(page.clone())
         });
@@ -164,7 +164,7 @@ fn history_opt_out_forwards_the_encoded_cursor_and_returns_messages() {
     );
     let page =
         json!({"thread":{"id":"t","messages":[{"id":"m1"}]},"has_more":false,"older_cursor":null});
-    let result = read_page("/v1/threads/t", &args, |path| {
+    let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
         assert_eq!(
             path,
             format!("/v1/threads/t?max_bytes=512&cursor={cursor}&include_delegates=0")
@@ -187,7 +187,7 @@ fn history_preview_reuses_cursor_without_delegates_flag_or_limit() {
         json!({"id":"t","cursor":"aBcd","include_delegates":false}),
     );
     let mut paths = Vec::new();
-    let result = read_page("/v1/threads/t", &args, |path| {
+    let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
         paths.push(path.to_owned());
         if paths.len() == 1 {
             return Err(http_error(413));
@@ -213,7 +213,7 @@ fn history_does_not_retry_explicit_limits_or_cursor_errors() {
         }
         let args = validated("thread_read", args);
         let mut requests = 0;
-        let result = read_page("/v1/threads/t", &args, |path| {
+        let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
             requests += 1;
             assert_eq!(
                 path,
@@ -252,7 +252,7 @@ fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
         let args = body.as_object().unwrap();
         for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
             let out =
-                handle_call_with_permission(tool_name, args, Path::new("."), Some(mode))
+                handle_call_with_permission(tool_name, args, Path::new("."), Some(mode), TOOL_BYTES)
                     .expect("limited caller returns structured blocker");
             assert!(out.is_error, "{tool_name} {mode}");
             assert_eq!(out.payload["ok"], false, "{tool_name} {mode}");
@@ -280,6 +280,7 @@ fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
         no_prompt_launch.as_object().unwrap(),
         missing_dir,
         Some("read_only"),
+        TOOL_BYTES,
     )
     .unwrap();
     assert_ne!(out.payload["reason"], "thread_prompt_requires_full_access");
@@ -290,6 +291,7 @@ fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
         no_prompt_batch.as_object().unwrap(),
         missing_dir,
         Some("read_only"),
+        TOOL_BYTES,
     )
     .unwrap();
     assert_ne!(out.payload["reason"], "thread_prompt_requires_full_access");
@@ -301,7 +303,7 @@ fn oversized_summary_repages_on_the_daemon_without_skipping_rows() {
     let next = format!("0000000000000002{}", "ab".repeat(32));
     let args = validated("thread_list", json!({"limit":1000,"cursor":cursor}));
     let mut calls = 0;
-    let page = list_page(&args, |path| {
+    let page = list_page(&args, TOOL_BYTES, |path| {
         calls += 1;
         let route = format!("/v1/threads?limit=1000&cursor={cursor}");
         if calls == 1 {
@@ -321,7 +323,7 @@ fn oversized_history_including_delegates_uses_preview_at_the_same_cursor() {
     let args = validated("thread_read", json!({"id":"t","max_bytes":786432,"cursor":"abcd"}));
     for status in [200, 413] {
         let mut paths = Vec::new();
-        let page = read_page("/v1/threads/t", &args, |path| {
+        let page = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
             paths.push(path.to_string());
             if paths.len() == 1 {
                 if status == 413 { return Err(http_error(413)); }
@@ -334,4 +336,26 @@ fn oversized_history_including_delegates_uses_preview_at_the_same_cursor() {
         assert_eq!(structured["older_cursor"], "ef01");
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), structured);
     }
+}
+
+#[test]
+fn pages_are_selected_against_the_configured_answer_cap() {
+    let cap = 1024;
+    let large = json!({"threads":["x".repeat(2000)],"older_cursor":"would-skip"});
+    let args = validated("thread_list", json!({}));
+    let mut paths = Vec::new();
+    let page = list_page(&args, cap, |path| {
+        paths.push(path.to_string());
+        Ok(if paths.len() == 1 { large.clone() } else { json!({"threads":[]}) })
+    });
+    assert_eq!(page.unwrap(), json!({"threads":[]}));
+    assert_eq!(paths, ["/v1/threads", "/v1/threads?max_bytes=1024"]);
+    let args = validated("thread_read", json!({"id":"t","max_bytes":4096}));
+    let mut paths = Vec::new();
+    let page = read_page("/v1/threads/t", &args, cap, |path| {
+        paths.push(path.to_string());
+        Ok(if paths.len() == 1 { large.clone() } else { json!({"preview":true}) })
+    });
+    assert_eq!(page.unwrap(), json!({"preview":true}));
+    assert_eq!(paths, ["/v1/threads/t?max_bytes=1024", "/v1/threads/t?preview=1"]);
 }

@@ -489,6 +489,20 @@ impl WorkloadBalancer {
     pub(crate) fn reserve_for_epoch(
         &self, scope: &str, id: &str, stamp: i64, epoch: Option<u64>,
     ) -> Result<Reservation, ReservationError> {
+        self.reserve_serialized(scope, id, stamp, epoch, false)
+    }
+
+    /// Reserve for a retry. `held` is the caller's proof that it replicated this
+    /// stamp itself, so finding it again is ownership and not a conflict.
+    pub(crate) fn reserve_retry(
+        &self, scope: &str, id: &str, stamp: i64, epoch: u64, held: bool,
+    ) -> Result<Reservation, ReservationError> {
+        self.reserve_serialized(scope, id, stamp, Some(epoch), held)
+    }
+
+    fn reserve_serialized(
+        &self, scope: &str, id: &str, stamp: i64, epoch: Option<u64>, held: bool,
+    ) -> Result<Reservation, ReservationError> {
         use ReservationError::{Refused, Unavailable, Unknown};
         let f = &self.fence;
         let _serial = f.outgoing.lock().map_err(|_| Unavailable)?;
@@ -501,6 +515,10 @@ impl WorkloadBalancer {
         // any prior outgoing vote. A stale run cannot spend a new owner's slot.
         if epoch.is_some_and(|term| term != state.owner_epoch.unwrap_or(old.epoch)) {
             return Err(Refused);
+        }
+        // A renewal can publish between the caller's own look and this lock.
+        if held && old.claims.get(&Lease::key(scope, id)) == Some(&stamp) {
+            return Ok(Reservation::Replicated);
         }
         let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Unavailable)?;
         next.reserve(scope, id, stamp).ok_or(Refused)?;

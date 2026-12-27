@@ -465,6 +465,7 @@ impl McpServer {
                         self.config.pinned_agent.as_deref(),
                         now,
                         self.config.permission_mode.as_deref(),
+                        opts.max_tool_text_bytes,
                     )
                 };
                 #[cfg(not(test))]
@@ -477,6 +478,7 @@ impl McpServer {
                     self.config.pinned_agent.as_deref(),
                     now,
                     self.config.permission_mode.as_deref(),
+                    opts.max_tool_text_bytes,
                 );
                 trace.set_success(call_outcome.as_ref().is_ok_and(|output| !output.is_error));
                 match call_outcome {

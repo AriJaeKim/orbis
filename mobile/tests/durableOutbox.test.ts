@@ -487,3 +487,68 @@ test('a delivered final follow-up clears the durable pause its failed parent set
   const rows = await (await (await f.open()).active())!.outbox.list();
   assert.deepEqual(rows.map(row => [row.state, row.unconfirmed]), [['failed', undefined]]);
 });
+
+const drained = async (box: ThreadOutbox) => {
+  while (box.snapshot().prompt || (!box.snapshot().held && box.snapshot().queue.length)) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+};
+
+test('retrying an ID conflict replaces the row in place, so a restart keeps follow-ups behind it', async t => {
+  const sent: string[] = [];
+  let broken = true;
+  const f = fixture(t, async (_, init) => {
+    sent.push(JSON.parse(init.body!).prompt_id);
+    return broken ? conflict('boom', 500) : response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'prompt_id_conflict', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  await box.retry(parent);
+  await drained(box);
+  const restored = (await (await f.open()).active())!.outbox;
+  const [fresh, ...rest] = (await restored.list()).map(row => row.clientRequestId);
+  assert.notEqual(fresh, parent);
+  assert.deepEqual(sent, [fresh]);
+  assert.deepEqual(rest, [first, last]);
+  await restored.flush();
+  assert.deepEqual(sent, [fresh]);
+  broken = false;
+  await restored.requeue(fresh);
+  await restored.flush();
+  assert.deepEqual(sent, [fresh, fresh, first, last]);
+});
+
+test('retrying an unrelated failure leaves another failure\'s pause in memory and on disk', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async (_, init) => {
+    sent.push(JSON.parse(init.body!).prompt_id);
+    return response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const unrelated = await outbox.enqueue(prompt);
+  await outbox.markFailed(unrelated, 'prompt_failed');
+  const owner = await outbox.enqueue(prompt);
+  await outbox.markFailed(owner, 'unconfirmed', true);
+  const followUp = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  box.setOnline(true);
+  await box.retry(unrelated);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  assert.deepEqual(box.snapshot().queue.map(item => item.id), [unrelated, followUp]);
+  await outbox.flush();
+  assert.deepEqual(sent, []);
+  assert.deepEqual((await outbox.list()).map(row => row.unconfirmed), [undefined, true, undefined]);
+  // Retrying the owner releases the last pause and takes its own place in line.
+  await box.retry(owner);
+  await drained(box);
+  assert.deepEqual(sent, [unrelated, owner, followUp]);
+  assert.deepEqual(await outbox.list(), []);
+});

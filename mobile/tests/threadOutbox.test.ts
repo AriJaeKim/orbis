@@ -46,7 +46,14 @@ function harness(timeoutMs?: number) {
     },
     async discard(id: string) { rows.delete(id); },
     async markFailed() {},
-    async requeue() {},
+    async requeue(id: string, newId?: boolean) {
+      if (!newId) return { id, paused: false, ahead: [] };
+      if (disk.full) throw new Error('disk full');
+      const next = randomUUID();
+      rows.set(next, rows.get(id)!);
+      rows.delete(id);
+      return { id: next, paused: false, ahead: [] };
+    },
     async setDelivery(id: string, deliveryMode: 'prompt' | 'steer', expectedRequestId?: string) {
       if (disk.full) throw new Error('disk full');
       rows.set(id, { ...rows.get(id)!, deliveryMode, expectedRequestId });

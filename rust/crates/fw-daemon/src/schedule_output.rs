@@ -279,6 +279,11 @@ impl ScheduleService {
         self.bind_standalone_retries(&mut runs);
         for run in &runs {
             let epoch = run.routing.fence_epoch;
+            if self.awaits_first_term(epoch) {
+                self.requeue_vote_gap(run, now_ms);
+                report.deferred_busy += 1;
+                continue;
+            }
             if let Err(reason) = self.guard_writer(epoch) {
                 if reason == "authority_unavailable" {
                     self.requeue_vote_gap(run, now_ms);
@@ -428,8 +433,7 @@ impl ScheduleService {
                     // Only reuse a stamp this attempt actually replicated. A standalone busy
                     // attempt has no claim on a stamp transferred from a later owner.
                     if !reserved.get() || !b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms) {
-                        let claim = b
-                            .reserve_for_epoch("schedules", &run.schedule_id, run.scheduled_for_ms, Some(epoch))
+                        let claim = dispatch_fence::reserve_attempt(b, run, epoch, reserved.get())
                             .map_err(|error| dispatch_fence::reservation_refusal(&attempt, error))?;
                         reserved.set(claim == crate::failover_leases::Reservation::Replicated);
                     }

@@ -31,6 +31,13 @@ export type OutboxItem = Prompt & Readonly<{
   state: 'pending' | 'held' | 'failed';
   error: string | null;
 }>;
+export type Requeued = Readonly<{
+  id: string;
+  /** Another row of the thread still owns a pause. */
+  paused: boolean;
+  /** Pending rows of the thread that precede this one in send order. */
+  ahead: readonly string[];
+}>;
 export interface DurableOutbox {
   /** Resolves after SQLite commit. Call flush after enqueue and on reconnect. */
   enqueue(prompt: Prompt): Promise<string>;
@@ -43,8 +50,9 @@ export interface DurableOutbox {
   markFailed(clientRequestId: string, error: string, pause?: boolean): Promise<void>;
   setDelivery(clientRequestId: string, mode: 'prompt' | 'steer', expectedRequestId?: string): Promise<void>;
   resumeThread(threadId: string): Promise<void>;
-  /** The user asked to resend a failed prompt with its original ID. */
-  requeue(clientRequestId: string): Promise<void>;
+  /** The user asked to resend a failed prompt. Releases only this row's pause. A new
+   *  request ID replaces the old one in place, so the message keeps its queue position. */
+  requeue(clientRequestId: string, newId?: boolean): Promise<Requeued>;
 }
 export type WatchOptions = Readonly<{
   /** Default true. False leaves every send to the caller. */

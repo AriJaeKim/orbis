@@ -279,3 +279,40 @@ fn durable_session_dedup_persists_across_two_separate_os_processes() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_spill_placeholder_does_not_spend_the_lesson() {
+    let root = temp_dir("fw-hooks-lpi-spill-dedup");
+    let daemon = root.join(DAEMON_DIR);
+    fs::create_dir_all(&daemon).unwrap();
+    fs::write(
+        daemon.join("coach-lessons.json"),
+        serde_json::to_vec(&json!({"schema_version": 1, "available": true, "lessons": [{
+            "id": "L000101", "claim": "Always run cargo clippy before pushing",
+            "category": "engineering", "op": "annotate", "state": "active",
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg = LessonInjectConfig {
+        enabled: true,
+        skill_dir: Some(root.clone()),
+        ..LessonInjectConfig::default()
+    };
+    let event = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "sess-spill",
+        "prompt": "Run cargo clippy before pushing"
+    });
+    let mut dedup = SessionDedup::new();
+    fs::write(root.join("config.json"), br#"{"hooks":{"output_spill":{"max_chars":30}}}"#).unwrap();
+    let spilled = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).unwrap();
+    assert!(!spilled.to_string().contains("L000101"));
+    assert!(!dedup.already_injected("sess-spill", "L000101"));
+
+    fs::remove_file(root.join("config.json")).unwrap();
+    let shown = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).unwrap();
+    assert!(shown.to_string().contains("L000101"));
+    assert!(dedup.already_injected("sess-spill", "L000101"));
+    fs::remove_dir_all(root).unwrap();
+}

@@ -446,3 +446,34 @@ pub(crate) fn slow_shutdown_pair() -> (Arc<WorkloadBalancer>, impl Fn() + Send +
         }
     })
 }
+
+#[test]
+fn drain_outranks_a_renewal_whose_reply_was_lost_so_the_successor_takes_over() {
+    let (a, b) = pair();
+    // B stores the reservation and A never hears back.
+    after_vote(&a, || false);
+    assert_eq!(a.reserve_launch("backlog", "item", 0), Err(ReservationError::Unknown));
+    let ahead = current(&b);
+    assert!(ahead.epoch > current(&a).epoch);
+    a.drain_lease()
+        .unwrap()
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let drain = current(&b);
+    assert!(drain.draining && drain.epoch > ahead.epoch);
+    assert_eq!(drain, current(&a));
+    assert!(has_claim(&a, "backlog", "item"), "the lost reservation was reconciled");
+    poll(&b).unwrap();
+    assert!(b.can_dispatch());
+    assert!(b.reserve_launch("backlog", "item", 0).is_err());
+}
+
+#[test]
+fn explicit_yield_outranks_a_lost_renewal_and_reports_the_acknowledgment() {
+    let (a, b) = pair();
+    after_vote(&a, || false);
+    assert!(poll(&a).is_none());
+    assert_eq!(a.yield_lease(), Some(true));
+    assert_eq!(current(&a), current(&b));
+    assert!(current(&b).draining);
+}

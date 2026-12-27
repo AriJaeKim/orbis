@@ -30,7 +30,10 @@ function harness(rows: OutboxItem[], reply: () => Promise<string>) {
       discard: id => write(id),
       markFailed: (id, error) => write(id, { state: 'failed', error }),
       async setDelivery() {}, async resumeThread() {},
-      requeue: id => write(id, { state: 'pending', error: null }),
+      requeue: async id => {
+        await write(id, { state: 'pending', error: null });
+        return { id, paused: false, ahead: [] };
+      },
     },
   });
   return { box, disk, sent, store };

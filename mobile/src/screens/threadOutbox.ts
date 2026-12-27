@@ -2,7 +2,7 @@ import { InvalidDaemonResponse, type DeliveredMode, type ThreadMessage } from '.
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { threadImages } from '../api/threadImages';
 import { permanentRejection, UNBOUND_STEER, unboundSteer } from '../storage/durableOutbox';
-import type { DurableOutbox, OutboxItem } from '../storage/types';
+import type { DurableOutbox, OutboxItem, Requeued } from '../storage/types';
 import type { PendingReply } from './threadPreviews';
 
 const MAX_AUTO_CHARS = 160;
@@ -243,29 +243,26 @@ export class ThreadOutbox {
     const item = this.state.failed.find(failure => failure.id === id);
     if (!item || this.disposed) return;
     const { error: _, needsNewId, ...rest } = item;
-    const next: Submission = { ...rest, probeOnBusy: false };
     this.update({ failed: without(this.state.failed, id) });
-    if (needsNewId) {
-      try {
-        // Save the replacement first. A crash between the two leaves one extra
-        // failed row to cancel, never a lost message.
-        const fresh = await this.durable.enqueue({ threadId: this.threadId, prompt: item.text, uploadIds: item.uploadIds,
-          deliveryMode: item.steer ? 'steer' : 'prompt', expectedRequestId: item.steerFor });
-        await this.discard(id);
-        this.update({ queue: [{ ...next, id: fresh }, ...this.state.queue] });
-      } catch {
-        this.update({ failed: [...this.state.failed, item] });
-        return;
-      }
-    } else {
-      // Until this is written, a restart keeps the message failed.
-      try { await this.durable.requeue(id); }
-      catch {
-        this.update({ failed: [...this.state.failed, item] });
-        return;
-      }
-      this.update({ queue: [next, ...this.state.queue] });
+    const known = new Set(this.state.failed.map(failure => failure.id));
+    // Until this is written, a restart keeps the message failed.
+    let requeued: Requeued;
+    try { requeued = await this.durable.requeue(id, needsNewId); }
+    catch {
+      this.update({ failed: [...this.state.failed, item] });
+      return;
     }
+    const queue = [...this.state.queue];
+    const after = queue.reduce((end, entry, index) => requeued.ahead.includes(entry.id) ? index + 1 : end, 0);
+    queue.splice(after, 0, { ...rest, id: requeued.id, probeOnBusy: false });
+    // A pause this device could not record, or one raised during the write, is unknown to SQLite.
+    const unrecorded = this.state.failed.some(failure => !known.has(failure.id) || failure.error.endsWith(NOT_PERSISTED));
+    if (requeued.paused || (unrecorded && this.state.held === 'unconfirmed')) {
+      clearTimeout(this.timer);
+      this.update({ queue, held: 'unconfirmed', heldReason: undefined });
+      return;
+    }
+    this.update({ queue });
     this.forced = true;
     this.release('held');
   };

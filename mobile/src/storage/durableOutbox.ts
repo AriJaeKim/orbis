@@ -58,9 +58,24 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
       `UPDATE durable_outbox SET state='failed',error=?,payload=json_set(payload,'$.unconfirmed',json(?))
        WHERE client_request_id=? AND state='pending'`, error, JSON.stringify(pause), id);
   });
-  const requeue = (id: string) => access(async db => {
-    await db.runAsync(
-      "UPDATE durable_outbox SET state='pending',error=NULL,payload=json_remove(payload,'$.unconfirmed') WHERE client_request_id=? AND state='failed'", id);
+  // One transaction: the new ID keeps the row's rowid, which is the restore order.
+  const requeue: DurableOutbox['requeue'] = (id, newId) => access(async db => {
+    const next = newId ? uuid() : id;
+    let paused = false;
+    let ahead: string[] = [];
+    await transaction(db, async () => {
+      const rows = await db.getAllAsync<{ thread: string; position: number }>(
+        `UPDATE durable_outbox SET client_request_id=?,state='pending',error=NULL,
+         payload=json_remove(payload,'$.unconfirmed') WHERE client_request_id=? AND state IN ('pending','failed')
+         RETURNING json_extract(payload,'$.threadId') AS thread,rowid AS position`, next, id);
+      if (!rows.length) throw new Error('Message can no longer be retried.');
+      const [{ thread, position }] = rows;
+      paused = !!(await db.getAllAsync(`SELECT 1 FROM durable_outbox
+        WHERE json_extract(payload,'$.threadId')=? AND json_extract(payload,'$.unconfirmed')`, thread)).length;
+      ahead = (await db.getAllAsync<{ id: string }>(`SELECT client_request_id AS id FROM durable_outbox
+        WHERE state='pending' AND json_extract(payload,'$.threadId')=? AND rowid<?`, thread, position)).map(row => row.id);
+    });
+    return { id: next, paused, ahead };
   });
 
   const setDelivery = (id: string, mode: 'prompt' | 'steer', expected?: string) => access(async db => {

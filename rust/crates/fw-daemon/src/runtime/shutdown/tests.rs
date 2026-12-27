@@ -306,3 +306,41 @@ fn graceful_shutdown_commits_in_flight_runs_before_handoff() {
         assert_eq!(stored.last_outcome.as_deref(), Some("finished"));
     }
 }
+
+#[test]
+fn an_ordinary_stop_admits_no_new_scheduled_work_while_the_serving_pool_drops() {
+    struct Recording(Arc<Mutex<Vec<String>>>);
+    impl ScheduleDispatcher for Recording {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            self.0.lock().unwrap().push(run.name.clone());
+            Ok("ran".into())
+        }
+    }
+    /// A serving pool that is slow to drop while a schedule falls due.
+    struct DueDuringDrop(Arc<ScheduleService>);
+    impl Drop for DueDuringDrop {
+        fn drop(&mut self) {
+            let request = json!({
+                "name": "late", "prompt": "p", "provider": "gemini",
+                "cadence": ScheduleCadence::Interval { interval_secs: 3_000 },
+            });
+            self.0.store().create(serde_json::from_value(request).unwrap(), an_hour_ago()).unwrap();
+            thread::sleep(TICK * 20);
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("shutdown-admission");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let service = Arc::new(ScheduleService::new(
+        ScheduleStore::in_memory(), Box::new(Recording(seen.clone())),
+    ));
+    let gate = AdmissionGate::default();
+    let worker = SchedulerWorker::spawn_gated(service.clone(), TICK, gate.clone()).unwrap();
+    let stop = AtomicBool::new(true);
+    let exit = Exit {
+        dir: dir.path(), stop: &stop, restarting: false, gate: &gate,
+        sessions: None, http: None, handoff: None,
+    };
+    finish(exit, DueDuringDrop(service), Workers { scheduler: Some(worker), ..workers() });
+    assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+    assert!(gate.try_enter(crate::runtime::admission::WorkKind::Schedule).is_err());
+}

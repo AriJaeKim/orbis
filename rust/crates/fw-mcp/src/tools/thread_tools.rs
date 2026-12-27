@@ -77,9 +77,10 @@ pub(super) fn handle_call(
     name: &str,
     args: &Map<String, Value>,
     skill_dir: &Path,
+    max_text_bytes: usize,
 ) -> Result<ToolOutput, BadArguments> {
     let caller_mode = std::env::var(PERMISSION_MODE_ENV).ok();
-    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref())
+    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref(), max_text_bytes)
 }
 
 fn handle_call_with_permission(
@@ -87,7 +88,10 @@ fn handle_call_with_permission(
     args: &Map<String, Value>,
     skill_dir: &Path,
     caller_permission_mode: Option<&str>,
+    max_text_bytes: usize,
 ) -> Result<ToolOutput, BadArguments> {
+    // A page larger than the answer cap is cut mid-JSON and loses its cursor.
+    let budget = max_text_bytes.min(TOOL_BYTES);
     if name == "create_threads" {
         return create_threads(args, skill_dir, caller_permission_mode);
     }
@@ -104,8 +108,8 @@ fn handle_call_with_permission(
         let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
         let route = format!("/v1/threads/{id}");
         match name {
-            "thread_list" => list_page(args, |path| client.request("GET", path, None)),
-            "thread_read" => read_page(&route, args, |path| client.request("GET", path, None)),
+            "thread_list" => list_page(args, budget, |path| client.request("GET", path, None)),
+            "thread_read" => read_page(&route, args, budget, |path| client.request("GET", path, None)),
             "thread_send" => run_prompt(&client, id, args),
             "thread_launch" => launch(&client, args),
             "thread_interrupt" => client.request(
@@ -154,23 +158,25 @@ fn list_route(args: &Map<String, Value>) -> String {
 // Leave normal requests compatible with hosts predating summary byte limits.
 fn list_page(
     args: &Map<String, Value>,
+    budget: usize,
     mut get: impl FnMut(&str) -> Result<Value, ToolOutput>,
 ) -> Result<Value, ToolOutput> {
     let route = list_route(args);
     let page = get(&route)?;
-    if page.to_string().len() <= TOOL_BYTES {
+    if page.to_string().len() <= budget {
         return Ok(page);
     }
     if args.get("view").and_then(Value::as_str) == Some("full") {
         return Err(tool_error("thread_list_too_large_use_summary"));
     }
     let separator = if route.contains('?') { '&' } else { '?' };
-    get(&format!("{route}{separator}max_bytes={TOOL_BYTES}"))
+    get(&format!("{route}{separator}max_bytes={budget}"))
 }
 
 fn read_page(
     route: &str,
     args: &Map<String, Value>,
+    budget: usize,
     mut get: impl FnMut(&str) -> Result<Value, ToolOutput>,
 ) -> Result<Value, ToolOutput> {
     let max_bytes = args.get("max_bytes").and_then(Value::as_u64);
@@ -181,7 +187,7 @@ fn read_page(
         .unwrap_or_default();
     let mut path = format!(
         "{route}?max_bytes={}{cursor}",
-        max_bytes.unwrap_or(DEFAULT_PAGE_BYTES).min(TOOL_BYTES as u64)
+        max_bytes.unwrap_or(DEFAULT_PAGE_BYTES).min(budget as u64)
     );
     if args.get("include_delegates") == Some(&Value::Bool(false)) {
         path.push_str("&include_delegates=0");
@@ -189,9 +195,9 @@ fn read_page(
     match get(&path) {
         // Preview already omits delegates and rejects the opt-out parameter.
         Err(err) if err.payload["http_status"] == 413
-            && max_bytes.is_none_or(|n| n > TOOL_BYTES as u64) => {}
+            && max_bytes.is_none_or(|n| n > budget as u64) => {}
         // The daemon counts messages before adding the delegate tray.
-        Ok(page) if page.to_string().len() > TOOL_BYTES => {}
+        Ok(page) if page.to_string().len() > budget => {}
         result => return result,
     }
     get(&format!("{route}?preview=1{cursor}"))

@@ -302,3 +302,132 @@ fn vote_recovering_before_the_writer_check_still_defers() {
     assert_eq!(dev.drain_manual(now + 3).succeeded, 1);
     assert_eq!(runs.runs.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn a_renewal_between_the_ownership_look_and_the_reservation_does_not_spend_a_retry() {
+    use crate::failover_leases::tests::{pair, poll};
+    struct BusyOnce(Mutex<bool>);
+    impl ScheduleDispatcher for BusyOnce {
+        fn durable_claim(&self) -> bool { true }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            if std::mem::take(&mut *self.0.lock().unwrap()) {
+                return Err(CONSOLE_BUSY.into());
+            }
+            Ok("accepted".into())
+        }
+    }
+    struct Gapped {
+        inner: BusyOnce,
+        voter: Arc<crate::workload_balancer::WorkloadBalancer>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl ScheduleDispatcher for Gapped {
+        fn durable_claim(&self) -> bool {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                crate::failover_leases::tests::lose_vote(&self.voter);
+            }
+            true
+        }
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            self.inner.dispatch(run)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("retry-reservation");
+    let (a, _b) = pair();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatcher = Gapped {
+        inner: BusyOnce(Mutex::new(true)), voter: a.clone(), armed: armed.clone(),
+    };
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(dispatcher))
+        .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "retry", ExecutionMode::Console, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    assert_eq!(dev.drain_manual(now + 2).deferred_busy, 1);
+    assert_eq!(dev.lock_retries().lease_reserved.len(), 1);
+    // The retry sees no vote, and the renewal lands before it asks to reserve.
+    armed.store(true, Ordering::SeqCst);
+    let voter = a.clone();
+    ScheduleService::before_reservation(move || poll(&voter).unwrap());
+    let report = dev.drain_manual(now + 3);
+    assert_eq!((report.succeeded, report.failed), (1, 0), "{report:?}");
+    let stored = dev.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored.run_history[0].status, OccurrenceStatus::Succeeded);
+}
+
+#[test]
+fn a_stopping_scheduler_waits_for_a_renewal_before_its_last_flush() {
+    use crate::failover_leases::tests::{lose_vote, pair};
+    struct LoseVote(Arc<crate::workload_balancer::WorkloadBalancer>, std::sync::mpsc::Sender<()>);
+    impl ScheduleDispatcher for LoseVote {
+        fn durable_claim(&self) -> bool { true }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            lose_vote(&self.0);
+            self.1.send(()).unwrap();
+            Ok("completed once".into())
+        }
+    }
+    for manual_only in [false, true] {
+        let dir = crate::storage::tests::TempDir::new("final-flush");
+        let (a, _b) = pair();
+        let (ran, waiting) = std::sync::mpsc::channel();
+        let access = ScheduleAccess::open_with_dispatcher(
+            dir.path(), Box::new(LoseVote(a.clone(), ran)),
+        );
+        let access = if manual_only { access.into_edit_only() } else { access };
+        access.bind_failover(a.clone());
+        let service = access.service().or_else(|| access.manual_run_service()).unwrap().clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let job = create_oneshot_schedule(service.store(), "flush", ExecutionMode::Direct, now);
+        service.request_manual_run(&job.id, now).unwrap();
+        let mut worker = if manual_only {
+            SchedulerWorker::spawn_manual(service.clone())
+        } else {
+            SchedulerWorker::spawn(service.clone(), std::time::Duration::from_secs(3_600))
+        }
+        .unwrap();
+        waiting.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        // Nothing renews the vote unless the final flush waits for it.
+        worker.shutdown();
+        let stored = service.store().get(&job.id).unwrap().unwrap();
+        assert_eq!(stored.run_history[0].status, OccurrenceStatus::Succeeded, "{manual_only}");
+        assert_eq!(stored.last_outcome.as_deref(), Some("completed once"));
+        assert!(service.lock_retries().pending_commits.is_empty());
+    }
+}
+
+#[test]
+fn a_run_deferred_before_pairing_waits_out_a_vote_gap() {
+    use crate::failover_leases::tests::{alone, join, lose_vote, poll};
+    struct BusyOnce(Mutex<bool>);
+    impl ScheduleDispatcher for BusyOnce {
+        fn durable_claim(&self) -> bool { true }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            if std::mem::take(&mut *self.0.lock().unwrap()) {
+                return Err(CONSOLE_BUSY.into());
+            }
+            Ok("accepted".into())
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("first-term-gap");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(BusyOnce(Mutex::new(true))))
+        .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "unpaired", ExecutionMode::Console, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    assert_eq!(dev.drain_manual(now + 2).deferred_busy, 1);
+    let _b = join(&a);
+    lose_vote(&a);
+    let report = dev.drain_manual(now + 3);
+    assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");
+    let stored = || dev.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored().run_history[0].status, OccurrenceStatus::Pending);
+    poll(&a).unwrap();
+    assert_eq!(dev.drain_manual(now + 4).succeeded, 1);
+    assert_eq!(stored().run_history[0].status, OccurrenceStatus::Succeeded);
+}

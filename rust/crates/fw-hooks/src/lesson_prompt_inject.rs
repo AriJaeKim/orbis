@@ -1238,7 +1238,7 @@ pub fn evaluate_event_with_dedup(
     );
     crate::output_spill::fit_context(&mut envelope, budget)?;
     if let (Some(sid), Some(state)) = (session_id, dedup) {
-        state.record(sid, emitted_ids);
+        state.record(sid, dedup::represented(&envelope, emitted_ids));
     }
     Some(envelope)
 }

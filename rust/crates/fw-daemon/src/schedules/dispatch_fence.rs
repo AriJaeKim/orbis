@@ -1,5 +1,6 @@
 //! Bind dispatch, completion and delayed writes to one lease ownership term.
 use super::*;
+use std::time::{Duration, Instant};
 
 pub(super) fn by_epoch<T>(items: Vec<T>, epoch: impl Fn(&T) -> u64) -> impl Iterator<Item = Vec<T>> {
     let mut batches = BTreeMap::<u64, Vec<T>>::new();
@@ -9,10 +10,31 @@ pub(super) fn by_epoch<T>(items: Vec<T>, epoch: impl Fn(&T) -> u64) -> impl Iter
     batches.into_values()
 }
 
+/// How long a stopping scheduler waits for a renewal before lease handoff.
+const FINAL_FLUSH_BUDGET: Duration = Duration::from_secs(5);
+const FINAL_FLUSH_PAUSE: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+thread_local!(static BEFORE_RESERVATION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default());
 #[cfg(test)]
 thread_local!(static BEFORE_LAUNCH_GUARD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default());
 #[cfg(test)]
 thread_local!(static BEFORE_WRITER_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default());
+
+/// Reserve this run's occurrence. `held` proves an earlier attempt of this run
+/// replicated the same stamp.
+pub(super) fn reserve_attempt(
+    balancer: &crate::workload_balancer::WorkloadBalancer,
+    run: &DueScheduleRun,
+    epoch: u64,
+    held: bool,
+) -> Result<crate::failover_leases::Reservation, crate::failover_leases::ReservationError> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RESERVATION.take() {
+        hook();
+    }
+    balancer.reserve_retry("schedules", &run.schedule_id, run.scheduled_for_ms, epoch, held)
+}
 
 /// Name a refused reservation at its source: the vote can recover before the
 /// writer is checked again, so that check cannot tell why it was refused.
@@ -65,6 +87,39 @@ impl ScheduleService {
             "lease_fenced" => "authority_unavailable",
             other => other,
         })
+    }
+
+    /// A run queued before pairing has no term yet. Without a vote it cannot
+    /// take one, which is a gap to wait out and not a lost term.
+    pub(super) fn awaits_first_term(&self, epoch: u64) -> bool {
+        epoch == 0 && self.failover.get().is_some() && self.check_lease() == Err("lease_fenced")
+    }
+
+    /// The last flush of a stopping scheduler, run before lease handoff. A
+    /// renewal in progress hides the vote briefly, so wait for it, within a bound.
+    pub(in crate::schedules) fn flush_before_handoff(&self) -> ScheduleTickReport {
+        let until = Instant::now() + FINAL_FLUSH_BUDGET;
+        loop {
+            let mut report = ScheduleTickReport::default();
+            self.flush_pending_commits(&mut report);
+            let unfinished = {
+                let retries = self.lock_retries();
+                !retries.pending_commits.is_empty() || !retries.pending_outputs.is_empty()
+            };
+            let Some(balancer) = self.failover.get() else { return report };
+            if !unfinished || Instant::now() >= until {
+                return report;
+            }
+            // Joins the renewal in progress, or starts one.
+            balancer.poll_lease();
+            std::thread::sleep(FINAL_FLUSH_PAUSE);
+        }
+    }
+
+    /// Run `hook` once, just before this thread's next reservation request.
+    #[cfg(test)]
+    pub(in crate::schedules) fn before_reservation(hook: impl FnOnce() + 'static) {
+        BEFORE_RESERVATION.set(Some(Box::new(hook)));
     }
 
     /// The writer check that settles a finished dispatch attempt.

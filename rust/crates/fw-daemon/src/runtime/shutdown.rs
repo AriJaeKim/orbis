@@ -135,6 +135,9 @@ pub(super) fn finish<T: Send + 'static>(
     if !exit.restarting {
         relaunch::withdraw(exit.dir);
     }
+    // Closed before the serving pool drops, or a due schedule could still start
+    // while the lease is renewed for work admitted earlier.
+    exit.gate.close(Duration::ZERO);
     if let Some(server) = exit.http {
         server.announce_shutdown();
     }
