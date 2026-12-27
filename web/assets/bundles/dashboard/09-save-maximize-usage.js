@@ -194,7 +194,11 @@
   // Use the displayed meters for both the quota pill and the pacing decision.
   function cloudQuota(id) {
     const meter = state.providers.find(p => p.id === id && !p.custom);
-    if (!meter || meter.unknown) return null;
+    const source = liveData?.providers?.[id];
+    if (!liveData || !meter || meter.unknown || meter.stale || meter.cached ||
+        source?.stale || source?.cached || source?.ok === false || source?.last_error?.error ||
+        liveUsingCachedSnapshot || liveFetchErr || !liveLastOkMs ||
+        Date.now() - liveLastOkMs > LIVE_STALE_MS) return null;
     const pct = id === "claude" ? meter.win5h : meter.win7d;
     if (Number.isFinite(pct)) return pct;
     return id === "gemini" && Number.isFinite(meter.win5h) ? meter.win5h : null;

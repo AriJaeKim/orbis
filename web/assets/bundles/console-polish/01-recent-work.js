@@ -74,7 +74,39 @@ function fwRecentWork(host, work) {
     } catch (_) {}
   }
 
-  function clearThreadLoad() {
+  function previousChat() {
+    // A second click during a load must still return to the last settled conversation.
+    if (loadThread._abort?.restore) return loadThread._abort.restore;
+    const id = activeThreadId, chat = typeof nativeT3 === "undefined" ? null : nativeT3;
+    const stream = isDockedOrch && orchStream ? orchStream : streamEl;
+    const nodes = Array.from(stream?.childNodes || stream?.children || [])
+      .filter(node => !node.classList?.contains("fw-thread-load-error"));
+    const headers = [titleEl, orchTitleEl, srcTagEl].map(el => el?.textContent);
+    const { scrollTop, _fwDelegate, _fwViewTid, _fwWindow, _fwPinned } = stream || {};
+    return (tid, ctrl, error) => {
+      if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return false;
+      clearThreadLoad();
+      if (chat) {
+        const next = loadThread._abort = typeof AbortController === "function" ? new AbortController() : null;
+        chat.signal = next?.signal;
+        nativeT3 = chat;
+      }
+      setActiveChatThread(id);
+      const previous = allThreads.find(t => (t.thread_id || t.id) === id);
+      window.chatContext?.select(previous);
+      window.__fwSyncComposerButtons?.();
+      [titleEl, orchTitleEl, srcTagEl].forEach((el, i) => { if (el) el.textContent = headers[i]; });
+      stream?.replaceChildren?.(...nodes);
+      if (stream) Object.assign(stream, { scrollTop, _fwDelegate, _fwViewTid, _fwWindow, _fwPinned });
+      if (error) stream?.prepend?.(error);
+      else window.showToast?.("Could not open the conversation. Try again.");
+      renderThreadList(allThreads);
+      return false;
+    };
+  }
+
+  function clearThreadLoad(capture = false) {
+    const restore = capture ? previousChat() : null;
     nativeT3 = null;
     if (typeof loadThread !== 'undefined' && loadThread && loadThread._abort) {
       try { loadThread._abort.abort("superseded"); } catch (_) {}
@@ -82,6 +114,7 @@ function fwRecentWork(host, work) {
     }
     const target = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (target) target._fwDelegate = null;
+    return restore;
   }
 
   mainConsoleBtn.addEventListener("click", () => loadThread(MAIN_CONSOLE_ID));

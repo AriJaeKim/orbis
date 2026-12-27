@@ -463,10 +463,3 @@
     if ($("settingsCopyCoreBridgeBtn")) {
       $("settingsCopyCoreBridgeBtn").addEventListener("click", () => copyCoreText("settingsCoreBridgeCmd", "bridge command"));
     }
-
-    // (9) Safety Pro Encryption-at-Rest choices
-    document.querySelectorAll("[data-enc-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        setEncryptionMode(btn.getAttribute("data-enc-mode"));
-      });
-    });

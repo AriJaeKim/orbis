@@ -523,15 +523,16 @@ export function App(
   useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
-  const visited = useRef({ prompter: false, workbench: false });
+  const visited = useRef({ prompter: false, workbench: false, subagents: false });
   const composer = useRef({ live, open: prompter.open, generation: 0 });
   useLayoutEffect(() => {
+    visited.current.subagents ||= subagentsOpen;
     visited.current.prompter ||= prompter.open;
     visited.current.workbench ||= view === "panels";
     const previous = composer.current;
     const stale = previous.live !== live || (previous.open && !prompter.open);
     composer.current = { live, open: prompter.open, generation: previous.generation + Number(stale) };
-  }, [live, prompter.open, view]);
+  }, [live, prompter.open, view, subagentsOpen]);
   const canSetPacing = isLiveTauri() || live || Boolean(pacing?.offline);
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
   const defaultProvider = DEFAULT_THREAD_PROVIDER;
@@ -1469,8 +1470,10 @@ export function App(
             );
           })}
         </nav>
-        {subagentsOpen && (
-          <div className="subagent-drawer-host" data-testid="subagent-drawer-host">
+        {/* Keep the Stop controller mounted after first use, even while the drawer returns null. */}
+        {(subagentsOpen || visited.current.subagents) && (
+          <div hidden={!subagentsOpen} className={subagentsOpen ? "subagent-drawer-host" : undefined}
+            data-testid={subagentsOpen ? "subagent-drawer-host" : undefined}>
             <PanelErrorBoundary name="Subagents" onDismiss={closeAgents}>
               <Suspense fallback={null}>
                 <SubagentInspectorDrawer

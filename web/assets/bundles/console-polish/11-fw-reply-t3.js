@@ -144,9 +144,7 @@
 
   async function loadThread(tid, bubbleReplies, t3Thread, opts) {
     if (!tid) return false;
-    // Any user navigation to a chat (e.g. the left drawer opened from RAG & Stores, Fleet, Monitor,
-    // Project, Orbis or Settings) must land on the Chats tab, even for the Main Console early return below.
-    // Background/default selection passes { silent: true } so it never hijacks the current tab.
+    // Background selections must not change tabs.
     if (!(opts && opts.silent) && typeof window.switchTab === "function"
         && !document.getElementById("tab-overview")?.classList.contains("is-active")) {
       window.switchTab("chats");
@@ -177,8 +175,7 @@
     if (!prevTid || (tid !== MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID)) {
       saveMainConsoleSnapshot();
     }
-    clearThreadLoad();
-    // Loading another page preserves this view and its pending delegate recovery.
+    const restore = clearThreadLoad(prevTid !== tid && !opts?.cursor);
     if (prevTid !== tid || !opts?.cursor) setActiveChatThread(tid);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(known);
@@ -208,6 +205,7 @@
     const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
     loadThread._abort = ctrl;
+    if (ctrl) ctrl.restore = restore;
     if (t3Thread) {
       const title = t3Thread.title || t3Thread.id;
       nativeT3 = { tid, signal: ctrl?.signal, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model, parent_thread_id: t3Thread.parent_thread_id },
@@ -223,7 +221,9 @@
         reattachWorkingTurn(tsDirect, nativeT3.work);
       }
       window.__fwSyncComposerButtons?.();
-      return refreshNativeT3(nativeT3);
+      const result = await refreshNativeT3(nativeT3);
+      if (ctrl) delete ctrl.restore;
+      return result === false && restore ? restore(tid, ctrl) : result;
     }
     if (String(tid).startsWith("adhoc_")) {
       let aThr = null, aErr = "";
@@ -234,7 +234,9 @@
         if (!aThr) aErr = adhocErrText(aData, aResp.status);
       } catch (err) { aErr = (err && err.message) || "network_error"; }
       if (ctrl?.signal.aborted || activeThreadId !== tid || !tsDirect) return false;
+      if (ctrl) delete ctrl.restore;
       if (aThr) return renderAdhocThread(tsDirect, aThr);
+      if (restore) return restore(tid, ctrl);
       tsDirect.dataset.adhocKey = "";
       const aTitle = "Ad-Hoc: " + tid;
       if (titleEl) titleEl.textContent = aTitle;
@@ -251,7 +253,8 @@
       const fastSub = findSubagentById(tid);
       const shown = fastSub && renderSubagentThreadFallback(fastSub, tsDirect);
       // List rows leave out the brief and long summaries. Show the row, then the whole run.
-      if (shown && (fastSub.task_packet || !fastSub.execution_role)) return;
+      const commitDelegate = () => { if (ctrl) delete ctrl.restore; };
+      if (shown && (fastSub.task_packet || !fastSub.execution_role)) return commitDelegate();
       if (shown || String(tid).startsWith("delegate:")) {
         const delId = String(known?.delegate_id || String(tid).replace(/^delegate:/, "")).trim();
         if (delId) {
@@ -264,14 +267,14 @@
                 const delData = await delRes.json().catch(() => null);
                 const delObj = delData?.delegate || delData;
                 if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return false;
-                if (delObj && renderSubagentThreadFallback(delObj, tsDirect)) return;
+                if (delObj && renderSubagentThreadFallback(delObj, tsDirect)) return commitDelegate();
               }
             }
           } catch (_) {}
           if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return false;
         }
-        if (shown) return;
-        if (known && renderSubagentThreadFallback(known, tsDirect)) return;
+        if (shown) return commitDelegate();
+        if (known && renderSubagentThreadFallback(known, tsDirect)) return commitDelegate();
       }
     }
     let work = known, last = localThreadsCache.get(tid)?.at(-1) || known?.messages?.at(-1);
@@ -458,6 +461,7 @@
             void loadThread(tid, null, null, cursor ? { cursor, prependTo: opts?.prependTo, silent: true, maxBytes, timeoutMs } : { maxBytes, timeoutMs });
           });
           errBox.append(msgSpan, retryBtn);
+          if (restore) return restore(tid, ctrl, errBox);
           if (cursor) {
             ts.querySelector?.(".fw-thread-older-bar")?.remove?.();
             ts.querySelector?.(".fw-thread-load-error")?.remove?.();
@@ -485,7 +489,7 @@
           ts.innerHTML = '<div class="live-empty-note fw-thread-load-error" role="alert">' + safeMsg + '</div>';
         }
       }
-      return false;
+      return restore ? restore(tid, ctrl) : false;
     } finally {
       if (tsDirect?._fwHistoryChanges === changes) delete tsDirect._fwHistoryChanges;
       if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);

@@ -329,8 +329,57 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
   assert.deepEqual(calls, [
     ["GET", routes.getEstop, null],
     ["POST", routes.postEstop, JSON.stringify({ reason: "planned deploy" })],
-    ["DELETE", routes.deleteEstop, null],
+    ["DELETE", routes.deleteEstop, JSON.stringify({ activated_at: "2026-12-22T05:10:00Z", activated_by: "local_api" })],
   ]);
+});
+
+const stopIdentity = { activated_at: "2026-12-22T05:10:00Z", activated_by: "local_api" };
+
+for (const change of [{ activated_at: "later" }, { activated_by: "another" }]) {
+  test("Resume rejects replacement during confirmation by " + Object.keys(change), async () => {
+    const dom = makeFakeDom();
+    let resolve, record = { active: true, ...stopIdentity };
+    const methods = [];
+    const { controller } = loadEstopRuntime().fwEstopBanner.mount({
+      document: dom.document, routes: await loadRoutes(), autoRefresh: false,
+      confirm: () => new Promise(done => { resolve = done; }),
+      fetch: async (_, opts) => { methods.push(opts.method); return jsonRes(200, record); },
+    });
+    await controller.refresh();
+    dom.byId.get("fwEstopBannerResumeBtn").click();
+    record = { ...record, ...change };
+    await controller.refresh();
+    resolve(true);
+    await flush();
+    assert.deepEqual(methods, ["GET", "GET"]);
+    assert.match(controller.getState().error, /Stop changed/);
+    assert.equal(controller.getState().active, true);
+  });
+}
+
+test("Resume reconciles a daemon conflict and never retries an unidentified stop", async () => {
+  const dom = makeFakeDom();
+  const bodies = [];
+  let record = { active: true, ...stopIdentity };
+  const { controller } = loadEstopRuntime().fwEstopBanner.mount({
+    document: dom.document, routes: await loadRoutes(), autoRefresh: false, confirm: () => true,
+    fetch: async (_, opts) => {
+      if (opts.method === "GET") return jsonRes(200, record);
+      bodies.push(JSON.parse(opts.body));
+      record = { ...record, activated_by: "replacement" };
+      return jsonRes(409, { error: { code: "estop_changed" } });
+    },
+  });
+  await controller.refresh();
+  dom.byId.get("fwEstopResumeBtn").click();
+  await flush(); await flush();
+  assert.equal(controller.getState().activated_by, "replacement");
+  assert.match(dom.byId.get("fwEstopDetail").textContent, /Stop changed/);
+  record = { active: true };
+  await controller.refresh();
+  assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, true);
+  await controller.clear();
+  assert.deepEqual(bodies, [stopIdentity]);
 });
 
 test("failed mutations reconcile from GET without SSE", async () => {
@@ -343,7 +392,7 @@ test("failed mutations reconcile from GET without SSE", async () => {
     autoRefresh: false,
     fetch: async (_, { method }) => {
       calls.push(method);
-      if (method === "GET") return jsonRes(200, { active });
+      if (method === "GET") return jsonRes(200, { active, ...stopIdentity });
       active = method === "POST";
       return jsonRes(503, { error: { code: "estop_store_error" } });
     },
@@ -592,7 +641,7 @@ test("passive SSE, heartbeat and resync refreshes keep a failed mutation error u
       fetch: async (_, opts) => {
         if (opts.method !== "GET") return failure();
         if (getFails) return failure();
-        const res = jsonRes(200, { active: true });
+        const res = jsonRes(200, { active: true, ...stopIdentity });
         if (!holdNextGet) return res;
         holdNextGet = false;
         return new Promise(resolve => { heldGet = () => resolve(res); });
@@ -607,6 +656,7 @@ test("passive SSE, heartbeat and resync refreshes keep a failed mutation error u
     const settle = async () => { await flush(); await flush(); await flush(); };
 
     // Marker arrives while the reconciliation GET is still in flight.
+    await ctrl.refresh();
     holdNextGet = true;
     await mutation(ctrl);
     assert.equal(ctrl.handleSseEvent(marker), true);
@@ -662,7 +712,7 @@ test("a GET issued before a mutation failed is discarded and its errors never re
             return Promise.resolve(unavailable());
           }
           if (holdNextGet) return new Promise(resolve => { settleGet = resolve; });
-          return Promise.resolve(jsonRes(200, { active: wasActive }));
+          return Promise.resolve(jsonRes(200, { active: wasActive, ...stopIdentity }));
         },
       });
       await ctrl.refresh();

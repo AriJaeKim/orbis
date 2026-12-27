@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { V1_ROUTES } from "../../generated/v1-client";
@@ -7,8 +7,8 @@ import { PanelWorkbench } from "../../panelWorkbench/PanelWorkbench";
 import { WORKBENCH_GROUPS, WORKBENCH_PANELS } from "../../panelWorkbench/panelRegistry";
 import { useLocalEstop } from "./LocalEstop";
 
-function LocalEstop({ connected }: { connected: boolean }) {
-  return useLocalEstop(connected, true);
+function LocalEstop({ connected, visible = true }: { connected: boolean; visible?: boolean }) {
+  return useLocalEstop(connected, visible);
 }
 const identity = { activated_at: "2026-12-27T01:00:00Z", activated_by: "local_api" };
 
@@ -72,6 +72,42 @@ describe("Local emergency stop", () => {
     await screen.findByText(/Stop changed/);
     expect(ipc.mock.calls.map(([, args]) => (args as { request: { method: string } }).request.method)).toEqual(["GET", "GET"]);
     expect(screen.queryByText("Confirm resume")).toBeNull();
+  });
+
+  it("reads an externally activated stop when returning to Settings", async () => {
+    let active = false;
+    ipc.mockImplementation(async (_command, args) =>
+      (args as { request?: { route: string } })?.request?.route === V1_ROUTES.getEstop ? { active, ...identity } : null);
+    const shell = (visible: boolean) => <PanelWorkbench sourceKind="live" visible={visible} live />;
+    const view = render(shell(true));
+    await screen.findByText("Local stop inactive");
+    view.rerender(shell(false));
+    active = true;
+    view.rerender(shell(true));
+    await screen.findByText("Resume new work on this computer");
+    expect(screen.queryByText("Local stop inactive")).toBeNull();
+  });
+
+  it("reads again if a pre-navigation response arrives after returning", async () => {
+    let resolve!: (value: unknown) => void;
+    ipc.mockImplementationOnce(() => new Promise(done => { resolve = done; }))
+      .mockResolvedValueOnce({ active: true, ...identity });
+    const view = render(<LocalEstop connected />);
+    view.rerender(<LocalEstop connected visible={false} />);
+    view.rerender(<LocalEstop connected />);
+    await act(async () => resolve({ active: false }));
+    expect(screen.getByText("Resume new work on this computer")).toBeTruthy();
+    expect(ipc).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores an old read rejection after disconnect", async () => {
+    let reject!: () => void;
+    ipc.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    const view = render(<LocalEstop connected />);
+    view.rerender(<LocalEstop connected={false} />);
+    await act(async () => reject());
+    expect(screen.getByRole("alert").textContent).toMatch(/Reconnect/);
+    expect(screen.queryByText(/Refresh to check/)).toBeNull();
   });
 
   it("keeps a pending stop through navigation and a failed reconnect until readback", async () => {

@@ -22,7 +22,16 @@ test('project pins, detail and backlog scope use project IDs, including duplicat
   const { items } = workFrom({ items: ['a', 'b', null].map((project_id, i) =>
     ({ id: String(i), project_id, repo: 'Shared', title: 'Review' })) });
   assert.equal(scoped(items, '').length, 3);
-  assert.deepEqual(scoped(items, 'b').map(row => row.id), ['1']);
+  assert.deepEqual(scoped(items, 'b', projects[1].repoKeys).map(row => row.id), ['1']);
+});
+
+test('daemon backlog repo matches project ID, repository tag and workspace, with explicit IDs taking priority', () => {
+  const [project] = projectsFrom([{ id: 'p1', name: 'Shared', repoTag: 'Orbis', workspace: 'C:\\src\\client' }]);
+  const { items } = workFrom({ items: ['p1', 'owner/orbis', 'CLIENT', 'other', 'orbis'].map((repo, i) =>
+    ({ id: String(i), title: 'Review', repo, ...(i === 4 ? { project_id: 'p2' } : {}) })) });
+  assert.deepEqual(scoped(items, 'p1', project.repoKeys).map(row => row.id), ['0', '1', '2']);
+  assert.equal(scoped(items, 'p1').length, 1);
+  assert.equal(scoped(items, '').length, 5);
 });
 
 test('a host change discards both late starts and replies', async () => {

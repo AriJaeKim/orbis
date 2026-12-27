@@ -61,7 +61,7 @@
         if (pendingStops.has(node.delegate_id) || !window.confirm("Stop " + title + "?")) return;
         pendingStops.add(node.delegate_id);
         stop.disabled = true;
-        agentStopError = "";
+        agentStopErrors.delete(node.delegate_id);
         try {
           const response = await fetch("/v1/delegates/" + encodeURIComponent(node.delegate_id) + "/cancel", {
             method: "POST",
@@ -75,7 +75,7 @@
           if (!data.delegate || data.delegate.id !== node.delegate_id || agentStatus(data.delegate) === "working") {
             if (data.cancel_requested_at) {
               // Another daemon runs this agent. The request is saved and that daemon ends it.
-              agentStopError = "Stop requested. The agent ends within about 15 seconds.";
+              agentStopErrors.set(node.delegate_id, "Stop requested. The agent ends within about 15 seconds.");
               return;
             }
             throw new Error("Stop was not confirmed");
@@ -85,7 +85,7 @@
           const latest = agents.find((agent) => agent.delegate_id === node.delegate_id) || node;
           Object.assign(latest, data.delegate, { status: agentStatus(data.delegate) });
         } catch (_) {
-          agentStopError = "Could not stop the agent. Try again.";
+          agentStopErrors.set(node.delegate_id, "Could not stop the agent. Try again.");
         } finally {
           pendingStops.delete(node.delegate_id);
           if (dlg.open && body.querySelector(".fw-agent-list")) renderTree();
@@ -107,11 +107,11 @@
     stopAgentClock();
     if (filterBar) filterBar.style.display = "flex";
     body.replaceChildren();
-    if (agentStopError) {
+    for (const [id, message] of agentStopErrors) {
       const error = document.createElement("p");
       error.className = "fw-ti-agent-stop-error";
       error.setAttribute("role", "alert");
-      error.textContent = agentStopError;
+      error.textContent = redactAgentPreview(id) + ": " + message;
       body.appendChild(error);
     }
     const list = agents.map((node) => ({ node, status: agentStatus(node) }))

@@ -218,9 +218,6 @@
     // Keep #safetyTeamGatePanel visible inside #fwSafetyTeamGateDetails; only hide legacy #proTeamGatePanel.
     const dupGate = $("proTeamGatePanel"), safeGate = $("safetyTeamGatePanel");
     if (dupGate) dupGate.hidden = true; if (safeGate) safeGate.hidden = false;
-    const encPanel = $("proEncryptionPanel");
-    const privPage = document.querySelector('[data-settings-panel="privacy"], [data-settings-panel="general"]');
-    if (encPanel && privPage && !privPage.contains(encPanel)) privPage.appendChild(encPanel);
 
     // Unified Routing Rules panel matching the exact boxed-minus panel pattern
     const sec = el("div", "panel fw4-safety-section");

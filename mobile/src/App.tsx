@@ -98,7 +98,7 @@ export default function App() {
           </View>
           {active && <HeldPrompts key={'held:' + active.key} view={active} controller={controller} />}
           <View style={styles.fill}>
-            {active && <View key={active.key} style={tab === 'Chats' ? styles.fill : styles.hidden}>
+            {active && <View key={'chats:' + active.key} style={tab === 'Chats' ? styles.fill : styles.hidden}>
               <ConsoleScreen view={active} controller={controller} refreshing={hosts.refreshing}
                 active={tab === 'Chats' && foreground} />
             </View>}
@@ -107,7 +107,7 @@ export default function App() {
             {!active && tab !== 'Settings' && <Page title={tab}><Copy>{NOT_CONNECTED}</Copy>
               <Button label="Open Settings" onPress={() => navigate('Settings')} />
             </Page>}
-            {active && reads && tab === 'Home' && <HomeScreen key={active.key} view={active} reads={reads}
+            {active && reads && tab === 'Home' && <HomeScreen key={'home:' + active.key} view={active} reads={reads}
               active={foreground} onProject={id => { setScope({ host: active.key, id }); navigate('Work'); }} />}
             {active && reads && <View key={'work:' + active.key} style={tab === 'Work' ? styles.fill : styles.hidden}>
               <WorkScreen view={active} reads={reads} active={foreground && tab === 'Work'}

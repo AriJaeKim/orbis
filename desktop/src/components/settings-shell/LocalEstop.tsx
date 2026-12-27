@@ -29,11 +29,13 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
   const [confirmation, confirm] = useState<Stop | null>(null);
   const pending = useRef(false);
   const connection = useRef(0);
+  const recheck = useRef(false);
   const desired = useRef<boolean | undefined>(undefined);
 
   async function check(record?: Stop) {
     if (pending.current) return;
     pending.current = true;
+    recheck.current = false;
     const session = connection.current;
     confirm(null);
     setBusy(true);
@@ -67,12 +69,13 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
           ? "Change unconfirmed. Showing the latest daemon reading." : "");
       desired.current = undefined;
     } catch {
+      if (session !== connection.current) return;
       setStatus(null);
       setError("Emergency stop status unknown. Refresh to check again.");
     } finally {
       pending.current = false;
       setBusy(false);
-      if (session !== connection.current && onlineRef.current) void check();
+      if (onlineRef.current && (session !== connection.current || recheck.current)) void check();
     }
   }
 
@@ -86,8 +89,17 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
     else if (pending.current) setError("Change unconfirmed. Reconnect to check emergency stop.");
     return () => { connection.current++; onlineRef.current = false; };
   }, [online]);
-  // eslint-disable-next-line no-restricted-syntax -- Leaving Settings invalidates the operator's confirmation.
-  useEffect(() => { if (!visible) confirm(null); }, [visible]);
+  const wasVisible = useRef(visible);
+  // PanelWorkbench stays mounted outside KeepAlive. Its visible prop tracks Settings.
+  // eslint-disable-next-line no-restricted-syntax -- Revalidate the local daemon when Settings returns.
+  useEffect(() => {
+    if (!visible) confirm(null);
+    else if (!wasVisible.current && onlineRef.current) {
+      if (pending.current) recheck.current = true;
+      else void check();
+    }
+    wasVisible.current = visible;
+  }, [visible]);
 
   const active = status?.active;
   const action = active ? "Resume new work on this computer" : "Stop new work on this computer";

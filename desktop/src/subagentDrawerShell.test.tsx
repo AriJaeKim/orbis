@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -157,6 +157,8 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
   });
 
   it("displays live & completed subagent tree, redacted logs, and SideChatsStrip in live mode", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    let rejectStop!: () => void;
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       switch (cmd) {
@@ -169,6 +171,8 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
         case "daemon_list_thread_summaries":
           return { schema_version: 1, has_more: false, next_cursor: null,
             threads: SAMPLE_THREADS.map(({ messages, ...thread }) => ({ ...thread, message_count: messages.length })) };
+        case "daemon_cancel_delegate":
+          return new Promise((_, reject) => { rejectStop = reject; });
         case "daemon_list_delegates":
           return SAMPLE_DELEGATES;
         case "daemon_get_thread_page": {
@@ -210,6 +214,20 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
     const logs = screen.getByLabelText("Redacted log stream");
     expect(logs.textContent).toContain("Bearer [REDACTED]");
     expect(logs.textContent).not.toContain("secret-token-999");
+
+    const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: /Stop Sub · a1b2/ });
+    fireEvent.click(stop());
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(stop().disabled).toBe(true);
+    fireEvent.click(stop());
+    expect(tauriMocks.invoke.mock.calls.filter(([cmd]) => cmd === "daemon_cancel_delegate")).toHaveLength(1);
+    fireEvent.click(toggle);
+    await act(async () => rejectStop());
+    fireEvent.click(toggle);
+    expect(screen.getByText(/Could not stop Sub · a1b2/)).toBeTruthy();
+    expect(stop().disabled).toBe(false);
+    confirm.mockRestore();
 
     // Close drawer via close button.
     fireEvent.click(screen.getByRole("button", { name: "Close inspector" }));

@@ -377,7 +377,9 @@ Tab IDs · `home`, `chats`, `work`, `fleet`, `usage`
 
 ### Desktop Tauri views, panels & components
 
-Navigation · `Overview`, `Timeline`, `Orbit`, `Flowchart`, `Safety`, `Fleet`, `Schedules`, `Panels`
+Navigation · `Home`, `Chats`, `Work`, `Fleet`, `Usage`, `Settings`
+
+The desktop view inventory counts legacy views separately from navigation destinations.
 
 Tauri IPC · 64 registered `#[tauri::command]` handlers (see [Architecture Map](ARCHITECTURE_MAP.md)).
 

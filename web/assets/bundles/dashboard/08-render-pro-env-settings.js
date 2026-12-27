@@ -302,41 +302,10 @@
     }
   }
 
-  function setEncryptionMode(nextMode, silent) {
+  function setEncryptionMode(nextMode) {
     if (!ENCRYPTION_META[nextMode]) return;
     state.encryptionMode = nextMode;
     savePass3State();
-    renderEncryptionPanel();
-    if (!silent) {
-      showToast(nextMode === "none"
-        ? "Warning: Local Plaintext selected (unencrypted at rest)"
-        : "Encryption-at-Rest set to " + ENCRYPTION_META[nextMode].label);
-    }
-  }
-
-  function renderEncryptionPanel() {
-    const mode = ENCRYPTION_META[state.encryptionMode] ? state.encryptionMode : "keychain";
-    const meta = ENCRYPTION_META[mode];
-    const tag = $("encActiveTag");
-    const led = $("encStatusLed");
-    const warn = $("encryptionNoneWarning");
-    if (tag) {
-      tag.textContent = meta.label;
-      tag.className = "tag mono " + meta.tagClass;
-    }
-    if (led) {
-      led.className = "led " + meta.ledClass;
-    }
-    if (warn) {
-      warn.classList.toggle("is-visible", mode === "none");
-    }
-    document.querySelectorAll("[data-enc-mode]").forEach((btn) => {
-      const m = btn.getAttribute("data-enc-mode");
-      const active = m === mode;
-      btn.classList.toggle("is-active", active && m !== "none");
-      btn.classList.toggle("is-danger-active", active && m === "none");
-      btn.setAttribute("aria-checked", String(active));
-    });
   }
 
   function getDelegationSummary() {

@@ -21,11 +21,19 @@ function records(value: unknown): Row[] {
 const text = (value: unknown) => typeof value === 'string' ? value : '';
 const labels = (value: unknown, key: string) => records(value ?? []).map(row => text(row[key])).filter(Boolean);
 
+const repoLeaf = (value: string) => value.trim().toLowerCase().replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
+
 export function projectsFrom(value: unknown) {
-  return records(value).flatMap(row => {
+  const projects = records(value).flatMap(row => {
     const id = text(row.id);
     if (!id || !text(row.name) || row.archived === true) return [];
     return [{
+      repoKeys: new Set([
+        id, text(row.workspace),
+        ...text(row.repoTag).split(/[·|,;]/).filter(tag => !/^(workspace|active threads)$/i.test(tag.trim())),
+        ...(Array.isArray(row.matchTerms) ? row.matchTerms.map(text) : []),
+        ...text(row.name).split(/[/·|()]/).filter(part => part.trim().length >= 3),
+      ].map(repoLeaf).filter(Boolean)),
       id, name: text(row.name), goal: text(row.goal), pinned: row.pinnedOverview === true,
       thread: text(row.orchestrator_thread_id) || text(row.mainThreadId),
       lanes: records(row.threads ?? []).flatMap(t => {
@@ -35,6 +43,14 @@ export function projectsFrom(value: unknown) {
       milestones: labels(row.timeline, 'title'), docs: labels(row.docs, 'title'), rules: labels(row.rules, 'text'),
     }];
   });
+  // Match the daemon's unique repository rule. Ambiguous rows stay in All projects.
+  const counts = new Map<string, number>();
+  for (const project of projects) {
+    for (const key of project.repoKeys) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return projects.map(project => ({
+    ...project, repoKeys: [...project.repoKeys].filter(key => counts.get(key) === 1),
+  }));
 }
 
 export function workFrom(data: Row) {
@@ -42,8 +58,9 @@ export function workFrom(data: Row) {
   const backlog = parseBacklog(data);
   return { ...backlog, items: backlog.items.map((item, i) => ({ ...item, projectId: text(rows[i].project_id) })) };
 }
-export function scoped<T extends { projectId: string }>(items: T[], id: string) {
-  return id ? items.filter(item => item.projectId === id) : items;
+// The daemon serializes the project_id alias as repo. Explicit IDs take priority when present.
+export function scoped<T extends { projectId: string; repo: string }>(items: T[], id: string, keys = [repoLeaf(id)]) {
+  return id ? items.filter(item => item.projectId ? item.projectId === id : keys.includes(repoLeaf(item.repo))) : items;
 }
 
 // Read-only projections missing from the mobile summary client. The selected

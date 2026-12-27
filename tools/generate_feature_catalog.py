@@ -397,6 +397,11 @@ def render():
     commands = atlas.cli_commands()
     tabs, settings, _, _ = atlas.web_inventory()
     views, components = desktop()
+    registry = atlas.read(DESKTOP / "routeRegistry.tsx")
+    destinations = registry.partition("export const DESTINATIONS = [")[2].partition("] as const")[0]
+    navigation = re.findall(r'label:\s*"([^"]+)"', destinations)
+    if not navigation:
+        raise ValueError("Desktop destinations missing from route registry")
     panels = desktop_panels(components)
     tests = suites()
     matrix, gaps, signals, advisories = feature_reality.classify(
@@ -447,7 +452,8 @@ def render():
         "Tab IDs · " + codes(tabs),
         table(["Catalog category", "Settings labels"], settings_rows(settings)),
         "### Desktop Tauri views, panels & components",
-        "Navigation · " + codes(views),
+        "Navigation · " + codes(navigation),
+        "The desktop view inventory counts legacy views separately from navigation destinations.",
         f"Tauri IPC · {len(matrix['Tauri commands'])} registered `#[tauri::command]` handlers (see [Architecture Map](ARCHITECTURE_MAP.md)).",
         "Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEvents`, `AccountWatch`). Paths are relative to `desktop/src`.",
         table(["Folder", "TSX components"], [[k, codes(v)] for k, v in components.items()]),

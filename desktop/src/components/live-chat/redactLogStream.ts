@@ -3,7 +3,7 @@ export function redactLogStream(logs?: string | readonly string[]): string {
   const raw = typeof logs === "string" ? logs : logs.join("\n");
   if (!raw) return "";
   return raw
-    .replace(/-----BEGIN(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY-----[\s\S]*?(?:-----END(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY-----|$)/gi, "[REDACTED]")
+    .replace(/-----BEGIN(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY(?:\s+BLOCK)?-----[\s\S]*?(?:-----END(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY(?:\s+BLOCK)?-----|$)/gi, "[REDACTED]")
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
     .replace(/(Authorization\s*[:=]\s*["']?Basic\s+)[A-Za-z0-9+/=-]+/gi, "$1[REDACTED]")
     .replace(

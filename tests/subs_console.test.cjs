@@ -91,7 +91,7 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
 
 test("Ad-Hoc details never claim running without status and surface errors without falling through to saved threads", async () => {
   const open = new Function("fetch", "tsDirect", "document", "window", `return async tid => {
-    const activeThreadId = tid, titleEl = null, orchTitleEl = null, srcTagEl = null;
+    const activeThreadId = tid, restore = null, titleEl = null, orchTitleEl = null, srcTagEl = null;
     const ctrl = new AbortController();
     ${between("const adhocViewKey", "async function loadThread")}
     ${between("const adhocErrText", "function mergeAdhocThreads")}
@@ -165,4 +165,43 @@ test("bottom button follows docking with no optional Subs button", () => {
   assert.equal(nodes.fwScrollBottomBtn.hidden, false);
   click();
   assert.equal(nodes.orchStream.scrollTop, 700);
+});
+
+test("concurrent Web stops retain independent errors and clear only the retried agent", async () => {
+  const element = () => ({
+    children: [], setAttribute() {}, addEventListener(type, fn) { this[type] = fn; },
+    append(...nodes) { this.children.push(...nodes); }, appendChild(node) { this.append(node); },
+    replaceChildren(...nodes) { this.children = nodes; }, querySelector() { return true; },
+  });
+  const body = element(), pending = [];
+  new Function("document", "body", "window", "fetch", [
+    between("let agentTimes = new Map()", "function renderRagHits"),
+    between("function agentStatus(node)", "async function openThreadInFullChat("),
+    `const filterBar = null, currentFilter = "all", dlg = { open: true };
+     let inspectorVersion;
+     const fwVisibleInterval = () => null, fwPanelReadsInvalidate = () => {};
+     const agents = ["one", "two"].map(delegate_id => ({ delegate_id, status: "working" }));
+     renderTree();`,
+  ].join("\n"))({ createElement: element }, body, { confirm: () => true },
+    () => new Promise(resolve => pending.push(resolve)));
+  const stop = i => body.children.at(-1).children[i].children[1].click();
+  const alerts = () => body.children.slice(0, -1).map(el => el.textContent);
+  const first = stop(0), second = stop(1);
+  pending[1]({ ok: false });
+  await second;
+  pending[0]({ ok: false });
+  await first;
+  assert.deepEqual(alerts(), ["two: Could not stop the agent. Try again.", "one: Could not stop the agent. Try again."]);
+  const retry = stop(0);
+  pending[2]({ ok: true, json: async () => ({ delegate: { id: "one", state: "cancelled" } }) });
+  await retry;
+  assert.deepEqual(alerts(), ["two: Could not stop the agent. Try again."]);
+});
+
+test("inspector redacts complete and truncated PGP private key blocks", () => {
+  const redact = new Function(between("function redactAgentPreview(value)", "window.redactAgentPreview =") +
+    "return redactAgentPreview;")();
+  const key = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC_PRIVATE_MATERIAL";
+  assert.equal(redact(key), "[REDACTED]");
+  assert.equal(redact(key + "\n-----END PGP PRIVATE KEY BLOCK-----\nafter"), "[REDACTED]\nafter");
 });

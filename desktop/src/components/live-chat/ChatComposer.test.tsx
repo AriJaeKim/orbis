@@ -67,9 +67,10 @@ it("inspects the same destination on both composers without dispatching or leaki
   expect(screen.getByLabelText("Chat target").textContent).not.toContain("PC A");
 });
 
-it.each([true, false])("redacts multiline private keys in text, titles and inspector logs (complete=%s)", complete => {
-  const lines = ["before", "-----BEGIN RSA PRIVATE KEY-----", "SYNTHETIC_PRIVATE_MATERIAL",
-    ...(complete ? ["-----END RSA PRIVATE KEY-----", "after"] : [])];
+it.each(["RSA PRIVATE KEY", "PGP PRIVATE KEY BLOCK"].flatMap(kind =>
+  [true, false].map(complete => ({ kind, complete }))))("redacts $kind in text, titles and logs (complete=$complete)", ({ kind, complete }) => {
+  const lines = ["before", "-----BEGIN " + kind + "-----", "SYNTHETIC_PRIVATE_MATERIAL",
+    ...(complete ? ["-----END " + kind + "-----", "after"] : [])];
   const text = lines.join("\n");
   const view = render(<>
     <ChatTarget title={text} id={text} route={text} host={text} />

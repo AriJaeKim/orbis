@@ -233,12 +233,13 @@ export function WorkScreen({ view, reads, active, scope, setScope, openChat }: {
       </Card>
       <ProjectMemory key={selected.id} id={selected.id} reads={reads} active={active} />
     </>}
-    <BacklogCard client={view.client} backlog={backlog} scope={scope} />
+    <BacklogCard client={view.client} backlog={backlog} scope={scope} repoKeys={selected?.repoKeys} />
     <SchedulesCard client={view.client} schedules={schedules} />
   </Page>;
 }
 
-function BacklogCard({ client, backlog, scope }: {
+function BacklogCard({ client, backlog, scope, repoKeys }: {
+  repoKeys?: string[];
   scope: string;
   client: DaemonClient;
   backlog: ReturnType<typeof useReading<Awaited<ReturnType<DestinationReads['backlog']>>>>;
@@ -262,7 +263,7 @@ function BacklogCard({ client, backlog, scope }: {
     }
   }
 
-  const items = backlog.data && scoped(backlog.data.items, scope);
+  const items = backlog.data && scoped(backlog.data.items, scope, repoKeys);
   const truncation = backlog.data ? formatListTruncation(backlog.data.items.length, backlog.data.total) : null;
 
   return <Card title="Backlog">

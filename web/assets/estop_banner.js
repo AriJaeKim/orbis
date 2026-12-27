@@ -13,6 +13,11 @@
     return cleaned ? cleaned.slice(0, MAX_REASON_CHARS) : null;
   }
 
+  function resumable(stop) {
+    return stop.active === true && !stop.corrupt && !stop.unconfirmed && !stop.stale &&
+      stop.canControl === true && !!stop.activated_at?.trim() && !!stop.activated_by?.trim();
+  }
+
   function errorLabel(data, status) {
     if (data && typeof data === "object") {
       if (typeof data.error === "string") return data.error;
@@ -88,7 +93,7 @@
       state.corrupt = data.corrupt === true;
       state.reason = cleanText(data.reason);
       state.activated_at = typeof data.activated_at === "string" ? data.activated_at : null;
-      state.activated_by = cleanText(data.activated_by);
+      state.activated_by = typeof data.activated_by === "string" ? data.activated_by : null;
       state.scope = typeof data.scope === "string" ? data.scope : "global";
       state.stale = false;
       state.error = mutationError;
@@ -235,7 +240,8 @@
           // A GET issued before this failure settled describes pre-mutation state.
           stateSeq += 1;
           if (res.status === 401 || res.status === 403) state.canControl = false;
-          state.error = mutationError = res.error;
+          state.error = mutationError = res.status === 409 && (res.data?.error?.code || res.data?.error) === "estop_changed"
+            ? "Stop changed. Review the latest stop before resuming." : res.error;
         }
       } finally {
         state.busy = false;
@@ -250,8 +256,15 @@
       return mutate("POST", routes.postEstop, cleaned ? { reason: cleaned } : {});
     }
 
-    function clear() {
-      return mutate("DELETE", routes.deleteEstop);
+    function clear(expected = snapshot()) {
+      if (!resumable(expected) || !resumable(state) || expected.activated_at !== state.activated_at ||
+          expected.activated_by !== state.activated_by) {
+        state.error = mutationError = "Stop changed or unavailable. Refresh and review before resuming.";
+        emit();
+        return Promise.resolve(snapshot());
+      }
+      const { activated_at, activated_by } = expected;
+      return mutate("DELETE", routes.deleteEstop, { activated_at, activated_by });
     }
 
     return {
@@ -271,20 +284,14 @@
   function makeEl(doc) {
     return function el(tag, props, children) {
       const node = doc.createElement(tag);
-      if (props) {
-        for (const [k, v] of Object.entries(props)) {
-          if (k === "style" && typeof v === "string") {
-            if (node.style && typeof node.style === "object") node.style.cssText = v;
-            else node.setAttribute?.("style", v);
-          } else if (v !== undefined) {
-            node[k] = v;
-          }
-        }
+      for (const [key, value] of Object.entries(props || {})) {
+        if (key === "style" && typeof value === "string") {
+          if (node.style && typeof node.style === "object") node.style.cssText = value;
+          else node.setAttribute?.("style", value);
+        } else if (value !== undefined) node[key] = value;
       }
-      if (children) {
-        for (const child of children) {
-          if (child !== null && child !== undefined) node.append(child);
-        }
+      for (const child of children || []) {
+        if (child != null) node.append(child);
       }
       return node;
     };
@@ -298,10 +305,8 @@
     const confirmFn = cfg.confirm || (msg => (typeof root.confirm === "function" ? root.confirm(msg) : false));
     const ctrl = cfg.controller || createController(cfg);
 
-    const oldBanner = doc.getElementById ? doc.getElementById(BANNER_ID) : null;
-    if (oldBanner && oldBanner.remove) oldBanner.remove();
-    const oldPanel = doc.getElementById ? doc.getElementById(PANEL_ID) : null;
-    if (oldPanel && oldPanel.remove) oldPanel.remove();
+    doc.getElementById?.(BANNER_ID)?.remove?.();
+    doc.getElementById?.(PANEL_ID)?.remove?.();
 
     const bannerText = el("span", { id: "fwEstopBannerText", textContent: "" });
     const bannerResumeBtn = el("button", {
@@ -391,7 +396,7 @@
         bannerText.textContent = "";
       }
       bannerResumeBtn.hidden = !isPaused || s.canControl === false;
-      bannerResumeBtn.disabled = s.busy || s.canControl === false;
+      bannerResumeBtn.disabled = s.busy || !resumable(s);
 
       if (s.active === true) {
         statusTag.textContent = s.corrupt ? "Active (Corrupt)" : (s.unconfirmed ? "Active (Confirming…)" : "Active");
@@ -406,7 +411,7 @@
       } else if (s.active === true) {
         const meta = [];
         if (s.reason) meta.push("Reason: " + s.reason);
-        if (s.activated_by) meta.push("By: " + s.activated_by);
+        if (s.activated_by) meta.push("By: " + cleanText(s.activated_by));
         if (s.activated_at) meta.push("Since: " + s.activated_at);
         if (s.canControl === false) meta.push("Local API bearer required to resume.");
         detailEl.textContent = meta.length ? meta.join(" · ") : "New daemon work is paused.";
@@ -420,7 +425,7 @@
 
       const controlsLocked = s.busy || s.canControl === false;
       engageBtn.disabled = controlsLocked;
-      resumeBtn.disabled = controlsLocked || s.active === false;
+      resumeBtn.disabled = controlsLocked || !resumable(s);
       reasonInput.disabled = controlsLocked;
       refreshBtn.disabled = s.busy;
       rendered = key;
@@ -431,8 +436,10 @@
       await ctrl.engage(reasonInput.value);
     };
     const doClear = async () => {
-      if (!(await confirmFn("Resume new work on the connected computer?"))) return;
-      await ctrl.clear();
+      const stop = ctrl.getState();
+      if (!resumable(stop) || !(await confirmFn("Resume new work on the connected computer?\nStopped by " +
+          cleanText(stop.activated_by) + " at " + cleanText(stop.activated_at)))) return;
+      await ctrl.clear(stop);
     };
     engageBtn.addEventListener("click", () => { void doEngage(); });
     resumeBtn.addEventListener("click", () => { void doClear(); });
@@ -461,15 +468,9 @@
     createController,
     mount,
     activeController: null,
-    handleSseEvent(payload) {
-      return api.activeController ? api.activeController.handleSseEvent(payload) : false;
-    },
-    handleHeartbeat() {
-      return api.activeController ? api.activeController.handleHeartbeat() : false;
-    },
-    refresh(opts) {
-      return api.activeController ? api.activeController.refresh(opts) : Promise.resolve(null);
-    },
+    handleSseEvent: payload => api.activeController?.handleSseEvent(payload) ?? false,
+    handleHeartbeat: () => api.activeController?.handleHeartbeat() ?? false,
+    refresh: opts => api.activeController?.refresh(opts) ?? Promise.resolve(null),
   };
   root.fwEstopBanner = api;
 
