@@ -1,12 +1,15 @@
-//! Bounded DERP dispatch penalty and per-peer asleep exponential jitter backoff.
+//! DERP-aware peer selection and asleep-peer exponential jitter backoff.
 #![forbid(unsafe_code)]
 
 use super::{
     BalanceDecision, BalancePolicy, LOAD_COMPONENTS, NodeCapacitySample, PERCENT_SCALE,
     valid_weight,
 };
+use crate::live_routes::TailscalePeersBackend;
 use std::{
+    cell::Cell,
     collections::BTreeMap,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -26,6 +29,139 @@ pub(crate) fn derp_penalty(is_derp_relayed: bool) -> f64 {
     } else {
         0.0
     }
+}
+
+// Use the sampler cadence for decay and its freshness limit for eviction.
+const DECAY: Duration = super::PEER_REFRESH_INTERVAL;
+const MAX_AGE: Duration = super::MAX_PEER_SAMPLE_AGE;
+const HISTORY_LIMIT: usize = 128;
+// A 24 ms difference at idle offsets the existing 12-point DERP penalty.
+const MS_PER_LOAD_POINT: f64 = 2.0;
+
+#[derive(Clone, Copy)]
+struct PeakEwma {
+    peak_ms: f64,
+    last_ms: f64,
+    at: Instant,
+}
+
+impl PeakEwma {
+    fn estimate(&self, now: Instant) -> Option<f64> {
+        let age = now.saturating_duration_since(self.at);
+        if age >= MAX_AGE {
+            return None;
+        }
+        let weight = (-age.as_secs_f64() / DECAY.as_secs_f64()).exp();
+        Some(self.last_ms + (self.peak_ms - self.last_ms) * weight)
+    }
+
+    fn observe(&mut self, ms: f64, now: Instant) {
+        // Take spikes immediately. A lower sample pulls the peak down exponentially.
+        let age = now.saturating_duration_since(self.at);
+        let weight = (-age.as_secs_f64() / DECAY.as_secs_f64()).exp();
+        self.peak_ms = ms + (self.peak_ms - ms).max(0.0) * weight;
+        self.last_ms = ms;
+        self.at = now;
+    }
+}
+
+type History = BTreeMap<String, PeakEwma>;
+static LATENCIES: LazyLock<Mutex<History>> = LazyLock::new(Mutex::default);
+
+fn observe(history: &mut History, id: &str, elapsed: Duration, now: Instant) {
+    if elapsed.is_zero() || id.is_empty() {
+        return;
+    }
+    let ms = elapsed.as_secs_f64() * 1000.0;
+    history.retain(|_, sample| now.saturating_duration_since(sample.at) < MAX_AGE);
+    if let Some(sample) = history.get_mut(id) {
+        sample.observe(ms, now);
+    } else if history.len() < HISTORY_LIMIT {
+        history.insert(
+            id.to_owned(),
+            PeakEwma {
+                peak_ms: ms,
+                last_ms: ms,
+                at: now,
+            },
+        );
+    }
+}
+
+// The synchronous sampler runs one exchange at a time on its own thread.
+// Unrelated RPCs cannot publish a sample; a new exchange replaces the mark.
+thread_local! {
+    static EXCHANGE_START: Cell<Option<(String, Instant)>> = const { Cell::new(None) };
+}
+
+impl TailscalePeersBackend {
+    pub(crate) fn begin_peer_exchange(name: String) {
+        EXCHANGE_START.set(Some((name, Instant::now())));
+    }
+}
+
+fn finish_probe(name: &str) {
+    if let Some((id, started)) = EXCHANGE_START.take()
+        && id.eq_ignore_ascii_case(name.trim_end_matches('.'))
+    {
+        let now = Instant::now();
+        let mut history = LATENCIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observe(
+            &mut history,
+            &id,
+            now.saturating_duration_since(started),
+            now,
+        );
+    }
+}
+
+type Ranked<'a> = (&'a NodeCapacitySample, f64);
+
+fn choose_peer(
+    ranked: &mut [Ranked<'_>],
+    mesh: &BTreeMap<String, bool>,
+    history: &History,
+    now: Instant,
+    draw: u64,
+) {
+    // Sample distinct eligible mesh peers only. The local and linked candidates
+    // still compete on policy score and remain available for failover.
+    let peers: Vec<_> = ranked
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (node, _))| mesh.contains_key(&node.node_id).then_some(i))
+        .collect();
+    let n = peers.len();
+    if n < 2 {
+        return;
+    }
+    let first = (draw as u32 as usize) % n;
+    let second = ((draw >> 32) as usize) % (n - 1);
+    let a = peers[first];
+    let b = peers[second + usize::from(second >= first)];
+    let cost = |(node, load): Ranked<'_>| {
+        let ms = history.get(&node.node_id)?.estimate(now)?;
+        Some(load + ms * (1.0 + node.active_heavy_jobs as f64) / MS_PER_LOAD_POINT)
+    };
+    // Compare like with like. A cold peer has no measured RTT, not zero RTT.
+    let mut winner = a.min(b);
+    if let (Some(left), Some(right)) = (cost(ranked[a]), cost(ranked[b])) {
+        ranked[a].1 = left;
+        ranked[b].1 = right;
+        if left != right {
+            winner = if left < right { a } else { b };
+        }
+    }
+    if let Some(other) = ranked
+        .iter()
+        .position(|(node, _)| !mesh.contains_key(&node.node_id))
+        && ranked[other].1 <= ranked[winner].1
+    {
+        winner = other;
+    }
+    ranked[..=winner].rotate_right(1);
 }
 
 pub(super) fn ranked_nodes_with_derp<'a>(
@@ -65,6 +201,11 @@ pub(super) fn ranked_nodes_with_derp<'a>(
             .total_cmp(b_score)
             .then_with(|| a.node_id.cmp(&b.node_id))
     });
+    if derp_peers.len() >= 2 && selected.len() >= 2 {
+        let draw = getrandom::u64().unwrap_or_default();
+        let history = LATENCIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        choose_peer(&mut selected, derp_peers, &history, Instant::now(), draw);
+    }
     selected
 }
 
@@ -73,7 +214,11 @@ pub(super) fn decision(ranked: &[(&NodeCapacitySample, f64)], checked: usize) ->
         Some((node, score)) => BalanceDecision::Selected {
             node_id: node.node_id.clone(),
             score,
-            reason: "lowest_weighted_load",
+            reason: if ranked.iter().skip(1).any(|(_, other)| *other < score) {
+                "peer_power_of_two"
+            } else {
+                "lowest_weighted_load"
+            },
         },
         None => BalanceDecision::Saturated {
             reason: "no_reachable_node_with_verified_capacity_and_capabilities",
@@ -126,10 +271,12 @@ impl PeerBackoffTracker {
     }
 
     pub(crate) fn record_success(&mut self, name: &str) {
+        finish_probe(name);
         self.entries.remove(name);
     }
 
     pub(crate) fn record_failure(&mut self, name: &str, now: Instant) -> Duration {
+        EXCHANGE_START.take();
         if !self.entries.contains_key(name)
             && self.entries.len() >= MAX_BACKOFF_ENTRIES
             && let Some(oldest) = self
@@ -173,6 +320,102 @@ mod tests {
             weight: 1.0,
             recent_dispatches: 0,
         }
+    }
+
+    fn pick<'a>(
+        nodes: &'a [NodeCapacitySample],
+        mesh: &BTreeMap<String, bool>,
+        history: &History,
+        now: Instant,
+        draw: u64,
+    ) -> &'a str {
+        let mut ranked: Vec<_> = nodes
+            .iter()
+            .map(|node| (node, derp_penalty(mesh[&node.node_id])))
+            .collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        choose_peer(&mut ranked, mesh, history, now, draw);
+        &ranked[0].0.node_id
+    }
+
+    #[test]
+    fn only_matching_successful_capacity_probes_update_live_routing() {
+        let fast = "fast-probe.test.ts.net";
+        let slow = "slow-probe.test.ts.net";
+        let nodes = [sample(slow, 5.0, 5.0), sample(fast, 15.0, 15.0)];
+        let mesh = BTreeMap::from([(fast.to_owned(), false), (slow.to_owned(), false)]);
+        let select =
+            || ranked_nodes_with_derp(&BalancePolicy::default(), &nodes, &[], true, &mesh)[0].0;
+        let mut tracker = PeerBackoffTracker::default();
+        assert_eq!(select().node_id, slow);
+        let _ = TailscalePeersBackend::is_peer_derp_relayed(fast);
+        tracker.record_failure(fast, Instant::now());
+        assert!(EXCHANGE_START.take().is_none());
+        let _ = TailscalePeersBackend::is_peer_derp_relayed(slow);
+        tracker.record_success(fast);
+        assert!(!LATENCIES.lock().unwrap().contains_key(fast));
+        for (id, ms) in [(slow, 200), (fast, 15)] {
+            let _ = TailscalePeersBackend::is_peer_derp_relayed(id);
+            let (key, start) = EXCHANGE_START.take().unwrap();
+            EXCHANGE_START.set(Some((key, start - Duration::from_millis(ms))));
+            tracker.record_success(id);
+        }
+        assert_eq!(select().node_id, fast);
+    }
+
+    #[test]
+    fn p2c_prefers_direct_but_a_fast_relay_can_win() {
+        let now = Instant::now();
+        let nodes = [sample("direct", 10.0, 10.0), sample("relay", 10.0, 10.0)];
+        let mesh = BTreeMap::from([("direct".into(), false), ("relay".into(), true)]);
+        let mut history = History::new();
+        observe(&mut history, "direct", Duration::from_millis(30), now);
+        observe(&mut history, "relay", Duration::from_millis(20), now);
+        assert_eq!(pick(&nodes, &mesh, &history, now, 1), "direct");
+        observe(&mut history, "direct", Duration::from_millis(90), now);
+        assert_eq!(pick(&nodes, &mesh, &history, now, 0), "relay");
+    }
+
+    #[test]
+    fn p2c_spike_is_immediate_and_recovery_is_exponential() {
+        let now = Instant::now();
+        let nodes = [sample("a", 10.0, 10.0), sample("b", 10.0, 10.0)];
+        let mesh = BTreeMap::from([("a".into(), false), ("b".into(), false)]);
+        let mut history = History::new();
+        observe(&mut history, "a", Duration::from_millis(10), now);
+        observe(&mut history, "b", Duration::from_millis(50), now);
+        assert_eq!(pick(&nodes, &mesh, &history, now, 0), "a");
+        observe(&mut history, "a", Duration::from_millis(210), now);
+        assert_eq!(pick(&nodes, &mesh, &history, now, 0), "b");
+        observe(&mut history, "a", Duration::from_millis(10), now + DECAY);
+        assert!((history["a"].peak_ms - (10.0 + 200.0 / std::f64::consts::E)).abs() < 1e-6);
+        assert_eq!(pick(&nodes, &mesh, &history, now + DECAY, 1), "b");
+        assert_eq!(pick(&nodes, &mesh, &history, now + DECAY * 2, 0), "a");
+        assert!(history["b"].estimate(now + MAX_AGE).is_none());
+    }
+
+    #[test]
+    fn p2c_inflight_pressure_and_distinct_pair_sampling() {
+        let now = Instant::now();
+        let mut nodes = [
+            sample("a", 10.0, 10.0),
+            sample("b", 10.0, 10.0),
+            sample("c", 10.0, 10.0),
+        ];
+        let mut history = History::new();
+        let mut mesh = BTreeMap::new();
+        for (id, ms) in [("a", 10), ("b", 25), ("c", 60)] {
+            mesh.insert(id.to_owned(), false);
+            observe(&mut history, id, Duration::from_millis(ms), now);
+        }
+        assert_eq!(pick(&nodes, &mesh, &history, now, 0), "a");
+        nodes[0].active_heavy_jobs = 2;
+        assert_eq!(pick(&nodes, &mesh, &history, now, 0), "b");
+        nodes[0].active_heavy_jobs = 0;
+        // Draw b and c. Faster a cannot win outside the pair.
+        assert_eq!(pick(&nodes, &mesh, &history, now, (1 << 32) | 1), "b");
+        history.remove("b");
+        assert_eq!(pick(&nodes, &mesh, &history, now, 1), "a");
     }
 
     #[test]
