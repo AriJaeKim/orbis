@@ -449,7 +449,7 @@ fn a_lease_lost_during_the_monitor_launches_nothing_and_leaves_no_unknown_receip
         assert_eq!(tick.join().unwrap().failed, 1);
     });
     let run = record(&service, &id).run_history[0].clone();
-    assert!(run.summary.unwrap().contains("lease_fenced"));
+    assert_eq!(run.status, OccurrenceStatus::Pending, "the former owner cannot commit");
     assert_eq!(dispatcher.launches(), 0);
     assert_eq!(unknown_receipts(&dir), Vec::<String>::new());
 }

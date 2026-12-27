@@ -686,7 +686,7 @@ fn fit_injection_block_with_ids(
     matches: &[MatchedLesson],
     event: &Map<String, Value>,
     cfg: &LessonInjectConfig,
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, Vec<String>, usize)> {
     let mut max_chars = cfg.max_chars.clamp(MIN_MAX_CHARS, MAX_CHARS_CEILING);
     if let Some(host_chars) = event
         .get(HOST_CHARS_KEY)
@@ -724,7 +724,7 @@ fn fit_injection_block_with_ids(
 
     let initial = render_injection_block_with_ids(matches, max_chars)?;
     if serialized_len(&initial.0) <= byte_budget {
-        return Some(initial);
+        return Some((initial.0, initial.1, byte_budget));
     }
 
     let mut best: Option<(String, Vec<String>)> = None;
@@ -754,7 +754,7 @@ fn fit_injection_block_with_ids(
         }
     }
 
-    best
+    best.map(|(block, ids)| (block, ids, byte_budget))
 }
 
 /// Load live (`active` / `approved`) Coach lessons from `cfg` in read-only, fail-closed mode.
@@ -1225,12 +1225,9 @@ pub fn evaluate_event_with_dedup(
         cfg.min_score_milli,
         seen_ids,
     );
-    let (block, emitted_ids) = fit_injection_block_with_ids(&matches, obj, cfg)?;
+    let (block, emitted_ids, budget) = fit_injection_block_with_ids(&matches, obj, cfg)?;
     if block.is_empty() || emitted_ids.is_empty() {
         return None;
-    }
-    if let (Some(sid), Some(state)) = (session_id, dedup) {
-        state.record(sid, emitted_ids);
     }
     let mut envelope = build_hook_envelope(block);
     crate::output_spill::spill_hook_envelope_context(
@@ -1239,6 +1236,10 @@ pub fn evaluate_event_with_dedup(
         MODULE_NAME,
         cfg.skill_dir.as_deref(),
     );
+    crate::output_spill::fit_context(&mut envelope, budget)?;
+    if let (Some(sid), Some(state)) = (session_id, dedup) {
+        state.record(sid, emitted_ids);
+    }
     Some(envelope)
 }
 

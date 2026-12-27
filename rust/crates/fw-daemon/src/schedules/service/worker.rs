@@ -80,6 +80,15 @@ impl ScheduleAccess {
         }
     }
 
+    pub(crate) fn bind_failover(&self, balancer: Arc<crate::workload_balancer::WorkloadBalancer>) {
+        if let Some(service) = self.service().or_else(|| self.manual_run_service()) {
+            let _ = service.failover.set(balancer);
+            // A fresh daemon may not have authority until its first poll.
+            // Every subsequent admission refreshes this binding.
+            let _ = service.check_lease();
+        }
+    }
+
     pub(crate) fn into_edit_only(self) -> Self {
         match self {
             Self::Ready(service) => Self::EditOnly(service),
@@ -420,6 +429,9 @@ impl ScheduleService {
     fn settle_manual_shutdown(&self, now_ms: i64) -> ScheduleTickReport {
         let mut report = ScheduleTickReport::default();
         self.flush_pending_commits(&mut report);
+        if self.failover.get().is_some() && self.check_lease().is_err() {
+            return report;
+        }
         let mut pending = self.lock_pending();
         let mut state = self.lock_retries();
         let committing: BTreeSet<String> = state
@@ -493,7 +505,9 @@ impl ScheduleService {
         let started = std::time::Instant::now();
         let mut report = ScheduleTickReport::default();
         self.flush_pending_commits(&mut report);
-        self.reconcile_manual(now_ms, &mut report);
+        if self.failover.get().is_none() || self.check_lease().is_ok() {
+            self.reconcile_manual(now_ms, &mut report);
+        }
         if self.estopped() {
             return report;
         }
@@ -509,7 +523,7 @@ impl ScheduleService {
             return report;
         }
         let mut report = self.dispatch_runs(runs, now_ms, started, report);
-        if self.has_manual_orphans() {
+        if self.has_manual_orphans() && self.check_lease().is_ok() {
             // Settle occurrences orphaned during this pass (e.g. journal admission
             // failure or replay) without double-counting failures already tallied above.
             let mut post = ScheduleTickReport::default();

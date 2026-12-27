@@ -421,16 +421,6 @@ impl ScheduleService {
         Ok(())
     }
 
-    pub(super) fn check_lease(&self) -> Result<(), &'static str> {
-        if self.estopped() {
-            return Err(crate::estop::BLOCKED);
-        }
-        if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
-            return Err("lease_fenced");
-        }
-        Ok(())
-    }
-
     fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
         self.check_lease().map_err(|reason| ScheduleError::Io(reason.into()))?;
         let pending = self.lock_pending();
@@ -593,7 +583,7 @@ impl ScheduleService {
                         }
                     };
                     state.next_run_at_ms = next_run_at_ms;
-                    due.push(self.catalog_run(modular_choices, &entry, scheduled_for_ms));
+                    due.push(self.catalog_run(modular_choices, &entry, scheduled_for_ms, false));
                 }
             }
         }
@@ -774,6 +764,9 @@ impl ScheduleService {
             return report;
         }
         self.flush_pending_commits(&mut report);
+        if self.failover.get().is_some() && self.check_lease().is_err() {
+            return report;
+        }
         self.reconcile_pending(now_ms, &mut report);
         if self.estopped() {
             return report;

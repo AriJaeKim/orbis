@@ -36,6 +36,7 @@ pub enum Error {
     Disabled,
     Storage,
     InvalidFrame,
+    Capacity,
     Mismatch,
 }
 
@@ -84,8 +85,7 @@ impl Projection {
         id: &str,
         value: u8,
     ) -> Result<(), Error> {
-        if self.0.len() >= MAX_RECORDS
-            || origin.is_empty()
+        if origin.is_empty()
             || value > 5
             || (value < 4 && project.trim().is_empty())
             || (value >= 4 && !project.is_empty())
@@ -97,10 +97,11 @@ impl Projection {
             h.update((part.len() as u64).to_be_bytes());
             h.update(part);
         }
-        self.0.insert(
-            u128::from_be_bytes(h.finalize()[..16].try_into().unwrap()),
-            value,
-        );
+        let key = u128::from_be_bytes(h.finalize()[..16].try_into().unwrap());
+        if self.0.len() >= MAX_RECORDS && !self.0.contains_key(&key) {
+            return Err(Error::Capacity);
+        }
+        self.0.insert(key, value);
         Ok(())
     }
 }
@@ -293,7 +294,7 @@ impl Replica {
             for (_, r) in self.records.range(start..=start | (u128::MAX >> 8)) {
                 count += 1;
                 if count > BUCKET_LIMIT {
-                    return Err(Error::InvalidFrame);
+                    return Err(Error::Capacity);
                 }
                 h.update(r);
                 toggle(&mut sketch, r);
@@ -318,8 +319,8 @@ impl Replica {
             .iter()
             .filter(|r| !self.records.contains_key(&key(r)))
             .count();
-        if self.records.len() + new > MAX_RECORDS {
-            return Err(Error::InvalidFrame);
+        if new > MAX_RECORDS.saturating_sub(self.records.len()) {
+            return Err(Error::Capacity);
         }
         Ok(())
     }
@@ -396,7 +397,7 @@ impl Replica {
         for &r in added {
             undo.push((key(&r), self.records.insert(key(&r), r)));
         }
-        let valid = self.rebuild(prefixes.iter().copied()).is_ok() && range.root(self) == root;
+        let valid = self.rebuild(prefixes.iter().copied()).map(|()| range.root(self) == root);
         for (id, old) in undo {
             self.records.remove(&id);
             if let Some(r) = old {
@@ -407,7 +408,7 @@ impl Replica {
             self.records.insert(key(&r), r);
         }
         self.rebuild(prefixes)?;
-        if !valid {
+        if !valid? {
             return Err(Error::Mismatch);
         }
         self.apply(added)?;
@@ -487,11 +488,18 @@ impl Replica {
         let mut budget = 8192;
         while let Some(range) = pending.pop() {
             if budget == 0 {
-                return Err(Error::InvalidFrame);
+                return Err(Error::Capacity);
             }
             budget -= 1;
             let reply = exchange(&range.request(self))?;
             if reply == [0] && range.bits < 128 {
+                // Keep the single-trip fast path for matching roots. On dense
+                // divergence near capacity, partition by the first nibble.
+                // Never evict tombstones to make room for a stale peer.
+                if range.bits == 0 && self.records.len() >= MAX_RECORDS * 7 / 8 {
+                    pending.extend((0u128..16).rev().map(|p| Range { start: p << 124, bits: 4 }));
+                    continue;
+                }
                 let bits = range.bits + 1;
                 pending.push(Range {
                     start: range.start | (1 << (128 - bits)),

@@ -205,7 +205,7 @@ pub(crate) fn normalize_repo(repo: &str) -> Result<String> {
     Ok(repo)
 }
 
-pub struct Ledger(Connection, u64);
+pub struct Ledger(Connection, Option<u64>);
 mod slot_refill_dispatch;
 pub(crate) use slot_refill_dispatch::{PeerEnd, refill_prompt, retry_allowed};
 mod refill_claims;
@@ -228,7 +228,7 @@ impl Ledger {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=ON;",
         )?;
         schema::initialize(&conn)?;
-        Ok(Self(conn, 0))
+        Ok(Self(conn, None))
     }
     pub fn open(dir: &Path) -> Result<Self> {
         let path = validate_ledger_dir(dir)?;
@@ -238,7 +238,7 @@ impl Ledger {
     /// cached shared connection on behalf of another caller.
     pub fn open_fenced(dir: &Path, incoming_epoch: u64) -> Result<Self> {
         let mut ledger = Self::open(dir)?;
-        ledger.1 = incoming_epoch;
+        ledger.1 = Some(incoming_epoch);
         Ok(ledger)
     }
     pub(crate) fn open_readonly(dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
@@ -318,7 +318,7 @@ impl Ledger {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(stale) = fencing::advance(&tx, self.1)? {
+        if let Some(epoch) = self.1 && let Some(stale) = fencing::advance(&tx, epoch)? {
             return Err(Error::StaleFenceEpoch(stale));
         }
         let result = action(&tx)?;

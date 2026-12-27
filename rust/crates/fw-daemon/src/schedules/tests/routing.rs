@@ -356,3 +356,40 @@ fn scheduled_actions_reject_invalid_repos() {
         );
     }
 }
+
+#[test]
+fn transferred_owner_cannot_publish_a_delayed_reply_or_actions_after_reacquiring() {
+    use crate::failover_leases::tests::{pair, poll, transfer};
+    use crate::workload_balancer::WorkloadBalancer;
+    struct Delayed(Arc<WorkloadBalancer>, Arc<WorkloadBalancer>);
+    impl ScheduleDispatcher for Delayed {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            let admitted = run.routing.fence_epoch;
+            assert!(admitted > 0);
+            assert_eq!(run.occurrence_id, super::super::occurrence::fleet_once_id(&run.schedule_id, run.scheduled_for_ms));
+            poll(&self.0).unwrap();
+            assert_eq!(self.0.schedule_epoch(), Ok(Some(admitted)));
+            transfer(&self.0, &self.1);
+            transfer(&self.1, &self.0);
+            assert!(self.0.schedule_epoch().unwrap().unwrap() > admitted);
+            ActionReply.dispatch(run)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("delayed-fleet-reply");
+    let (a, b) = pair();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(Delayed(a.clone(), b)));
+    access.bind_failover(a);
+    let service = access.service().unwrap();
+    let mut req = routed("delayed", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Backlog;
+    req.backlog_repo = Some("owner/repo".into());
+    let job = service.store().create(req, 0).unwrap();
+    let report = service.tick(job.next_run_at_ms.unwrap());
+    assert_eq!(report.store_error.as_deref(), Some("lease_fenced"));
+    assert_eq!((report.succeeded, report.failed), (0, 1));
+    let stored = service.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored.run_history[0].status, OccurrenceStatus::Pending);
+    assert!(stored.last_outcome.is_none());
+    assert!(!dir.path().join("backlog.sqlite3").exists());
+}

@@ -506,7 +506,7 @@ pub fn spill_if_oversized_with_secrets(
         Ok::<String, std::convert::Infallible>(scrub_for_export(&exact_scrubbed, None))
     });
     if redacted == REDACTED_UNAVAILABLE {
-        return REDACTED_UNAVAILABLE.to_owned();
+        return REDACTED_UNAVAILABLE.chars().take(max_chars).collect();
     }
 
     let base = resolve_spill_base(cfg, skill_dir);
@@ -531,16 +531,29 @@ pub fn spill_if_oversized_with_secrets(
         ),
     };
 
+    // Never present a partial file path. Count both labels, separators and
+    // the full header against the same budget as the redacted preview.
+    let Some(room) = max_chars.checked_sub(header.chars().count()) else {
+        let short = if saved_path.is_some() { "[output truncated; saved]" } else { "[spill write failed]" };
+        return short.chars().take(max_chars).collect();
+    };
+    let head = cfg.preview_head.min(total);
+    let tail = cfg.preview_tail.min(total.saturating_sub(head));
+    let labels = usize::from(head > 0) * "\n--- head ---\n".len()
+        + usize::from(tail > 0) * "\n--- tail ---\n".len();
+    let room = room.saturating_sub(labels);
+    let head = head.min(room.saturating_sub(tail.min(room / 2)));
+    let tail = tail.min(room - head);
     let mut parts = vec![header];
-    if cfg.preview_head > 0 {
-        let head_str: String = redacted.chars().take(cfg.preview_head).collect();
+    if head > 0 {
+        let head_str: String = redacted.chars().take(head).collect();
         if !head_str.is_empty() {
             parts.push("--- head ---".to_owned());
             parts.push(head_str);
         }
     }
-    if cfg.preview_tail > 0 && total > cfg.preview_head {
-        let skip = total.saturating_sub(cfg.preview_tail).max(cfg.preview_head);
+    if tail > 0 {
+        let skip = total - tail;
         let tail_str: String = redacted.chars().skip(skip).collect();
         if !tail_str.is_empty() {
             parts.push("--- tail ---".to_owned());
@@ -548,6 +561,31 @@ pub fn spill_if_oversized_with_secrets(
         }
     }
     parts.join("\n")
+}
+
+/// Fit the final JSON string (including quotes and escaping) without
+/// cutting a UTF-8 scalar. The caller reserves the envelope and newline.
+pub(crate) fn fit_context(envelope: &mut Value, quoted_bytes: usize) -> Option<()> {
+    use crate::core_compat::json::to_python_json_compact;
+    let context = envelope.pointer_mut("/hookSpecificOutput/additionalContext")?;
+    if to_python_json_compact(context).len() <= quoted_bytes {
+        return Some(());
+    }
+    let text = context.as_str()?;
+    let mut ends: Vec<_> = text.char_indices().map(|(start, _)| start).collect();
+    ends.push(text.len());
+    let count = ends.partition_point(|&end| {
+        to_python_json_compact(&Value::String(text[..end].into())).len() <= quoted_bytes
+    });
+    let end = *ends.get(count.checked_sub(1)?)?;
+    if end == 0 { return None; }
+    let mut prefix = &text[..end];
+    if text.lines().next()?.contains("full content saved to ") && !prefix.contains(']') {
+        prefix = "[output truncated]";
+        if prefix.len() + 2 > quoted_bytes { return None; }
+    }
+    *context = Value::String(prefix.to_owned());
+    Some(())
 }
 
 /// Apply [`spill_if_oversized`] in-place to `hookSpecificOutput.additionalContext` when present.

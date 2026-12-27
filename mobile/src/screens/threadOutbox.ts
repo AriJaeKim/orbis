@@ -1,4 +1,4 @@
-import { InvalidDaemonResponse, type ThreadMessage } from '../api/contracts';
+import { InvalidDaemonResponse, type DeliveredMode, type ThreadMessage } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { threadImages } from '../api/threadImages';
 import { permanentRejection } from '../storage/durableOutbox';
@@ -19,14 +19,14 @@ export function canSteer(text: string, uploadIds?: readonly string[]) {
 export type Submission = Readonly<{
   id: string; text: string; previousId?: string; uploadIds?: readonly string[];
   // A late submission must never steer a different, subsequent turn.
-  steerFor?: string; probeOnBusy: boolean;
+  steerFor?: string; probeOnBusy: boolean; steer?: boolean; deliveredMode?: DeliveredMode;
   /** Set on a held message the device could not delete. It is still held. */
   discardFailed?: boolean;
 }>;
 // A rejected ID can never be reused. Every other retry keeps the original ID,
 // which is what lets the daemon recognize a message it already has.
 export type FailedSubmission = Submission & Readonly<{ error: string; needsNewId: boolean }>;
-export type Notice = Readonly<{ id: string; text: string; error?: string }>;
+export type Notice = Readonly<{ id: string; text: string; error?: string; deliveredMode?: DeliveredMode }>;
 export type OutboxState = Readonly<{
   draft: string; revision: number; prompt?: Submission; steering?: Submission;
   /** Being written to SQLite. Nothing leaves this list for the network. */
@@ -70,8 +70,9 @@ function selfExplanatory(error: unknown) {
     || (status >= 400 && status < 500 && !AMBIGUOUS_4XX.includes(status));
 }
 const without = <T extends { id: string }>(items: readonly T[], id: string) => items.filter(item => item.id !== id);
-const fromRow = ({ clientRequestId, prompt, uploadIds }: OutboxItem): Submission =>
-  ({ id: clientRequestId, text: prompt, uploadIds, probeOnBusy: false });
+const fromRow = ({ clientRequestId, prompt, uploadIds, deliveryMode, expectedRequestId }: OutboxItem): Submission =>
+  ({ id: clientRequestId, text: prompt, uploadIds, probeOnBusy: false,
+    ...(deliveryMode === 'steer' && { steer: true, steerFor: expectedRequestId ?? undefined }) });
 function failedRow(row: OutboxItem): FailedSubmission {
   const needsNewId = ID_CONFLICTS.has(row.error ?? '');
   // flush() stores a bare code. This class stores the sentence it showed.
@@ -82,7 +83,7 @@ function failedRow(row: OutboxItem): FailedSubmission {
 
 export type OutboxDependencies = {
   client: Pick<DaemonClient, 'sendPrompt' | 'steerThread'>;
-  durable: Pick<DurableOutbox, 'enqueue' | 'discard' | 'markFailed' | 'requeue'>;
+  durable: Pick<DurableOutbox, 'enqueue' | 'discard' | 'markFailed' | 'requeue' | 'setDelivery' | 'resumeThread'>;
   /** Rows of this thread that survived an earlier process or session. */
   rows?: readonly OutboxItem[];
   /** The same thread's box from an invalidated session. Carries unsent text only. */
@@ -119,6 +120,8 @@ export class ThreadOutbox {
       queue: rows.filter(row => row.state === 'pending' && !unwritten(row)).map(fromRow),
       blocked: rows.filter(row => row.state === 'held').map(fromRow),
       failed: rows.flatMap(row => row.state === 'failed' ? failedRow(row) : unwritten(row) ?? []),
+      held: rows.some(row => (row.state === 'failed' && row.unconfirmed) || unwritten(row))
+        ? 'unconfirmed' : undefined,
       notices: carried?.notices.filter(item => item.error) ?? [],
     };
     for (const row of rows) {
@@ -157,6 +160,7 @@ export class ThreadOutbox {
 
   dispose() {
     this.disposed = true;
+    this.listeners.clear();
     clearTimeout(this.timer);
   }
 
@@ -180,7 +184,8 @@ export class ThreadOutbox {
   private async save(item: Submission) {
     let id: string;
     try {
-      id = await this.durable.enqueue({ threadId: this.threadId, prompt: item.text, uploadIds: item.uploadIds });
+      id = await this.durable.enqueue({ threadId: this.threadId, prompt: item.text, uploadIds: item.uploadIds,
+        deliveryMode: item.steer ? 'steer' : 'prompt', expectedRequestId: item.steerFor });
     } catch {
       this.update({
         saving: without(this.state.saving, item.id),
@@ -216,9 +221,13 @@ export class ThreadOutbox {
   }
 
   /** The user asked for an attempt now, so make one even without an event stream. */
-  resume = () => {
+  resume = async () => {
     const { prompt, steering, held } = this.state;
-    if (prompt || steering || (!held && this.online)) return;
+    if (this.disposed || prompt || steering || (!held && this.online)) return;
+    if (held === 'unconfirmed') {
+      try { await this.durable.resumeThread(this.threadId); }
+      catch { return; }
+    }
     this.forced = true;
     this.release('held');
   };
@@ -227,13 +236,14 @@ export class ThreadOutbox {
     const item = this.state.failed.find(failure => failure.id === id);
     if (!item || this.disposed) return;
     const { error: _, needsNewId, ...rest } = item;
-    const next: Submission = { ...rest, steerFor: undefined, probeOnBusy: false };
+    const next: Submission = { ...rest, probeOnBusy: false };
     this.update({ failed: without(this.state.failed, id) });
     if (needsNewId) {
       try {
         // Save the replacement first. A crash between the two leaves one extra
         // failed row to cancel, never a lost message.
-        const fresh = await this.durable.enqueue({ threadId: this.threadId, prompt: item.text, uploadIds: item.uploadIds });
+        const fresh = await this.durable.enqueue({ threadId: this.threadId, prompt: item.text, uploadIds: item.uploadIds,
+          deliveryMode: item.steer ? 'steer' : 'prompt', expectedRequestId: item.steerFor });
         await this.discard(id);
         this.update({ queue: [{ ...next, id: fresh }, ...this.state.queue] });
       } catch {
@@ -293,7 +303,8 @@ export class ThreadOutbox {
 
   release(kind: 'held' | 'blocked') {
     const { blocked, queue } = this.state;
-    this.update({ held: undefined, heldReason: undefined,
+    const paused = kind === 'blocked' && this.state.held === 'unconfirmed';
+    this.update({ ...(!paused && { held: undefined, heldReason: undefined }),
       ...(kind === 'blocked' && { blocked: [], queue: [...blocked, ...queue] }) });
     this.drain();
     this.forced = false;
@@ -308,10 +319,11 @@ export class ThreadOutbox {
     const { prompt, steering, queue, held } = this.state;
     const [item, ...rest] = queue;
     if (this.disposed || (!this.online && !this.forced) || held || steering || !item) return;
-    if (prompt) {
-      if (item.steerFor !== prompt.id) return;
-      this.update({ prompt: { ...prompt, probeOnBusy: false }, steering: item, queue: rest });
-      void this.steer(item);
+    if (prompt && item.steerFor !== prompt.id) return;
+    if (prompt || item.steer) {
+      const steer = { ...item, steer: true };
+      this.update({ prompt: prompt && { ...prompt, probeOnBusy: false }, steering: steer, queue: rest });
+      void this.steer(steer, !item.steer);
     } else {
       this.update({ prompt: item, queue: rest });
       void this.send(item);
@@ -327,7 +339,7 @@ export class ThreadOutbox {
     this.update({
       failed: [...this.state.failed, { ...item, needsNewId: !!conflictCode, error: text }],
       // A pending steer can still be refused and return to the queue.
-      held: this.state.queue.length || this.state.steering?.steerFor === item.id ? 'unconfirmed' : undefined,
+      held: this.state.queue.length || this.state.saving.length || this.state.steering?.steerFor === item.id ? 'unconfirmed' : undefined,
       heldReason: undefined,
     });
     void this.persistFailure(item.id, conflictCode ?? text);
@@ -335,7 +347,7 @@ export class ThreadOutbox {
 
   // Storage runs one write at a time, so a Retry or Cancel tapped now lands after this.
   private async persistFailure(id: string, error: string) {
-    try { await this.durable.markFailed(id, error); }
+    try { await this.durable.markFailed(id, error, this.state.held === 'unconfirmed'); }
     catch {
       this.update({ failed: this.state.failed.map(item =>
         item.id === id && !item.error.endsWith(NOT_PERSISTED) ? { ...item, error: item.error + NOT_PERSISTED } : item) });
@@ -360,41 +372,62 @@ export class ThreadOutbox {
 
   private async send(item: Submission) {
     try {
+      let deliveredMode: DeliveredMode | undefined;
       const content = await this.client.sendPrompt(this.threadId, item.text, {
-        requestId: item.id, uploadIds: item.uploadIds,
+        requestId: item.id, uploadIds: item.uploadIds, onDelivery: mode => { deliveredMode = mode; },
       });
-      await this.delivered(item);
+      await this.delivered({ ...item, deliveredMode });
       this.update({ reply: { content, previousId: item.previousId } });
     } catch (error) {
       if (conflict(error, 'duplicate_request_id')) await this.delivered(item);
       else if (conflict(error, 'thread_prompt_already_running')) {
         // A turn may have started on another device. No local promise tracks its end.
         if (this.online && !this.disposed && this.state.prompt?.probeOnBusy) {
-          this.update({ prompt: undefined, steering: item });
-          void this.steer(item);
+          const steer = { ...item, steer: true, probeOnBusy: false };
+          try {
+            await this.durable.setDelivery(item.id, 'steer');
+            this.update({ prompt: undefined, steering: steer });
+            if (!this.disposed) void this.steer(steer);
+          } catch (failure) {
+            this.update({ prompt: undefined });
+            this.failed(item, failure);
+          }
           return;
         }
         this.hold(item, 'busy');
-      } else if (unreached(error)) this.hold(item, 'unreached', error.message);
+      } else if (error instanceof DaemonError && error.code === 'prompt_pending') this.hold(item, 'busy', error.message);
+      else if (unreached(error)) this.hold(item, 'unreached', error.message);
       else this.failed(item, error);
     }
     this.update({ prompt: undefined });
     this.drain();
   }
 
-  private async steer(item: Submission) {
+  private async steer(item: Submission, switching = false) {
     try {
-      await this.client.steerThread(this.threadId, item.text, item.id, item.steerFor);
+      if (switching) {
+        await this.durable.setDelivery(item.id, 'steer', item.steerFor);
+        if (this.disposed) return;
+      }
+      const { status } = await this.client.steerThread(this.threadId, item.text, item.id, item.steerFor);
       await this.discard(item.id);
-      this.update({ notices: [...this.state.notices, { id: item.id, text: item.text }] });
+      this.update({ notices: [...this.state.notices, { id: item.id, text: item.text, deliveredMode: status }] });
     } catch (error) {
       if (conflict(error, 'thread_idle') || conflict(error, 'steer_turn_mismatch')) {
         // Definitive non-admission. Keep the same ID and position, now as a turn.
+        try { await this.durable.setDelivery(item.id, 'prompt'); }
+        catch (failure) {
+          this.update({ steering: undefined });
+          this.failed(item, failure);
+          return;
+        }
         const queue = [...this.state.queue];
         // The original prompt may itself have just been refused as busy.
         const afterParent = queue.findIndex(entry => entry.id === item.steerFor) + 1;
-        queue.splice(afterParent, 0, { ...item, steerFor: undefined, probeOnBusy: false });
+        queue.splice(afterParent, 0, { ...item, steer: false, steerFor: undefined, probeOnBusy: false });
         this.update({ queue });
+      } else if (error instanceof DaemonError && error.code === 'prompt_pending') {
+        this.hold(item, 'busy', error.message);
       } else {
         this.failed(item, error);
       }

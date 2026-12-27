@@ -540,6 +540,9 @@ pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
         MODULE_NAME,
         Some(skill_dir),
     );
+    let overhead = to_python_json_compact(&build_hook_envelope(String::new())).len() + 1 - 2;
+    let budget = cfg.max_bytes.min(MAX_CONTEXT_BYTES).checked_sub(overhead)?;
+    crate::output_spill::fit_context(&mut envelope, budget)?;
     Some(envelope)
 }
 

@@ -164,12 +164,16 @@ impl ScheduleStore {
         Ok(failed)
     }
 }
+#[path = "schedules/dispatch_fence.rs"]
+mod dispatch_fence;
+use dispatch_fence::CommitError;
+
 impl ScheduleService {
     pub(super) fn flush_pending_commits(&self, report: &mut ScheduleTickReport) {
         let pending = std::mem::take(&mut self.lock_retries().pending_commits);
         if !pending.is_empty() {
             let (outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-            match self.store.record_with_outputs(&outcomes, &outputs) {
+            match self.commit_outputs(&outcomes, &outputs) {
                 Ok(failed_outputs) => {
                     let mut retries = self.lock_retries();
                     for item in &outcomes {
@@ -179,15 +183,11 @@ impl ScheduleService {
                     }
                     retries.pending_outputs.extend(failed_outputs);
                 }
-                Err(err) => {
+                Err(CommitError::Fenced) => report.store_error = Some("lease_fenced".into()),
+                Err(CommitError::Store(err)) => {
                     report
                         .store_error
                         .get_or_insert_with(|| format_error_outcome(&err));
-                    if let Some(path) = self.store.path.as_deref() {
-                        for item in &outcomes {
-                            ensure_started_marker(path, &item.schedule_id, &item.occurrence_id);
-                        }
-                    }
                     self.lock_retries()
                         .pending_commits
                         .extend(outcomes.into_iter().zip(outputs));
@@ -198,9 +198,15 @@ impl ScheduleService {
         if !pending_out.is_empty()
             && let Some(path) = self.store.path.as_deref()
         {
+            let epoch = pending_out[0].2.fence_epoch;
+            let Ok(_guard) = self.guard_writer(epoch) else {
+                report.store_error = Some("lease_fenced".into());
+                return;
+            };
             match self.store.mutate_and_persist(|staged| {
                 let mut still_failed = Vec::new();
                 for (schedule_id, occurrence_id, output) in &pending_out {
+                    if output.fence_epoch != epoch { continue; }
                     let retained = staged.get(schedule_id).is_some_and(|r| {
                         r.run_history
                             .iter()
@@ -249,7 +255,7 @@ impl ScheduleService {
 
     pub(super) fn dispatch_runs(
         &self,
-        runs: Vec<DueScheduleRun>,
+        mut runs: Vec<DueScheduleRun>,
         now_ms: i64,
         started: std::time::Instant,
         mut report: ScheduleTickReport,
@@ -264,7 +270,15 @@ impl ScheduleService {
         let mut commit_claims: Vec<(String, crate::storage::FileLock)> = Vec::new();
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
+        self.bind_standalone_retries(&mut runs);
         for run in &runs {
+            let epoch = run.routing.fence_epoch;
+            if self.guard_writer(epoch).is_err() {
+                self.discard_fenced(&run.occurrence_id);
+                report.failed += 1;
+                report.store_error = Some("lease_fenced".into());
+                continue;
+            }
             if crate::runtime::interrupt::thread_interrupted() { break; } // The next daemon runs the rest.
             let backlog = run.routing.route == crate::schedules::RunRoute::Backlog;
             let effective_mode = if run.core_id.is_some() || backlog {
@@ -323,7 +337,9 @@ impl ScheduleService {
                         tool_calls_attempted: Some(0),
                         no_change: false,
                     };
-                    let output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
+                    let mut output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
+                    output.fence_epoch = epoch;
+                    let Ok(_guard) = self.guard_writer(epoch) else { continue };
                     match self.store.record_with_outputs(
                         std::slice::from_ref(&outcome),
                         std::slice::from_ref(&output),
@@ -401,7 +417,9 @@ impl ScheduleService {
                     // Only reuse a stamp this attempt actually replicated. A standalone busy
                     // attempt has no claim on a stamp transferred from a later owner.
                     if !reserved.get() || !b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms) {
-                        let Ok(claim) = b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms) else {
+                        let Ok(claim) = b.reserve_for_epoch(
+                            "schedules", &run.schedule_id, run.scheduled_for_ms, Some(epoch),
+                        ) else {
                             attempt.fence();
                             return Err("lease_fenced".into());
                         };
@@ -420,6 +438,7 @@ impl ScheduleService {
                     self.check_lease()?;
                 }
                 if backlog {
+                    let _guard = self.guard_writer(epoch)?;
                     let dir = self.store.state_dir();
                     return attempt.launch(|| ObservedDispatch {
                         result: crate::backlog::enqueue_scheduled(dir, run),
@@ -442,12 +461,14 @@ impl ScheduleService {
                         return Err(admission_timeout(effective_mode).into());
                     }
                     self.check_lease()?;
+                    drop(self.guard_writer(epoch)?);
                     let reply = attempt.launch(|| self.dispatcher.dispatch_observed(&task))?;
                     if evidence && !crate::cores::verified(&reply) {
                         return Err("core_evidence_missing".into());
                     }
                     return Ok(reply);
                 }
+                drop(self.guard_writer(epoch)?);
                 attempt.launch(|| self.dispatcher.dispatch_observed(run))
             }));
             // Anchor retry backoff to the dispatch result. Releasing the durable
@@ -459,6 +480,15 @@ impl ScheduleService {
                 let mut retries = self.lock_retries();
                 retries.running.remove(&run.occurrence_id);
                 retries.boot_ms()
+            };
+            let Ok(_writer) = self.guard_writer(epoch) else {
+                if let Some(ticket) = ticket {
+                    let _ = if attempt.launched() { ticket.unknown() } else { ticket.release() };
+                }
+                self.discard_fenced(&run.occurrence_id);
+                report.failed += 1;
+                report.store_error = Some("lease_fenced".into());
+                continue;
             };
             let mut journal_release_failed = false;
             if let Some(ticket) = ticket
@@ -652,6 +682,7 @@ impl ScheduleService {
                     run.schedule_id, run.occurrence_id, status, outcome
                 );
             }
+            outputs.last_mut().expect("terminal output").fence_epoch = epoch;
             outcomes.push(DispatchedOccurrenceOutcome {
                 schedule_id: run.schedule_id.clone(),
                 occurrence_id: run.occurrence_id.clone(),
@@ -663,7 +694,7 @@ impl ScheduleService {
             });
         }
         if !outcomes.is_empty() {
-            match self.store.record_with_outputs(&outcomes, &outputs) {
+            match self.commit_outputs(&outcomes, &outputs) {
                 Ok(failed_outputs) => {
                     let mut retries = self.lock_retries();
                     for item in &outcomes {
@@ -676,15 +707,11 @@ impl ScheduleService {
                         retries.pending_outputs.extend(failed_outputs);
                     }
                 }
-                Err(err) => {
+                Err(CommitError::Fenced) => report.store_error = Some("lease_fenced".into()),
+                Err(CommitError::Store(err)) => {
                     report
                         .store_error
                         .get_or_insert_with(|| format_error_outcome(&err));
-                    if let Some(path) = self.store.path.as_deref() {
-                        for item in &outcomes {
-                            ensure_started_marker(path, &item.schedule_id, &item.occurrence_id);
-                        }
-                    }
                     let mut retries = self.lock_retries();
                     for (occ_id, lock) in commit_claims.drain(..) {
                         if retries.manual_occurrences.contains(&occ_id) {

@@ -454,3 +454,22 @@ fn child_rows_share_native_row_and_escaped_byte_limits() {
     assert_eq!(data["threads"][1]["id"], "native_1");
     assert_eq!(data["has_more"], false);
 }
+
+#[test]
+fn byte_limited_summary_resumes_at_first_whole_row_that_did_not_fit() {
+    let rows = [json!({"id":"one","title":"界\"".repeat(40000)}),
+                json!({"id":"two","title":"界\"".repeat(40000)})];
+    let mut query = threads_list_query(Some("max_bytes=262144")).unwrap();
+    let first = page(&rows, &query, 0).ok().unwrap();
+    assert!(first.len() <= 262144);
+    let decoded: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(decoded["threads"], json!([rows[0]]));
+    query.cursor = Some(decoded["next_cursor"].as_str().unwrap().into());
+    let second = page(&rows, &query, 1).ok().unwrap();
+    let decoded: Value = serde_json::from_slice(&second).unwrap();
+    assert_eq!(decoded["threads"], json!([rows[1]]));
+    assert_eq!(decoded["has_more"], false);
+    for invalid in ["max_bytes=0", "max_bytes=1&max_bytes=2", "view=full&max_bytes=5"] {
+        assert!(threads_list_query(Some(invalid)).is_err());
+    }
+}

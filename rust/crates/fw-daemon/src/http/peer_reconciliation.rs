@@ -91,6 +91,15 @@ fn slot(path: &Path) -> Result<Slot, Response> {
     Ok(result)
 }
 
+fn replica_error(err: Error) -> Response {
+    match err {
+        Error::Storage => unavailable(),
+        Error::Capacity => error(409, "replica_capacity"),
+        Error::Disabled => error(403, "metadata_disabled"),
+        _ => error(400, "invalid_replica_frame"),
+    }
+}
+
 fn with_view<T>(
     store: &ToggleStore,
     peer: &str,
@@ -141,10 +150,10 @@ fn with_view<T>(
             &ledger,
             None,
         )
-        .map_err(|_| unavailable())?;
+        .map_err(replica_error)?;
         dirty = view
             .refresh(rows, Utc::now().timestamp_millis().max(0) as u64)
-            .map_err(|_| unavailable())?;
+            .map_err(replica_error)?;
         cached = Some(Cached {
             view,
             refreshed: Instant::now(),
@@ -157,10 +166,7 @@ fn with_view<T>(
         current.view.persist(&path, &scope).map_err(|_| unavailable())?;
     }
     *guard = Some(current);
-    result.map_err(|err| match err {
-        Error::Storage => unavailable(),
-        _ => error(400, "invalid_replica_frame"),
-    })
+    result.map_err(replica_error)
 }
 
 // The signed 32-byte project tag is part of both binary bodies. Resolve it

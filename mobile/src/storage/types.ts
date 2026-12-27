@@ -20,9 +20,13 @@ export type CacheSnapshot = Readonly<{
   lastEventId: string | null;
   lastSyncedAt: number | null;
 }>;
-export type Prompt = Readonly<{ threadId: string; prompt: string; uploadIds?: readonly string[] }>;
+export type Prompt = Readonly<{
+  threadId: string; prompt: string; uploadIds?: readonly string[];
+  deliveryMode?: 'prompt' | 'steer'; expectedRequestId?: string;
+}>;
 export type OutboxItem = Prompt & Readonly<{
   clientRequestId: string;
+  unconfirmed?: boolean;
   createdAt: number;
   state: 'pending' | 'held' | 'failed';
   error: string | null;
@@ -36,7 +40,9 @@ export interface DurableOutbox {
   /** Like markFailed, still commits when the session ends first. Neither can cause a send. */
   discard(clientRequestId: string): Promise<void>;
   /** Stops a pending prompt from ever being sent again until requeue. */
-  markFailed(clientRequestId: string, error: string): Promise<void>;
+  markFailed(clientRequestId: string, error: string, pause?: boolean): Promise<void>;
+  setDelivery(clientRequestId: string, mode: 'prompt' | 'steer', expectedRequestId?: string): Promise<void>;
+  resumeThread(threadId: string): Promise<void>;
   /** The user asked to resend a failed prompt with its original ID. */
   requeue(clientRequestId: string): Promise<void>;
 }

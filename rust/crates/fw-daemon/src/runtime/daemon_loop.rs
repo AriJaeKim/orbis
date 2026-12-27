@@ -425,9 +425,7 @@ where
     let failover = http.as_ref().and_then(|server| server.lease_balancer());
     if let Some(b) = &failover {
         refill.failover = Some(b.clone());
-        if let Some(service) = schedule_access.service().or_else(|| schedule_access.manual_run_service()) {
-            let _ = service.failover.set(b.clone());
-        }
+        schedule_access.bind_failover(b.clone());
     }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);

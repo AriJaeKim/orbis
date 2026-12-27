@@ -211,8 +211,16 @@ export function parseGrants(value: unknown): Grants {
   throw new InvalidDaemonResponse();
 }
 
+export type DeliveredMode = 'queued' | 'steered' | 'started';
+
+function deliveredMode(data: Record<string, unknown>): DeliveredMode | undefined {
+  const mode = data.delivered_mode;
+  if (mode === undefined || mode === 'queued' || mode === 'steered' || mode === 'started') return mode;
+  throw new InvalidDaemonResponse();
+}
+
 export type PromptResult =
-  | { ok: true; reply: string }
+  | { ok: true; reply: string; deliveredMode?: DeliveredMode }
   | { ok: false; code: string | null };
 
 export function daemonErrorCode(value: unknown): string | null {
@@ -240,7 +248,16 @@ export function parsePrompt(value: unknown, requestId?: string, threadId?: strin
   const data = object(value);
   if (isPromptReplay(data, requestId, threadId)) {
     if (data.ok !== undefined && typeof data.ok !== 'boolean') throw new InvalidDaemonResponse();
+    // A SQLite claim can exist before the journal has a phase.
+    if (data.state === 'in_flight') {
+      if (!requestId || data.client_request_id !== requestId) throw new InvalidDaemonResponse();
+      return { ok: false, code: 'prompt_pending' };
+    }
     const phase = string(data.phase);
+    if (phase === 'submitted' && data.accepted !== true && data.ok !== false) {
+      if (!requestId || (data.prompt_id ?? data.client_request_id) !== requestId) throw new InvalidDaemonResponse();
+      return { ok: false, code: 'prompt_pending' };
+    }
     if (phase === 'outcome_unknown') {
       if (!requestId || data.prompt_id !== requestId) throw new InvalidDaemonResponse();
       return { ok: false, code: 'prompt_outcome_unknown' };
@@ -256,22 +273,27 @@ export function parsePrompt(value: unknown, requestId?: string, threadId?: strin
         || !['submitted', 'confirmed', 'accepted', 'running', 'completed'].includes(phase)) {
       throw new InvalidDaemonResponse();
     }
-    return { ok: true, reply: data.reply === undefined ? '' : string(data.reply) };
+    return { ok: true, deliveredMode: deliveredMode(data), reply: data.reply === undefined ? '' : string(data.reply) };
   }
-  if (data.ok === true) return { ok: true, reply: string(data.reply) };
+  if (data.ok === true) return { ok: true, deliveredMode: deliveredMode(data), reply: string(data.reply) };
   if (data.ok === false) return { ok: false, code: daemonErrorCode(data) };
   throw new InvalidDaemonResponse();
 }
 
 export function parseSteer(value: unknown, threadId: string, requestId: string) {
   const data = envelope(value);
+  if (data.state === 'in_flight' && data.replayed === true && data.client_request_id === requestId) {
+    return { status: 'pending' as const };
+  }
   const item = object(data.steer);
   const count = data.queued_count;
   if (data.ok !== true || data.target_active !== true || data.delivery !== 'active_turn'
       || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > 16
       || item.target_id !== threadId || item.requestId !== requestId || item.status !== 'waiting'
       || !/^steer_[a-zA-Z0-9_.-]+$/.test(string(item.id))) throw new InvalidDaemonResponse();
-  return { status: 'queued' as const, steerId: string(item.id) };
+  const status = deliveredMode(data) ?? 'queued';
+  if (status === 'started') throw new InvalidDaemonResponse();
+  return { status, steerId: string(item.id) };
 }
 
 export interface BacklogItem {

@@ -294,3 +294,44 @@ fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
     .unwrap();
     assert_ne!(out.payload["reason"], "thread_prompt_requires_full_access");
 }
+
+#[test]
+fn oversized_summary_repages_on_the_daemon_without_skipping_rows() {
+    let cursor = format!("0000000000000001{}", "ab".repeat(32));
+    let next = format!("0000000000000002{}", "ab".repeat(32));
+    let args = validated("thread_list", json!({"limit":1000,"cursor":cursor}));
+    let mut calls = 0;
+    let page = list_page(&args, |path| {
+        calls += 1;
+        let route = format!("/v1/threads?limit=1000&cursor={cursor}");
+        if calls == 1 {
+            assert_eq!(path, route);
+            return Ok(json!({"threads":["界\"".repeat(60000)], "next_cursor":"would-skip"}));
+        }
+        assert_eq!(path, format!("{route}&max_bytes=262144"));
+        Ok(json!({"threads":[{"id":"one"}],"has_more":true,"next_cursor":next}))
+    }).unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(page["next_cursor"], next);
+    assert_eq!(page["threads"][0]["id"], "one");
+}
+
+#[test]
+fn oversized_history_including_delegates_uses_preview_at_the_same_cursor() {
+    let args = validated("thread_read", json!({"id":"t","max_bytes":786432,"cursor":"abcd"}));
+    for status in [200, 413] {
+        let mut paths = Vec::new();
+        let page = read_page("/v1/threads/t", &args, |path| {
+            paths.push(path.to_string());
+            if paths.len() == 1 {
+                if status == 413 { return Err(http_error(413)); }
+                return Ok(json!({"delegates":["\n".repeat(140000)],"older_cursor":"would-skip"}));
+            }
+            Ok(json!({"preview":true,"older_cursor":"ef01","thread":{"messages":[{"id":"m"}]}}))
+        }).unwrap();
+        assert_eq!(paths, ["/v1/threads/t?max_bytes=262144&cursor=abcd", "/v1/threads/t?preview=1&cursor=abcd"]);
+        let (text, structured) = crate::compact::bound_tool_answer(page.clone(), page.to_string(), TOOL_BYTES);
+        assert_eq!(structured["older_cursor"], "ef01");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), structured);
+    }
+}

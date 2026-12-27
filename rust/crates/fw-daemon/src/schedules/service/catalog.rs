@@ -23,7 +23,7 @@ impl ScheduleService {
             .map_err(|err| ScheduleError::Io(err.to_string()))?;
         let entry = resolve_entry(spec, &config);
         let mut pending = self.reserve_pending()?;
-        let run = self.catalog_run(store, &entry, now_ms);
+        let run = self.catalog_run(store, &entry, now_ms, true);
         let occurrence_id = run.occurrence_id.clone();
         pending.push_back(run);
         self.wake.notify_all();
@@ -35,6 +35,7 @@ impl ScheduleService {
         store: &ModularChoicesStore,
         entry: &LoopCatalogEntry,
         scheduled_for_ms: i64,
+        manual: bool,
     ) -> DueScheduleRun {
         // One counter per known ID across cadence changes, re-enrollment and
         // manual requests, including two firings in the same millisecond.
@@ -48,7 +49,12 @@ impl ScheduleService {
             *count
         };
         let schedule_id = format!("{BUILTIN_LOOP_SCHEDULE_PREFIX}{}", entry.id);
-        let occurrence_id = occurrence_id_for(&schedule_id, run_number, scheduled_for_ms);
+        let epoch = self.store.fleet_epoch();
+        let occurrence_id = if epoch.is_some() && !manual {
+            crate::schedules::occurrence::fleet_once_id(&schedule_id, scheduled_for_ms)
+        } else {
+            occurrence_id_for(&schedule_id, run_number, scheduled_for_ms)
+        };
         DueScheduleRun {
             core_id: None,
             category: if entry.id == CALIBRATION_ID {
@@ -62,7 +68,7 @@ impl ScheduleService {
             legacy_target: false,
             execution_mode: ExecutionMode::Direct,
             routing: ScheduleRouting {
-                fence_epoch: self.store.fleet_epoch().unwrap_or_default(),
+                fence_epoch: epoch.unwrap_or_default(),
                 read_only: false, target_node: None,
                 actions_mode: entry.actions_mode,
                 ..Default::default()

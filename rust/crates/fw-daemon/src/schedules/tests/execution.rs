@@ -945,3 +945,38 @@ fn edit_only_manual_shutdown_retries_scoped_recovery_after_transient_persist_fai
     dev.store().fail_persist.store(false, Ordering::SeqCst);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pending_commit_cannot_migrate_to_a_new_term() {
+    use crate::failover_leases::tests::{pair, transfer};
+    let dir = crate::storage::tests::TempDir::new("schedule-commit-transfer");
+    let dispatcher = Arc::new(DurableToggleDispatcher::default());
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(dispatcher.clone()))
+        .into_edit_only();
+    let (a, b) = pair();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "transfer", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    dev.store().fail_persist.store(true, Ordering::SeqCst);
+    assert!(dev.drain_manual(now + 2).store_error.is_some());
+    assert_eq!(dev.lock_retries().pending_commits.len(), 1);
+    let epoch = a.schedule_epoch().unwrap().unwrap();
+    transfer(&a, &b);
+    transfer(&b, &a);
+    dev.store().fail_persist.store(false, Ordering::SeqCst);
+    dev.check_lease().unwrap();
+    assert!(a.reserve_for_epoch("schedules", "other", now, Some(epoch)).is_err());
+    let mut report = ScheduleTickReport::default();
+    dev.flush_pending_commits(&mut report);
+    assert_eq!(report.store_error.as_deref(), Some("lease_fenced"));
+    let retries = dev.lock_retries();
+    assert!(retries.pending_commits.is_empty());
+    assert!(retries.manual_claims.is_empty());
+    assert!(retries.manual_occurrences.is_empty());
+    assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);
+    let stored = dev.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored.run_history[0].status, OccurrenceStatus::Pending);
+    assert!(stored.last_outcome.is_none());
+}

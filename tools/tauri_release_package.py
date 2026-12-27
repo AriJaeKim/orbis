@@ -178,6 +178,20 @@ def _walk_files(base):
     return sorted(out)
 
 
+def _require_installers(entries):
+    """Recognize nonempty Tauri bundle outputs, excluding standalone executables."""
+    suffixes = set()
+    for name, size in entries:
+        path = PurePosixPath(name.lower())
+        if size and path.match("nsis/*-setup.exe"):
+            suffixes.add(".exe")
+        if size and path.match("msi/*.msi"):
+            suffixes.add(".msi")
+    missing = [s for s in REQUIRED_INSTALLER_SUFFIXES if s not in suffixes]
+    if missing:
+        raise ReleaseError("missing installer types: " + ", ".join(missing))
+
+
 def _artifact_paths(base):
     files = [p for p in _walk_files(base) if p not in (MANIFEST_NAME, SUMS)]
     unexpected = [p for p in files if PurePosixPath(p).suffix.lower() not in ARTIFACT_SUFFIXES]
@@ -185,10 +199,7 @@ def _artifact_paths(base):
         raise ReleaseError("unexpected files (not release artifacts): " + ", ".join(unexpected))
     if not files:
         raise ReleaseError("no release artifacts found")
-    suffixes = {PurePosixPath(p).suffix.lower() for p in files}
-    missing = [s for s in REQUIRED_INSTALLER_SUFFIXES if s not in suffixes]
-    if missing:
-        raise ReleaseError("missing installer types: " + ", ".join(missing))
+    _require_installers((p, (Path(base) / p).stat().st_size) for p in files)
     return files
 
 
@@ -327,7 +338,6 @@ def _check_schema(manifest):
     if not isinstance(files, list) or not files:
         raise ReleaseError("manifest files must be a non-empty array")
     seen = set()
-    suffixes = set()
     for index, entry in enumerate(files):
         if not isinstance(entry, dict) or set(entry) != FILE_KEYS:
             raise ReleaseError(f"files[{index}] must have exactly {sorted(FILE_KEYS)}")
@@ -337,7 +347,6 @@ def _check_schema(manifest):
         suffix = PurePosixPath(rel).suffix.lower()
         if suffix not in ARTIFACT_SUFFIXES:
             raise ReleaseError(f"files[{index}] suffix {suffix!r} is not an allowed release artifact type")
-        suffixes.add(suffix)
         if rel.lower() in seen:
             raise ReleaseError(f"duplicate path {rel}")
         seen.add(rel.lower())
@@ -346,9 +355,7 @@ def _check_schema(manifest):
             raise ReleaseError(f"files[{index}] size is not a non-negative integer")
         if not isinstance(entry["sha256"], str) or not SHA256_RE.match(entry["sha256"]):
             raise ReleaseError(f"files[{index}] sha256 is not 64 lowercase hex")
-    missing = [s for s in REQUIRED_INSTALLER_SUFFIXES if s not in suffixes]
-    if missing:
-        raise ReleaseError("missing installer types: " + ", ".join(missing))
+    _require_installers((item["path"], item["size"]) for item in files)
 
 
 def verify(verify_dir):

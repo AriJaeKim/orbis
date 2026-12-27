@@ -404,7 +404,7 @@ pub fn respond_prompt_steer(
                                 && let Ok(mut data) = serde_json::from_slice::<Value>(&response.body)
                             {
                                 crate::idempotency_receipts::project_steer(&mut data, key, target_id);
-                                response.body = data.to_string().into_bytes();
+                                response.replace_json(&data);
                             }
                             return response;
                         }

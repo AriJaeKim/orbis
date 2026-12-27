@@ -220,12 +220,16 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
     fetchThreads,
     fetchThreadPage,
     fetchThread: async (id: string) => (await fetchThreadPage(id)).messages,
-    steerThread: (threadId: string, message: string, requestId: string, expectedRequestId?: string) =>
-      request(V1_ROUTES.postPrompt + '/steer', data => parseSteer(data, threadId, requestId), {
+    steerThread: async (threadId: string, message: string, requestId: string, expectedRequestId?: string) => {
+      const result = await request(V1_ROUTES.postPrompt + '/steer', data => parseSteer(data, threadId, requestId), {
         method: 'POST', body: { thread_id: threadId, message, requestId, whenIdle: 'reject', expectedRequestId },
-      }),
+      });
+      if (result.status === 'pending') throw new DaemonError('Awaiting confirmation.', 202, 'prompt_pending');
+      return result;
+    },
     sendPrompt: async (threadId: string, prompt: string,
-      options: { role?: string | null; requestId?: string; uploadIds?: readonly string[] } = {}) => {
+      options: { role?: string | null; requestId?: string;
+        onDelivery?: (mode: import('./contracts').DeliveredMode) => void; uploadIds?: readonly string[] } = {}) => {
       // The daemon resolves history, model and project routing from the stored thread.
       const body = {
         prompt, thread_id: threadId, record_in_thread: true, clarify: false,
@@ -236,7 +240,9 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
         method: 'POST', body, timeoutMs: DAEMON_PROMPT_TIMEOUT_MS,
         isReplay: data => isPromptReplay(data, options.requestId, threadId),
       });
+      if (!result.ok && result.code === 'prompt_pending') throw new DaemonError('Awaiting confirmation.', 202, result.code);
       if (!result.ok) throw new PromptRejected(promptFailureMessage(result.code), undefined, result.code);
+      if (result.deliveredMode) options.onDelivery?.(result.deliveredMode);
       return result.reply;
     },
     fetchBacklog: (limit = BACKLOG_LIST_LIMIT, signal?: AbortSignal) =>

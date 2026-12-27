@@ -29,7 +29,7 @@ function harness(timeoutMs?: number) {
     assert.equal(init.method, 'POST');
     calls.push({
       path: new URL(url).pathname, body: JSON.parse(init.body!),
-      finish: (data, status = 200) => resolve({ ok: status === 200, status, json: async () => data }),
+      finish: (data, status = 200) => resolve({ ok: status >= 200 && status < 300, status, json: async () => data }),
       fail: () => reject(new Error('offline')),
     });
   });
@@ -46,7 +46,7 @@ function harness(timeoutMs?: number) {
     },
     async discard(id: string) { rows.delete(id); },
     async markFailed() {},
-    async requeue() {},
+    async requeue() {}, async setDelivery() {}, async resumeThread() {},
   };
   const box = (threadId: string) => new ThreadOutbox(threadId, { client, durable, now: () => clock.now });
   const a = box('thread:a');
@@ -201,7 +201,7 @@ test('lost, ambiguous or mismatched steer receipts never fall back to a fresh pr
     }
     calls[0].finish({ ok: true, reply: 'ok' });
     await flush();
-    a.resume();
+    await a.resume();
     assert.equal(calls.length, 2);
     assert.equal(a.snapshot().draft, 'new draft');
     assert.match(a.snapshot().failed[0].error, /unconfirmed/);
@@ -237,7 +237,7 @@ test('unconfirmed prompts never replay on their own and only untouched queued wo
   a.copyToDraft(failedId);
   assert.equal(a.snapshot().draft, 'unknown');
   assert.equal(calls.length, 1);
-  a.resume();
+  await a.resume();
   assert.equal(calls[1].body.prompt, 'later\nturn');
   calls[1].finish({ ok: true, reply: 'done' });
   await flush();
@@ -278,18 +278,18 @@ for (const busyFirst of [true, false]) {
     assert.equal(a.snapshot().held, 'busy');
     assert.deepEqual(a.snapshot().queue.map(item => item.text), ['parent', 'correction', 'later']);
     assert.deepEqual(a.snapshot().notices, []);
-    a.resume();
+    await a.resume();
     calls[2].finish(busy, 409);
     await flush();
     assert.equal(calls.length, 3);
-    a.resume();
+    await a.resume();
     calls[3].finish({ ok: true, reply: 'parent' });
     await flush();
     calls[4].finish(busy, 409);
     await flush();
     assert.equal(calls.length, 5);
     assert.equal(a.snapshot().held, 'busy');
-    a.resume();
+    await a.resume();
     calls[5].finish({ ok: true, reply: 'correction' });
     await flush();
     assert.deepEqual(calls.slice(2).map(call => call.path), Array(5).fill(prompt));
@@ -330,7 +330,7 @@ test('a late mismatch after an unusable parent response waits for manual continu
   assert.equal(calls.length, 2);
   assert.equal(a.snapshot().held, 'unconfirmed');
   assert.deepEqual(a.snapshot().failed.map(item => item.text), ['parent']);
-  a.resume();
+  await a.resume();
   assert.equal(calls[2].body.prompt, 'correction');
   calls[2].finish({ ok: true, reply: 'done' });
   await flush();
@@ -347,8 +347,8 @@ test('busy first submission and idle steer stay in order when both were refused'
   await flush();
   assert.deepEqual(a.snapshot().queue.map(entry => entry.text), ['first', 'second']);
   assert.equal(calls.length, 2);
-  a.resume();
-  a.resume();
+  await a.resume();
+  await a.resume();
   assert.equal(calls.length, 3);
   assert.equal(calls[2].body.prompt_id, calls[0].body.prompt_id);
   calls[2].finish({ ok: true, reply: 'one' });
@@ -374,7 +374,7 @@ test('an ambiguous steer pauses untouched work without blocking another thread',
   assert.equal(calls.length, 3);
   assert.equal(a.snapshot().held, 'unconfirmed');
   assert.equal(b.snapshot().notices.length, 0);
-  a.resume();
+  await a.resume();
   assert.equal(calls[3].body.thread_id, 'thread:a');
   assert.equal(calls[3].body.prompt, 'still queued');
   calls[3].finish({ ok: true, reply: 'done' });
@@ -398,7 +398,7 @@ test('a message is saved before it is sent and leaves the device only after the 
   await submit(a, 'offline', ['att-one.png']);
   assert.equal(calls.length, 0);
   const [id] = rows.keys();
-  assert.deepEqual(rows.get(id), { threadId: 'thread:a', prompt: 'offline', uploadIds: ['att-one.png'] });
+  assert.deepEqual(rows.get(id), { deliveryMode: 'prompt', expectedRequestId: undefined, threadId: 'thread:a', prompt: 'offline', uploadIds: ['att-one.png'] });
   a.setOnline(true);
   assert.equal(calls[0].body.client_request_id, id);
   assert.equal(rows.size, 1);
@@ -460,4 +460,46 @@ test('manual retry reuses the ID, except after a conflict, and cancel deletes th
   assert.equal(rows.size, 0);
   assert.deepEqual(a.snapshot().failed, []);
   assert.equal(calls.length, 3);
+});
+
+test('a retried steer keeps the original parent and reports acknowledgement', async () => {
+  const { a, calls, receipt } = harness();
+  await submit(a, 'first');
+  await submit(a, 'follow up');
+  calls[1].fail();
+  calls[0].finish({ ok: true, reply: 'done' });
+  await flush();
+  await a.retry(calls[1].body.requestId);
+  assert.equal(calls[2].path, steer);
+  assert.deepEqual(calls[2].body, calls[1].body);
+  calls[2].finish({ ...receipt(2), delivered_mode: 'steered' });
+  await flush();
+  assert.equal(a.snapshot().notices[0].deliveredMode, 'steered');
+  let updates = 0;
+  a.subscribe(() => updates++);
+  a.dispose();
+  a.edit('retired');
+  assert.equal(updates, 0);
+});
+
+test('provisional submission waits for acceptance and retains its request ID and FIFO position', async () => {
+  const { a, calls, rows, clock } = harness();
+  await submit(a, 'first');
+  await submit(a, 'second\nturn');
+  const prompt_id = calls[0].body.prompt_id;
+  calls[0].finish({ replayed: true, phase: 'submitted', accepted: false, prompt_id }, 202);
+  await flush();
+  assert.equal(rows.size, 2);
+  assert.equal(a.snapshot().failed.length, 0);
+  assert.equal(calls.length, 1);
+  clock.now = AUTO_RETRY_MS;
+  a.nudge();
+  assert.deepEqual(calls[1].body, calls[0].body);
+  calls[1].finish({ replayed: true, phase: 'submitted', accepted: true, prompt_id, delivered_mode: 'started' }, 202);
+  await flush();
+  assert.equal(a.snapshot().sent[0].deliveredMode, 'started');
+  assert.equal(calls[2].body.prompt, 'second\nturn');
+  calls[2].finish({ ok: true, reply: 'done' });
+  await flush();
+  assert.equal(rows.size, 0);
 });

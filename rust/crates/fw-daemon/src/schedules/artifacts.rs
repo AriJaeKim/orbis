@@ -27,6 +27,7 @@ fn ceil_boundary(s: &str, index: usize) -> usize {
 
 #[derive(Clone, Debug)]
 pub(in crate::schedules) struct Output {
+    pub(super) fence_epoch: u64,
     original_bytes: usize,
     inline: String,
     artifact: Option<String>,
@@ -48,6 +49,7 @@ impl Output {
             (clean.len() > LIMIT).then_some(clean)
         };
         Self {
+            fence_epoch: 0,
             original_bytes: raw.len(),
             inline,
             artifact,

@@ -22,6 +22,7 @@ pub(super) const NAMES: &[&str] = &[
 
 const MAX_BATCH: usize = 20;
 const DEFAULT_PAGE_BYTES: u64 = 12 * 1024;
+const TOOL_BYTES: usize = crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES;
 const MAX_PAGE_BYTES: u64 = 768 * 1024;
 // The summary cursor is a nonzero offset followed by a snapshot digest, both hex.
 const SUMMARY_OFFSET_LEN: usize = 16;
@@ -37,7 +38,7 @@ pub(super) fn tool(name: &str) -> Value {
                 "view":{"type":"string","enum":["full","summary"]},"include_children":boolean(),
                 "cursor":{"type":"string","minLength":SUMMARY_CURSOR_LEN,"maxLength":SUMMARY_CURSOR_LEN}}), &[], true, false),
         "thread_read" => descriptor(name, concat!(
-            "Read the newest page of a thread (default 12 KiB, oversized messages previewed). ",
+            "Read the newest page (default 12 KiB, capped at 256 KiB, oversized messages previewed). ",
             "Pass older_cursor as cursor for earlier messages. Only those pages allow ",
             "include_delegates=false to skip delegate details."
         ),
@@ -103,7 +104,7 @@ fn handle_call_with_permission(
         let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
         let route = format!("/v1/threads/{id}");
         match name {
-            "thread_list" => client.request("GET", &list_route(args), None),
+            "thread_list" => list_page(args, |path| client.request("GET", path, None)),
             "thread_read" => read_page(&route, args, |path| client.request("GET", path, None)),
             "thread_send" => run_prompt(&client, id, args),
             "thread_launch" => launch(&client, args),
@@ -149,6 +150,24 @@ fn list_route(args: &Map<String, Value>) -> String {
     route
 }
 
+// Only the daemon can issue a cursor for the last row that actually fit.
+// Leave normal requests compatible with hosts predating summary byte limits.
+fn list_page(
+    args: &Map<String, Value>,
+    mut get: impl FnMut(&str) -> Result<Value, ToolOutput>,
+) -> Result<Value, ToolOutput> {
+    let route = list_route(args);
+    let page = get(&route)?;
+    if page.to_string().len() <= TOOL_BYTES {
+        return Ok(page);
+    }
+    if args.get("view").and_then(Value::as_str) == Some("full") {
+        return Err(tool_error("thread_list_too_large_use_summary"));
+    }
+    let separator = if route.contains('?') { '&' } else { '?' };
+    get(&format!("{route}{separator}max_bytes={TOOL_BYTES}"))
+}
+
 fn read_page(
     route: &str,
     args: &Map<String, Value>,
@@ -162,18 +181,20 @@ fn read_page(
         .unwrap_or_default();
     let mut path = format!(
         "{route}?max_bytes={}{cursor}",
-        max_bytes.unwrap_or(DEFAULT_PAGE_BYTES)
+        max_bytes.unwrap_or(DEFAULT_PAGE_BYTES).min(TOOL_BYTES as u64)
     );
     if args.get("include_delegates") == Some(&Value::Bool(false)) {
         path.push_str("&include_delegates=0");
     }
     match get(&path) {
         // Preview already omits delegates and rejects the opt-out parameter.
-        Err(err) if err.payload["http_status"] == 413 && max_bytes.is_none() => {
-            get(&format!("{route}?preview=1{cursor}"))
-        }
-        result => result,
+        Err(err) if err.payload["http_status"] == 413
+            && max_bytes.is_none_or(|n| n > TOOL_BYTES as u64) => {}
+        // The daemon counts messages before adding the delegate tray.
+        Ok(page) if page.to_string().len() > TOOL_BYTES => {}
+        result => return result,
     }
+    get(&format!("{route}?preview=1{cursor}"))
 }
 
 fn run_prompt(

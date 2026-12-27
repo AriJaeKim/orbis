@@ -132,7 +132,7 @@ test('a late response after profile switch cannot dequeue another host or contin
 
 test('journal and durable turn receipts without replies settle only the matching request', async t => {
   const replies = [
-    { phase: 'submitted' }, { phase: 'confirmed' }, { phase: 'running' },
+    { phase: 'submitted', ok: true, accepted: true }, { phase: 'confirmed' }, { phase: 'running' },
     { phase: 'accepted', ok: true, accepted: true },
     { phase: 'completed', ok: true, accepted: true },
     { phase: 'failed' }, { phase: 'interrupted', ok: true, accepted: true },
@@ -277,4 +277,57 @@ test('fresh transient responses and mismatched error replays keep the original r
     assert.equal(row.clientRequestId, id);
   }
   assert.equal(replies.length, 0);
+});
+
+test('provisional receipts survive a restart and use the same identity until confirmed', async t => {
+  const requests: string[] = [];
+  const f = fixture(t, async (_, init) => {
+    const { prompt_id } = JSON.parse(init.body!);
+    requests.push(prompt_id);
+    if (requests.length === 1) return response({ replayed: true, client_request_id: prompt_id, state: 'in_flight' }, 202);
+    return response({ replayed: true, prompt_id, phase: requests.length === 2 ? 'submitted' : 'confirmed' }, 202);
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const id = await outbox.enqueue(prompt);
+  await assert.rejects(outbox.flush(), /confirmation/);
+  assert.equal((await outbox.list())[0].state, 'pending');
+  const restored = (await (await f.open()).active())!.outbox;
+  await assert.rejects(restored.flush(), /confirmation/);
+  await restored.flush();
+  assert.deepEqual(requests, [id, id, id]);
+  assert.deepEqual(await restored.list(), []);
+});
+
+test('SQLite preserves a paused thread and a steer target through failure, restart and retry', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async (url, init) => {
+    const body = JSON.parse(init.body!);
+    sent.push(body.thread_id);
+    if (body.thread_id === 'other') return response({ ok: true, reply: 'done' });
+    assert.ok(url.endsWith('/steer'));
+    assert.equal(body.expectedRequestId, 'parent');
+    assert.equal(body.requestId, id);
+    return response({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+      delivered_mode: 'steered', queued_count: 1,
+      steer: { target_id: 'shared', requestId: id, status: 'waiting', id: 'steer_abc' } });
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const id = await outbox.enqueue({ threadId: 'shared', prompt: 'follow up' });
+  await outbox.setDelivery(id, 'steer', 'parent');
+  await outbox.markFailed(id, 'unconfirmed', true);
+  await outbox.enqueue(prompt);
+  await outbox.enqueue({ ...prompt, threadId: 'other' });
+  const restored = (await (await f.open()).active())!.outbox;
+  await restored.flush();
+  assert.deepEqual(sent, ['other']);
+  const [failed, queued] = await restored.list();
+  assert.equal(failed.unconfirmed, true);
+  assert.equal(failed.expectedRequestId, 'parent');
+  await restored.discard(queued.clientRequestId);
+  await restored.requeue(id);
+  await restored.flush();
+  assert.deepEqual(sent, ['other', 'shared']);
+  assert.deepEqual(await restored.list(), []);
 });

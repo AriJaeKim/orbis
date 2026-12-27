@@ -169,7 +169,7 @@ fn exact_secret_runs_before_regex_redaction_so_tail_cannot_leak() {
     let dir = temp_spill_root("order");
     let cfg = HookSpillConfig {
         enabled: true,
-        max_chars: 64,
+        max_chars: 512,
         preview_head: 64,
         preview_tail: 64,
         directory: Some(dir.clone()),
@@ -177,7 +177,7 @@ fn exact_secret_runs_before_regex_redaction_so_tail_cannot_leak() {
     // Exact secret contains an email substring; if regex ran first it would rewrite the email
     // and break the exact match, leaking `-secret-tail-999`.
     let exact = ["alice", "@example.com-secret-tail-999"].concat();
-    let payload = format!("START {exact} {} END", "z".repeat(120));
+    let payload = format!("START {exact} {} END", "z".repeat(600));
     let preview = spill_if_oversized_with_secrets(
         &payload,
         Some("s-order"),
@@ -200,7 +200,7 @@ fn exact_secret_runs_before_regex_redaction_so_tail_cannot_leak() {
 }
 
 #[test]
-fn head_and_tail_preview_do_not_overlap_when_total_is_between_head_and_head_plus_tail() {
+fn tiny_spill_budget_does_not_emit_an_incomplete_path() {
     let dir = temp_spill_root("no-overlap");
     let cfg = HookSpillConfig {
         enabled: true,
@@ -209,16 +209,10 @@ fn head_and_tail_preview_do_not_overlap_when_total_is_between_head_and_head_plus
         preview_tail: 60,
         directory: Some(dir.clone()),
     };
-    // 90 unique chars: 60 head + 30 remaining tail (no overlap).
-    let head_part = "A".repeat(60);
-    let tail_part = "B".repeat(30);
-    let full = format!("{head_part}{tail_part}");
-    let preview = spill_if_oversized(&full, Some("s-overlap"), "hook", &cfg, None);
-    let lines: Vec<&str> = preview.lines().collect();
-    let head_idx = lines.iter().position(|&l| l == "--- head ---").unwrap();
-    let tail_idx = lines.iter().position(|&l| l == "--- tail ---").unwrap();
-    assert_eq!(lines[head_idx + 1], head_part);
-    assert_eq!(lines[tail_idx + 1], tail_part);
+    let preview = spill_if_oversized(&"あ".repeat(90), Some("s-overlap"), "hook", &cfg, None);
+    assert!(preview.chars().count() <= cfg.max_chars);
+    assert!(preview.contains("truncated"));
+    assert!(!preview.contains("saved to "), "never show a partial path");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -230,7 +224,7 @@ fn spill_io_failure_still_returns_redacted_preview_without_panicking() {
 
     let cfg = HookSpillConfig {
         enabled: true,
-        max_chars: 100,
+        max_chars: 150,
         preview_head: 24,
         preview_tail: 24,
         directory: Some(blocked_base),
@@ -358,8 +352,8 @@ fn spill_hook_envelope_context_spills_oversized_and_preserves_small_or_missing()
     });
     spill_hook_envelope_context(&mut env, Some("env-sess"), "rag_inject", Some(&skill_dir));
     let ctx = env["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-    assert!(ctx.contains("[rag_inject output truncated"));
-    assert!(ctx.contains("full content saved to "));
+    assert!(ctx.contains("output truncated"));
+    assert!(ctx.chars().count() <= 80);
     assert!(!ctx.contains(&sk));
 
     // Under-cap envelope stays untouched.
@@ -415,7 +409,8 @@ fn refuses_symlink_or_junction_base_and_ancestor_directories() {
             directory: Some(bad_base),
         };
         let preview = spill_if_oversized(&"x".repeat(80), Some("sess1"), "hook", &cfg, None);
-        assert!(preview.contains("unavailable — spill write failed"));
+        assert!(preview.contains("spill write failed"));
+        assert!(preview.chars().count() <= cfg.max_chars);
     }
     assert!(
         fs::read_dir(&target).unwrap().next().is_none(),
@@ -426,4 +421,18 @@ fn refuses_symlink_or_junction_base_and_ancestor_directories() {
     let _ = fs::remove_dir(&link);
     let _ = fs::remove_file(&link);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn final_envelope_counts_escaped_bytes_and_newline() {
+    use crate::core_compat::json::to_python_json_compact;
+    let mut envelope = serde_json::json!({"hookSpecificOutput": {
+        "hookEventName":"UserPromptSubmit", "additionalContext":""
+    }});
+    let overhead = to_python_json_compact(&envelope).len() + 1 - 2;
+    envelope["hookSpecificOutput"]["additionalContext"] = Value::String("日\n\"\\\t".repeat(500));
+    fit_context(&mut envelope, 160 - overhead).unwrap();
+    assert!(to_python_json_compact(&envelope).len() < 160);
+    assert!(envelope["hookSpecificOutput"]["additionalContext"].as_str().unwrap().starts_with('日'));
+    assert!(fit_context(&mut envelope, 2).is_none());
 }

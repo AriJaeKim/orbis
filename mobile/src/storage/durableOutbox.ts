@@ -27,19 +27,32 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
     await db.runAsync('DELETE FROM durable_outbox WHERE client_request_id=?', id);
   });
   // A held row belongs to another address. Only confirmHeld or discard may move it.
-  const markFailed = (id: string, error: string) => settle(async db => {
+  const markFailed = (id: string, error: string, pause = false) => settle(async db => {
     await db.runAsync(
-      "UPDATE durable_outbox SET state='failed',error=? WHERE client_request_id=? AND state='pending'", error, id);
+      `UPDATE durable_outbox SET state='failed',error=?,payload=json_set(payload,'$.unconfirmed',json(?))
+       WHERE client_request_id=? AND state='pending'`, error, JSON.stringify(pause), id);
   });
   const requeue = (id: string) => access(async db => {
     await db.runAsync(
-      "UPDATE durable_outbox SET state='pending',error=NULL WHERE client_request_id=? AND state='failed'", id);
+      "UPDATE durable_outbox SET state='pending',error=NULL,payload=json_remove(payload,'$.unconfirmed') WHERE client_request_id=? AND state='failed'", id);
+  });
+
+  const setDelivery = (id: string, mode: 'prompt' | 'steer', expected?: string) => access(async db => {
+    const rows = await db.getAllAsync(
+      `UPDATE durable_outbox SET payload=json_set(payload,'$.deliveryMode',?,'$.expectedRequestId',?)
+       WHERE client_request_id=? AND state='pending' RETURNING client_request_id`, mode, expected ?? null, id);
+    if (!rows.length) throw new Error('Message is no longer pending.');
+  });
+  const resumeThread = (thread: string) => access(async db => {
+    await db.runAsync(`UPDATE durable_outbox SET payload=json_remove(payload,'$.unconfirmed')
+      WHERE state='failed' AND json_extract(payload,'$.threadId')=?`, thread);
   });
 
   async function flush() {
-    const blocked = new Set<string>();
+    const rows = await list();
+    const blocked = new Set(rows.filter(r => r.state === 'failed' && r.unconfirmed).map(r => r.threadId));
     let transient: Error | undefined;
-    for (const item of await list()) {
+    for (const item of rows) {
       if (item.state !== 'pending' || blocked.has(item.threadId)) continue;
       const { clientRequestId: requestId, threadId, prompt, uploadIds } = item;
       // A queued discard can happen while an earlier prompt is in flight.
@@ -47,9 +60,20 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
         "SELECT 1 FROM durable_outbox WHERE client_request_id=? AND state='pending'", requestId));
       if (!pending.length) continue;
       try {
-        await client.sendPrompt(threadId, prompt, { requestId, uploadIds });
+        if (item.deliveryMode === 'steer') {
+          await client.steerThread(threadId, prompt, requestId, item.expectedRequestId ?? undefined);
+        } else {
+          await client.sendPrompt(threadId, prompt, { requestId, uploadIds });
+        }
       } catch (error) {
         if (!(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
+        if (item.deliveryMode === 'steer' && error instanceof DaemonError && error.status === 409
+            && (error.code === 'steer_turn_mismatch' || error.code === 'thread_idle')) {
+          await setDelivery(requestId, 'prompt');
+          blocked.add(threadId);
+          transient ??= error;
+          continue;
+        }
         if (error instanceof DaemonError && permanentRejection(error)) {
           const code = error.code ?? (error.status ? 'http_' + error.status : 'prompt_failed');
           await markFailed(requestId, code);
@@ -70,16 +94,16 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
   }
 
   return {
-    enqueue({ threadId, prompt, uploadIds }) {
+    enqueue({ threadId, prompt, uploadIds, deliveryMode = 'prompt', expectedRequestId }) {
       if (!threadId.trim() || !prompt.trim()) return Promise.reject(new Error('Empty thread or prompt.'));
       const id = uuid();
-      const payload = JSON.stringify({ threadId, prompt, uploadIds });
+      const payload = JSON.stringify({ threadId, prompt, uploadIds, deliveryMode, expectedRequestId });
       return access(async db => {
         await db.runAsync("INSERT INTO durable_outbox VALUES (?,?,?,'pending',NULL)", id, payload, Date.now());
         return id;
       });
     },
-    list, discard, markFailed, requeue,
+    list, discard, markFailed, requeue, setDelivery, resumeThread,
     flush: () => drain(flush),
     confirmHeld(destination) {
       return access(async db => {

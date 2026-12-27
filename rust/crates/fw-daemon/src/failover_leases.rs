@@ -163,6 +163,9 @@ struct State {
     // evidence that the other member yielded. Clear on rejoin or drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff_epoch: Option<u64>,
+    // Local term start. Lease revisions also advance on every renewal and reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_epoch: Option<u64>,
 }
 
 impl State {
@@ -209,6 +212,13 @@ impl State {
         {
             return None;
         }
+        self.owner_epoch = if next.draining || next.owner_node != self.local.node_id {
+            None
+        } else {
+            Some(self.local.lease.as_ref()
+                .filter(|old| !old.draining && old.owner_node == next.owner_node)
+                .map_or(next.epoch, |old| self.owner_epoch.unwrap_or(old.epoch)))
+        };
         self.handoff_epoch = (next.owner_node == self.local.node_id
             && !next.draining && next.witness.is_none() && self.has_handoff(next.excluded.as_deref()))
             .then_some(next.epoch);
@@ -391,6 +401,7 @@ impl Fence {
                 },
                 peers: Members::new(),
                 handoff_epoch: None,
+                owner_epoch: None,
             }
         };
         apply(&mut state)?;
@@ -434,17 +445,47 @@ impl Fence {
 }
 
 impl WorkloadBalancer {
+    pub(crate) fn schedule_epoch(&self) -> Result<Option<u64>, &'static str> {
+        let state = self.lease_links().and_then(|g| self.admission(&g)).ok_or("lease_fenced")?;
+        let Some(state) = state else { return Ok(None) };
+        let lease = state.local.lease.ok_or("lease_fenced")?;
+        let term = state.owner_epoch.unwrap_or(lease.epoch);
+        (term > 0 && term <= lease.epoch).then_some(Some(term)).ok_or("lease_fenced")
+    }
+
+    // Serialize a local sink commit with durable ownership changes. Never hold
+    // this lock during lease replication or while waiting for a provider.
+    pub(crate) fn schedule_writer(&self, epoch: u64) -> Result<fw_core::storage::SidecarLock, &'static str> {
+        let lock = storage::store_lock(&self.fence.root.join(FILE).with_extension("json.lock"))
+            .map_err(|_| "lease_fenced")?;
+        if self.schedule_epoch()?.unwrap_or_default() != epoch {
+            return Err("lease_fenced");
+        }
+        Ok(lock)
+    }
+
     pub(crate) fn reserve_launch(
         &self, scope: &str, id: &str, stamp: i64,
+    ) -> Result<Reservation, ReservationError> {
+        self.reserve_for_epoch(scope, id, stamp, None)
+    }
+
+    pub(crate) fn reserve_for_epoch(
+        &self, scope: &str, id: &str, stamp: i64, epoch: Option<u64>,
     ) -> Result<Reservation, ReservationError> {
         use ReservationError::{Refused, Unknown};
         let f = &self.fence;
         let _serial = f.outgoing.lock().map_err(|_| Refused)?;
         let group = self.lease_links().ok_or(Refused)?;
         let Some(state) = self.admission(&group).ok_or(Refused)? else {
-            return Ok(Reservation::Standalone);
+            return if epoch.unwrap_or_default() == 0 { Ok(Reservation::Standalone) } else { Err(Refused) };
         };
         let old = state.local.lease.as_ref().ok_or(Refused)?;
+        // Check the same snapshot used for replication, after waiting for
+        // any prior outgoing vote. A stale run cannot spend a new owner's slot.
+        if epoch.is_some_and(|term| term != state.owner_epoch.unwrap_or(old.epoch)) {
+            return Err(Refused);
+        }
         let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Refused)?;
         next.reserve(scope, id, stamp).ok_or(Refused)?;
         // Replication can write locally, to the witness or to a peer before failing.
