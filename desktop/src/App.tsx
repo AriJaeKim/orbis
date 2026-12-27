@@ -1331,7 +1331,14 @@ export function App(
           )}
           <KeepAlive active={view === "providers" && !prompter.open}>
             <PanelErrorBoundary name="Usage"><div className="stack">
-              <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} maximizeUsage={{ connected: connStatus?.live === true }} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
+              <Suspense fallback={null}>
+                <TimelinePanel
+                  snapshot={snap?.data}
+                  maximizeUsage={{ connected: connStatus?.live === true }}
+                  nowMs={now}
+                  swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }}
+                />
+              </Suspense>
               <ProvidersSettingsSection
                 pacingCard={
                   <Suspense fallback={null}>
