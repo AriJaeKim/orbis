@@ -79,18 +79,13 @@ describe("MaximizeUsageControl projection & persistence", () => {
     const onState = createDefaultMaximizeUsageState();
     const onProj = computeMaximizeUsageProjection(onState, false);
     expect(onProj.mode).toBe("ON");
-    expect(onProj.projected).toBe(96);
-    expect(onProj.gain).toBe(56);
 
     const offProj = computeMaximizeUsageProjection({ ...onState, enabled: false }, false);
     expect(offProj.mode).toBe("OFF");
-    expect(offProj.projected).toBe(40);
-    expect(offProj.gain).toBe(0);
 
     const holdProj = computeMaximizeUsageProjection(onState, true);
     expect(holdProj.mode).toBe("HOLD");
     expect(holdProj.telemetryUnknown).toBe(true);
-    expect(holdProj.projected).toBeNull();
     expect(holdProj.holdReason).toBe("telemetry_unknown");
     expect(onProj.holdReason).toBeNull();
   });
@@ -100,7 +95,7 @@ describe("MaximizeUsageControl projection & persistence", () => {
     for (const enabled of [true, false]) {
       const proj = computeMaximizeUsageProjection({ ...state, enabled }, false, true);
       expect(proj).toMatchObject({
-        mode: "HOLD", holdReason: "unmetered_only", telemetryUnknown: false, gain: 0, projected: null,
+        mode: "HOLD", holdReason: "unmetered_only", telemetryUnknown: false,
       });
     }
     // An unknown reading is the more urgent reason.
@@ -116,9 +111,9 @@ describe("MaximizeUsageControl projection & persistence", () => {
 });
 
 describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () => {
-  it("labels the utilization projection as illustrative alongside live provider quotas", () => {
+  it("shows measured provider quotas without invented gains", () => {
     const html = renderToStaticMarkup(
-      <MaximizeUsageControl
+      <MaximizeUsageControl demo
         providers={LIVE_PROVIDERS}
         storage={createMemoryStorage()}
         spilloverRouteLabel="Claude → Codex / Local"
@@ -129,9 +124,9 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
     expect(html).toContain("<summary");
     expect(html).toContain("Quota &amp; Maximize Usage Details");
     expect(html).toContain("Maximize Usage: ON");
-    expect(html).toContain("Illustrative preview: Warm-cache batching + spillover (Claude → Codex / Local)");
-    expect(html).toContain("Claude 5h 62% · Codex 7d 34% · Preview ~96%");
-    expect(html).toContain("Preview ~40% → ~96%");
+    expect(html).toContain("Warm-cache batching + spillover (Claude → Codex / Local)");
+    expect(html).toContain("Claude 5h 62% · Codex 7d 34%");
+    expect(html).not.toMatch(/~\d+%|\+\d+%|Simulate/);
   });
 
   it("renders Maximize Usage: OFF when disabled", () => {
@@ -139,11 +134,11 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
       [MAX_USAGE_STORAGE_KEY]: JSON.stringify({ enabled: false, telemetryUnknown: false }),
     });
     const html = renderToStaticMarkup(
-      <MaximizeUsageControl providers={LIVE_PROVIDERS} storage={store} />,
+      <MaximizeUsageControl demo providers={LIVE_PROVIDERS} storage={store} />,
     );
     expect(html).toContain("Maximize Usage: OFF");
-    expect(html).toContain("Illustrative baseline (~40%)");
-    expect(html).toContain("Baseline · Unoptimized");
+    expect(html).toContain("Standard pacing");
+    expect(html).not.toContain("~40%");
   });
 
   it.each([null, 62])("shows HOLD for non-live provider quota with reading %s", (usedPct) => {
@@ -152,7 +147,7 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
       { id: "codex", name: "Codex", windowLabel: "7d", usedPct: 34, metered: true, live: true },
     ];
     const html = renderToStaticMarkup(
-      <MaximizeUsageControl providers={unknownProviders} storage={createMemoryStorage()} />,
+      <MaximizeUsageControl demo providers={unknownProviders} storage={createMemoryStorage()} />,
     );
 
     expect(html).toContain("Maximize Usage: HOLD");
@@ -165,7 +160,7 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
 
   it("shows HOLD with an unmetered reason when only local providers are present", () => {
     const html = renderToStaticMarkup(
-      <MaximizeUsageControl providers={UNMETERED_PROVIDERS} storage={createMemoryStorage()} />,
+      <MaximizeUsageControl demo providers={UNMETERED_PROVIDERS} storage={createMemoryStorage()} />,
     );
     expect(html).toContain("Maximize Usage: HOLD · Only unmetered providers, no pacing window to fill");
     expect(html).toContain("HOLD · No Metered Provider");
@@ -177,21 +172,20 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
 
   it("stays ON when a metered provider has a window alongside unmetered ones", () => {
     const html = renderToStaticMarkup(
-      <MaximizeUsageControl
+      <MaximizeUsageControl demo
         providers={[LIVE_PROVIDERS[0], ...UNMETERED_PROVIDERS]}
         storage={createMemoryStorage()}
       />,
     );
     expect(html).toContain("Maximize Usage: ON");
-    expect(html).toContain("Claude 5h 62% · Qwen Unmetered · Preview ~96%");
+    expect(html).toContain("Claude 5h 62% · Qwen Unmetered");
   });
 
-  it("wires master toggle, lever toggles, and telemetry-unknown toggle handlers cleanly", () => {
+  it("wires master and lever toggles without a telemetry simulator", () => {
     const state = createDefaultMaximizeUsageState();
     const projection = computeMaximizeUsageProjection(state, false);
     const onToggleEnabled = vi.fn();
     const onToggleLever = vi.fn();
-    const onToggleTelemetryUnknown = vi.fn();
 
     const tree = expand(
       <MaximizeUsageControlView
@@ -200,7 +194,6 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
         providers={LIVE_PROVIDERS}
         onToggleEnabled={onToggleEnabled}
         onToggleLever={onToggleLever}
-        onToggleTelemetryUnknown={onToggleTelemetryUnknown}
       />,
     );
 
@@ -216,10 +209,9 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
 
     (masterSwitch!.props.onClick as () => void)();
     (cacheSwitch!.props.onClick as () => void)();
-    (telBtn!.props.onClick as () => void)();
+    expect(telBtn).toBeUndefined();
 
     expect(onToggleEnabled).toHaveBeenCalledTimes(1);
     expect(onToggleLever).toHaveBeenCalledWith("cacheBatch");
-    expect(onToggleTelemetryUnknown).toHaveBeenCalledTimes(1);
   });
 });

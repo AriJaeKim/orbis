@@ -295,7 +295,7 @@
     const doc = cfg.document || (typeof document !== "undefined" ? document : null);
     if (!doc) return null;
     const el = makeEl(doc);
-    const confirmFn = cfg.confirm || (msg => (typeof root.confirm === "function" ? root.confirm(msg) : true));
+    const confirmFn = cfg.confirm || (msg => (typeof root.confirm === "function" ? root.confirm(msg) : false));
     const ctrl = cfg.controller || createController(cfg);
 
     const oldBanner = doc.getElementById ? doc.getElementById(BANNER_ID) : null;
@@ -323,7 +323,7 @@
     banner.setAttribute("aria-live", "assertive");
 
     const statusTag = el("span", { id: "fwEstopStatusTag", className: "tag mono", textContent: "Checking…" });
-    const detailEl = el("div", { id: "fwEstopDetail", className: "setting-desc", textContent: "Loading Global ESTOP status…" });
+    const detailEl = el("div", { id: "fwEstopDetail", className: "setting-desc", textContent: "Loading daemon ESTOP status…" });
     detailEl.setAttribute("role", "status");
     const reasonInput = el("input", {
       type: "text",
@@ -361,7 +361,7 @@
       style: "margin-bottom:12px;padding:12px;",
     }, [
       el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;" }, [
-        el("strong", { textContent: "Global Emergency Stop (ESTOP)" }),
+        el("strong", { textContent: "Emergency stop (this daemon)" }),
         statusTag,
       ]),
       detailEl,
@@ -427,11 +427,11 @@
     }
 
     const doEngage = async () => {
-      if (!(await confirmFn("Engage Global ESTOP? New daemon work will pause until resumed."))) return;
+      if (!(await confirmFn("Stop new work on the connected computer? Other computers are unaffected."))) return;
       await ctrl.engage(reasonInput.value);
     };
     const doClear = async () => {
-      if (!(await confirmFn("Resume daemon work and clear Global ESTOP?"))) return;
+      if (!(await confirmFn("Resume new work on the connected computer?"))) return;
       await ctrl.clear();
     };
     engageBtn.addEventListener("click", () => { void doEngage(); });

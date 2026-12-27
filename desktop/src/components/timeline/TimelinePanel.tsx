@@ -197,7 +197,7 @@ export function buildQuotaPillsFromSnapshot(
   }
 
   const providers: ProviderQuotaPill[] = snapshot.meters.map((m) => {
-    const live = !snapshot.demo && m.live;
+    const live = !isSnapshotUnhealthy(snapshot) && m.live;
     const usedPct = live ? (m.five_hour ?? m.week ?? null) : null;
     const windowLabel = m.five_hour !== null ? "5h" : m.week !== null ? "7d" : undefined;
     return {
@@ -260,7 +260,9 @@ export function TimelinePanel({
         {...swimlaneRest}
       />
       <MaximizeUsageControl
+        key={snapshot?.demo || maximizeUsage?.demo ? "demo" : "daemon"}
         {...maximizeUsage}
+        demo={snapshot?.demo === true || maximizeUsage?.demo}
         providers={resolvedProviders}
         telemetryUnknown={resolvedUnknown}
       />

@@ -20,6 +20,189 @@
 })(typeof window !== "undefined" ? window : globalThis, function () {
   "use strict";
 
+  // One directory over the existing editors. Resolve on selection because
+  // providers, pairing and other groups mount asynchronously.
+  const CATEGORIES = Object.freeze({
+    "General": [
+      "App & Connection",
+      "Customizability Prompt",
+      "Experience Presets",
+      "Guide & Help",
+      "Main Console",
+      "OSS reuse",
+      "Pick a project folder & start",
+      "Quick Jump & Live Commands",
+      "Reply defaults",
+    ],
+    "Appearance": [
+      "Backgrounds & Local Wallpaper",
+      "Built-in SVG Avatars (Zero External URLs)",
+      "Custom Color Pickers",
+      "Drawer Swipes",
+      "Font Size",
+      "Interface Style",
+      "Live Background & Wallpaper",
+      "Menu Size",
+      "Opt-In Companion Widget",
+      "Orbis Display & Nodes",
+      "Orbis Ring Order",
+      "Overview Blocks",
+      "Overview Compute & Provider Cards",
+      "Reset Layout (Per Page)",
+      "Saved Themes",
+      "Theme Presets",
+      "Theme Studio",
+      "Vibe a Theme",
+    ],
+    "Providers": [
+      "Custom Harnesses",
+      "Model Drift",
+      "Model catalog & runtime checks",
+      "Per-Provider Granularity",
+      "Provider & Compute Blocks",
+      "Providers & Models",
+      "Saved Model Preference",
+      "Subscription Optimization",
+      "Universal Providers (+ Add Any Provider)",
+      "Quick Connect",
+    ],
+    "Routing": [
+      "Auto Mode Policy & Routing Matrix",
+      "Auto Task Delegation",
+      "Engine Limits & Refill",
+      "Model + Effort Routing",
+      "Multi-Project Elastic Pools",
+      "Pro Operator Envelope",
+      "Pro Routing Rules",
+    ],
+    "Agents": [
+      "Automation Blueprints",
+      "Context Lifecycle & Clear/Restore",
+      "Improvement & 24/7 Autopilot Loops",
+      "Polymath Packs",
+      "Prompt Budget",
+      "Schedule Incidents",
+      "Thread Mailbox",
+      "Turn Events",
+    ],
+    "Safety & Hooks": [
+      "FW Review Process",
+      "File Visibility & Access",
+      "Hook Timers & Custom Scripts",
+      "Login & Remote Access",
+      "Safety & Hooks",
+      "Write Scan Waivers",
+    ],
+    "Integrations": [
+      "Account Watch",
+      "Connect a page to Orbis",
+      "Connected browsers",
+      "Import & Export",
+      "MCP Servers",
+      "PR Watch & CI Logs",
+      "T3 Code",
+    ],
+    "Devices": [
+      "Check this computer",
+      "Peer Nodes",
+      "Phone Settings",
+    ],
+    "System": [
+      "Diagnostics & Reset",
+      "Install / Connect Your Own Core",
+      "License & Build",
+      "Live Subsystem JSON Inspector",
+      "Local Engine Core (Bundled or Custom Daemon)",
+      "RAG Engine Type",
+      "Restart Daemon",
+      "User Cores",
+    ],
+  });
+
+  const ALIASES = {
+    "Opt-In Companion Widget": "settingsCompanionGroup",
+    "Install / Connect Your Own Core": "settingsCoreGroup",
+    "Provider & Compute Blocks": "settingsOverviewProvidersGroup",
+    "Model catalog & runtime checks": "modelCatalogPanel",
+    "Connect a page to Orbis": "fwPairingPrompt",
+  };
+
+  function findEditor(doc, title) {
+    if (Object.hasOwn(ALIASES, title)) return doc.getElementById(ALIASES[title]);
+    const labels = doc.querySelectorAll("#settingsSheetBody .setting-group-label, #settingsSheetBody summary, .onboarding-body .setting-group-label");
+    const normalize = text => text.trim().replace(/\s+/g, " ").toLowerCase();
+    return Array.from(labels).find(el => normalize(el.textContent).startsWith(normalize(title)));
+  }
+
+  function mountDirectory(doc, reveal) {
+    const search = doc.getElementById("settingsSearchInput");
+    const bar = doc.getElementById("settingsSearchBar");
+    if (!bar || !search || doc.getElementById("settingsDirectory")) return;
+    const nav = doc.createElement("nav");
+    nav.id = "settingsDirectory";
+    nav.className = "settings-search-bar";
+    nav.setAttribute("aria-label", "Settings directory");
+    const field = (label) => {
+      const select = doc.createElement("select");
+      select.className = "settings-search-input";
+      select.setAttribute("aria-label", label);
+      nav.append(select);
+      return select;
+    };
+    const category = field("Settings category");
+    const editor = field("Open setting");
+    const note = doc.createElement("div");
+    note.className = "setting-desc";
+    note.setAttribute("role", "status");
+    bar.after(nav, note);
+    const option = (text, value = text) => new doc.defaultView.Option(text, value);
+    category.append(option("All categories", ""), ...Object.keys(CATEGORIES).map(key => option(key)));
+
+    function filter() {
+      const query = search.value.trim().toLowerCase();
+      const matches = Object.entries(CATEGORIES).flatMap(([key, titles]) =>
+        category.value && category.value !== key ? [] :
+          titles.filter(title => (key + " " + title).toLowerCase().includes(query)));
+      editor.replaceChildren(option(matches.length ? "Open setting (" + matches.length + ")" : "No matching titles", ""),
+        ...matches.map(title => option(title)));
+      editor.disabled = !matches.length;
+      note.textContent = "";
+    }
+    category.addEventListener("change", filter);
+    search.addEventListener("input", filter);
+    filter();
+
+    editor.addEventListener("change", () => {
+      const title = editor.value;
+      if (!title) return;
+      const target = findEditor(doc, title);
+      editor.value = "";
+      if (!target) {
+        note.textContent = title === "Connect a page to Orbis"
+          ? "Choose Connect on the requesting page to open its approval prompt."
+          : title + " is unavailable in this session.";
+        return;
+      }
+      search.value = "";
+      search.dispatchEvent(new doc.defaultView.Event("input", { bubbles: true }));
+      if (target.closest(".onboarding-body")) doc.getElementById("settingsOpenOnboardingBtn")?.click();
+      for (const panel of [target.closest(".settings-page"), target.closest(".fwx-pane")]) {
+        if (panel) doc.getElementById(panel.getAttribute("aria-labelledby"))?.click();
+      }
+      for (let el = target; el; el = el.parentElement) {
+        if (el.tagName === "DETAILS") el.open = true;
+        if (el.classList.contains("setting-group")) reveal(el);
+      }
+      const focus = () => {
+        if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ block: "center" });
+      };
+      if (doc.defaultView.requestAnimationFrame) doc.defaultView.requestAnimationFrame(focus);
+      else focus();
+    });
+  }
+
   const STATE_KEY = "fw.settingsSections.v2";
   const LEGACY_COLLAPSED_KEY = "fw.settingsCollapsed.v1";
   const OPEN = "open";
@@ -273,9 +456,11 @@
     }
 
     enhanceAll();
+    mountDirectory(doc, reveal);
     if (typeof win.MutationObserver === "function") {
       let raf = 0;
       new win.MutationObserver(() => {
+        if (!win.requestAnimationFrame) { enhanceAll(); return; }
         if (raf) return;
         raf = win.requestAnimationFrame(() => { raf = 0; enhanceAll(); });
       }).observe(settingsBody, { childList: true, subtree: true });
@@ -290,6 +475,8 @@
 
   let mounted = null;
   return {
+    CATEGORIES,
+    findEditor,
     STATE_KEY,
     LEGACY_COLLAPSED_KEY,
     slugifyTitle,

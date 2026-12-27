@@ -20,3 +20,18 @@
 .monitor-panel input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; }
 .monitor-panel button { justify-self: start; margin-right: 8px; }
 .monitor-panel form :is(h3, p) { margin: 0; }
+.workbench-nav :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--panel-2);
+  color: var(--text);
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.workbench-estop { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.workbench-estop [role="alert"] { color: var(--danger); }
+@media (max-width: 760px) {
+  .workbench-nav { max-height: 40vh; overflow: auto; }
+}
