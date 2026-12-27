@@ -501,6 +501,9 @@ impl FleetPeersBackend for TailscalePeersBackend {
             self.spawn_refresh();
         }
         for node in &mut cached {
+            if node.online && !node.is_self && node.rtt_ms.is_none() {
+                node.rtt_ms = crate::tailnet_dispatch::telemetry::rtt_ms(&peer_cache_key(node));
+            }
             if !effective_peer_local_llms(&sharing, node) {
                 node.local_llms.clear();
             }
