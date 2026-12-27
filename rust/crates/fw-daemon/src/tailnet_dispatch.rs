@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod keepalive;
+pub(crate) mod telemetry;
+mod transport;
 
 use crate::{
     http::{BearerToken, Response, SCHEMA_VERSION, json_response},
@@ -11,9 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Write,
     net::SocketAddr,
-    time::Instant,
 };
 
 const HTTPS_OK: u16 = 200;
@@ -446,34 +446,8 @@ fn exchange<T: serde::Serialize>(
     request.push_str("\r\n");
 
     let key = keepalive::PoolKey { host: endpoint.name.clone(), ip: endpoint.ip.clone(), port, mode };
-    let can_pool_reuse = keep_alive && payload.is_none() && path != crate::live_routes::fleet_threads::LOCAL_PATH;
-    if can_pool_reuse
-        && let Some(mut pooled) = keepalive::global_pool().take(&key, Instant::now() + timeout)
-        && pooled.write_all(request.as_bytes()).is_ok()
-        && pooled.flush().is_ok()
-        && let Ok(reply) = keepalive::read_http_response(&mut pooled, true)
-    {
-        if reply.reusable {
-            keepalive::global_pool().put(key, pooled);
-        }
-        if path == crate::peer_identity::config::TARGET {
-            if reply.status == HTTPS_OK {
-                check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
-            } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {
-                return Err(Failure::Refused);
-            }
-        }
-        return Ok(reply);
-    }
-
-    let mut stream = keepalive::dial_tls(config, &endpoint.name, addr, timeout, before_send)?;
-    stream.write_all(request.as_bytes())?;
-    stream.write_all(&body)?;
-    stream.flush()?;
-    let reply = keepalive::read_http_response(&mut stream, keep_alive)?;
-    if reply.reusable {
-        keepalive::global_pool().put(key, stream);
-    }
+    let rpc = transport::Rpc { key, config, addr, timeout, keep_alive };
+    let reply = rpc.send(request.as_bytes(), &body, payload.is_none(), before_send)?;
     if path == crate::peer_identity::config::TARGET {
         if reply.status == HTTPS_OK {
             check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;

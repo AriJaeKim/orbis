@@ -22,6 +22,7 @@ pub(super) struct PromptTurn<'a> {
     pub(super) active: Option<ActiveThreadPrompt<'a>>,
     pub(super) log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     pub(super) receipt: Option<crate::execution_journal::Ticket>,
+    pub(super) replay_claim: Option<crate::idempotency_receipts::Claim>,
     pub(super) delegate_id: Option<String>,
     /// Thread this request creates, when it carries `create_thread`.
     pub(super) new_thread: Option<String>,

@@ -80,6 +80,16 @@ impl PromptTurn<'_> {
         {
             created.discard();
         }
+        if let Some(claim) = self.replay_claim {
+            let saved = if receipt.is_none() || (response.status >= 400 && !dispatched && !mutated) {
+                claim.release()
+            } else {
+                claim.finish_prompt(response, self.delegate_id.as_deref())
+            };
+            if saved.is_err() {
+                eprintln!("prompt replay receipt persistence failed");
+            }
+        }
         if let Some(ticket) = receipt {
             let saved = match response.status {
                 400..=599 if !dispatched && !mutated => ticket.release(),

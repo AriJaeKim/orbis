@@ -98,6 +98,8 @@ pub struct FleetPeer {
     pub rx_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
 }
 
 impl FleetPeer {
@@ -220,6 +222,10 @@ fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> FleetPeer {
         active: node.get("Active").and_then(Value::as_bool),
         rx_bytes: node.get("RxBytes").and_then(Value::as_u64),
         tx_bytes: node.get("TxBytes").and_then(Value::as_u64),
+        rtt_ms: node.get("RTTMs").and_then(Value::as_f64)
+            .or_else(|| node.get("LatencySeconds")?.as_f64().map(|s| s * 1000.0))
+            .or_else(|| node.get("RTT")?.as_u64().map(|ns| ns as f64 / 1_000_000.0))
+            .filter(|ms| ms.is_finite() && *ms > 0.0).map(|ms| ms.ceil() as u64),
     }
 }
 
@@ -357,49 +363,38 @@ enum ProbeOutcome {
     Throttled,
 }
 
-struct CliFallbackLimiter {
-    last_run: Mutex<Option<Instant>>,
-    min_interval: Duration,
-}
+// Share the bounded snapshot across all backend instances. Charge failed
+// attempts too. Concurrent readers retain their own previous projection.
+#[derive(Default)]
+struct StatusCache(Mutex<Option<StatusSample>>);
+type StatusSample = (Instant, Option<Vec<u8>>);
 
-impl CliFallbackLimiter {
-    fn new(min_interval: Duration) -> Self {
-        Self { last_run: Mutex::new(None), min_interval }
-    }
-
-    fn try_acquire(&self, now: Instant) -> bool {
-        let mut guard = self.last_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_some_and(|prev| now.saturating_duration_since(prev) < self.min_interval) {
-            return false;
+impl StatusCache {
+    fn read(
+        &self,
+        now: Instant,
+        localapi: impl FnOnce() -> Option<Vec<u8>>,
+        cli: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> ProbeOutcome {
+        let Ok(mut cache) = self.0.try_lock() else {
+            return ProbeOutcome::Throttled;
+        };
+        let interval = TAILSCALE_CACHE_TTL.max(TAILSCALE_CLI_FALLBACK_INTERVAL);
+        if let Some((last, bytes)) = &*cache
+            && now.saturating_duration_since(*last) < interval
+        {
+            return bytes.clone().map_or(ProbeOutcome::Throttled, ProbeOutcome::Data);
         }
-        *guard = Some(now);
-        true
+        let bytes = localapi().or_else(cli);
+        *cache = Some((now, bytes.clone()));
+        bytes.map_or(ProbeOutcome::Unavailable, ProbeOutcome::Data)
     }
-}
-
-fn probe_localapi_with_cli_fallback(
-    localapi: &dyn Fn() -> Option<Vec<u8>>,
-    cli: &dyn Fn() -> Option<Vec<u8>>,
-    limiter: &CliFallbackLimiter,
-    now: Instant,
-) -> ProbeOutcome {
-    if let Some(bytes) = localapi() {
-        return ProbeOutcome::Data(bytes);
-    }
-    if !limiter.try_acquire(now) {
-        return ProbeOutcome::Throttled;
-    }
-    cli().map_or(ProbeOutcome::Unavailable, ProbeOutcome::Data)
 }
 
 fn read_tailscale_status_localapi_first() -> ProbeOutcome {
-    static CLI_LIMITER: OnceLock<CliFallbackLimiter> = OnceLock::new();
-    let limiter = CLI_LIMITER.get_or_init(|| CliFallbackLimiter::new(TAILSCALE_CLI_FALLBACK_INTERVAL));
-    probe_localapi_with_cli_fallback(
-        &read_tailscale_localapi_status,
-        &run_tailscale_status_command,
-        limiter,
-        Instant::now(),
+    static CACHE: OnceLock<StatusCache> = OnceLock::new();
+    CACHE.get_or_init(StatusCache::default).read(
+        Instant::now(), read_tailscale_localapi_status, run_tailscale_status_command,
     )
 }
 
@@ -701,6 +696,9 @@ impl FleetPeersBackend for TailscalePeersBackend {
             self.spawn_refresh();
         }
         for node in &mut cached {
+            if node.online && !node.is_self && node.rtt_ms.is_none() {
+                node.rtt_ms = crate::tailnet_dispatch::telemetry::rtt_ms(&peer_cache_key(node));
+            }
             if !effective_peer_local_llms(&sharing, node) {
                 node.local_llms.clear();
             }
@@ -758,16 +756,21 @@ mod localapi_tests {
     #[test]
     fn throttled_cli_fallback_preserves_cached_peers_and_rate_limits_to_60s() {
         let cli_calls = AtomicUsize::new(0);
-        let limiter = CliFallbackLimiter::new(TAILSCALE_CLI_FALLBACK_INTERVAL);
+        let cache = StatusCache::default();
         let t0 = Instant::now();
-        let cli = || { cli_calls.fetch_add(1, Ordering::Relaxed); Some(b"{}".to_vec()) };
-        assert_eq!(probe_localapi_with_cli_fallback(&|| Some(b"{}".to_vec()), &cli, &limiter, t0), ProbeOutcome::Data(b"{}".to_vec()));
+        let local_calls = AtomicUsize::new(0);
+        let cli = || { cli_calls.fetch_add(1, Ordering::Relaxed); None };
+        let read = |secs| cache.read(t0 + Duration::from_secs(secs), || {
+            (local_calls.fetch_add(1, Ordering::Relaxed) == 0).then(|| b"{}".to_vec())
+        }, cli);
+        assert_eq!(read(0), ProbeOutcome::Data(b"{}".to_vec()));
+        assert_eq!(read(59), ProbeOutcome::Data(b"{}".to_vec()));
+        assert_eq!(local_calls.load(Ordering::Relaxed), 1);
         assert_eq!(cli_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0), ProbeOutcome::Data(b"{}".to_vec()));
-        assert_eq!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0 + Duration::from_secs(59)), ProbeOutcome::Throttled);
+        assert_eq!(read(60), ProbeOutcome::Unavailable);
+        assert_eq!(read(119), ProbeOutcome::Throttled);
+        assert_eq!(local_calls.load(Ordering::Relaxed), 2);
         assert_eq!(cli_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(probe_localapi_with_cli_fallback(&|| None, &cli, &limiter, t0 + Duration::from_secs(60)), ProbeOutcome::Data(b"{}".to_vec()));
-        assert_eq!(cli_calls.load(Ordering::Relaxed), 2);
 
         let calls = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&calls);

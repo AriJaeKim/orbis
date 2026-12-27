@@ -12,6 +12,28 @@ fn replay_worker(worker: &crate::threads::DelegateRun, prompt_id: Option<String>
     }))
 }
 
+// Mobile consumes the recorded assistant message on success. Resolve it
+// from the original thread instead of copying its text into the receipt DB.
+fn recorded_replay(mut response: Response, config: Option<&WebHostConfig>, req: &PromptRequest) -> Response {
+    if response.header("X-Orbis-Idempotent-Replay").is_some()
+        && req.record_in_thread
+        && let Some(cfg) = config
+        && let Some(thread) = req.thread_id.as_deref()
+        && let Ok(mut data) = serde_json::from_slice::<Value>(&response.body)
+        && data["ok"] == true && data["thread_id"] == thread
+        && let Some(turn) = cfg.journal.as_ref().and_then(|j| j.lookup(data["prompt_id"].as_str()?))
+        && turn["thread_id"] == thread
+        && let Some(reply_id) = turn["reply_id"].as_str()
+        && let Some(store) = cfg.prompt_threads.as_ref().and_then(|s| s.lock().ok())
+        && let Ok(record) = store.get_thread(thread)
+        && let Some(message) = record.messages.iter().find(|m| m.role == "assistant" && m.id == reply_id)
+    {
+        data["reply"] = json!(message.content);
+        response.body = data.to_string().into_bytes();
+    }
+    response
+}
+
 pub(super) struct ValidatedPrompt {
     pub req: PromptRequest,
     pub options: PromptOptions,
@@ -71,11 +93,12 @@ pub(super) fn validate_prompt(
     let fingerprint = parsed_value
         .get("client_request_id")
         .map(|_| crate::execution_journal::digest(&parsed_value));
-    // Only a caller-chosen id can be replayed, so only it needs a payload digest.
-    turn.payload_sha256 = parsed_value
-        .get("prompt_id")
-        .is_some_and(Value::is_string)
+    let has_prompt_id = parsed_value.get("prompt_id").is_some_and(Value::is_string);
+    let payload_hash = (has_prompt_id || fingerprint.is_some())
         .then(|| durable_turn::payload_sha256(&parsed_value));
+    if has_prompt_id {
+        turn.payload_sha256.clone_from(&payload_hash);
+    }
     let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
         Ok(v) => v,
         Err(_) => return Break(error(400, "invalid_request")),
@@ -121,6 +144,13 @@ pub(super) fn validate_prompt(
         else {
             return Break(error(503, "execution_journal_unavailable"));
         };
+        let Some(payload_hash) = payload_hash else {
+            return Break(error(400, "invalid_request"));
+        };
+        match crate::idempotency_receipts::Claim::begin(&dir, &scope, key, &payload_hash) {
+            Ok(claim) => turn.replay_claim = Some(claim),
+            Err(response) => return Break(recorded_replay(response, config, &req)),
+        }
         // A durable delegate can outlive its short-lived journal entry.
         const PREFIX: &str = "prompt-";
         let root = format!("{PREFIX}{}", &digest[..crate::threads::MAX_ID_LEN - PREFIX.len()]);

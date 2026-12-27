@@ -341,72 +341,106 @@ fn receive(
     validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
     delegate_schema::refuse_peer(&input)?;
     peer_export::filter(&mut input)?;
-    let project_id = input.remote_project_id.take();
-    let original = input.parent_thread_id;
-    input.parent_thread_id = remote_parent(owner, &id, &original);
-    input.capability_grant = Some(fw_contract::delegation_contract::CapabilityGrant::NONE);
     svc.check_estop().map_err(map_service_error)?;
-    let title = "Peer workers";
-    match svc.get_thread(&input.parent_thread_id) {
-        Err(ServiceError::NotFound(_)) => {
-            svc.create_thread(
-                NewThread {
-                    id: Some(input.parent_thread_id.clone()),
-                    title: title.into(),
-                    provider: input.provider.clone(),
-                    model: input
-                        .model
-                        .clone()
-                        .ok_or_else(|| error(400, "missing_model"))?,
-                    project_id: project_id.clone(),
-                },
-                now,
-            )
-            .map_err(map_service_error)?;
+    let claim = if let Some(key) = input.client_request_id.as_deref() {
+        use sha2::{Digest, Sha256};
+        let dir = svc.thread_store().lock().map_err(|_| error(503, "store_unavailable"))?
+            .state_dir().to_owned();
+        let scope = serde_json::to_string(&("peer", owner, head.query, &input.parent_thread_id))
+            .map_err(|_| error(400, "bad_delegate"))?;
+        let payload = serde_json::to_vec(&input).map_err(|_| error(400, "bad_delegate"))?;
+        let hash = hex::encode(Sha256::digest(payload));
+        match crate::idempotency_receipts::Claim::begin(&dir, &scope, key, &hash) {
+            Ok(claim) => Some(claim),
+            Err(reply) if reply.status < 300 => return Ok(reply),
+            Err(reply) => return Err(reply),
         }
-        Ok(t) if t.project_id == project_id && t.title == title && !t.archived => {}
-        _ => return Err(error(409, "peer_parent_conflict")),
-    }
-    // Do not ground untrusted tasks with this machine's personal or project
-    // memories. A mandatory local rule cannot be dropped or shown to the peer.
-    if svc
-        .packet(
-            &input.parent_thread_id,
-            None,
-            None,
-            &mut input.prompt,
-            Some(0),
-        )
-        .map_err(map_service_error)?
-    {
-        return Err(error(409, "peer_requires_local_policy"));
-    }
-    let balance = BalanceContext {
-        prepared_project: Some(project_id.as_deref()),
-        balancer: Some(b),
-        live,
-        telemetry,
-        authenticated: true,
-        ..Default::default()
+    } else {
+        None
     };
-    let bytes = serde_json::to_vec(&input).map_err(|_| error(400, "bad_delegate"))?;
-    let DelegatePlacement::Local(response) =
-        place_delegate(&bytes, svc, snap, toggles, policy, balance, now)?
-    else {
-        return Err(error(403, "peer_relay_denied"));
-    };
-    if !(200..300).contains(&response.status) {
-        return Err(response);
+    let result = (|| {
+        let project_id = input.remote_project_id.take();
+        let original = input.parent_thread_id;
+        input.parent_thread_id = remote_parent(owner, &id, &original);
+        input.capability_grant = Some(fw_contract::delegation_contract::CapabilityGrant::NONE);
+        let title = "Peer workers";
+        match svc.get_thread(&input.parent_thread_id) {
+            Err(ServiceError::NotFound(_)) => {
+                svc.create_thread(
+                    NewThread {
+                        id: Some(input.parent_thread_id.clone()),
+                        title: title.into(),
+                        provider: input.provider.clone(),
+                        model: input
+                            .model
+                            .clone()
+                            .ok_or_else(|| error(400, "missing_model"))?,
+                        project_id: project_id.clone(),
+                    },
+                    now,
+                )
+                .map_err(map_service_error)?;
+            }
+            Ok(t) if t.project_id == project_id && t.title == title && !t.archived => {}
+            _ => return Err(error(409, "peer_parent_conflict")),
+        }
+        // Do not ground untrusted tasks with this machine's personal or project
+        // memories. A mandatory local rule cannot be dropped or shown to the peer.
+        if svc
+            .packet(
+                &input.parent_thread_id,
+                None,
+                None,
+                &mut input.prompt,
+                Some(0),
+            )
+            .map_err(map_service_error)?
+        {
+            return Err(error(409, "peer_requires_local_policy"));
+        }
+        let balance = BalanceContext {
+            prepared_project: Some(project_id.as_deref()),
+            balancer: Some(b),
+            live,
+            telemetry,
+            authenticated: true,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&input).map_err(|_| error(400, "bad_delegate"))?;
+        let DelegatePlacement::Local(response) =
+            place_delegate(&bytes, svc, snap, toggles, policy, balance, now)?
+        else {
+            return Err(error(403, "peer_relay_denied"));
+        };
+        if !(200..300).contains(&response.status) {
+            return Err(response);
+        }
+        let mut agent = metadata(svc.get_delegate(&id).map_err(map_service_error)?);
+        if agent.parent_thread_id != input.parent_thread_id {
+            return Err(error(409, "peer_parent_conflict"));
+        }
+        agent.parent_thread_id = original;
+        Ok(json_response(
+            201,
+            &json!({"schema_version":SCHEMA_VERSION,"delegate":agent}),
+        ))
+    })();
+    if let Some(claim) = claim {
+        match &result {
+            Ok(response) => {
+                // Only the already projected public Agent is stored.
+                let receipt = serde_json::from_slice(&response.body)
+                    .map_err(|_| error(503, "idempotency_receipts_unavailable"))?;
+                claim.complete(response.status, &receipt)?;
+            }
+            // Only release a refusal if no worker exists. An ambiguous launch
+            // must keep the key bound even if a retry supplies another run ID.
+            Err(reply) if reply.status != 502
+                && matches!(svc.get_delegate(&id), Err(ServiceError::NotFound(_))) => claim.release()?,
+            Err(_) => {}
+        }
     }
-    let mut agent = metadata(svc.get_delegate(&id).map_err(map_service_error)?);
-    if agent.parent_thread_id != input.parent_thread_id {
-        return Err(error(409, "peer_parent_conflict"));
-    }
-    agent.parent_thread_id = original;
-    Ok(json_response(
-        201,
-        &json!({"schema_version":SCHEMA_VERSION,"delegate":agent}),
-    ))
+    result
 }
 
 /// Return the same linked names used for the sharing decision so callers can

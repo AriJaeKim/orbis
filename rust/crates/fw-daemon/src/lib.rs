@@ -68,6 +68,7 @@ mod host_label;
 pub mod html_render_safety;
 pub mod http;
 pub mod http_guards;
+mod idempotency_receipts;
 pub mod idle_compaction;
 mod inference_transport;
 pub mod keep_awake;
