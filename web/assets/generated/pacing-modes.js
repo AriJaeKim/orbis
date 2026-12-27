@@ -1,4 +1,4 @@
-// GENERATED — DO NOT EDIT
+// GENERATED â€” DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 window.ORBIS_PACING_MODES = Object.freeze([
   {"hint": "Let the daemon choose the pace.", "label": "Auto", "wire": "auto"},

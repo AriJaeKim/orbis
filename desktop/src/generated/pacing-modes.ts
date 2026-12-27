@@ -1,4 +1,4 @@
-// GENERATED — DO NOT EDIT
+// GENERATED â€” DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export const PACING_MODE_CATALOG = [
   {"hint": "Let the daemon choose the pace.", "label": "Auto", "wire": "auto"},

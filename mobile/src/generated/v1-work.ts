@@ -1,4 +1,4 @@
-// GENERATED — DO NOT EDIT
+// GENERATED â€” DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import type { Delegate, TaskPacket } from "./v1-delegation";
 export type ActionsMode = "off" | "backlog" | "review";

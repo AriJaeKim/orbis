@@ -1,4 +1,4 @@
-// GENERATED — DO NOT EDIT
+// GENERATED â€” DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
