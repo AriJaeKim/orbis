@@ -64,7 +64,9 @@ test('a host edit keeps a blank token, and an address change warns about unsent 
   assert.deepEqual(planEdit(host, { ...draftFrom(host), name: ' New ' }, 3),
     { changes: { name: 'New', url: host.url, allowPrivateHttp: false } });
   assert.throws(() => planEdit(host, { ...moved, token: '' }), /token for the new address/);
-  assert.throws(() => planEdit(host, { ...moved, url: 'http://100.64.0.1:39280' }));
+  for (const address of ['192.168.1.1', '100.64.0.1']) {
+    assert.throws(() => planEdit(host, { ...moved, url: `http://${address}:39280` }));
+  }
   assert.throws(() => planEdit(host, { ...moved, name: ' ' }), /name/);
   assert.equal(planEdit(host, moved, 0).warning, undefined);
   assert.match(planEdit(host, moved, 2).warning!, /^2 unsent messages will be held\..*two\.example\.org/);
