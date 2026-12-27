@@ -7,6 +7,7 @@ import {
   findWorkbenchPanel, WorkbenchPanelHost, WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS,
   type WorkbenchPanelDef,
 } from "./panelRegistry";
+import { LocalEstop } from "../components/settings-shell/LocalEstop";
 import "./panelWorkbench.css";
 
 export interface PanelWorkbenchProps {
@@ -23,7 +24,7 @@ export interface PanelWorkbenchProps {
 /// Fixed, user-facing text per connection state. Never a token, path or raw error.
 export function workbenchConnectionText(sourceKind: DataSourceKind | null, live = true): string {
   if (sourceKind === "live" && !live) return "The daemon connection is not live; showing the last data received. No host action can be confirmed until it reconnects.";
-  if (sourceKind === "live") return "Daemon connected. Panels still run without host callbacks until each one is wired to a host source.";
+  if (sourceKind === "live") return "Daemon connected. Device preferences stay on this computer.";
   if (sourceKind === "snapshot") return "Showing a saved snapshot. The daemon is not reachable, so no host action can be confirmed.";
   if (sourceKind === "demo") return "Demo mode. No daemon is connected, so no host action can be confirmed.";
   return "Connecting to the daemon. Panels work as local drafts until a host confirms changes.";
@@ -103,21 +104,44 @@ export function PanelWorkbench({ sourceKind, live = true, visible = true, initia
     else if (chatTarget) slot.appendChild(chatTarget);
     else setChatTarget(slot.appendChild(document.createElement("div")));
   }, [chatTarget]);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const terms = query.trim().toLowerCase().split(/\s+/);
+  const matches = WORKBENCH_PANELS.filter(panel => {
+    if (category && category !== panel.group) return false;
+    const group = WORKBENCH_GROUPS.find(g => g.id === panel.group);
+    const text = [group?.label, panel.label, panel.summary, panel.notice, panel.id].join(" ").toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
   const workbench = visible && (
     <div className="workbench" data-testid="panel-workbench">
       <header className="workbench-head">
-        <h1>Panels</h1>
+        <h1>Settings</h1>
+        <LocalEstop connected={sourceKind === "live" && live} />
         <p className="muted small" role="status" data-testid="workbench-connection" data-source={sourceKind === "live" && !live ? "stale" : sourceKind ?? "pending"}>
           {workbenchConnectionText(sourceKind, live)}
         </p>
       </header>
       <div className="workbench-body">
         <nav className="workbench-nav" aria-label="Panel directory">
-          {WORKBENCH_GROUPS.map((group) => (
+          <input type="search" aria-label="Search settings" placeholder="Search settings" value={query}
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Escape" && query) {
+                event.stopPropagation();
+                setQuery("");
+              }
+            }} />
+          <select aria-label="Settings category" value={category} onChange={event => setCategory(event.target.value)}>
+            <option value="">All categories</option>
+            {WORKBENCH_GROUPS.map(group => <option key={group.id} value={group.id}>{group.label}</option>)}
+          </select>
+          {!matches.length && <p role="status">No matching settings.</p>}
+          {WORKBENCH_GROUPS.filter(group => matches.some(panel => panel.group === group.id)).map((group) => (
             <section key={group.id} aria-label={group.label}>
               <h2 className="workbench-group">{group.label}</h2>
               <ul>
-                {WORKBENCH_PANELS.filter((panel) => panel.group === group.id).map((panel) => (
+                {matches.filter((panel) => panel.group === group.id).map((panel) => (
                   <li key={panel.id}>
                     <button
                       type="button"
@@ -135,7 +159,7 @@ export function PanelWorkbench({ sourceKind, live = true, visible = true, initia
               </ul>
             </section>
           ))}
-          <p className="muted small workbench-consolidated">
+          <p hidden={Boolean(query || category)} className="muted small workbench-consolidated">
             {WORKBENCH_CONSOLIDATED.map((c) => `${c.component} is shown inside ${findWorkbenchPanel(c.reachableVia)?.label ?? c.reachableVia}.`).join(" ")}
           </p>
         </nav>

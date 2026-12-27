@@ -21,7 +21,7 @@ function deferred() {
 
 test("persistVerified reports saved only after an identical read-back", async () => {
   const ok = await B.persistVerified(memStore(), { a: 1 });
-  assert.deepEqual(ok, { ok: true, saved: true, value: { a: 1 } });
+  assert.deepEqual(ok, { ok: true, saved: true, value: { a: 1 }, scope: "device" });
   const lossy = { save: async () => {}, load: async () => ({ a: 2 }) };
   const bad = await B.persistVerified(lossy, { a: 1 });
   assert.equal(bad.saved, false);

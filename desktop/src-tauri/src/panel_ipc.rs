@@ -15,6 +15,7 @@ use crate::daemon_client::{
     encode_json_body, request_object_client_deadline, DIAGNOSTICS_IO_DEADLINE, IO_DEADLINE, DaemonClientError, DaemonErrorCode, LocalApi,
 };
 
+const LOCAL_ESTOP: &str = "/v1/estop";
 const THREAD_PROXY: &str = "/v1/peers?scope=thread_proxy";
 const DECIDE: &str = "/v1/approvals/{id}/decide";
 const RUNTIME_CANCEL: &str = "/v1/runtime-requests/{id}/cancel";
@@ -76,6 +77,9 @@ fn matches_route(pattern: &str, route: &str) -> bool {
 
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
+    ("GET", LOCAL_ESTOP, false),
+    ("POST", LOCAL_ESTOP, false),
+    ("DELETE", LOCAL_ESTOP, false),
     ("GET", "/v1/fleet/threads", true),
     ("POST", THREAD_PROXY, true),
     ("GET", "/v1/peers/identity", true),
@@ -297,6 +301,7 @@ fn valid_post(route: &str, payload: &Value) -> bool {
         payload[*key].as_str().is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
     });
     match route {
+        LOCAL_ESTOP => body.is_empty(),
         "/v1/peers/identity/host" => body.len() == 2 && body.contains_key("peer_id") &&
             match payload["action"].as_str() {
                 Some("init") => fields(&["action", "peer_id"]),
@@ -419,6 +424,7 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
 
 #[cfg(test)]
 mod tests {
+    include!("panel_ipc/tests/estop.rs");
     use super::*;
     use crate::daemon_client::test_support::{serve_once, unused_port};
     use crate::daemon_client::validate_local_api;

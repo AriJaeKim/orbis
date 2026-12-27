@@ -78,6 +78,7 @@
   function createLocalStore(opts) {
     const storage = opts.storage, key = opts.key;
     return {
+      scope: "device",
       async load() {
         const raw = storage.getItem(key);
         return raw == null ? null : JSON.parse(raw);
@@ -96,7 +97,7 @@
       if (!res.ok) throw Object.assign(new Error(ERR.HTTP + " " + res.status), { status: res.status });
       return res.json().catch(() => null);
     }
-    return { load: () => call("GET"), save: value => call("PUT", value) };
+    return { scope: "daemon", load: () => call("GET"), save: value => call("PUT", value) };
   }
 
   /* Write, then read back: "saved" is true only when the stored value matches. */
@@ -105,7 +106,7 @@
     let back;
     try { back = await store.load(); } catch (e) { return fail(ERR.VERIFY, { detail: message(e) }); }
     if (!same(back, value)) return fail(ERR.VERIFY, { detail: "stored value differs" });
-    return { ok: true, saved: true, value: clone(back) };
+    return { ok: true, saved: true, value: clone(back), ...(store.scope && { scope: store.scope }) };
   }
 
   /* ── Experience Level (shared with Experience Presets) ── */

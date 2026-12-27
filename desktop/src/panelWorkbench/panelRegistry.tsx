@@ -114,16 +114,19 @@ function UnloadedSettings({ source, testId, children }: { source: string; testId
 /// fail-closed mode (local draft, "Unknown" or "unavailable"). Panels with a matching daemon read are wrapped in
 /// `LiveFeed`, which loads the daemon reply through `panelFeeds` or `panelS4Feeds`.
 
-export type WorkbenchGroupId = "operator" | "agents" | "providers" | "knowledge" | "visual" | "cloud";
+export const WORKBENCH_GROUPS = [
+  { id: "general", label: "General" },
+  { id: "appearance", label: "Appearance" },
+  { id: "providers", label: "Providers" },
+  { id: "routing", label: "Routing" },
+  { id: "agents", label: "Agents" },
+  { id: "safety", label: "Safety & Hooks" },
+  { id: "integrations", label: "Integrations" },
+  { id: "devices", label: "Devices" },
+  { id: "system", label: "System" },
+] as const;
 
-export const WORKBENCH_GROUPS: readonly { id: WorkbenchGroupId; label: string }[] = [
-  { id: "operator", label: "Operator controls" },
-  { id: "agents", label: "Agents and chat" },
-  { id: "providers", label: "Providers and commercial" },
-  { id: "knowledge", label: "Knowledge" },
-  { id: "visual", label: "Visualizers" },
-  { id: "cloud", label: "Cloud and glasses" },
-];
+export type WorkbenchGroupId = typeof WORKBENCH_GROUPS[number]["id"];
 
 export interface WorkbenchPanelDef {
   id: string;
@@ -220,7 +223,7 @@ function def(
 }
 
 export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
-  def("context-window", "Context window", "operator", "Context budget and compaction thresholds.",
+  def("context-window", "Context window", "general", "Context budget and compaction thresholds.",
     () => import("../components/operator-controls/ContextWindowPanel")
       .then(({ ContextWindowPanel }) => ({
         default: () => <LiveFeed source="Context policy" load={loadContextPolicy}
@@ -229,7 +232,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
               <ContextWindowPanel initialConfig={config} effectiveConfig={config} storage={null} onChange={save} />} />
             : <fieldset disabled><ContextWindowPanel storage={null} /></fieldset>} />,
       }))),
-  def("context-lifecycle", "Context lifecycle", "operator", "Per-thread context health, overrides, bookmarks, clear, restore and evaluator.",
+  def("context-lifecycle", "Context lifecycle", "general", "Per-thread context health, overrides, bookmarks, clear, restore and evaluator.",
     () => import("../components/context-lifecycle/ContextLifecyclePanel")
       .then(({ ContextLifecyclePanel }) => ({
         default: () => <ContextLifecyclePanel />,
@@ -241,9 +244,9 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       }))),
   def("turn-events", "Turn Events & Settlement", "agents", "Inspect lifecycle events and open dependencies by thread.",
     () => import("./TurnEvents")),
-  def("account-watch", "Account Watch", "operator", "Manage public feeds and check delivery status.",
+  def("account-watch", "Account Watch", "integrations", "Manage public feeds and check delivery status.",
     () => import("./AccountWatch")),
-  def("hardware-gates", "Hardware gates", "operator", "Disk, concurrency, PR and Tailscale settings.",
+  def("hardware-gates", "Hardware gates", "devices", "Disk, concurrency, PR and Tailscale settings.",
     () => import("../components/operator-controls/HardwareResourceGatesPanel")
       .then(({ HardwareResourceGatesPanel }) => ({
         default: () => <LiveFeed source="Hardware gates" load={loadHardware}
@@ -252,7 +255,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
               effectiveConfig={config.tailscaleHosts.length ? undefined : config} />} />} />,
       })),
     "Disk, parallel runs, PR caps and Tailscale save immediately. The daemon cannot save RAM, CPU or core overrides."),
-  def("pro-safety-hooks", "Safety hooks", "operator", "Pre-tool safety hooks and the master disable switch.",
+  def("pro-safety-hooks", "Safety hooks", "safety", "Pre-tool safety hooks and the master disable switch.",
     () => import("../components/operator-controls/ProSafetyHooksPanel")
       .then(({ ProSafetyHooksPanel }) => ({
         default: () => <LiveFeed source="Hook timers, custom scripts and grants" load={loadSafetyHostFeed}
@@ -263,7 +266,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
           </>} />,
       })),
     "Hook timers, custom scripts and grant status are read from the daemon. Apply sends the switches to the daemon's hooks safety route."),
-  def("pretool-settings", "Pre-tool rules", "operator", "Rules evaluated before an agent tool call runs.",
+  def("pretool-settings", "Pre-tool rules", "safety", "Rules evaluated before an agent tool call runs.",
     () => import("../components/pretool-settings/PreToolSettingsPanel")
       .then(({ PreToolSettingsPanel }) => ({
         default: () => <LiveFeed source="File policy" load={loadFilePolicyFeed}
@@ -275,7 +278,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
               </UnloadedSettings>} /></>} />,
       })),
     "The file-access policy is read from the daemon. Rules load from and save to the daemon's pre-tool rules route. Until they load, editing and Apply stay off."),
-  def("rule-builder", "Rule builder", "operator", "Draft safety rules, hooks and skills with a read-only guard preview.",
+  def("rule-builder", "Rule builder", "safety", "Draft safety rules, hooks and skills with a read-only guard preview.",
     () => import("../components/rule-builder/RuleBuilderPanel")
       .then(({ RuleBuilderPanel }) => ({
         default: () => <RuleBuilderPanel
@@ -283,7 +286,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
           onApprove={(draft) => approveGuardRule(draft)} />,
       })),
     "The guard preview is evaluated read-only by the daemon's guard preview route. Approve saves the rule through the daemon's guard rule route."),
-  def("refill-hook", "Refill hook", "operator", "Keep a minimum number of agent streams active.",
+  def("refill-hook", "Refill hook", "routing", "Keep a minimum number of agent streams active.",
     () => import("../components/refill-hook")
       .then(({ RefillHookPanel, ProjectPoolsSection }) => ({
         default: () => <>
@@ -296,7 +299,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
         </>,
       })),
     "Refill stops at the stream maximum and pauses when RAM reaches the ceiling."),
-  def("pro-routing", "Routing and limits", "operator", "Fleet limits, routing rules and a local dry-run.",
+  def("pro-routing", "Routing and limits", "routing", "Fleet limits, routing rules and a local dry-run.",
     () => import("../components/pro-routing/ProRoutingPanel")
       .then(({ ProRoutingPanel }) => ({
         default: () => <LiveFeed source="Routing rules" load={loadRouting}
@@ -304,7 +307,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
             <ProRoutingPanel initialConfig={config} onApply={save} />} /> : <ProRoutingPanel />} />,
       })),
     "Use comma-separated keywords and a daemon model or auto. Fallback chains, offload, queue depth and hourly limits are unsupported."),
-  def("pro-power", "Pro power", "operator", "Storage sweeper, token efficiency, quiet hours, air-gap and rollback.",
+  def("pro-power", "Pro power", "system", "Storage sweeper, token efficiency, quiet hours, air-gap and rollback.",
     () => Promise.all([import("../components/pro-power/ProPowerPanel"), import("../components/pro-power/DaemonUpdaterCard")])
       .then(([{ ProPowerPanel }, { DaemonUpdaterCard }]) => ({
         default: () => <>
@@ -322,7 +325,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       + "The updater card reads the daemon's auto-updater and last-known-good SHA, and restore re-enables a removed "
       + "auto-updater. The daemon saves the air-gap preference. Dispatcher enforcement is unconfirmed. "
       + "Build rollback remains a local preview."),
-  def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
+  def("approval-inbox", "Approval inbox", "safety", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({
         default: () => <LiveFeed source="Approval inbox" load={loadApprovals}
@@ -366,7 +369,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
           );
         },
       }))),
-  def("queue-bookmarks", "Queue and bookmarks", "agents", "Queued work and bookmarked verdicts by track.",
+  def("queue-bookmarks", "Queue and bookmarks", "general", "Queued work and bookmarked verdicts by track.",
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({
         default: () => <LiveFeed source="Work queue and bookmarks" load={loadQueue}
@@ -376,7 +379,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
               <QueueBookmarksPanel queueItems={feed.items} bookmarks={bookmarks}
                 onForceRelease={id => forceReleaseBacklog(id).then(reload)} />}</BookmarkEditor>} />,
       }))),
-  def("connectors", "Connectors", "agents", "Outbound connector configuration with secret-free apply.",
+  def("connectors", "Connectors", "integrations", "Outbound connector configuration with secret-free apply.",
     () => import("../components/connectors/ConnectorsPanel")
       .then(({ ConnectorsPanel }) => ({
         default: () => <LiveFeed source="Connectors" load={loadDaemonConnectors} render={(connectors, _reload, revision) => connectors
@@ -416,35 +419,35 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     "Token economics, the health probe and the diagnostics bundle come from the daemon. Keys are never shown or stored here; " +
       "OpenAI checks only the saved Codex CLI and key. Custom URLs remain unverified."),
 
-  def("rag-directory", "RAG directory", "knowledge", "Indexed documents grouped by folder.",
+  def("rag-directory", "RAG directory", "system", "Indexed documents grouped by folder.",
     () => import("../components/rag-directory/RagDirectoryPanel")
       .then(({ RagDirectoryPanel }) => ({
         default: () => <LiveFeed source="RAG index" load={loadRagFeed}
           render={(feed) => <RagDirectoryPanel documents={feed?.documents ?? null} summary={feed?.summary} />} />,
       })),
     "Documents are read from the daemon RAG index. Very large indexes are truncated by the daemon."),
-  def("rag-visualizer", "RAG visualizer", "knowledge", "Retrieval pipeline stages for the last query.",
+  def("rag-visualizer", "RAG visualizer", "system", "Retrieval pipeline stages for the last query.",
     () => import("../components/rag-visualizer/RagVisualizerPanel")
       .then(({ RagVisualizerPanel }) => ({
         default: () => <LiveFeed source="RAG index and query telemetry" load={loadRagSnapshot}
           render={snapshot => <RagVisualizerPanel snapshot={snapshot} />} />,
       }))),
 
-  def("visualizer", "Visualizer", "visual", "Interactive graph of the fleet with a live spectrum.",
+  def("visualizer", "Visualizer", "appearance", "Interactive graph of the fleet with a live spectrum.",
     () => import("../components/visualizer/VisualizerPanel")
       .then(({ VisualizerPanel }) => ({
         default: () => <LiveFeed source="Fleet peers and delegates" load={loadFleetGraph}
           render={(feed) => <VisualizerPanel seed={feed && visualizerSeed(feed)} telemetry={feed && visualizerTelemetry(feed)} />} />,
       })),
     "Machines come from fleet peers and providers from delegate runs. Only the running-agent count is reported; other telemetry reads Unknown."),
-  def("project-visualizer", "Project orbit", "visual", "3D orbit of one project's threads and queue.",
+  def("project-visualizer", "Project orbit", "appearance", "3D orbit of one project's threads and queue.",
     () => import("../components/project-visualizer/ProjectVisualizerPanel")
       .then(({ ProjectVisualizerPanel }) => ({
         default: () => <LiveFeed source="Projects and threads" load={loadProjectVisualizer}
           render={(project) => <ProjectVisualizerPanel project={project} />} />,
       })),
     "Shows the newest daemon project. Only open threads linked to that project appear. The queue stays empty."),
-  def("orbit-constellation", "Constellation", "visual", "Routes between orchestrators and providers. The Orbit view shows the live fleet graph.",
+  def("orbit-constellation", "Constellation", "appearance", "Routes between orchestrators and providers. The Orbit view shows the live fleet graph.",
     () => import("../components/orbit/OrbitConstellationPanel")
       .then(({ OrbitConstellationPanel }) => ({
         default: () => <LiveFeed source="Fleet peers and delegates" load={loadFleetGraph} pollMs={ORBIT_POLL_INTERVAL_MS}
@@ -455,7 +458,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       })),
     "Machines come from fleet peers and providers from delegate runs, refreshed by polling. Utilization is not reported, so it reads Unknown."),
 
-  def("team-cloud", "Team cloud", "cloud", "Teammates, approval roles and pooled provider quotas.",
+  def("team-cloud", "Team cloud", "integrations", "Teammates, approval roles and pooled provider quotas.",
     () => import("../components/cloud-hud/TeamCloudCollaborationPanel")
       .then(({ TeamCloudCollaborationPanel }) => ({
         default: () => <LiveFeed source="Team roster" load={loadTeam}
@@ -463,7 +466,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
             onHostInviteTeammate={inviteTeammate} onHostUpdateRole={updateRole} />} />,
       })),
     "Invites are recorded on this host. Share the invitation separately."),
-  def("xreal-hud", "Xreal glasses HUD", "cloud", "Lens transparency, aspect and safe-area presets for the glasses HUD.",
+  def("xreal-hud", "Xreal glasses HUD", "devices", "Lens transparency, aspect and safe-area presets for the glasses HUD.",
     () => import("../components/cloud-hud/XrealGlassesHudPanel")
       .then(({ XrealGlassesHudPanel }) => ({
         default: () => <LiveFeed source="Glasses telemetry" load={loadHud} pollMs={10000}
