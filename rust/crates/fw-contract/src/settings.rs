@@ -261,6 +261,9 @@ pub struct TogglePatch {
     pub burn_mode_models: Option<BTreeMap<String, Option<bool>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maximize_usage: Option<Value>,
+    /// Compare the last observed record before replacing it. Null requires an absent setting.
+    #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
+    pub expected_maximize_usage: Option<Option<Value>>,
     #[serde(
         default,
         deserialize_with = "crate::present",

@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { V1_ROUTES } from "../../generated/v1-client";
 import { PanelWorkbench } from "../../panelWorkbench/PanelWorkbench";
 import { WORKBENCH_GROUPS, WORKBENCH_PANELS } from "../../panelWorkbench/panelRegistry";
 import { useLocalEstop } from "./LocalEstop";
@@ -58,7 +59,7 @@ describe("Local emergency stop", () => {
     fireEvent.click(screen.getByText("Confirm resume"));
     await screen.findByText("Local stop inactive");
     expect(ipc.mock.calls).toEqual(["GET", "POST", "GET", "GET", "DELETE", "GET"].map(method => [
-      "daemon_panel_request", { request: { method, route: "/v1/estop", ...(method === "POST" ? { body: {} } : method === "DELETE" ? { body: identity } : {}) } },
+      "daemon_panel_request", { request: { method, route: V1_ROUTES.getEstop, ...(method === "POST" ? { body: {} } : method === "DELETE" ? { body: identity } : {}) } },
     ]));
   });
 
@@ -79,7 +80,7 @@ describe("Local emergency stop", () => {
       .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
       .mockRejectedValueOnce(Error()).mockResolvedValueOnce({ active: true, ...identity });
     ipc.mockImplementation(async (_command, args) =>
-      (args as { request?: { route: string } })?.request?.route === "/v1/estop" ? estop() : null);
+      (args as { request?: { route: string } })?.request?.route === V1_ROUTES.getEstop ? estop() : null);
     const shell = (visible: boolean, live: boolean) => <PanelWorkbench sourceKind="live" visible={visible} live={live} />;
     const view = render(shell(true, true));
     fireEvent.click(await screen.findByText("Stop new work on this computer"));
