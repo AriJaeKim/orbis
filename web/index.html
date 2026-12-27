@@ -510,8 +510,9 @@ window.__fwCreatePressHold = fwCreatePressHold;
   }
   try {
     var dt = window.localStorage.getItem("fw.designTheme") || "";
-    if (dt === "gallery" || dt === "instrument" || dt === "glass") {
+    if (dt === "gallery" || dt === "instrument" || dt === "glass" || dt === "material") {
       root.setAttribute("data-design-theme", dt);
+      root.setAttribute("data-interface-style", dt);
     }
   } catch (_) {}
   try {
@@ -4013,14 +4014,17 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <div class="settings-page" id="settingsPageAppearance" role="tabpanel" aria-labelledby="settingsTabAppearance" data-settings-page-panel="appearance">
 
           <div class="fw-settings-tier-head">Everyday</div>
-          <!-- Component Design Style (Gallery / Instrument / Glass) -->
+          <!-- Component Design Style (Gallery / Instrument / Glass / Material 3) -->
           <div class="setting-group" id="settingsDesignThemeGroup" data-settings-open
             data-settings-subtitle="Overall interface style.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Interface Style</div>
               <span class="tag mono" id="settingsDesignThemeBadge">Glass</span>
             </div>
-            <div class="setting-desc">Switch between Gallery Monochrome, Precision Instrument, and Calm Frosted Glass styling.</div>
+            <div class="setting-desc">
+              Switch between Gallery Monochrome, Precision Instrument,
+              Calm Frosted Glass, and Material 3 Expressive styling.
+            </div>
             <div class="theme-gallery-grid" id="designThemeSeg" role="group" aria-label="Interface design style">
               <button class="theme-card" type="button" data-design-theme-pick="gallery" aria-pressed="false">
                 <div class="theme-card-top"><span class="theme-card-name">Gallery</span><span class="theme-card-badge">Monochrome</span></div>
@@ -4036,6 +4040,18 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <div class="theme-card-top"><span class="theme-card-name">Glass</span><span class="theme-card-badge">Frosted</span></div>
                 <div class="theme-swatches"><span class="theme-swatch" style="background:#0B0E16"></span><span class="theme-swatch"
                   style="background:#1D253B"></span><span class="theme-swatch" style="background:#60A5FA"></span><span class="theme-swatch" style="background:#A78BFA"></span></div>
+              </button>
+              <button class="theme-card" type="button" data-design-theme-pick="material" aria-pressed="false">
+                <div class="theme-card-top">
+                  <span class="theme-card-name">Material 3</span>
+                  <span class="theme-card-badge">Expressive</span>
+                </div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#141218"></span>
+                  <span class="theme-swatch" style="background:#2B2930"></span>
+                  <span class="theme-swatch" style="background:#D0BCFF"></span>
+                  <span class="theme-swatch" style="background:#EFB8C8"></span>
+                </div>
               </button>
             </div>
           </div>
@@ -10095,6 +10111,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/t3_text_threads.js"></script>
 <script defer src="assets/ui_theme_sync.js"></script>
 <link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">
+<link id="fwMaterial3ExpressiveCss" rel="stylesheet" href="assets/styles/material3-expressive.css">
 <script id="fwRemoteAccessStatusScript" defer src="assets/remote_access_status.js"></script>
 <style id="fwPerfP4Css">
 /* Perf P-4: skip off-screen list work, and keep blur off lists, cards and phones. */

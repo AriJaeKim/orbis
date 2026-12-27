@@ -8,6 +8,7 @@ import { DelegationPolicy } from "../components/DaemonControls";
 import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "../components/dynamic-rag";
 import { FleetThreads } from "../components/FleetThreads";
 import { FleetMeshSharingCard } from "../components/FleetMeshSharingCard";
+import { InterfaceStylePicker } from "../components/glass-theme/InterfaceStylePicker";
 import { PEER_CONFIG_SYNC_CARD_ID, PeerConfigSyncCard } from "../components/PeerConfigSyncCard";
 import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "../components/tailscale-qr";
 import type { ThemeStudioState } from "../components/theme-studio/themeStudioState";
@@ -86,6 +87,7 @@ export function FleetSettingsView(props: FleetSettingsViewProps) {
           description="Theme, colors, and display density for Dark and Light modes."
           tier="everyday"
         >
+          <InterfaceStylePicker />
           <CollapsibleCard
             id="fleet-theme-studio"
             title="Theme Studio & Appearance"

@@ -684,9 +684,19 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/peer_nodes.js"),
     ),
     (
+        "peer_security.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_security.js"),
+    ),
+    (
         "project_pools.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/project_pools.js"),
+    ),
+    (
+        "styles/material3-expressive.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/material3-expressive.css"),
     ),
     (
         "ui_theme_sync.js",
@@ -743,7 +753,7 @@ mod tests {
 
     #[test]
     fn embedded_assets_include_standalone_panel_scripts() {
-        for asset in ["peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
+        for asset in ["peer_security.js", "peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
             let entry = EMBEDDED_WEB_UI_ASSETS
                 .iter()
                 .find(|(path, _, _)| *path == asset)

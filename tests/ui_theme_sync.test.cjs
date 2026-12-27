@@ -195,3 +195,31 @@ describe("ui_theme_sync live web bridge", () => {
     assert.ok(html.includes("window.__fwApplyDesignTheme = applyDesignTheme;"));
   });
 });
+
+it("releases queued writes after stalled routes or PATCH without AbortSignal.timeout", async (t) => {
+  t.mock.method(AbortSignal, "timeout", () => { throw new Error("unavailable"); });
+  let expire;
+  t.mock.method(global, "setTimeout", (callback, ms) => {
+    assert.equal(ms, 15000);
+    expire = callback;
+    return 1;
+  });
+  let calls = 0;
+  let signal;
+  const never = new Promise(() => {});
+  const ctrl = syncMod.createUiThemeController({
+    loadRoutes: () => ++calls === 1 ? never : Promise.resolve({ patchUiTheme: "/v1/ui/theme" }),
+    fetch: (_, init) => {
+      if (calls === 2) { signal = init.signal; return never; }
+      return Promise.resolve({ ok: false, status: 409 });
+    }
+  });
+  const writes = [1, 2, 3].map(revision => ctrl.patchDaemon({ revision }));
+  for (const write of writes.slice(0, 2)) {
+    await new Promise(setImmediate);
+    expire();
+    assert.equal((await write).error, "patch_failed");
+  }
+  assert.equal(signal.aborted, true);
+  assert.equal((await writes[2]).status, 409);
+});

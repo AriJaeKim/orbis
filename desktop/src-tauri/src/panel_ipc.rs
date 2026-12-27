@@ -78,6 +78,12 @@ fn matches_route(pattern: &str, route: &str) -> bool {
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/fleet/threads", true),
     ("POST", THREAD_PROXY, true),
+    ("GET", "/v1/peers/identity", true),
+    ("POST", "/v1/peers/identity/host", true),
+    ("POST", "/v1/peers/identity/pin", true),
+    ("POST", "/v1/peers/identity/rotate", true),
+    ("POST", "/v1/peers/identity/revoke", true),
+    ("PATCH", "/v1/toggles", true),
     ("GET", EVENTS, true),
     ("GET", SETTLEMENT, true),
     ("GET", WATCH, true),
@@ -271,12 +277,35 @@ fn valid_instantiate(body: &serde_json::Map<String, Value>) -> bool {
         && body.get("values").and_then(Value::as_object).is_some_and(|values| values.len() <= 12 && values.values().all(value))
 }
 
+fn valid_peer_fields(payload: &Value, required: &[&str], optional: &[&str]) -> bool {
+    let Some(body) = payload.as_object() else { return false };
+    required.iter().all(|key| body.contains_key(*key)) && body.iter().all(|(key, value)| {
+        if optional.contains(&key.as_str()) {
+            if value.is_null() { return true; }
+            if key == "overlap_secs" { return value.as_u64().is_some_and(|n| n <= 86_400); }
+        } else if !required.contains(&key.as_str()) {
+            return false;
+        }
+        value.as_str().is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)
+            && (!key.ends_with("public_key_hex") || (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))))
+    })
+}
+
 fn valid_post(route: &str, payload: &Value) -> bool {
     let Some(body) = payload.as_object() else { return false };
     let fields = |keys: &[&str]| body.len() == keys.len() && keys.iter().all(|key| {
         payload[*key].as_str().is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
     });
     match route {
+        "/v1/peers/identity/host" => body.len() == 2 && body.contains_key("peer_id") &&
+            match payload["action"].as_str() {
+                Some("init") => fields(&["action", "peer_id"]),
+                Some("stage" | "activate" | "discard") => payload["peer_id"].is_null(),
+                _ => false,
+            },
+        "/v1/peers/identity/pin" => valid_peer_fields(payload, &["peer_id", "public_key_hex"], &["label", "key_id"]),
+        "/v1/peers/identity/rotate" => valid_peer_fields(payload, &["peer_id", "new_public_key_hex"], &["new_key_id", "overlap_secs"]),
+        "/v1/peers/identity/revoke" => valid_peer_fields(payload, &["peer_id"], &["key_id"]),
         THREAD_PROXY => {
             let target = ["peer_id", "thread_id", "source"];
             target.iter().all(|key| payload[*key].as_str().is_some_and(|s|
@@ -335,6 +364,10 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     };
     let body = match (method, request.body) {
+        ("PATCH", Some(ref payload)) if route == "/v1/toggles"
+            && ["observe", "require"].iter().any(|mode| payload == &serde_json::json!({"peer_verify_mode": mode})) => {
+            Some(encode_json_body(payload)?)
+        }
         ("PATCH", Some(ref payload)) if route == WATCH && monitoring::watch_patch(payload) => {
             Some(encode_json_body(payload)?)
         }
@@ -434,6 +467,16 @@ mod tests {
             "body":{"reason":"operator_cancelled"}}));
         daemon_request(&api(port), req).unwrap();
         assert!(handle.join().unwrap().starts_with("POST /v1/runtime-requests/apr-x/cancel HTTP/1.1"));
+    }
+
+    #[test]
+    fn peer_security_only_allows_card_actions() {
+        let host = "/v1/peers/identity/host";
+        assert!(valid_post(host, &json!({"action":"stage","peer_id":null})));
+        assert!(!valid_post(host, &json!({"action":"rotate","peer_id":null})));
+        assert!(!valid_post(host, &json!({"action":"discard","peer_id":null,"extra":true})));
+        assert!(valid_post("/v1/peers/identity/revoke", &json!({"peer_id":"node","key_id":null})));
+        assert!(!valid_post("/v1/peers/identity/pin", &json!({"peer_id":"node","public_key_hex":"bad"})));
     }
 
     #[test]

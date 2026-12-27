@@ -148,7 +148,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
         ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
         ("GET" | "DELETE", "/v1/estop") => read(content::<EstopStatus>(schemas)),
-        ("POST", "/v1/estop") => write(content::<EstopRequest>(schemas), content::<EstopStatus>(schemas)),
+        ("POST", "/v1/estop" | "/v1/peers/estop") => write(content::<EstopRequest>(schemas), content::<EstopStatus>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
@@ -294,6 +294,8 @@ fn main() {
                 object([(STAGING_SESSION, Value::Array(vec![]))]),
                 object([]),
             ]
+        } else if route.path == "/v1/peers/estop" {
+            vec![json!({"peerSession": [], "peerSignature": []})]
         } else if route.path == "/v1/peers/pairing-code" {
             vec![
                 object([(SESSION, Value::Array(vec![]))]),
@@ -455,7 +457,7 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+            let required = !matches!(route.path, "/v1/estop" | "/v1/peers/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
                 | PREVIEW_SNAPSHOT
                 | MESSAGE_ACK | DELIVERY_REPLAY | DELIVERY_DISCARD | DEAD_TARGETS_CLEAR);
             operation.insert(
@@ -464,6 +466,16 @@ fn main() {
             );
         }
         let mut parameters = Vec::new();
+        if route.path == "/v1/peers/estop" {
+            use fw_contract::peer_identity::*;
+            for name in [
+                HEADER_PEER_SENDER, HEADER_PEER_RECEIVER, HEADER_PEER_KEY_ID,
+                HEADER_PEER_TIMESTAMP, HEADER_PEER_NONCE, HEADER_PEER_BODY_SHA256,
+            ] {
+                parameters.push(json!({"name": name, "in": "header", "required": true,
+                    "schema": {"type": "string"}}));
+            }
+        }
         for name in ["project_id", "id", "run"] {
             if route.path.contains(&format!("{{{name}}}")) {
                 parameters.push(object([
@@ -576,6 +588,11 @@ fn main() {
     let bearer = object([("type", "http".into()), ("scheme", "bearer".into())]);
     let schemes = object([
         ("bearerAuth", bearer),
+        ("peerSession", json!({"type": "apiKey", "in": "header", "name": "Authorization",
+            "description": "Peer followed by a space and the linked computer's session token."})),
+        ("peerSignature", json!({"type": "apiKey", "in": "header",
+            "name": fw_contract::peer_identity::HEADER_PEER_SIGNATURE,
+            "description": "Ed25519 signature of the canonical orbis-peer-v1 request."})),
         (SESSION, cookie("fw_session")),
         (STAGING_SESSION, cookie("fw_session_staging")),
     ]);

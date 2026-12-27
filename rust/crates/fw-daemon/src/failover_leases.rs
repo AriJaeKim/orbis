@@ -39,6 +39,10 @@ const LEGACY_TTL_SECS: u64 = 45;
 /// An owner stops this long after it began asking for votes. The 6 s to
 /// `TTL_SECS` cover clock drift and a pause between the check and the launch.
 const OWNER_WINDOW_MS: u64 = 26_000;
+/// Hard revocation independent of renewals, including a blocked RPC. Keep the
+/// earlier dispatch cutoff and the standby's longer takeover delay intact.
+const DEAD_MAN_MS: u64 = 30_000;
+const _: () = assert!(OWNER_WINDOW_MS < DEAD_MAN_MS && DEAD_MAN_MS < TTL_SECS * MS_PER_SEC);
 /// Renew through the witness from this age. Leaves time for one slow attempt
 /// and one missed 10 s poll before the owner window ends.
 const WITNESS_RENEW_AFTER_MS: u64 = 8_000;
@@ -316,9 +320,29 @@ impl Fence {
         seen.updated_at_secs.checked_add(i64::try_from(elapsed).ok()?)
     }
 
+    /// Check under the same mutex that publishes a new vote. A stale tick
+    /// cannot clear a newer epoch. Losing the clock also revokes authority.
+    fn live_authority(&self, slot: &mut Option<Authority>) -> Option<Authority> {
+        let ready = (*slot)?;
+        let elapsed = self.boot_ms().and_then(|now| now.checked_sub(ready.started_ms));
+        if elapsed.is_none_or(|age| age >= DEAD_MAN_MS) {
+            *slot = None;
+            return None;
+        }
+        Some(ready)
+    }
+
+    fn authority(&self) -> Option<Authority> {
+        self.live_authority(&mut *self.ready.lock().ok()?)
+    }
+
+    fn try_authority(&self) -> Option<Authority> {
+        self.live_authority(&mut *self.ready.try_lock().ok()?)
+    }
+
     /// How old this process's right to launch under `lease` is, if it has one.
     fn authority_age_ms(&self, node: &str, lease: &Lease) -> Option<u64> {
-        self.age_at(node, lease, (*self.ready.lock().ok()?)?)
+        self.age_at(node, lease, self.authority()?)
     }
 
     fn age_at(&self, node: &str, lease: &Lease, ready: Authority) -> Option<u64> {
@@ -329,7 +353,7 @@ impl Fence {
     }
 
     fn holds(&self, node: &str, lease: &Lease) -> bool {
-        self.ready.lock().ok().and_then(|slot| *slot)
+        self.authority()
             .is_some_and(|ready| self.holds_at(node, lease, ready))
     }
 
@@ -436,7 +460,7 @@ impl WorkloadBalancer {
     /// can_dispatch on failure: that would wait on the same busy cache or vote.
     pub(crate) fn check_refill_before_write(&self, id: &str, stamp: Option<i64>) -> Result<(), &'static str> {
         let group = self.try_lease_links().ok_or("lease_fenced")?;
-        let state = self.admission_with(&group, || *self.fence.ready.try_lock().ok()?)
+        let state = self.admission_with(&group, || self.fence.try_authority())
             .ok_or("lease_fenced")?;
         match (state, stamp) {
             (None, None) => Ok(()),

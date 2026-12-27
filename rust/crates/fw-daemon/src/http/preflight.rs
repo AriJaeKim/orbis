@@ -204,7 +204,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources
-                | Resource::Peers
+                | Resource::Peers | Resource::PeerEstop
                 | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
                 | Resource::DelegationBalance
                 | Resource::SlotRefillPools
@@ -364,7 +364,7 @@ pub(super) fn preflight_head<'a>(
     {
         return Err(error(403, "local_session_required"));
     }
-    if res == Resource::Peers && head.query.is_some() && !peers::local_transfer(head)
+    if (res == Resource::PeerEstop || (res == Resource::Peers && head.query.is_some() && !peers::local_transfer(head)))
         && !matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..)))
     {
         return Err(error(403, "peer_session_required"));

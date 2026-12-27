@@ -11,6 +11,7 @@ import {
   type FleetSharingPatch,
   type PeerSharingOverrides,
 } from "../daemonApi";
+import { PeerSecurityCard, type PeerSecurityCardProps } from "./PeerSecurityCard";
 import "./fleetMeshSharing.css";
 
 export const FLEET_MESH_SHARING_CARD_ID = "fleet-mesh-sharing";
@@ -41,6 +42,7 @@ export interface FleetMeshSharingCardProps {
   initialData?: FleetPeersResponse;
   loadPeers?: () => Promise<FleetPeersResponse>;
   saveSharing?: (patch: FleetSharingPatch) => Promise<FleetSharingConfig>;
+  peerSecurity?: PeerSecurityCardProps;
 }
 
 function isTailscaleCgnatIp(ip: string): boolean {
@@ -408,6 +410,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
             Legacy daemon response detected: defaults are synced with share_tailscale_local_llms.
           </p>
         )}
+        <PeerSecurityCard {...props.peerSecurity} />
       </div>
     </CollapsibleCard>
   );

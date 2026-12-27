@@ -81,6 +81,36 @@ pub(in super::super) fn witnessed() -> (Node, Node, Arc<Memory>, Arc<Memory>) {
     (a, b, wa, wb)
 }
 
+#[test]
+fn dead_man_drops_authority_even_during_a_stalled_poll() {
+    let (a, b) = pair([None, None]);
+    assert!(a.run("before"));
+    link(&a, &b, false);
+    a.b.fence.polling.store(true, Ordering::Release);
+    a.clock.step_wall(-WALL_MS);
+    a.clock.advance(DEAD_MAN_MS - 1);
+    assert!(!a.b.can_dispatch()); // earlier 26 s launch cutoff
+    assert!(a.b.fence.authority().is_some());
+    a.clock.advance(1);
+    a.b.poll_lease();
+    assert!(a.b.fence.ready.lock().unwrap().is_none());
+    assert!(!a.run("after"));
+    assert!(!a.b.holds_reservation("backlog", "before", 0));
+    assert_eq!(a.b.check_refill_before_write("before", Some(0)), Err("lease_fenced"));
+    link(&a, &b, true);
+    assert!(a.poll() && a.b.can_dispatch());
+}
+
+#[test]
+fn dead_man_on_resume_revokes_without_waiting_for_poll() {
+    let (a, _) = pair([None, None]);
+    a.clock.step_wall(WALL_MS);
+    assert!(a.b.can_dispatch());
+    a.clock.advance(DEAD_MAN_MS);
+    assert!(!a.b.can_dispatch());
+    assert!(a.b.fence.ready.lock().unwrap().is_none());
+}
+
 fn partition(a: &Node, b: &Node, phase: [u64; 2], b_first: bool) -> [u64; 2] {
     partition_with(a, b, phase, b_first, |_, _| {})
 }

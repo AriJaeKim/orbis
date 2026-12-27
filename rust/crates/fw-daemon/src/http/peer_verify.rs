@@ -6,7 +6,7 @@
 use super::*;
 use crate::peer_identity::{
     PeerVerifyError, VerifiedPeerRequest, config, headers, keys::HostKeyStore, replay::ReplayError,
-    trust::TrustStoreError, verify_incoming_envelope,
+    session, trust::TrustStoreError, verify_incoming_envelope,
 };
 use fw_contract::peer_identity::{DEFAULT_MAX_CLOCK_SKEW_SECS, PeerVerifyMode};
 use fw_core::peer_envelope::{CanonicalRequest, PeerEnvelopeError};
@@ -136,12 +136,15 @@ pub(super) fn guard(
     remote_or_forwarded: bool,
     token: Option<&BearerToken>,
 ) -> Result<Option<VerifiedPeerRequest>, Response> {
-    let Some(store) = toggles else {
-        return Ok(None);
-    };
+    let estop = res == Some(Resource::PeerEstop);
     let head_bytes = &raw[..head.body_start.min(raw.len())];
     let target = request_target(head_bytes).unwrap_or(head.path);
     let envelope = headers::parse(head_bytes, head.method, target);
+    let svid = matches!(&envelope, Ok(Some(e)) if e.key_id.starts_with(session::PREFIX));
+    let strict = estop || svid;
+    let Some(store) = toggles else {
+        return if strict { Err(error(403, "peer_identity_missing")) } else { Ok(None) };
+    };
     let bearer_peer = remote_or_forwarded
         && has_bearer_auth(head)
         && !is_scoped_browser_bearer(res, head, token);
@@ -151,7 +154,7 @@ pub(super) fn guard(
     if matches!(envelope, Ok(None))
         && auth::peer_id(head).is_none()
         && !bearer_peer
-        && !peer_scope
+        && !peer_scope && !strict
     {
         return Ok(None);
     }
@@ -168,26 +171,29 @@ pub(super) fn guard(
                 "peer_identity_missing",
                 "this computer has no signing identity".into(),
             )),
-            Some(local) => verify_incoming_envelope(
-                root,
-                &local.peer_id,
-                &envelope,
-                CanonicalRequest {
-                    method: head.method,
-                    path: target,
-                    raw_body: head.body,
-                },
-                now,
-                DEFAULT_MAX_CLOCK_SKEW_SECS,
-            )
-            .map_err(|error| (code(&error), error.to_string())),
+            Some(local) => {
+                let verify = if svid { session::verify } else { verify_incoming_envelope };
+                verify(
+                    root,
+                    &local.peer_id,
+                    &envelope,
+                    CanonicalRequest {
+                        method: head.method,
+                        path: target,
+                        raw_body: head.body,
+                    },
+                    now,
+                    DEFAULT_MAX_CLOCK_SKEW_SECS,
+                )
+                .map_err(|error| (code(&error), error.to_string()))
+            }
         },
     };
     let (code, reason) = match checked {
         Ok(verified) => return Ok(Some(verified)),
         Err(failure) => failure,
     };
-    let mode = verify_mode(Some(store));
+    let mode = if strict { PeerVerifyMode::Require } else { verify_mode(Some(store)) };
     if !res.is_some_and(preflight::is_auth_exempt) {
         record(
             root,
@@ -351,7 +357,33 @@ pub(super) fn refuses_stream(
     }
 }
 
-/// Sign a config sync reply to a verified computer.
+/// A pinned key alone cannot speak for a different linked peer's login.
+/// This check is mandatory for remote ESTOP, including in Observe mode.
+pub(super) fn estop_signer<'a>(
+    verified: Option<&'a VerifiedPeerRequest>,
+    token: Option<&BearerToken>,
+    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
+    toggles: Option<&ToggleStore>,
+    live: Option<&crate::live_routes::LiveServices>,
+) -> Result<&'a VerifiedPeerRequest, Response> {
+    let peer = verified.ok_or_else(|| error(403, "peer_signature_missing"))?;
+    let store = toggles.ok_or_else(|| error(403, "peer_identity_missing"))?;
+    let balancer = balancer.ok_or_else(|| error(503, "balance_unavailable"))?;
+    let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
+    let names = peers::allowed_inbound_links(token, balancer, live, &sharing, false)
+        .ok_or_else(|| error(403, "service_sharing_disabled"))?;
+    if matches!(names.as_slice(), [name] if name.eq_ignore_ascii_case(&peer.sender_peer_id)) {
+        return Ok(peer);
+    }
+    record_external_failure(
+        store.state_dir(), Utc::now().timestamp().max(0) as u64, "peer_sender_mismatch",
+        format!("ESTOP signer {} does not match a unique linked peer", peer.sender_peer_id),
+        "POST", "/v1/peers/estop", PeerVerifyMode::Require,
+    );
+    Err(error(403, "peer_sender_mismatch"))
+}
+
+/// Advertise RAM sessions to authenticated peers and sign config sync replies.
 pub(super) fn seal_reply(
     toggles: Option<&ToggleStore>,
     verified: Option<&VerifiedPeerRequest>,
@@ -361,11 +393,16 @@ pub(super) fn seal_reply(
     let (Some(store), Some(peer)) = (toggles, verified) else {
         return;
     };
-    if head.path != "/v1/peers" || head.query != Some("scope=config_sync") || response.status != 200
-    {
+    if head.path != "/v1/peers" || !peers::peer_scope(head) || response.status != 200 {
         return;
     }
     let now = Utc::now().timestamp().max(0) as u64;
+    if let Some(id) = session::mint(store.state_dir(), peer, now) {
+        response.headers.push((session::HEADER, id));
+    }
+    if head.query != Some("scope=config_sync") {
+        return;
+    }
     if let Some(signed) = config::sign_reply(
         store.state_dir(),
         &peer.sender_peer_id,
@@ -400,6 +437,8 @@ fn code(error: &PeerVerifyError) -> &'static str {
     use PeerEnvelopeError as E;
     use TrustStoreError as T;
     match error {
+        PeerVerifyError::UnknownSession => "session_unknown",
+        PeerVerifyError::InvalidSession => "peer_session_invalid",
         PeerVerifyError::Envelope(E::WrongReceiver) => "peer_wrong_receiver",
         PeerVerifyError::Envelope(E::BodyHashMismatch) => "peer_body_mismatch",
         PeerVerifyError::Envelope(E::BadSignature) => "peer_signature_invalid",

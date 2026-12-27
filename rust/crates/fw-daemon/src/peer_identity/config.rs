@@ -14,10 +14,12 @@ use std::path::Path;
 const REPLY_METHOD: &str = "REPLY";
 pub(crate) const TARGET: &str = "/v1/peers?scope=config_sync";
 
-fn reply(body: &[u8]) -> CanonicalRequest<'_> {
+pub(crate) const RECONCILE: &str = "/v1/peers?scope=reconcile";
+
+fn reply<'a>(path: &'static str, body: &'a [u8]) -> CanonicalRequest<'a> {
     CanonicalRequest {
         method: REPLY_METHOD,
-        path: TARGET,
+        path,
         raw_body: body,
     }
 }
@@ -29,7 +31,18 @@ pub(crate) fn sign_reply(
     body: &[u8],
     now_secs: u64,
 ) -> Option<[(&'static str, String); 7]> {
-    headers::sign(root, receiver, reply(body), now_secs).map(|envelope| headers::encode(&envelope))
+    sign_for(TARGET, root, receiver, body, now_secs)
+}
+
+pub(crate) fn sign_for(
+    path: &'static str,
+    root: &Path,
+    receiver: &str,
+    body: &[u8],
+    now_secs: u64,
+) -> Option<[(&'static str, String); 7]> {
+    headers::sign(root, receiver, reply(path, body), now_secs)
+        .map(|envelope| headers::encode(&envelope))
 }
 
 /// Accept a reply only when `expected_sender` signed these exact bytes for this computer.
@@ -40,19 +53,33 @@ pub(crate) fn verify_reply(
     body: &[u8],
     now_secs: u64,
 ) -> Result<VerifiedPeerRequest, String> {
+    verify_for(TARGET, root, expected_sender, head, body, now_secs)
+}
+
+pub(crate) fn verify_for(
+    path: &'static str,
+    root: &Path,
+    expected_sender: &str,
+    head: &[u8],
+    body: &[u8],
+    now_secs: u64,
+) -> Result<VerifiedPeerRequest, String> {
     let local = HostKeyStore::load_public_view_cached(root)
         .ok_or("this computer has no signing identity")?;
-    let envelope = headers::parse(head, REPLY_METHOD, TARGET)
+    let envelope = headers::parse(head, REPLY_METHOD, path)
         .map_err(|error| format!("reply signature headers: {error:?}"))?
         .ok_or("reply is unsigned")?;
-    if !envelope.sender_peer_id.eq_ignore_ascii_case(expected_sender) {
+    if !envelope
+        .sender_peer_id
+        .eq_ignore_ascii_case(expected_sender)
+    {
         return Err("reply was signed by a different computer".into());
     }
     verify_incoming_envelope(
         root,
         &local.peer_id,
         &envelope,
-        reply(body),
+        reply(path, body),
         now_secs,
         DEFAULT_MAX_CLOCK_SKEW_SECS,
     )

@@ -132,6 +132,7 @@ export const V1_ROUTES = Object.freeze({
   getPairingSessions: "/v1/pairing/sessions",
   getPeers: "/v1/peers",
   postPeers: "/v1/peers",
+  postPeersEstop: "/v1/peers/estop",
   getPeersIdentity: "/v1/peers/identity",
   postPeersIdentityHost: "/v1/peers/identity/host",
   postPeersIdentityPin: "/v1/peers/identity/pin",

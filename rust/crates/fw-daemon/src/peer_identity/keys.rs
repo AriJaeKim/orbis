@@ -217,12 +217,19 @@ impl HostSigningKey {
         timestamp_secs: u64,
         nonce: [u8; NONCE_BYTES],
     ) -> Result<PeerEnvelope, PeerEnvelopeError> {
+        self.sign_as(request, receiver_peer_id, timestamp_secs, nonce, &self.key_id)
+    }
+
+    pub(super) fn sign_as(
+        &self, request: CanonicalRequest<'_>, receiver_peer_id: &str, timestamp_secs: u64,
+        nonce: [u8; NONCE_BYTES], signed_key_id: &str,
+    ) -> Result<PeerEnvelope, PeerEnvelopeError> {
         let signing_key = SigningKey::from_bytes(&self.seed.0);
         PeerEnvelope::sign(
             request,
             &self.peer_id,
             receiver_peer_id,
-            &self.key_id,
+            signed_key_id,
             timestamp_secs,
             nonce,
             &signing_key,

@@ -306,7 +306,7 @@ fn send(
     name: &str,
     message: &impl Serialize,
     healthy: bool,
-    current: impl FnOnce() -> bool,
+    current: impl Fn() -> bool,
 ) -> bool {
     if !linked(b, root, name, healthy) {
         return false;

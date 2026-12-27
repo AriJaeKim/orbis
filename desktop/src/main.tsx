@@ -6,6 +6,7 @@ import { installChunkLoadRecovery } from "./chunkLoadRecovery";
 import { MemoryPressureBanner } from "./components/MemoryPressureBanner";
 import "./styles.css";
 import "./styles/perf.css";
+import "./components/glass-theme/applySavedInterfaceStyle";
 
 installChunkLoadRecovery();
 

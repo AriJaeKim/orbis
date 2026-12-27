@@ -9,6 +9,7 @@ pub mod config;
 pub(crate) mod headers;
 pub mod keys;
 pub mod replay;
+pub(crate) mod session;
 pub mod trust;
 
 const PEER_IDENTITY_DIR: &str = "peer_identity";
@@ -26,6 +27,7 @@ pub struct VerifiedPeerRequest {
     pub receiver_peer_id: String,
     pub key_id: String,
     pub timestamp_secs: u64,
+    pub(crate) via_session: bool,
 }
 
 /// Unified verification error for an incoming signed peer request.
@@ -34,6 +36,8 @@ pub enum PeerVerifyError {
     Envelope(PeerEnvelopeError),
     Trust(TrustStoreError),
     Replay(ReplayError),
+    InvalidSession,
+    UnknownSession,
 }
 
 impl fmt::Display for PeerVerifyError {
@@ -41,6 +45,8 @@ impl fmt::Display for PeerVerifyError {
         match self {
             Self::Envelope(err) => write!(f, "peer envelope rejected: {err}"),
             Self::Trust(err) => write!(f, "peer trust rejected: {err}"),
+            Self::InvalidSession => f.write_str("invalid peer session"),
+            Self::UnknownSession => f.write_str("unknown or expired peer session"),
             Self::Replay(err) => write!(f, "peer replay rejected: {err}"),
         }
     }
@@ -122,6 +128,7 @@ pub fn verify_incoming_envelope(
         receiver_peer_id: envelope.receiver_peer_id.clone(),
         key_id: envelope.key_id.clone(),
         timestamp_secs: envelope.timestamp_secs,
+        via_session: false,
     })
 }
 

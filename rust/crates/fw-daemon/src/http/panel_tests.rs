@@ -119,6 +119,9 @@ fn panel_routes_auth_and_persisted_round_trips() {
     assert_eq!(ui_theme_saved["sidebar_rows"]["density"], "compact");
     assert_eq!(ui_theme_saved["sidebar_rows"]["show_snippet"], false);
     assert_eq!(read("/v1/ui/theme"), ui_theme_saved);
+    let material = write("PATCH", "/v1/ui/theme", json!({"interface_style": "material"}));
+    assert_eq!(material["interface_style"], "material");
+    assert_eq!(read("/v1/ui/theme"), material);
     let skills = "/v1/skills";
     assert_eq!(read(skills)["configured"], false);
     let entry = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});

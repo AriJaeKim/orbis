@@ -45,7 +45,7 @@ pub const THEME_PRESETS: [&str; 8] = [
     "high-contrast",
     "xreal-hud",
 ];
-pub const INTERFACE_STYLES: [&str; 3] = ["gallery", "instrument", "glass"];
+pub const INTERFACE_STYLES: [&str; 4] = ["gallery", "instrument", "glass", "material"];
 pub const SIDEBAR_DENSITIES: [&str; 3] = ["compact", "comfortable", "spacious"];
 
 /// Orders read-modify-write updates in this process; the sidecar lock orders

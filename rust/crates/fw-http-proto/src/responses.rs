@@ -133,22 +133,41 @@ pub fn tagged_bytes(
     tag: &str,
     cache: &'static str,
 ) -> Response {
-    let mut response = if head.if_none_match.is_some_and(|h| none_match(h, tag)) {
-        Response {
-            status: 304,
-            headers: base_headers(cache),
-            body: Vec::new(),
-        }
-    } else {
-        let mut response = json_with_cache(200, body.to_vec(), cache);
-        response
-            .headers
-            .extend(coding.map(|name| ("Content-Encoding", name.into())));
-        response
-    };
-    response.headers.push(("Vary", "Accept-Encoding".into()));
-    response.headers.push(("ETag", tag.into()));
+    let mut response = tagged_headers(head, body.len(), coding, tag, cache);
+    if response.status == 200 {
+        response.body = body.to_vec();
+    }
     response
+}
+
+/// Headers for a separately owned wire body. Send the body only for a 200.
+pub fn tagged_headers(
+    head: &Head<'_>,
+    len: usize,
+    coding: Option<&'static str>,
+    tag: &str,
+    cache: &'static str,
+) -> Response {
+    let mut headers = base_headers(cache);
+    let hit = head.if_none_match.is_some_and(|h| none_match(h, tag));
+    if !hit {
+        headers.push(("Content-Type", "application/json".into()));
+        if coding.is_none() {
+            headers.push(("Content-Length", len.to_string()));
+        }
+    }
+    headers.push(("Vary", "Accept-Encoding".into()));
+    if !hit && let Some(name) = coding {
+        // encode_api_json replaces the original length after adding Vary.
+        headers.push(("Content-Length", len.to_string()));
+        headers.push(("Content-Encoding", name.into()));
+    }
+    headers.push(("ETag", tag.into()));
+    Response {
+        status: if hit { 304 } else { 200 },
+        headers,
+        body: Vec::new(),
+    }
 }
 
 pub fn json_etag_response(value: &Value, head: &Head<'_>) -> Response {

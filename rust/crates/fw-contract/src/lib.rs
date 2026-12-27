@@ -115,6 +115,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/fleet/threads", Ui, "Read live threads grouped by computer", true),
     route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
     route("GET", "/v1/peers", Ui, "Read linked computers, workers, roles and config sync status", true),
+    route("POST", "/v1/peers/estop", Internal, "Engage the local emergency stop from a signed linked peer", true),
     route("GET", "/v1/peers/identity", Ui, "Read this computer's public signing identity and pinned peers", true),
     route("POST", "/v1/peers/identity/host", Ui, "Create or rotate this computer's signing key", true),
     route("POST", "/v1/peers/identity/pin", Ui, "Pin a linked computer's public key", true),

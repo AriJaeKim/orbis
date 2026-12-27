@@ -315,6 +315,7 @@ export type V1Requests = {
   postPairingApprove: PairingApproveRequest;
   postPairingBegin: PairingBeginRequest;
   postPairingDisconnect: PairingDisconnectRequest;
+  postPeersEstop: EstopRequest;
   postPreviewFetch: PreviewFetchRequest;
   postPreviewSnapshot: PreviewSnapshotRequest;
   postProjectsProjectIdMemory: CreateProjectMemory;
@@ -398,6 +399,7 @@ export type V1Responses = {
   postPairingBegin: PairingGrant;
   postPairingDisconnect: PairingDisconnected;
   getPairingSessions: PairingSessions;
+  postPeersEstop: EstopStatus;
   postPreviewFetch: PreviewFetchResponse;
   postPreviewSnapshot: PreviewSnapshotResponse;
   getProjectsProjectIdMemory: ProjectMemoryList;

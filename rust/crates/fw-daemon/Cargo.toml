@@ -27,6 +27,7 @@ default = ["onnx-decision"]
 onnx-decision = ["fw-ml-onnx/inference"]
 
 [dependencies]
+arc-swap = "=1.9.5"
 fw-ml-onnx = { path = "../fw-ml-onnx" }
 fw-http-proto = { path = "../fw-http-proto" }
 fw-auth = { path = "../fw-auth" }

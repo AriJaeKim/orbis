@@ -23,6 +23,7 @@ pub(super) enum Resource<'a> {
     Health,
     Capabilities,
     Estop,
+    PeerEstop,
     WakeStatus,
     WakePoll,
     WakeDelivery,
@@ -371,12 +372,13 @@ fn steer_ack(body: &[u8]) -> bool {
 impl Resource<'_> {
     // Both the socket server (including its short-circuit handlers) and the
     // in-process router call this after authentication and body preflight.
-    pub(super) fn estop_response(
+    pub(super) fn estop_response<'a>(
         self,
         head: &Head<'_>,
         store: EstopStore<'_>,
         events: Option<&crate::sse::EventBus>,
         now: DateTime<Utc>,
+        signer: impl FnOnce() -> Result<&'a crate::peer_identity::VerifiedPeerRequest, Response>,
     ) -> Option<Response> {
         use crate::estop;
         let live_clarify = self == Self::Clarify && store.live_clarify;
@@ -395,7 +397,7 @@ impl Resource<'_> {
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
                 | Self::MergeTrainPlan | Self::MergeTrainBuild
         ) || (self == Self::PromptSteer && !steer_ack(head.body)));
-        if self != Self::Estop && !admission {
+        if !matches!(self, Self::Estop | Self::PeerEstop) && !admission {
             return None;
         }
         let resolved = match store.dir() {
@@ -419,7 +421,14 @@ impl Resource<'_> {
         } else {
             None
         };
-        let result = if mutation {
+        let result = if self == Self::PeerEstop {
+            if head.method != "POST" { return Some(error(405, "method_not_allowed")); }
+            let peer = match signer() {
+                Ok(peer) => peer,
+                Err(response) => return Some(response),
+            };
+            estop::audit::engage_peer(dir, peer, reason, now)
+        } else if mutation {
             estop::audit::mutate(dir, head.method == "POST", reason, now)
         } else {
             Ok(estop::status(dir))
@@ -480,7 +489,7 @@ mod estop_tests {
         live.daemon_dir = Some(tmp.path().join("missing"));
         let store = RouteServices { live_services: Some(&live), ..Default::default() }.estop_store(None);
         let head = parse_head(b"DELETE /v1/estop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
-        let response = Resource::Estop.estop_response(&head, store, None, Utc::now()).unwrap();
+        let response = Resource::Estop.estop_response(&head, store, None, Utc::now(), || unreachable!()).unwrap();
         assert_error(response, 503, "estop_store_error");
     }
 
@@ -495,7 +504,7 @@ mod estop_tests {
         for (method, active) in [("POST", true), ("DELETE", false)] {
             let raw = format!("{method} /v1/estop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
             let head = parse_head(raw.as_bytes()).unwrap();
-            let response = Resource::Estop.estop_response(&head, store, Some(&bus), Utc::now()).unwrap();
+            let response = Resource::Estop.estop_response(&head, store, Some(&bus), Utc::now(), || unreachable!()).unwrap();
             assert_eq!(response.status, 200);
             let Some(RecvOutcome::Event(event)) = stream.try_recv() else { panic!("missing update") };
             let LiveEvent::LocalReadingUpdated { snapshot, .. } = &event.event else { panic!("wrong event") };
@@ -540,7 +549,7 @@ mod estop_tests {
         let services = RouteServices { wake_router: router.as_ref(), ..Default::default() };
         let store = services.estop_store(None);
         let head = parse_head(b"POST /v1/wake/poll HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
-        let poll = || Resource::WakePoll.estop_response(&head, store, None, Utc::now());
+        let poll = || Resource::WakePoll.estop_response(&head, store, None, Utc::now(), || unreachable!());
         assert!(poll().is_none());
         crate::estop::engage(dir, None, Utc::now()).unwrap();
         assert_error(poll().unwrap(), 503, crate::estop::BLOCKED);
@@ -717,7 +726,7 @@ mod estop_tests {
             let raw = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
             let head = parse_head(raw.as_bytes()).unwrap();
             let res = worktree_routes::request_resource(&head).unwrap();
-            assert!(res.estop_response(&head, store, None, Utc::now()).is_none(), "{path}");
+            assert!(res.estop_response(&head, store, None, Utc::now(), || unreachable!()).is_none(), "{path}");
         }
     }
 

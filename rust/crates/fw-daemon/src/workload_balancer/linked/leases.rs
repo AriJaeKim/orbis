@@ -9,6 +9,11 @@ impl WorkloadBalancer {
     }
 
     #[cfg(test)]
+    pub(crate) fn simulated_endpoint(&self, endpoint: PeerEndpoint) {
+        self.cache().links.insert(endpoint.name.clone(), endpoint);
+    }
+
+    #[cfg(test)]
     pub(crate) fn simulated_named_link(&self, name: &str, ip: &str) {
         let mut cache = self.cache();
         cache.link_refresh.running = true;

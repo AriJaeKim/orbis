@@ -104,12 +104,29 @@ pub(crate) fn sign(
     request: CanonicalRequest<'_>,
     now_secs: u64,
 ) -> Option<PeerEnvelope> {
+    sign_with_session(root, receiver, request, now_secs, true)
+}
+
+pub(crate) fn sign_with_session(
+    root: &Path,
+    receiver: &str,
+    request: CanonicalRequest<'_>,
+    now_secs: u64,
+    allow_session: bool,
+) -> Option<PeerEnvelope> {
     let identity = HostKeyStore::load_public_view_cached(root)?;
     let signed = HostKeyStore::load_or_create(root, &identity.peer_id, now_secs)
         .map_err(|error| error.to_string())
         .and_then(|key| {
+            let receiver = receiver.to_ascii_lowercase();
+            if allow_session && request.method != "REPLY" && request.path.starts_with("/v1/peers?scope=")
+                && let Some((id, nonce)) = super::session::next(root, &receiver, key.key_id())
+            {
+                return key.sign_as(request, &receiver, now_secs, nonce, &id)
+                    .map_err(|error| error.to_string());
+            }
             let nonce = generate_nonce().map_err(|error| error.to_string())?;
-            key.sign_request(request, &receiver.to_ascii_lowercase(), now_secs, nonce)
+            key.sign_request(request, &receiver, now_secs, nonce)
                 .map_err(|error| error.to_string())
         });
     signed

@@ -2,6 +2,8 @@
 //! Never forward a local session, or aggregate remote rows into the outbound report.
 use super::*;
 mod thread_proxy;
+#[path = "peer_reconciliation.rs"]
+pub(crate) mod reconciliation;
 use crate::live_routes::LiveServices;
 use crate::model_catalog_routes::{LocalProbe, ModelCatalogProbe};
 use crate::resource_telemetry::ResourceTelemetry;
@@ -74,7 +76,7 @@ pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
         ("GET", Some("scope=local" | "scope=projects" | "scope=lease" | "scope=config_sync"))
         | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync"
-            | "scope=backlog_claim" | "scope=thread_inspect" | "scope=thread_send")) => true,
+            | "scope=backlog_claim" | "scope=thread_inspect" | "scope=thread_send" | "scope=reconcile")) => true,
         ("GET", Some(query)) => result_id(query).is_some() || crate::config_sync::ref_prefix(query).is_some(),
         _ => false,
     }
@@ -111,6 +113,7 @@ fn shared_projects(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 enum Change {
+    Estop { node_id: String, reason: Option<String> },
     YieldLease,
     Link {
         url: String,
@@ -127,11 +130,21 @@ enum Change {
         role: fw_core::config_sync::PeerRole,
     },
     SyncConfig,
+    Reconcile { node_id: String, project: String },
 }
 
 pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
     let mut role_error = None;
     let revoked = match parse_json_body_with_limit(body, 8192)? {
+        Change::Estop { node_id, reason } => {
+            let endpoint = b.sync_links().ok_or_else(|| error(503, "peer_store_unavailable"))?
+                .remove(&node_id).ok_or_else(|| error(404, "unknown_peer"))?;
+            let store = ToggleStore::new(b.state_dir());
+            let receipt = crate::tailnet_dispatch::estop(&store, &endpoint, reason)?;
+            return Ok(json_response(200, &json!({
+                "schema_version": SCHEMA_VERSION, "node_id": node_id, "receipt": receipt
+            })));
+        }
         Change::YieldLease => {
             let notified = b.yield_lease().ok_or_else(|| error(409, "lease_fenced"))?;
             return Ok(json_response(200, &json!({
@@ -163,6 +176,9 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
         Change::SetRole { node_id, role } => {
             b.set_sync_role(node_id.as_deref(), role).map_err(sync_error)?;
             None
+        }
+        Change::Reconcile { node_id, project } => {
+            return reconciliation::initiate(b, &node_id, &project);
         }
         Change::SyncConfig => {
             b.sync_config();
@@ -634,6 +650,14 @@ pub(super) fn respond(
                 crate::t3_handoff::receive(live.ok_or_else(||error(503,"t3_unavailable"))?,b,&sender,record)
                     .map_err(|code|error(409,code))?;
                 Ok(json_response(200,&json!({"schema_version":SCHEMA_VERSION,"accepted":true})))
+            }
+            ("POST", Some("scope=reconcile")) => {
+                let name = linked_peer("unlinked_peer")?;
+                if verified.is_none_or(|v| !v.sender_peer_id.eq_ignore_ascii_case(&name)) {
+                    return Err(error(403, "verified_link_required"));
+                }
+                let store = toggles.ok_or_else(|| error(503, "backlog_unavailable"))?;
+                reconciliation::receive(store, &name, head.body)
             }
             ("POST", Some("scope=backlog_claim")) => {
                 let name = linked_peer("unlinked_peer")?;

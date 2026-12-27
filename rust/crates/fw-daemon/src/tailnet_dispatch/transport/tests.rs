@@ -277,7 +277,7 @@ fn stale_get_resigns_the_retry_with_a_fresh_nonce() {
             "GET",
             "/healthz",
             &[],
-        )
+        ).0
     };
     assert_eq!(rpc.send(head, &[], true, || Some(())).unwrap().status, 200);
     server.join().unwrap();
