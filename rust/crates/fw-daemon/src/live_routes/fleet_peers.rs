@@ -260,12 +260,23 @@ pub(super) fn effective_peer_local_llms(sharing: &FleetSharingConfig, peer: &Fle
 struct TailscaleCache {
     nodes: Vec<FleetPeer>,
     last_fetched: Option<Instant>,
+    last_failure: Option<Instant>,
     in_flight: bool,
     probed_peers: BTreeSet<String>,
 }
 
 impl TailscaleCache {
     fn begin_refresh(&mut self, ttl: Duration, sharing: &FleetSharingConfig) -> bool {
+        // Allow one extra refresh interval on failure, measured from success.
+        if self.last_fetched.is_some_and(|ts| ts.elapsed() >= ttl * 2) {
+            self.nodes.clear();
+            self.probed_peers.clear();
+            self.last_fetched = None;
+            TailscalePeersBackend::record_peer_relay_state(&[]);
+        }
+        if self.last_failure.is_some_and(|ts| ts.elapsed() < ttl.min(Duration::from_secs(5))) {
+            return false;
+        }
         let stale = self.last_fetched.is_none_or(|ts| ts.elapsed() >= ttl)
             || self.nodes.iter().any(|node| {
                 effective_peer_local_llms(sharing, node)
@@ -419,10 +430,13 @@ impl TailscalePeersBackend {
             .name("fw-tailscale-probe".into())
             .spawn(move || {
                 let sharing = fleet_sharing();
-                let mut nodes = probe()
-                    .as_deref()
-                    .map(parse_tailscale_status_json)
-                    .unwrap_or_default();
+                let Some(bytes) = probe() else {
+                    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.last_failure = Some(Instant::now());
+                    guard.in_flight = false;
+                    return;
+                };
+                let mut nodes = parse_tailscale_status_json(&bytes);
                 TailscalePeersBackend::record_peer_relay_state(&nodes);
                 let mut probed_peers = BTreeSet::new();
                 for node in &mut nodes {
@@ -437,6 +451,7 @@ impl TailscalePeersBackend {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.nodes = nodes;
                 guard.last_fetched = Some(Instant::now());
+                guard.last_failure = None;
                 guard.in_flight = false;
                 guard.probed_peers = probed_peers;
             })
@@ -521,8 +536,11 @@ mod localapi_tests {
     }
 
     #[test]
-    fn failed_refresh_clears_cached_peers_without_inventing_offline_nodes() {
-        let backend = TailscalePeersBackend::with_probe_and_ttl(Duration::ZERO, Arc::new(|| None));
+    fn failed_refresh_retains_peers_until_bounded_expiry() {
+        let ttl = TAILSCALE_CACHE_TTL;
+        let backend = TailscalePeersBackend::with_probe_and_ttl(ttl, Arc::new(|| None));
+        let fetched = Instant::now() - ttl;
+        backend.cache.lock().unwrap().last_fetched = Some(fetched);
         backend.cache.lock().unwrap().nodes = parse_tailscale_status_json(
             br#"{"Peer":{"p":{"HostName":"old","Online":true}}}"#,
         );
@@ -533,7 +551,14 @@ mod localapi_tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(backend.cache.lock().unwrap().nodes.is_empty());
+        assert_eq!(backend.list_peers()[0].hostname, "old");
+        assert_eq!(backend.cache.lock().unwrap().last_fetched, Some(fetched));
+        backend.cache.lock().unwrap().last_fetched = Some(Instant::now() - ttl * 2);
+        assert!(backend.list_peers().is_empty());
+    }
+
+    #[test]
+    fn invalid_status_does_not_invent_offline_nodes() {
         for bad in [
             r#"{"Peer":{"p":{"HostName":"unknown"}}}"#,
             r#"{"Peer":{"p":{"Online":"false"}}}"#,
