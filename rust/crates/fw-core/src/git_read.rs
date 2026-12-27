@@ -88,24 +88,9 @@ impl Repository {
             if Instant::now() >= deadline {
                 return None;
             }
-            let repo = repo.ok()?;
-            let path = repo.workdir()?.to_str()?;
-            #[cfg(windows)]
-            let path = path
-                .strip_prefix(r"\\?\")
-                .filter(|path| path.as_bytes().get(1) == Some(&b':'))
-                .unwrap_or(path)
-                .replace('\\', "/");
-            let head = repo.head().ok()?;
-            let id = head
-                .id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| repo.object_hash().null().to_string());
-            let branch = match head.referent_name() {
-                Some(name) => format!("branch {}", name.as_bstr().to_str().ok()?),
-                None => "detached".to_owned(),
+            let Some(record) = repo.ok().and_then(Self::worktree_record) else {
+                continue;
             };
-            let record = format!("worktree {path}\0HEAD {id}\0{branch}\0\0");
             size += record.len();
             if size > cap {
                 return Some((records.concat(), true));
@@ -116,6 +101,26 @@ impl Repository {
             linked.sort();
         }
         Some((records.concat(), false))
+    }
+
+    fn worktree_record(repo: gix::Repository) -> Option<String> {
+        let path = repo.workdir()?.to_str()?;
+        #[cfg(windows)]
+        let path = path
+            .strip_prefix(r"\\?\")
+            .filter(|path| path.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(path)
+            .replace('\\', "/");
+        let head = repo.head().ok()?;
+        let id = head
+            .id()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| repo.object_hash().null().to_string());
+        let branch = match head.referent_name() {
+            Some(name) => format!("branch {}", name.as_bstr().to_str().ok()?),
+            None => "detached".to_owned(),
+        };
+        Some(format!("worktree {path}\0HEAD {id}\0{branch}\0\0"))
     }
 
     /// Recursive name-status -z, without rename detection. An incomplete result

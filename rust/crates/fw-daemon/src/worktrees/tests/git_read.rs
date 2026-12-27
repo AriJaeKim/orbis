@@ -151,6 +151,32 @@ fn shallow_clone() {
 }
 
 #[test]
+fn corrupt_linked_head_does_not_hide_other_worktrees() {
+    let f = TempGitFixture::new("gix-corrupt");
+    git(&f.repo, &["worktree", "add", "-b", "good", "../good"]);
+    let expected = git(&f.repo, &["worktree", "list", "--porcelain", "-z"]);
+    git(&f.repo, &["worktree", "add", "-b", "broken", "../broken"]);
+    let broken = Repository::open(&f.base.join("broken")).unwrap();
+    fs::write(broken.git_dir().join("HEAD"), b"invalid head\n").unwrap();
+    let repo = Repository::open(&f.repo).unwrap();
+    let (actual, truncated) = repo.worktrees(65536, deadline()).unwrap();
+    assert!(!truncated);
+    assert_eq!(actual, expected.as_bytes());
+}
+
+#[test]
+fn workspace_context_discovers_parent_without_loosening_checkout_validation() {
+    let f = TempGitFixture::new("gix-subdir");
+    let subdir = f.repo.join("src/nested");
+    fs::create_dir_all(&subdir).unwrap();
+    assert!(Repository::open(&subdir).is_none());
+    for args in [&["branch", "--show-current"][..], &["rev-parse", "--verify", "HEAD"]] {
+        let actual = crate::workspace_routes::run_git_bounded(&subdir, args).unwrap();
+        assert_eq!(actual, (git(&subdir, args).trim().to_owned(), false));
+    }
+}
+
+#[test]
 fn linked_worktree_and_private_head() {
     let f = TempGitFixture::new("gix-linked");
     git(
@@ -200,7 +226,7 @@ fn rename_is_delete_plus_add() {
 fn unicode_paths() {
     let f = TempGitFixture::new("gix-unicode");
     let base = head(&f.repo);
-    fs::write(f.repo.join("日本語 café.md"), "content").unwrap();
+    fs::write(f.repo.join("æ—¥æœ¬èªž cafÃ©.md"), "content").unwrap();
     git(&f.repo, &["add", "."]);
     git(&f.repo, &["commit", "-m", "unicode"]);
     check_diff(&f.repo, &base);

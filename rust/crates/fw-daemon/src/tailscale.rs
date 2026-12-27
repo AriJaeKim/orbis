@@ -245,14 +245,19 @@ fn unix_cli_status(absent: bool, request: &[u8], deadline: std::time::Instant) -
         SERVE_REQUEST => &["serve", "status", "--json"],
         _ => return None,
     };
+    const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
     let path = [
         "/usr/bin/tailscale",
         "/usr/local/bin/tailscale",
         "/opt/homebrew/bin/tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        MAC_APP,
     ].into_iter().find(|path| Path::new(path).is_file())?;
     deadline.checked_duration_since(Instant::now())?;
-    let mut child = fw_core::child_env::command(path, fw_core::child_env::Child::Tool)
+    let mut command = fw_core::child_env::command(path, fw_core::child_env::Child::Tool);
+    if path == MAC_APP {
+        command.env("TAILSCALE_BE_CLI", "1");
+    }
+    let mut child = command
         .args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().ok()?;
     let stdout = child.stdout.take()?;

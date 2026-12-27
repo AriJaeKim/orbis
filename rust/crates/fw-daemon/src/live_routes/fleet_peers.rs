@@ -69,6 +69,8 @@ pub struct FleetPeer {
     pub rx_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
 }
 
 impl FleetPeer {
@@ -192,6 +194,7 @@ fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> Option<Flee
         active: node.get("Active").and_then(Value::as_bool),
         rx_bytes: node.get("RxBytes").and_then(Value::as_u64),
         tx_bytes: node.get("TxBytes").and_then(Value::as_u64),
+        rtt_ms: crate::tailnet_dispatch::telemetry::status_rtt_ms(node),
     })
 }
 
@@ -266,14 +269,20 @@ struct TailscaleCache {
 }
 
 impl TailscaleCache {
-    fn begin_refresh(&mut self, ttl: Duration, sharing: &FleetSharingConfig) -> bool {
+    fn expire_after_failure(&mut self, ttl: Duration) {
         // Allow one extra refresh interval on failure, measured from success.
-        if self.last_fetched.is_some_and(|ts| ts.elapsed() >= ttl * 2) {
+        if self.last_failure.is_some()
+            && self.last_fetched.is_some_and(|ts| ts.elapsed() >= ttl * 2)
+        {
             self.nodes.clear();
             self.probed_peers.clear();
             self.last_fetched = None;
             TailscalePeersBackend::record_peer_relay_state(&[]);
         }
+    }
+
+    fn begin_refresh(&mut self, ttl: Duration, sharing: &FleetSharingConfig) -> bool {
+        self.expire_after_failure(ttl);
         if self.last_failure.is_some_and(|ts| ts.elapsed() < ttl.min(Duration::from_secs(5))) {
             return false;
         }
@@ -422,6 +431,7 @@ impl TailscalePeersBackend {
 
     fn spawn_refresh(&self) {
         let cache = Arc::clone(&self.cache);
+        let ttl = self.ttl;
         let probe = Arc::clone(&self.probe);
         let fleet_sharing = Arc::clone(&self.fleet_sharing);
         let local_llm_ports = self.local_llm_ports.clone();
@@ -433,6 +443,7 @@ impl TailscalePeersBackend {
                 let Some(bytes) = probe() else {
                     let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.last_failure = Some(Instant::now());
+                    guard.expire_after_failure(ttl);
                     guard.in_flight = false;
                     return;
                 };
@@ -533,6 +544,29 @@ mod localapi_tests {
         // Fresh snapshot without derp-peer replaces and prunes the old entry.
         TailscalePeersBackend::record_peer_relay_state(&[by("lan-peer").clone()]);
         assert!(!TailscalePeersBackend::is_peer_derp_relayed("derp-peer.tail.ts.net"));
+    }
+
+    #[test]
+    fn idle_snapshot_survives_until_failed_probe_completes() {
+        let ttl = TAILSCALE_CACHE_TTL;
+        let backend = TailscalePeersBackend::with_probe_and_ttl(ttl, Arc::new(|| None));
+        {
+            let mut cache = backend.cache.lock().unwrap();
+            cache.nodes = parse_tailscale_status_json(
+                br#"{"Peer":{"p":{"HostName":"idle","Online":true}}}"#,
+            );
+            cache.last_fetched = Some(Instant::now() - ttl * 3);
+        }
+        assert_eq!(backend.list_peers()[0].hostname, "idle");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while backend.cache.lock().unwrap().in_flight {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let cache = backend.cache.lock().unwrap();
+        assert!(cache.last_failure.is_some());
+        assert!(cache.nodes.is_empty());
+        assert!(cache.last_fetched.is_none());
     }
 
     #[test]
