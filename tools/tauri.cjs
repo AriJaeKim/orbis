@@ -5,7 +5,10 @@ const fs = require('node:fs')
 const { prepareInstallers } = require('../desktop/src-tauri/windows/installers.cjs')
 
 function bundleArgs(args, platform = process.platform) {
-  if (platform !== 'win32' || !['build', 'bundle'].includes(args[0]) || args.includes('--no-bundle')) {
+  const command = args.findIndex(arg => arg === '--' || !arg.startsWith('-'))
+  const end = args.indexOf('--')
+  if (platform !== 'win32' || !['build', 'bundle'].includes(args[command]) ||
+      args.slice(command + 1, end < 0 ? undefined : end).includes('--no-bundle')) {
     return args
   }
   const resources = {}
@@ -15,7 +18,7 @@ function bundleArgs(args, platform = process.platform) {
     if (!file.isFile() || !file.size) throw new Error('Invalid Windows release binary ' + source)
     resources[source] = name
   }
-  return [args[0], '--config', JSON.stringify({ bundle: { resources } }), ...args.slice(1)]
+  return [...args.slice(0, command + 1), '--config', JSON.stringify({ bundle: { resources } }), ...args.slice(command + 1)]
 }
 
 if (require.main === module) {

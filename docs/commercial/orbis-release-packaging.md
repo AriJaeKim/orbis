@@ -1,4 +1,4 @@
-# Orbis 0.8.0 release packaging
+# Orbis release packaging
 
 Use a clean checkout with the release version synchronized across the repository.
 Run the release documentation gate before publishing. Use separate empty staging
@@ -45,7 +45,9 @@ python -B tools/verify_android_apk.py path/to/signed.apk --require-release-sig -
 Without --output-dir the command only verifies. Without --require-release-sig
 it permits unsigned builds for local checks. The signature check rejects debug
 DNs and does not establish the identity of the publisher. Compare the certificate
-fingerprint with the release key separately. The scanner rejects WebView text
-even in unused code or assets. It cannot identify obfuscated dependencies or
-inspect nested archives. Publish only the verified Orbis-android.apk and its
-matching digest.
+fingerprint with the release key separately. The expected versionName defaults
+to the repository VERSION file. Use --expected-version to override it.
+The scanner checks package and class references, entry names, the manifest
+and autolinking data. Stock React Native accessibility labels are allowed.
+The scanner cannot identify obfuscated dependencies or inspect nested archives.
+Publish only the verified Orbis-android.apk and its matching digest.

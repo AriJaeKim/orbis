@@ -1,3 +1,4 @@
+const { spawnSync } = require('node:child_process')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -58,4 +59,47 @@ test('upgrade resumes only an active local daemon, and aborts on stop failure', 
   assert.deepEqual(calls, [[exe, 'stop'], [exe, 'start']])
   context.control = () => { throw Error('failed') }
   assert.throws(() => context.stopRunning(exe), /failed/)
+})
+
+test('global flags preserve build and bundle resource injection', t => {
+  t.mock.method(fs, 'statSync', () => ({ isFile: () => true, size: 1 }))
+  for (const cmd of ['build', 'bundle']) {
+    const args = ['--verbose', cmd, '--', '--no-bundle']
+    const result = bundleArgs(args, 'win32')
+    assert.deepEqual(result.slice(0, 3), ['--verbose', cmd, '--config'])
+    assert.deepEqual(result.slice(4), args.slice(2))
+  }
+  for (const args of [['-v', 'build', '--no-bundle'], ['dev', '--', 'build'], ['--', 'bundle']]) {
+    assert.equal(bundleArgs(args, 'win32'), args)
+  }
+})
+
+test('cscript reports daemon control errors to NSIS', { skip: process.platform !== 'win32' }, () => {
+  const result = spawnSync('cscript.exe', ['//B', '//NoLogo', path.join(root, 'windows/daemon.js'),
+    'start', 'C:\\invalid%path\\fw-daemon.exe'], { timeout: 10000 })
+  assert.ifError(result.error)
+  assert.equal(result.status, 1)
+})
+
+test('MSI waits for a local daemon even with a repeated separator', () => {
+  let active = true
+  const context = vm.createContext({
+    GetObject: () => ({
+      ExecQuery: () => ({}),
+      ExecNotificationQuery: () => ({ NextEvent(ms) {
+        assert.equal(ms, 250)
+        active = false
+        throw { number: 0x80043001 | 0 }
+      } })
+    }),
+    Enumerator: function () {
+      this.atEnd = () => !active
+      this.item = () => ({ ExecutablePath: 'C:\\Orbis\\fw-daemon.exe' })
+      this.moveNext = () => assert.fail('expected matching daemon')
+    }
+  })
+  vm.runInContext(fs.readFileSync(path.join(root, 'windows/daemon.js'), 'utf8'), context)
+  context.control = () => {}
+  assert.equal(context.stopRunning('c:\\orbis\\\\fw-daemon.exe'), true)
+  assert.equal(active, false)
 })

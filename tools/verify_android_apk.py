@@ -16,10 +16,32 @@ else:
     from release_checksums import write_checksums
 
 NAME = "Orbis-android.apk"
-BLOCKED = (b"webview", b"react-native-webview", b"@expo/dom-webview")
-PATTERNS = tuple(encoded for term in BLOCKED for encoded in
-                 (term, term.decode().encode("utf-16le"), term.decode().encode("utf-16be")))
-OVERLAP = max(map(len, PATTERNS)) - 1
+VERSION = Path(__file__).resolve().parents[1] / "VERSION"
+# RN core contains RCTWebView and ReactAccessibilityDelegate's dotted
+# android.webkit.WebView accessibility label. Neither is a DEX type reference.
+BLOCKED = (b"react-native-webview", b"@expo/dom-webview", b"com.reactnativecommunity.webview",
+           b"com/reactnativecommunity/webview", b"expo.modules.webview", b"expo/modules/webview",
+           b"landroid/webkit/webview;", b"rncwebview", b"webviewpackage", b"webviewmodule")
+
+
+def encodings(terms):
+    return tuple(term.decode().encode(codec) for term in terms
+                 for codec in ("ascii", "utf-16le", "utf-16be"))
+
+
+PATTERNS = encodings(BLOCKED)
+WITH_LABELS = PATTERNS + encodings((b"android.webkit.webview", b"rctwebview"))
+WEBVIEW = encodings((b"webview",))
+OVERLAP = max(map(len, WITH_LABELS)) - 1
+
+
+def entry_patterns(name):
+    if name == "androidmanifest.xml" or "autolink" in name:
+        return WEBVIEW
+    # Allow only the core labels here. Still reject package and DEX references.
+    if re.fullmatch(r"lib/[^/]+/libreactnative\.so|classes[0-9]*\.dex", name):
+        return PATTERNS
+    return WITH_LABELS
 
 
 def signer_report(path):
@@ -36,13 +58,15 @@ def signer_report(path):
                           stdout=subprocess.PIPE, encoding="utf-8", timeout=120).stdout
 
 
-def check_metadata(badging):
+def check_metadata(badging, expected_version=None):
+    if expected_version is None:
+        expected_version = VERSION.read_text(encoding="utf-8").strip()
     lines = [line for line in badging.splitlines() if line.startswith("package:")]
     if len(lines) != 1:
         raise ValueError("Expected exactly one APK package")
     fields = dict(re.findall(r"(\w+)='([^']*)'", lines[0]))
-    if fields.get("name") != "com.orbis.mobile" or fields.get("versionName") != "0.8.0":
-        raise ValueError("Expected com.orbis.mobile version 0.8.0")
+    if fields.get("name") != "com.orbis.mobile" or fields.get("versionName") != expected_version:
+        raise ValueError(f"Expected com.orbis.mobile version {expected_version}")
     code = fields.get("versionCode", "")
     if not re.fullmatch("[0-9]+", code) or not 15 < int(code) <= 2100000000:
         raise ValueError("Invalid versionCode (must exceed 15)")
@@ -60,32 +84,34 @@ def check_contents(path):
         if len(names) != len(set(names)) or not {"AndroidManifest.xml", "classes.dex"} <= set(names):
             raise ValueError("Duplicate APK entries or missing manifest/classes.dex")
         for info in archive.infolist():
-            if "webview" in info.filename.casefold():
+            name = info.filename.casefold()
+            if "webview" in name:
                 raise ValueError(f"WebView entry: {info.filename}")
+            patterns = entry_patterns(name)
             with archive.open(info) as stream:
                 tail = b""
                 while chunk := stream.read(1024 * 1024):
                     data = tail + chunk.lower()
-                    if any(pattern in data for pattern in PATTERNS):
+                    if any(pattern in data for pattern in patterns):
                         raise ValueError(f"WebView reference in {info.filename}")
                     tail = data[-OVERLAP:]
 
 
-def verify(path, require_release_sig=False):
+def verify(path, require_release_sig=False, expected_version=None):
     check_contents(path)
     result = subprocess.run(["aapt", "dump", "badging", str(path)], check=True,
                             stdout=subprocess.PIPE, encoding="utf-8", timeout=120)
-    check_metadata(result.stdout)
+    check_metadata(result.stdout, expected_version)
     if require_release_sig:
         check_signers(signer_report(path))
 
 
-def package(source, output, require_release_sig=False):
+def package(source, output, require_release_sig=False, expected_version=None):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as work:
         copy = Path(work) / NAME
         shutil.copyfile(source, copy)
-        verify(copy, require_release_sig)
+        verify(copy, require_release_sig, expected_version)
         copy.replace(output / NAME)
     write_checksums(output, [NAME])
 
@@ -95,12 +121,13 @@ def main():
     parser.add_argument("apk", type=Path)
     parser.add_argument("--output-dir", type=Path, help="Dedicated APK release directory")
     parser.add_argument("--require-release-sig", action="store_true")
+    parser.add_argument("--expected-version", help="Required versionName (defaults to repository VERSION)")
     args = parser.parse_args()
     try:
         if args.output_dir:
-            package(args.apk, args.output_dir, args.require_release_sig)
+            package(args.apk, args.output_dir, args.require_release_sig, args.expected_version)
         else:
-            verify(args.apk.resolve(), args.require_release_sig)
+            verify(args.apk.resolve(), args.require_release_sig, args.expected_version)
     except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         parser.exit(1, f"APK rejected: {exc}\n")
     print("APK verified")
