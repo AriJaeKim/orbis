@@ -161,7 +161,7 @@ describe("App browser hosted daemon mode", () => {
     expect(screen.getByText("Reconnecting · Cached data")).toBeTruthy();
     expect(screen.queryByText(/Demo data\./i)).toBeNull();
     expect(screen.getByTestId("cached-snapshot-pill")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await act(async () => { await vi.dynamicImportSettled(); });
     expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).readOnly).toBe(true);
     host.reachable = true;
@@ -206,7 +206,7 @@ describe("App browser hosted daemon mode", () => {
       ? screen.getByTestId("create-project-submit")
       : screen.getByRole("button", { name: "Save Provider" }));
 
-    render(<App initialView="providers" />);
+    render(<App initialView={project ? "work" : "providers"} />);
     await advance();
     fireEvent.click(screen.getByRole("button", { name: project ? "+ New Project" : "+ Add Provider" }));
     fireEvent.change(screen.getByLabelText(field), { target: { value: "Keep me" } });
@@ -332,7 +332,7 @@ describe("App browser hosted daemon mode", () => {
     });
     expect(screen.queryByText("Daemon offline (read-only)")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await waitFor(() => {
       const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
       expect(textarea.readOnly).toBe(false);
@@ -356,7 +356,7 @@ describe("App browser hosted daemon mode", () => {
       expect(screen.getByText("Daemon offline (read-only)")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await waitFor(() => {
       const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
       expect(textarea.readOnly).toBe(true);

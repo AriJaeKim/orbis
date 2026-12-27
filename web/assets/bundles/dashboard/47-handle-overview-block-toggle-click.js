@@ -16,19 +16,21 @@
         setMaxUsageEnabled(!state.maximizeUsage.enabled);
       });
     }
-    if ($("ovMaxTokenOpenTimelineBtn")) {
-      $("ovMaxTokenOpenTimelineBtn").addEventListener("click", () => {
-        switchTab("quotas");
-        const details = $("timelineQuotaDetails");
-        if (details) details.open = true;
-        const card = $("maximizeUsageCard");
-        if (card) {
-          card.classList.remove("is-collapsed-in-new");
-          if ($("newAdvancedQuotasToggle")) $("newAdvancedQuotasToggle").setAttribute("aria-expanded", "true");
-          if (card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-      });
+    wireDestinations();
+    function openUsageLimits(event) {
+      // The legacy projects add-on also intercepts the Levers button.
+      event?.stopImmediatePropagation();
+      closeSettings();
+      switchTab("limits");
+      const details = $("timelineQuotaDetails");
+      if (details) details.open = true;
+      const card = $("maximizeUsageCard");
+      card?.classList.remove("is-collapsed-in-new");
+      $("newAdvancedQuotasToggle")?.setAttribute("aria-expanded", "true");
+      window.requestAnimationFrame(() => (card || details)?.scrollIntoView?.({ block: "start" }));
     }
+    $("ovMaxTokenOpenTimelineBtn")?.addEventListener("click", openUsageLimits, true);
+    $("settingsOpenQuotasBtn").addEventListener("click", openUsageLimits);
     $("maxuMasterToggle").addEventListener("click", () => {
       setMaxUsageEnabled(!state.maximizeUsage.enabled);
     });
@@ -40,19 +42,6 @@
         toggleMaxUsageModule(btn.getAttribute("data-maxu-mod"));
       });
     });
-    $("settingsOpenQuotasBtn").addEventListener("click", () => {
-      $("settingsBackdrop").classList.remove("is-open");
-      switchTab("quotas");
-      const details = $("timelineQuotaDetails");
-      if (details) details.open = true;
-      const card = $("maximizeUsageCard");
-      if (card) {
-        card.classList.remove("is-collapsed-in-new");
-        if ($("newAdvancedQuotasToggle")) $("newAdvancedQuotasToggle").setAttribute("aria-expanded", "true");
-        if (card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }
-    });
-
     // Customize FW Modal / Drawer (composer button + Overview Providers header shortcut)
     $("customizeFwBtn").addEventListener("click", () => {
       openCustomizeFw("blocks");
@@ -315,7 +304,9 @@
         btn.addEventListener("click", () => {
           const dest = btn.getAttribute("data-cfw-jump");
           closeFn();
-          if (dest.startsWith("fleet:")) {
+          if (dest === "limits") {
+            openUsageLimits();
+          } else if (dest.startsWith("fleet:")) {
             switchTab("fleet");
             if (state.mode !== "pro") applyMode("pro");
             switchFleetSub(dest.split(":")[1]);

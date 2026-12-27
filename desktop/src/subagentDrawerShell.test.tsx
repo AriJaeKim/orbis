@@ -218,7 +218,7 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
     });
 
     // Open Prompter and verify SideChatsStrip appears above the composer and clicking a subagent opens the inspector.
-    fireEvent.click(screen.getByRole("button", { name: "Prompter" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     const strip = await screen.findByTestId("side-chats-strip", undefined, { timeout: UI_WAIT_MS });
     expect(strip).toBeTruthy();
 

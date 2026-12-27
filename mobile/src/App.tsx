@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { fetch } from 'expo/fetch';
 import * as SecureStore from 'expo-secure-store';
 import { AppState, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
@@ -8,7 +8,8 @@ import { createDaemonClient } from './api/daemonClient';
 import { HeldPrompts } from './components/HeldPrompts';
 import { HostBar } from './components/HostBar';
 import { HostController } from './components/hostController';
-import { ConsoleScreen } from './screens/ConsoleScreen';
+import { destinationReads, restoreDestination, tabs, type Destination } from './routeRegistry';
+import { ConsoleScreen, HomeScreen, WorkScreen } from './screens/ConsoleScreen';
 import { FleetScreen } from './screens/FleetScreen';
 import { MonitorScreen } from './screens/MonitorScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
@@ -23,26 +24,44 @@ const KEYCHAIN_OPTIONS: SecureStore.SecureStoreOptions = {
 const store = createConnectionStore(SecureStore, KEYCHAIN_OPTIONS);
 const controller = new HostController(() => openMobileStorage(SecureStore, KEYCHAIN_OPTIONS));
 const THEME_KEY = 'orbis.theme';
-const tabs = ['Monitor', 'Console', 'Fleet', 'Settings'] as const;
+const ROUTE_KEY = 'orbis.destination';
 const testConnection = async (connection: Connection) => {
   await createDaemonClient(connection, fetch).fetchStatus();
 };
 
 export default function App() {
-  const [tab, setTab] = useState<typeof tabs[number]>('Monitor');
+  const [tab, setTab] = useState<Destination>('Home');
+  const [scope, setScope] = useState({ host: '', id: '' });
+  const navigated = useRef(false);
+  const saving = useRef(Promise.resolve());
+  function navigate(next: Destination) {
+    navigated.current = true;
+    setTab(next);
+    saving.current = saving.current.then(() => SecureStore.setItemAsync(ROUTE_KEY, next, KEYCHAIN_OPTIONS))
+      .catch(() => { /* Navigation still works if storage is unavailable. */ });
+  }
   const [theme, setTheme] = useState<ThemeName>('dark');
   const [themeError, setThemeError] = useState('');
   const hosts = useSyncExternalStore(controller.subscribe, controller.snapshot);
   const colors = paletteFor(theme);
   const { active, foreground, status } = hosts;
+  const reads = useMemo(() => {
+    if (!active) return;
+    const { key, profile } = active;
+    return destinationReads(store.load, fetch, profile.url, () => {
+      const host = controller.snapshot();
+      return host.active?.key === key && !host.switchingTo;
+    });
+  }, [active?.key, active?.profile.url]);
 
   useEffect(() => {
     let mounted = true;
     const subscription = AppState.addEventListener('change', state => controller.setForeground(state === 'active'));
     controller.setForeground(AppState.currentState === 'active');
-    void controller.start().then(() => {
-      if (mounted && !controller.snapshot().active) setTab('Settings');
-    });
+    void controller.start();
+    void SecureStore.getItemAsync(ROUTE_KEY, KEYCHAIN_OPTIONS).then(value => {
+      if (mounted && !navigated.current) setTab(restoreDestination(value));
+    }, () => { /* First visit opens Home. */ });
     void SecureStore.getItemAsync(THEME_KEY, KEYCHAIN_OPTIONS).then(value => {
       if (mounted && (value === 'light' || value === 'dark' || value === 'high-contrast' || value === 'xreal-hud')) {
         setTheme(value);
@@ -73,26 +92,36 @@ export default function App() {
         </Page>}
         {status === 'ready' && <>
           {!!themeError && <Copy tone="error">{themeError}</Copy>}
-          <HostBar state={hosts} controller={controller} />
+          <View style={styles.row}>
+            <View style={{ flex: 1 }}><HostBar state={hosts} controller={controller} /></View>
+            <Button label="Settings" selected={tab === 'Settings'} onPress={() => navigate('Settings')} />
+          </View>
           {active && <HeldPrompts key={'held:' + active.key} view={active} controller={controller} />}
           <View style={styles.fill}>
-            {active && <View key={active.key} style={tab === 'Console' ? styles.fill : styles.hidden}>
+            {active && <View key={active.key} style={tab === 'Chats' ? styles.fill : styles.hidden}>
               <ConsoleScreen view={active} controller={controller} refreshing={hosts.refreshing}
-                active={tab === 'Console' && foreground} />
+                active={tab === 'Chats' && foreground} />
             </View>}
             {tab === 'Settings' && <SettingsScreen {...{ hosts, controller, theme }} test={testConnection}
               loadSaved={store.load} setTheme={changeTheme} />}
             {!active && tab !== 'Settings' && <Page title={tab}><Copy>{NOT_CONNECTED}</Copy>
-              <Button label="Open Settings" onPress={() => setTab('Settings')} />
+              <Button label="Open Settings" onPress={() => navigate('Settings')} />
             </Page>}
-            {active && tab === 'Monitor' && <MonitorScreen key={'monitor:' + active.key} view={active}
+            {active && reads && tab === 'Home' && <HomeScreen key={active.key} view={active} reads={reads}
+              active={foreground} onProject={id => { setScope({ host: active.key, id }); navigate('Work'); }} />}
+            {active && reads && <View key={'work:' + active.key} style={tab === 'Work' ? styles.fill : styles.hidden}>
+              <WorkScreen view={active} reads={reads} active={foreground && tab === 'Work'}
+                scope={scope.host === active.key ? scope.id : ''} setScope={id => setScope({ host: active.key, id })}
+                openChat={id => { void controller.select(id); navigate('Chats'); }} />
+            </View>}
+            {active && tab === 'Usage' && <MonitorScreen key={'monitor:' + active.key} view={active}
               controller={controller} active={foreground} />}
             {active && tab === 'Fleet' && <FleetScreen key={'fleet:' + active.key} view={active}
               controller={controller} active={foreground} />}
           </View>
           <View accessibilityRole="tablist" style={[styles.tabs, { borderColor: colors.line }]}>
             {tabs.map(item => <Button key={item} tab label={item} selected={item === tab}
-              onPress={() => setTab(item)} />)}
+              onPress={() => navigate(item)} />)}
           </View>
         </>}
       </KeyboardAvoidingView>

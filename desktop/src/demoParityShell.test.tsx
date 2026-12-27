@@ -1,7 +1,7 @@
 // Behavioral Vitest suite for Commercial Fleet Watch Desktop Demo-Parity Slice 1:
 // - 3-Mode System (New / Vibe Coder / Pro) + fw_desktop_mode_v1 persistence
 // - Guided First-Run Onboarding Modal + Pro Step 2 operator envelope preview + fw_desktop_onboarding_v1
-// - 5-Tab Navigation Shell (Overview | Timeline | Orbit | Safety | Fleet) desktop + mobile bottom nav
+// - Navigation shell (Home | Chats | Work | Fleet | Usage | Settings) desktop + mobile bottom nav
 // - Universal CollapsibleCard primitive + fw_desktop_minimized_v1 persistence + stacked layout CSS
 // - Dismissible (x) + Minimizable GUIDE banner above telemetry strip + fw_desktop_guide_dismissed_v1
 import { renderToStaticMarkup } from "react-dom/server";
@@ -385,14 +385,14 @@ describe("Honest Safety & Fleet local preference labels", () => {
 });
 
 describe("Navigation Shell", () => {
-  it("exposes all eight sections in desktop top bar and mobile bottom nav", () => {
-    expect(VIEWS.map((v) => v.label)).toEqual(["Overview", "Timeline", "Orbit", "Flowchart", "Safety", "Fleet", "Schedules", "Panels"]);
+  it("exposes the five destinations and Settings in desktop top bar and mobile bottom nav", () => {
+    expect(VIEWS.map((v) => v.label)).toEqual(["Home", "Chats", "Work", "Fleet", "Usage", "Settings"]);
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain('class="nav" aria-label="Orbis"');
     expect(html).toContain('class="bottom-nav" aria-label="Mobile navigation"');
-    expect(html.match(/role="tab"/g)).toHaveLength(8);
-    expect(html.match(/class="bottom-tab/g)).toHaveLength(8);
-    expect(html).toContain('class="bottom-tab active" aria-current="page">Overview</button>');
+    expect(html.match(/role="tab"/g)).toHaveLength(6);
+    expect(html.match(/class="bottom-tab/g)).toHaveLength(6);
+    expect(html).toContain('class="bottom-tab active" aria-current="page">Home</button>');
   });
 });
 

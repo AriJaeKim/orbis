@@ -26,7 +26,7 @@ export const tabId = (id: string): string => `tab-${id}`;
 export const panelId = (id: string): string => `panel-${id}`;
 
 export function NavTabs<T extends string>(props: {
-  tabs: NavTab<T>[];
+  tabs: readonly NavTab<T>[];
   active: T;
   onSelect: (id: T) => void;
   onIntent?: (id: T) => void;

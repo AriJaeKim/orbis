@@ -554,7 +554,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     });
     render(<App />);
     await waitFor(() => expect(pages).toEqual([host.id]));
-    fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
     expect(await screen.findByText("Latest text")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     expect(await screen.findByText("Earlier text")).toBeTruthy();
@@ -1109,7 +1109,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     expect(await screen.findByText(queued)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Back$/ }));
     expect(screen.queryByRole("textbox", { name: "Prompt" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     expect(await screen.findByText(queued)).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "Prompt" })).toBeTruthy();
     fireEvent.click(screen.getByText(other.title));

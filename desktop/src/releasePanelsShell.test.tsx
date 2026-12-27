@@ -64,13 +64,12 @@ describe("release panels: imports and shell wiring", () => {
     expect(typeof orchestratorBarrel.OrchestratorPage).toBe("function");
   });
 
-  it("adds a Flowchart tab without dropping any existing view", () => {
-    expect(VIEWS.map((v) => v.id)).toEqual(["overview", "providers", "graph", "flowchart", "diagnostics", "updates", "schedules", "panels"]);
-    const html = renderToStaticMarkup(<App />);
-    expect(html).toContain(`id="${tabId("flowchart")}"`);
-    expect(html).toMatch(/class="bottom-tab"[^>]*>Flowchart<\/button>/);
-    // The Prompter toggle is still wired and closed by default.
-    expect(html).toMatch(/class="nav-item prompter-open"[^>]*aria-pressed="false"/);
+  it("keeps Flowchart in Work and the prompter in Chats", () => {
+    expect(VIEWS.map(v => v.id)).toEqual(["home", "chats", "work", "fleet", "usage", "settings"]);
+    const html = renderView("flowchart");
+    expect(html).toContain(`id="${tabId("work")}" aria-selected="true"`);
+    expect(html).toContain('aria-current="page">Flowchart</button>');
+    expect(html).toContain('id="tab-chats" aria-selected="false"');
     expect(html).not.toContain("prompter-host");
   });
 
