@@ -111,11 +111,11 @@ fn token_guards_use_registered_modes_and_leave_range_reads_untouched() {
     let output = &hint["hookSpecificOutput"];
     assert!(output["additionalContext"].as_str().unwrap().contains("outline"));
     assert!(output.get("permissionDecision").is_none() && output.get("updatedInput").is_none());
-    for mut input in [json!({"StartLine":1,"EndLine":10}), json!({"offset":0,"limit":50}),
-                      json!({"offset":10}), json!({"limit":1})] {
+    for mut input in [json!({"StartLine":1,"EndLine":10}), json!({"offset":0,"limit":50}), json!({"limit":1})] {
         input["file_path"] = json!(file);
         assert_eq!(invoke(read, "Read", input), json!({}));
     }
+    assert_eq!(invoke(read, "Read", json!({"file_path":file,"offset":10})), hint);
     assert_eq!(invoke(read, "Write", whole), json!({}));
     assert_eq!(invoke(read, "Read", json!({"file_path":"missing.rs"})), json!({}));
     let denied = invoke(cache, "Edit", json!({"file_path":"GEMINI.md"}));

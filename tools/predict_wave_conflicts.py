@@ -197,8 +197,14 @@ def predict(args):
         pairs.append({"left": a, "right": b, "status": status,
                       "merge_conflicts": None if conflict is None else sorted(conflict),
                       "overlaps": sorted(shared), **classes})
-    return {"base": base, "heads": heads, "pairs": pairs,
-            "ready": all(p["status"] != "source_conflict" for p in pairs)}
+    ready = all(p["status"] != "source_conflict" for p in pairs)
+    if args.compact:
+        non_clean = [pair for pair in pairs if pair["status"] != "clean"]
+        return {"base": base, "heads": heads,
+                "candidates": sorted(indexes), "total_pairs": len(pairs),
+                "clean_count": len(pairs) - len(non_clean), "probed_pairs": len(probes),
+                "ready": ready, "pairs": non_clean}
+    return {"base": base, "heads": heads, "pairs": pairs, "ready": ready}
 
 
 class Parser(argparse.ArgumentParser):
@@ -210,6 +216,8 @@ def main():
     parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="origin/dev", help="common ancestor of all refs (default origin/dev)")
     parser.add_argument("--scopes", type=Path, help="JSON mapping of candidate names to file scopes")
+    parser.add_argument("--compact", action="store_true",
+                        help="summarize clean pairs and probe coverage, retaining every non-clean pair")
     parser.add_argument("refs", nargs="*", help="local Git refs or commit IDs")
     try:
         report = predict(parser.parse_args())

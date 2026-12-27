@@ -629,6 +629,8 @@ With the loopback HTTP API enabled, authenticated requests to
 `GET /v1/telemetry/resources` return up to one hour of daemon process CPU and
 resident-memory samples, oldest first. Sampling runs every five seconds on a
 background worker. The response can have an empty `samples` array at startup.
+Append `?view=latest` for only `schema_version`, the newest retained `sample`
+and its `age_ms`. Both sample and age are null until a reading is available.
 
 `GET /v1/token-economics` uses existing charges from the configured token
 summary. To estimate costs for buckets with token counts but no charge, set
