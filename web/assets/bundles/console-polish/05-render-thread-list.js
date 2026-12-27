@@ -165,7 +165,33 @@
     const moreThreadsHtml = !listTotal ? "" : THREAD_LIST_LIMIT < THREAD_LIST_MAX
       ? '<button type="button" class="mini-btn" data-chat-threads-more style="width:100%;margin-top:6px;justify-content:center;">Load more threads (' + listTotal + ' total)</button>'
       : '<div class="live-empty-note">Showing the newest ' + THREAD_LIST_MAX + ' of ' + listTotal + ' threads. Search to find older ones.</div>';
-    const markup = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
+    // Apply the page limit first. Group whole conversations, keeping cross-host children
+    // under their parent and preserving pin order inside each computer.
+    const page = filtered.slice(0, THREAD_LIST_LIMIT);
+    const headings = new Map();
+    let ordered = page;
+    if (!isSearch && !useScheduledSort && window.fwHost?.name) {
+      const buckets = new Map();
+      const parents = new Map();
+      const local = window.fwHost.name({});
+      for (const item of page) {
+        const id = String(item.thread_id || item.id || "");
+        const host = parents.get(String(item.parent_thread_id || "")) ??
+          window.fwHost.name(persistedById.get(id) || item);
+        if (id) parents.set(id, host);
+        if (!buckets.has(host)) buckets.set(host, []);
+        buckets.get(host).push(item);
+      }
+      ordered = [];
+      for (const [host, rows] of buckets) {
+        const name = esc(host || "Computer unknown");
+        const localAttr = host === local ? ' data-chat-local="true"' : "";
+        headings.set(rows[0], '<div role="heading" aria-level="3" class="section-sub" data-chat-computer="' +
+          name + '"' + localAttr + '>' + name + '</div>');
+        ordered.push(...rows);
+      }
+    }
+    const markup = ordered.map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
       const isMain = isMainConsoleThread(t) || isMainConsoleThread(record);
@@ -216,9 +242,9 @@
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
         '</button>'
       );
-      return childToggleHtml
+      return (headings.get(t) || "") + (childToggleHtml
         ? ('<div class="fw-chats-thread-wrap">' + rowBtnHtml + childToggleHtml + '</div>')
-        : rowBtnHtml;
+        : rowBtnHtml);
     }).join("") + childControls + olderToggleHtml + moreThreadsHtml;
 
     // Preserve focus and handlers on identical polls. Empty and T3 views

@@ -439,6 +439,7 @@ function fwRecentWork(host, work) {
   if (backdrop) backdrop.addEventListener("click", () => setDrawerOpen(false));
 
   function openInspector() {
+    if (window.fwOpenThreadOutput) return window.fwOpenThreadOutput();
     const dlg = document.getElementById("fwThreadInspectorDialog");
     if (dlg && typeof dlg.showModal === "function") {
       if (!dlg.open) dlg.showModal();

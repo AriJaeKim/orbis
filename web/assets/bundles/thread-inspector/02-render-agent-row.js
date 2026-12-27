@@ -40,6 +40,8 @@
     metadata.title = label;
     const metaRow = span("fw-agent-meta");
     metaRow.append(badge, metadata);
+    const host = window.fwHost?.node(node);
+    if (host) metaRow.append(host);
     open.append(header, metaRow);
     if (terminalAgentStates.has(status) && status !== "cancelled") {
       const messages = Array.isArray(node.messages) ? node.messages : [];
@@ -167,7 +169,7 @@
     const d = delData.delegate || delData;
     const summary = delegatePreview(d.summary);
     return {
-      ...d, ok: true, thread_id: d.id || threadId,
+      ...d, ok: true, thread_id: d.id || threadId, delegate_id: d.id || threadId,
       parent_thread_id: d.parent_thread_id || fallbackThread?.parent_thread_id,
       title: d.title || d.role || fallbackThread?.title || d.id || threadId,
       status: agentStatus(d),
@@ -190,6 +192,14 @@
 
   function openThreadInFullChat(th) {
     try { if (dlg.open) dlg.close(); } catch (_) {}
+    // Follow the same selection path as the rail. Painting a transcript alone leaves the
+    // previous thread's draft, uploads and send/stop handlers active under a different title.
+    const id = th.thread_id || th.id;
+    if (id && typeof window.__fwLoadChatThread === "function") {
+      const target = th.delegate_id && id === th.delegate_id && !id.startsWith("delegate:")
+        ? "delegate:" + id : id;
+      return window.__fwLoadChatThread(target);
+    }
     const orchDlg = document.getElementById("orchPageOverlay");
     const orchOpen = document.getElementById("orchOpen");
     const stream = document.getElementById("orchStream");

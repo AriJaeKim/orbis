@@ -1,0 +1,34 @@
+.chat-target {
+  min-width: 0;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--text, inherit);
+  overflow-wrap: anywhere;
+}
+
+.chat-target > summary {
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.chat-target > summary strong {
+  margin-inline: 6px;
+  display: inline-block;
+  max-width: min(55%, 42ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.chat-target[open] > summary strong {
+  white-space: normal;
+}
+
+.chat-target > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 4px 8px;
+  border-inline-start: 2px solid var(--accent, currentColor);
+}
