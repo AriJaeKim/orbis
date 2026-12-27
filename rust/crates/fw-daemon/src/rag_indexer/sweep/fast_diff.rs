@@ -1,13 +1,10 @@
 //! Line-independent symbol `embed_digest`, `mtime`/`size` stat-gating, and
-//! `git --no-optional-locks diff --name-status` fast-path for incremental sweeps.
+//! in-process Git status for incremental sweeps.
 
 use super::super::{MAX_ENTRIES, Symbol};
+use fw_core::git_read::Repository;
 use rusqlite::{OptionalExtension, Transaction, params};
-use std::{
-    collections::{BTreeSet, HashSet},
-    fs,
-    path::Path,
-};
+use std::{collections::HashSet, path::Path};
 
 /// Safety window (2 s in nanoseconds) to guard against coarse filesystem timestamp
 /// ticks (e.g. 15.6 ms NTFS ticks) where a same-size rewrite lands on the same `mtime`.
@@ -80,6 +77,7 @@ fn is_hex_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(test)]
 fn run_git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
     #[cfg(windows)]
@@ -97,38 +95,14 @@ fn run_git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// Return the 40-char `HEAD` SHA only when `root` is itself a Git repository top-level.
 pub(super) fn git_head_if_toplevel(root: &Path) -> Option<String> {
-    if fs::symlink_metadata(root.join(".git")).is_err() {
-        return None;
-    }
-    let stdout = run_git(root, &["rev-parse", "--show-toplevel", "--verify", "HEAD"])?;
-    let text = std::str::from_utf8(&stdout).ok()?;
-    let mut lines = text.lines();
-    let toplevel = Path::new(lines.next()?.trim());
-    let head = lines.next()?.trim();
-    if !is_hex_sha(head) {
-        return None;
-    }
-    let canon_root = root.canonicalize().ok()?;
-    let canon_top = toplevel.canonicalize().ok()?;
-    (canon_root == canon_top).then(|| head.to_owned())
+    Repository::open(root)?.head().filter(|head| is_hex_sha(head))
 }
 
 pub(super) fn tracked_clean(root: &Path, head: &str) -> bool {
-    run_git(root, &["diff", "--quiet", "--no-renames", head, "--"]).is_some()
+    Repository::open(root).and_then(|repo| repo.status(head, false, 0)).is_some()
 }
 
-fn normalize_rel(bytes: &[u8]) -> Option<String> {
-    let raw = std::str::from_utf8(bytes).ok()?;
-    if raw.is_empty() {
-        return None;
-    }
-    Some(raw.replace('\\', "/"))
-}
-
-/// Compute changed/added/deleted relative paths since `prev_head` using
-/// `git --no-optional-locks diff --name-status --no-renames -z <prev_head>` plus tracked
-/// and untracked file lists so branch switches, dirty edits, and untracked additions/deletions
-/// are all handled accurately without walking unchanged directories.
+/// Include both staged and unstaged edits, branch changes and untracked files.
 pub(super) fn git_diff_since(
     root: &Path,
     prev_head: &str,
@@ -138,51 +112,11 @@ pub(super) fn git_diff_since(
     if !is_hex_sha(prev_head) || !is_hex_sha(current_head) {
         return None;
     }
-    let diff_out = run_git(
-        root,
-        &["diff", "--name-status", "--no-renames", "-z", prev_head],
-    )?;
-    let mut changed = BTreeSet::new();
-    let mut deleted = BTreeSet::new();
-    let mut parts = diff_out.split(|&b| b == 0);
-    while let Some(status_bytes) = parts.next() {
-        if status_bytes.is_empty() {
-            continue;
-        }
-        let status = std::str::from_utf8(status_bytes).ok()?;
-        let path_bytes = parts.next()?;
-        let rel = normalize_rel(path_bytes)?;
-        match status.as_bytes().first().copied() {
-            Some(b'D') => {
-                deleted.insert(rel);
-            }
-            Some(b'A' | b'M' | b'T' | b'U') => {
-                changed.insert(rel);
-            }
-            _ => return None,
-        }
-        if changed.len() + deleted.len() > MAX_ENTRIES {
-            return None;
-        }
-    }
-
-    let tracked_out = run_git(root, &["ls-files", "-z"])?;
-    let mut known_live = HashSet::new();
-    for entry in tracked_out.split(|&b| b == 0) {
-        if let Some(rel) = normalize_rel(entry) {
-            known_live.insert(rel);
-        }
-    }
-
-    let untracked_out = run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    for entry in untracked_out.split(|&b| b == 0) {
-        if let Some(rel) = normalize_rel(entry) {
-            known_live.insert(rel.clone());
-            changed.insert(rel);
-            if changed.len() + deleted.len() > MAX_ENTRIES {
-                return None;
-            }
-        }
+    let repo = Repository::open(root)?;
+    let fw_core::git_read::Status { mut changed, deleted, live: known_live } =
+        repo.status(prev_head, true, MAX_ENTRIES)?;
+    if repo.head()? != current_head {
+        return None;
     }
 
     // Git omits ignored files. Let the sweep check policy and regular-file
@@ -256,6 +190,7 @@ mod tests {
     use super::*;
     use crate::rag_binary_compact::BinaryCompactStore;
     use crate::rag_indexer::tests::AutoFixture;
+    use std::fs;
 
     fn read_digests(db_path: &Path) -> Vec<(String, i64, String)> {
         let db = rusqlite::Connection::open(db_path).unwrap();

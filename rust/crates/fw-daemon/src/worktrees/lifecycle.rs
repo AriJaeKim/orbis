@@ -308,15 +308,10 @@ fn create_worktree_locked(
     let local_ref = format!("refs/heads/{branch_name}");
     let verify_ref = base_ref.unwrap_or(&local_ref);
     // Verify base_ref resolves to a commit before attempting worktree creation.
-    let mut verify_cmd = git_command(canonical_repo);
-    verify_cmd.args([
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        &format!("{verify_ref}^{{commit}}"),
-    ]);
-    let verify_out = run_git_bounded_with_timeout(verify_cmd, 1024, MAX_STDERR_BYTES, timeout)?;
-    if !verify_out.status.success() {
+    if fw_core::git_read::Repository::open(canonical_repo)
+        .and_then(|repo| repo.commit(verify_ref))
+        .is_none()
+    {
         return Err(WorktreeError::InvalidInput(
             "base_ref does not resolve to a commit".into(),
         ));
@@ -391,22 +386,12 @@ fn create_worktree_locked(
         });
     }
 
-    let mut head_cmd = git_command_with_dirs(&wt_git_dir, &canonical_target);
-    head_cmd.args(["rev-parse", "HEAD"]);
-    let head_out = run_git_bounded_with_timeout(head_cmd, 256, MAX_STDERR_BYTES, timeout)?;
-    if !head_out.status.success() {
-        return Err(WorktreeError::GitFailed {
-            code: head_out.status.code(),
-            message: sanitized_stderr_bounded(&head_out.stderr, head_out.stderr_truncated),
-        });
-    }
-    let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
-    if head_sha.is_empty() || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(WorktreeError::GitFailed {
-            code: head_out.status.code(),
-            message: "unexpected HEAD SHA output from git".into(),
-        });
-    }
+    let head_sha = fw_core::git_read::Repository::from_git_dir(&wt_git_dir)
+        .and_then(|repo| repo.head())
+        .ok_or_else(|| WorktreeError::GitFailed {
+            code: None,
+            message: "cannot resolve worktree HEAD".into(),
+        })?;
 
     if acquire_cargo_target_slot
         && let Some(pool) = CargoTargetPool::for_worktree_root(canonical_root)

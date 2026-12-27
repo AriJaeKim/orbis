@@ -469,7 +469,26 @@ fn build_readonly_git_command(root_dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-#[cfg(test)]
-mod tests;
+// The context packet needs only two local facts. Keep the richer porcelain
+// and history runner private to the browsing routes.
+pub(crate) fn run_git_bounded(root: &Path, args: &[&str]) -> Option<(String, bool)> {
+    let repo = fw_core::git_read::Repository::open(root)?;
+    let value = match args {
+        ["branch", "--show-current"] => repo.branch().unwrap_or_default(),
+        ["rev-parse", "--verify", "HEAD"] => repo.head()?,
+        _ => return None,
+    };
+    (value.len() <= MAX_GIT_OUTPUT_BYTES).then_some((value, false))
+}
 
-include!("workspace_routes/browsing.rs");
+pub(crate) use browsing::{respond_file, respond_git, respond_tree};
+
+mod browsing {
+    use super::*;
+    include!("workspace_routes/browsing.rs");
+
+    #[cfg(test)]
+    mod tests {
+        include!("workspace_routes/tests.rs");
+    }
+}

@@ -55,7 +55,9 @@ impl WorktreeService {
                 }
                 collect_filter_drivers(removal_command(&dir, &target), &mut drivers, timeout)?;
                 let git = |args: &[&str]| removal_probe(&dir, &target, &drivers, timeout, args);
-                let head = git(&["rev-parse", "HEAD"])?;
+                let read_head = || fw_core::git_read::Repository::from_git_dir(&dir)
+                    .and_then(|repo| repo.head()).ok_or_else(conflict);
+                let head = read_head()?;
                 check_removal_index(&dir, &target, &drivers, timeout)?;
                 check_admin_markers(&dir)?;
                 if entry_present(&target.join(".gitmodules"))? {
@@ -92,7 +94,7 @@ impl WorktreeService {
                     s.skipped_unpushed += 1;
                     return Ok(());
                 }
-                if git(&["rev-parse", "HEAD"])? != head {
+                if read_head()? != head {
                     return Err(conflict());
                 }
                 let inv = inventory(&target)?;

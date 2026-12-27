@@ -86,6 +86,19 @@ pub(crate) fn handoff_git(root: &std::path::Path, args: &[&str]) -> Option<Strin
     if !root.is_absolute() {
         return None;
     }
+    use fw_core::git_read::Repository;
+    let fact = match args {
+        ["symbolic-ref", "--short", "HEAD"] => Repository::open(root)?.branch()?,
+        ["rev-parse", "--verify", "HEAD"] => Repository::open(root)?.head()?,
+        ["config", "--local", "--no-includes", "--get", "remote.origin.url"] => {
+            Repository::open(root)?.local_origin()?
+        }
+        _ => return handoff_command(root, args),
+    };
+    (fact.len() < 512).then(|| fact.trim_end().to_owned())
+}
+
+fn handoff_command(root: &std::path::Path, args: &[&str]) -> Option<String> {
     let mut cmd = git::git_command(root);
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
@@ -432,6 +445,7 @@ fn git_command_base() -> Command {
 
 #[cfg(test)]
 thread_local! {
+    static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test-only override of [`MAX_LIST_BYTES`] so the truncation path is reachable with a
     /// small fixture.
     static LIST_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
@@ -440,7 +454,7 @@ thread_local! {
     /// small fixture.
     static STAT_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-    /// Test-only counter of `git worktree list` registry launches on the current thread.
+    /// Test-only counter of worktree registry reads on the current thread.
     static WORKTREE_LIST_LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test-only injected failure/truncation in the ignored-file inventory scan.
     static IGNORED_SCAN_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
