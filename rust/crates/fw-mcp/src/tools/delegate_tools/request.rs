@@ -474,8 +474,9 @@ fn loopback_request(
         .map_err(|_| CallError::Timeout)?;
     let run_id = std::env::var_os(super::delegate_lineage::RUN_ID_ENV);
     let run_id = super::delegate_lineage::run_id_header(run_id.as_deref()).ok_or(CallError::InvalidRunId)?;
+    let trace_headers = fw_core::trace_context::mcp_headers();
     let mut request = format!(
-        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{run_id}Accept: application/json\r\nConnection: close\r\n",
+        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{run_id}Accept: application/json\r\nConnection: close\r\n{trace_headers}",
         endpoint.addr, endpoint.token
     );
     if !body.is_empty() {

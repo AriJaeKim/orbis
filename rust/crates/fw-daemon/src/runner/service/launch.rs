@@ -98,7 +98,9 @@ impl Launch {
         let (sink, worktrees) = (self.sink.clone(), self.worktrees.clone());
         let ending = watch.clone();
         let due = Instant::now() + wait;
+        let parent = fw_core::trace_context::current();
         let waiter = std::thread::Builder::new().name("delegate-prefix-wait".into()).spawn(move || {
+            let _trace = fw_core::trace_context::WorkerContext::enter(parent);
             let _slot = pending_write;
             watch.wait_while(&flag, || Instant::now() < due);
             let ours = watch.end(&self.created.id);

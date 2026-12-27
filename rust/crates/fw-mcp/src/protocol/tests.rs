@@ -36,6 +36,29 @@ fn echo_args_handler(args: &Map<String, Value>) -> Result<ToolOutput, BadArgumen
 }
 
 #[test]
+fn trace_context_metadata_reaches_mcp_outbound_headers() {
+    use fw_core::trace_context::{TraceContext, current, mcp_headers};
+    let mut server = McpServer::new(ServerConfig::eager(PathBuf::new()));
+    server.register_test_tool(
+        json!({"name":"trace_echo","description":"Echo trace headers",
+            "inputSchema":{"type":"object","properties":{}}}),
+        |_| Ok(ToolOutput { payload: json!({"headers":mcp_headers()}), is_error:false }),
+    );
+    let parent = TraceContext::root().traceparent();
+    let response = server.handle_value(json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"trace_echo","arguments":{},
+            "_meta":{"traceparent":parent,"tracestate":"vendor=123"}}
+    })).unwrap();
+    let headers = response["result"]["structuredContent"]["headers"].as_str().unwrap();
+    let child = TraceContext::from_headers(headers.as_bytes()).unwrap();
+    assert_eq!(child.tracestate(), "vendor=123");
+    assert_eq!(child.traceparent()[3..35], parent[3..35]);
+    assert_ne!(child.traceparent()[36..52], parent[36..52]);
+    assert!(current().is_none());
+}
+
+#[test]
 fn tools_list_sanitizes_dotted_keys_and_tools_call_unrenames_via_raw_schema() {
     let dir = temp_skill_dir("dotted_unrename");
     let mut server = McpServer::new(ServerConfig::eager(dir.clone()));

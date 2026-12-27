@@ -424,6 +424,10 @@ fn exchange<T: serde::Serialize>(
         "{method} {path} {version}\r\nHost: {}:{port}\r\nConnection: {conn_hdr}\r\n",
         endpoint.name,
     );
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Peer);
+    trace.set_success(false);
+    request.push_str(&trace.context().headers());
     if let Some(tag) = if_none_match.filter(|t| !t.is_empty() && !t.contains(['\r', '\n'])) {
         request.push_str(&format!("If-None-Match: {tag}\r\n"));
     }
@@ -463,6 +467,7 @@ fn exchange<T: serde::Serialize>(
                 return Err(Failure::Refused);
             }
         }
+        trace.set_success(reply.status < 400);
         return Ok(reply);
     }
 
@@ -481,6 +486,7 @@ fn exchange<T: serde::Serialize>(
             return Err(Failure::Refused);
         }
     }
+    trace.set_success(reply.status < 400);
     Ok(reply)
 }
 

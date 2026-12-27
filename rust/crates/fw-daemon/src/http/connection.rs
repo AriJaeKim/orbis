@@ -21,6 +21,8 @@ impl LoopbackServer {
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
         let peer_ip = source.clone();
+        use fw_core::trace_context::{Hop, Span, TraceContext};
+        let _trace = Span::start(Hop::Daemon, TraceContext::from_headers(&raw));
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;

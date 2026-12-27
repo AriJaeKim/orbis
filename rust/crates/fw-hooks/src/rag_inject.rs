@@ -749,10 +749,14 @@ fn loopback_request(
     if write_budget.is_zero() {
         return None;
     }
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Hook);
+    trace.set_success(false);
+    let trace_headers = trace.context().headers();
     stream.set_write_timeout(Some(write_budget)).ok()?;
     write!(
         stream,
-        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n{trace_headers}",
         endpoint.addr, endpoint.token
     )
     .ok()?;
@@ -767,7 +771,9 @@ fn loopback_request(
     stream.write_all(b"\r\n").ok()?;
     stream.write_all(body.as_bytes()).ok()?;
 
-    read_http_json_response(&mut stream, deadline)
+    let response = read_http_json_response(&mut stream, deadline);
+    trace.set_success(response.is_some());
+    response
 }
 
 fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Option<Value> {
