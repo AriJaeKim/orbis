@@ -79,7 +79,10 @@ fn patch_rejects_invalid_values_unknown_fields_and_empty_body() {
         (b"{}", "empty_theme_patch"),
         (b"{\"sidebar_rows\":{}}", "empty_theme_patch"),
         (b"{\"theme_preset\":\"rainbow\"}", "invalid_theme_preset"),
-        (b"{\"interface_style\":\"brutalist\"}", "invalid_interface_style"),
+        (
+            b"{\"interface_style\":\"brutalist\"}",
+            "invalid_interface_style",
+        ),
         (
             b"{\"sidebar_rows\":{\"density\":\"tiny\"}}",
             "invalid_sidebar_density",
@@ -90,6 +93,30 @@ fn patch_rejects_invalid_values_unknown_fields_and_empty_body() {
         assert_eq!(status, 400, "payload={}", String::from_utf8_lossy(payload));
         assert_eq!(body["error"]["code"], expected_code);
     }
+}
+
+#[test]
+fn material_interface_style_persists_to_the_store_and_reloads() {
+    let tmp = temp_dir("ui-theme-material");
+    let (status, body) = decode_body(respond_ui_theme_patch(
+        &tmp,
+        br#"{"interface_style":"material"}"#,
+    ));
+    assert_eq!(status, 200);
+    assert_eq!(body["interface_style"], "material");
+
+    // A restarted daemon has only the file to read from.
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(tmp.join(UI_THEME_FILE_NAME)).unwrap()).unwrap();
+    assert_eq!(stored["interface_style"], "material");
+    let (status, read_back) = decode_body(respond_ui_theme_get(&tmp));
+    assert_eq!(status, 200);
+    assert_eq!(read_back["interface_style"], "material");
+    assert!(read_back["supported_interface_styles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|style| style == "material"));
 }
 
 #[test]

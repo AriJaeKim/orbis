@@ -6,7 +6,7 @@
  * WCAG 2.1 contrast-ratio validator and contrast guard.
  */
 
-export const INTERFACE_STYLES = ["glass", "solid"] as const;
+export const INTERFACE_STYLES = ["glass", "solid", "instrument", "material"] as const;
 export type InterfaceStyle = (typeof INTERFACE_STYLES)[number];
 export const DEFAULT_INTERFACE_STYLE: InterfaceStyle = "glass";
 

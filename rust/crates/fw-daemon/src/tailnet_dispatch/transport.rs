@@ -86,8 +86,8 @@ pub(super) fn request_head(
     method: &str,
     path: &str,
     raw_body: &[u8],
-) -> Vec<u8> {
-    let mut request = base.to_owned();
+) -> (Vec<u8>, Option<String>) {
+    let mut session = None;
     if let Some((dir, peer)) = signer {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         let signed = fw_core::peer_envelope::CanonicalRequest {
@@ -96,10 +96,19 @@ pub(super) fn request_head(
             raw_body,
         };
         if let Some(envelope) = crate::peer_identity::headers::sign(dir, peer, signed, now) {
-            for (name, value) in crate::peer_identity::headers::encode(&envelope) {
-                request.push_str(&format!("{name}: {value}\r\n"));
+            if envelope.key_id.starts_with(crate::peer_identity::session::PREFIX) {
+                session = Some(envelope.key_id.clone());
             }
+            return (signed_head(base, &envelope), session);
         }
+    }
+    (format!("{base}\r\n").into_bytes(), None)
+}
+
+pub(super) fn signed_head(base: &str, envelope: &fw_core::peer_envelope::PeerEnvelope) -> Vec<u8> {
+    let mut request = base.to_owned();
+    for (name, value) in crate::peer_identity::headers::encode(envelope) {
+        request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
     request.into_bytes()

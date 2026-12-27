@@ -17,7 +17,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
             | Resource::EfficiencyApply | Resource::EfficiencyRollback => "POST",
         Resource::Peers => "GET, POST",
         Resource::PeerIdentity => "GET",
-        Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => "POST",
+        Resource::PeerEstop | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => "POST",
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -260,7 +260,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         }
         Resource::ThreadBookmark(_) => crate::threads::bookmark::MAX_JSON_BYTES,
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
-        Resource::Estop => crate::estop::MAX_REQUEST_BYTES,
+        Resource::Estop | Resource::PeerEstop => crate::estop::MAX_REQUEST_BYTES,
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
         Resource::Schedules | Resource::Schedule(_) | Resource::ScheduleBlueprints => MAX_SCHEDULE_WRITE_BODY_BYTES,

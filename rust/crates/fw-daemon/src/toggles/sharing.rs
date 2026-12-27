@@ -58,6 +58,18 @@ impl PeerSharingOverrides {
 /// `backlog_main` value of the computer that owns the shared backlog.
 pub const LOCAL_MAIN: &str = "local";
 
+impl FleetSharingConfig {
+    /// Require explicit per-peer enrollment even when services default to on.
+    pub(crate) fn shares_metadata(&self, peer: &str) -> bool {
+        !peer.is_empty()
+            && self.validate().is_ok()
+            && self.effective(&[peer], FleetCapability::Services)
+            && self.peers.iter().any(|(name, settings)| {
+                name.eq_ignore_ascii_case(peer) && settings.services == Some(true)
+            })
+    }
+}
+
 /// Global and per-machine Tailscale fleet sharing matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

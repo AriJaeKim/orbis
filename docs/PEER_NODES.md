@@ -118,10 +118,16 @@ actions `set_role` and `sync_config`. Peer sessions use `/v1/peers?scope=config_
 
 ## Signed peer requests
 
-Signatures are optional and have no web or desktop screen yet. Use the local API bearer. Peer sessions
-cannot call these routes.
+Use Peer security on the web dashboard or desktop to manage keys and choose a verification mode.
+For direct API calls, use the local owner bearer. Peer sessions cannot manage keys.
 
-The CLI calls the same routes: `fleet-watch ops peer-identity`, and `peer-host`, `peer-pin`,
+In v0.8.0, both `POST /v1/peers` actions `action: "estop"` and `action: "reconcile"` are **owner-API-only**.
+The desktop emergency stop pauses only this computer. Neither action has a web or desktop button.
+
+- `estop` sends a signed stop request to the linked computer selected by `node_id`.
+- `reconcile` compares metadata for the selected `node_id` and shared `project`. It leaves the task queue unchanged.
+
+The CLI also supports key management through these commands: `fleet-watch ops peer-identity`, and `peer-host`, `peer-pin`,
 `peer-rotate` or `peer-revoke` with `--body` JSON. For example:
 `fleet-watch ops peer-host --body '{"action":"init","peer_id":"desk.example.ts.net"}'`.
 

@@ -400,6 +400,8 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     for source in native_callers():
         called.update(requests(source))
     called.update(tool_probe_callers())
+    called.update(feature_reality_callers.peer_callers(
+        rust(DAEMON / "http/peers.rs"), rust(DAEMON / "tailnet_dispatch.rs")))
     client_routes = {key: request_keys(paths) for key, paths in families.items()}
     registered_keys = request_keys(registered)
     alias_pairs = uncalled_resource_aliases(

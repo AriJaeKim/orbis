@@ -203,6 +203,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::analytics_routes::ANALYTICS_WEEKLY_DIGEST_PATH => Some(Resource::AnalyticsWeeklyDigest),
         "/v1/token-economics" => Some(Resource::TokenEconomics),
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
+        "/v1/peers/estop" => Some(Resource::PeerEstop),
         "/v1/peers" => Some(Resource::Peers),
         "/v1/peers/identity" => Some(Resource::PeerIdentity),
         "/v1/peers/identity/host" => Some(Resource::PeerIdentityHost),

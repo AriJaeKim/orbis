@@ -1,0 +1,69 @@
+import { useEffect, useRef, useState } from "react";
+import { formatDaemonError } from "../../prompterShell";
+import {
+  INTERFACE_STYLE_OPTIONS,
+  currentInterfaceStyle,
+  loadInterfaceStyle,
+  saveInterfaceStyle,
+  type StoredInterfaceStyle,
+} from "./interfaceStyle";
+
+export function InterfaceStylePicker() {
+  const [selected, setSelected] = useState<StoredInterfaceStyle>(currentInterfaceStyle);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const latestRequest = useRef(0);
+  const mounted = useRef(true);
+
+  // eslint-disable-next-line no-restricted-syntax -- loads the saved style from the daemon/device store once on mount
+  useEffect(() => {
+    let cancelled = false;
+    mounted.current = true;
+    void loadInterfaceStyle().then((style) => {
+      if (!cancelled) setSelected(style);
+    });
+    return () => {
+      cancelled = true;
+      mounted.current = false;
+    };
+  }, []);
+
+  const choose = (style: StoredInterfaceStyle) => {
+    setSelected(style);
+    setNotice("");
+    setError("");
+    const request = ++latestRequest.current;
+    const isCurrent = () => mounted.current && request === latestRequest.current;
+    void saveInterfaceStyle(style).then(
+      (scope) => {
+        if (!isCurrent()) return;
+        setNotice(scope === "daemon"
+          ? "Interface style saved."
+          : "Saved on this device only. The desktop app cannot write it to the daemon yet.");
+      },
+      (cause: unknown) => {
+        if (isCurrent()) setError(formatDaemonError(cause, "Applied here, but the daemon did not save it."));
+      },
+    );
+  };
+
+  return (
+    <div className="stack">
+      <div role="group" aria-label="Interface style" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {INTERFACE_STYLE_OPTIONS.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            className="btn"
+            aria-pressed={selected === option.id}
+            onClick={() => choose(option.id)}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+      {notice ? <p className="muted small" role="status">{notice}</p> : null}
+      {error ? <p className="muted small" role="alert">{error}</p> : null}
+    </div>
+  );
+}

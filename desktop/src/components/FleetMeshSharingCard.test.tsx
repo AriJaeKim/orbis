@@ -75,6 +75,15 @@ function makeSampleResponse(overrides?: Partial<FleetPeersResponse>): FleetPeers
 }
 
 describe("FleetMeshSharingCard", () => {
+  it("mounts peer security and reads identity only after it is opened", async () => {
+    const request = vi.fn(async () => ({ mode: "observe", identity: null, trusted_peers: [], recent_failures: [] }));
+    render(<FleetMeshSharingCard initialData={makeSampleResponse()} peerSecurity={{ request }} />);
+    expect(request).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Peer security" })); });
+    expect(request).toHaveBeenCalledWith(V1_ROUTES.getPeersIdentity);
+    expect(screen.getByRole("button", { name: "Initialize host key" })).toBeTruthy();
+  });
+
   it("lets operators edit confirmed sharing defaults when the daemon has zero nodes", async () => {
     const sharing = { ...makeSampleResponse().fleet_sharing, rag: false, peers: {} };
     const empty = normalizeFleetPeersResponse({ ok: false, nodes: [], fleet_sharing: sharing });

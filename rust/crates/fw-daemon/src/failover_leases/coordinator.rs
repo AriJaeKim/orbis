@@ -158,13 +158,14 @@ impl Fence {
     }
 
     fn send(
-        &self, peer: &PeerEndpoint, payload: Option<&Lease>, before_write: impl FnOnce(),
+        &self, peer: &PeerEndpoint, payload: Option<&Lease>, before_write: impl FnMut(),
     ) -> Option<Option<View>> {
         #[cfg(test)]
         if let Some(remote) = self.remote.lock().unwrap().as_ref() {
             let Some(remote) = remote.upgrade() else {
                 return Some(None);
             };
+            let mut before_write = before_write;
             before_write();
             let reply = remote.peer_lease(&peer.name, payload.cloned(), 0)?;
             if payload.is_some() && self.after_vote.lock().unwrap().take().is_some_and(|ack| !ack()) {
@@ -308,6 +309,8 @@ impl WorkloadBalancer {
     }
 
     pub(crate) fn poll_lease(self: &Arc<Self>) {
+        // Run even if the previous renewal is still stuck or links vanished.
+        let _ = self.fence.try_authority();
         let Some(group) = self.lease_links().filter(|g| !g.is_empty()) else {
             return;
         };
@@ -329,7 +332,7 @@ impl WorkloadBalancer {
     }
 
     pub(super) fn admission(&self, group: &Group) -> Option<Option<State>> {
-        self.admission_with(group, || *self.fence.ready.lock().ok()?)
+        self.admission_with(group, || self.fence.authority())
     }
 
     pub(super) fn admission_with(

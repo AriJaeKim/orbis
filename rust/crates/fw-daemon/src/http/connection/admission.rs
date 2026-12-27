@@ -42,7 +42,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::UpdaterCheck | Resource::Verify | Resource::WorktreePrune => WorkKind::Job,
         // These wait for a person or another agent, and the client repeats them.
         // The emergency stop must stay usable while a restart drains.
-        Resource::Estop | Resource::SecretsRequest | Resource::WakePoll | Resource::UpdaterRestart(_) => {
+        Resource::Estop | Resource::PeerEstop | Resource::SecretsRequest | Resource::WakePoll | Resource::UpdaterRestart(_) => {
             return None;
         }
         // Reads, settings, and requests that end or feed running work.

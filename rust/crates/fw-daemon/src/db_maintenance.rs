@@ -32,6 +32,7 @@ fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> 
         "prompt_turns" => Some(crate::web_host_routes::durable_turn::maintain_store(
             state_dir,
         )),
+        "peer_reconciliation" => Some(crate::peer_reconcile::maintain_store(state_dir)),
         "project_memory" => Some(crate::project_memory::maintain_store(state_dir)),
         "idempotency_receipts" => Some(crate::idempotency_receipts::maintain_store(state_dir)),
         "backlog" => Some(crate::backlog::maintain_store(state_dir)),

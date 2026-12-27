@@ -38,8 +38,8 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 | fw-auth | `lib fw_auth` | 9 | `lib.rs` |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs`, `main.rs` |
 | fw-contract | `lib fw_contract` | 32 | `lib.rs` |
-| fw-core | `lib fw_core` | 129 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1367 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-core | `lib fw_core` | 130 | `lib.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1377 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
 | fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 73 | `lib.rs`, `main.rs` |
@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**71 API families / 299 paths / 386 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**71 API families / 300 paths / 387 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -246,6 +246,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/pairing | `/v1/pairing/begin` | POST |
 | /v1/pairing | `/v1/pairing/disconnect` | POST |
 | /v1/pairing | `/v1/pairing/sessions` | GET |
+| /v1/peers | `/v1/peers/estop` | POST |
 | /v1/peers | `/v1/peers/identity` | GET |
 | /v1/peers | `/v1/peers/identity/host` | POST |
 | /v1/peers | `/v1/peers/identity/pin` | POST |
@@ -662,14 +663,14 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include `__tests__`, `components`, `generated`, `panelWorkbench`, `settings`, `styles`, `timeline`.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
-- Tauri IPC registers 64 `#[tauri::command]` handlers across `daemon_start.rs` (1), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 66 allowlisted `PANEL_ROUTES`).
+- Tauri IPC registers 64 `#[tauri::command]` handlers across `daemon_start.rs` (1), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 72 allowlisted `PANEL_ROUTES`).
 - Android APK build entrypoints include `android/build_apk.py`, `android/fw-app/build_fw_apk.py`. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (112 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (113 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -688,6 +689,7 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (112
 | `idempotency-receipts.sqlite3` | state_dir | CanonicalSqlite | `idempotency_receipts` |
 | `pairing.json` | state_dir | CanonicalJson | `pairing` |
 | `pairing.json.lock` | state_dir | LockOrLog | `pairing` |
+| `reconcile.sqlite3` | state_dir | CanonicalSqlite | `http::peer_reconciliation` |
 | `peer_identity/host_key.json` | state_dir | CanonicalJson | `peer_identity::keys` |
 | `peer_identity/host_key.json.lock` | state_dir | LockOrLog | `peer_identity::keys` |
 | `peer_identity/trust_store.json` | state_dir | CanonicalJson | `peer_identity::trust` |

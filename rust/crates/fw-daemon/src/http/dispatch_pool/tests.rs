@@ -432,3 +432,48 @@ fn health_during_blocked_first_heartbeat() {
     assert!(TcpStream::connect(addr).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn status_cache_tracks_meter_toggle_estop_and_validator_changes() {
+    let dir = crate::storage::tests::TempDir::new("status-cache");
+    let store = ToggleStore::new(dir.path());
+    let (server, dispatch) = start(LoopbackServer::bind(0, None).unwrap().with_toggle_store(store.clone()));
+    let addr = server.local_addr().unwrap();
+    let get = |extra: &str| exchange(addr, &format!(
+        "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n"
+    ));
+    let check = |meter, prefer, stopped| {
+        let reply = get("");
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"), "{reply}");
+        let expected = json!({
+            "schema_version": SCHEMA_VERSION,
+            "environment": server.environment.as_str(),
+            "status": {"meter":meter},
+            "estop":{"active":stopped},
+            "tls_group":"unknown",
+            "toggles":{"prefer_local_colab_mesh_delegates":prefer}
+        });
+        assert_eq!(body, serde_json::to_string(&expected).unwrap());
+        let validator = format!("If-None-Match: {}\r\n", etag(body.as_bytes()));
+        let hit = get(&validator);
+        assert!(hit.starts_with("HTTP/1.1 304") && hit.ends_with("\r\n\r\n"));
+        validator
+    };
+    dispatch.publish(&json!({"meter":1,"api_key":"hidden"}));
+    let old = check(1, false, false);
+    let patch = serde_json::from_value(json!({"prefer_local_colab_mesh_delegates":true})).unwrap();
+    store.apply_patch(&patch, 1).unwrap();
+    assert!(get(&old).starts_with("HTTP/1.1 200"));
+    check(1, true, false);
+    crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
+    check(1, true, true);
+    dispatch.publish(&json!({"meter":2}));
+    check(2, true, true);
+    let large = "abc".repeat(100_000);
+    dispatch.publish(&json!({"meter": large}));
+    let reply = get("");
+    let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains(&format!("Content-Length: {}", body.len())));
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap()["status"]["meter"], large);
+}

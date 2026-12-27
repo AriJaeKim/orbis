@@ -993,6 +993,7 @@ dependencies = [
 name = "fw-daemon"
 version = "0.7.0"
 dependencies = [
+ "arc-swap",
  "aws-lc-rs",
  "blake3",
  "chrono",

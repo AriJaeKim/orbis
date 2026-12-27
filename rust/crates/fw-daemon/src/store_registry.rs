@@ -53,6 +53,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("idempotency_receipts", "idempotency-receipts.sqlite3", CanonicalSqlite, "idempotency_receipts", None),
     store!("pairing", "pairing.json", CanonicalJson, "pairing", None),
     store!("pairing_lock", "pairing.json.lock", LockOrLog, "pairing", None),
+    store!("peer_reconciliation", "reconcile.sqlite3", CanonicalSqlite, "http::peer_reconciliation", None),
     store!("peer_identity_host_key", "peer_identity/host_key.json", CanonicalJson, "peer_identity::keys", None),
     store!("peer_identity_host_key_lock", "peer_identity/host_key.json.lock", LockOrLog, "peer_identity::keys", None),
     store!("peer_identity_trust_store", "peer_identity/trust_store.json", CanonicalJson, "peer_identity::trust", None),

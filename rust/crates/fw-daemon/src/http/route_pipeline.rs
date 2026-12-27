@@ -89,6 +89,8 @@ pub(super) fn route_full(
                 estop_store,
                 None,
                 now,
+                || peer_verify::estop_signer(verified.as_ref(), token, services.workload_balancer,
+                    services.toggles, services.live_services),
             ) {
                 response
             } else if matches!(

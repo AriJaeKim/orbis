@@ -139,6 +139,11 @@ impl Job {
             }
             let mut ticket = None;
             let attempt = send(&endpoint, &input, &mut || {
+                // Only a confirmed pre-handler SVID refusal calls this again.
+                // Restore the unsent claim so a failed retry guard releases it.
+                if let Some(prior) = ticket.take() {
+                    pending.claim = Some(prior);
+                }
                 if estop.blocked_before_write() {
                     return Err(error(503, crate::estop::BLOCKED));
                 }
@@ -333,7 +338,7 @@ mod tests {
     #[test]
     fn pinned_refill_releases_final_refusals_but_keeps_uncertain_placements() {
         for (case, commits, status) in [
-            ("unreachable", 0, 503), ("refused", 1, 503), ("denied", 1, 409),
+            ("unreachable", 0, 503), ("refused", 1, 503), ("retry_fenced", 2, 503), ("denied", 1, 409),
             ("delegation_saturated", 1, 503), ("runner_at_capacity", 1, 503),
             ("handlers_busy", 1, 503), ("too_many_connections", 1, 503),
             ("execution_journal_full", 1, 503), ("pacing_settings_unavailable", 1, 503),
@@ -363,13 +368,16 @@ mod tests {
                 &balancer,
                 &mut || {
                     committed += 1;
-                    if case == "refused" { Err(error(503, "lease_fenced")) } else { Ok(()) }
+                    if case == "refused" || (case == "retry_fenced" && committed == 2) {
+                        Err(error(503, "lease_fenced"))
+                    } else { Ok(()) }
                 },
                 |_, _| unreachable!("a pinned refill never falls back locally"),
                 |endpoint, _, bind| {
                     if case == "unreachable" {
                         return Attempt::BeforeWrite(error(503, "peer_dispatch_unavailable"));
                     }
+                    if case == "retry_fenced" { bind().unwrap(); }
                     if let Err(refused) = bind() {
                         return Attempt::Final(refused);
                     }
@@ -384,7 +392,7 @@ mod tests {
                 },
             );
             assert_eq!((committed, response.status), (commits, status), "{case}");
-            let sent = !matches!(case, "unreachable" | "refused");
+            let sent = !matches!(case, "unreachable" | "refused" | "retry_fenced");
             assert_eq!(balancer.recent_for_test().len(), usize::from(sent), "{case}");
             let placement = balancer.check_remote_claim("child", None, Utc::now());
             if status == 502 {

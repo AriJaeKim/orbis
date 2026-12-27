@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
     from tools.feature_reality import tool_probe_callers
-    from tools.feature_reality_callers import deadline_callers, desktop_callers, web_callers
+    from tools.feature_reality_callers import deadline_callers, desktop_callers, peer_callers, web_callers
     from tools.probe_callers import python_probe_callers
 finally:
     sys.path.pop(0)
@@ -237,6 +237,16 @@ class ProbeCallers(unittest.TestCase):
 
 
 class NativeCallers(unittest.TestCase):
+    def test_peer_transport_requires_owner_action_and_request(self):
+        daemon = ROOT / "rust/crates/fw-daemon/src"
+        owner = read(daemon / "http/peers.rs")
+        transport = read(daemon / "tailnet_dispatch.rs")
+        route = "/v1/peers/estop"
+        self.assertIn(route, peer_callers(owner, transport))
+        self.assertNotIn(route, peer_callers(owner.replace("tailnet_dispatch::estop(", "other("), transport))
+        self.assertNotIn(route, peer_callers(owner, transport.replace("request(store,", "other(store,")))
+        self.assertNotIn(route, peer_callers(owner.replace('("POST", None) => change(', 'removed('), transport))
+
     def test_image_transport_requires_a_returned_route_and_its_consumer(self):
         source = read(ROOT / "desktop/src-tauri/src/daemon_client/media.rs")
         local = "/v1/media/local"

@@ -264,6 +264,16 @@ pub struct BookmarkStore {
 }
 
 impl BookmarkStore {
+    pub(crate) fn visit_metadata(
+        &self,
+        mut visit: impl FnMut(&str, Verdict),
+    ) -> Result<(), BookmarkError> {
+        for bookmark in self.load()? {
+            visit(&bookmark.id, bookmark.verdict);
+        }
+        Ok(())
+    }
+
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }

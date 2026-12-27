@@ -14,7 +14,7 @@ pub(super) enum Read {
 
 /// Fields drop in order: input closes, the process tree is killed, then its home is deleted.
 pub(super) struct Proc {
-    input: Option<mpsc::Sender<String>>,
+    input: Option<mpsc::SyncSender<String>>,
     lines: mpsc::Receiver<Vec<u8>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     /// Counters of the previous result. The CLI reports totals for the whole session.
@@ -25,7 +25,7 @@ pub(super) struct Proc {
 
 impl Proc {
     pub(super) fn new(
-        input: mpsc::Sender<String>,
+        input: mpsc::SyncSender<String>,
         lines: mpsc::Receiver<Vec<u8>>,
         stderr: Arc<Mutex<Vec<u8>>>,
         child: Box<dyn Send>,
@@ -45,10 +45,11 @@ impl Proc {
         false
     }
 
-    /// A blocked or broken pipe shows up as silence or as a closed stream.
+    /// One outstanding turn per process. Refuse a full queue before handoff
+    /// so the caller can retire a stalled child without blocking on stdin.
     pub(super) fn send(&self, prompt: &str) -> bool {
         let frame = json!({"event": "user", "message": {"content": prompt}});
-        self.input.as_ref().is_some_and(|input| input.send(format!("{frame}\n")).is_ok())
+        self.input.as_ref().is_some_and(|input| input.try_send(format!("{frame}\n")).is_ok())
     }
 
     pub(super) fn close_input(&mut self) {
@@ -123,7 +124,7 @@ pub(super) fn spawn(cmd: &mut Command) -> io::Result<Proc> {
     else {
         return Err(io::ErrorKind::BrokenPipe.into());
     };
-    let (input, prompts) = mpsc::channel::<String>();
+    let (input, prompts) = mpsc::sync_channel::<String>(1);
     thread::spawn(move || {
         for prompt in prompts {
             if stdin.write_all(prompt.as_bytes()).and_then(|()| stdin.flush()).is_err() {

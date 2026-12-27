@@ -61,9 +61,17 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
+// Backpressure the child instead of dropping trace lines (including replay
+// blockers). The detached pump unblocks when timeout/cancellation drops rx.
+pub(super) const STDOUT_QUEUE: usize = 16;
+
+pub(super) fn stdout_channel() -> (mpsc::SyncSender<StdoutMsg>, mpsc::Receiver<StdoutMsg>) {
+    mpsc::sync_channel(STDOUT_QUEUE)
+}
+
 pub(super) fn pump_stdout_pipe(
     reader: impl Read, max_out: usize, stream_json: bool, streaming: bool,
-    started: Instant, activity: &std::sync::atomic::AtomicU64, tx: &mpsc::Sender<StdoutMsg>,
+    started: Instant, activity: &std::sync::atomic::AtomicU64, tx: &mpsc::SyncSender<StdoutMsg>,
 ) {
     let mut send_line = |line: &[u8]| { let _ = tx.send(StdoutMsg::Line(line.to_vec())); };
     let on_line: Option<&mut LineSink<'_>> = streaming.then_some(&mut send_line as &mut LineSink<'_>);

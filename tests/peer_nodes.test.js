@@ -26,7 +26,7 @@ function mount(hasBackdrop = true) {
   const projectForm = {querySelector: key => key === "button" ? {} : options};
   const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status,
     "[data-share]":share, "[data-linked]":list, "[data-config-sync]":configArea};
-  const section = {querySelector: key => selectors[key], open:true};
+  const section = {...make(), querySelector: key => selectors[key], open:true};
   const document = {
     addEventListener(type, fn) { this[type] = fn; },
     getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
@@ -316,7 +316,7 @@ test("polling stops when Peer Nodes is collapsed or the tab is hidden", async ()
     "[data-options]": make(), "[data-projects]": projectForm, "[data-output]": {},
     "form": form, "[role=status]": {}, "[data-share]": share, "[data-linked]": make(),
   };
-  const section = {querySelector: key => selectors[key], open: false};
+  const section = {...make(), querySelector: key => selectors[key], open: false};
   const document = {
     hidden: false,
     addEventListener(type, fn) { docListeners[type] = fn; },

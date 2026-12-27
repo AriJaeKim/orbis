@@ -6,6 +6,26 @@ use std::collections::BTreeMap;
 
 const FILE: &str = "backlog-queue.json";
 
+impl Ledger {
+    pub(crate) fn project_metadata(
+        &self,
+        repo: &str,
+        mut visit: impl FnMut(&str, u8),
+    ) -> Result<()> {
+        let mut stmt = self.0.prepare(schema::REPLICA_METADATA)?;
+        let mut rows = stmt.query([normalize_repo(repo)?])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let priority: String = row.get(1)?;
+            let [b'P', digit @ b'0'..=b'3'] = priority.as_bytes() else {
+                return Err(Error::Invalid);
+            };
+            visit(&id, digit - b'0');
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct QueueSync {
     pub root: Option<PathBuf>,
@@ -233,6 +253,32 @@ mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
     use serde_json::json;
+
+    #[test]
+    fn peer_reconcile_excludes_live_claims_and_other_repos() {
+        let dir = TempDir::new("fw-replica-queue");
+        let mut db = Ledger::open(dir.path()).unwrap();
+        for repo in ["fw", "private"] {
+            db.upsert(&Entry {
+                repo: repo.into(),
+                title: "test".into(),
+                branch: Some("branch".into()),
+                priority: Some("P2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.0.execute(
+            "UPDATE backlog_items SET claim_owner_host='host',claim_worker_id='worker',
+             claim_lease_id='secret',claim_expires_at=42,claim_fence_epoch=3 WHERE repo='fw'",
+            [],
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        db.project_metadata("fw", |id, p| rows.push((id.to_owned(), p)))
+            .unwrap();
+        assert_eq!(rows, [("BL-0001".to_owned(), 2)]);
+    }
 
     fn write_queue(root: &Path, items: serde_json::Value) {
         std::fs::write(

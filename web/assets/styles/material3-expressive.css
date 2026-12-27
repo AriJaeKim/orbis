@@ -1,0 +1,234 @@
+/* Google Material 3 Expressive interface style (interface_style: "material").
+ * Under this style the theme preset picks the mode (dark, light, high-contrast);
+ * colors come from the M3 roles below. Contrast is checked by
+ * tests/material3_appearance.test.cjs. */
+
+:root[data-interface-style="material"] {
+  color-scheme: dark;
+  --md-sys-color-primary: #d0bcff;
+  --md-sys-color-on-primary: #381e72;
+  --md-sys-color-primary-container: #4f378b;
+  --md-sys-color-on-primary-container: #eaddff;
+  --md-sys-color-secondary: #ccc2dc;
+  --md-sys-color-on-secondary: #332d41;
+  --md-sys-color-secondary-container: #4a4458;
+  --md-sys-color-on-secondary-container: #e8def8;
+  --md-sys-color-tertiary: #efb8c8;
+  --md-sys-color-on-tertiary: #492532;
+  --md-sys-color-surface: #141218;
+  --md-sys-color-surface-container-lowest: #0f0d13;
+  --md-sys-color-surface-container-low: #1d1b20;
+  --md-sys-color-surface-container: #211f26;
+  --md-sys-color-surface-container-high: #2b2930;
+  --md-sys-color-surface-container-highest: #36343b;
+  --md-sys-color-on-surface: #e6e0e9;
+  --md-sys-color-on-surface-variant: #cac4d0;
+  --md-sys-color-outline: #938f99;
+  --md-sys-color-outline-variant: #49454f;
+  --md-sys-color-error: #f2b8b5;
+  --md-sys-color-success: #7ddc9a;
+  --md-sys-color-warning: #f7be58;
+}
+
+:root[data-interface-style="material"][data-theme="light"] {
+  color-scheme: light;
+  --md-sys-color-primary: #6750a4;
+  --md-sys-color-on-primary: #ffffff;
+  --md-sys-color-primary-container: #eaddff;
+  --md-sys-color-on-primary-container: #21005d;
+  --md-sys-color-secondary: #625b71;
+  --md-sys-color-on-secondary: #ffffff;
+  --md-sys-color-secondary-container: #e8def8;
+  --md-sys-color-on-secondary-container: #1d192b;
+  --md-sys-color-tertiary: #7d5260;
+  --md-sys-color-on-tertiary: #ffffff;
+  --md-sys-color-surface: #fef7ff;
+  --md-sys-color-surface-container-lowest: #ffffff;
+  --md-sys-color-surface-container-low: #f7f2fa;
+  --md-sys-color-surface-container: #f3edf7;
+  --md-sys-color-surface-container-high: #ece6f0;
+  --md-sys-color-surface-container-highest: #e6e0e9;
+  --md-sys-color-on-surface: #1d1b20;
+  --md-sys-color-on-surface-variant: #49454f;
+  --md-sys-color-outline: #79747e;
+  --md-sys-color-outline-variant: #cac4d0;
+  --md-sys-color-error: #b3261e;
+  --md-sys-color-success: #12602a;
+  --md-sys-color-warning: #754a00;
+}
+
+:root[data-interface-style="material"][data-theme="high-contrast"],
+:root[data-interface-style="material"][data-theme-id="high-contrast"] {
+  color-scheme: dark;
+  --md-sys-color-primary: #eaddff;
+  --md-sys-color-on-primary: #000000;
+  --md-sys-color-primary-container: #d0bcff;
+  --md-sys-color-on-primary-container: #000000;
+  --md-sys-color-secondary: #e8def8;
+  --md-sys-color-on-secondary: #000000;
+  --md-sys-color-secondary-container: #332d41;
+  --md-sys-color-on-secondary-container: #ffffff;
+  --md-sys-color-tertiary: #ffd8e4;
+  --md-sys-color-on-tertiary: #000000;
+  --md-sys-color-surface: #000000;
+  --md-sys-color-surface-container-lowest: #000000;
+  --md-sys-color-surface-container-low: #0a090c;
+  --md-sys-color-surface-container: #100e14;
+  --md-sys-color-surface-container-high: #17151c;
+  --md-sys-color-surface-container-highest: #1f1c25;
+  --md-sys-color-on-surface: #ffffff;
+  --md-sys-color-on-surface-variant: #f2ecf7;
+  --md-sys-color-outline: #ffffff;
+  --md-sys-color-outline-variant: #cbc4d2;
+  --md-sys-color-error: #ffd0cc;
+  --md-sys-color-success: #a6ffc0;
+  --md-sys-color-warning: #ffe08a;
+}
+
+:root[data-interface-style="material"] {
+  --md-sys-shape-corner-full: 9999px;
+  --md-sys-shape-corner-extra-large: 28px;
+  --md-sys-shape-corner-large: 20px;
+  --md-sys-shape-corner-medium: 16px;
+  --md-sys-typescale-display: 400 36px/44px var(--md-ref-typeface);
+  --md-sys-typescale-headline: 400 24px/32px var(--md-ref-typeface);
+  --md-sys-typescale-title: 500 16px/24px var(--md-ref-typeface);
+  --md-sys-typescale-body: 400 14px/20px var(--md-ref-typeface);
+  --md-sys-typescale-label: 500 12px/16px var(--md-ref-typeface);
+  --md-ref-typeface: "Google Sans Flex", "Google Sans", Roboto, "Segoe UI", system-ui, sans-serif;
+  --md-sys-motion-easing-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --md-sys-motion-easing-spring: cubic-bezier(0.34, 1.35, 0.64, 1);
+  --md-sys-motion-duration-short: 200ms;
+  --md-sys-motion-duration-medium: 350ms;
+}
+
+:root[data-interface-style="material"] {
+  --bg: var(--md-sys-color-surface) !important;
+  --bg-well: var(--md-sys-color-surface-container-lowest) !important;
+  --bg-inset: var(--md-sys-color-surface-container-lowest) !important;
+  --bg-shell: var(--md-sys-color-surface-container-low) !important;
+  --bg-card: var(--md-sys-color-surface-container) !important;
+  --bg-raised: var(--md-sys-color-surface-container-high) !important;
+  --bg-hover: var(--md-sys-color-surface-container-highest) !important;
+  --ink: var(--md-sys-color-on-surface) !important;
+  --ink-2: var(--md-sys-color-on-surface-variant) !important;
+  --ink-3: var(--md-sys-color-on-surface-variant) !important;
+  --line: var(--md-sys-color-outline-variant) !important;
+  --line-strong: var(--md-sys-color-outline) !important;
+  --line-focus: var(--md-sys-color-primary) !important;
+  --accent: var(--md-sys-color-primary) !important;
+  --accent-ink: var(--md-sys-color-on-primary) !important;
+  --accent-soft: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent) !important;
+  --accent-line: color-mix(in srgb, var(--md-sys-color-primary) 48%, transparent) !important;
+  --ok: var(--md-sys-color-success) !important;
+  --warn: var(--md-sys-color-warning) !important;
+  --bad: var(--md-sys-color-error) !important;
+  --gem-bg: var(--md-sys-color-surface) !important;
+  --gem-surface: var(--md-sys-color-surface-container) !important;
+  --gem-surface-2: var(--md-sys-color-surface-container-high) !important;
+  --gem-ink: var(--md-sys-color-on-surface) !important;
+  --gem-line: var(--md-sys-color-outline-variant) !important;
+  --gem-accent: var(--md-sys-color-primary) !important;
+  --gem-surface-hover: var(--md-sys-color-surface-container-highest) !important;
+  --gem-line-strong: var(--md-sys-color-outline) !important;
+  --gem-ink-2: var(--md-sys-color-on-surface-variant) !important;
+  --gem-ink-3: var(--md-sys-color-on-surface-variant) !important;
+  --gem-accent-ink: var(--md-sys-color-on-primary) !important;
+  --gem-accent-soft: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent) !important;
+  --gem-accent-line: color-mix(in srgb, var(--md-sys-color-primary) 48%, transparent) !important;
+  --u-canvas: var(--md-sys-color-surface) !important;
+  --u-surface: var(--md-sys-color-surface-container-low) !important;
+  --u-card: var(--md-sys-color-surface-container) !important;
+  --u-recess: var(--md-sys-color-surface-container-lowest) !important;
+  --u-thumb: var(--md-sys-color-surface-container-high) !important;
+  --u-line: var(--md-sys-color-outline-variant) !important;
+  --u-line-strong: var(--md-sys-color-outline) !important;
+  --u-ink: var(--md-sys-color-on-surface) !important;
+  --u-ink-2: var(--md-sys-color-on-surface-variant) !important;
+  --u-ink-3: var(--md-sys-color-on-surface-variant) !important;
+  --u-accent: var(--md-sys-color-primary) !important;
+  --u-accent-ink: var(--md-sys-color-on-primary) !important;
+  --u-accent-soft: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent) !important;
+  --u-r-sheet: var(--md-sys-shape-corner-extra-large) !important;
+  --u-r-card: var(--md-sys-shape-corner-large) !important;
+  --u-r-row: var(--md-sys-shape-corner-medium) !important;
+  --u-r-pill: var(--md-sys-shape-corner-full) !important;
+  --u-surface-blur: 0px !important;
+  --fw-surface-card: var(--md-sys-color-surface-container) !important;
+  --fw-surface-shell: var(--md-sys-color-surface-container-low) !important;
+  --fw-surface-raised: var(--md-sys-color-surface-container-high) !important;
+  --fw-glass-blur: none !important;
+  --fw-glass-edge: 0 0 transparent !important;
+  --fw-glass-shadow: 0 0 transparent !important;
+}
+
+/* Tonal layering only: no backdrop blur anywhere under Material. */
+:root[data-interface-style="material"] *,
+:root[data-interface-style="material"] *::before,
+:root[data-interface-style="material"] *::after,
+:root[data-interface-style="material"] *::backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* The ID in each list raises specificity above the surface-transparency rules. */
+html:root[data-interface-style="material"] body :is(.panel, .card, .kpi-card, .kpi-box, .quota-card, .composer, .setting-group, .theme-card, #fwW4SafetyRules) {
+  background: var(--md-sys-color-surface-container) !important;
+  border-color: var(--md-sys-color-outline-variant) !important;
+  border-radius: var(--md-sys-shape-corner-large) !important;
+  box-shadow: none !important;
+}
+html:root[data-interface-style="material"] body :is(.topbar, .app-header, .bottom-nav, #fwChatsSidebar) {
+  background: var(--md-sys-color-surface-container-low) !important;
+  box-shadow: none !important;
+}
+html:root[data-interface-style="material"] body :is(.modal, .settings-sheet, .fws-dialog, dialog[open], #fwThreadInspectorDialog) {
+  background: var(--md-sys-color-surface-container-high) !important;
+  border-radius: var(--md-sys-shape-corner-extra-large) !important;
+  box-shadow: none !important;
+}
+html:root[data-interface-style="material"] body :is(.theme-card.is-active, .theme-card[aria-pressed="true"], #fwW4SafetyRules .is-never) {
+  background: var(--md-sys-color-secondary-container) !important;
+  border-color: var(--md-sys-color-primary) !important;
+  color: var(--md-sys-color-on-secondary-container) !important;
+}
+html:root[data-interface-style="material"] body :is(.mini-btn, .tool-btn, .seg-btn, .send-btn, .tag, .badge, .chip, #fwW4SafetyRules .chip) {
+  border-radius: var(--md-sys-shape-corner-full) !important;
+}
+
+/* Type scale: Display, Headline, Title, Body, Label. */
+:root[data-interface-style="material"] body { font: var(--md-sys-typescale-body); }
+:root[data-interface-style="material"] .md-typescale-display { font: var(--md-sys-typescale-display); }
+:root[data-interface-style="material"] :is(h1, h2) { font: var(--md-sys-typescale-headline); }
+:root[data-interface-style="material"] :is(.panel-title, .composer-title, h3) { font: var(--md-sys-typescale-title); }
+:root[data-interface-style="material"] :is(.setting-group-label, .mini-btn, .seg-btn, .tag, .badge, .chip) { font: var(--md-sys-typescale-label); }
+
+:root[data-interface-style="material"] :is(.mini-btn, .tool-btn, .seg-btn, .send-btn, .chip, .theme-card) {
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized),
+    border-radius var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized),
+    transform var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-spring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-interface-style="material"] {
+    --md-sys-motion-duration-short: 0ms;
+    --md-sys-motion-duration-medium: 0ms;
+  }
+
+  :root[data-interface-style="material"] *,
+  :root[data-interface-style="material"] *::before,
+  :root[data-interface-style="material"] *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :root[data-interface-style="material"] {
+    --md-sys-color-surface: Canvas;
+    --md-sys-color-surface-container: Canvas;
+    --md-sys-color-on-surface: CanvasText;
+    --md-sys-color-outline: CanvasText;
+  }
+}

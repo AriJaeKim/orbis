@@ -317,24 +317,28 @@ pub(crate) fn status(dir: &Path) -> EstopStatus {
 pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> io::Result<()> {
     storage::ensure_dir_no_reparse(dir)?;
     let lock = storage::store_lock(&resolve_siblings(dir)?.lock_path);
-    let result = engage_locked(dir, reason, now, lock.is_ok());
+    let result = engage_locked(dir, reason, now, lock.is_ok(), "local_api");
     drop(lock?);
     result
 }
 
 /// Every local engage ends here, with or without an event bus.
-fn engage_locked(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool) -> io::Result<()> {
-    let result = write_pause(dir, reason, now, locked);
+fn engage_locked(
+    dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool, actor: &str,
+) -> io::Result<()> {
+    let result = write_pause(dir, reason, now, locked, actor);
     // Close after the pause is written. A failed write can still have paused this process.
     crate::t3_chat::close_sessions();
     result
 }
 
-fn write_pause(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool) -> io::Result<()> {
+fn write_pause(
+    dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool, actor: &str,
+) -> io::Result<()> {
     let bytes = serde_json::to_vec(&Sentinel {
         reason: reason.and_then(clean_text),
         activated_at: now,
-        activated_by: "local_api".into(),
+        activated_by: actor.into(),
         scope: "global".into(),
     })?;
     storage::ensure_dir_no_reparse(dir)?;

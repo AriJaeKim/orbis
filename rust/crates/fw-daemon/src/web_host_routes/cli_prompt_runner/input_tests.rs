@@ -177,7 +177,7 @@ fn pipe_reader_io_error_never_certifies_zero_tool_calls() {
     let id = "p_pipe_err";
     store.push_event(id, PromptTraceEvent::new("status", "Running codex CLI", "", "running", 0));
     store.cli_started(id);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = pipes::stdout_channel();
     let activity = std::sync::atomic::AtomicU64::new(0);
     let started = Instant::now();
     pump_stdout_pipe(FailingPipe(false), 64 * 1024, true, true, started, &activity, &tx);
@@ -384,4 +384,22 @@ fn fake_cli_runs_with_uncertain_tool_use_never_book_retry() {
             assert_eq!(row.retry, None, "{name} must not book a retry");
         }
     }
+}
+
+#[test]
+fn stdout_backpressure_preserves_order_and_releases_on_cancel() {
+    let (tx, rx) = pipes::stdout_channel();
+    for n in 0..pipes::STDOUT_QUEUE {
+        assert!(tx.try_send(StdoutMsg::Line(vec![n as u8])).is_ok());
+    }
+    assert!(matches!(tx.try_send(StdoutMsg::Repetition), Err(mpsc::TrySendError::Full(_))));
+    let producer = thread::spawn(move || {
+        tx.send(StdoutMsg::Repetition).is_ok() && (0..=pipes::STDOUT_QUEUE).any(|_| tx.send(StdoutMsg::Repetition).is_err())
+    });
+    for n in 0..pipes::STDOUT_QUEUE {
+        assert!(matches!(rx.recv(), Ok(StdoutMsg::Line(line)) if line == [n as u8]));
+    }
+    assert!(matches!(rx.recv(), Ok(StdoutMsg::Repetition)));
+    drop(rx);
+    assert!(producer.join().unwrap());
 }

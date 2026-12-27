@@ -101,6 +101,32 @@ pub(crate) fn mutate(
     reason: Option<String>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> io::Result<super::EstopStatus> {
+    mutate_as(dir, engage, reason, now, "local_api")
+}
+
+/// The receipt is the committed sentinel read under the mutation lock. Only
+/// the verifier supplies the actor, never the request body. No remote clear.
+pub(crate) fn engage_peer(
+    dir: &Path,
+    peer: &crate::peer_identity::VerifiedPeerRequest,
+    reason: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> io::Result<super::EstopStatus> {
+    let actor = format!("peer:{}:{}", peer.sender_peer_id, peer.key_id);
+    let status = mutate_as(dir, true, reason, now, &actor)?;
+    if !status.active || status.corrupt {
+        return Err(io::Error::other("peer ESTOP receipt unavailable"));
+    }
+    Ok(status)
+}
+
+fn mutate_as(
+    dir: &Path,
+    engage: bool,
+    reason: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+    actor: &str,
+) -> io::Result<super::EstopStatus> {
     if engage {
         storage::ensure_dir_no_reparse(dir)?;
     }
@@ -109,8 +135,8 @@ pub(crate) fn mutate(
         Ok(lock) => lock,
         Err(err) => {
             // Even when locking fails, POST must attempt the state-directory pause.
-            if engage {
-                super::engage_locked(dir, reason, now, false)?;
+            if engage && (actor == "local_api" || !super::active(dir)) {
+                super::engage_locked(dir, reason, now, false, actor)?;
             }
             return Err(err);
         }
@@ -119,7 +145,7 @@ pub(crate) fn mutate(
     let mut record = EstopAuditRecord {
         timestamp: now.to_rfc3339(),
         action: if engage { "engage" } else { "clear" }.into(),
-        actor: "local_api".into(),
+        actor: actor.into(),
         outcome: "intent".into(),
         error: None,
         active: prior.active,
@@ -128,8 +154,11 @@ pub(crate) fn mutate(
         prior_activated_at: prior.activated_at,
         prior_activated_by: prior.activated_by,
     };
-    let result = if engage {
-        super::engage_locked(dir, reason, now, true)
+    // A peer may request a stop, never replace a committed stop's attribution.
+    let result = if engage && actor != "local_api" && prior.active && !prior.corrupt {
+        Ok(())
+    } else if engage {
+        super::engage_locked(dir, reason, now, true, actor)
     } else {
         preflight_audit(dir)?;
         append_locked(dir, record.clone())?;

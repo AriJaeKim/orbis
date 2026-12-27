@@ -58,6 +58,7 @@
   const output = section.querySelector("[data-output]");
   const routes = () => import("./generated/v1-routes.js");
   const intervalMs = 10000;
+  import("./peer_security.js").then(() => window.fwPeerSecurity.attach(section, routes)).catch(() => section.append("Peer security unavailable."));
   let busy = false;
   // Each refresh owns its controller until completion or invalidation.
   let peerRequest = null;

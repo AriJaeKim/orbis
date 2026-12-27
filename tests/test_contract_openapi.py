@@ -89,6 +89,11 @@ class ContractTests(unittest.TestCase):
                     # A pairing request only opens a pending grant. Approval needs daemon auth.
                     public = ("/v1/health", "/v1/auth/status", "/v1/auth/login", "/v1/pairing/begin")
                     security = [] if path in public else [{"bearerAuth": []}]
+                    if path == "/v1/peers/estop":
+                        security = [{"peerSession": [], "peerSignature": []}]
+                        self.assertEqual(self.schemes["peerSession"]["name"], "Authorization")
+                        self.assertEqual(self.schemes["peerSignature"]["name"], "x-orbis-peer-signature")
+                        self.assertEqual(verb, "post")
                     if path == "/v1/peers/pairing-code":
                         security = [{name: []} for name in SESSION_SCHEMES]
                     if path in SESSION_OR_BEARER or path in MEDIA or verb in THREAD_READ.get(path, {}):

@@ -363,6 +363,7 @@ impl PeerTrustStore {
             }
         }
         save_locked(root, state)?;
+        super::session::invalidate(root, peer_id);
         Ok(true)
     }
 
@@ -453,6 +454,7 @@ impl PeerTrustStore {
         });
         let updated = peer.clone();
         save_locked(root, state)?;
+        super::session::invalidate(root, peer_id);
         Ok(updated)
     }
 
@@ -479,6 +481,7 @@ impl PeerTrustStore {
         revoke_in_place(key, &mut state.revoked_key_ids, now_secs);
         let updated = peer.clone();
         save_locked(root, state)?;
+        super::session::invalidate(root, peer_id);
         Ok(updated)
     }
 
@@ -504,6 +507,7 @@ impl PeerTrustStore {
         }
         let updated = peer.clone();
         save_locked(root, state)?;
+        super::session::invalidate(root, peer_id);
         Ok(updated)
     }
 
@@ -546,6 +550,23 @@ impl PeerTrustStore {
             return Err(TrustStoreError::UnknownKey);
         }
         Ok(accept())
+    }
+
+    /// Session issuance and use require an active pin, even during the
+    /// compatibility overlap where a retiring key still signs v1 requests.
+    pub(super) fn with_active_key<T>(
+        root: &Path, peer_id: &str, key_id: &str, now_secs: u64,
+        accept: impl FnOnce(&[u8; 32]) -> T,
+    ) -> Result<T, TrustStoreError> {
+        let _lock = storage::store_lock(&lock_path(root))?;
+        let state = load_locked(root)?;
+        let key = eligible_key(root, &state, peer_id, key_id, now_secs)?;
+        if !state.peers.iter().filter(|p| p.peer_id == peer_id).flat_map(|p| &p.keys)
+            .any(|k| k.key_id == key_id && k.state == PeerKeyState::Active)
+        {
+            return Err(TrustStoreError::KeyExpired);
+        }
+        Ok(accept(&key))
     }
 
     /// Read a snapshot of all pinned peers and their key states.

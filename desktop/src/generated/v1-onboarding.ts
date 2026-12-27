@@ -300,6 +300,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postPairingDisconnect); },
     async getPairingSessions<T>(request: Request<"GET", typeof V1_ROUTES.getPairingSessions, T>) {
       return request("GET", V1_ROUTES.getPairingSessions); },
+    async postPeersEstop<T>(request: Request<"POST", typeof V1_ROUTES.postPeersEstop, T>) {
+      return request("POST", V1_ROUTES.postPeersEstop); },
     async getPeersIdentity<T>(request: Request<"GET", typeof V1_ROUTES.getPeersIdentity, T>) {
       return request("GET", V1_ROUTES.getPeersIdentity); },
     async postPeersIdentityHost<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityHost, T>) {

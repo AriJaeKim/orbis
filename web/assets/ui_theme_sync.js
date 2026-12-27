@@ -7,6 +7,7 @@
 
   const LOCAL_STORAGE_KEY = "fw.uiTheme.v1";
   const STYLE_ELEMENT_ID = "fwUiThemeSidebarStyle";
+  const PATCH_TIMEOUT_MS = 15000;
   const POLL_INTERVAL_MS = 3000;
   const IDLE_POLL_INTERVAL_MS = 60000;
 
@@ -28,7 +29,7 @@
     "high-contrast",
     "xreal-hud"
   ]);
-  const INTERFACE_STYLES = Object.freeze(["gallery", "instrument", "glass"]);
+  const INTERFACE_STYLES = Object.freeze(["gallery", "instrument", "glass", "material"]);
   const SIDEBAR_DENSITIES = Object.freeze(["compact", "comfortable", "spacious"]);
 
   const DEFAULT_SIDEBAR_ROWS = Object.freeze({
@@ -154,6 +155,7 @@
       win.__fwApplyDesignTheme(state.interface_style, true);
     } else if (doc && doc.documentElement) {
       doc.documentElement.setAttribute("data-design-theme", state.interface_style);
+      doc.documentElement.setAttribute("data-interface-style", state.interface_style);
     }
 
     applySidebarRows(state.sidebar_rows, doc);
@@ -212,6 +214,8 @@
         const data = await res.json();
         const state = normalizeThemeState(data);
         const sig = stateSignature(state);
+        // A slow reply must not revert a newer state that was applied while it was in flight.
+        if (state.revision < lastRevision) return { ok: true, applied: false, state };
         const shouldApply = force
           || (state.revision > 0 && (!initialized || state.revision > lastRevision || sig !== lastSig));
         initialized = true;
@@ -230,22 +234,42 @@
       }
     }
 
-    async function patchDaemon(patch) {
-      if (demoActive()) return { ok: false, skipped: true };
+    // PATCHes run one at a time so the daemon receives them in click order.
+    let patchQueue = Promise.resolve();
+
+    function patchDaemon(patch) {
+      if (demoActive()) return Promise.resolve({ ok: false, skipped: true });
       if (!fetchFn || !patch || typeof patch !== "object") {
-        return { ok: false, error: "invalid_patch" };
+        return Promise.resolve({ ok: false, error: "invalid_patch" });
       }
+      // sendPatch never rejects, so one failed write cannot block the next.
+      patchQueue = patchQueue.then(() => sendPatch(patch));
+      return patchQueue;
+    }
+
+    async function sendPatch(patch) {
+      let timer;
       try {
-        const url = endpoint || (await loadV1Routes()).patchUiTheme;
-        const res = await fetchFn(url, {
+        const controller = new AbortController();
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("patch_timeout"));
+          }, PATCH_TIMEOUT_MS);
+        });
+        const url = endpoint || (await Promise.race([(o.loadRoutes || loadV1Routes)(), deadline])).patchUiTheme;
+        const res = await Promise.race([fetchFn(url, {
           method: "PATCH",
           cache: "no-store",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patch)
-        });
+          body: JSON.stringify(patch),
+          signal: controller.signal
+        }), deadline]);
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
-        const data = await res.json();
+        const data = await Promise.race([res.json(), deadline]);
+        const stale = normalizeThemeState(data);
+        if (stale.revision < lastRevision) return { ok: true, applied: false, state: stale };
         const state = applyThemeState(data, { window: win, document: doc, storage });
         initialized = true;
         lastRevision = Math.max(lastRevision, state.revision);
@@ -253,6 +277,8 @@
         return { ok: true, state };
       } catch (_) {
         return { ok: false, error: "patch_failed" };
+      } finally {
+        clearTimeout(timer);
       }
     }
 
@@ -277,7 +303,8 @@
             patchDaemon({ interface_style: style });
           }
         }
-      });
+        // Capture phase: the design-style buttons stop propagation in their own handler.
+      }, true);
     }
 
     function start() {

@@ -24,7 +24,7 @@ pub struct EstopRequest {
     pub reason: Option<String>,
 }
 
-#[derive(serde::Serialize, JsonSchema)]
+#[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
 pub struct EstopStatus {
     pub active: bool,
     pub corrupt: bool,
