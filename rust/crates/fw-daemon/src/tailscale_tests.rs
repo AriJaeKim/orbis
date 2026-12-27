@@ -475,11 +475,40 @@ fn collect_status_with_sharing_preserves_flag_when_available_or_unavailable() {
     assert!(!available_false.share_tailscale_local_llms);
 }
 
+#[test]
+fn tailscale_cli_fallback_requires_absent_sockets_known_request_and_time_left() {
+    let now = std::time::Instant::now();
+    let deadline = now + LOCALAPI_TIMEOUT;
+    assert!(unix_cli_status(false, STATUS_REQUEST, deadline).is_none());
+    assert!(unix_cli_status(true, b"unexpected", deadline).is_none());
+    assert!(unix_cli_status(true, SERVE_REQUEST, now).is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn tailscale_busy_pipe_retries_within_original_budget() {
+    use std::time::Instant;
+    let deadline = Instant::now() + LOCALAPI_TIMEOUT;
+    let mut budgets = Vec::new();
+    let result = retry_busy_pipe(deadline, |remaining| {
+        budgets.push(remaining);
+        if budgets.len() == 1 {
+            Err(std::io::Error::from_raw_os_error(231))
+        } else {
+            Ok(vec![42])
+        }
+    });
+    assert_eq!(result, Some(vec![42]));
+    assert_eq!(budgets.len(), 2);
+    assert!(budgets[1] < budgets[0] && Instant::now() < deadline);
+    assert!(retry_busy_pipe(Instant::now() - Duration::from_secs(1), |_| panic!()).is_none());
+}
+
 struct InProcess<F>(F);
 
 impl<F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync> LocalApiTransport for InProcess<F> {
     fn exchange(&self, request: &'static [u8]) -> Option<Vec<u8>> {
-        (self.0)(request)
+        parse_localapi_http_response(&(self.0)(request)?)
     }
 }
 

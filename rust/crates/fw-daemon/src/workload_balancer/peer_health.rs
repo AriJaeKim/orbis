@@ -37,6 +37,7 @@ const MAX_AGE: Duration = super::MAX_PEER_SAMPLE_AGE;
 const HISTORY_LIMIT: usize = 128;
 // A 24 ms difference at idle offsets the existing 12-point DERP penalty.
 const MS_PER_LOAD_POINT: f64 = 2.0;
+const MAX_RTT_PENALTY: f64 = 30.0;
 
 #[derive(Clone, Copy)]
 struct PeakEwma {
@@ -143,16 +144,15 @@ fn choose_peer(
     let b = peers[second + usize::from(second >= first)];
     let cost = |(node, load): Ranked<'_>| {
         let ms = history.get(&node.node_id)?.estimate(now)?;
-        Some(load + ms * (1.0 + node.active_heavy_jobs as f64) / MS_PER_LOAD_POINT)
+        let penalty = ms * (1.0 + node.active_heavy_jobs as f64) / MS_PER_LOAD_POINT;
+        Some(load + penalty.min(MAX_RTT_PENALTY))
     };
     // Compare like with like. A cold peer has no measured RTT, not zero RTT.
     let mut winner = a.min(b);
-    if let (Some(left), Some(right)) = (cost(ranked[a]), cost(ranked[b])) {
-        ranked[a].1 = left;
-        ranked[b].1 = right;
-        if left != right {
-            winner = if left < right { a } else { b };
-        }
+    if let (Some(left), Some(right)) = (cost(ranked[a]), cost(ranked[b]))
+        && left != right
+    {
+        winner = if left < right { a } else { b };
     }
     if let Some(other) = ranked
         .iter()
@@ -361,6 +361,45 @@ mod tests {
             tracker.record_success(id);
         }
         assert_eq!(select().node_id, fast);
+    }
+
+    #[test]
+    fn idle_remote_beats_busy_local_with_consistent_policy_score() {
+        let now = Instant::now();
+        let idle = sample("idle", 3.0, 3.0);
+        let local = sample("local", 60.0, 60.0);
+        let busy = sample("busy", 75.0, 75.0);
+        let mesh = BTreeMap::from([("idle".into(), false), ("busy".into(), false)]);
+        let mut history = History::new();
+        observe(&mut history, "idle", Duration::from_secs(1), now);
+        observe(&mut history, "busy", Duration::from_millis(1), now);
+        let mut ranked = vec![(&idle, 2.0), (&local, 40.0)];
+        choose_peer(&mut ranked, &mesh, &history, now, 0);
+        let single = decision(&ranked, 2);
+        assert_eq!(single, BalanceDecision::Selected {
+            node_id: "idle".into(), score: 2.0, reason: "lowest_weighted_load",
+        });
+        ranked.push((&busy, 50.0));
+        choose_peer(&mut ranked, &mesh, &history, now, 0);
+        assert_eq!(decision(&ranked, 3), single);
+        assert_eq!(ranked[2].1, 50.0);
+    }
+
+    #[test]
+    fn faster_peer_winning_above_minimum_reports_policy_load_and_p2c_reason() {
+        let now = Instant::now();
+        let slow = sample("slow", 3.0, 3.0);
+        let fast = sample("fast", 9.0, 9.0);
+        let local = sample("local", 12.0, 12.0);
+        let mesh = BTreeMap::from([("slow".into(), false), ("fast".into(), false)]);
+        let mut history = History::new();
+        observe(&mut history, "slow", Duration::from_millis(80), now);
+        observe(&mut history, "fast", Duration::from_millis(10), now);
+        let mut ranked = [(&slow, 2.0), (&fast, 6.0), (&local, 8.0)];
+        choose_peer(&mut ranked, &mesh, &history, now, 1);
+        assert_eq!(decision(&ranked, 3), BalanceDecision::Selected {
+            node_id: "fast".into(), score: 6.0, reason: "peer_power_of_two",
+        });
     }
 
     #[test]

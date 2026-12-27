@@ -147,6 +147,7 @@ pub fn exchange_tailscale_localapi_pipe(
             "tailscale localapi path must be a Windows named pipe",
         ));
     }
+    let deadline = Instant::now() + timeout;
     let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
     let flags = FILE_ATTRIBUTE_NORMAL
         | FILE_FLAG_OVERLAPPED
@@ -187,7 +188,6 @@ pub fn exchange_tailscale_localapi_pipe(
         Ok(n as usize)
     };
 
-    let deadline = Instant::now() + timeout;
     let mut written = 0usize;
     while written < request.len() {
         let (mut ov, mut imm) = (unsafe { std::mem::zeroed::<OVERLAPPED>() }, 0u32);

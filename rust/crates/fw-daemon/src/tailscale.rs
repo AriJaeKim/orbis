@@ -96,8 +96,7 @@ trait LocalApiTransport: Send + Sync {
 
     fn get(&self, request: &'static [u8]) -> Result<Vec<u8>, TailscaleProbeError> {
         self.exchange(request)
-            .filter(|raw| raw.len() <= MAX_LOCALAPI_BYTES)
-            .and_then(|raw| parse_localapi_http_response(&raw))
+            .filter(|body| body.len() <= MAX_TAILSCALE_OUTPUT_BYTES)
             .ok_or(TailscaleProbeError::Unavailable)
     }
 }
@@ -112,20 +111,43 @@ impl<T: LocalApiTransport> TailscaleProbe for T {
     }
 }
 
-/// Production LocalAPI client. No CLI fallback on any platform.
+// A busy LocalAPI pipe (Win32 ERROR_PIPE_BUSY) has no available instance.
+// Spend only the remaining request budget on each read-only attempt.
+#[cfg(windows)]
+fn retry_busy_pipe(
+    deadline: std::time::Instant,
+    mut exchange: impl FnMut(Duration) -> std::io::Result<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    use std::time::Instant;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match exchange(remaining) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let delay = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(delay.min(Duration::from_millis(20)));
+            }
+            result => return result.ok(),
+        }
+    }
+    None
+}
+
+/// Production LocalAPI client with a Unix-only fallback for missing sockets.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemTailscaleProbe;
 
 impl LocalApiTransport for SystemTailscaleProbe {
     #[cfg(windows)]
     fn exchange(&self, request: &'static [u8]) -> Option<Vec<u8>> {
-        fw_core::tailnet_dispatch::exchange_tailscale_localapi_pipe(
-            r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled",
-            request,
-            MAX_LOCALAPI_BYTES,
-            LOCALAPI_TIMEOUT,
-        )
-        .ok()
+        retry_busy_pipe(std::time::Instant::now() + LOCALAPI_TIMEOUT, |remaining| {
+            fw_core::tailnet_dispatch::exchange_tailscale_localapi_pipe(
+                r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled",
+                request,
+                MAX_LOCALAPI_BYTES,
+                remaining,
+            )
+        })
+        .and_then(|raw| parse_localapi_http_response(&raw))
     }
 
     #[cfg(unix)]
@@ -176,13 +198,23 @@ fn exchange_unix(request: &[u8], deadline: std::time::Instant) -> Option<Vec<u8>
         time::Instant,
     };
     let remaining = || deadline.checked_duration_since(Instant::now());
-    let mut stream = [
+    let mut absent = true;
+    let stream = [
         "/var/run/tailscale/tailscaled.sock",
         "/run/tailscale/tailscaled.sock",
         "/var/run/tailscaled.socket",
     ]
     .iter()
-    .find_map(|path| UnixStream::connect(path).ok())?;
+    .find_map(|path| match UnixStream::connect(path) {
+        Ok(stream) => Some(stream),
+        Err(err) => {
+            absent &= err.kind() == std::io::ErrorKind::NotFound;
+            None
+        }
+    });
+    let Some(mut stream) = stream else {
+        return unix_cli_status(absent, request, deadline);
+    };
     stream.set_write_timeout(Some(remaining()?)).ok()?;
     stream.write_all(request).ok()?;
     let mut raw = Vec::new();
@@ -191,13 +223,55 @@ fn exchange_unix(request: &[u8], deadline: std::time::Instant) -> Option<Vec<u8>
         stream.set_read_timeout(Some(remaining()?)).ok()?;
         let n = stream.read(&mut buf).ok()?;
         if n == 0 {
-            return Some(raw);
+            return parse_localapi_http_response(&raw);
         }
         if raw.len() + n > MAX_LOCALAPI_BYTES {
             return None;
         }
         raw.extend_from_slice(&buf[..n]);
     }
+}
+
+// GUI installs on macOS may expose status only through the bundled CLI.
+// Never bypass socket permission, protocol or authentication failures.
+#[cfg(any(unix, test))]
+fn unix_cli_status(absent: bool, request: &[u8], deadline: std::time::Instant) -> Option<Vec<u8>> {
+    use std::{io::Read, path::Path, process::Stdio, time::Instant};
+    if !absent || Instant::now() >= deadline {
+        return None;
+    }
+    let args: &[&str] = match request {
+        STATUS_REQUEST => &["status", "--json"],
+        SERVE_REQUEST => &["serve", "status", "--json"],
+        _ => return None,
+    };
+    let path = [
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ].into_iter().find(|path| Path::new(path).is_file())?;
+    deadline.checked_duration_since(Instant::now())?;
+    let mut child = fw_core::child_env::command(path, fw_core::child_env::Child::Tool)
+        .args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.take(MAX_TAILSCALE_OUTPUT_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= MAX_TAILSCALE_OUTPUT_BYTES).then_some(bytes)
+    });
+    while reader.is_ok() && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return reader.ok()?.join().ok()?,
+            Ok(Some(_)) => return None,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 /// Options controlling pairing URL derivation and Serve port checks.
@@ -305,6 +379,9 @@ fn decode_chunked_body(mut raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn parse_localapi_http_response(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() > MAX_LOCALAPI_BYTES {
+        return None;
+    }
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut resp = httparse::Response::new(&mut headers);
     let httparse::Status::Complete(offset) = resp.parse(raw).ok()? else {
