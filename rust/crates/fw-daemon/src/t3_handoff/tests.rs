@@ -356,7 +356,7 @@ fn unlinked_source_can_still_view_and_cancel_a_local_mirror_without_t3() {
     impl FleetPeersBackend for Nodes {
         fn list_peers(&self) -> Vec<FleetPeer> {
             parse_tailscale_status_json(
-                br#"{"Self":{"HostName":"source",
+                br#"{"Self":{"HostName":"source","Online":true,
                 "DNSName":"source.tailnet.example.","TailscaleIPs":["100.64.0.2"]}}"#,
             )
         }

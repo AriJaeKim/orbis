@@ -89,8 +89,8 @@ mod tests {
     impl FleetPeersBackend for Nodes {
         fn list_peers(&self) -> Vec<FleetPeer> {
             parse_tailscale_status_json(br#"{
-                "Self":{"HostName":"local","TailscaleIPs":["100.64.0.2"]},
-                "Peer":{"a":{"HostName":"remote","TailscaleIPs":["100.64.0.1"]}}
+                "Self":{"HostName":"local","Online":true,"TailscaleIPs":["100.64.0.2"]},
+                "Peer":{"a":{"HostName":"remote","Online":true,"TailscaleIPs":["100.64.0.1"]}}
             }"#)
         }
     }
