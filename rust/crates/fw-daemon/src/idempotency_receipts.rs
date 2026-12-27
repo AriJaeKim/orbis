@@ -341,8 +341,8 @@ mod tests {
             )
             .unwrap();
         assert!(expiry >= start + 86400);
-        assert_eq!(begin("done", expiry - 1).err().unwrap().status, 200);
         assert_eq!(begin("abandoned", start + 86399).err().unwrap().status, 202);
+        assert_eq!(begin("done", expiry - 1).err().unwrap().status, 200);
         let fresh = begin("abandoned", expiry).unwrap();
         assert!(old.complete(200, &json!({})).is_err());
         assert_eq!(begin("abandoned", expiry).err().unwrap().status, 202);
