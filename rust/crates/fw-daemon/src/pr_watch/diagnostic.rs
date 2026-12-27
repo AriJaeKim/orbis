@@ -64,6 +64,8 @@ pub(crate) fn diagnostic_view(full: Value) -> Value {
     previews.retain(|(index, _)| index.is_none_or(|i| i < count));
     let remaining = budget.saturating_sub(view.to_string().len());
     let per_preview = remaining / previews.len().max(1);
+    // Both targets are nonempty objects, so insertion includes a comma and key.
+    let value_budget = per_preview.saturating_sub(r#","untrusted_preview":"#.len());
     for (index, log) in previews {
         // A checks table has no job/step prefix. Retain its first two columns.
         let cleaned = if index.is_none() {
@@ -74,21 +76,29 @@ pub(crate) fn diagnostic_view(full: Value) -> Value {
         let excerpt = compact_output_with(
             &cleaned.lines.join("\n"),
             CompactorConfig {
-                max_bytes: Some(per_preview.saturating_sub(32)),
+                max_bytes: Some(value_budget.saturating_sub(2)),
                 ..Default::default()
             },
         );
-        if excerpt.text.is_empty() {
-            continue;
+        let mut preview = excerpt.text;
+        while !preview.is_empty() {
+            let size = serde_json::to_string(&preview).expect("serialize preview string").len();
+            if size <= value_budget {
+                break;
+            }
+            // Shrink proportionally and round down to a UTF-8 boundary.
+            let mut cut = preview.len() * value_budget / size;
+            while !preview.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            preview.truncate(cut);
         }
-        let mut candidate = view.clone();
-        let target = match index {
-            Some(i) => &mut candidate["runs"][i],
-            None => &mut candidate,
-        };
-        target["untrusted_preview"] = json!(excerpt.text);
-        if candidate.to_string().len() <= budget {
-            view = candidate;
+        if !preview.is_empty() {
+            let target = match index {
+                Some(i) => &mut view["runs"][i],
+                None => &mut view,
+            };
+            target["untrusted_preview"] = Value::String(preview);
         }
     }
     view
@@ -103,7 +113,7 @@ mod tests {
         let log = format!(
             "{}{}",
             "test result: FAILED\n".repeat(5),
-            "\u{96ea}\\\"\n".repeat(2000)
+            format!("{}\n", "C:\\\u{96ea}\\\"".repeat(80)).repeat(20)
         );
         let runs: Vec<_> = (1..=super::super::MAX_RUNS_PER_REQUEST).map(|id| json!({
             "run_id":id, "log":log, "classification":ci_heal::classify_log(&log), "truncated":true
@@ -119,6 +129,7 @@ mod tests {
             assert_eq!(run["action"], "repair_attempt");
             assert_eq!(run["sanitized_tail_lines"], json!([1, 2, 3, 4, 5]));
             assert_eq!(run["truncated"], true);
+            assert!(run["untrusted_preview"].as_str().is_some_and(|s| !s.is_empty()));
             assert!(run.get("log").is_none());
         }
     }

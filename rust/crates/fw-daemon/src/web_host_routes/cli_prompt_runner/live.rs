@@ -380,15 +380,20 @@ impl Session {
                     break;
                 }
                 Some("thread/tokenUsage/updated") => {
-                    let tokens = &params["tokenUsage"]["last"];
+                    // Each exchange starts a fresh ephemeral thread. Its totals cover
+                    // all model steps, including those before tool calls.
+                    let tokens = &params["tokenUsage"];
                     for (field, source) in [
                         ("input_tokens", "inputTokens"),
                         ("cached_input_tokens", "cachedInputTokens"),
                         ("output_tokens", "outputTokens"),
                         ("total_tokens", "totalTokens"),
                     ] {
-                        if let Some(count) = tokens[source].as_u64() {
+                        if let Some(count) = tokens["total"][source].as_u64() {
                             usage[field] = json!(count);
+                        } else if let Some(delta) = tokens["last"][source].as_u64() {
+                            let count = usage[field].as_u64().unwrap_or_default();
+                            usage[field] = json!(count.saturating_add(delta));
                         }
                     }
                 }
