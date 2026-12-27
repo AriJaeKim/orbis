@@ -433,21 +433,11 @@ fn exchange<T: serde::Serialize>(
     if payload.is_some() {
         request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     }
-    let now = chrono::Utc::now().timestamp().max(0) as u64;
-    if authorization.is_some() {
-        let signed = fw_core::peer_envelope::CanonicalRequest { method, path, raw_body: &body };
-        let envelope = crate::peer_identity::headers::sign(store.state_dir(), &endpoint.name, signed, now);
-        if let Some(envelope) = envelope {
-            for (name, value) in crate::peer_identity::headers::encode(&envelope) {
-                request.push_str(&format!("{name}: {value}\r\n"));
-            }
-        }
-    }
-    request.push_str("\r\n");
-
+    let signer = authorization.map(|_| (store.state_dir(), endpoint.name.as_str()));
+    let head = || transport::request_head(&request, signer, method, path, &body);
     let key = keepalive::PoolKey { host: endpoint.name.clone(), ip: endpoint.ip.clone(), port, mode };
     let rpc = transport::Rpc { key, config, addr, timeout, keep_alive };
-    let reply = rpc.send(request.as_bytes(), &body, payload.is_none(), before_send)?;
+    let reply = rpc.send(head, &body, payload.is_none(), before_send)?;
     if path == crate::peer_identity::config::TARGET {
         if reply.status == HTTPS_OK {
             check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;

@@ -14,12 +14,20 @@ fn replay_worker(worker: &crate::threads::DelegateRun, prompt_id: Option<String>
 
 // Mobile consumes the recorded assistant message on success. Resolve it
 // from the original thread instead of copying its text into the receipt DB.
-fn recorded_replay(mut response: Response, config: Option<&WebHostConfig>, req: &PromptRequest) -> Response {
-    if response.header("X-Orbis-Idempotent-Replay").is_some()
-        && req.record_in_thread
+fn recorded_replay(
+    mut response: Response, config: Option<&WebHostConfig>, req: &PromptRequest,
+    phase: Option<crate::execution_journal::Phase>,
+) -> Response {
+    let Ok(mut data) = serde_json::from_slice::<Value>(&response.body) else { return response };
+    if let Some(phase) = phase {
+        data["phase"] = json!(phase);
+    }
+    if let (Some(key), Some(thread)) = (&req.client_request_id, &req.thread_id) {
+        crate::idempotency_receipts::project_steer(&mut data, key, thread);
+    }
+    if req.record_in_thread
         && let Some(cfg) = config
         && let Some(thread) = req.thread_id.as_deref()
-        && let Ok(mut data) = serde_json::from_slice::<Value>(&response.body)
         && data["ok"] == true && data["thread_id"] == thread
         && let Some(turn) = cfg.journal.as_ref().and_then(|j| j.lookup(data["prompt_id"].as_str()?))
         && turn["thread_id"] == thread
@@ -29,8 +37,8 @@ fn recorded_replay(mut response: Response, config: Option<&WebHostConfig>, req: 
         && let Some(message) = record.messages.iter().find(|m| m.role == "assistant" && m.id == reply_id)
     {
         data["reply"] = json!(message.content);
-        response.body = data.to_string().into_bytes();
     }
+    response.body = data.to_string().into_bytes();
     response
 }
 
@@ -90,9 +98,14 @@ pub(super) fn validate_prompt(
     if let Some(Value::String(id)) = parsed_value.get_mut("thread_id") {
         *id = id.trim().to_owned();
     }
-    let fingerprint = parsed_value
-        .get("client_request_id")
-        .map(|_| crate::execution_journal::digest(&parsed_value));
+    // serde_json preserves insertion order here. Use the same canonical object
+    // ordering as SQLite, but still recognize existing order-sensitive tickets.
+    let fingerprint = parsed_value.get("client_request_id").map(|_| {
+        let legacy = crate::execution_journal::digest(&parsed_value)?;
+        let mut canonical = parsed_value.clone();
+        canonical.sort_all_objects();
+        crate::execution_journal::digest(&canonical).map(|hash| (hash, legacy))
+    });
     let has_prompt_id = parsed_value.get("prompt_id").is_some_and(Value::is_string);
     let payload_hash = (has_prompt_id || fingerprint.is_some())
         .then(|| durable_turn::payload_sha256(&parsed_value));
@@ -139,7 +152,7 @@ pub(super) fn validate_prompt(
             })
             .or_else(|| config.and_then(|c| c.core_dir.clone()));
         let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
-        let (Some(dir), Some(Ok(hash)), Ok(digest)) =
+        let (Some(dir), Some(Ok((hash, legacy))), Ok(digest)) =
             (dir, fingerprint, crate::execution_journal::digest(&(&scope, key)))
         else {
             return Break(error(503, "execution_journal_unavailable"));
@@ -147,59 +160,83 @@ pub(super) fn validate_prompt(
         let Some(payload_hash) = payload_hash else {
             return Break(error(400, "invalid_request"));
         };
-        match crate::idempotency_receipts::Claim::begin(&dir, &scope, key, &payload_hash) {
-            Ok(claim) => turn.replay_claim = Some(claim),
-            Err(response) => return Break(recorded_replay(response, config, &req)),
-        }
-        // A durable delegate can outlive its short-lived journal entry.
+        // SQLite guards the full 24h window. A matching claim may predate a
+        // crash, so consult the execution journal without creating a new ticket.
+        let cached = match crate::idempotency_receipts::Claim::begin(&dir, &scope, key, &payload_hash) {
+            Ok(claim) => {
+                turn.replay_claim = Some(claim);
+                None
+            }
+            Err(response) if response.status == 202 || response.header("X-Orbis-Idempotent-Replay").is_some() => Some(response),
+            Err(response) => return Break(response),
+        };
         const PREFIX: &str = "prompt-";
         let root = format!("{PREFIX}{}", &digest[..crate::threads::MAX_ID_LEN - PREFIX.len()]);
-        match Ticket::begin_submitted(&dir, &scope, key, &hash, &root, None) {
-            Ok(Admission::New(t)) => {
-                if let Some(host) = &turn.delegation {
-                    match host.sessions.get_delegate(&root) {
-                        Ok(worker) if req.thread_id.as_deref() == Some(&worker.parent_thread_id) => {
-                            // A legacy worker without a digest cannot prove this request matches.
-                            if worker.prompt_fingerprint.as_ref() != Some(&hash) {
-                                let _ = t.release();
-                                return Break(error(409, "client_request_id_conflict"));
-                            }
-                            let _ = t.confirm(200);
-                            return Break(replay_worker(&worker, req.prompt_id, "confirmed"));
-                        }
-                        Err(crate::runner::ServiceError::NotFound(_)) => {}
-                        _ => {
-                            let _ = t.release();
-                            return Break(error(503, "execution_journal_unavailable"));
-                        }
-                    }
+        let admission = if cached.is_some() {
+            Ticket::prior_receipt(&dir, &scope, key, &hash)
+        } else {
+            Ticket::begin_submitted(&dir, &scope, key, &hash, &root, None).map(Some)
+        };
+        let admission = match admission {
+            Ok(Some(Admission::Conflict)) if legacy != hash => {
+                match Ticket::prior_receipt(&dir, &scope, key, &legacy) {
+                    Ok(None) => Ok(Some(Admission::Conflict)),
+                    result => result,
                 }
-                turn.delegate_id = Some(root.clone());
-                turn.prompt_fingerprint = Some(hash);
-                req.prompt_id.get_or_insert(root);
-                turn.receipt = Some(t);
             }
-            Ok(Admission::Replay(r)) => {
-                if let Some(host) = &turn.delegation
-                    && let Ok(worker) = host.sessions.get_delegate(&r.root)
-                    && req.thread_id.as_deref() == Some(&worker.parent_thread_id)
-                {
-                    if worker.prompt_fingerprint.as_ref().is_some_and(|stored| stored != &hash) {
+            result => result,
+        };
+        let (ticket, prior) = match admission {
+            Ok(Some(Admission::New(ticket))) => (Some(ticket), None),
+            Ok(Some(Admission::Replay(r))) => (None, Some(r)),
+            Ok(None) => (None, None),
+            Ok(Some(Admission::Conflict)) => return Break(error(409, "client_request_id_conflict")),
+            _ => return Break(error(503, "execution_journal_unavailable")),
+        };
+        // The worker outlives journal pruning and has the authoritative run ID.
+        if let Some(host) = &turn.delegation {
+            let run = prior.as_ref().map_or(root.as_str(), |r| &r.root);
+            match host.sessions.get_delegate(run) {
+                Ok(worker) if req.thread_id.as_deref() == Some(&worker.parent_thread_id) => {
+                    // A legacy worker without a fingerprint needs a matching journal entry.
+                    if worker.prompt_fingerprint.as_ref()
+                        .map_or(prior.is_none(), |stored| stored != &hash && stored != &legacy)
+                    {
+                        if let Some(t) = ticket { let _ = t.release(); }
                         return Break(error(409, "client_request_id_conflict"));
                     }
-                    return Break(replay_worker(&worker, req.prompt_id, r.phase));
+                    if let Some(t) = ticket { let _ = t.confirm(200); }
+                    let phase = prior.map_or(crate::execution_journal::Phase::Confirmed, |r| r.phase);
+                    return Break(replay_worker(&worker, req.prompt_id, phase));
                 }
-                return Break(json_response(
-                    r.status.unwrap_or(202),
-                    &json!({
-                        "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
-                        "phase":r.phase, "replayed": true
-                    }),
-                ));
+                Err(crate::runner::ServiceError::NotFound(_)) => {}
+                _ => {
+                    if let Some(t) = ticket { let _ = t.release(); }
+                    return Break(error(503, "execution_journal_unavailable"));
+                }
             }
-            Ok(Admission::Conflict) => return Break(error(409, "client_request_id_conflict")),
-            _ => return Break(error(503, "execution_journal_unavailable")),
         }
+        if let Some(r) = prior {
+            // A completed receipt augments the journal with delivery metadata.
+            // Never let an older cached error mask an unknown execution outcome.
+            if r.phase == crate::execution_journal::Phase::Confirmed
+                && let Some(response) = cached
+                && response.header("X-Orbis-Idempotent-Replay").is_some()
+            {
+                return Break(recorded_replay(response, config, &req, Some(r.phase)));
+            }
+            return Break(json_response(r.status.unwrap_or(202), &json!({
+                "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
+                "phase":r.phase, "replayed": true
+            })));
+        }
+        if let Some(response) = cached {
+            return Break(recorded_replay(response, config, &req, None));
+        }
+        turn.delegate_id = Some(root.clone());
+        turn.prompt_fingerprint = Some(hash);
+        req.prompt_id.get_or_insert(root);
+        turn.receipt = ticket;
     }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
@@ -378,4 +415,72 @@ pub(super) fn validate_prompt(
             thread_id,
         },
     })
+}
+
+#[test]
+fn idempotency_receipts_restart_recovers_live_worker_before_unfinished_claim() {
+    use crate::threads::{DelegateLineage, DelegateState, NewDelegate, NewThread, ThreadStore};
+    let dir = crate::storage::tests::TempDir::new("receipt-worker-restart");
+    let mut cfg = WebHostConfig::new();
+    cfg.core_dir = Some(dir.path().to_owned());
+    let body = br#"{"client_request_id":"restart","thread_id":"parent","prompt":"go"}"#;
+    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let now = Utc::now();
+    let mut turn = PromptTurn::default();
+    let services = PromptServices { config: Some(&cfg), auto_policy: None, provider_eval: None, now };
+    assert!(validate_prompt(None, body, &snap, services, None, None, None, &mut turn).is_continue());
+    let id = turn.delegate_id.clone().unwrap();
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let model = crate::dispatch_eval::ASTRA_MODEL;
+    store.create_thread(NewThread {
+        id: Some("parent".into()), title: "Test".into(), provider: "codex".into(),
+        model: model.into(), project_id: None,
+    }, now).unwrap();
+    store.create_delegate_with_lineage(NewDelegate {
+        id: Some(id.clone()), parent_thread_id: "parent".into(), provider: "codex".into(),
+        model: model.into(), worktree: None,
+    }, Some(DelegateLineage {
+        prompt_fingerprint: turn.prompt_fingerprint.clone(), seat_id: None, root_task_id: None,
+        parent_run_id: None, delegation_depth: 1, task_packet: None, checkpoint: None,
+        capability_grant: fw_contract::delegation_contract::CapabilityGrant::WORKER_DEFAULT,
+    }), now).unwrap();
+    let worker = store.transition_delegate(&id, DelegateState::Working, None, now).unwrap();
+    // Simulate a crash after launch, without PromptTurn::finish.
+    drop((turn, cfg, store));
+    let sessions = crate::runner::SessionService::without_runner(ThreadStore::open(dir.path()).unwrap());
+    let mut cfg = WebHostConfig::new();
+    cfg.core_dir = Some(dir.path().to_owned());
+    let delegation = crate::http::PromptDelegation {
+        sessions: &sessions, live: None, telemetry: None, balancer: None,
+    };
+    let reply = respond_with_delegation(None, body, &snap, Some(&cfg), None, None, None, None,
+        now, Some(delegation));
+    let data: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.status, 200, "{data}");
+    assert_eq!(data["phase"], "submitted");
+    assert_eq!(data["run_id"], id);
+    assert_eq!(data["reply"], prompt_dispatch::receipt(&worker));
+    assert_eq!(data["replayed"], true);
+}
+
+#[test]
+fn idempotency_receipts_dispatched_5xx_keeps_unknown_fence() {
+    let dir = crate::storage::tests::TempDir::new("receipt-unknown");
+    let mut cfg = WebHostConfig::new();
+    cfg.core_dir = Some(dir.path().to_owned());
+    let body = br#"{"client_request_id":"lost","prompt":"go"}"#;
+    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let now = Utc::now();
+    let mut turn = PromptTurn::default();
+    let services = PromptServices { config: Some(&cfg), auto_policy: None, provider_eval: None, now };
+    assert!(validate_prompt(None, body, &snap, services, None, None, None, &mut turn).is_continue());
+    turn.dispatched = true;
+    turn.finish(&error(502, "outcome_unknown"));
+    let response = respond_api_prompt(None, body, &snap, Some(&cfg), now);
+    assert_eq!(response.status, 202);
+    let data: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(data["phase"], "outcome_unknown");
+    let hash = durable_turn::payload_sha256(&serde_json::from_slice(body).unwrap());
+    let pending = crate::idempotency_receipts::Claim::begin(dir.path(), "prompt/", "lost", &hash);
+    assert_eq!(pending.err().unwrap().status, 202);
 }

@@ -27,6 +27,23 @@ pub(super) fn record(host: &str, elapsed: Duration) {
     samples.insert(host, (Instant::now(), elapsed));
 }
 
+pub(crate) fn status_rtt_ms(node: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    use serde_json::Value;
+    [
+        node.get("RTTMs").and_then(Value::as_f64),
+        node.get("LatencySeconds")
+            .and_then(Value::as_f64)
+            .map(|s| s * 1000.0),
+        node.get("RTT")
+            .and_then(Value::as_u64)
+            .map(|ns| ns as f64 / 1_000_000.0),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|ms| ms.is_finite() && *ms > 0.0)
+    .map(|ms| ms.ceil() as u64)
+}
+
 pub(crate) fn rtt_ms(host: &str) -> Option<u64> {
     let samples = SAMPLES
         .lock()
@@ -45,7 +62,7 @@ mod tests {
         let peers = crate::live_routes::parse_tailscale_status_json(
             br#"{"Peer":{
             "a":{"HostName":"a","Active":true,"CurAddr":"10.0.0.1:1234","Relay":"tok","RTTMs":1.25},
-            "b":{"HostName":"b","Active":true,"Relay":"tok","LatencySeconds":0.125},
+            "b":{"HostName":"b","Active":true,"Relay":"tok","RTTMs":0,"LatencySeconds":0.125},
             "c":{"HostName":"c","Relay":"tok","RTTMs":-1}
         }}"#,
         );

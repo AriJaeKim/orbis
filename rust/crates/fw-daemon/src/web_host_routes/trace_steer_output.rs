@@ -403,8 +403,7 @@ pub fn respond_prompt_steer(
                             if response.status == 200
                                 && let Ok(mut data) = serde_json::from_slice::<Value>(&response.body)
                             {
-                                data["steer"] = json!({"id":data["steer_id"], "requestId":key,
-                                    "target_id":target_id, "status":"waiting"});
+                                crate::idempotency_receipts::project_steer(&mut data, key, target_id);
                                 response.body = data.to_string().into_bytes();
                             }
                             return response;
@@ -473,8 +472,8 @@ pub fn respond_prompt_steer(
                 );
             }
             let response = prompt_delivery::steer_receipt(cfg, target_id, &item, queued_count, target_active);
-            if let Some(claim) = claim && let Err(failure) = claim.finish_prompt(&response, None) {
-                return failure;
+            if let Some(claim) = claim && claim.finish_prompt(&response, None).is_err() {
+                eprintln!("queued steer receipt persistence failed");
             }
             response
         }

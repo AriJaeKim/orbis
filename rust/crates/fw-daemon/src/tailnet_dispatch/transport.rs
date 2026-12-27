@@ -6,7 +6,7 @@ use super::{
 };
 use std::{
     collections::BTreeMap,
-    io::Write,
+    io::{ErrorKind, Read, Write},
     net::SocketAddr,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -18,17 +18,17 @@ static ACTIVE: LazyLock<Mutex<BTreeMap<PoolKey, usize>>> = LazyLock::new(Mutex::
 struct Permit<'a>(&'a PoolKey);
 
 impl<'a> Permit<'a> {
-    fn acquire(key: &'a PoolKey) -> Result<Self, Failure> {
+    fn acquire(key: &'a PoolKey) -> Option<Self> {
         let mut active = ACTIVE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = active.entry(key.clone()).or_default();
         if *count >= MAX_ACTIVE_PER_PEER {
             // Local saturation must never signal an unreachable peer to failover.
-            return Err(Failure::Refused);
+            return None;
         }
         *count += 1;
-        Ok(Self(key))
+        Some(Self(key))
     }
 }
 
@@ -54,33 +54,72 @@ pub(super) struct Rpc {
     pub(super) keep_alive: bool,
 }
 
-// Reject a queued EOF/reset before calling a mutation's write guard. Once
-// the guard has run, even a failed write can have an ambiguous outcome.
-fn idle_socket_open(stream: &PeerTlsStream) -> bool {
-    let socket = &stream.sock.socket;
+// Drain bounded TLS control traffic (e.g. session tickets) before the write
+// guard. Reject close_notify, raw EOF, protocol errors and stray plaintext.
+fn idle_socket_open(stream: &mut PeerTlsStream) -> bool {
+    let socket = &mut stream.sock.socket;
     if socket.set_nonblocking(true).is_err() {
         return false;
     }
-    let peek = socket.peek(&mut [0; 1]);
-    socket.set_nonblocking(false).is_ok()
-        && match peek {
-            Ok(n) => n != 0,
-            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+    let mut clean = false;
+    for _ in 0..4 {
+        match stream.conn.read_tls(socket) {
+            Ok(0) => break,
+            Ok(_) => match stream.conn.process_new_packets() {
+                Ok(state) if !state.peer_has_closed() && state.plaintext_bytes_to_read() == 0 => {}
+                _ => break,
+            },
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                clean = matches!(stream.conn.reader().read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock);
+                break;
+            }
+            Err(_) => break,
         }
+    }
+    socket.set_nonblocking(false).is_ok() && clean
+}
+
+/// Each wire attempt needs its own nonce even when the first reply was lost.
+pub(super) fn request_head(
+    base: &str,
+    signer: Option<(&std::path::Path, &str)>,
+    method: &str,
+    path: &str,
+    raw_body: &[u8],
+) -> Vec<u8> {
+    let mut request = base.to_owned();
+    if let Some((dir, peer)) = signer {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let signed = fw_core::peer_envelope::CanonicalRequest {
+            method,
+            path,
+            raw_body,
+        };
+        if let Some(envelope) = crate::peer_identity::headers::sign(dir, peer, signed, now) {
+            for (name, value) in crate::peer_identity::headers::encode(&envelope) {
+                request.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+    }
+    request.push_str("\r\n");
+    request.into_bytes()
 }
 
 impl Rpc {
     pub(super) fn send(
         &self,
-        head: &[u8],
+        head: impl Fn() -> Vec<u8>,
         body: &[u8],
         get: bool,
         before_send: impl FnOnce() -> Option<()>,
     ) -> Result<HttpReply, Failure> {
-        let _permit = self
+        // Busy pooled channels are not a failed health check. Overflow uses
+        // a one-shot connection that cannot enter the idle pool.
+        let permit = self
             .keep_alive
             .then(|| Permit::acquire(&self.key))
-            .transpose()?;
+            .flatten();
+        let pooled = permit.is_some();
         let pool = keepalive::global_pool();
         let until = Instant::now() + self.timeout;
         let dial = |budget| {
@@ -92,11 +131,10 @@ impl Rpc {
                 || Some(()),
             )
         };
-        let warm = self
-            .keep_alive
+        let warm = pooled
             .then(|| pool.take(&self.key, until))
             .flatten()
-            .filter(idle_socket_open);
+            .and_then(|mut stream| idle_socket_open(&mut stream).then_some(stream));
         let reused = warm.is_some();
         let mut stream = match warm {
             Some(s) => s,
@@ -111,11 +149,12 @@ impl Rpc {
         let until = Instant::now() + self.timeout;
         stream.sock.until = until;
         let exchange = |socket: &mut PeerTlsStream| {
+            let head = head();
             let started = Instant::now();
-            socket.write_all(head)?;
+            socket.write_all(&head)?;
             socket.write_all(body)?;
             socket.flush()?;
-            let reply = keepalive::read_http_response(socket, self.keep_alive)?;
+            let reply = keepalive::read_http_response(socket, pooled)?;
             if get && reply.status == super::HTTPS_OK {
                 telemetry::record(&self.key.host, started.elapsed());
             }

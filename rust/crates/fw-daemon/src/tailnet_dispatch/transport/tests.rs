@@ -46,9 +46,9 @@ fn shared_config_and_per_peer_limit_release_after_drop() {
     let (_listener, rpc) = fixture();
     let one = Permit::acquire(&rpc.key).unwrap();
     let _two = Permit::acquire(&rpc.key).unwrap();
-    assert!(matches!(Permit::acquire(&rpc.key), Err(Failure::Refused)));
+    assert!(Permit::acquire(&rpc.key).is_none());
     drop(one);
-    assert!(Permit::acquire(&rpc.key).is_ok());
+    assert!(Permit::acquire(&rpc.key).is_some());
 }
 
 #[test]
@@ -75,14 +75,15 @@ fn expired_idle_socket_is_discarded_before_checkout() {
     assert_eq!(pool.len(), 0);
 }
 
-fn read_head(stream: &mut impl Read) {
+fn read_head(stream: &mut impl Read) -> Vec<u8> {
     let mut head = vec![];
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
         stream.read_exact(&mut byte).unwrap();
         head.push(byte[0]);
-        assert!(head.len() <= 1024);
+        assert!(head.len() <= 2048);
     }
+    head
 }
 
 #[test]
@@ -109,14 +110,22 @@ fn twenty_gets_one_handshake_then_eof_reconnects_once_and_guard_runs_once() {
     let calls = Cell::new(0);
     for i in 0..21 {
         let reply = rpc
-            .send(GET, &[], true, || {
-                calls.set(calls.get() + 1);
-                Some(())
-            })
+            .send(
+                || GET.to_vec(),
+                &[],
+                true,
+                || {
+                    calls.set(calls.get() + 1);
+                    Some(())
+                },
+            )
             .unwrap();
         assert_eq!(reply.body, b"{}");
         if i == 2 {
-            assert_eq!(rpc.send(GET, &[], true, || None), Err(Failure::Refused));
+            assert_eq!(
+                rpc.send(|| GET.to_vec(), &[], true, || None),
+                Err(Failure::Refused)
+            );
         }
     }
     assert_eq!(calls.get(), 21);
@@ -142,10 +151,10 @@ fn lost_mutation_reply_is_never_reposted() {
         assert_eq!(body, *b"{}");
         listener
     });
-    rpc.send(GET, &[], true, || Some(())).unwrap();
+    rpc.send(|| GET.to_vec(), &[], true, || Some(())).unwrap();
     let post = b"POST /v1/delegates HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n";
     assert_eq!(
-        rpc.send(post, b"{}", false, || Some(())),
+        rpc.send(|| post.to_vec(), b"{}", false, || Some(())),
         Err(Failure::Unreachable)
     );
     let listener = server.join().unwrap();
@@ -154,4 +163,123 @@ fn lost_mutation_reply_is_never_reposted() {
         listener.socket.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+fn accept(listener: &Listener) -> crate::tls::HttpStream {
+    let (socket, _) = listener.socket.accept().unwrap();
+    listener
+        .handshake(socket, Mode::default(), Duration::from_secs(5))
+        .unwrap()
+}
+
+#[test]
+fn saturated_pool_uses_one_shot_probe_without_retaining_it() {
+    let (listener, rpc) = fixture();
+    let _first = Permit::acquire(&rpc.key).unwrap();
+    let _second = Permit::acquire(&rpc.key).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut tls = accept(&listener);
+        assert_eq!(read_head(&mut tls), GET);
+        tls.write_all(OK).unwrap();
+        tls.flush().unwrap();
+    });
+    let reply = rpc.send(|| GET.to_vec(), &[], true, || Some(())).unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(!reply.reusable);
+    assert!(
+        keepalive::global_pool()
+            .take(&rpc.key, Instant::now())
+            .is_none()
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn queued_tls_close_notify_or_plaintext_redials_before_post() {
+    for alert in [true, false] {
+        let (listener, rpc) = fixture();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let (signal, proceed) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut tls = accept(&listener);
+            read_head(&mut tls);
+            tls.write_all(OK).unwrap();
+            tls.flush().unwrap();
+            proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+            if alert {
+                tls.shutdown(std::net::Shutdown::Write).unwrap();
+            } else {
+                tls.write_all(b"stray data").unwrap();
+                tls.flush().unwrap();
+            }
+            ready.send(()).unwrap();
+            let mut fresh = accept(&listener);
+            assert!(read_head(&mut fresh).starts_with(b"POST "));
+            fresh.write_all(OK).unwrap();
+            fresh.flush().unwrap();
+        });
+        rpc.send(|| GET.to_vec(), &[], true, || Some(())).unwrap();
+        signal.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Wait for actual wire arrival, avoiding timing assumptions on CI.
+        let pool = keepalive::global_pool();
+        let stream = pool.take(&rpc.key, Instant::now() + rpc.timeout).unwrap();
+        stream
+            .sock
+            .socket
+            .set_read_timeout(Some(rpc.timeout))
+            .unwrap();
+        assert!(stream.sock.socket.peek(&mut [0]).unwrap() > 0);
+        pool.put(rpc.key.clone(), stream);
+        let head = || b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+        assert_eq!(rpc.send(head, &[], false, || Some(())).unwrap().status, 200);
+        server.join().unwrap();
+        pool.take(&rpc.key, Instant::now());
+    }
+}
+
+#[test]
+fn stale_get_resigns_the_retry_with_a_fresh_nonce() {
+    let (listener, rpc) = fixture();
+    let root = crate::storage::tests::TempDir::new("retry-nonce");
+    let now = chrono::Utc::now().timestamp() as u64;
+    crate::peer_identity::keys::HostKeyStore::load_or_create(
+        root.path(),
+        "sender.example.org",
+        now,
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut tls = accept(&listener);
+        read_head(&mut tls);
+        tls.write_all(OK).unwrap();
+        tls.flush().unwrap();
+        let nonce = |tls: &mut crate::tls::HttpStream| {
+            crate::peer_identity::headers::parse(&read_head(tls), "GET", "/healthz")
+                .unwrap()
+                .unwrap()
+                .nonce
+        };
+        let first = nonce(&mut tls);
+        drop(tls);
+        let mut fresh = accept(&listener);
+        assert_ne!(first, nonce(&mut fresh));
+        fresh.write_all(OK).unwrap();
+        fresh.flush().unwrap();
+    });
+    rpc.send(|| GET.to_vec(), &[], true, || Some(())).unwrap();
+    let head = || {
+        request_head(
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\n",
+            Some((root.path(), "receiver.example.org")),
+            "GET",
+            "/healthz",
+            &[],
+        )
+    };
+    assert_eq!(rpc.send(head, &[], true, || Some(())).unwrap().status, 200);
+    server.join().unwrap();
+    keepalive::global_pool().take(&rpc.key, Instant::now());
 }

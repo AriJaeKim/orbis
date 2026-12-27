@@ -54,6 +54,14 @@ fn open(dir: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+/// Project the same mobile steer metadata for direct and prompt delivery.
+pub(crate) fn project_steer(data: &mut Value, key: &str, target: &str) {
+    if data["steer_id"].is_string() {
+        data["steer"] = json!({"id":data["steer_id"], "requestId":key,
+            "target_id":target, "status":"waiting"});
+    }
+}
+
 pub(crate) struct Claim {
     dir: PathBuf,
     scope: [u8; 32],
@@ -442,6 +450,31 @@ mod tests {
         assert_eq!(second["steer"]["id"], first["steer"]["id"]);
         assert_eq!(second["steer"]["requestId"], "mobile-item");
         assert_eq!(second["steer"]["target_id"], "thread");
+        assert_eq!(cfg.prompt_steer_queue.list("thread").len(), 1);
+    }
+
+    #[test]
+    fn queued_steer_succeeds_even_if_receipt_update_fails() {
+        let dir = TempDir::new("receipt-steer-failure");
+        let mut cfg = WebHostConfig::new();
+        cfg.core_dir = Some(dir.path().to_owned());
+        open(dir.path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_update BEFORE UPDATE ON idempotency_receipts
+             BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            )
+            .unwrap();
+        let body = br#"{"thread_id":"thread","message":"once","client_request_id":"lost"}"#;
+        let send = || respond_prompt_steer("POST", None, body, Some(&cfg), chrono::Utc::now());
+        let reply = send();
+        assert_eq!(reply.status, 200);
+        let data = serde_json::from_slice::<Value>(&reply.body).unwrap();
+        assert_eq!(
+            data["steer_id"],
+            cfg.prompt_steer_queue.list("thread")[0].id
+        );
+        assert_eq!(send().status, 202);
         assert_eq!(cfg.prompt_steer_queue.list("thread").len(), 1);
     }
 

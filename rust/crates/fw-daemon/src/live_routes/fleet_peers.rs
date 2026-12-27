@@ -222,10 +222,7 @@ fn clean_tailscale_node(node: &Map<String, Value>, is_self: bool) -> FleetPeer {
         active: node.get("Active").and_then(Value::as_bool),
         rx_bytes: node.get("RxBytes").and_then(Value::as_u64),
         tx_bytes: node.get("TxBytes").and_then(Value::as_u64),
-        rtt_ms: node.get("RTTMs").and_then(Value::as_f64)
-            .or_else(|| node.get("LatencySeconds")?.as_f64().map(|s| s * 1000.0))
-            .or_else(|| node.get("RTT")?.as_u64().map(|ns| ns as f64 / 1_000_000.0))
-            .filter(|ms| ms.is_finite() && *ms > 0.0).map(|ms| ms.ceil() as u64),
+        rtt_ms: crate::tailnet_dispatch::telemetry::status_rtt_ms(node),
     }
 }
 
@@ -376,8 +373,10 @@ impl StatusCache {
         localapi: impl FnOnce() -> Option<Vec<u8>>,
         cli: impl FnOnce() -> Option<Vec<u8>>,
     ) -> ProbeOutcome {
-        let Ok(mut cache) = self.0.try_lock() else {
-            return ProbeOutcome::Throttled;
+        let mut cache = match self.0.try_lock() {
+            Ok(cache) => cache,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return ProbeOutcome::Throttled,
         };
         let interval = TAILSCALE_CACHE_TTL.max(TAILSCALE_CLI_FALLBACK_INTERVAL);
         if let Some((last, bytes)) = &*cache

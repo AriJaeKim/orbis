@@ -358,6 +358,8 @@ fn receive(
     } else {
         None
     };
+    // A pre-existing delegate cannot have been launched by this claim.
+    let existed = claim.is_some() && svc.get_delegate(&id).is_ok();
     let result = (|| {
         let project_id = input.remote_project_id.take();
         let original = input.parent_thread_id;
@@ -433,10 +435,9 @@ fn receive(
                     .map_err(|_| error(503, "idempotency_receipts_unavailable"))?;
                 claim.complete(response.status, &receipt)?;
             }
-            // Only release a refusal if no worker exists. An ambiguous launch
-            // must keep the key bound even if a retry supplies another run ID.
+            // Preserve the fence for a possibly new, ambiguous launch.
             Err(reply) if reply.status != 502
-                && matches!(svc.get_delegate(&id), Err(ServiceError::NotFound(_))) => claim.release()?,
+                && (existed || matches!(svc.get_delegate(&id), Err(ServiceError::NotFound(_)))) => claim.release()?,
             Err(_) => {}
         }
     }
