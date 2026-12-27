@@ -7,7 +7,7 @@ import sys
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import feature_reality, generate_architecture_map as atlas
+from tools import atlas_inventory, feature_reality, generate_architecture_map as atlas
 
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
@@ -341,7 +341,7 @@ def settings_rows(labels):
 
 
 def desktop():
-    labels = list(feature_reality.desktop_view_ids(atlas.read(DESKTOP / "routeRegistry.tsx")).values())
+    labels = list(atlas_inventory.desktop_view_ids(atlas.read(DESKTOP / "routeRegistry.tsx")).values())
     groups = defaultdict(list)
     for path in sorted(DESKTOP.rglob("*.tsx"), key=lambda p: p.as_posix()):
         if (re.fullmatch(r"[A-Za-z]\w*", path.stem) and path.stem != "main"

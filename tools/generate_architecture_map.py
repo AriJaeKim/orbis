@@ -239,8 +239,8 @@ def _fold_has_label(lines, start):
 def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
-    scripts, settings, tabs = [], {}, {}
-    primary_nav = False
+    scripts, settings = [], {}
+    tabs = atlas_inventory.primary_tabs(lines)
     current = None
     pending_fold = False
     pending_companion = False
@@ -256,13 +256,6 @@ def web_inventory():
             exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
             scripts.append([name, codes(exports) or "—"])
             current = None
-        if '<nav class="desktop-nav"' in line:
-            primary_nav = True
-        if primary_nav:
-            for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
-                tabs.setdefault(tab, number)
-            if "</nav>" in line:
-                primary_nav = False
         if 'class="setting-group is-fold-card"' in line:
             pending_fold = True
         elif 'id="settingsCompanionGroup"' in line:
