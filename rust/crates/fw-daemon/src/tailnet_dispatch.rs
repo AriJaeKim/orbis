@@ -1,6 +1,8 @@
 //! Authenticated delegation calls to a configured Tailscale Serve peer.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod config_sync_tests;
 mod keepalive;
 pub(crate) mod telemetry;
 mod transport;
@@ -399,9 +401,25 @@ pub(crate) fn config_sync_conditional(
         return Err(Failure::Refused);
     }
     let inm = effective_config_sync_inm(store, payload.is_some(), if_none_match)?;
-    let path = config_sync_path(if_none_match, payload.is_none() && inm.is_none());
-    let reply = try_request_full(store, endpoint, &path, payload, inm, || Some(()))?;
-    classify_config_sync_fetch(store, payload.is_some(), reply.status, reply.body, reply.etag)
+    config_sync_request(if_none_match, payload.is_none() && inm.is_none(), |path| {
+        let reply = try_request_full(store, endpoint, path, payload, inm, || Some(()))?;
+        classify_config_sync_fetch(store, payload.is_some(), reply.status, reply.body, reply.etag)
+    })
+}
+
+fn config_sync_request(
+    conditional: Option<&str>,
+    require_get: bool,
+    mut request: impl FnMut(&str) -> Result<ConfigSyncFetch, Failure>,
+) -> Result<ConfigSyncFetch, Failure> {
+    let path = config_sync_path(conditional, require_get);
+    let plain = crate::peer_identity::config::TARGET;
+    match request(&path) {
+        // Older peers only accept the exact target. Re-sign the plain GET once.
+        // A retry timeout must not turn an explicit refusal into failover.
+        Err(Failure::Refused) if path != plain => request(plain).map_err(|_| Failure::Refused),
+        result => result,
+    }
 }
 
 /// Tailscale Serve answers 502 or 504 when the daemon behind it is stopped. A running
