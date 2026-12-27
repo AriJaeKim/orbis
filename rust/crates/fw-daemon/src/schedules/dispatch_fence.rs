@@ -83,18 +83,17 @@ impl ScheduleService {
     }
 
     // Manual drains and later runs in a batch can reach dispatch during
-    // a vote gap. Leave an existing refusal and its claim in the original term.
-    pub(super) fn requeue_refusal(&self, run: &DueScheduleRun, now_ms: i64) -> bool {
+    // a vote gap. Nothing was submitted: wait in the original term, under
+    // the usual admission deadline, and keep any claim.
+    pub(super) fn requeue_vote_gap(&self, run: &DueScheduleRun, now_ms: i64) {
         let mut state = self.lock_retries();
-        if !state.busy_since.contains_key(&run.occurrence_id) {
-            return false;
-        }
+        let boot_ms = state.boot_ms();
+        state.record_refusal(&run.occurrence_id, boot_ms);
         state.waiting.push(RetryEntry {
             run: run.clone(),
             ready_at_ms: now_ms,
             admission_retry_boot_ms: None,
         });
-        true
     }
 
     // Retries carry the original admission, even if this process lost and

@@ -199,3 +199,55 @@ fn background_run_refused_in_a_vote_gap_still_times_out_and_drops_its_claim() {
     assert!(service.lock_retries().manual_claims.is_empty());
     assert!(service.lock_retries().waiting.is_empty());
 }
+
+#[test]
+fn vote_loss_before_reservation_or_a_later_batch_run_stays_pending_in_the_original_term() {
+    use crate::failover_leases::tests::{lose_vote, pair, poll};
+    // `durable_claim` runs between the first writer check and the reservation.
+    struct Gap {
+        voter: Arc<crate::workload_balancer::WorkloadBalancer>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        runs: Arc<DurableToggleDispatcher>,
+    }
+    impl ScheduleDispatcher for Gap {
+        fn durable_claim(&self) -> bool {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                lose_vote(&self.voter);
+            }
+            true
+        }
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            self.runs.dispatch(run)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("reservation-vote-loss");
+    let runs = Arc::new(DurableToggleDispatcher::default());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (a, _b) = pair();
+    let gap = Gap { voter: a.clone(), armed: armed.clone(), runs: runs.clone() };
+    let access =
+        ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(gap)).into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let term = a.schedule_epoch().unwrap();
+    let jobs = ["first", "second"]
+        .map(|name| create_oneshot_schedule(dev.store(), name, ExecutionMode::Direct, now));
+    for job in &jobs {
+        dev.request_manual_run(&job.id, now + 1).unwrap();
+    }
+    armed.store(true, Ordering::SeqCst);
+    let report = dev.drain_manual(now + 2);
+    assert_eq!((report.deferred_busy, report.failed), (2, 0));
+    assert!(runs.runs.lock().unwrap().is_empty());
+    assert_eq!(dev.lock_retries().waiting.len(), 2);
+    for job in &jobs {
+        let stored = dev.store().get(&job.id).unwrap().unwrap();
+        assert_eq!(stored.run_history[0].status, OccurrenceStatus::Pending);
+    }
+    poll(&a).unwrap();
+    assert_eq!(a.schedule_epoch().unwrap(), term);
+    assert_eq!(dev.drain_manual(now + 3).succeeded, 2);
+    assert_eq!(runs.runs.lock().unwrap().len(), 2);
+    assert!(dev.lock_retries().manual_claims.is_empty());
+}

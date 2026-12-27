@@ -280,7 +280,8 @@ impl ScheduleService {
         for run in &runs {
             let epoch = run.routing.fence_epoch;
             if let Err(reason) = self.guard_writer(epoch) {
-                if reason == "authority_unavailable" && self.requeue_refusal(run, now_ms) {
+                if reason == "authority_unavailable" {
+                    self.requeue_vote_gap(run, now_ms);
                     report.deferred_busy += 1;
                     continue;
                 }
@@ -505,7 +506,9 @@ impl ScheduleService {
             // A vote gap at the launch guard submitted nothing, so it can be retried.
             let deferrable = |reason: &str| {
                 is_deferrable_admission(effective_mode, reason)
-                    || (reason == "authority_unavailable" && !attempt.launched())
+                    || (!attempt.launched()
+                        && (reason == "authority_unavailable"
+                            || (reason == "lease_fenced" && writer.is_err())))
             };
             if let Some(ticket) = ticket
                 && let Err(e) = receipts::settle(
