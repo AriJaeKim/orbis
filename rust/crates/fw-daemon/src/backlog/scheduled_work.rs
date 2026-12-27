@@ -145,11 +145,12 @@ pub fn enqueue_scheduled(
         .backlog_repo
         .as_deref()
         .ok_or("backlog_repo_missing")?;
-    let done = Ledger::open(dir)
+    let done = Ledger::open_fenced(dir, run.routing.fence_epoch)
         .and_then(|mut ledger| ledger.schedule_item(repo, run))
         .map_err(|err| match err {
             Error::Invalid => "backlog_invalid",
             Error::Conflict => "backlog_conflict",
+            Error::StaleFenceEpoch(_) => "stale_fence_epoch",
             Error::Missing | Error::Unavailable => "backlog_unavailable",
         })?;
     Ok(if done.refreshed {
@@ -171,6 +172,7 @@ pub(super) mod tests {
             execution_mode: ExecutionMode::Console,
             use_schedule_provider: false,
             routing: ScheduleRouting {
+                fence_epoch: 0,
                 read_only: false, target_node: None,
                 route: RunRoute::Backlog,
                 actions_mode: Default::default(),

@@ -62,6 +62,7 @@ impl ScheduleService {
             legacy_target: false,
             execution_mode: ExecutionMode::Direct,
             routing: ScheduleRouting {
+                fence_epoch: self.store.fleet_epoch.unwrap_or_default(),
                 read_only: false, target_node: None,
                 actions_mode: entry.actions_mode,
                 ..Default::default()

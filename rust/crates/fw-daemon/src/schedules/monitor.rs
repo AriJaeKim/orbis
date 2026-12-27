@@ -53,12 +53,12 @@ impl StoredMonitor {
 
     fn validate(self) -> Result<Self, ScheduleError> {
         let invalid = |err: hook_timers::HookTimerError| {
-            ScheduleError::InvalidInput(format!("monitor: {err}"))
+            ScheduleError::invalid_input(format!("monitor: {err}"))
         };
         if let Some(timeout_ms) = self.timeout_ms {
             hook_timers::validate_timeout_ms(timeout_ms).map_err(invalid)?;
             if timeout_ms > MAX_MONITOR_TIMEOUT_MS {
-                return Err(ScheduleError::InvalidInput(format!(
+                return Err(ScheduleError::invalid_input(format!(
                     "monitor timeout_ms must be <= {MAX_MONITOR_TIMEOUT_MS}"
                 )));
             }

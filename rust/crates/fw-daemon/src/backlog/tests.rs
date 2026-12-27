@@ -28,6 +28,34 @@ fn events(db: &Ledger) -> i64 {
         .unwrap()
 }
 #[test]
+fn writer_epoch_is_atomic_across_handles_and_reopen() {
+    let root = TempDir::new("backlog-fence");
+    let open = |epoch| Ledger::open_fenced(root.path(), epoch).unwrap();
+    let mut old = open(7);
+    let id = old.upsert(&entry("one")).unwrap();
+    open(7).upsert(&entry("two")).unwrap();
+    assert_eq!(open(9).close("unknown", close()), Err(Error::Missing));
+    open(8).upsert(&entry("three")).unwrap();
+    let stale = Err(Error::StaleFenceEpoch(StaleFenceEpoch {
+        incoming: 7,
+        current: 8,
+    }));
+    assert_eq!(old.close(&id, close()), stale);
+    assert_eq!(events(&old), 3);
+    drop(old);
+    assert_eq!(open(7).close(&id, close()), stale);
+    assert_eq!(open(8).close(&id, close()), Ok(()));
+    open(u64::MAX).upsert(&entry("four")).unwrap();
+    assert_eq!(
+        Ledger::open(root.path()).unwrap().upsert(&entry("five")),
+        Err(Error::StaleFenceEpoch(StaleFenceEpoch {
+            incoming: 0,
+            current: u64::MAX,
+        }))
+    );
+}
+
+#[test]
 fn identity_is_active_and_repo_scoped() {
     let mut db = ledger();
     let mut e = entry("queue");
@@ -520,7 +548,7 @@ fn poisoned_cache_is_cleared_only_once() {
 fn upgrades_legacy_drop_constraint_without_rewriting_history() {
     let root = TempDir::new("backlog-legacy-drop");
     let path = validate_ledger_dir(root.path()).unwrap();
-    let mut db = Ledger(Connection::open(path).unwrap());
+    let mut db = Ledger(Connection::open(path).unwrap(), 0);
     db.0.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", "").replace(",'completed_by_claim'", ""))
         .unwrap();

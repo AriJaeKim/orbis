@@ -30,7 +30,7 @@ fn occurrence_outcome_binds_to_fired_run_without_touching_schedule_state() {
     );
     assert_eq!(
         parse_occurrence_id(&due[0].occurrence_id),
-        Some((created.id.as_str(), 1))
+        Some((created.id.as_str(), "1"))
     );
 
     let fired = store.get(&created.id).unwrap().unwrap();

@@ -26,17 +26,17 @@ impl CronField {
         for part in trimmed.split(',') {
             let part = part.trim();
             if part.is_empty() {
-                return Err(ScheduleError::InvalidInput(format!(
+                return Err(ScheduleError::invalid_input(format!(
                     "invalid cron part: {raw}"
                 )));
             }
             let (range_part, step) = match part.split_once('/') {
                 Some((lhs, rhs)) => {
                     let s: u32 = rhs.parse().map_err(|_| {
-                        ScheduleError::InvalidInput(format!("invalid cron step: {part}"))
+                        ScheduleError::invalid_input(format!("invalid cron step: {part}"))
                     })?;
                     if s == 0 || s > max.max(1) {
-                        return Err(ScheduleError::InvalidInput(format!(
+                        return Err(ScheduleError::invalid_input(format!(
                             "cron step out of range: {part}"
                         )));
                     }
@@ -49,23 +49,23 @@ impl CronField {
                 (min, max)
             } else if let Some((a, b)) = range_part.split_once('-') {
                 let s: u32 = a.parse().map_err(|_| {
-                    ScheduleError::InvalidInput(format!("invalid cron range start: {part}"))
+                    ScheduleError::invalid_input(format!("invalid cron range start: {part}"))
                 })?;
                 let e: u32 = b.parse().map_err(|_| {
-                    ScheduleError::InvalidInput(format!("invalid cron range end: {part}"))
+                    ScheduleError::invalid_input(format!("invalid cron range end: {part}"))
                 })?;
                 if s < min || e > max || s > e {
-                    return Err(ScheduleError::InvalidInput(format!(
+                    return Err(ScheduleError::invalid_input(format!(
                         "cron range out of bounds: {part}"
                     )));
                 }
                 (s, e)
             } else {
                 let v: u32 = range_part.parse().map_err(|_| {
-                    ScheduleError::InvalidInput(format!("invalid cron value: {part}"))
+                    ScheduleError::invalid_input(format!("invalid cron value: {part}"))
                 })?;
                 if v < min || v > max {
-                    return Err(ScheduleError::InvalidInput(format!(
+                    return Err(ScheduleError::invalid_input(format!(
                         "cron value out of bounds: {part}"
                     )));
                 }
@@ -83,7 +83,7 @@ impl CronField {
         }
 
         if !allowed.iter().any(|&v| v) {
-            return Err(ScheduleError::InvalidInput(format!(
+            return Err(ScheduleError::invalid_input(format!(
                 "cron field matches nothing: {raw}"
             )));
         }
@@ -178,7 +178,7 @@ pub(super) fn compute_next_run_ms(
     match cadence {
         ScheduleCadence::Interval { interval_secs } => {
             if *interval_secs < MIN_INTERVAL_SECS || *interval_secs > MAX_INTERVAL_SECS {
-                return Err(ScheduleError::InvalidInput(format!(
+                return Err(ScheduleError::invalid_input(format!(
                     "interval_secs must be between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS}"
                 )));
             }
