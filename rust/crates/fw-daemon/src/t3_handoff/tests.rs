@@ -417,3 +417,4 @@ fn bookmark_checkpoint_survives_fenced_launch_retry() {
 }
 
 mod reconciliation;
+mod retry;

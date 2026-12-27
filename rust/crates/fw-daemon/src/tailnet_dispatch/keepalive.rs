@@ -96,6 +96,7 @@ struct IdleEntry {
 
 /// Bounded per-peer and global idle TLS 1.3 HTTP/1.1 keep-alive pool.
 pub(super) struct KeepAlivePool {
+    generation: std::sync::atomic::AtomicU64,
     inner: Mutex<BTreeMap<PoolKey, VecDeque<IdleEntry>>>,
     max_per_peer: usize,
     max_total: usize,
@@ -105,6 +106,7 @@ pub(super) struct KeepAlivePool {
 impl KeepAlivePool {
     pub(super) fn new(max_per_peer: usize, max_total: usize, idle_ttl: Duration) -> Self {
         Self {
+            generation: Default::default(),
             inner: Mutex::new(BTreeMap::new()),
             max_per_peer,
             max_total,
@@ -135,13 +137,41 @@ impl KeepAlivePool {
         Some(entry.stream)
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // Windows can pause monotonic timers during suspend. An independent wall
+    // clock heartbeat detects the gap even with no handoff or network traffic.
+    pub(super) fn heartbeat(&self, previous: &mut std::time::SystemTime) {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = std::time::SystemTime::now();
+        self.observe_gap(now.duration_since(*previous));
+        *previous = now;
+    }
+
+    pub(super) fn observe_gap(&self, gap: Result<Duration, std::time::SystemTimeError>) {
+        if gap.is_ok_and(|d| d < Duration::from_secs(2)) {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        map.clear();
+    }
+
+    #[cfg(test)]
     pub(super) fn put(&self, key: PoolKey, stream: PeerTlsStream) {
+        self.put_if_current(key, stream, self.generation());
+    }
+
+    pub(super) fn put_if_current(&self, key: PoolKey, stream: PeerTlsStream, generation: u64) {
         let now = Instant::now();
         let mut map = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::prune(&mut map, self.idle_ttl, now);
+        if self.generation() != generation { return; }
         let entry = IdleEntry {
             stream,
             idle_since: now,
@@ -185,6 +215,18 @@ impl KeepAlivePool {
 pub(super) fn global_pool() -> &'static KeepAlivePool {
     static POOL: OnceLock<KeepAlivePool> = OnceLock::new();
     POOL.get_or_init(|| KeepAlivePool::new(MAX_IDLE_PER_PEER, MAX_IDLE_TOTAL, IDLE_TTL))
+}
+
+pub(super) fn watch_resume(pool: &'static KeepAlivePool) {
+    static WATCH: OnceLock<()> = OnceLock::new();
+    WATCH.get_or_init(|| {
+        let mut previous = std::time::SystemTime::now();
+        let _ = std::thread::Builder::new().name("fw-peer-resume".into()).spawn(move || {
+            loop {
+                pool.heartbeat(&mut previous);
+            }
+        });
+    });
 }
 
 pub(super) fn dial_tls(

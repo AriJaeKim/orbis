@@ -130,6 +130,8 @@ impl Rpc {
             .flatten();
         let pooled = permit.is_some();
         let pool = keepalive::global_pool();
+        if pooled { keepalive::watch_resume(pool); }
+        let generation = pool.generation();
         let until = Instant::now() + self.timeout;
         let dial = |budget| {
             keepalive::dial_tls(
@@ -151,7 +153,7 @@ impl Rpc {
         };
         if before_send().is_none() {
             if reused {
-                pool.put(self.key.clone(), stream);
+                pool.put_if_current(self.key.clone(), stream, generation);
             }
             return Err(Failure::Refused);
         }
@@ -185,7 +187,7 @@ impl Rpc {
             result => result?,
         };
         if reply.reusable {
-            pool.put(self.key.clone(), stream);
+            pool.put_if_current(self.key.clone(), stream, generation);
         }
         Ok(reply)
     }

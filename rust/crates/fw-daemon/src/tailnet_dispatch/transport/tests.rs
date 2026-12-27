@@ -52,6 +52,32 @@ fn shared_config_and_per_peer_limit_release_after_drop() {
 }
 
 #[test]
+fn resume_invalidates_idle_tls_and_fences_late_returns_without_checkpoint_poll() {
+    let (listener, rpc) = fixture();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.socket.accept().unwrap();
+        listener.handshake(socket, Mode::default(), Duration::from_secs(5)).unwrap()
+    });
+    let client = keepalive::dial_tls(
+        rpc.config, &rpc.key.host, rpc.addr, rpc.timeout, || Some(()),
+    ).unwrap();
+    let _peer = server.join().unwrap();
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let before = pool.generation();
+    pool.put(rpc.key.clone(), client);
+    pool.observe_gap(Ok(Duration::from_millis(500)));
+    assert_eq!(pool.len(), 1);
+    let client = pool.take(&rpc.key, Instant::now() + rpc.timeout).unwrap();
+    let started = Instant::now();
+    let mut previous = std::time::SystemTime::now() - Duration::from_secs(60);
+    pool.heartbeat(&mut previous);
+    assert!(started.elapsed() <= Duration::from_secs(3));
+    pool.put_if_current(rpc.key.clone(), client, before);
+    assert_eq!(pool.len(), 0);
+    assert_ne!(pool.generation(), before);
+}
+
+#[test]
 fn expired_idle_socket_is_discarded_before_checkout() {
     let (listener, rpc) = fixture();
     let server = std::thread::spawn(move || {

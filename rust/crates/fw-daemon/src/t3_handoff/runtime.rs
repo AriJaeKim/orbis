@@ -1,4 +1,6 @@
 use super::*;
+pub(super) mod outbox;
+pub(super) mod wake;
 use crate::{
     live_routes::LiveServices,
     t3_chat::transfer,
@@ -68,10 +70,15 @@ pub(crate) fn receive(
     {
         return Err(NO_LINK);
     }
+    let released = matches!(&message, Message::Checkpoint(r) if r.released() && r.checkpoint.resumed_thread_id.is_none());
     update(root, |rows| match message {
         Message::Checkpoint(record) => accept(rows, &node, sender, *record),
         Message::Cancel { cancel } => cancel_mirror(rows, &node, sender, cancel),
-    })
+    })?;
+    if released {
+        wake::signal();
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -118,6 +125,7 @@ pub(crate) fn action(
             if rows.iter().any(|r| r.checkpoint.source_thread_id == *id) {
                 return Err(STALE);
             }
+            outbox::check_new(root, id)?;
             rows.push(record.clone());
             Ok(())
         })?;
@@ -127,25 +135,13 @@ pub(crate) fn action(
     let mut rows = load(root)?;
     let r = find(&mut rows, &a.source_node, id, a.epoch)?;
     if scope == "scope=t3_forget" {
-        forget(root, &node, r)?;
         let notified = if !r.released() {
-            let cancel = Cancel {
-                source_thread_id: id.clone(),
-                epoch: a.epoch,
-            };
-            send(
-                b,
-                root,
-                &r.standby,
-                &json!({"cancel":cancel}),
-                false,
-                || true,
-            )
-        } else if !r.originated_here {
-            // The user can forget before the first periodic receipt push.
-            send(b, root, &r.checkpoint.source_node, r, false, || true)
+            let pending = outbox::enqueue(root, &node, r)?;
+            outbox::retry(b, root, &node, Some(&pending))
         } else {
-            true
+            forget(root, &node, r)?;
+            // The user can forget before the first periodic receipt push.
+            r.originated_here || send(b, root, &r.checkpoint.source_node, r, false, || true)
         };
         return Ok(json!({"forgotten":true, "peer_notified":notified}));
     }
@@ -171,6 +167,9 @@ pub(crate) fn action(
                 r.checkpoint.auto_failover = enabled;
                 Ok(())
             })?;
+            if enabled && r.released() {
+                wake::signal();
+            }
             Ok(json!({"auto_failover":enabled}))
         }
         "scope=t3_drain" if node == *source && !r.released() => {
@@ -213,6 +212,10 @@ fn takeover(
     .ok_or("t3_project_required")?;
     resume(root, r, &project, auto, |checkpoint, key| {
         transfer::launch(live, &project, checkpoint, key)
+    }).inspect(|_| {
+        // Invalidate both the checkpoint and discovered-thread views immediately.
+        super::view::reload(live, b.linked());
+        wake::signal();
     })
 }
 
@@ -471,9 +474,14 @@ pub(crate) fn shutdown(live: &LiveServices, b: &Arc<WorkloadBalancer>) {
 }
 
 pub(crate) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
-    if live.bridge_userdata.is_none() || live.daemon_dir.is_none() {
+    if live.daemon_dir.is_none() {
         return;
     }
+    outbox::start(weak.clone(), live.clone());
+    if live.bridge_userdata.is_none() {
+        return;
+    }
+    wake::start(weak.clone(), live.clone());
     let _ = std::thread::Builder::new()
         .name("fw-t3-checkpoints".into())
         .spawn(move || {
