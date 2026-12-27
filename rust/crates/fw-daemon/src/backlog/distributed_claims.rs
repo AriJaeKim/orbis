@@ -321,16 +321,14 @@ fn probe_git_conflict<'a>(
 /// Runs inside SQLite `BEGIN IMMEDIATE`, so it checks static policy scopes only (never spawns git).
 pub(super) fn refill_conflict(tx: &Transaction, id: &str, _now: DateTime<Utc>) -> Result<bool> {
     let sql = format!("SELECT 1 FROM backlog_items AS q WHERE {OPEN} AND id=?1");
-    if !tx.prepare(&sql)?.exists([id])? {
-        return Ok(true);
-    }
+    if !tx.prepare(&sql)?.exists([id])? { return Ok(true); }
     let row = load(tx, id, &Caller::Local)?;
     let active = holders_conn(tx, &row.repo)?;
     Ok(find_static_conflict(&active, id, &row.scope).is_some())
 }
 
 /// The shared anchor and expiries use the same scale, even if the caller
-/// sampled UTC before a clock correction. Compare only elapsed boot time.
+/// sampled UTC before a correction. A failed boot tick returns Unavailable.
 fn lease_now(db: &Connection, _label: DateTime<Utc>) -> Result<DateTime<Utc>> {
     #[cfg(test)]
     let Some(clock) = schema::TEST_CLOCK.with_borrow(Clone::clone) else { return Ok(_label) };
@@ -360,11 +358,14 @@ pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<U
 }
 /// Skip the write lock unless a deadline or the shared clock needs attention.
 pub(super) fn sweep_expired(db: &mut Ledger, now: DateTime<Utc>) -> Result<()> {
-    let first: Option<i64> = db.0.query_row(
+    // A concurrent clock correction must not separate the expiry from its anchor.
+    let tx = db.0.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let first: Option<i64> = tx.query_row(
         "SELECT min(claim_expires_at) FROM backlog_items WHERE claim_lease_id IS NOT NULL", [], |r| r.get(0))?;
-    if let Some(end) = first && (schema::clock_due(&db.0)? || end <= lease_now(&db.0, now)?.timestamp_millis()) {
-        db.write(|tx| sweep(tx, now))?;
-    }
+    let Some(end) = first else { return Ok(()) };
+    let due = schema::clock_due(&tx)? || end <= lease_now(&tx, now)?.timestamp_millis();
+    tx.commit()?;
+    if due { db.write(|tx| sweep(tx, now))?; }
     Ok(())
 }
 fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<()> {
@@ -600,15 +601,10 @@ fn holding(tx: &Transaction, id: &str, lease: &str, caller: &Caller) -> Result<s
     refused(code, id, &row).map(Err)
 }
 fn last_lease_event(tx: &Transaction, id: &str) -> Result<Option<String>> {
-    Ok(tx
-        .query_row(
-            "SELECT event_kind FROM backlog_events WHERE item_id=? AND event_kind IN
-             ('lease_claimed','lease_expired','lease_released','lease_force_released')
-             ORDER BY event_id DESC LIMIT 1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?)
+    let sql = "SELECT event_kind FROM backlog_events WHERE item_id=? AND event_kind IN
+        ('lease_claimed','lease_expired','lease_released','lease_force_released')
+        ORDER BY event_id DESC LIMIT 1";
+    Ok(tx.query_row(sql, [id], |r| r.get(0)).optional()?)
 }
 
 fn heartbeat(tx: &Transaction, id: &str, r: HeartbeatBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
@@ -778,7 +774,11 @@ fn stale_request_time_cannot_shorten_or_extend_a_claim() {
     let mut db = Ledger::open(dir.path()).unwrap();
     let id = db.upsert(&Entry { repo: "fw".into(), title: "task".into(), ..Entry::default() }).unwrap();
     let clock = Arc::new(FakeBootClock::new(10_000, 1_780_000_000_000));
-    schema::TEST_CLOCK.set(Some(clock.clone()));
+    struct Restore(Option<Arc<FakeBootClock>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { schema::TEST_CLOCK.set(self.0.take()); }
+    }
+    let _restore = Restore(schema::TEST_CLOCK.replace(Some(clock.clone())));
     let stale = DateTime::from_timestamp_millis(clock.wall_ms()).unwrap();
     let mut run = |op, body| execute(&mut db, op, Some(&id), body, Caller::Local, &|| stale).unwrap();
     let claim = run(Op::Claim, json!({"host_id":"pc","worker_id":"w","lease_ttl_s":60}));
@@ -790,7 +790,6 @@ fn stale_request_time_cannot_shorten_or_extend_a_claim() {
     clock.advance(60_000);
     clock.step_wall(7_200_000);
     let late = run(Op::Complete, json!({"lease_id":lease}));
-    schema::TEST_CLOCK.set(None);
     assert_eq!((late.0, late.1["error"].as_str()), (409, Some("lease_expired")));
 }
 

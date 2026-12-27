@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     io::{Read, Write},
     net::TcpStream,
     sync::Arc,
@@ -260,8 +261,9 @@ fn https(method: &str, url: &Url, headers: &Headers, body: &[u8], deadline: Inst
         &url[Position::BeforePath..Position::AfterQuery],
         body.len()
     ));
+    wire.reserve(2 + headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>());
     for (name, value) in headers {
-        wire.push_str(&format!("{name}: {value}\r\n"));
+        write!(&mut *wire, "{name}: {value}\r\n").map_err(|_| WitnessError::InvalidReply)?;
     }
     wire.push_str("\r\n");
     stream.write_all(wire.as_bytes()).map_err(down)?;
@@ -284,9 +286,7 @@ fn read_reply(stream: &mut impl Read) -> Result<Reply> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return Err(WitnessError::Unreachable),
         }
-        if raw.len() > MAX_REPLY_BYTES {
-            return Err(WitnessError::InvalidReply);
-        }
+        if raw.len() > MAX_REPLY_BYTES { return Err(WitnessError::InvalidReply); }
     }
 }
 
@@ -378,7 +378,7 @@ impl R2 {
                 ("x-amz-content-sha256", digest.as_str()),
                 ("x-amz-date", stamp.as_str()),
             ];
-            let auth = sign_v4(&self.key, &self.secret, "auto", method, url.path(), &headers);
+            let auth = Zeroizing::new(sign_v4(&self.key, &self.secret, "auto", method, url.path(), &headers));
             // `https` writes Host itself.
             headers.remove(0);
             headers.push(("authorization", &auth));
@@ -414,6 +414,7 @@ impl WitnessClient for R2 {
         }
     }
     fn swap(&self, cluster: &str, expected: Option<&str>, body: &[u8]) -> Result<bool> {
+        if !expected.is_none_or(strong_etag) { return Err(WitnessError::InvalidReply); }
         let when = expected.map_or(("if-none-match", "*"), |tag| ("if-match", tag));
         match self.call("PUT", cluster, Some(when), body)?.status {
             200 => Ok(true),
@@ -487,9 +488,7 @@ impl GitHub {
 
     fn create(&self, path: &str, body: Value, by: Instant) -> Result<String> {
         let reply = self.call("POST", path, GITHUB_JSON, Some(body), by)?;
-        if reply.status != 201 {
-            return Err(WitnessError::Refused(reply.status));
-        }
+        if reply.status != 201 { return Err(WitnessError::Refused(reply.status)); }
         sha(&reply.body, |s: Sha| s.sha)
     }
 }
@@ -687,7 +686,9 @@ mod tests {
     #[test]
     fn r2_requires_one_strong_etag() {
         for tag in [None, Some("*"), Some("W/\"v1\""), Some("\"a\",\"b\"")] {
-            assert_eq!(r2(vec![(200, tag, String::new())]).0.read("c"), Err(WitnessError::InvalidReply));
+            let (store, _) = r2(vec![(200, tag, String::new())]);
+            assert_eq!(store.read("c"), Err(WitnessError::InvalidReply));
+            if tag.is_some() { assert_eq!(store.swap("c", tag, b"next"), Err(WitnessError::InvalidReply)); }
         }
     }
 

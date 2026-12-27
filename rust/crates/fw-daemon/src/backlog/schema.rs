@@ -178,7 +178,7 @@ enum ClockChange {
 }
 
 fn clock_change(conn: &Connection, now: ClockReading) -> rusqlite::Result<ClockChange> {
-    // The OS clock failed. Leases then follow the wall clock alone.
+    // Keep the anchor on failure. A zero tick in lease_now returns Unavailable.
     if now.boot_ms == 0 {
         return Ok(ClockChange::None);
     }

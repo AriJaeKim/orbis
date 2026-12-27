@@ -19,9 +19,8 @@ impl State {
         let mut witness = store.map(String::from);
         if let Some(old) = &self.local.lease {
             let witnessed = missing.is_some() && old.witness.is_some();
-            // A lone voter cannot elect itself or renew an old exclusion.
-            // Only a store agreed while linked can supply the second vote.
-            if missing.is_some() && ids.len() == 2 && !witnessed {
+            // Expiry needs a second vote. A named drain already transferred authority.
+            if missing.is_some() && ids.len() == 2 && !witnessed && !self.has_handoff(missing) {
                 return None;
             }
             // The group agreed to a store that this computer cannot ask.
@@ -214,7 +213,9 @@ impl Fence {
             before_write();
             self.commit(state, next.clone())?;
         }
-        let next = if next.excluded.is_some() && (next.witness.is_some() || next.members.len() == 2) {
+        let needs_vote = next.witness.is_some()
+            || (next.members.len() == 2 && !state.has_handoff(next.excluded.as_deref()));
+        let next = if next.excluded.is_some() && needs_vote {
             self.vote(state, next, &mut before_write)?
         } else {
             next
@@ -283,7 +284,7 @@ impl WorkloadBalancer {
         }
         let state = f.observe(&group, &views)?;
         let missing = missing.and_then(|k| state.peers.get(k)).map(String::as_str);
-        let unwitnessed = missing.is_some() && state.peers.len() == 1
+        let unwitnessed = missing.is_some() && state.peers.len() == 1 && !state.has_handoff(missing)
             && state.local.lease.as_ref().and_then(|l| l.witness.as_deref())
                 .is_none_or(|id| Some(id) != f.witness_id());
         let was_unwitnessed = f.unwitnessed.swap(unwitnessed, Ordering::Relaxed);

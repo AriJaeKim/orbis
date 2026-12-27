@@ -399,3 +399,71 @@ fn a_legacy_unwitnessed_exclusion_cannot_be_renewed_alone() {
     link(&a, &b, true);
     assert!(a.poll() && a.b.can_dispatch() && !b.b.can_dispatch());
 }
+
+fn offline_after_drain() -> (Node, Node) {
+    let (a, b) = pair([None, None]);
+    assert!(a.run("reserved-before-drain"));
+    assert_eq!(a.b.yield_lease(), Some(true));
+    assert_eq!(b.lease().successor.as_ref(), Some(&b.id));
+    link(&a, &b, false);
+    advance(&a, &b, POLL_MS);
+    assert!(b.poll() && b.b.can_dispatch() && !a.b.can_dispatch());
+    assert!(!b.b.fence.unwitnessed.load(Ordering::Relaxed));
+    (a, b)
+}
+
+#[test]
+fn named_drain_survives_disconnect_before_the_successor_polls() {
+    let (a, b) = offline_after_drain();
+    assert_eq!(b.lease().excluded.as_ref(), Some(&a.id));
+    assert!(!b.run("reserved-before-drain"));
+    assert!(b.run("after-drain"));
+}
+
+#[test]
+fn restarting_the_drained_owner_does_not_reclaim_the_lease() {
+    let (a, b) = offline_after_drain();
+    let root = a.b.fence.root.clone();
+    drop(a);
+    let boot = Arc::new(WorkloadBalancer::new(root));
+    boot.simulated_link();
+    *boot.fence.remote.lock().unwrap() = Some(Weak::new());
+    assert!(!boot.can_dispatch());
+    assert!(tests::poll(&boot).is_none());
+    assert!(boot.reserve_launch("backlog", "stale", 0).is_err());
+    *boot.fence.remote.lock().unwrap() = Some(Arc::downgrade(&b.b));
+    assert!(tests::poll(&boot).is_none());
+    assert!(!boot.can_dispatch() && b.b.can_dispatch());
+}
+
+#[test]
+fn named_successor_renews_past_owner_window_until_rejoin() {
+    let (a, b) = offline_after_drain();
+    let first = b.lease().epoch;
+    for _ in 0..4 {
+        advance(&a, &b, POLL_MS);
+        assert!(b.poll() && !a.poll());
+        assert!(b.b.can_dispatch() && !a.b.can_dispatch());
+    }
+    assert_eq!(b.lease().epoch, first + 4);
+    assert!(b.run("renewed"));
+    link(&a, &b, true);
+    assert!(b.poll());
+    assert_eq!(b.b.fence.read().unwrap().handoff_epoch, None);
+    link(&a, &b, false);
+    advance(&a, &b, TTL_SECS * MS_PER_SEC);
+    assert!(!a.poll() && !b.poll());
+    assert!(!a.b.can_dispatch() && !b.b.can_dispatch());
+}
+
+#[test]
+fn targetless_drain_does_not_authorize_an_isolated_standby() {
+    let (a, b) = pair([None, None]);
+    let state = a.b.fence.read().unwrap();
+    let drain = state.drain(None, a.lease().updated_at_secs).unwrap();
+    a.b.fence.commit(&state, drain.clone()).unwrap();
+    b.b.peer_lease(PEER, Some(drain), 0).unwrap();
+    link(&a, &b, false);
+    advance(&a, &b, TTL_SECS * MS_PER_SEC);
+    assert!(!b.poll() && !b.b.can_dispatch());
+}

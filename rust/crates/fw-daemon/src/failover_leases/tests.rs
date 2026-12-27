@@ -340,6 +340,7 @@ fn only_one_of_multiple_standbys_can_claim_expiry() {
             node_id: a.clone(),
             lease: None,
         },
+        handoff_epoch: None,
         peers: Members::from([("second".into(), b.clone()), ("third".into(), c.clone())]),
     };
     let old = state.proposal(10, None).unwrap();
@@ -349,6 +350,7 @@ fn only_one_of_multiple_standbys_can_claim_expiry() {
             node_id: id,
             lease: Some(old.clone()),
         },
+        handoff_epoch: None,
         peers: Members::from([("owner".into(), a.clone()), ("other".into(), other)]),
     };
     let second = standby(b.clone(), c.clone());
