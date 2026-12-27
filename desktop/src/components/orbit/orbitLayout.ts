@@ -1,5 +1,6 @@
 // Pure 2D orbital layout geometry, route Bezier math, and screen-space label collision avoidance.
 
+import { projectOrbitPoint } from "../project-visualizer/projectVisualizerModel";
 import {
   formatUtilization,
   type OrbitLabelMode,
@@ -86,6 +87,23 @@ export interface ResolvedOrbitLabel {
   priority: number;
 }
 
+// The camera looks down on the orbital plane. Project rings and nodes together
+// so route trimming, label placement and hit targets share screen coordinates.
+function orbitPoint(radius: number, angle: number, yaw?: number) {
+  const x = radius * Math.cos(angle);
+  const z = radius * Math.sin(angle);
+  if (yaw === undefined) return { x: ORBIT_CX + x, y: ORBIT_CY + z, scale: 1 };
+  return projectOrbitPoint(x, 0, z, yaw, Math.PI / 4, ORBIT_CX, ORBIT_CY);
+}
+
+export function projectedRing(radius: number, yaw: number): string {
+  const segments = 96;
+  return Array.from({ length: segments }, (_, i) => {
+    const { x, y } = orbitPoint(radius, 2 * Math.PI * i / segments, yaw);
+    return x.toFixed(2) + "," + y.toFixed(2);
+  }).join(" ");
+}
+
 export function clampZoom(zoom: number): number {
   if (!Number.isFinite(zoom)) return 1;
   return Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom)) * 100) / 100;
@@ -97,6 +115,7 @@ export function clampZoom(zoom: number): number {
 export function layoutOrbitConstellation(
   nodes: readonly OrbitNode[],
   routes: readonly OrbitRoute[],
+  yaw?: number,
 ): OrbitLayout {
   const byRing = new Map<number, OrbitNode[]>();
   for (const node of nodes) {
@@ -131,15 +150,16 @@ export function layoutOrbitConstellation(
 
       // If multiple hubs exist, place them in a tight inner formation so they don't overlap.
       const effectiveRadius = ring === 0 ? (count === 1 ? 0 : 28) : baseRadius;
-      const x = Math.round((ORBIT_CX + effectiveRadius * Math.cos(angleRad)) * 10) / 10;
-      const y = Math.round((ORBIT_CY + effectiveRadius * Math.sin(angleRad)) * 10) / 10;
-
-      const placed: PlacedOrbitNode = { node, x, y, r, ring, angleRad };
+      const point = orbitPoint(effectiveRadius, angleRad, yaw);
+      const x = Math.round(point.x * 10) / 10;
+      const y = Math.round(point.y * 10) / 10;
+      const placed: PlacedOrbitNode = { node, x, y, r: r * point.scale, ring, angleRad };
       placedNodes.push(placed);
       nodeMap.set(node.id, placed);
     });
   }
 
+  if (yaw !== undefined) placedNodes.sort((a, b) => a.y - b.y);
   const placedRoutes: PlacedOrbitRoute[] = [];
   routes.forEach((route, idx) => {
     const from = nodeMap.get(route.from);

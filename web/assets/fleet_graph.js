@@ -71,19 +71,20 @@ const createFleetGraph = ({
     };
     const add = (kind, id, label, title, status) => { nodes.push({ id, kind, label: String(label).slice(0, 34), r: 6, title, status }); links.push([id, "cat-" + kind]); };
     // Providers: only those present in the live payload.
+    const health = (ok) => ok === true ? "up" : ok === false ? "down" : "unknown";
     const provs = [];
     const P = d.providers && typeof d.providers === "object" ? d.providers : {};
     [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"]].forEach(([k, name]) => {
       const p = P[k];
       if (!p || typeof p !== "object") return;
       const pct = num(p.session_pct);
-      provs.push([k, name, name + " · session " + (pct == null ? "unknown" : pct + "%") + (p.ok === false ? " · offline" : ""), p.ok === false ? "down" : "up"]);
+      provs.push([k, name, name + " · session " + (pct == null ? "unknown" : pct + "%") + (p.ok === false ? " · offline" : ""), health(p.ok)]);
     });
     const S = d.services && typeof d.services === "object" ? d.services : {};
     [["bonsai", "Bonsai"], ["ollama", "Ollama"]].forEach(([k, name]) => {
       const s = S[k];
       if (!s || typeof s !== "object") return;
-      provs.push([k, name, name + " · " + (s.up ? "up" : "down") + " · latency " + unknown(num(s.latency_ms), (v) => v + " ms"), s.up ? "up" : "down"]);
+      provs.push([k, name, name + " · " + health(s.up) + " · latency " + unknown(num(s.latency_ms), (v) => v + " ms"), health(s.up)]);
     });
     if (provs.length) { addCat("provider", provs.length); provs.forEach((p) => add("provider", "prov-" + p[0], p[1], p[2], p[3])); }
     const agents = activeAgents(d);
@@ -117,7 +118,7 @@ const createFleetGraph = ({
     }
     const rag = d.rag_server && typeof d.rag_server === "object" ? d.rag_server : null;
     if (rag) {
-      nodes.push({ id: "rag", kind: "rag", label: "RAG Server", r: 10, status: rag.status === "offline" ? "down" : "up",
+      nodes.push({ id: "rag", kind: "rag", label: "RAG Server", r: 10, status: rag.status === "online" ? "up" : rag.status === "offline" ? "down" : "unknown",
         title: "RAG Server · " + unknown(rag.status) + " · docs " + unknown(num(rag.indexed_docs)) + " · chunks " + unknown(num(rag.indexed_chunks)) });
       links.push(["rag", "core"]);
       if (agents.length) links.push(["rag", "cat-agent"]);
@@ -136,6 +137,11 @@ const createFleetGraph = ({
     const h = Math.max(240, svg.clientHeight || (mount && mount.clientHeight) || 460);
     if (w !== graph.w || h !== graph.h) { graph.w = w; graph.h = h; svg.setAttribute("viewBox", "0 0 " + w + " " + h); }
     graph.sized = true;
+  }
+  function mountTopology(mount) {
+    mount.innerHTML =
+      '<div class="fwx-viz-pane" data-pane="graph"><svg class="fwx-graph" id="fwxGraphSvg" role="img" aria-label="Live fleet graph"><g class="fwx-graph-vp"></g></svg>' +
+      '<div class="fwx-viz-caption" id="fwxGraphCaption"></div><div class="fwx-graph-legend" id="fwxGraphLegend"></div></div>';
   }
   function renderGraph() {
     const svg = $("fwxGraphSvg");
@@ -324,5 +330,5 @@ const createFleetGraph = ({
     g.addEventListener("pointercancel", up);
   }
 
-  return { graph, spotlight, buildGraphModel, renderGraph, stepGraph, metrics, rangeEntry };
+  return { mountTopology, graph, spotlight, buildGraphModel, renderGraph, stepGraph, metrics, rangeEntry };
 };

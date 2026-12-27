@@ -2,7 +2,7 @@
  * Color roles match web/assets/styles/material3-expressive.css. !important beats
  * the inline custom properties Theme Studio writes on the root element. */
 
-:root[data-interface-style="material"] {
+:root[data-design-theme="material"] {
   color-scheme: dark;
   --md-sys-color-primary: #d0bcff;
   --md-sys-color-on-primary: #381e72;
@@ -29,7 +29,7 @@
   --md-sys-color-warning: #f7be58;
 }
 
-:root[data-interface-style="material"][data-theme-mode="light"] {
+:root[data-design-theme="material"][data-theme-mode="light"] {
   color-scheme: light;
   --md-sys-color-primary: #6750a4;
   --md-sys-color-on-primary: #ffffff;
@@ -56,7 +56,7 @@
   --md-sys-color-warning: #754a00;
 }
 
-:root[data-interface-style="material"][data-theme-mode="high-contrast"] {
+:root[data-design-theme="material"][data-theme-mode="high-contrast"] {
   color-scheme: dark;
   --md-sys-color-primary: #eaddff;
   --md-sys-color-on-primary: #000000;
@@ -83,7 +83,7 @@
   --md-sys-color-warning: #ffe08a;
 }
 
-:root[data-interface-style="material"] {
+:root[data-design-theme="material"] {
   --md-sys-shape-corner-full: 9999px;
   --md-sys-shape-corner-extra-large: 28px;
   --md-sys-shape-corner-large: 20px;
@@ -100,7 +100,7 @@
   --md-sys-motion-duration-medium: 350ms;
 }
 
-:root[data-interface-style="material"] {
+:root[data-design-theme="material"] {
   --bg: var(--md-sys-color-surface) !important;
   --bg-well: var(--md-sys-color-surface-container-lowest) !important;
   --bg-inset: var(--md-sys-color-surface-container-lowest) !important;
@@ -170,36 +170,36 @@
 }
 
 /* Tonal layering only: no backdrop blur anywhere under Material. */
-:root[data-interface-style="material"] *,
-:root[data-interface-style="material"] *::before,
-:root[data-interface-style="material"] *::after,
-:root[data-interface-style="material"] *::backdrop {
+:root[data-design-theme="material"] *,
+:root[data-design-theme="material"] *::before,
+:root[data-design-theme="material"] *::after,
+:root[data-design-theme="material"] *::backdrop {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
 
-:root[data-interface-style="material"] body { background: var(--md-sys-color-surface) !important; font: var(--md-sys-typescale-body); }
-:root[data-interface-style="material"] .nav { background: var(--md-sys-color-surface-container-low); }
-:root[data-interface-style="material"] :is(.card, .fw-settings-group) {
+:root[data-design-theme="material"] body { background: var(--md-sys-color-surface) !important; font: var(--md-sys-typescale-body); }
+:root[data-design-theme="material"] .nav { background: var(--md-sys-color-surface-container-low); }
+:root[data-design-theme="material"] :is(.card, .fw-settings-group) {
   background: var(--md-sys-color-surface-container);
   border-radius: var(--md-sys-shape-corner-large);
   box-shadow: none;
 }
-:root[data-interface-style="material"] :is(.btn, .nav-item, .chip, .badge) { border-radius: var(--md-sys-shape-corner-full) !important; }
-:root[data-interface-style="material"] [role="dialog"] { border-radius: var(--md-sys-shape-corner-extra-large); }
-:root[data-interface-style="material"] .btn[aria-pressed="true"] {
+:root[data-design-theme="material"] :is(.btn, .nav-item, .chip, .badge) { border-radius: var(--md-sys-shape-corner-full) !important; }
+:root[data-design-theme="material"] [role="dialog"] { border-radius: var(--md-sys-shape-corner-extra-large); }
+:root[data-design-theme="material"] .btn[aria-pressed="true"] {
   background: var(--md-sys-color-secondary-container);
   border-color: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-secondary-container);
 }
 
 /* Type scale: Display, Headline, Title, Body, Label. */
-:root[data-interface-style="material"] .md-typescale-display { font: var(--md-sys-typescale-display); }
-:root[data-interface-style="material"] h1 { font: var(--md-sys-typescale-headline); }
-:root[data-interface-style="material"] :is(h2, h3) { font: var(--md-sys-typescale-title); }
-:root[data-interface-style="material"] :is(.btn, .nav-item, .chip, .badge) { font: var(--md-sys-typescale-label); }
+:root[data-design-theme="material"] .md-typescale-display { font: var(--md-sys-typescale-display); }
+:root[data-design-theme="material"] h1 { font: var(--md-sys-typescale-headline); }
+:root[data-design-theme="material"] :is(h2, h3) { font: var(--md-sys-typescale-title); }
+:root[data-design-theme="material"] :is(.btn, .nav-item, .chip, .badge) { font: var(--md-sys-typescale-label); }
 
-:root[data-interface-style="material"] :is(.btn, .nav-item, .chip, .card) {
+:root[data-design-theme="material"] :is(.btn, .nav-item, .chip, .card) {
   transition:
     background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-emphasized),
     border-radius var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized),
@@ -207,21 +207,21 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :root[data-interface-style="material"] {
+  :root[data-design-theme="material"] {
     --md-sys-motion-duration-short: 0ms;
     --md-sys-motion-duration-medium: 0ms;
   }
 
-  :root[data-interface-style="material"] *,
-  :root[data-interface-style="material"] *::before,
-  :root[data-interface-style="material"] *::after {
+  :root[data-design-theme="material"] *,
+  :root[data-design-theme="material"] *::before,
+  :root[data-design-theme="material"] *::after {
     transition: none !important;
     animation: none !important;
   }
 }
 
 @media (forced-colors: active) {
-  :root[data-interface-style="material"] {
+  :root[data-design-theme="material"] {
     --md-sys-color-surface: Canvas;
     --md-sys-color-surface-container: Canvas;
     --md-sys-color-on-surface: CanvasText;
@@ -230,12 +230,12 @@
 }
 
 /* Instrument: flat opaque panels and tight corners. */
-:root[data-interface-style="instrument"] {
+:root[data-design-theme="instrument"] {
   --radius: 8px !important;
   --glass-blur: 0px !important;
   --popover-scrim-filter: none !important;
 }
-:root[data-interface-style="instrument"] :is(.card, .btn, .nav-item, .chip, .badge) {
+:root[data-design-theme="instrument"] :is(.card, .btn, .nav-item, .chip, .badge) {
   border-radius: 6px;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
