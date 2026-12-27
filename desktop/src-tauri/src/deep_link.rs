@@ -6,8 +6,10 @@ use std::ffi::OsString;
 const VIEW_PREFIX: &str = "orbis://view/";
 /// Longest link considered; every allowlisted link is far shorter.
 pub const MAX_LINK_BYTES: usize = 64;
-pub const VIEWS: [&str; 8] =
-    ["overview", "providers", "graph", "flowchart", "diagnostics", "updates", "schedules", "panels"];
+pub const VIEWS: [&str; 14] = [
+    "home", "chats", "work", "fleet", "usage", "settings",
+    "overview", "providers", "graph", "flowchart", "diagnostics", "updates", "schedules", "panels",
+];
 
 /// The allowlisted view name for `name`, borrowed from the list rather than from the input.
 pub fn view_named(name: &str) -> Option<&'static str> {
@@ -41,6 +43,13 @@ mod tests {
     }
 
     #[test]
+    fn primary_destinations_and_compatibility_directory() {
+        assert_eq!(&VIEWS[..6], &["home", "chats", "work", "fleet", "usage", "settings"]);
+        assert_eq!(parse("orbis://view/overview"), Some("overview"));
+        assert_eq!(parse("orbis://view/panels"), Some("panels"));
+    }
+
+    #[test]
     fn rejects_other_schemes_hosts_and_paths() {
         let long = format!("orbis://view/{}", "a".repeat(MAX_LINK_BYTES));
         for link in [
@@ -52,7 +61,7 @@ mod tests {
             "orbis://overview",
             "orbis://exec/overview",
             "orbis://view/",
-            "orbis://view/settings",
+            "orbis://view/settings/extra",
             "orbis://view/overview//",
             "orbis://view/overview/extra",
             "orbis://view/../overview",

@@ -36,14 +36,14 @@ describe("lazy desktop panels", () => {
     expect(timelineLoaded).not.toHaveBeenCalled();
 
     const mobileNav = screen.getByRole("navigation", { name: "Mobile navigation" });
-    fireEvent.mouseEnter(within(mobileNav).getByRole("button", { name: "Orbit" }));
-    fireEvent.focus(screen.getByRole("tab", { name: "Timeline" }));
+    fireEvent.mouseEnter(within(mobileNav).getByRole("button", { name: "Fleet" }));
+    fireEvent.focus(screen.getByRole("tab", { name: "Usage" }));
 
     await vi.waitFor(() => {
       expect(graphLoaded).toHaveBeenCalledTimes(1);
       expect(timelineLoaded).toHaveBeenCalledTimes(1);
     });
-    expect(screen.getByRole("tabpanel").id).toBe("panel-overview");
+    expect(screen.getByRole("tabpanel").id).toBe("panel-home");
   });
 
   it("restores focus to the mode trigger after closing the lazy onboarding modal", async () => {
@@ -66,7 +66,7 @@ describe("Flowchart view", () => {
   it("renders read-only Snapshot unavailable with no feed, and the Overview is not shown", async () => {
     render(<App initialView="flowchart" />);
     expect(await screen.findByText("Snapshot unavailable", {}, { timeout: 3000 })).toBeTruthy();
-    expect(screen.getByRole("tabpanel").id).toBe("panel-flowchart");
+    expect(screen.getByRole("tabpanel").id).toBe("panel-work");
     expect(screen.queryByTestId("token-economics-card")).toBeNull();
     expect(screen.queryByText("Demo data")).toBeNull();
   });

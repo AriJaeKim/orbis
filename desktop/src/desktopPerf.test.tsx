@@ -283,15 +283,14 @@ describe("desktop shell wiring", () => {
     serveDaemon({ take_deep_link: async () => "diagnostics" });
     render(<App />);
     await settle();
-    expect(screen.getByRole("tab", { name: "Safety" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "Settings" }).getAttribute("aria-selected")).toBe("true");
   });
 });
 
 describe("cold lazy load", () => {
   it.each([
     ["Add provider", "+ Add Provider", "providers"],
-    ["New project", "+ New Project", "providers"],
-    ["New project", "+ New Project", "overview"],
+    ["New project", "+ New Project", "work"],
   ] as const)("dismisses the %s alert from %s in %s without reloading the failed chunk", async (name, opener, initialView) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     broken.modals = true;

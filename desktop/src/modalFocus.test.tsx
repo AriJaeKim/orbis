@@ -19,8 +19,8 @@ afterEach(() => {
 });
 
 it.each([
-  ["Timeline", "tab", "Create New Project", "New project", project],
-  ["Timeline", "button", "Create New Project", "New project", project],
+  ["Work", "tab", "Create New Project", "New project", project],
+  ["Work", "button", "Create New Project", "New project", project],
   ["Change Mode / Onboarding", "menuitem", "Open Settings & Onboarding", "Settings", settings],
 ] as const)("restores focus to the %s %s without reloading a failed palette command", async (label, role, command, name, load) => {
   vi.spyOn(console, "error").mockImplementation(() => {});

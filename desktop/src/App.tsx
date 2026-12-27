@@ -47,7 +47,7 @@ import {
 } from "./daemonApi";
 import { DEMO_PROVIDERS, DEMO_PROVIDERS_PACING, demoSnapshot } from "./demo";
 import {
-  AUTH_LABEL, BURN_LABEL, BURN_POLICIES, HEALTH_LABEL, LICENSE_LABEL, PACE_LABEL,
+  AUTH_LABEL, BURN_LABEL, HEALTH_LABEL, LICENSE_LABEL, PACE_LABEL,
   UNAVAILABLE, UNKNOWN, barWidth, countdown, errorCode, errorText, millions, paceOf, pct, reasonText,
 } from "./format";
 import { ModeSwitcher } from "./ModeSwitcher";
@@ -112,19 +112,14 @@ import { WorkbenchChatContext } from "./components/live-chat/WorkbenchChatContex
 import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
 import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
 
-export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
+import {
+  DESTINATIONS, LEGACY_VIEWS, ROUTE_KEYWORDS, HomeActivity, ProjectScope, ScopedProject, SectionLinks, WorkInbox, destinationOf,
+  rememberRoute, resolveRoute, restoreRoute, sectionOf, type Route, type Section,
+} from "./routeRegistry";
+export type View = Route;
 
 export { refreshLoadedThreadPage, type ThreadPageWindowState, type CompletionPageRefresh } from "./workspaceSnapshots";
-export const VIEWS: { id: View; label: string }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "providers", label: "Timeline" },
-  { id: "graph", label: "Orbit" },
-  { id: "flowchart", label: "Flowchart" },
-  { id: "diagnostics", label: "Safety" },
-  { id: "updates", label: "Fleet" },
-  { id: "schedules", label: "Schedules" },
-  { id: "panels", label: "Panels" },
-];
+export const VIEWS = DESTINATIONS;
 export { importedLicenseSnapshot, type ReleasePanelsInput, type TokenEconomicsPayload } from "./api";
 /// How often the countdowns re-render.
 const TICK_MS = 30_000;
@@ -180,20 +175,26 @@ export async function loadResource<T>(
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export function App(
-  { onSendPrompt, promptEntries = [], initialView = "overview", releasePanels = {} }: {
+  { onSendPrompt, promptEntries = [], initialView, releasePanels = {} }: {
     onSendPrompt?: SendPromptHandler;
     promptEntries?: readonly StreamEntry[];
     initialView?: View;
     releasePanels?: ReleasePanelsInput;
   } = {},
 ) {
-  const [view, setView] = useState<View>(initialView);
+  const [start] = useState(() => initialView ?? restoreRoute());
+  const [view, setView] = useState<Section>(() => sectionOf(start));
+  const [projectId, setProjectId] = useState("");
+  const [delegatesReady, setDelegatesReady] = useState(false);
   // Panels the host leaves out come from the daemon. A pasted license shows as unverified until the daemon has
   // persisted it and been re-read; the host's snapshot wins when given.
   const [importedLicense, setImportedLicense] = useState<LicenseSnapshot | null>(null);
   const [livePanels, setLivePanels] = useState<LiveReleasePanels>({});
   const licenseSnapshot = releasePanels.license ?? importedLicense ?? livePanels.license ?? null;
-  const [prompter, setPrompter] = useState(PROMPTER_CLOSED);
+  const [prompter, setPrompter] = useState(() => start === "chats" ? openPrompter() : PROMPTER_CLOSED);
+  const destination = prompter.open ? "chats" : destinationOf(view);
+  // eslint-disable-next-line no-restricted-syntax -- persist navigation from tabs, native links and chat actions.
+  useEffect(() => { rememberRoute(prompter.open ? "chats" : view); }, [prompter.open, view]);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [subagentsOpen, setSubagentsOpen] = useState(false);
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
@@ -327,7 +328,13 @@ export function App(
 
   // Returning from a palette command also fires onFocus on the original tab or menu item.
   const onViewIntent = (id: View) => {
-    if (!modalOpener.current) preloadView(id);
+    if (modalOpener.current) return;
+    if (id === "chats") preloadPrompter();
+    else if (id === "work") preloadNewProject();
+    else {
+      preloadView(sectionOf(id));
+      if (id === "fleet") preloadView("graph");
+    }
   };
   const onNewProjectIntent = useCallback(() => {
     if (!modalOpener.current) preloadNewProject();
@@ -611,6 +618,7 @@ export function App(
         if (disposed) return;
         setWorkspace(prev => hydrateDaemonDelegatesSnapshot(prev, delegates, seq));
         setDelegateError(null);
+        setDelegatesReady(true);
       } catch (err) {
         if (!disposed) setDelegateError(formatDaemonError(err, "Unable to load delegates."));
       }
@@ -1014,7 +1022,9 @@ export function App(
   };
 
   const selectView = (id: View) => {
-    const next = selectViewClosingPrompter(prompter, id);
+    navigationIntentRef.current++;
+    if (id === "chats") { setPrompter(openPrompter()); return; }
+    const next = selectViewClosingPrompter(prompter, sectionOf(id));
     setPrompter(next.prompter);
     setView(next.view);
   };
@@ -1026,9 +1036,9 @@ export function App(
       try {
         // Rust only hands out names from its allowlist; an unknown one is still ignored here.
         const name = await invoke<string | null>("take_deep_link");
-        const target = VIEWS.find((entry) => entry.id === name)?.id;
+        const target = resolveRoute(name);
         if (!target) return;
-        preloadView(target);
+        onViewIntent(target);
         selectViewRef.current(target);
       } catch {
         // An older shell has no deep-link command; the current view stays.
@@ -1041,62 +1051,11 @@ export function App(
   }, []);
 
   const commandPaletteActions: CommandPaletteAction[] = [
-    {
-      id: "view-overview",
-      category: "View",
-      label: "Switch to Overview",
-      keywords: ["overview", "home", "dashboard", "telemetry"],
-      shortcut: "1",
-      onSelect: () => selectView("overview"),
-    },
-    {
-      id: "view-providers",
-      category: "View",
-      label: "Switch to Projects & Timeline",
-      keywords: ["projects", "timeline", "providers", "pacing"],
-      shortcut: "2",
-      onSelect: () => selectView("providers"),
-    },
-    {
-      id: "view-graph",
-      category: "View",
-      label: "Switch to Fleet Graph (Orbit)",
-      keywords: ["fleet", "orbit", "graph", "topology"],
-      shortcut: "3",
-      onSelect: () => selectView("graph"),
-    },
-    {
-      id: "view-flowchart",
-      category: "View",
-      label: "Switch to Flowchart",
-      keywords: ["flowchart", "orbis", "dependencies"],
-      shortcut: "4",
-      onSelect: () => selectView("flowchart"),
-    },
-    {
-      id: "view-diagnostics",
-      category: "View",
-      label: "Switch to Safety & Diagnostics",
-      keywords: ["safety", "diagnostics", "license", "hooks"],
-      shortcut: "5",
-      onSelect: () => selectView("diagnostics"),
-    },
-    {
-      id: "view-updates",
-      category: "View",
-      label: "Switch to Fleet & Mesh",
-      keywords: ["fleet", "updates", "mesh", "tailscale"],
-      shortcut: "6",
-      onSelect: () => selectView("updates"),
-    },
-    {
-      id: "view-schedules",
-      category: "View",
-      label: "Switch to Schedules",
-      keywords: ["schedules", "cron", "tasks", "autopilot"],
-      shortcut: "7",
-      onSelect: () => selectView("schedules"),
-    },
+    ...[...DESTINATIONS, ...LEGACY_VIEWS].map(({ id, label }) => ({
+      id: "view-" + id, category: "View" as const, label: "Switch to " + label,
+      keywords: [id, ...(ROUTE_KEYWORDS[id] ?? [])],
+      onSelect: () => selectView(id),
+    })).filter(action => action.id !== "view-overview"),
     {
       id: "action-new-project",
       category: "Action",
@@ -1199,7 +1158,7 @@ export function App(
       <div className="shell-main" ref={shellBgRef} aria-hidden={shellInert || undefined}>
         <nav className="nav" aria-label={PUBLIC_BRAND_TITLE}>
           <div className="brand"><span className="mark" aria-hidden />{PUBLIC_BRAND_TITLE}</div>
-          <NavTabs tabs={VIEWS} active={view} onSelect={selectView} onIntent={onViewIntent} label="Sections" orientation="horizontal" />
+          <NavTabs tabs={VIEWS} active={destination} onSelect={selectView} onIntent={onViewIntent} label="Sections" orientation="horizontal" />
           <div className="nav-actions">
             <button
               type="button"
@@ -1239,16 +1198,6 @@ export function App(
                 </span>
               )}
             </button>
-            <button
-              type="button"
-              className="nav-item prompter-open"
-              aria-pressed={prompter.open}
-              onMouseEnter={preloadPrompter}
-              onFocus={preloadPrompter}
-              onClick={() => setPrompter(togglePrompter)}
-            >
-              {PROMPTER_LABEL}
-            </button>
             <ModeSwitcher
               mode={mode}
               onSelectMode={handleSelectMode}
@@ -1273,7 +1222,7 @@ export function App(
           </div>
         )}
         {(prompter.open || visited.current.prompter) && (
-          <div className="content prompter-host" role="region" aria-label={PROMPTER_LABEL}
+          <div className="content prompter-host" role="tabpanel" id={panelId("chats")} aria-labelledby={tabId("chats")}
             hidden={!prompter.open} style={prompter.open ? undefined : { display: "none" }}>
             <div style={{ display: "flex", gap: "12px", height: "100%", minHeight: 0 }}>
               {prompter.open && threadsOpen && (
@@ -1324,12 +1273,16 @@ export function App(
             </div>
           </div>
         )}
-        <main className="content" id={panelId(view)} hidden={prompter.open} role="tabpanel" aria-labelledby={tabId(view)} tabIndex={0}>
+        <main className="content" id={panelId(destinationOf(view))} hidden={prompter.open} role="tabpanel" aria-labelledby={tabId(destinationOf(view))} tabIndex={0}>
           {isLiveTauri() && connStatus !== null && connStatus.transport !== "connected" && (
             <DaemonRecoveryCard onStarted={() => void refresh()} />
           )}
+          <SectionLinks section={view} select={selectView} />
           {view === "overview" && (
-            <PanelErrorBoundary name="Overview"><Overview
+            <PanelErrorBoundary name="Home"><Overview
+              activity={<HomeActivity live={live && !prompter.open && !streamPaused} now={now}
+                running={delegatesReady && !delegateError ? workingSubagentsCount : null}
+                onProject={id => { setProjectId(id); selectView("work"); }} />}
               snap={snap}
               providers={providers?.data ?? null}
               now={now}
@@ -1345,16 +1298,14 @@ export function App(
               onRestoreGuide={handleRestoreGuide}
               tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
-              onNewProject={() => setNewProjectOpen(true)}
-              onNewProjectIntent={onNewProjectIntent}
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
-              createdProjects={createdProjects}
-              onOpenProject={handleSelectThread}
             /></PanelErrorBoundary>
           )}
-          <KeepAlive active={view === "providers" && !prompter.open}>
-            <PanelErrorBoundary name="Timeline"><div className="stack">
+          {view === "work" && (
+            <PanelErrorBoundary name="Work"><div className="stack">
+              <h1>Work</h1>
+              <ProjectScope projects={createdProjects} value={projectId} onChange={setProjectId} />
               <div className="np-cta-row">
                 <button
                   type="button"
@@ -1367,7 +1318,19 @@ export function App(
                   + New Project
                 </button>
               </div>
-              <ProjectThreads projects={createdProjects} mode={mode} onOpen={handleSelectThread} />
+              {projectNotice && <div role="status">{projectNotice}</div>}
+              <ProjectThreads projects={createdProjects.filter(p => !projectId || p.id === projectId)}
+                mode={mode} onOpen={handleSelectThread} showGoal />
+              {projectId && createdProjects.some(p => p.id === projectId) && (
+                <ScopedProject key={projectId} id={projectId} live={live && !prompter.open && !streamPaused}
+                  threads={Object.values(workspace.threads)} onOpen={handleSelectThread} />
+              )}
+              {projectId && !createdProjects.some(p => p.id === projectId) && <p role="status">Project unavailable</p>}
+              <Suspense fallback={<p role="status">Loading work…</p>}><WorkInbox /></Suspense>
+            </div></PanelErrorBoundary>
+          )}
+          <KeepAlive active={view === "providers" && !prompter.open}>
+            <PanelErrorBoundary name="Usage"><div className="stack">
               <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
               <ProvidersSettingsSection
                 pacingCard={
@@ -1484,7 +1447,7 @@ export function App(
         </main>
         <nav className="bottom-nav" aria-label="Mobile navigation">
           {VIEWS.map((t) => {
-            const selected = t.id === view;
+            const selected = t.id === destination;
             return (
               <button
                 key={t.id}
@@ -1570,6 +1533,7 @@ export function App(
 }
 
 export function Overview(props: {
+  activity?: React.ReactNode;
   snap: LoadState<DashboardSnapshot> | null;
   providers: ProviderConfig | null;
   now: number;
@@ -1644,7 +1608,7 @@ export function Overview(props: {
     <section className="stack">
       <header className="head">
         <div>
-          <h1>Overview</h1>
+          <h1>Home</h1>
           <p className="muted">{subtitle}</p>
         </div>
         <div className="head-actions">
@@ -1694,6 +1658,7 @@ export function Overview(props: {
           )}
         </div>
       )}
+      {props.activity}
       <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
       <StableGuideBanner
         snap={s}
@@ -2003,7 +1968,6 @@ export function Providers({
   busy?: boolean;
   onRefresh?: () => void;
 }) {
-  const [draft, setDraft] = useState<Record<string, BurnPolicy>>({});
   const data = loaded?.data ?? null;
   const offline = loaded?.offline ?? null;
   const error = loaded?.error ?? null;
@@ -2029,7 +1993,6 @@ export function Providers({
         <div className="table">
           <div className="tr th"><span>Provider</span><span>Auth</span><span>Meter</span><span>Burn policy</span></div>
           {data.providers.map((p) => {
-            const value = draft[p.id] ?? p.burn_policy;
             return (
               <div className="tr" key={p.id}>
                 <span className="strong">{p.name}</span>
@@ -2039,11 +2002,7 @@ export function Providers({
                 </span>
                 <span>{p.metered ? "Live meter" : "—"}</span>
                 <span>
-                  <select value={value} aria-label={`Burn policy for ${p.name}`}
-                          onChange={(e) => setDraft({ ...draft, [p.id]: e.target.value as BurnPolicy })}>
-                    {BURN_POLICIES.map((b) => <option key={b} value={b}>{BURN_LABEL[b]}</option>)}
-                  </select>
-                  {value !== p.burn_policy && <span className="muted small"> Preview only; not saved</span>}
+                  {BURN_LABEL[p.burn_policy]}
                 </span>
               </div>
             );
@@ -2089,7 +2048,8 @@ export function LicenseCard({
   );
 }
 
-export function ProjectThreads({ projects, mode, onOpen }: {
+export function ProjectThreads({ projects, mode, onOpen, showGoal }: {
+  showGoal?: boolean;
   projects: readonly CreatedProjectPayload[];
   mode: ExperienceMode;
   onOpen?: (id: string) => void;
@@ -2097,9 +2057,10 @@ export function ProjectThreads({ projects, mode, onOpen }: {
   if (!projects.length) return null;
   return (
     <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
-      {projects.map(({ id, name, priority, orchestrator, orchestratorThreadId }) => (
+      {projects.map(({ id, name, goal, priority, orchestrator, orchestratorThreadId }) => (
         <span key={id} className="chip" data-project-priority={priority}>
           {name} · {formatPriorityLabel(priority, mode)} · {formatOrchestratorLabel(orchestrator)}
+          {showGoal && goal && <span>{goal}</span>}
           {orchestratorThreadId && onOpen && (
             <button type="button" className="btn" aria-label={`Open Orchestrator for ${name}`}
               onClick={() => onOpen(orchestratorThreadId)}>Open Orchestrator</button>
