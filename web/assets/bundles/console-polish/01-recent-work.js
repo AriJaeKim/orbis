@@ -106,10 +106,11 @@ function fwRecentWork(host, work) {
   }
 
   function clearThreadLoad(capture = false) {
-    const restore = capture ? previousChat() : null;
+    const prevAbort = (typeof loadThread !== 'undefined' && loadThread) ? loadThread._abort : null;
+    const restore = capture ? previousChat() : (prevAbort?.restore || null);
     nativeT3 = null;
-    if (typeof loadThread !== 'undefined' && loadThread && loadThread._abort) {
-      try { loadThread._abort.abort("superseded"); } catch (_) {}
+    if (prevAbort) {
+      try { prevAbort.abort("superseded"); } catch (_) {}
       loadThread._abort = null;
     }
     const target = (isDockedOrch && orchStream) ? orchStream : streamEl;

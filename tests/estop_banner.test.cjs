@@ -293,7 +293,7 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
         scope: "global",
       });
     }
-    if (opts.method === "DELETE" && url === routes.deleteEstop) {
+    if (opts.method === "DELETE" && url.startsWith(routes.deleteEstop)) {
       return jsonRes(200, { active: false, corrupt: false, scope: "global" });
     }
     return jsonRes(404, { error: { code: "not_found" } });
@@ -329,7 +329,7 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
   assert.deepEqual(calls, [
     ["GET", routes.getEstop, null],
     ["POST", routes.postEstop, JSON.stringify({ reason: "planned deploy" })],
-    ["DELETE", routes.deleteEstop, JSON.stringify({ activated_at: "2026-12-22T05:10:00Z", activated_by: "local_api" })],
+    ["DELETE", `${routes.deleteEstop}?activated_at=${encodeURIComponent("2026-12-22T05:10:00Z")}&activated_by=local_api`, null],
   ]);
 });
 
@@ -359,13 +359,15 @@ for (const change of [{ activated_at: "later" }, { activated_by: "another" }]) {
 
 test("Resume reconciles a daemon conflict and never retries an unidentified stop", async () => {
   const dom = makeFakeDom();
-  const bodies = [];
+  const seen = [];
   let record = { active: true, ...stopIdentity };
   const { controller } = loadEstopRuntime().fwEstopBanner.mount({
     document: dom.document, routes: await loadRoutes(), autoRefresh: false, confirm: () => true,
-    fetch: async (_, opts) => {
+    fetch: async (url, opts) => {
       if (opts.method === "GET") return jsonRes(200, record);
-      bodies.push(JSON.parse(opts.body));
+      assert.equal(opts.body, undefined, "DELETE /v1/estop must send no body");
+      const q = new URL(url, "https://orbis.local").searchParams;
+      seen.push({ activated_at: q.get("activated_at"), activated_by: q.get("activated_by") });
       record = { ...record, activated_by: "replacement" };
       return jsonRes(409, { error: { code: "estop_changed" } });
     },
@@ -379,7 +381,7 @@ test("Resume reconciles a daemon conflict and never retries an unidentified stop
   await controller.refresh();
   assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, true);
   await controller.clear();
-  assert.deepEqual(bodies, [stopIdentity]);
+  assert.deepEqual(seen, [stopIdentity]);
 });
 
 test("failed mutations reconcile from GET without SSE", async () => {

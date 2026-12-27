@@ -264,20 +264,14 @@
         return Promise.resolve(snapshot());
       }
       const { activated_at, activated_by } = expected;
-      return mutate("DELETE", routes.deleteEstop, { activated_at, activated_by });
+      const sep = routes.deleteEstop.includes("?") ? "&" : "?";
+      const url = `${routes.deleteEstop}${sep}activated_at=${encodeURIComponent(activated_at)}&activated_by=${encodeURIComponent(activated_by)}`;
+      return mutate("DELETE", url);
     }
 
     return {
-      refresh,
-      handleSseEvent,
-      handleHeartbeat,
-      engage,
-      clear,
-      getState: snapshot,
-      subscribe(fn) {
-        listeners.add(fn);
-        return () => listeners.delete(fn);
-      },
+      refresh, handleSseEvent, handleHeartbeat, engage, clear, getState: snapshot,
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     };
   }
 
