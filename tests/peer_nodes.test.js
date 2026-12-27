@@ -64,7 +64,7 @@ function mount(hasBackdrop = true) {
   });
   assert.equal(panel.children[0],section);
   return {document, deferPeer, button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea,
-    fail: () => {ok = false;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
+    fail: (failed = true) => {ok = !failed;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
 }
 test("settings without a backdrop skip the close observer", () => {
   assert.equal(mount(false).backdrop.close, undefined);
@@ -493,4 +493,31 @@ test("only unfinished local mirrors and completed transfers offer removal", asyn
     assert.equal(post.url, "/v1/peers?scope=t3_forget");
     assert.deepEqual(JSON.parse(post.opts.body), {source_node: primary, source_thread_id: mirror.source_thread_id, epoch: mirror.epoch});
   }
+});
+
+test("peer polls skip equal lists and refresh nested capacity after failure", async () => {
+  const {section, window, list, configArea, set, fail} = mount();
+  await section.ontoggle();
+  await new Promise(resolve => setImmediate(resolve));
+  let writes = 0;
+  for (const node of [list, configArea]) {
+    const replace = node.replaceChildren;
+    node.replaceChildren = function (...args) { writes++; replace.apply(this, args); };
+  }
+  await window.poll();
+  await window.poll();
+  assert.equal(writes, 0);
+  const peer = ram_pct => ({node_id:"desk", status:"online", capacity:{ram_pct, capabilities:[]}});
+  set([peer(10)]);
+  await window.poll();
+  assert.match(list.children[0].children[1].textContent, /10%/);
+  set([peer(20)]);
+  await window.poll();
+  assert.match(list.children[0].children[1].textContent, /20%/);
+  fail();
+  await window.poll();
+  assert.match(list.children[0].textContent, /unavailable/);
+  fail(false);
+  await window.poll();
+  assert.match(list.children[0].children[1].textContent, /20%/);
 });

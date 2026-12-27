@@ -226,8 +226,11 @@
         } catch (_) {}
       }
 
+      let renderedTasks;
       function renderTasksList(tasks) {
         const list = Array.isArray(tasks) && tasks.length ? tasks : [];
+        const key = JSON.stringify(list);
+        if (key === renderedTasks) return;
         tasksList.replaceChildren();
         let activeCount = 0;
         let doneCount = 0;
@@ -261,6 +264,7 @@
         if (activeCount > 0) badgeParts.push(activeCount + " active");
         if (doneCount > 0) badgeParts.push(doneCount + " done");
         tasksBadge.textContent = badgeParts.join(" · ") || "0 steps";
+        renderedTasks = key;
       }
 
       renderTasksList(latestWorkSnapshot.tasks);

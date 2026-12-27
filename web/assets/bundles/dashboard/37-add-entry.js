@@ -71,11 +71,12 @@
     function setStatus(label, tone, model = "n/a", ctx = "n/a") {
       const text = [label, model && model !== "n/a" && model, /^\d+(?:\.\d+)?%$/.test(ctx) && "Context: " + ctx].filter(Boolean).join(" · ");
       if (status.textContent !== text) status.textContent = text;
-      status.dataset.tone = tone;
+      if (status.dataset.tone !== tone) status.dataset.tone = tone;
     }
 
     const CHAT_STATUS_TIMEOUT_MS = 10000;
     let statusPending = null;
+    let pipelineStatus;
     let chatPromptId = "";
     refreshOrchLiveStatus = async (reason = "poll") => {
       if (demo || (reason === "poll" && !isOrchVisible())) return;
@@ -96,10 +97,12 @@
         const ctx = Number.isFinite(data.context_pct) ? data.context_pct + "%" : "";
         const isConnected = !!(data && (data.connected === true || (data.connected !== false && (data.status || data.schema_version != null))));
         setStatus(isConnected ? "Connected" : "Offline", isConnected ? "ok" : "blocked", "", ctx);
-        if (typeof window.__fwRefreshOrchPipeline === "function") {
+        const key = JSON.stringify([chatPromptId, data]);
+        if (key !== pipelineStatus && typeof window.__fwRefreshOrchPipeline === "function") {
+          pipelineStatus = key;
           try { window.__fwRefreshOrchPipeline(); } catch (_) {}
         }
-      } catch { setStatus("Offline", "blocked"); }
+      } catch { pipelineStatus = undefined; setStatus("Offline", "blocked"); }
       finally {
         const { queued } = statusPending;
         statusPending = null;

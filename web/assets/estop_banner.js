@@ -373,7 +373,10 @@
       ]),
     ]);
 
+    let rendered;
     function render(s) {
+      const key = JSON.stringify(s);
+      if (key === rendered) return;
       const isPaused = s.active === true;
       banner.hidden = !isPaused;
       banner.style.display = isPaused ? "flex" : "none";
@@ -420,6 +423,7 @@
       resumeBtn.disabled = controlsLocked || s.active === false;
       reasonInput.disabled = controlsLocked;
       refreshBtn.disabled = s.busy;
+      rendered = key;
     }
 
     const doEngage = async () => {

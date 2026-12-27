@@ -225,7 +225,7 @@
     render();
     refreshMesh();
     fwVisibleInterval(() => {
-      if (!document.hidden) refreshMesh();
+      if (!document.hidden) refreshMesh(true);
     }, POLL_INTERVAL_MS, 60000);
   }
 

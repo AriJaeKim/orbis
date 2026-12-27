@@ -1,3 +1,4 @@
+import { shareSnapshot } from "../pollSnapshot";
 import { useOnReshow } from "../KeepAlive";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CollapsibleCard } from "../CollapsibleCard";
@@ -147,8 +148,8 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
       if (read !== readRevision.current) return;
       if (!hasSnapshot(res)) throw new Error("Fleet sharing unavailable");
       // A PATCH replaces the sharing config only. The peer inventory is still useful.
-      if (revision === saveRevision.current) setConfig(res.fleet_sharing);
-      setPeers(res.peers);
+      if (revision === saveRevision.current) setConfig(prev => shareSnapshot(prev, res.fleet_sharing));
+      setPeers(prev => shareSnapshot(prev, res.peers));
       setLegacyResponse(res.legacy);
       setReadFailed(false);
     } catch {

@@ -8,6 +8,12 @@
   const TIMEOUT_MS = 10000;
   const stale = el("p", "Refreshing network activity. Showing previous results.", "section-sub");
   stale.setAttribute("role", "status");
+  let rendered;
+  function unavailable() {
+    if (rendered === null) return;
+    rendered = null;
+    root.textContent = "Network activity unavailable.";
+  }
   let pending;
   let timer;
 
@@ -46,6 +52,7 @@
   function pause() {
     cancel();
     if (!root.querySelector("section") || stale.isConnected) return;
+    rendered = undefined;
     root.prepend(stale);
     root.querySelectorAll(".fleet-activity-count").forEach(node => node.remove());
     root.querySelectorAll(".tag.ok").forEach(node => node.classList.remove("ok"));
@@ -58,19 +65,22 @@
     pending = controller;
     timer = setTimeout(() => {
       cancel();
-      root.textContent = "Network activity unavailable.";
+      unavailable();
     }, TIMEOUT_MS);
     try {
       const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
       if (pending !== controller) return;
       const data = await request(V1_ROUTES.getFleetThreads, "GET", undefined, controller.signal);
       if (pending !== controller) return;
+      const key = JSON.stringify(data);
+      if (key === rendered) return;
       const groups = data.hosts.map(computer);
       if (!groups.length) throw new Error();
       if (data.links_available === false) groups.push(el("p", "Linked computers unavailable."));
       root.replaceChildren(...groups);
+      rendered = key;
     } catch {
-      if (pending === controller) root.textContent = "Network activity unavailable.";
+      if (pending === controller) unavailable();
     } finally {
       if (pending === controller) {
         clearTimeout(timer);

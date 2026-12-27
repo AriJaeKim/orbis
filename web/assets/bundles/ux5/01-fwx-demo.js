@@ -364,9 +364,14 @@
     } catch (_) { return { ok: false, demo: true, msg: PACING_DEMO + ": daemon unreachable" }; }
   }
   function showPacing(root, mode) {
-    root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => { const on = b.dataset.value === mode; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
+    root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => {
+      const on = b.dataset.value === mode;
+      if (b.classList.contains("is-active") !== on) b.classList.toggle("is-active", on);
+      if (b.getAttribute("aria-checked") !== String(on)) b.setAttribute("aria-checked", String(on));
+    });
     const unknown = root.querySelector("[data-fwx-unknown-pacing]");
-    if (unknown) unknown.textContent = PACING_TO_DAEMON[mode] ? "" : "Saved mode: " + mode;
+    const label = PACING_TO_DAEMON[mode] ? "" : "Saved mode: " + mode;
+    if (unknown && unknown.textContent !== label) unknown.textContent = label;
   }
   const pacingSeq = {}, pacingDone = {}, pacingPend = {}; let pacingEpoch = 0, pacingSaves = 0;
   async function hydratePacing() {
