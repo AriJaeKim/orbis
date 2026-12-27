@@ -17,6 +17,7 @@ describe("interface style picker", () => {
   beforeEach(() => {
     tauri.live = false;
     localStorage.clear();
+    document.documentElement.removeAttribute("data-design-theme");
     document.documentElement.removeAttribute("data-interface-style");
     fetchJson.mockReset().mockResolvedValue({ revision: 0, interface_style: "glass" });
   });
@@ -37,6 +38,21 @@ describe("interface style picker", () => {
     });
   });
 
+  it("keeps Gallery on Web and retains a separate desktop choice", async () => {
+    localStorage.setItem(INTERFACE_STYLE_STORAGE_KEY, "instrument");
+    fetchJson.mockResolvedValue({ revision: 9, interface_style: "gallery" });
+    render(<InterfaceStylePicker />);
+    await waitFor(() => expect(fetchJson).toHaveBeenCalledOnce());
+    expect(screen.getByText(/Gallery is Web-only/)).toBeTruthy();
+    expect(document.documentElement.dataset.designTheme).toBe("instrument");
+    expect(root()).toBe("instrument");
+    fireEvent.click(screen.getByRole("button", { name: "Material 3" }));
+    await screen.findByText(/Saved on this device only/);
+    expect(await loadInterfaceStyle()).toBe("material");
+    expect(document.documentElement.dataset.designTheme).toBe(root());
+    expect(fetchJson.mock.calls.every(([request]) => request.method === "GET")).toBe(true);
+  });
+
   it("restores the daemon's saved style", async () => {
     fetchJson.mockResolvedValue({ revision: 3, interface_style: "material" });
     render(<InterfaceStylePicker />);
@@ -55,9 +71,20 @@ describe("interface style picker", () => {
     let reply: (value: unknown) => void = () => {};
     fetchJson.mockReturnValueOnce(new Promise((resolve) => { reply = resolve; }));
     const loading = loadInterfaceStyle();
-    await saveInterfaceStyle("material");
+    const saving = saveInterfaceStyle("material");
+    expect(root()).toBe("material");
+    await waitFor(() => expect(fetchJson).toHaveBeenCalledOnce());
     reply({ revision: 2, interface_style: "instrument" });
+    await expect(saving).resolves.toBe("daemon");
     await expect(loading).resolves.toBe("material");
+  });
+
+  it("does not overwrite Gallery when a desktop pick races the initial read", async () => {
+    fetchJson.mockResolvedValue({ revision: 5, interface_style: "gallery" });
+    const loading = loadInterfaceStyle();
+    await expect(saveInterfaceStyle("instrument")).resolves.toBe("device");
+    await expect(loading).resolves.toBe("instrument");
+    expect(fetchJson).toHaveBeenCalledOnce();
   });
 
   it("says so when the daemon refuses the save", async () => {

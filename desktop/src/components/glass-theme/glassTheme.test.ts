@@ -127,10 +127,12 @@ describe("Glass default interface style tokens", () => {
     expect(DEFAULT_GLASS_THEME_MODE).toBe("dark");
     expect(GLASS_THEME_MODES).toEqual(["dark", "light", "high-contrast"]);
     expect(createGlassThemeAttributes()).toEqual({
+      "data-design-theme": "glass",
       "data-interface-style": "glass",
       "data-theme-mode": "dark",
     });
     expect(createGlassThemeAttributes("light")).toEqual({
+      "data-design-theme": "glass",
       "data-interface-style": "glass",
       "data-theme-mode": "light",
     });
@@ -354,7 +356,7 @@ describe("glassTokens.css contract and accessibility fallbacks", () => {
   it("matches every Glass color token in glassTokens.css to glassThemeModel.ts and passes WCAG checks", () => {
     const modeSelectors: readonly [GlassThemeMode, string][] = [
       ["dark", ":root"],
-      ["dark", '[data-interface-style="glass"]'],
+      ["dark", '[data-design-theme="glass"]'],
       ["light", '[data-theme-mode="light"]'],
       ["high-contrast", '[data-theme-mode="high-contrast"]'],
     ];
@@ -382,9 +384,9 @@ describe("glassTokens.css contract and accessibility fallbacks", () => {
     const rtRules = reducedTransparencyBlocks.flatMap(parseTopLevelRules);
     for (const sel of [
       ":root",
-      '[data-interface-style="glass"][data-theme-mode="dark"]',
-      '[data-interface-style="glass"][data-theme-mode="light"]',
-      '[data-interface-style="glass"][data-theme-mode="high-contrast"]',
+      '[data-design-theme="glass"][data-theme-mode="dark"]',
+      '[data-design-theme="glass"][data-theme-mode="light"]',
+      '[data-design-theme="glass"][data-theme-mode="high-contrast"]',
     ]) {
       const decls = declarationsFor(rtRules, sel);
       expect(decls.get("--glass-bg")).toBe("var(--glass-bg-opaque)");
@@ -403,9 +405,9 @@ describe("glassTokens.css contract and accessibility fallbacks", () => {
     const rmRules = reducedMotionBlocks.flatMap(parseTopLevelRules);
     for (const sel of [
       ":root",
-      '[data-interface-style="glass"][data-theme-mode="dark"]',
-      '[data-interface-style="glass"][data-theme-mode="light"]',
-      '[data-interface-style="glass"][data-theme-mode="high-contrast"]',
+      '[data-design-theme="glass"][data-theme-mode="dark"]',
+      '[data-design-theme="glass"][data-theme-mode="light"]',
+      '[data-design-theme="glass"][data-theme-mode="high-contrast"]',
     ]) {
       const decls = declarationsFor(rmRules, sel);
       expect(decls.get("--glass-transition-fast")).toBe("0ms");

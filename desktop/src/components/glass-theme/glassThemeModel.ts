@@ -701,14 +701,13 @@ export function resolveGlassCssVariables(
   };
 }
 
-/**
- * Standard HTML data attributes that bind `glassTokens.css` selectors.
- */
+/** Canonical theme and v0.8 compatibility mirror. */
 export function createGlassThemeAttributes(
   mode: GlassThemeMode = DEFAULT_GLASS_THEME_MODE,
   style: InterfaceStyle = DEFAULT_INTERFACE_STYLE,
 ): Record<string, string> {
   return {
+    "data-design-theme": style,
     "data-interface-style": style,
     "data-theme-mode": mode,
   };

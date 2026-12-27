@@ -37,56 +37,25 @@
   }
   .fw-work-timer { margin-left: auto; font-size: 11px; color: var(--ink-3); }
   /* Global Transparent / Ultra-Clear Surface Styles (Settings -> General) */
-  :root[data-fw-surface="transparent"] .list-row,
-  :root[data-fw-surface="transparent"] .switch-row,
-  :root[data-fw-surface="transparent"] .setting-group,
-  :root[data-fw-surface="transparent"] .fw-ti-node,
-  :root[data-fw-surface="transparent"] .fws-dialog,
-  :root[data-fw-surface="transparent"] .settings-sheet,
-  :root[data-fw-surface="transparent"] .bottom-nav,
-  :root[data-fw-surface="transparent"] .fw-ov-pill-bar,
-  :root[data-fw-surface="transparent"] .orch-compose-card,
-  :root[data-fw-surface="transparent"] #orchPageDialog .orch-compose-card,
-  :root[data-fw-surface="transparent"] #orchPageDialog .orch-page-head,
-  :root[data-fw-surface="transparent"] #orchPageDialog .orch-msg,
-  :root[data-fw-surface="transparent"] #orchPageDialog .orch-floating-pill,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .list-row,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .switch-row,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .setting-group,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ti-node,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fws-dialog,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .settings-sheet,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .bottom-nav,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ov-pill-bar,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-compose-card,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-compose-card,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-page-head,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-msg,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-floating-pill,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .fw-working-bubble,
-  :root[data-fw-surface="transparent"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-t3-quick-bar {
+  :root[data-fw-surface="transparent"][data-design-theme="glass"] :is(
+    .list-row, .switch-row, .setting-group, .fw-ti-node, .fws-dialog,
+    .settings-sheet, .bottom-nav, .fw-ov-pill-bar, .orch-compose-card, .orch-t3-quick-bar
+  ),
+  :root[data-fw-surface="transparent"][data-design-theme="glass"] #orchPageDialog :is(
+    .orch-compose-card, .orch-page-head, .orch-msg, .orch-floating-pill, .fw-working-bubble
+  ) {
     background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 34%, transparent) !important;
     border-color: var(--line-strong, rgba(255, 255, 255, 0.14)) !important;
     backdrop-filter: blur(18px) saturate(130%) !important;
     -webkit-backdrop-filter: blur(18px) saturate(130%) !important;
   }
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .panel,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .card,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .list-row,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .switch-row,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .setting-group,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ti-node,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fws-dialog,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .settings-sheet,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .bottom-nav,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .fw-ov-pill-bar,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-compose-card,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-compose-card,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-page-head,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-msg,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .orch-floating-pill,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) #orchPageDialog .fw-working-bubble,
-  :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-t3-quick-bar {
+  :root[data-fw-surface="ultra_clear"][data-design-theme="glass"] :is(
+    .panel, .card, .list-row, .switch-row, .setting-group, .fw-ti-node, .fws-dialog,
+    .settings-sheet, .bottom-nav, .fw-ov-pill-bar, .orch-compose-card, .orch-t3-quick-bar
+  ),
+  :root[data-fw-surface="ultra_clear"][data-design-theme="glass"] #orchPageDialog :is(
+    .orch-compose-card, .orch-page-head, .orch-msg, .orch-floating-pill, .fw-working-bubble
+  ) {
     background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent) !important;
     border-color: var(--line, rgba(255, 255, 255, 0.10)) !important;
     backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;

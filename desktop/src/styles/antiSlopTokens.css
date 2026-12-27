@@ -48,6 +48,31 @@
   --fw-transition-fast: 100ms cubic-bezier(0.2, 0, 0, 1);
 }
 
+/* The theme supplies the surface and text pair, including light presets. */
+:root[data-design-theme="glass"] { --fw-control-radius: var(--fw-space-3); }
+:root[data-design-theme="instrument"] { --fw-control-radius: var(--fw-radius-sm); }
+:root[data-design-theme="material"] { --fw-control-radius: 999px; }
+
+.fw-style-options, .fw-map-mode {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--fw-space-2);
+}
+
+.fw-map-mode { margin-bottom: var(--fw-space-4); }
+.fw-map-mode select, .fw-style-options .btn {
+  padding: var(--fw-row-pad-y) var(--fw-row-pad-x);
+  border: 1px solid var(--muted);
+  border-radius: var(--fw-control-radius, var(--fw-radius-md));
+  color: var(--text);
+  background: var(--panel);
+}
+.fw-style-options .btn[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 2px currentColor;
+}
+.fw-map-mode, .fw-style-options { --fw-focus-ring: var(--text); }
+
 /* Instrument-panel typography utilities */
 .fw-tabular {
   font-variant-numeric: tabular-nums;

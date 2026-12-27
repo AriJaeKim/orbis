@@ -136,6 +136,19 @@
       syncComposerTargetPill();
     }
 
+    // These legacy badges start with .ok in the HTML. Only restore their
+    // positive styling when the renderer has supplied a known reading.
+    for (const id of ["simpleFleetQueueTag", "timelineQuotaSummaryPill", "pipelineGateTag"]) {
+      const tag = $(id);
+      if (!tag) continue;
+      const syncReading = () => {
+        const value = tag.textContent.trim();
+        tag.toggleAttribute("data-fw-measured", !!value && !/loading|unknown|unavailable|—/i.test(value));
+      };
+      syncReading();
+      new MutationObserver(syncReading).observe(tag, { childList: true, characterData: true, subtree: true });
+    }
+
     // Switchable Design Themes (gallery | instrument | glass | material)
     const DESIGN_THEMES = ["gallery", "instrument", "glass", "material"];
     const DESIGN_THEME_BADGES = { gallery: "Gallery", instrument: "Instrument", glass: "Glass", material: "Material 3" };

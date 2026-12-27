@@ -39,7 +39,7 @@ export function InterfaceStylePicker() {
         if (!isCurrent()) return;
         setNotice(scope === "daemon"
           ? "Interface style saved."
-          : "Saved on this device only. The desktop app cannot write it to the daemon yet.");
+          : "Saved on this device only.");
       },
       (cause: unknown) => {
         if (isCurrent()) setError(formatDaemonError(cause, "Applied here, but the daemon did not save it."));
@@ -49,7 +49,7 @@ export function InterfaceStylePicker() {
 
   return (
     <div className="stack">
-      <div role="group" aria-label="Interface style" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+      <div role="group" aria-label="Interface style" className="fw-style-options">
         {INTERFACE_STYLE_OPTIONS.map((option) => (
           <button
             key={option.id}
@@ -62,6 +62,7 @@ export function InterfaceStylePicker() {
           </button>
         ))}
       </div>
+      <p className="muted small">Gallery is Web-only. While it’s selected on Web, desktop changes stay on this device.</p>
       {notice ? <p className="muted small" role="status">{notice}</p> : null}
       {error ? <p className="muted small" role="alert">{error}</p> : null}
     </div>
