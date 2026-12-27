@@ -80,6 +80,19 @@ impl ConfigSync {
                 return Err(UNAVAILABLE);
             }
             storage::atomic_private(&path, &bytes).map_err(|_| UNAVAILABLE)?;
+            if let Some(previous) = old.and_then(|state| state.snapshot)
+                && next.role != PeerRole::Worker
+                && next.snapshot.as_ref().is_some_and(|s| {
+                    s.source_node_id == previous.source_node_id
+                        && s.config_revision > previous.config_revision
+                })
+            {
+                let mut live = locked(&self.live);
+                if live.bases.len() == 4 {
+                    live.bases.pop_front();
+                }
+                live.bases.push_back(previous);
+            }
             // A same-size write within one clock tick leaves the file stamp unchanged.
             *locked(&self.viewed) = None;
         }
@@ -173,9 +186,10 @@ impl ConfigSync {
         }
         // An explicit refusal or invalid reply isn't offline, so it never starts fallback.
         let cached = self.prepare_conditional_cache(&peer.name, payload.is_some());
-        let inm = cached.as_ref().map(|(tag, _)| tag.as_str());
-        match crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm)
-        {
+        let result = transfer::fetch(cached.as_ref(), |inm| {
+            crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm)
+        });
+        match result {
             Err(Failure::Unreachable) => {
                 locked(&self.live).peer_etags.remove(&peer.name);
                 Reply::Unreachable
@@ -184,34 +198,12 @@ impl ConfigSync {
                 locked(&self.live).peer_etags.remove(&peer.name);
                 Reply::Refused
             }
-            Ok(ConfigSyncFetch::NotModified { etag: next_tag }) => {
-                let Some((prev_tag, wire)) = cached else {
-                    return Reply::Refused;
-                };
-                if let Some(tag) = next_tag.filter(|t| t != &prev_tag) {
-                    locked(&self.live)
-                        .peer_etags
-                        .insert(peer.name.clone(), (tag, wire.clone()));
-                }
-                Reply::Ready(Box::new(wire))
-            }
-            Ok(ConfigSyncFetch::Body {
-                body,
-                etag: next_tag,
-            }) => {
-                let Some(wire) = serde_json::from_slice::<Wire>(&body)
-                    .ok()
-                    .filter(|wire| wire.schema_version == SCHEMA_VERSION)
-                else {
-                    locked(&self.live).peer_etags.remove(&peer.name);
-                    return Reply::Refused;
-                };
-                if payload.is_none()
-                    && let Some(tag) = next_tag
-                {
-                    locked(&self.live)
-                        .peer_etags
-                        .insert(peer.name.clone(), (tag, wire.clone()));
+            Ok((wire, tag)) => {
+                let mut live = locked(&self.live);
+                if payload.is_none() && let Some(tag) = tag {
+                    live.peer_etags.insert(peer.name.clone(), (tag, wire.clone()));
+                } else {
+                    live.peer_etags.remove(&peer.name);
                 }
                 Reply::Ready(Box::new(wire))
             }

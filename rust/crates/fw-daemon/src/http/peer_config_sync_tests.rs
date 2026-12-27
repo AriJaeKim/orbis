@@ -60,6 +60,37 @@
         assert_eq!((status, &view["config_sync"]["error"]), (200, &json!("main_offline")), "{view}");
     }
 
+    #[test]
+    fn peer_config_sync_signed_get_with_ref_prefix_seals_the_compressed_delta() {
+        let mesh = PeerMesh::new();
+        mesh.server.workload_balancer.as_ref().unwrap()
+            .set_sync_role(None, fw_core::config_sync::PeerRole::Backup).unwrap();
+        mesh.set_mode("require");
+        let base = peer_snapshot(&mesh.root, 1);
+        assert_eq!(mesh.send(&mesh.signed("POST", &base)).0, 200);
+        let next = peer_snapshot(&mesh.root, 2);
+        assert_eq!(mesh.send(&mesh.signed("POST", &next)).0, 200);
+        let base: Value = serde_json::from_slice(&base).unwrap();
+        let digest = base["sha256"].as_str().unwrap();
+        let path = format!("{PEER_SYNC}&ref_prefix={}", &digest[..16]);
+        assert_eq!(mesh.send(&get(&path, &mesh.peer)).0, 403);
+        let envelope = mesh.envelope("GET", &path, b"", RECEIVER_ID, epoch_secs());
+        let extra = format!("{}Accept-Encoding: zstd\r\n", mesh.headers(&envelope));
+        let (status, head, body) = peer_wire(&mesh.server, &mesh.svc, &get(&path, &extra));
+        assert_eq!(status, 200);
+        let (_, identity) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers/identity", &mesh.owner));
+        let public = fw_core::peer_envelope::decode_hex_exact::<32>(
+            identity["identity"]["public_key_hex"].as_str().unwrap()).unwrap();
+        crate::peer_identity::trust::PeerTrustStore::pin_peer(
+            &mesh.sender_root, RECEIVER_ID, None, public, None, epoch_secs()).unwrap();
+        crate::peer_identity::config::verify_reply(
+            &mesh.sender_root, RECEIVER_ID, &head, &body, epoch_secs()).unwrap();
+        let json = zstd::bulk::decompress(&body, crate::config_sync::MAX_BYTES).unwrap();
+        let wire: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(wire["delta"]["base_sha256"], digest);
+        assert_eq!(wire["snapshot"]["config"], json!({"pace_models":{"org-model":true}}));
+    }
+
     /// A damaged role file must not stop the owner from revoking a linked peer.
     #[test]
     fn peer_unlink_succeeds_and_reports_a_damaged_config_sync_store() {
