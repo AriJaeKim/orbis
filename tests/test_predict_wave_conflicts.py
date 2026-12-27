@@ -57,7 +57,7 @@ class WavePreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             if scopes is not None:
                 path = Path(folder) / "plan.json"
-                path.write_text(json.dumps(scopes), encoding="utf-8")
+                path.write_text(json.dumps(scopes), encoding="utf-8-sig")
                 args = (*args, "--scopes", str(path))
             proc = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", SCRIPT, "--base", "base", *args],
                                   capture_output=True, encoding="utf-8", cwd=self.repo, env=self.env, timeout=30)

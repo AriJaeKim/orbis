@@ -75,7 +75,7 @@ def classify(rules, path):
 def read_scopes(filename):
     if not filename:
         return {}
-    data = json.loads(filename.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    data = json.loads(filename.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
     if not isinstance(data, dict):
         raise ValueError("expected a mapping of names to file scopes")
     scopes = {}

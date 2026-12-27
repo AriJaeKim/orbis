@@ -150,7 +150,7 @@ With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. 
 
 **Account Watch** · Live & Wired. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again.
 
-**Network activity** · Live & Wired. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides. Web pauses polling when Fleet is inactive or the page is hidden and refreshes on return.
+**Network activity** · Live & Wired. The PeerThreads sidebar in desktop and web chat shows linked computers, read-only native history and follow-ups for T3 threads. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides. Web pauses polling when Fleet is inactive or the page is hidden and refreshes on return.
 
 **Desktop window and recovery** · Live & Wired. Closing the [desktop window](../desktop/src-tauri/src/window_shell.rs) hides it when the Windows or macOS tray is ready. On Linux, closing quits. Periodic refresh pauses while hidden and resumes on return. The app offers a daemon recovery card and records the latest redacted panic locally in `desktop-last-panic.txt`.
 
@@ -380,7 +380,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | Folder | TSX components |
 | --- | --- |
 | . | `App`, `BacklogLease`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `HostBadge`, `KeepAlive`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel`, `chatViewport`, `lazyPanels` |
-| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `DaemonRecoveryCard`, `FleetMeshSharingCard`, `FleetThreads`, `MasterDetailPane`, `MemoryPressureBanner`, `PanelErrorBoundary`, `PeerConfigSyncCard`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `T3ThreadTranscript`, `TranscriptImages`, `TufteMicroCharts`, `streamSettings` |
+| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `DaemonRecoveryCard`, `FleetMeshSharingCard`, `FleetThreads`, `MasterDetailPane`, `MemoryPressureBanner`, `PanelErrorBoundary`, `PeerConfigSyncCard`, `PeerThreads`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `T3ThreadTranscript`, `TranscriptImages`, `TufteMicroCharts`, `streamSettings` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
 | components/approval-inbox | `ApprovalInboxPanel` |

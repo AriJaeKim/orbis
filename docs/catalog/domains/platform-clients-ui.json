@@ -82,7 +82,7 @@
     {
       "id": "fleet-threads",
       "status": "Live & Wired",
-      "summary": "**Network activity** · {status}. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides. Web pauses polling when Fleet is inactive or the page is hidden and refreshes on return.",
+      "summary": "**Network activity** · {status}. The PeerThreads sidebar in desktop and web chat shows linked computers, read-only native history and follow-ups for T3 threads. Open Fleet on the web or Devices & Mesh on desktop to see active T3 threads, daemon prompts and delegates grouped by computer. The daemon reads linked computers once per five seconds at most. Unavailable computers have no count. Service sharing must be enabled on both sides. Web pauses polling when Fleet is inactive or the page is hidden and refreshes on return.",
       "title": "Network activity",
       "wiring_checks": [
         [
@@ -100,6 +100,18 @@
         [
           "desktop/src/settings/FleetSettingsView.tsx",
           "<FleetThreads />"
+        ],
+        [
+          "desktop/src/ThreadsWorkspace.tsx",
+          "<PeerThreads "
+        ],
+        [
+          "desktop/src/components/PeerThreads.tsx",
+          "?scope=thread_proxy"
+        ],
+        [
+          "web/assets/bundles/fleet-threads.js",
+          "thread_proxy"
         ],
         [
           "desktop/src/components/FleetThreads.tsx",

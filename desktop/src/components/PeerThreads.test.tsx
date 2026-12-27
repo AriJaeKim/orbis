@@ -27,6 +27,7 @@ it("groups both recent and active chats by peer and opens a read-only native tra
   fireEvent.click(screen.getByText("Draft"));
   expect(await screen.findByText("Remote text", { exact: false })).toBeTruthy();
   expect(api).toHaveBeenLastCalledWith("POST", route, { ...target, source: "daemon" });
+  expect(screen.getByText(/Read-only/)).toBeTruthy();
   expect(screen.queryByRole("textbox")).toBeNull();
 });
 
@@ -36,6 +37,7 @@ it("sends only on explicit action, retains unconfirmed drafts and reuses the T3 
   render(<PeerThreads filter="active" search="" />);
   fireEvent.click(await screen.findByText("Build"));
   const input = await screen.findByRole("textbox") as HTMLTextAreaElement;
+  expect(screen.queryByText(/Read-only/)).toBeNull();
   expect(api).toHaveBeenCalledTimes(2);
   expect(api).toHaveBeenLastCalledWith("POST", route, target);
   fireEvent.change(input, { target: { value: "continue" } });

@@ -233,7 +233,7 @@
       }
     }
     dialog.append(button("Close", () => dialog.close()), el("h3", host.host_name + " · " + (row.title || row.thread_id)),
-      el("span", "Recent history · Read-only", "section-sub"), reload, history);
+      el("span", row.source === "t3" ? "Recent history" : "Recent history · Read-only", "section-sub"), reload, history);
     if (row.source === "t3") dialog.append(draft, send);
     dialog.append(status);
     dialog.onclose = () => { if (selected === update) selected = null; dialog.remove(); };

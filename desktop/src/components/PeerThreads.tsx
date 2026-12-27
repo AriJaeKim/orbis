@@ -60,7 +60,7 @@ function Inspector({ host, row, online, close }: Selection & { online: boolean; 
   return <section aria-label="Remote conversation" style={{ overflowWrap: "anywhere" }}>
     <button type="button" className="btn" onClick={close}>Back to computers</button>
     <h4><HostBadge name={host.host_name} /> · {row.title || thread_id}</h4>
-    <span className="muted">Recent history · Read-only</span>
+    <span className="muted">Recent history{source === "daemon" && " · Read-only"}</span>
     <button type="button" className="btn" disabled={!online || sending} onClick={() => setRefresh(n => n + 1)}>Refresh</button>
     {!online ? <p role="status">Offline or access denied.</p>
       : !page ? <p role="status">{page === null ? "History unavailable. Check peer access." : "Loading..."}</p>

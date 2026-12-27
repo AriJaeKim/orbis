@@ -146,6 +146,7 @@ impl Wire {
 
 pub(super) fn fetch(
     cached: Option<&(String, Wire)>,
+    leader_probe: bool,
     mut request: impl FnMut(Option<&str>) -> Result<ConfigSyncFetch, Failure>,
 ) -> Result<(Wire, Option<String>), Failure> {
     let base = cached.and_then(|(_, wire)| wire.snapshot.as_ref());
@@ -159,7 +160,15 @@ pub(super) fn fetch(
             Ok((wire.clone(), Some(etag.unwrap_or_else(|| tag.clone()))))
         }
         ConfigSyncFetch::Body { body, etag } => {
-            let wire = decode(&body)?;
+            let mut wire = decode(&body)?;
+            // Only a Main probing peer roles may discard a corrupt full copy.
+            // Retain rival Main detection. Never cache or apply that snapshot.
+            if leader_probe && wire.delta.is_none()
+                && wire.snapshot.as_ref().is_some_and(|s| s.verify().is_err())
+            {
+                wire.snapshot = None;
+                return Ok((wire, None));
+            }
             let retry = wire.delta.is_some() && base.is_some();
             match wire.reconstruct(base) {
                 Ok(full) => Ok((full, etag)),

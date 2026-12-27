@@ -161,15 +161,16 @@ pub(super) fn receive(
         return Err(error(400, "invalid_thread_request"));
     }
     if cmd.source == "daemon" {
-        let page = svc
-            .thread_history(&cmd.thread_id, 65536, MAX_MESSAGES, None)
-            .map_err(map_service_error)?;
+        let page = svc.thread_store().lock()
+            .map_err(|_| error(503, "peer_history_unavailable"))?
+            .peer_history(&cmd.thread_id, 65536, MAX_MESSAGES)
+            .map_err(|e| map_service_error(e.into()))?;
         if page.thread.archived {
             return Err(error(404, "thread_not_found"));
         }
         return history(
             &cmd,
-            &json!({"messages":page.thread.post_clear_messages().0}),
+            &json!({"messages":page.thread.messages}),
         );
     }
     if send {

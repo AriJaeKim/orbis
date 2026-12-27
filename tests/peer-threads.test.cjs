@@ -3,8 +3,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { createRequire } = require("node:module");
-const { JSDOM } = createRequire(require.resolve("../../../desktop/package.json"))("jsdom");
-const asset = path => fs.readFileSync(__dirname + "/../" + path, "utf8");
+const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
+const asset = path => fs.readFileSync(__dirname + "/../web/assets/" + path, "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 async function setup(t) {
@@ -48,6 +48,7 @@ test("Chat groups linked peers, keeps local IDs separate, and inspects native hi
   assert.deepEqual(calls, [{ url: "/v1/peers?scope=thread_proxy", method: "POST",
     body: { peer_id: "pc.example", thread_id: "same", source: "daemon" } }]);
   assert.match(doc.querySelector("dialog").textContent, /<b>Remote<\/b>/);
+  assert.match(doc.querySelector("dialog").textContent, /Read-only/);
   assert.equal(doc.querySelector("dialog b, dialog textarea"), null);
 });
 
@@ -56,6 +57,7 @@ test("T3 follow-up is pinned to the remote target and retries keep the same key"
   button("Build").click();
   await flush();
   assert.equal(calls.length, 1);
+  assert.doesNotMatch(doc.querySelector("dialog").textContent, /Read-only/);
   const draft = doc.querySelector("textarea");
   draft.value = "continue";
   draft.dispatchEvent(new win.Event("input"));

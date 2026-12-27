@@ -162,17 +162,16 @@ impl ConfigSync {
         peer_name: &str,
         has_payload: bool,
     ) -> Option<(String, Wire)> {
-        let require_verify = self.toggles().load().map_or(true, |state| {
-            state.peer_verify_mode == fw_contract::peer_identity::PeerVerifyMode::Require
-        });
-        if has_payload || require_verify {
+        // Require still needs the base for signed deltas. The transport forbids
+        // conditional 304 reuse in that mode.
+        if has_payload {
             locked(&self.live).peer_etags.remove(peer_name);
             return None;
         }
         locked(&self.live).peer_etags.get(peer_name).cloned()
     }
 
-    fn send(&self, peer: &PeerEndpoint, payload: Option<&Snapshot>) -> Reply {
+    fn send(&self, peer: &PeerEndpoint, payload: Option<&Snapshot>, probe: bool) -> Reply {
         #[cfg(test)]
         if let Some(remotes) = locked(&self.remote).clone() {
             let Some((remote, caller)) = remotes.get(&peer.name) else {
@@ -186,7 +185,7 @@ impl ConfigSync {
         }
         // An explicit refusal or invalid reply isn't offline, so it never starts fallback.
         let cached = self.prepare_conditional_cache(&peer.name, payload.is_some());
-        let result = transfer::fetch(cached.as_ref(), |inm| {
+        let result = transfer::fetch(cached.as_ref(), probe, |inm| {
             crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm)
         });
         match result {
@@ -223,7 +222,7 @@ impl ConfigSync {
         let mut ready = Vec::new();
         let mut rival = false;
         for (name, peer) in links {
-            match self.send(peer, None) {
+            match self.send(peer, None, true) {
                 Reply::Unreachable => self.see(name, None, "offline"),
                 Reply::Refused => self.see(name, None, "refused"),
                 Reply::Ready(wire) => {
@@ -257,7 +256,7 @@ impl ConfigSync {
         let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
         for (name, peer, wire) in healthy {
             let current = wire.snapshot.as_ref() == Some(ours);
-            let reply = (!current).then(|| self.send(peer, Some(ours)));
+            let reply = (!current).then(|| self.send(peer, Some(ours), false));
             let status = match reply {
                 None => "in_sync",
                 Some(Reply::Ready(ack)) if ack.snapshot.as_ref() == Some(ours) => "in_sync",
@@ -282,7 +281,7 @@ impl ConfigSync {
             };
         };
         let endpoint = links.get(main).ok_or("main_not_linked")?;
-        match self.send(endpoint, None) {
+        match self.send(endpoint, None, false) {
             Reply::Refused => {
                 self.see(main, None, "refused");
                 return Err("main_refused");
@@ -314,7 +313,7 @@ impl ConfigSync {
         // `assign` clears the copy when Main changes, so this one identifies the current Main.
         let known = state.snapshot.as_ref().ok_or("main_not_verified")?;
         let endpoint = links.get(backup).ok_or("backup_not_linked")?;
-        let wire = match self.send(endpoint, None) {
+        let wire = match self.send(endpoint, None, false) {
             Reply::Unreachable => {
                 self.see(backup, None, "offline");
                 return Err("main_and_backup_offline");

@@ -240,7 +240,7 @@ mod etag_tests {
         let new_tag = r_changed.header("ETag").expect("new ETag");
         assert_ne!(new_tag, tag);
 
-        // Switching to peer_verify_mode = Require clears cached peer_etags and suppresses If-None-Match.
+        // Require preserves the reconstruction base but suppresses If-None-Match.
         let wire = b.serve_config().unwrap();
         locked(&b.config_sync.live)
             .peer_etags
@@ -258,12 +258,7 @@ mod etag_tests {
         assert!(
             b.config_sync
                 .prepare_conditional_cache("main.example.org", false)
-                .is_none()
-        );
-        assert!(
-            !locked(&b.config_sync.live)
-                .peer_etags
-                .contains_key("main.example.org")
+                .is_some()
         );
         let _ = std::fs::remove_dir_all(root);
     }

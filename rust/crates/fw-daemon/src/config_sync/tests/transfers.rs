@@ -16,6 +16,18 @@ fn body(bytes: Vec<u8>) -> ConfigSyncFetch {
 }
 
 #[test]
+fn only_main_probes_can_discard_invalid_full_snapshots_for_repair() {
+    let c = Cluster::new();
+    let mut wire = c[MAIN].serve_config().unwrap();
+    wire.snapshot.as_mut().unwrap().config_revision += 1;
+    let reply = || body(serde_json::to_vec(&wire).unwrap());
+    assert!(transfer::fetch(None, false, |_| Ok(reply())).is_err());
+    let (probe, tag) = transfer::fetch(None, true, |_| Ok(reply())).unwrap();
+    assert_eq!(probe.role, Main);
+    assert!(probe.snapshot.is_none() && tag.is_none());
+}
+
+#[test]
 fn zstd_round_trip_and_conditional_get_preserve_full_state() {
     let node = machine();
     node.set_sync_role(None, Main).unwrap();
@@ -40,7 +52,7 @@ fn zstd_round_trip_and_conditional_get_preserve_full_state() {
         compressed.body.len()
     );
     let tag = compressed.header("ETag").unwrap();
-    let (wire, _) = transfer::fetch(None, |_| Ok(body(compressed.body.clone()))).unwrap();
+    let (wire, _) = transfer::fetch(None, false, |_| Ok(body(compressed.body.clone()))).unwrap();
     assert_eq!(serde_json::to_vec(&wire).unwrap(), plain.body);
     let headers = format!("Accept-Encoding: zstd\r\nIf-None-Match: {tag}\r\n");
     let unchanged = get(&node, "", &headers);
@@ -119,7 +131,7 @@ fn compressed_delta_reconstructs_before_caching_and_then_revalidates() {
         main.serve_config().unwrap(),
     );
     set_model(main, "org-next");
-    let (wire, tag) = transfer::fetch(Some(&cached), |inm| {
+    let (wire, tag) = transfer::fetch(Some(&cached), false, |inm| {
         let headers = format!(
             "If-None-Match: {}\r\nAccept-Encoding: zstd\r\n",
             inm.unwrap()
@@ -138,7 +150,7 @@ fn compressed_delta_reconstructs_before_caching_and_then_revalidates() {
     assert!(wire.delta.is_none());
     assert_eq!(wire.snapshot, Some(snapshot(main)));
     let updated = (tag.unwrap(), wire);
-    let (same, _) = transfer::fetch(Some(&updated), |inm| {
+    let (same, _) = transfer::fetch(Some(&updated), false, |inm| {
         let response = get(main, "", &format!("If-None-Match: {}\r\n", inm.unwrap()));
         assert_eq!(response.status, 304);
         Ok(ConfigSyncFetch::NotModified { etag: None })
@@ -167,7 +179,7 @@ fn corrupted_delta_never_reaches_the_store_and_retries_only_a_full_get() {
 
     for recover in [false, true] {
         let mut calls = 0;
-        let result = transfer::fetch(Some(&cached), |inm| {
+        let result = transfer::fetch(Some(&cached), false, |inm| {
             calls += 1;
             if calls == 1 {
                 assert!(inm.is_some());
@@ -202,7 +214,7 @@ fn zstd_rejects_oversized_output_even_without_a_frame_content_size() {
     let fetch = |bytes: &[u8]| {
         let compressed = zstd::stream::encode_all(bytes, 1).unwrap();
         assert!(compressed.len() < 1024);
-        transfer::fetch(None, |_| Ok(body(compressed.clone())))
+        transfer::fetch(None, false, |_| Ok(body(compressed.clone())))
     };
     assert!(fetch(&json).is_ok());
     json.push(b' ');

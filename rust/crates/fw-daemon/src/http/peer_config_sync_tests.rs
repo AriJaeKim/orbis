@@ -62,7 +62,7 @@
 
     #[test]
     fn peer_config_sync_signed_get_with_ref_prefix_seals_the_compressed_delta() {
-        let mesh = PeerMesh::new();
+        let mut mesh = PeerMesh::new();
         mesh.server.workload_balancer.as_ref().unwrap()
             .set_sync_role(None, fw_core::config_sync::PeerRole::Backup).unwrap();
         mesh.set_mode("require");
@@ -72,19 +72,42 @@
         assert_eq!(mesh.send(&mesh.signed("POST", &next)).0, 200);
         let base: Value = serde_json::from_slice(&base).unwrap();
         let digest = base["sha256"].as_str().unwrap();
-        let path = format!("{PEER_SYNC}&ref_prefix={}", &digest[..16]);
+        let conditional = format!("W/\"old\", W/\"ref_prefix={digest}\"");
+        let path = format!("{PEER_SYNC}&ref_prefix={digest}");
         assert_eq!(mesh.send(&get(&path, &mesh.peer)).0, 403);
-        let envelope = mesh.envelope("GET", &path, b"", RECEIVER_ID, epoch_secs());
-        let extra = format!("{}Accept-Encoding: zstd\r\n", mesh.headers(&envelope));
-        let (status, head, body) = peer_wire(&mesh.server, &mesh.svc, &get(&path, &extra));
-        assert_eq!(status, 200);
         let (_, identity) = balance_request(&mesh.server, &mesh.svc, &get("/v1/peers/identity", &mesh.owner));
         let public = fw_core::peer_envelope::decode_hex_exact::<32>(
             identity["identity"]["public_key_hex"].as_str().unwrap()).unwrap();
         crate::peer_identity::trust::PeerTrustStore::pin_peer(
             &mesh.sender_root, RECEIVER_ID, None, public, None, epoch_secs()).unwrap();
-        crate::peer_identity::config::verify_reply(
-            &mesh.sender_root, RECEIVER_ID, &head, &body, epoch_secs()).unwrap();
+        // Exercise the production client, signing and TLS transport in both directions.
+        let store = ToggleStore::new(&mesh.sender_root);
+        let patch = serde_json::from_value(json!({"peer_verify_mode":"require"})).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec![RECEIVER_ID.into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let listener = crate::tls::Listener::bind(
+            0, vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        ).unwrap();
+        let token = mesh.peer.trim().strip_prefix("Authorization: Peer ").unwrap();
+        let endpoint = crate::workload_balancer::PeerEndpoint {
+            name: RECEIVER_ID.into(),
+            ip: "127.0.0.1".into(),
+            session: Some(Arc::new(BearerToken::new(token).unwrap())),
+            config: crate::workload_balancer::PeerConfig { port: listener.socket.local_addr().unwrap().port() },
+        };
+        mesh.server.tls = Some(listener);
+        let server = Arc::new(mesh.server);
+        let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+        let _dispatch = server.start_dispatch(&snap, Some(mesh.svc), None, None).unwrap();
+        let client = crate::tls::Mode::default().client(roots).unwrap();
+        crate::tailnet_dispatch::TEST_CLIENT.set(Some(Arc::new(client)));
+        let result = crate::tailnet_dispatch::config_sync_conditional(
+            &store, &endpoint, None, Some(&conditional)).unwrap();
+        let crate::tailnet_dispatch::ConfigSyncFetch::Body { body, .. } = result
+            else { panic!("required signature cannot use 304") };
         let json = zstd::bulk::decompress(&body, crate::config_sync::MAX_BYTES).unwrap();
         let wire: Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(wire["delta"]["base_sha256"], digest);

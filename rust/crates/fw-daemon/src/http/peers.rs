@@ -1,4 +1,4 @@
-//! Only export this sessionâ€™s workers and explicitly shared local projects.
+//! Only export this session’s workers and explicitly shared local projects.
 //! Never forward a local session, or aggregate remote rows into the outbound report.
 use super::*;
 mod thread_proxy;
