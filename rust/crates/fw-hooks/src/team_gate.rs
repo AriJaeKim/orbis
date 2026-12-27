@@ -42,7 +42,9 @@ pub const WEEK_S: i64 = 7 * 86400;
 pub const KIB: usize = 1 << 10;
 pub const MIB: usize = 1 << 20;
 pub const PCT_MAX: f64 = 100.0;
-pub const DEFAULT_HOLD_AT_PCT: f64 = 99.0;
+pub use fw_core::pacing::team_gate::{
+    RateLimits, DEFAULT_HOLD_AT_PCT, MAX_RATE_LIMIT, MAX_THROTTLE_EVENTS,
+};
 
 pub const MAX_POOLS: usize = 32;
 pub const MAX_LABELS: usize = 24;
@@ -51,9 +53,7 @@ pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_NAME_CHARS: usize = 40;
 pub const HOOK_STDIN_MAX_BYTES: usize = MIB;
 pub const HOOK_TEXT_MAX_CHARS: usize = 4 * KIB;
-pub const MAX_THROTTLE_EVENTS: usize = 512;
 pub const MAX_PROVIDERS: usize = 32;
-pub const MAX_RATE_LIMIT: u64 = 1_000_000_000;
 
 const HOLD_REASONS: [&str; 3] = ["unknown", "at_cap", "over_pace"];
 const LATCH_REASONS: [&str; 3] = ["over_pace", "at_cap", "reopen_wait"];
@@ -290,18 +290,6 @@ impl Default for GateSettings {
             provider_pacing: Value::Null,
             pre_reset_burn_available: true,
         }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RateLimits {
-    pub requests: Option<u64>,
-    pub tokens: Option<u64>,
-}
-
-impl RateLimits {
-    pub fn is_empty(&self) -> bool {
-        self.requests.is_none() && self.tokens.is_none()
     }
 }
 
@@ -818,32 +806,7 @@ pub fn parse_pool(name: &str, raw: &Value) -> Result<PoolConfig, &'static str> {
         _ => return Err("pool_enabled_invalid"),
     };
 
-    let mut rate_limits = RateLimits::default();
-    if let Some(rl_val) = obj.get("rate_limits") {
-        let Some(rl_obj) = rl_val.as_object() else {
-            return Err("pool_rate_limits_invalid");
-        };
-        for (k, v) in rl_obj {
-            if k != "requests" && k != "tokens" {
-                return Err("pool_rate_limits_invalid");
-            }
-            let Some(n) = strict_u64(v) else {
-                return Err("pool_rate_limits_invalid");
-            };
-            if n == 0 || n > MAX_RATE_LIMIT {
-                return Err("pool_rate_limits_invalid");
-            }
-            if k == "requests" {
-                if n > MAX_THROTTLE_EVENTS as u64 {
-                    return Err("pool_rate_limits_invalid");
-                }
-                rate_limits.requests = Some(n);
-            } else {
-                rate_limits.tokens = Some(n);
-            }
-        }
-    }
-
+    let rate_limits = RateLimits::parse(obj.get("rate_limits"))?;
     let failover = match obj.get("failover") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -1674,56 +1637,34 @@ pub fn admit_dispatch(
 // ---------------------------------------------------------------- decision (pure)
 
 pub fn meter_state(row: Option<&ProjectedWindow>, hold_at: f64, burn_mode: bool) -> MeterDecision {
-    let cap = if burn_mode {
-        hold_at.min(DEFAULT_HOLD_AT_PCT)
-    } else {
-        hold_at
-    };
-    meter_state_with_cap(row, cap, burn_mode)
+    meter_state_with_burn(row, hold_at, burn_mode, false)
 }
 
-fn meter_state_with_cap(row: Option<&ProjectedWindow>, cap: f64, burn_mode: bool) -> MeterDecision {
-    let unknown = MeterDecision {
-        state: HOLD.to_owned(),
-        reason: "unknown".to_owned(),
-        gap_pts: None,
-        usage_percent: None,
-        elapsed_pct: None,
-        observed_at: None,
-        reset_at: None,
-        burn_mode,
-    };
-    let Some(r) = row else {
-        return unknown;
-    };
-    if r.freshness != "fresh" {
-        return unknown;
-    }
-    let used = r.usage_percent.filter(|x| x.is_finite());
-    let gap = r.pace.gap_pts.filter(|x| x.is_finite());
-    let elapsed = r.pace.elapsed_pct.filter(|x| x.is_finite());
-    let (Some(used), Some(gap), Some(elapsed)) = (used, gap, elapsed) else {
-        return unknown;
-    };
-    if r.pace.level == "unknown" || used < 0.0 || !(0.0..=PCT_MAX).contains(&elapsed) {
-        return unknown;
-    }
-    let (state, reason) = if used >= cap {
-        (HOLD, "at_cap")
-    } else if gap > 0.0 && !burn_mode {
-        (HOLD, "over_pace")
-    } else {
-        (OPEN, "at_or_under_pace")
-    };
+fn meter_state_with_burn(
+    row: Option<&ProjectedWindow>,
+    hold_at: f64,
+    burn: bool,
+    auto_burn: bool,
+) -> MeterDecision {
+    let row = row.filter(|r| r.freshness == "fresh" && r.pace.level != "unknown");
+    let decision = fw_core::pacing::team_gate::evaluate_meter(
+        row.and_then(|r| r.usage_percent),
+        row.and_then(|r| r.pace.gap_pts),
+        row.and_then(|r| r.pace.elapsed_pct),
+        hold_at,
+        burn,
+        auto_burn,
+    );
+    let known = row.filter(|_| decision.usage_percent.is_some());
     MeterDecision {
-        state: state.to_owned(),
-        reason: reason.to_owned(),
-        gap_pts: Some(gap),
-        usage_percent: Some(used),
-        elapsed_pct: Some(elapsed),
-        observed_at: r.observed_at.filter(|x| x.is_finite()),
-        reset_at: r.reset_at.filter(|x| x.is_finite()),
-        burn_mode,
+        state: decision.state.to_owned(),
+        reason: decision.reason.to_owned(),
+        gap_pts: decision.gap_pts,
+        usage_percent: decision.usage_percent,
+        elapsed_pct: decision.elapsed_pct,
+        observed_at: known.and_then(|r| r.observed_at).filter(|x| x.is_finite()),
+        reset_at: known.and_then(|r| r.reset_at).filter(|x| x.is_finite()),
+        burn_mode: decision.burn_mode,
     }
 }
 
@@ -2058,16 +1999,7 @@ pub fn decide_with_throttle(
                         },
                         now,
                     );
-                let decision = if auto_burn {
-                    let cap = if settings.hold_at_pct == DEFAULT_HOLD_AT_PCT {
-                        PCT_MAX
-                    } else {
-                        settings.hold_at_pct
-                    };
-                    meter_state_with_cap(row, cap, true)
-                } else {
-                    meter_state(row, settings.hold_at_pct, burn)
-                };
+                let decision = meter_state_with_burn(row, settings.hold_at_pct, burn, auto_burn);
                 meters.insert(m.clone(), decision);
             }
         }
@@ -2511,4 +2443,12 @@ pub fn dedup_ordered(items: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+#[test]
+fn explicit_empty_pool_limits_fail_closed() {
+    for limits in [Value::Null, serde_json::json!({})] {
+        let pool = serde_json::json!({"agents": ["Worker"], "meters": [], "rate_limits": limits});
+        assert_eq!(parse_pool("workers", &pool), Err("pool_rate_limits_invalid"));
+    }
 }

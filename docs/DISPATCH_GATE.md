@@ -103,7 +103,7 @@ removes one (`null`).
 | `meters` | Required list of `<provider>/<window>` rows from `usage_status` (`anthropic`, `openai`, `gemini`, `antigravity_claude` × `five_hour`, `weekly`). Use an explicit `[]` for no metered quota. That pool stays open. |
 | `note` | Optional free text, up to 200 characters. |
 | `enabled` | Optional, default `true`. `false`: always open, never announced. |
-| `rate_limits` | Optional `{"requests": n, "tokens": n}` (either or both, whole numbers > 0) per `rate_window_s`. |
+| `rate_limits` | Optional `{"requests": n, "tokens": n}` (either or both, whole numbers > 0) per `rate_window_s`. Omit the field to disable limits. Both `null` and `{}` put the pool on hold with a configuration error. |
 | `failover` | Optional name of another pool to route overflow to while this one holds for pacing. |
 
 The built-in pool names and their meter defaults are listed below. The active agents and dispatchers
@@ -127,7 +127,9 @@ appears in `errors`.
 
 ## The decision
 
-Each meter is read from the usage view (`usage_status`, the same rows the MCP server serves):
+Each meter comes from the usage view (`usage_status`). The hook and MCP tool round elapsed
+percentage to one decimal place at observation time, subtract it from unrounded usage, then
+round the gap to one decimal place. Both steps use ties to even. The cap uses unrounded usage.
 
 | Meter reading | Meter state | Reason |
 |---|---|---|
