@@ -60,7 +60,14 @@ fn current(root: &Path) -> Option<Option<Config>> {
     Some(Some(stored.snapshot))
 }
 
-fn restore(root: &Path, archive: Archive) -> Option<Config> {
+struct Preview {
+    snapshot: Config,
+    current_revision: Option<u64>,
+    stale: bool,
+}
+
+/// Verify an archive. An older revision is still previewable, marked stale.
+fn restore(root: &Path, archive: Archive) -> Option<Preview> {
     if archive.service != SERVICE {
         return None;
     }
@@ -91,8 +98,16 @@ fn restore(root: &Path, archive: Archive) -> Option<Config> {
     {
         return None;
     }
-    snapshot.verify_after(previous.as_ref()).ok()?;
-    Some(snapshot)
+    let current_revision = previous.as_ref().map(|old| old.config_revision);
+    let stale = current_revision.is_some_and(|revision| snapshot.config_revision < revision);
+    if !stale {
+        snapshot.verify_after(previous.as_ref()).ok()?;
+    }
+    Some(Preview {
+        snapshot,
+        current_revision,
+        stale,
+    })
 }
 
 fn pack(root: &Path, now: u64) -> Option<String> {
@@ -107,7 +122,7 @@ fn pack(root: &Path, now: u64) -> Option<String> {
     .to_string();
     // Never offer a download that this route cannot read back.
     if content.len() > MAX_EXPORT_BODY_BYTES
-        || restore(root, serde_json::from_str(&content).ok()?)? != snapshot
+        || restore(root, serde_json::from_str(&content).ok()?)?.snapshot != snapshot
     {
         return None;
     }
@@ -132,7 +147,11 @@ pub(super) fn export(live: Option<&LiveServices>, now: DateTime<Utc>) -> Respons
 }
 
 pub(super) fn preview(live: Option<&LiveServices>, archive: Archive) -> Response {
-    let Some(snapshot) = live
+    let Some(Preview {
+        snapshot,
+        current_revision,
+        stale,
+    }) = live
         .and_then(|l| l.daemon_dir.as_deref())
         .and_then(|root| restore(root, archive))
     else {
@@ -142,7 +161,8 @@ pub(super) fn preview(live: Option<&LiveServices>, archive: Archive) -> Response
         200,
         &json!({
             "schema_version":SCHEMA_VERSION, "ok":true, "service":SERVICE,
-            "applied":false, "config":snapshot.config, "revision":snapshot.config_revision
+            "applied":false, "config":snapshot.config, "revision":snapshot.config_revision,
+            "current_revision":current_revision, "stale":stale
         }),
     )
 }

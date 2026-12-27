@@ -11,7 +11,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_archive_round_trip_preserves_settings_and_rejects_stale_revision() {
+    fn signed_archive_round_trip_preserves_settings_and_previews_older_revision_as_stale() {
         let temp = TempDir::new("archive-round-trip");
         let root = temp.path();
         let snapshot = seed(root, 1);
@@ -51,8 +51,22 @@ mod tests {
         let value: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(value["config"], snapshot.config);
         assert_eq!(value["applied"], false);
+        assert_eq!(value["stale"], false);
+        assert_eq!(value["current_revision"], 1);
         seed(root, 2);
-        assert!(restore(root, serde_json::from_str(content).unwrap()).is_none());
+        let stored = storage::read(&root.join("config-sync.json"), MAX_BYTES).unwrap();
+        let response = post(IMPORT_SERVICE_PATH, content);
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value["stale"], true);
+        assert_eq!(value["revision"], 1);
+        assert_eq!(value["current_revision"], 2);
+        assert_eq!(value["applied"], false);
+        assert_eq!(value["config"], snapshot.config);
+        assert_eq!(
+            storage::read(&root.join("config-sync.json"), MAX_BYTES).unwrap(),
+            stored
+        );
     }
 
     #[test]

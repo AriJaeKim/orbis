@@ -97,6 +97,8 @@ struct IdleEntry {
 /// Bounded per-peer and global idle TLS 1.3 HTTP/1.1 keep-alive pool.
 pub(super) struct KeepAlivePool {
     generation: std::sync::atomic::AtomicU64,
+    // Wall time of the resume watcher's last pass. `None` until it runs.
+    beat: Mutex<Option<std::time::SystemTime>>,
     inner: Mutex<BTreeMap<PoolKey, VecDeque<IdleEntry>>>,
     max_per_peer: usize,
     max_total: usize,
@@ -107,6 +109,7 @@ impl KeepAlivePool {
     pub(super) fn new(max_per_peer: usize, max_total: usize, idle_ttl: Duration) -> Self {
         Self {
             generation: Default::default(),
+            beat: Mutex::default(),
             inner: Mutex::new(BTreeMap::new()),
             max_per_peer,
             max_total,
@@ -121,7 +124,16 @@ impl KeepAlivePool {
         });
     }
 
+    pub(super) fn mark_beat(&self, at: std::time::SystemTime) {
+        *self.beat.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+    }
+
     pub(super) fn take(&self, key: &PoolKey, until: Instant) -> Option<PeerTlsStream> {
+        // After a suspend, a request can run before the watcher thread does.
+        let beat = *self.beat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(beat) = beat {
+            self.observe_gap(std::time::SystemTime::now().duration_since(beat));
+        }
         let now = Instant::now();
         let mut map = self
             .inner
@@ -148,6 +160,7 @@ impl KeepAlivePool {
         let now = std::time::SystemTime::now();
         self.observe_gap(now.duration_since(*previous));
         *previous = now;
+        self.mark_beat(now);
     }
 
     pub(super) fn observe_gap(&self, gap: Result<Duration, std::time::SystemTimeError>) {
@@ -221,6 +234,7 @@ pub(super) fn watch_resume(pool: &'static KeepAlivePool) {
     static WATCH: OnceLock<()> = OnceLock::new();
     WATCH.get_or_init(|| {
         let mut previous = std::time::SystemTime::now();
+        pool.mark_beat(previous);
         let _ = std::thread::Builder::new().name("fw-peer-resume".into()).spawn(move || {
             loop {
                 pool.heartbeat(&mut previous);

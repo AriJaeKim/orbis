@@ -1,6 +1,7 @@
 use super::*;
 pub(super) mod outbox;
 pub(super) mod wake;
+use outbox::Delivery;
 use crate::{
     live_routes::LiveServices,
     t3_chat::transfer,
@@ -71,10 +72,7 @@ pub(crate) fn receive(
         return Err(NO_LINK);
     }
     let released = matches!(&message, Message::Checkpoint(r) if r.released() && r.checkpoint.resumed_thread_id.is_none());
-    update(root, |rows| match message {
-        Message::Checkpoint(record) => accept(rows, &node, sender, *record),
-        Message::Cancel { cancel } => cancel_mirror(rows, &node, sender, cancel),
-    })?;
+    update(root, |rows| apply(root, rows, &node, sender, message))?;
     if released {
         wake::signal();
     }
@@ -125,7 +123,7 @@ pub(crate) fn action(
             if rows.iter().any(|r| r.checkpoint.source_thread_id == *id) {
                 return Err(STALE);
             }
-            outbox::check_new(root, id)?;
+            outbox::check_new(root, id, &record.standby)?;
             rows.push(record.clone());
             Ok(())
         })?;
@@ -137,11 +135,12 @@ pub(crate) fn action(
     if scope == "scope=t3_forget" {
         let notified = if !r.released() {
             let pending = outbox::enqueue(root, &node, r)?;
-            outbox::retry(b, root, &node, Some(&pending))
+            outbox::retry(b, root, &node, Some(&pending), &mut Default::default())
         } else {
             forget(root, &node, r)?;
             // The user can forget before the first periodic receipt push.
-            r.originated_here || send(b, root, &r.checkpoint.source_node, r, false, || true)
+            r.originated_here
+                || send(b, root, &r.checkpoint.source_node, r, false, || true) == Delivery::Acked
         };
         return Ok(json!({"forgotten":true, "peer_notified":notified}));
     }
@@ -310,25 +309,21 @@ fn send(
     message: &impl Serialize,
     healthy: bool,
     current: impl Fn() -> bool,
-) -> bool {
+) -> Delivery {
     if !linked(b, root, name, healthy) {
-        return false;
+        return Delivery::Unreachable;
     }
     let Some(endpoint) = b.transfer_link(name, healthy) else {
-        return false;
+        return Delivery::Unreachable;
     };
     let store = ToggleStore::new(root);
-    matches!(
-        crate::tailnet_dispatch::request(
-            &store,
-            &endpoint,
-            "/v1/peers?scope=t3_checkpoints",
-            Some(message),
-            || (b.transfer_link(name, healthy).as_ref() == Some(&endpoint) && current())
-                .then_some(()),
-        ),
-        Some((200, _))
-    )
+    outbox::classify(crate::tailnet_dispatch::request(
+        &store,
+        &endpoint,
+        "/v1/peers?scope=t3_checkpoints",
+        Some(message),
+        || (b.transfer_link(name, healthy).as_ref() == Some(&endpoint) && current()).then_some(()),
+    ))
 }
 
 pub(super) fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {

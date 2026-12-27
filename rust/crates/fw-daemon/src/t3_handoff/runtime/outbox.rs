@@ -1,8 +1,15 @@
 //! Write intent before forgetting. A crash between the two writes leaves the
 //! mirror authoritative, so never deliver while its source record still exists.
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 const QUEUE: &str = "t3-handoff-cancels.json";
+/// An undeliverable cancel is dropped after this long.
+pub(in crate::t3_handoff) const CANCEL_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+pub(in crate::t3_handoff) const PASS_ATTEMPTS: usize = 64;
+const PASS_BUDGET: Duration = Duration::from_secs(20);
+const BACKOFF_BASE_SECS: u64 = 30;
+const BACKOFF_MAX_SECS: u64 = 15 * 60;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +18,55 @@ pub(in crate::t3_handoff) struct Pending {
     standby: String,
     id: String,
     epoch: u64,
+    #[serde(default = "now_secs")]
+    pub(in crate::t3_handoff) queued_at_secs: i64,
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+impl Pending {
+    fn expired(&self) -> bool {
+        now_secs().saturating_sub(self.queued_at_secs) >= CANCEL_TTL_SECS
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(in crate::t3_handoff) enum Delivery {
+    Acked,
+    /// The peer holds a different epoch and will never accept this message.
+    Stale,
+    Refused,
+    Unreachable,
+}
+
+pub(in crate::t3_handoff) fn classify(reply: Option<(u16, Vec<u8>)>) -> Delivery {
+    match reply {
+        Some((200, _)) => Delivery::Acked,
+        Some((409, body)) if body.windows(STALE.len()).any(|w| w == STALE.as_bytes()) => {
+            Delivery::Stale
+        }
+        Some(_) => Delivery::Refused,
+        None => Delivery::Unreachable,
+    }
+}
+
+/// Per-peer delay after transport failures. In memory: a restart probes again.
+#[derive(Default)]
+pub(in crate::t3_handoff) struct Backoff(BTreeMap<String, (u32, Instant)>);
+
+impl Backoff {
+    fn blocked(&self, peer: &str, now: Instant) -> bool {
+        self.0.get(peer).is_some_and(|(_, until)| now < *until)
+    }
+
+    fn fail(&mut self, peer: &str, now: Instant) {
+        let entry = self.0.entry(peer.into()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let secs = BACKOFF_BASE_SECS << (entry.0 - 1).min(8);
+        entry.1 = now + Duration::from_secs(secs.min(BACKOFF_MAX_SECS));
+    }
 }
 
 pub(in crate::t3_handoff) fn read(root: &Path) -> Result<Vec<Pending>> {
@@ -33,7 +89,7 @@ pub(in crate::t3_handoff) fn read(root: &Path) -> Result<Vec<Pending>> {
     Ok(items)
 }
 
-fn save(root: &Path, items: &[Pending]) -> Result<()> {
+pub(in crate::t3_handoff) fn save(root: &Path, items: &[Pending]) -> Result<()> {
     let bytes = serde_json::to_vec(items).map_err(|_| UNAVAILABLE)?;
     if bytes.len() > MAX_BYTES {
         return Err("t3_cancel_capacity");
@@ -41,8 +97,13 @@ fn save(root: &Path, items: &[Pending]) -> Result<()> {
     storage::atomic_private(&root.join(QUEUE), &bytes).map_err(|_| UNAVAILABLE)
 }
 
-pub(super) fn check_new(root: &Path, id: &str) -> Result<()> {
-    if read(root)?.iter().any(|p| p.id == id) {
+/// Only the standby with an outstanding cancel is blocked. Its receiver rejects
+/// anything at or below the cancelled epoch, so other standbys are unaffected.
+pub(in crate::t3_handoff) fn check_new(root: &Path, id: &str, standby: &str) -> Result<()> {
+    if read(root)?
+        .iter()
+        .any(|p| p.id == id && p.standby == standby && !p.expired())
+    {
         return Err("t3_cancel_pending");
     }
     Ok(())
@@ -59,14 +120,35 @@ pub(in crate::t3_handoff) fn enqueue(root: &Path, node: &str, r: &Record) -> Res
             standby: r.standby.clone(),
             id: r.checkpoint.source_thread_id.clone(),
             epoch: r.checkpoint.epoch,
+            queued_at_secs: now_secs(),
         };
         let mut items = read(root)?;
-        items.retain(|p| p.id != pending.id);
+        items.retain(|p| p.id != pending.id || p.standby != pending.standby);
         items.push(pending.clone());
         save(root, &items)?;
         rows.remove(i);
         Ok(pending)
     })
+}
+
+// Persist each outcome at once so a later failure or crash cannot lose it.
+// `requeue` moves a refused entry to the back so it cannot starve the others.
+fn settle(root: &Path, item: &Pending, requeue: bool) -> Result<()> {
+    for _ in 0..100 {
+        if let Some(_guard) = storage::lock(&root.join(LOCK)).map_err(|_| UNAVAILABLE)? {
+            let mut items = read(root)?;
+            if let Some(i) = items.iter().position(|p| p == item) {
+                let found = items.remove(i);
+                if requeue {
+                    items.push(found);
+                }
+                save(root, &items)?;
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err("t3_busy")
 }
 
 // A single sender across processes prevents a delayed duplicate from
@@ -75,7 +157,9 @@ pub(in crate::t3_handoff) fn deliver(
     root: &Path,
     node: &str,
     only: Option<&Pending>,
-    mut notify: impl FnMut(&str, Cancel) -> bool,
+    backoff: &mut Backoff,
+    now: Instant,
+    mut notify: impl FnMut(&str, Cancel) -> Delivery,
 ) -> Result<bool> {
     storage::verify_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
     let _sender = storage::lock(&root.join("t3-cancel-delivery.lock"))
@@ -85,42 +169,63 @@ pub(in crate::t3_handoff) fn deliver(
         let _guard = storage::lock(&root.join(LOCK))
             .map_err(|_| UNAVAILABLE)?
             .ok_or("t3_busy")?;
-        (read(root)?, load(root)?)
+        let mut items = read(root)?;
+        let total = items.len();
+        items.retain(|p| !p.expired());
+        if items.len() != total {
+            save(root, &items)?;
+        }
+        (items, load(root)?)
     };
-    let mut ack = Vec::new();
+    let deadline = Instant::now() + PASS_BUDGET;
+    let mut attempts = 0;
+    let mut down = BTreeSet::new();
+    let mut acked = false;
     for p in &items {
         if p.source != node
             || only.is_some_and(|one| one != p)
-            || rows
-                .iter()
-                .any(|r| r.originated_here && r.checkpoint.same(node, &p.id))
+            || down.contains(&p.standby)
+            || backoff.blocked(&p.standby, now)
+            || rows.iter().any(|r| {
+                r.originated_here
+                    && r.checkpoint.same(node, &p.id)
+                    && r.standby == p.standby
+                    && r.checkpoint.epoch >= p.epoch
+            })
         {
             continue;
         }
-        if notify(
+        if attempts == PASS_ATTEMPTS || Instant::now() >= deadline {
+            break;
+        }
+        attempts += 1;
+        let outcome = notify(
             &p.standby,
             Cancel {
                 source_thread_id: p.id.clone(),
                 epoch: p.epoch,
             },
-        ) {
-            ack.push(p);
+        );
+        if outcome == Delivery::Unreachable {
+            down.insert(p.standby.clone());
+            backoff.fail(&p.standby, now);
+            continue;
         }
+        backoff.0.remove(&p.standby);
+        settle(root, p, outcome == Delivery::Refused)?;
+        acked |= outcome == Delivery::Acked;
     }
-    if ack.is_empty() {
-        return Ok(false);
-    }
-    let _guard = storage::lock(&root.join(LOCK))
-        .map_err(|_| UNAVAILABLE)?
-        .ok_or("t3_busy")?;
-    let mut current = read(root)?;
-    current.retain(|p| !ack.contains(&p));
-    save(root, &current)?;
-    Ok(true)
+    Ok(acked)
 }
 
-pub(super) fn retry(b: &WorkloadBalancer, root: &Path, node: &str, only: Option<&Pending>) -> bool {
-    deliver(root, node, only, |peer, cancel| {
+pub(super) fn retry(
+    b: &WorkloadBalancer,
+    root: &Path,
+    node: &str,
+    only: Option<&Pending>,
+    backoff: &mut Backoff,
+) -> bool {
+    deliver(root, node, only, backoff, Instant::now(), |peer, cancel| {
         send(b, root, peer, &json!({"cancel":cancel}), false, || true)
     })
     .unwrap_or(false)
@@ -132,12 +237,13 @@ pub(super) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
         .name("fw-t3-cancels".into())
         .spawn(move || {
             let Ok(root) = root(&live) else { return };
+            let mut backoff = Backoff::default();
             while let Some(b) = weak.upgrade() {
                 if read(root).is_ok_and(|items| !items.is_empty())
                     && let Ok(node) = local(&live)
                 {
                     b.refresh_links();
-                    retry(&b, root, &node, None);
+                    retry(&b, root, &node, None, &mut backoff);
                 }
                 drop(b);
                 std::thread::sleep(Duration::from_secs(15));

@@ -7,6 +7,7 @@ use std::path::Path;
 
 mod runtime;
 mod view;
+mod watermark;
 pub(crate) use runtime::{shutdown, start};
 pub(crate) use view::{ViewCache, action, receive, reload, view};
 #[cfg(test)]
@@ -302,6 +303,33 @@ fn cancel_mirror(rows: &mut Vec<Record>, local: &str, sender: &str, cancel: Canc
     }
     rows.remove(i);
     Ok(())
+}
+
+/// Apply one authenticated peer message while the checkpoint lock is held.
+fn apply(
+    root: &Path,
+    rows: &mut Vec<Record>,
+    local: &str,
+    sender: &str,
+    message: Message,
+) -> Result<()> {
+    match message {
+        Message::Checkpoint(record) => {
+            let c = &record.checkpoint;
+            if c.source_node == sender
+                && watermark::cancelled(root, sender, &c.source_thread_id, c.epoch)?
+            {
+                return Err(STALE);
+            }
+            accept(rows, local, sender, *record)
+        }
+        Message::Cancel { cancel } => {
+            // Recorded first: a cancel can arrive before the checkpoint it
+            // cancels, and a crash here only repeats the delivery.
+            watermark::record(root, sender, &cancel.source_thread_id, cancel.epoch)?;
+            cancel_mirror(rows, local, sender, cancel)
+        }
+    }
 }
 
 /// Only the original sender may publish a mirror or release. Only the

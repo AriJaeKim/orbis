@@ -291,7 +291,9 @@ local project and request ID for a manual retry. Never manually restart the arch
 
 Choose **Cancel mirror** on the source before stopping starts. Choose **Forget checkpoint**
 on either computer after a successful resume. This removes the local checkpoint and leaves
-both T3 threads intact. The source sends a cancellation to the standby when linked.
+both T3 threads intact. The source sends a cancellation to the standby when linked. An undelivered cancellation
+expires after seven days. Until then, that thread cannot be mirrored again to the same standby.
+The standby remembers recent cancellations and rejects older checkpoints for them.
 Finished entries expire after 30 days on the next store update. Shutdown waits up to
 1.5 seconds for transfers. The next start retries pending stops.
 
