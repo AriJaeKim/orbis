@@ -134,6 +134,41 @@ fn fixture() -> (TempDir, WebHostConfig, Arc<Recorder>) {
 }
 
 #[test]
+fn recorded_dispatch_binds_the_persisted_thread_to_loopback() {
+    #[derive(Default)]
+    struct Windows(Mutex<Vec<Option<String>>>);
+    impl PromptExecutor for Windows {
+        fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+            let endpoint = &default_loopback_prompt_endpoints()[0];
+            let (packet, _) = loopback_text::packet(req, endpoint)?;
+            self.0.lock().unwrap().push(packet.prompt_window);
+            Recorder::default().execute(req)
+        }
+    }
+    let (_root, cfg, _) = fixture();
+    let windows = Arc::new(Windows::default());
+    let cfg = cfg.with_prompt_executor(windows.clone());
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+    };
+    let threads = cfg.prompt_threads.as_ref().unwrap();
+    threads.lock().unwrap().create_thread(crate::threads::NewThread {
+        id: Some("second".into()), title: "second".into(), provider: "claude".into(),
+        model: "claude-sonnet-4-5".into(), project_id: None,
+    }, Utc::now()).unwrap();
+    for (id, prompt) in [(ID, "same"), ("second", "same"), (ID, "later")] {
+        let body = json!({"prompt":prompt, "thread_id":id, "record_in_thread":true}).to_string();
+        let response = respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), Utc::now());
+        assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+    }
+    let keys = windows.0.lock().unwrap();
+    assert_eq!(keys.len(), 3);
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[0], keys[2]);
+}
+
+#[test]
 fn prompt_completion_confirms_model_without_inventing_usage() {
     let (_root, cfg, _) = fixture();
     let snap = Snapshot {

@@ -460,13 +460,11 @@ impl Session {
             Ok(secrets::redact_string(reply.trim()))
         };
         let reply = outputs.merge(parsed, &images, runner.media_state.as_deref())?;
-        if let Some(actual) = model.as_deref() {
-            usage["model"] = json!(actual);
-        }
         let ms = elapsed_millis_u64(started);
         store.push_event(
             &self.prompt,
-            PromptTraceEvent::new("done", "Done", "", "ok", ms).with_execution(usage),
+            PromptTraceEvent::new("done", "Done", "", "ok", ms)
+                .with_execution(json!({"model": model, "usage": usage})),
         );
         Ok(PromptExecutionOutput {
             reply,

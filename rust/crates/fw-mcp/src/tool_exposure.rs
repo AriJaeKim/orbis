@@ -275,11 +275,14 @@ fn rank_tools<'a>(
         identifiers.push(SCHEDULE_TOOL);
     }
     let terms: BTreeSet<_> = identifiers.iter().copied().map(stem_english).collect();
-    let documents: Vec<_> = tools
-        .iter()
-        .filter(|tool| tool.enabled && tool.name != TOOL_SEARCH && tool.name != TOOL_CALL)
-        .map(SearchDocument::new)
-        .collect();
+    let eligible = tools.iter()
+        .filter(|tool| tool.enabled && tool.name != TOOL_SEARCH && tool.name != TOOL_CALL);
+    if proxy {
+        if let Some(exact) = eligible.clone().find(|tool| tool.name == query.trim()) {
+            return vec![exact];
+        }
+    }
+    let documents: Vec<_> = eligible.map(SearchDocument::new).collect();
     if documents.is_empty() {
         return Vec::new();
     }
@@ -486,12 +489,7 @@ mod tests {
     #[test]
     fn starts_with_core_tools_only() {
         let exposure = ToolExposure::new();
-        for name in [
-            "orchestrator_capabilities",
-            "delegate_task",
-            "task_status",
-            TOOL_SEARCH,
-        ] {
+        for name in ["orchestrator_capabilities", "delegate_task", "task_status", TOOL_SEARCH] {
             assert!(exposure.is_listed("s", name, ToolExposureMode::Deferred));
         }
         assert!(!exposure.is_listed("s", "usage_status", ToolExposureMode::Deferred));
@@ -530,6 +528,11 @@ mod tests {
         let mut exposure = ToolExposure::new();
         let out = exposure.search("s", "task_list", ToolExposureMode::Deferred, &tools);
         assert_eq!(names(&out), ["task_list", "my_task_list_helper", "alpha"]);
+        let proxy = ToolExposureMode::DeferredProxy;
+        let out = exposure.search("s", " TASK_LIST ", proxy, &tools);
+        assert_eq!(names(&out), ["task_list"]);
+        assert_eq!(out.tools[0].input_schema.as_ref(), Some(&tools[2].input_schema));
+        assert!(exposure.search("s", "task", proxy, &tools).tools.len() > 1);
     }
 
     #[test]
@@ -601,9 +604,11 @@ mod tests {
             .unwrap()
             .enabled = false;
         let mut exposure = ToolExposure::new();
+        for name in ["usage_status", TOOL_SEARCH, TOOL_CALL] {
+            assert!(!names(&exposure.search("s", name, ToolExposureMode::DeferredProxy, &tools)).contains(&name));
+        }
         let out = exposure.search(
-            "s",
-            "tool usage call search",
+            "s", "tool usage call search",
             ToolExposureMode::Deferred,
             &tools,
         );

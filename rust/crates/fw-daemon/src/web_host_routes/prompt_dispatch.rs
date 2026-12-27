@@ -454,6 +454,7 @@ pub(super) fn dispatch(
     if let Some((store, id)) = trace_store.zip(prompt_id.as_deref()) {
         store.bind_thread(id, turn.active.as_ref().map(|active| active.id.as_str()));
     }
+    let _window = loopback_text::WindowScope::enter(turn.recorded_window.take(), prompt_id.clone());
     let _live = cli_prompt_runner::live::Scope::enter(
         config.filter(|cfg| !cfg.scheduled_turn),
         turn.active.as_ref().map(|active| active.id.clone()),

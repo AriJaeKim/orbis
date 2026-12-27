@@ -16,6 +16,7 @@ pub(super) struct PromptTurn<'a> {
     pub(super) asynchronous: bool,
     /// Context window the recorded history was sized for, when one target is known.
     pub(super) history_window: Option<u64>,
+    pub(super) recorded_window: Option<loopback_text::RecordedWindow>,
     pub(super) delegation: Option<crate::http::PromptDelegation<'a>>,
     pub(super) unthreaded: Option<UnthreadedPrompt<'a>>,
     pub(super) restore_reservation: Option<crate::storage::FileLock>,

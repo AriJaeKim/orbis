@@ -234,6 +234,22 @@ fn pr_routes_watch_list_logs_rerun_and_unwatch() {
     let logs = body(&r).to_string();
     assert!(logs.contains("error: boom"));
     assert!(!logs.contains(concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")));
+    let fetch = |view: &str| send_session(
+        Some(&svc), &get(&format!("/v1/prs/{id}/ci-logs?view={view}"), &hdr),
+    );
+    assert_eq!(body(&fetch("full")), body(&r));
+    let compact = fetch("diagnostic");
+    assert_eq!(compact.status, 200);
+    assert!(compact.body.len() <= 2048);
+    let summary = body(&compact);
+    assert_eq!(summary["runs"][0]["run_id"], 555);
+    assert_eq!(summary["runs"][0]["class"], "unknown");
+    assert!(summary["runs"][0].get("log").is_none());
+    assert!(summary["expand"].as_str().unwrap().contains("view=full"));
+    assert!(!summary.to_string().contains("abcdefghijklmnopqrstuvwxyz0123456789"));
+    for invalid in ["other", "full&view=diagnostic"] {
+        assert_eq!(fetch(invalid).status, 400);
+    }
     let r = send_session(
         Some(&svc),
         &get(&format!("/v1/prs/{id}/ci-logs?run_id=0"), &hdr),

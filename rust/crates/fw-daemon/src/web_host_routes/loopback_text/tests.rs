@@ -550,6 +550,37 @@ fn rejected_loopback_launch_leaves_terminal_delivery_to_cancellation() {
 }
 
 #[test]
+fn recorded_windows_follow_thread_and_clear_even_with_identical_prompts_or_trimmed_history() {
+    let endpoint = &default_loopback_prompt_endpoints()[0];
+    let key = |req: &ResolvedPromptRequest| packet(req, endpoint).unwrap().0.prompt_window.unwrap();
+    let req = request();
+    let detached = key(&req);
+    let recorded = |thread: &str, generation: &str, req: &ResolvedPromptRequest| {
+        let _scope = WindowScope::enter(Some(RecordedWindow::new(thread, generation)), req.prompt_id.clone());
+        key(req)
+    };
+    let first = recorded("a", "created", &req);
+    assert_ne!(first, detached);
+    assert_ne!(first, recorded("b", "created", &req));
+    assert_ne!(first, recorded("a", "cleared", &req));
+    let next = ResolvedPromptRequest {
+        prompt: "Follow up".into(),
+        prompt_id: Some("other-turn".into()),
+        history: vec![ChatMessage::user("Different retained history")],
+        ..request()
+    };
+    assert_eq!(first, recorded("a", "created", &next));
+    assert_eq!(key(&req), detached);
+    let _outer = WindowScope::enter(Some(RecordedWindow::new("a", "created")), req.prompt_id.clone());
+    assert_ne!(key(&next), first);
+    {
+        let _nested = WindowScope::enter(None, req.prompt_id.clone());
+        assert_eq!(key(&req), detached);
+    }
+    assert_eq!(key(&req), first);
+}
+
+#[test]
 fn distinct_loopback_threads_do_not_share_a_generation_nonce() {
     let endpoint = &default_loopback_prompt_endpoints()[0];
     let req_a = ResolvedPromptRequest {

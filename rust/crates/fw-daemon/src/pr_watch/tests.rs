@@ -438,10 +438,7 @@ fn ci_logs_fetch_failed_runs_and_redact_secrets() {
         }),
     );
     let (watcher, _) = watcher(gh.clone());
-    let id = watcher.watch(URL, None, now()).unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = watcher.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
     let logs = watcher.ci_logs(&id, None, None).unwrap();
     assert_eq!(logs["source"], "run_log_failed");
     let runs = logs["runs"].as_array().unwrap();
@@ -451,6 +448,9 @@ fn ci_logs_fetch_failed_runs_and_redact_secrets() {
     assert!(!log.contains("MIIabc"), "private key must be redacted: {log}");
     assert_eq!(runs[0]["truncated"], true);
     assert_eq!(runs[1]["error"], "gh_failed");
+    let compact = diagnostic_view(logs);
+    assert_eq!(compact["runs"][1]["error"], "gh_failed");
+    assert!(!compact.to_string().contains("MIIabc"));
     assert_eq!(watcher.ci_logs("pr_nope", None, None).unwrap_err().status, 404);
     assert_eq!(
         watcher.ci_logs(&id, Some(0), None).unwrap_err().code,
@@ -467,13 +467,14 @@ fn ci_logs_fall_back_to_pr_checks_without_failed_runs() {
         truncated: false,
     }));
     let (watcher, _) = watcher(gh);
-    let id = watcher.watch(URL, None, now()).unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = watcher.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
     let logs = watcher.ci_logs(&id, None, Some(10)).unwrap();
     assert_eq!(logs["source"], "pr_checks");
     assert!(logs["checks"].as_str().unwrap().contains("pending"));
+    let compact = diagnostic_view(logs);
+    assert_eq!(compact["source"], "pr_checks");
+    assert_eq!(compact["action"], "inspect_checks");
+    assert!(compact["untrusted_preview"].as_str().unwrap().contains("build pending"));
 }
 
 #[test]
