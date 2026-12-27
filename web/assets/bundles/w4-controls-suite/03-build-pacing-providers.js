@@ -257,7 +257,17 @@
       if (needs) {
         lines.push("if (-not (Get-Command " + needs + " -ErrorAction SilentlyContinue)) { throw '" + needs + " is required first.' }");
       }
-      lines.push(def.ps, "Write-Host 'Verifying " + def.name + "...'", def.verifyPs || def.verify, "Write-Host 'Done.'");
+      // A PowerShell wrapper may leave a stale native code or mask a failure in $?.
+      lines.push(
+        "$global:LASTEXITCODE = 0",
+        def.ps,
+        'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Install failed (exit $LASTEXITCODE)." }',
+        "Write-Host 'Verifying " + def.name + "...'",
+        "$global:LASTEXITCODE = 0",
+        def.verifyPs || def.verify,
+        'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Verification failed (exit $LASTEXITCODE)." }',
+        "Write-Host 'Done.'"
+      );
     } else {
       lines = [
         "#!/usr/bin/env bash",

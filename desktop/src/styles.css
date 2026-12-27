@@ -16,6 +16,11 @@
   font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; font-size: 14px; line-height: 1.45;
   color: var(--text); background: var(--bg); color-scheme: dark;
 }
+:root[data-theme-mode="light"] {
+  --bad: #B02429;
+  --bad-soft: rgba(176, 36, 41, 0.10);
+  --bad-line: rgba(176, 36, 41, 0.30);
+}
 @media (pointer: coarse), (prefers-reduced-transparency: reduce) {
   :root { --popover-scrim-bg: var(--panel); --popover-scrim-filter: none; }
 }
