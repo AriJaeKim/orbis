@@ -18,7 +18,7 @@ fn options() -> gix::open::Options {
 impl Repository {
     /// Require the checkout itself, not a bare repo or a directory inside a checkout.
     pub fn open(root: &Path) -> Option<Self> {
-        let repo = options().open(root).ok()?;
+        let repo = gix::open_opts(root, options()).ok()?;
         if repo.is_bare() || repo.workdir()?.canonicalize().ok()? != root.canonicalize().ok()? {
             return None;
         }
@@ -28,7 +28,7 @@ impl Repository {
     /// Read through the already validated private admin directory, never a second
     /// lookup through a potentially changed checkout .git file.
     pub fn from_git_dir(dir: &Path) -> Option<Self> {
-        let repo = options().open_path_as_is(true).open(dir).ok()?;
+        let repo = gix::open_opts(dir, options().open_path_as_is(true)).ok()?;
         (repo.git_dir().canonicalize().ok()? == dir.canonicalize().ok()?).then_some(Self(repo))
     }
 
