@@ -7,6 +7,15 @@ mod pipes;
 pub(crate) mod warm;
 use pipes::{NonWsTracker, confirm_input, pump_stdout_pipe, record_cli_stream_outcome, write_input};
 
+fn cold_launch_trace(cmd: &mut Command) -> fw_core::trace_context::Span {
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Delegate);
+    trace.set_success(false);
+    cmd.env("TRACEPARENT", trace.context().traceparent())
+        .env("TRACESTATE", trace.context().tracestate());
+    trace
+}
+
 impl StdCliPromptRunner {
     /// Environment used to find the provider's own config files.
     fn config_env(&self, key: &str) -> Option<OsString> {
@@ -358,6 +367,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         let outputs = generated_media::Outputs::new(
             program, image_base, private_home.as_ref().map(|h| h.path()),
         );
+        // Per-turn IDs must never enter the reusable warm session key.
+        let mut launch_trace = cold_launch_trace(&mut cmd);
         let mut child = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -743,6 +754,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         if let Some(plan) = &warm {
             plan.remember_cold(request, &raw_out, &reply);
         }
+        launch_trace.set_success(true);
         Ok(PromptExecutionOutput {
             reply,
             provider: request.provider.clone(),

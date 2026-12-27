@@ -403,3 +403,27 @@ fn stdout_backpressure_preserves_order_and_releases_on_cancel() {
     drop(rx);
     assert!(producer.join().unwrap());
 }
+
+#[test]
+fn trace_context_cold_launch_replaces_stale_environment() {
+    use fw_core::trace_context::{Hop, Span, TraceContext, current};
+
+    for (state, expected) in [("vendor=one", "vendor=one"), ("bad", "")] {
+        let upstream = TraceContext::parse(&TraceContext::root().traceparent(), state).unwrap();
+        let worker = Span::start(Hop::Daemon, Some(upstream));
+        let mut cmd = Command::new("fixture");
+        cmd.env("TRACEPARENT", "stale").env("TRACESTATE", "stale=value");
+        let trace = cold_launch_trace(&mut cmd);
+        let value = |key: &str| {
+            cmd.get_envs().find(|(k, _)| *k == key).unwrap().1.unwrap().to_str().unwrap()
+        };
+        let parent = worker.context().traceparent();
+        let outbound = value("TRACEPARENT");
+        assert_eq!(outbound, trace.context().traceparent());
+        assert_eq!(outbound[3..35], parent[3..35]);
+        assert_ne!(outbound[36..52], parent[36..52]);
+        assert_eq!(value("TRACESTATE"), expected);
+        drop(trace);
+        assert_eq!(current().as_ref(), Some(worker.context()));
+    }
+}
