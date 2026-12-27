@@ -1,6 +1,7 @@
 //! Only export this session’s workers and explicitly shared local projects.
 //! Never forward a local session, or aggregate remote rows into the outbound report.
 use super::*;
+mod thread_proxy;
 use crate::live_routes::LiveServices;
 use crate::model_catalog_routes::{LocalProbe, ModelCatalogProbe};
 use crate::resource_telemetry::ResourceTelemetry;
@@ -33,10 +34,13 @@ fn result_id(query: &str) -> Option<&str> {
 
 pub(super) fn local_transfer(head: &Head<'_>) -> bool {
     head.method == "POST" && matches!(head.query,
-        Some("scope=t3_mirror" | "scope=t3_resume" | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget"))
+        Some("scope=thread_proxy" | "scope=t3_mirror" | "scope=t3_resume" | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget"))
 }
 
 pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&LiveServices>) -> Response {
+    if head.query == Some("scope=thread_proxy") {
+        return thread_proxy::forward(head.body, b).unwrap_or_else(|e| e);
+    }
     let Some(live) = live else { return error(503, "t3_unavailable"); };
     let body = match parse_json_body_with_limit(head.body, 2048) {
         Ok(a) => a,
@@ -70,7 +74,7 @@ pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
         ("GET", Some("scope=local" | "scope=projects" | "scope=lease" | "scope=config_sync"))
         | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync"
-            | "scope=backlog_claim")) => true,
+            | "scope=backlog_claim" | "scope=thread_inspect" | "scope=thread_send")) => true,
         ("GET", Some(query)) => result_id(query).is_some(),
         _ => false,
     }
@@ -528,6 +532,16 @@ pub(super) fn respond(
             return error(403, "local_session_required");
         }
         return transfer(head,b,live);
+    }
+    if head.method == "POST" && matches!(head.query, Some("scope=thread_inspect" | "scope=thread_send")) {
+        let Some(names) = allowed_inbound_links(token, b, live, &sharing, false)
+            else { return error(403, "service_sharing_disabled") };
+        let [name] = names.as_slice() else { return error(403, "unlinked_peer") };
+        if let Err(response) = peer_verify::check_sender(toggles, verified, name, head) {
+            return response;
+        }
+        let Some(svc) = sessions else { return error(503, "sessions_unavailable") };
+        return thread_proxy::receive(head, svc, live).unwrap_or_else(|e| e);
     }
     if head.query.is_some() && allowed_inbound_links(token, b, live, &sharing,
         matches!(head.query, Some("scope=schedule" | "scope=lease" | "scope=lease_handoff"))).is_none() {

@@ -25,6 +25,7 @@ const MAX_WORKERS: usize = crate::workload_balancer::MAX_CONFIGURED_PEERS;
 // One shared wait budget, independent of the number of linked machines.
 const UI_WAIT: Duration = Duration::from_millis(2100);
 const MAX_ROWS: usize = 128;
+const MAX_RECENT: usize = 24;
 const TEXT_CHARS: usize = 180;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,11 +45,16 @@ struct Thread {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Host {
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    peer_id: Option<String>,
     host_id: String,
     host_name: String,
     is_local: bool,
     status: String,
     threads: Option<Vec<Thread>>,
+    // Keep the existing activity feed and its counts active-only.
+    #[serde(default)]
+    recent: Vec<Thread>,
     #[serde(default)]
     partial: bool,
 }
@@ -60,11 +66,13 @@ fn label(text: &str) -> String {
 impl Host {
     fn new(name: &str, local: bool, status: &str) -> Self {
         Self {
+            peer_id: (!local).then(|| name.into()),
             host_id: name.into(),
             host_name: host_label::short(name).unwrap_or(name).into(),
             is_local: local,
             status: status.into(),
             threads: None,
+            recent: Vec::new(),
             partial: false,
         }
     }
@@ -79,7 +87,9 @@ impl Host {
             row.model = row.model.as_deref().map(label);
             row.current_activity = row.current_activity.as_deref().map(label);
         }
-        self.threads = Some(rows);
+        let (recent, active) = rows.into_iter().partition(|r| r.status == "recent");
+        self.recent = recent;
+        self.threads = Some(active);
     }
 }
 
@@ -129,7 +139,7 @@ fn t3_rows(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Thread>> {
              FROM orchestration_v2_projection_runs
              WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
                AND completed_at IS NULL)
-         SELECT t.thread_id,t.title,t.updated_at,r.status,r.provider,
+         SELECT t.thread_id,t.title,t.updated_at,coalesce(r.status,'recent'),r.provider,
          coalesce({executed}, {selected}, {default_model}),
          coalesce({activity}, {summary},
                   (SELECT CASE i.type
@@ -142,9 +152,8 @@ fn t3_rows(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Thread>> {
                     END FROM orchestration_v2_projection_turn_items i
                     WHERE i.run_id=r.run_id AND i.status IN ('pending','running','waiting')
                     ORDER BY i.ordinal DESC LIMIT 1),t.project)
-         FROM open_runs r JOIN visible t ON r.thread_id=t.thread_id
-         WHERE r.priority=1
-         ORDER BY t.updated_at DESC,t.thread_id LIMIT ?1",
+         FROM visible t LEFT JOIN open_runs r ON r.thread_id=t.thread_id AND r.priority=1
+         ORDER BY r.status IS NULL,t.updated_at DESC,t.thread_id LIMIT ?1",
         active = t3_chat::ACTIVE,
         executed = text("r", "$.executedModel"),
         selected = text("r", "$.modelSelection.model"),
@@ -156,9 +165,8 @@ fn t3_rows(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Thread>> {
     let mut rows = stmt.query([MAX_ROWS as i64 + 1])?;
     let mut result = Vec::new();
     while let Some(r) = rows.next()? {
-        let Some(state) = status(&r.get::<_, String>(3)?) else {
-            continue;
-        };
+        let raw: String = r.get(3)?;
+        let state = status(&raw).unwrap_or("recent");
         let mut row = Thread::new(
             "t3",
             &r.get::<_, String>(0)?,
@@ -203,7 +211,7 @@ fn local(
                         } else {
                             match store.has_active_thread_prompt_lock(&thread.id) {
                                 Ok(true) => "running",
-                                Ok(false) => continue,
+                                Ok(false) => "recent",
                                 Err(_) => {
                                     host.partial = true;
                                     continue;
@@ -251,9 +259,14 @@ fn local(
             host.partial = true;
         }
     }
-    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    host.partial |= rows.len() > MAX_ROWS;
-    rows.truncate(MAX_ROWS);
+    rows.sort_by(|a, b| {
+        (a.status == "recent")
+            .cmp(&(b.status == "recent"))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    let active = rows.partition_point(|row| row.status != "recent");
+    host.partial |= active > MAX_ROWS;
+    rows.truncate(MAX_ROWS.min(active + MAX_RECENT));
     host.stamp(rows);
     host
 }
@@ -276,9 +289,20 @@ fn remote(name: &str, response: Option<(u16, Vec<u8>)>) -> Host {
             else {
                 return unavailable();
             };
-            let Some(rows) = host.threads else {
+            let Some(mut rows) = host.threads else {
                 return unavailable();
             };
+            if host
+                .recent
+                .iter()
+                .any(|r| r.status != "recent" || r.source == "delegate")
+                || rows
+                    .iter()
+                    .any(|r| status(&r.status) != Some(r.status.as_str()))
+            {
+                return unavailable();
+            }
+            rows.extend(host.recent);
             if !host.is_local
                 || host.status != "online"
                 || rows.len() > MAX_ROWS
@@ -286,7 +310,6 @@ fn remote(name: &str, response: Option<(u16, Vec<u8>)>) -> Host {
                     !r.is_local
                         || r.host_id != host.host_id
                         || !matches!(r.source.as_str(), "daemon" | "t3" | "delegate")
-                        || status(&r.status) != Some(r.status.as_str())
                         || r.thread_id.is_empty()
                         || r.thread_id.len() > 256
                         || r.updated_at.len() > 64
@@ -713,13 +736,22 @@ mod tests {
           CREATE TABLE orchestration_v2_projection_turn_items(run_id,type,status,ordinal);
           INSERT INTO orchestration_v2_projection_turn_items VALUES (1,'file_change','running',2);
           INSERT INTO projection_projects VALUES(1,'Workspace',NULL,NULL);
-          INSERT INTO orchestration_v2_projection_threads VALUES ('a',1,'Test','today','{}',NULL,NULL),('b',1,'Old','today','{}',NULL,1);
+          INSERT INTO orchestration_v2_projection_threads VALUES ('a',1,'Test','today','{}',NULL,NULL),('b',1,'Old','today','{}',NULL,1),('c',1,'Idle','tomorrow','{}',NULL,NULL);
           INSERT INTO orchestration_v2_projection_runs VALUES
           ('a',1,'running','codex','{"executedModel":3,"modelSelection":{"model":"active"},"currentActivity":{"id":2},"summary":false}',NULL,1),
           ('a',2,'queued','codex','{}',NULL,2), ('a',3,'completed','codex','{}',1,3), ('b',1,'running','codex','{}',NULL,4);
         "#).unwrap();
         let rows = t3_rows(&db).unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
+        let mut host = Host::new("test", true, "online");
+        host.stamp(rows.clone());
+        let payload = serde_json::to_vec(&json!({"schema_version":1,"hosts":[host]})).unwrap();
+        let peer = remote("Ariels-PC.example", Some((200, payload)));
+        assert_eq!(peer.threads.unwrap().len(), 1);
+        assert_eq!(peer.peer_id.as_deref(), Some("Ariels-PC.example"));
+        assert_eq!(peer.recent[0].thread_id, "c");
+        assert_eq!(peer.recent[0].host_name, "Ariels-PC");
+        assert!(!peer.recent[0].is_local);
         assert_eq!(rows[0].model.as_deref(), Some("active"));
         assert_eq!(rows[0].current_activity.as_deref(), Some("Editing files"));
     }
