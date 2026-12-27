@@ -23,7 +23,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
             WorkKind::Delegate
         }
         // Starts a T3 thread, like `Resource::T3Threads`.
-        Resource::Peers if query == Some("scope=t3_resume") => WorkKind::Job,
+        Resource::Peers if matches!(query, Some("scope=t3_resume" | "scope=thread_send" | "scope=thread_proxy")) => WorkKind::Job,
         Resource::DispatchT3 => WorkKind::Dispatch,
         Resource::CustomScriptRun(_) => WorkKind::Script,
         Resource::ScheduleRun(_) => WorkKind::Schedule,
@@ -237,6 +237,9 @@ mod tests {
             (Some("scope=schedule"), WorkKind::Delegate),
             (Some("scope=handoff"), WorkKind::Delegate),
             (Some("scope=t3_resume"), WorkKind::Job),
+            (Some("scope=thread_proxy"), WorkKind::Job),
+            (Some("scope=thread_send"), WorkKind::Job),
+            (Some("scope=thread_inspect"), WorkKind::Callback),
             (Some("scope=lease_handoff"), WorkKind::Callback),
             (Some("scope=t3_checkpoints"), WorkKind::Callback),
             (Some("scope=backlog_claim"), WorkKind::Callback),

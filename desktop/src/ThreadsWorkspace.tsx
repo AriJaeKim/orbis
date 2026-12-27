@@ -5,6 +5,7 @@
 
 import { DelegatePicker, type DelegatePickerProps } from "./DelegatePicker";
 import type { CSSProperties } from "react";
+import { PeerThreads } from "./components/PeerThreads";
 import { HostBadge } from "./HostBadge";
 import type { ThreadChange } from "./daemonApi";
 import { WindowedList } from "./chatViewport";
@@ -354,6 +355,8 @@ export function ThreadsWorkspaceDrawer({
           />
         </div>
       )}
+
+      {filter !== "archived" && <PeerThreads filter={filter} search={searchQuery} />}
 
       {statusText && (
         <div className="muted threads-status-text" role="status" style={{ fontSize: "12px" }}>
