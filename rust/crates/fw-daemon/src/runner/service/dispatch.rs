@@ -283,6 +283,7 @@ impl SessionService {
             emitted_at: now.to_rfc3339(),
             survivors: None,
         };
+        let parent = fw_core::trace_context::current();
         let spawn_failure = event.clone();
         let guard = sink.guard_launch(
             &run.id, &run.parent_thread_id, &run.provider, PermissionMode::ReadOnly,
@@ -290,6 +291,8 @@ impl SessionService {
         let worker = guard.map_err(std::io::Error::other).and_then(|guard| std::thread::Builder::new()
             .name("loopback-delegate".into())
             .spawn(move || {
+                use fw_core::trace_context::{Hop, Span};
+                let mut trace = Span::start(Hop::Delegate, parent);
                 let _live = guard.live;
                 let _permit = permit;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -304,6 +307,7 @@ impl SessionService {
                         Err(PromptError::Unavailable("delegate_cancelled".into()))
                     }
                 }));
+                trace.set_success(matches!(&result, Ok(Ok(output)) if !output.reply.trim().is_empty()));
                 signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&event.run_id);
                 if cancelled.load(std::sync::atomic::Ordering::Acquire) {

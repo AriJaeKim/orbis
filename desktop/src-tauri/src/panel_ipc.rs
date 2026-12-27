@@ -77,6 +77,7 @@ fn matches_route(pattern: &str, route: &str) -> bool {
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/fleet/threads", true),
+    ("GET", "/v1/traces/spans", true),
     ("POST", THREAD_PROXY, true),
     ("GET", "/v1/peers/identity", true),
     ("POST", "/v1/peers/identity/host", true),

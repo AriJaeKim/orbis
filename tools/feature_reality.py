@@ -141,13 +141,21 @@ def family_status(routes, registered, called):
     return LIVE if len(wired) == len(routes) else PARTIAL
 
 
+def jsx_uses(name, source):
+    """Follow a memo wrapper only when the wrapper itself appears in JSX."""
+    if re.search(rf"<{re.escape(name)}(?=[\s/>])", source):
+        return True
+    wrapper = rf"\bconst\s+(\w+)\s*=\s*memo\(\s*{re.escape(name)}\s*\)"
+    return "memo(" in source and any(re.search(rf"<{alias}(?=[\s/>])", source) for alias in re.findall(wrapper, source))
+
+
 def mounted(entry):
     """Follow relative runtime imports, checking component use at each JSX edge."""
     entry, pending, seen, deferred = entry.resolve(), [entry.resolve()], {}, []
     while pending or deferred:
         if not pending:
             ready = [t for t, ns in deferred if t not in seen and any(
-                re.search(rf"<{re.escape(n)}(?=[\s/>])", s) for n in ns for s in seen.values())]
+                jsx_uses(n, s) for n in ns for s in seen.values())]
             if not ready:
                 break
             pending.extend(ready)
@@ -185,7 +193,7 @@ def mounted(entry):
                         pending.append(target)
                         continue
                     local, haystacks = [lazy[2] if lazy else target.stem], (seen.values() if (lazy and lazy[1]) else (source,))
-                if not any(re.search(r"<" + re.escape(n) + r"(?=[\s/>])", t) for n in local for t in haystacks):
+                if not any(jsx_uses(n, t) for n in local for t in haystacks):
                     if not names and lazy and lazy[1]:
                         deferred.append((target, local))
                     continue

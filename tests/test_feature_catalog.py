@@ -296,6 +296,11 @@ class FeatureCatalogTests(unittest.TestCase):
             app.write_text(direct + "\n// <Chart />")
             (root / "App.test.tsx").write_text(direct + " render(<Chart />);")
             self.assertNotIn(panel.resolve(), reality.mounted(entry))
+            wrapped = direct + " const StableChart = memo(Chart);"
+            app.write_text(wrapped + " export const App = () => null;")
+            self.assertNotIn(panel.resolve(), reality.mounted(entry))
+            app.write_text(wrapped + " export const App = () => <StableChart />;")
+            self.assertIn(panel.resolve(), reality.mounted(entry))
             app.write_text(direct + " export const App = () => <Chart />;")
             self.assertIn(panel.resolve(), reality.mounted(entry))
             app.write_text('const { Panel: Chart } = lazyPanel(() => import("./ChartPanel"));\n'

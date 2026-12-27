@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { Profiler } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
@@ -79,4 +80,35 @@ it("groups live work by computer and keeps offline counts unknown", async () => 
   const other = screen.getByRole("region", { name: "Other" });
   expect(within(other).getByText("offline")).toBeTruthy();
   expect(other.textContent).not.toContain("0 active");
+});
+
+it("commits only changed poll results, including failure and recovery", async () => {
+  vi.useFakeTimers();
+  const commits = vi.fn();
+  const host = { host_id: "desk", host_name: "Desk", status: "online" };
+  const task = { thread_id: "1", source: "local", title: "Build", status: "running",
+    provider: null, model: null, current_activity: "Starting" };
+  let threads: typeof task[] = [];
+  vi.mocked(apiJson).mockImplementation(async () => ({ hosts: [{ ...host, threads: structuredClone(threads) }] }));
+  render(<Profiler id="fleet" onRender={commits}><FleetThreads /></Profiler>);
+  const tick = (ms = 5000) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  await tick(0);
+  expect(screen.getByText("0 active")).toBeTruthy();
+  commits.mockClear();
+  await tick();
+  await tick();
+  expect(apiJson).toHaveBeenCalledTimes(3);
+  expect(commits).toHaveBeenCalledTimes(0);
+  threads = [task];
+  await tick();
+  expect(screen.getByText("Starting")).toBeTruthy();
+  task.current_activity = "Testing";
+  await tick();
+  expect(screen.getByText("Testing")).toBeTruthy();
+  vi.mocked(apiJson).mockRejectedValueOnce(new Error("offline"));
+  await tick();
+  expect(screen.getByText(/unavailable/)).toBeTruthy();
+  await tick();
+  expect(screen.getByText("Testing")).toBeTruthy();
+  expect(commits).toHaveBeenCalledTimes(4);
 });

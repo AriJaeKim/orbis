@@ -107,7 +107,12 @@ impl SubprocessAgentRunner {
         };
         drop(consumed_release);
 
-        let child_env = prepare_delegate_env(plan, plan_env.as_ref(), request.permission_mode);
+        use fw_core::trace_context::{Hop, Span};
+        let mut trace = Span::outbound(Hop::Delegate);
+        trace.set_success(false);
+        let mut child_env = prepare_delegate_env(plan, plan_env.as_ref(), request.permission_mode);
+        child_env.insert("TRACEPARENT".into(), trace.context().traceparent().into());
+        child_env.insert("TRACESTATE".into(), trace.context().tracestate().into());
         // Never hand subscription state to an alternate allowlisted program.
         let quota = self.config.t3_quota.as_ref().filter(|_| {
             plan.program == request.provider.as_str() && plan.provider == request.provider
@@ -513,6 +518,7 @@ impl SubprocessAgentRunner {
             )));
         }
 
+        trace.set_success(true);
         Ok(RunHandle {
             run_id: request.run_id.clone(),
             state: DelegateState::Working,

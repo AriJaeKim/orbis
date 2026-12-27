@@ -860,13 +860,19 @@ fn probe_local_api_health(http_port: u16) -> Result<HealthProbeInfo, HealthProbe
     stream
         .set_write_timeout(Some(io_timeout))
         .map_err(|_| HealthProbeError::Io)?;
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Cli);
+    trace.set_success(false);
+    let trace_headers = trace.context().headers();
     let request = format!(
-        "GET {HEALTH_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {HEALTH_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n{trace_headers}\r\n"
     );
     stream
         .write_all(request.as_bytes())
         .map_err(|_| HealthProbeError::Io)?;
-    parse_health_response(&mut stream, Instant::now() + io_timeout)
+    let response = parse_health_response(&mut stream, Instant::now() + io_timeout);
+    trace.set_success(response.is_ok());
+    response
 }
 
 fn check_local_api(root: Option<&Path>, probe_live: bool) -> Check {
@@ -1482,7 +1488,11 @@ fn loopback_http_probe(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(SOAK_HTTP_READ_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(SOAK_HTTP_READ_TIMEOUT_SECS)));
 
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Cli);
+    trace.set_success(false);
+    let trace_headers = trace.context().headers();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{trace_headers}");
     if let Some(tok) = bearer_token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
@@ -1513,6 +1523,7 @@ fn loopback_http_probe(
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or("daemon_http_invalid_status")?;
     let parsed: Value = serde_json::from_str(body_str).map_err(|_| "daemon_http_invalid_json")?;
+    trace.set_success(status < 400);
     Ok((status, parsed, elapsed))
 }
 

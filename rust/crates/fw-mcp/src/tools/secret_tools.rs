@@ -411,8 +411,10 @@ fn loopback_post(
     let run_id = std::env::var_os(super::delegate_lineage::RUN_ID_ENV);
     let run_id =
         super::delegate_lineage::run_id_header(run_id.as_deref()).ok_or(DaemonError::InvalidRunId)?;
+    let trace_headers = fw_core::trace_context::mcp_headers();
     let request = format!(
-        "POST {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{run_id}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{run_id}Accept: application/json\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{trace_headers}\r\n{}",
         endpoint.addr,
         endpoint.token,
         body.len(),

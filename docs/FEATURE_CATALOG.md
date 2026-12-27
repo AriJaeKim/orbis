@@ -386,7 +386,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | Folder | TSX components |
 | --- | --- |
 | . | `App`, `BacklogLease`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `HostBadge`, `KeepAlive`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel`, `chatViewport`, `lazyPanels` |
-| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `DaemonRecoveryCard`, `FleetMeshSharingCard`, `FleetThreads`, `MasterDetailPane`, `MemoryPressureBanner`, `PanelErrorBoundary`, `PeerConfigSyncCard`, `PeerSecurityCard`, `PeerThreads`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `T3ThreadTranscript`, `TranscriptImages`, `TufteMicroCharts`, `streamSettings` |
+| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `DaemonRecoveryCard`, `FleetMeshSharingCard`, `FleetThreads`, `MasterDetailPane`, `MemoryPressureBanner`, `PanelErrorBoundary`, `PeerConfigSyncCard`, `PeerSecurityCard`, `PeerThreads`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `T3ThreadTranscript`, `TraceInspectorCard`, `TranscriptImages`, `TufteMicroCharts`, `streamSettings` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
 | components/approval-inbox | `ApprovalInboxPanel` |

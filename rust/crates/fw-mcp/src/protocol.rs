@@ -377,6 +377,15 @@ impl McpServer {
                 Some(frame)
             }
             "tools/call" => {
+                use fw_core::trace_context::{Hop, Span, TraceContext};
+                let meta = params_map.get("_meta");
+                let field = |key: &str| meta?.get(key)?.as_str();
+                let parent = match field("traceparent") {
+                    Some(value) => TraceContext::parse(value, field("tracestate").unwrap_or_default()),
+                    None => TraceContext::from_env(),
+                };
+                let mut trace = Span::start(Hop::Mcp, parent);
+                trace.set_success(false);
                 let Some(requested_name) = params_map.get("name").and_then(Value::as_str) else {
                     return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                 };
@@ -469,6 +478,7 @@ impl McpServer {
                     now,
                     self.config.permission_mode.as_deref(),
                 );
+                trace.set_success(call_outcome.as_ref().is_ok_and(|output| !output.is_error));
                 match call_outcome {
                     Ok(output) => {
                         let mut payload = output.payload;

@@ -319,7 +319,9 @@ fn create_threads(
         let workers: Vec<_> = launches
             .into_iter()
             .map(|fields| {
+                let parent = fw_core::trace_context::current();
                 std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _trace = fw_core::trace_context::WorkerContext::enter(parent);
                     match launch(client, fields) {
                         Ok(created) => json!({"ok":true,"thread_id":created["thread"]["id"]}),
                         Err(error) => error.payload,

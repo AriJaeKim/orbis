@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { shareSnapshot } from "../pollSnapshot";
+import { memo, useEffect, useState } from "react";
 import { V1_CLIENT } from "../generated/v1-client";
 import { HostBadge } from "../HostBadge";
 import { useViewActive } from "../KeepAlive";
@@ -55,6 +56,7 @@ export function useFleetActivity() {
       setStale(true);
       return;
     }
+    let last: Network | null | undefined;
     let disposed = false;
     let busy = false;
     async function refresh() {
@@ -62,9 +64,12 @@ export function useFleetActivity() {
       busy = true;
       const result = await loadActivity().catch(() => null);
       if (disposed) return;
-      setNetwork(result);
-      setStale(false);
       busy = false;
+      const next = shareSnapshot(last, result);
+      if (last === next) return;
+      last = next;
+      setNetwork(next);
+      setStale(false);
     }
     void refresh();
     const timer = window.setInterval(refresh, POLL_MS);
@@ -73,7 +78,7 @@ export function useFleetActivity() {
   return { network, stale };
 }
 
-export function FleetThreads() {
+export const FleetThreads = memo(function FleetThreads() {
   const { network, stale } = useFleetActivity();
   if (!network) return <p className="muted">{network === null ? "Network activity unavailable." : "Loading live threads..."}</p>;
   return <div className="fms-card-body">
@@ -98,4 +103,4 @@ export function FleetThreads() {
     ))}
     {!network.links_available && <p className="muted">Linked computers unavailable.</p>}
   </div>;
-}
+});

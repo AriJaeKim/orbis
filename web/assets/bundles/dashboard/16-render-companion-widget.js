@@ -150,21 +150,10 @@
     renderUnderTheHoodCard();
   }
 
-  const FNV1A_OFFSET_BASIS = 2166136261;
-  const FNV1A_PRIME = 16777619;
-  function fwFastHashString(str) {
-    let h = FNV1A_OFFSET_BASIS;
-    const s = String(str || "");
-    for (let i = 0; i < s.length; i++) {
-      h ^= s.charCodeAt(i);
-      h = Math.imul(h, FNV1A_PRIME);
-    }
-    return (h >>> 0).toString(36) + ":" + s.length;
-  }
+  // Keep exact serialized slices. A short hash collision can hide a changed reading.
   function fwSliceFingerprint(val) {
-    if (val == null) return "null";
     try {
-      return fwFastHashString(JSON.stringify(val));
+      return JSON.stringify(val);
     } catch (_) {
       return String(Date.now());
     }

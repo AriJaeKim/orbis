@@ -28,6 +28,13 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "windows": {
+      "nsis": { "installerHooks": "target/installer/hooks.nsh" },
+      "wix": {
+        "fragmentPaths": ["target/installer/daemon.wxs"],
+        "componentGroupRefs": ["OrbisDaemonLifecycle"]
+      }
+    },
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

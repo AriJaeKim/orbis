@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// The dispatch span can finish before the reply. Record the HTTP status on
+/// a child span in the thread that actually writes it.
+pub(super) fn spawn_response_worker(
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    use fw_core::trace_context::{Hop, Span, current};
+    let parent = current();
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _trace = Span::start(Hop::Daemon, parent);
+        work();
+    })
+}
+
 /// Read only the request head (up to `\r\n\r\n` or one byte past `MAX_REQUEST_BYTES`)
 /// with an absolute deadline. Uses `peek` + exact `read_exact` so zero body bytes are
 /// consumed from the socket before [`preflight_head`] has verified route, Bearer
@@ -116,35 +130,31 @@ impl LoopbackServer {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
             return;
         };
-        if std::thread::Builder::new()
-            .name("fw-peer-change".into())
-            .spawn(move || {
-                let _guards = (conn_slot, slot);
-                let response = parse_head(&raw).map(|head| {
-                    let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
-                        peers::remote_result(&balancer, id)
-                    } else if crate::backlog::is_lease_path(head.path) {
-                        crate::backlog::forward(&head, &balancer)
-                    } else if peers::local_transfer(&head) {
-                        peers::transfer(&head, &balancer, live.as_ref())
-                    } else {
-                        let changed = peers::change(head.body, &balancer).unwrap_or_else(|err| err);
-                        if let Some(live) = &live {
-                            crate::t3_handoff::reload(live, balancer.linked());
-                        }
-                        changed
-                    };
-                    if head.method == "POST" && (200..300).contains(&response.status) && let Some(live) = live {
-                        live.invalidate_live_cache();
+        if spawn_response_worker("fw-peer-change", move || {
+            let _guards = (conn_slot, slot);
+            let response = parse_head(&raw).map(|head| {
+                let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
+                    peers::remote_result(&balancer, id)
+                } else if crate::backlog::is_lease_path(head.path) {
+                    crate::backlog::forward(&head, &balancer)
+                } else if peers::local_transfer(&head) {
+                    peers::transfer(&head, &balancer, live.as_ref())
+                } else {
+                    let changed = peers::change(head.body, &balancer).unwrap_or_else(|err| err);
+                    if let Some(live) = &live {
+                        crate::t3_handoff::reload(live, balancer.linked());
                     }
-                    encode_api_json(&head, &mut response);
-                    if head.method == "HEAD" { response.body.clear(); }
-                    response
-                }).unwrap_or_else(|err| err);
-                write_response(&mut reply, response);
-            })
-            .is_err()
-        {
+                    changed
+                };
+                if head.method == "POST" && (200..300).contains(&response.status) && let Some(live) = live {
+                    live.invalidate_live_cache();
+                }
+                encode_api_json(&head, &mut response);
+                if head.method == "HEAD" { response.body.clear(); }
+                response
+            }).unwrap_or_else(|err| err);
+            write_response(&mut reply, response);
+        }).is_err() {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
         }
     }
@@ -187,29 +197,27 @@ impl LoopbackServer {
         let events = self.events.clone();
         let history = self.web_host.prompt_trace_store.history().cloned();
         let live = self.live_services.clone();
-        let worker = std::thread::Builder::new()
-            .name("fw-peer-dispatch".into())
-            .spawn(move || {
-                let _conn_slot = conn_slot;
-                let _slot = slot;
-                let response = job.dispatch(&balancer, &store, false, &mut || Ok(()), |input, route| {
-                    let svc = sessions.as_deref().ok_or_else(|| error(503, "sessions_unavailable"))?;
-                    let balance = BalanceContext {
-                        balancer: Some(&balancer), live: live.as_ref(), authenticated: true,
-                        telemetry: telemetry.as_deref(), caller_run_id: caller.as_deref(), ..Default::default()
-                    };
-                    let result = peer_dispatch::local(input, svc, &Snapshot { status: &status, providers: &providers },
-                        &store, policy.as_ref(), balance, route)?;
-                    crate::delegate_events::publish_created(&events, history.as_ref(), &result);
-                    Ok(result)
-                });
-                if (200..300).contains(&response.status)
-                    && let Some(live) = live
-                {
-                    live.invalidate_live_cache();
-                }
-                write_response(&mut reply_stream, response);
+        let worker = spawn_response_worker("fw-peer-dispatch", move || {
+            let _conn_slot = conn_slot;
+            let _slot = slot;
+            let response = job.dispatch(&balancer, &store, false, &mut || Ok(()), |input, route| {
+                let svc = sessions.as_deref().ok_or_else(|| error(503, "sessions_unavailable"))?;
+                let balance = BalanceContext {
+                    balancer: Some(&balancer), live: live.as_ref(), authenticated: true,
+                    telemetry: telemetry.as_deref(), caller_run_id: caller.as_deref(), ..Default::default()
+                };
+                let result = peer_dispatch::local(input, svc, &Snapshot { status: &status, providers: &providers },
+                    &store, policy.as_ref(), balance, route)?;
+                crate::delegate_events::publish_created(&events, history.as_ref(), &result);
+                Ok(result)
             });
+            if (200..300).contains(&response.status)
+                && let Some(live) = live
+            {
+                live.invalidate_live_cache();
+            }
+            write_response(&mut reply_stream, response);
+        });
         if worker.is_err() {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
         }
@@ -243,14 +251,12 @@ impl LoopbackServer {
                 return;
             }
         };
-        let _ = std::thread::Builder::new()
-            .name("fw-harness-prompt".into())
-            .spawn(move || {
-                let _conn_slot = conn_slot;
-                let _slot = slot;
-                let response = service.execute(prepared);
-                write_response(&mut stream, response);
-            });
+        let _ = spawn_response_worker("fw-harness-prompt", move || {
+            let _conn_slot = conn_slot;
+            let _slot = slot;
+            let response = service.execute(prepared);
+            write_response(&mut stream, response);
+        });
     }
 }
 
@@ -258,6 +264,7 @@ impl LoopbackServer {
 /// only already available bytes (bounded by the global body cap) to avoid a reset that
 /// could hide the response from clients that sent a body with the headers.
 pub(super) fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
+    fw_core::trace_context::response_status(response.status);
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
         || stream.write_all(&api_sunset::wire_bytes(response, &stream.response_headers)).is_err()
     {
@@ -297,6 +304,7 @@ pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: 
 
 /// Keep the body out of the header buffer, including when CORS adds headers.
 pub(super) fn write_parts(stream: &mut crate::tls::HttpStream, response: Response, body: &[u8]) {
+    fw_core::trace_context::response_status(response.status);
     debug_assert!(response.body.is_empty());
     let headers = api_sunset::wire_bytes(&response, &stream.response_headers);
     if cfg!(windows) && body.len() >= 64 * 1024 {
@@ -362,6 +370,32 @@ pub(super) fn dispatch_sse(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trace_context_response_workers_record_their_own_status() {
+        use fw_core::trace_context::{Hop, Span, current, records};
+        use std::net::{TcpListener, TcpStream};
+
+        for (code, expected) in [(200, "ok"), (400, "error"), (503, "error")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut stream = listener.accept().unwrap().0.into();
+            let dispatch = Span::start(Hop::Daemon, None);
+            let parent = dispatch.context().traceparent();
+            let worker = super::spawn_response_worker("test-response", move || {
+                super::write_response(&mut stream, super::error(code, "fixture"));
+            }).unwrap();
+            assert_eq!(current().as_ref(), Some(dispatch.context()));
+            drop(dispatch);
+            worker.join().unwrap();
+            let child = records().into_iter().find(|r| {
+                r.hop == Hop::Daemon && format!("{:032x}", r.trace_id) == parent[3..35]
+                    && r.parent_span_id.is_some()
+            }).unwrap();
+            assert_eq!(format!("{:016x}", child.parent_span_id.unwrap()), parent[36..52]);
+            assert_eq!(child.status, expected);
+        }
+    }
+
     #[test]
     fn failed_sse_spawn_answers_503_with_retry_after() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

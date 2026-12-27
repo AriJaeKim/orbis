@@ -1164,11 +1164,12 @@ fn send_loopback_request(
         .map_err(|_| DaemonError::Timeout)?;
 
     use std::fmt::Write as _;
+    let trace_headers = fw_core::trace_context::mcp_headers();
     const HTTP_REQUEST_HEAD_RESERVE_BYTES: usize = 256;
     let mut request = String::with_capacity(HTTP_REQUEST_HEAD_RESERVE_BYTES + body.len());
     let _ = write!(
         request,
-        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n{trace_headers}",
         endpoint.addr, endpoint.token
     );
     if let Some(run_id) = run_id {

@@ -17,7 +17,8 @@ function card(id, mode) {
   const btns = MODES.filter((m) => m !== "normal").map((v) => {
     const cls = new Set(mode === v ? ["is-active"] : []);
     const attrs = { "aria-checked": String(mode === v) };
-    return { dataset: { value: v }, classList: { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), has: (c) => cls.has(c) }, setAttribute: (k, val) => { attrs[k] = val; }, attrs, cls };
+    return { dataset: { value: v }, classList: { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), contains: (c) => cls.has(c) },
+      getAttribute: k => attrs[k], setAttribute: (k, val) => { attrs[k] = val; }, attrs, cls };
   });
   const flag = { textContent: "" }, unknown = { textContent: "" };
   const node = {
@@ -390,4 +391,16 @@ test("layout collision guards: orbGuideTipChip sits outside .orb-app and mobile 
   const polishCss = readFileSync(new URL("../web/assets/styles/polish-batch-10items.css", import.meta.url), "utf8");
   assert.match(polishCss, /body\.fw-right-drawer-open\s+#fwMobileCornerTools/);
   assert.match(polishCss, /body\.fw-right-drawer-open\s+\.fw-mobile-corner-tools/);
+});
+
+test("unchanged status pacing does not touch selector classes or attributes", async () => {
+  const h = harness({ fetchImpl: async () => resp(200, { status: { provider_pacing_modes: { codex: "hold" } } }) });
+  await h.ctx.hydratePacing();
+  assert.deepEqual(active(h.cards.codex), ["hold"]);
+  let writes = 0;
+  for (const c of Object.values(h.cards)) for (const b of c.btns) {
+    b.classList.toggle = b.setAttribute = () => { writes++; };
+  }
+  await h.ctx.hydratePacing();
+  assert.equal(writes, 0);
 });

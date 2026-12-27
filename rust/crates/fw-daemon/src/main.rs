@@ -289,6 +289,7 @@ fn execute() -> io::Result<Value> {
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
+            fw_core::trace_context::disable_env_fallback();
             // Only a person at a terminal resumes after `--stop`; supervisors keep the marker.
             if !cli.demo && service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
                 == service::RunGate::BlockedByStopMarker
@@ -330,6 +331,7 @@ fn execute() -> io::Result<Value> {
             }
         }
         "--supervise" => {
+            fw_core::trace_context::disable_env_fallback();
             // From a terminal this clears a `--stop` marker. A marker that stays ends
             // supervision at once.
             service::gate_run_after_stop(&dir, io::stdin().is_terminal())?;
