@@ -3,7 +3,7 @@ import { type Connection, validateConnection } from './connection';
 import { threadImageRoute } from './threadImages';
 import {
   daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants, parsePeers,
-  parsePrompt, parseResources, parseScheduleRun, parseSchedules, parseStatus, parseSteer, parseThreadPage,
+  isPromptReplay, parsePrompt, parseResources, parseScheduleRun, parseSchedules, parseStatus, parseSteer, parseThreadPage,
   parseThreadListPage, parseThreads, type ThreadSummary,
 } from './contracts';
 
@@ -32,6 +32,7 @@ function promptFailureMessage(code: string | null, fallback = 'The daemon could 
     return 'A prompt is already running in this thread.';
   }
   if (code === 'prompt_interrupted') return 'Prompt was interrupted.';
+  if (code === 'prompt_outcome_unknown') return 'Delivery is uncertain. Check the thread before sending again.';
   return fallback;
 }
 
@@ -85,7 +86,10 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
   requestTimeoutMs = DAEMON_REQUEST_TIMEOUT_MS, lifetime?: AbortSignal) {
   const { serverUrl, token } = validateConnection(connection);
 
-  type RequestOptions = { method?: 'POST' | 'PUT'; body?: object; timeoutMs?: number; signal?: AbortSignal };
+  type RequestOptions = {
+    method?: 'POST' | 'PUT'; body?: object; timeoutMs?: number; signal?: AbortSignal;
+    isReplay?: (data: unknown) => boolean;
+  };
   async function read<T>(path: string, accept: string, decode: (response: DaemonResponse, signal: AbortSignal) => Promise<T>,
     options: RequestOptions): Promise<T> {
     const controller = new AbortController();
@@ -109,10 +113,14 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
         signal: controller.signal, redirect: 'error', credentials: 'omit',
       });
       if (!response.ok) {
-        let code: string | null = null;
-        try { code = daemonErrorCode(await response.json()); }
+        let data: unknown;
+        try { data = await response.json(); }
         catch { /* A proxy may return an empty or non-JSON error body. */ }
+        const code = daemonErrorCode(data);
         const fallback = httpErrorMessage(response.status);
+        if (options.isReplay?.(data)) {
+          throw new PromptRejected(promptFailureMessage(code, fallback), response.status, code);
+        }
         const message = response.status === 409 || response.status === 503
           ? promptFailureMessage(code, fallback) : fallback;
         throw new DaemonError(message, response.status, code);
@@ -226,6 +234,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       };
       const result = await request(V1_ROUTES.postPrompt, data => parsePrompt(data, options.requestId, threadId), {
         method: 'POST', body, timeoutMs: DAEMON_PROMPT_TIMEOUT_MS,
+        isReplay: data => isPromptReplay(data, options.requestId, threadId),
       });
       if (!result.ok) throw new PromptRejected(promptFailureMessage(result.code), undefined, result.code);
       return result.reply;

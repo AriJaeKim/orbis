@@ -85,8 +85,9 @@ export function cacheDb(access: Access) {
       }
       await db.execAsync(`
         DELETE FROM messages WHERE threadId IN (SELECT id FROM tails);
-        UPDATE threads SET olderCursor=(SELECT json_extract(page,'$.olderCursor')
-          FROM tails WHERE tails.id=threads.id) WHERE id IN (SELECT id FROM tails);
+        UPDATE threads SET data=json_remove(data,'$.tailStale'),
+          olderCursor=(SELECT json_extract(page,'$.olderCursor') FROM tails WHERE tails.id=threads.id)
+          WHERE id IN (SELECT id FROM tails);
         INSERT INTO messages
           SELECT tails.id,json_extract(m.value,'$.id'),m.key,m.value
           FROM tails,json_each(tails.page,'$.messages') AS m;

@@ -162,7 +162,9 @@ test('journal and durable turn receipts without replies settle only the matching
 
 test('ambiguous or mismatched replays cannot acknowledge the pending prompt', async t => {
   const replies = [
-    { phase: 'outcome_unknown' }, { phase: 'completed', prompt_id: 'another' },
+    { phase: 'outcome_unknown', prompt_id: undefined }, { phase: 'outcome_unknown', prompt_id: 'another' },
+    { phase: 'outcome_unknown', thread_id: 'another' }, { phase: 'outcome_unknown', schema_version: 2 },
+    { phase: 'completed', prompt_id: 'another' },
     { phase: 'running', thread_id: 'another' }, { phase: 'accepted', schema_version: 2 },
   ];
   const f = fixture(t, async (_, init) => response({
@@ -173,7 +175,9 @@ test('ambiguous or mismatched replays cannot acknowledge the pending prompt', as
   const id = await outbox.enqueue(prompt);
   for (const _ of replies.slice()) {
     await assert.rejects(outbox.flush());
-    assert.equal((await outbox.list())[0].clientRequestId, id);
+    const [row] = await outbox.list();
+    assert.equal(row.clientRequestId, id);
+    assert.equal(row.state, 'pending');
   }
 });
 
@@ -210,4 +214,67 @@ test('a busy thread preserves FIFO while unrelated threads continue draining', a
   await outbox.flush();
   assert.deepEqual(sent, [first, other, first, next]);
   assert.deepEqual(await outbox.list(), []);
+});
+
+test('a 5xx followed by a matching outcome_unknown fails once and releases the next prompt', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async (_, init) => {
+    const { prompt_id } = JSON.parse(init.body!);
+    sent.push(prompt_id);
+    if (sent.length === 1) return response({}, 503);
+    if (sent.length === 2) return response({
+      schema_version: 1, prompt_id, phase: 'outcome_unknown', replayed: true,
+    }, 202);
+    return response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const first = await outbox.enqueue(prompt);
+  const next = await outbox.enqueue({ ...prompt, prompt: 'next' });
+  await assert.rejects(outbox.flush());
+  assert.deepEqual(sent, [first]);
+  await outbox.flush();
+  const restored = (await (await f.open()).active())!.outbox;
+  await restored.flush();
+  assert.deepEqual(sent, [first, first, next]);
+  const rows = await restored.list();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].clientRequestId, first);
+  assert.equal(rows[0].state, 'failed');
+  assert.equal(rows[0].error, 'prompt_outcome_unknown');
+});
+
+test('permanent policy errors and non-2xx replays fail without retrying', async t => {
+  const replies = [response({}, 403), response({}, 422), conflict('prompt_interrupted'),
+    conflict('claude_ml_context_excluded'), conflict('read_only_unavailable'),
+    response({ phase: 'confirmed', replayed: true }, 409),
+    response({ schema_version: 1, replayed: true }, 503)];
+  const f = fixture(t, async () => replies.shift()!);
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  for (const _ of replies) await outbox.enqueue(prompt);
+  await outbox.flush();
+  await outbox.flush();
+  assert.equal(replies.length, 0);
+  const rows = await outbox.list();
+  assert.ok(rows.every(row => row.state === 'failed'));
+  assert.deepEqual(rows.map(row => row.error), ['http_403', 'http_422', 'prompt_interrupted',
+    'claude_ml_context_excluded', 'read_only_unavailable', 'http_409', 'http_503']);
+});
+
+test('fresh transient responses and mismatched error replays keep the original request pending', async t => {
+  const replies = [response({}, 401), response({}, 429), conflict('thread_prompt_already_running'),
+    response({ replayed: false }, 500), response({ replayed: true, prompt_id: 'different' }, 409),
+    response({ replayed: true, thread_id: 'different' }, 403), response({ replayed: true, schema_version: 2 }, 503)];
+  const f = fixture(t, async () => replies.shift()!);
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const id = await outbox.enqueue(prompt);
+  for (const _ of replies.slice()) {
+    await assert.rejects(outbox.flush());
+    const [row] = await outbox.list();
+    assert.equal(row.state, 'pending');
+    assert.equal(row.clientRequestId, id);
+  }
+  assert.equal(replies.length, 0);
 });

@@ -295,3 +295,31 @@ test('rollback failure cannot mask the original transaction error', async () => 
     async runAsync() {}, async getAllAsync() { return []; }, async closeAsync() {},
   }, async () => { throw original; }), error => error === original);
 });
+
+test('a successful delta clears only its own stale tail flag without another listing',
+  { timeout: 4000 }, async t => {
+    const stop = new AbortController();
+    let lists = 0;
+    let reads = 0;
+    const f = fixture(t, async raw => {
+      const url = new URL(raw);
+      if (url.pathname === '/v1/events/stream') return stream(
+        'id: abc-6\nevent: thread_message_delta\ndata: {"thread_id":"a"}\n\n');
+      if (url.pathname === '/v1/threads') {
+        lists++;
+        return page([summary('a'), summary('b')]);
+      }
+      if (url.pathname === '/v1/threads/a') return ++reads === 1 ? response({}, 404) : tail('a', 'fresh');
+      if (url.pathname === '/v1/threads/b') return response({}, 404);
+      return metadata(url);
+    });
+    const store = await f.open();
+    const host = await store.switchTo((await store.add(input())).uuid);
+    await host.watch(stop.signal, error => { if (error) stop.abort(); });
+    const restored = (await (await f.open()).active())!;
+    const snapshot = await restored.snapshot();
+    assert.equal(lists, 1);
+    assert.equal(snapshot.lastEventId, 'abc-6');
+    assert.equal((await restored.tail('a'))!.messages[0].content, 'fresh');
+    assert.deepEqual(snapshot.threads.map(row => [row.id, row.tailStale]), [['a', undefined], ['b', true]]);
+  });

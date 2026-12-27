@@ -5,10 +5,13 @@ import type { DurableOutbox, OutboxItem, Prompt } from './types';
 
 type Row = Omit<OutboxItem, keyof Prompt> & { payload: string };
 
-const CONFLICTS = new Set(['client_request_id_conflict', 'prompt_id_already_used', 'prompt_id_conflict']);
+const PERMANENT_CONFLICTS = new Set([
+  'client_request_id_conflict', 'prompt_id_already_used', 'prompt_id_conflict',
+  'prompt_interrupted', 'claude_ml_context_excluded', 'read_only_unavailable',
+]);
 function permanent(error: DaemonError) {
-  return error instanceof PromptRejected || [400, 404, 413].includes(error.status ?? 0)
-    || (error.status === 409 && CONFLICTS.has(error.code ?? ''));
+  return error instanceof PromptRejected || [400, 403, 404, 413, 422].includes(error.status ?? 0)
+    || (error.status === 409 && PERMANENT_CONFLICTS.has(error.code ?? ''));
 }
 
 export function durableOutbox(access: Access, client: DaemonClient, url: string, uuid: () => string,

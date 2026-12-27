@@ -225,14 +225,26 @@ export function daemonErrorCode(value: unknown): string | null {
     ? error.code : null;
 }
 
+// Journal replays can carry the original HTTP error status. Validate identity
+// before settling the request on either response path.
+export function isPromptReplay(value: unknown, requestId?: string, threadId?: string): boolean {
+  if (!value || typeof value !== 'object' || !('replayed' in value) || value.replayed !== true) return false;
+  const data = object(value);
+  if ((data.schema_version !== undefined && data.schema_version !== DAEMON_SCHEMA_VERSION)
+      || (data.prompt_id !== undefined && (!string(data.prompt_id) || (requestId && data.prompt_id !== requestId)))
+      || (data.thread_id != null && threadId && data.thread_id !== threadId)) throw new InvalidDaemonResponse();
+  return true;
+}
+
 export function parsePrompt(value: unknown, requestId?: string, threadId?: string): PromptResult {
   const data = object(value);
-  if (data.replayed === true) {
-    if ((data.schema_version !== undefined && data.schema_version !== DAEMON_SCHEMA_VERSION)
-        || (data.prompt_id !== undefined && (!string(data.prompt_id) || (requestId && data.prompt_id !== requestId)))
-        || (data.thread_id != null && threadId && data.thread_id !== threadId)
-        || (data.ok !== undefined && typeof data.ok !== 'boolean')) throw new InvalidDaemonResponse();
+  if (isPromptReplay(data, requestId, threadId)) {
+    if (data.ok !== undefined && typeof data.ok !== 'boolean') throw new InvalidDaemonResponse();
     const phase = string(data.phase);
+    if (phase === 'outcome_unknown') {
+      if (!requestId || data.prompt_id !== requestId) throw new InvalidDaemonResponse();
+      return { ok: false, code: 'prompt_outcome_unknown' };
+    }
     if (data.ok === false || ['failed', 'interrupted', 'cancelled'].includes(phase)) {
       const reason = phase === 'interrupted' || phase === 'cancelled' ? phase : 'failed';
       return { ok: false, code: daemonErrorCode(data) ?? 'prompt_' + reason };
