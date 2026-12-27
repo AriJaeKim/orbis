@@ -504,12 +504,9 @@ impl WorktreeService {
         let target = self.resolve_target(worktree_id)?;
         let (owner, _) = self.find_owning_repo(&target, remaining)?;
         let git_dir = registered_worktree_metadata(&owner, &target, remaining()?)?;
-        let mut head = git_command_with_dirs(&git_dir, &target);
-        head.args(["--no-replace-objects", "rev-parse", "--verify", "HEAD"]);
-        let bound = run_git_bounded_with_timeout(head, 65, 0, remaining()?)?;
-        if !bound.status.success()
-            || bound.stdout_truncated
-            || String::from_utf8_lossy(&bound.stdout).trim() != head_sha
+        if fw_core::git_read::Repository::from_git_dir(&git_dir)
+            .and_then(|repo| repo.head())
+            .as_deref() != Some(head_sha)
         {
             return Err(WorktreeError::Conflict(
                 "worktree HEAD does not match requested SHA".into(),
@@ -647,22 +644,12 @@ impl WorktreeService {
                 .env("GIT_ALLOW_PROTOCOL", "");
             cmd
         };
+        let repo = fw_core::git_read::Repository::from_git_dir(&git_dir)
+            .ok_or_else(|| WorktreeError::InvalidInput("unknown repository".into()))?;
         let resolve = |reference: &str| {
-            let mut cmd = command();
-            cmd.args([
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{reference}^{{commit}}"),
-            ]);
-            let out = run_git_bounded_with_timeout(cmd, 66, MAX_STDERR_BYTES, timeout)?;
-            let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !out.status.success() || out.stdout_truncated || !crate::reviews::valid_sha(&sha) {
-                return Err(WorktreeError::InvalidInput(
-                    "unknown commit reference".into(),
-                ));
-            }
-            Ok(sha)
+            repo.commit(reference)
+                .filter(|sha| crate::reviews::valid_sha(sha))
+                .ok_or_else(|| WorktreeError::InvalidInput("unknown commit reference".into()))
         };
 
         let head = if input.worktree_id.is_some() {

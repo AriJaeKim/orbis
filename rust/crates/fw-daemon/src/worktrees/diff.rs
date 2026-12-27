@@ -116,61 +116,47 @@ pub(super) fn run_worktree_diff_commands<F>(
 where
     F: Fn() -> Command,
 {
-    let run_phase =
-        |cmd: Command, stdout_cap, remaining: &dyn Fn() -> Result<Duration, WorktreeError>| {
-            remaining()?;
-            #[cfg(test)]
-            BEFORE_DIFF_PHASE_HOOK.with(|slot| {
-                if let Some(hook) = slot.borrow_mut().as_mut() {
-                    hook();
-                }
-            });
-            run_git_bounded_with_timeout(cmd, stdout_cap, MAX_STDERR_BYTES, remaining()?)
-        };
-    let mut check_cmd = make_cmd();
-    check_cmd.args(["rev-parse", "--is-inside-work-tree"]);
-    let check_out = run_phase(check_cmd, 64, &remaining)?;
-    if !check_out.status.success() || String::from_utf8_lossy(&check_out.stdout).trim() != "true" {
-        return Err(WorktreeError::InvalidInput(
-            "worktree_path is not a git worktree".into(),
-        ));
-    }
+    let phase_timeout = || {
+        remaining()?;
+        #[cfg(test)]
+        BEFORE_DIFF_PHASE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        remaining()
+    };
 
     // Status and diff stat-compare files and may run clean filters; disable every driver
     // visible from this worktree's context (which includes the owning repository's config).
     let mut drivers = BTreeSet::new();
-    remaining()?;
-    #[cfg(test)]
-    BEFORE_DIFF_PHASE_HOOK.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook();
-        }
-    });
-    let filter_timeout = remaining()?;
+    let filter_timeout = phase_timeout()?;
     collect_filter_drivers(make_cmd(), &mut drivers, filter_timeout)?;
-    let filtered_cmd = || {
+    let run_phase = |args: &[&str], cap| {
+        let timeout = phase_timeout()?;
         let mut cmd = make_cmd();
         neutralize_filter_drivers(&mut cmd, &drivers);
-        cmd
+        cmd.args(args);
+        let out = run_git_bounded_with_timeout(cmd, cap, MAX_STDERR_BYTES, timeout)?;
+        if !out.status.success() {
+            return Err(WorktreeError::GitFailed {
+                code: out.status.code(),
+                message: sanitized_stderr_bounded(&out.stderr, out.stderr_truncated),
+            });
+        }
+        Ok(out)
     };
-
-    let mut status_cmd = filtered_cmd();
-    status_cmd.args(["status", "--porcelain=v1", "--ignore-submodules=all", "--"]);
-    let status_out = run_phase(status_cmd, MAX_STATUS_BYTES, &remaining)?;
-    if !status_out.status.success() {
-        return Err(WorktreeError::GitFailed {
-            code: status_out.status.code(),
-            message: sanitized_stderr_bounded(&status_out.stderr, status_out.stderr_truncated),
-        });
-    }
+    let status_out = run_phase(
+        &["status", "--porcelain=v1", "--ignore-submodules=all", "--"],
+        MAX_STATUS_BYTES,
+    )?;
 
     let max_stat = max_stat_bytes();
     let combined_read_cap = max_stat
         .saturating_add(1)
         .saturating_add(cap)
         .saturating_add(REDACTION_READ_MARGIN_BYTES);
-    let mut diff_cmd = filtered_cmd();
-    diff_cmd.args([
+    let diff_out = run_phase(&[
         "-c",
         "core.quotepath=false",
         "diff",
@@ -180,14 +166,7 @@ where
         "--ignore-submodules=all",
         "--patch-with-stat",
         "--",
-    ]);
-    let diff_out = run_phase(diff_cmd, combined_read_cap, &remaining)?;
-    if !diff_out.status.success() {
-        return Err(WorktreeError::GitFailed {
-            code: diff_out.status.code(),
-            message: sanitized_stderr_bounded(&diff_out.stderr, diff_out.stderr_truncated),
-        });
-    }
+    ], combined_read_cap)?;
 
     let status_text = redact_output_bytes(&status_out.stdout, status_out.stdout_truncated);
     let mut processed =
@@ -195,8 +174,7 @@ where
 
     if processed.patch_budget_starved {
         let patch_read_cap = cap.saturating_add(REDACTION_READ_MARGIN_BYTES);
-        let mut patch_cmd = filtered_cmd();
-        patch_cmd.args([
+        let patch_out = run_phase(&[
             "-c",
             "core.quotepath=false",
             "diff",
@@ -205,14 +183,7 @@ where
             "--no-color",
             "--ignore-submodules=all",
             "--",
-        ]);
-        let patch_out = run_phase(patch_cmd, patch_read_cap, &remaining)?;
-        if !patch_out.status.success() {
-            return Err(WorktreeError::GitFailed {
-                code: patch_out.status.code(),
-                message: sanitized_stderr_bounded(&patch_out.stderr, patch_out.stderr_truncated),
-            });
-        }
+        ], patch_read_cap)?;
         let redacted_diff = redact_output_bytes(&patch_out.stdout, patch_out.stdout_truncated);
         processed.truncated = patch_out.stdout_truncated || redacted_diff.len() > cap;
         processed.diff = truncate_utf8_str(&redacted_diff, cap).to_owned();
@@ -243,6 +214,7 @@ pub fn worktree_diff(
     }
 
     let canonical_wt = validate_existing_safe_dir(worktree_path, "worktree_path")?;
+    super::git::verify_repo_root(&canonical_wt, DEFAULT_GIT_TIMEOUT)?;
     run_worktree_diff_commands(
         || git_command(&canonical_wt),
         cap,

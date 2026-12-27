@@ -354,15 +354,14 @@ impl GitMergeTreeOps for SystemGitMergeTree {
         commit: &str,
     ) -> Result<Option<Vec<TouchedPath>>, MergeTrainError> {
         let (base, commit) = (normalize_oid(base)?, normalize_oid(commit)?);
-        let mut cmd = Self::base_command(repo_path)?;
-        cmd.args(["diff-tree", "-r", "--name-status", "--no-renames", "-z"])
-            .args([&base, &commit])
-            .arg("--");
-        let out = self.run_git(cmd)?;
-        if out.code != Some(0) {
-            return Err(unexpected_exit("diff_tree", out.code, &out.stdout, &out.stderr));
+        if !repo_path.is_dir() {
+            return Err(MergeTrainError::InvalidInput("invalid_repo_path"));
         }
-        Ok(if out.stdout_truncated { None } else { probe::parse_name_status(&out.stdout) })
+        let deadline = Instant::now() + self.timeout;
+        // Missing or unsupported objects must trigger a real merge probe.
+        Ok(fw_core::git_read::Repository::open(repo_path)
+            .and_then(|repo| repo.name_status(&base, &commit, MAX_STDOUT_BYTES, deadline))
+            .and_then(|raw| probe::parse_name_status(&raw)))
     }
 
     fn commit_tree(

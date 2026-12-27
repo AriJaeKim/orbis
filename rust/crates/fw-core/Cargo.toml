@@ -28,6 +28,7 @@ default = ["signing"]
 signing = ["dep:ed25519-dalek", "dep:curve25519-dalek"]
 
 [dependencies]
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "status", "revision"] }
 hex = { workspace = true, optional = true }
 pulp = { version = "=0.22.3", default-features = false, features = ["std", "x86-v3", "x86-v4"] }
 rusqlite.workspace = true
