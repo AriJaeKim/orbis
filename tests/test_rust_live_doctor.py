@@ -6,21 +6,29 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import select
 import shutil
 import socket
+import ssl
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
+
+if __package__:
+    from .support.doctor_ready_server import READY_OK_BODY, _ReadyServer
+else:
+    from support.doctor_ready_server import READY_OK_BODY, _ReadyServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -60,7 +68,7 @@ def _make_healthy_env(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f"{install_dir / ('fw-hook-shim' + suffix)} pre-tool",
+                            "command": f'"{install_dir / ("fw-hook-shim" + suffix)}" pre-tool',
                         }
                     ],
                 }
@@ -70,7 +78,7 @@ def _make_healthy_env(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f"{install_dir / ('fw-hook-shim' + suffix)} stop",
+                            "command": f'"{install_dir / ("fw-hook-shim" + suffix)}" stop',
                         }
                     ]
                 }
@@ -97,53 +105,6 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
     with redirect_stdout(out), redirect_stderr(err):
         code = doctor.main(argv)
     return code, out.getvalue(), err.getvalue()
-
-
-READY_OK_BODY = json.dumps(
-    {"schema_version": 1, "ready": True, "ready_reason": "fresh", "snapshot_age_s": 1.5}
-).encode("utf-8")
-
-
-class _ReadyServer:
-    def __init__(
-        self,
-        status_code: int = 200,
-        body: bytes = b'{"schema_version":1,"ready":true}',
-        *,
-        location: str | None = None,
-    ) -> None:
-        self.status_code = status_code
-        self.body = body
-        self.paths_seen: list[str] = []
-        parent = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                parent.paths_seen.append(self.path)
-                self.send_response(parent.status_code)
-                if location is not None:
-                    self.send_header("Location", location)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(parent.body)))
-                self.end_headers()
-                self.wfile.write(parent.body)
-
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                return
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self._server.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-
-    def __enter__(self) -> _ReadyServer:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
 
 
 class RustLiveDoctorTests(unittest.TestCase):
@@ -248,6 +209,68 @@ class RustLiveDoctorTests(unittest.TestCase):
         report_miss, code_miss = doctor.run_doctor(home=home, install_dir=install_dir)
         self.assertEqual(code_miss, 1)
         self.assertEqual(report_miss["checks"]["claude_hooks"]["reason"], "missing")
+
+    def test_only_a_well_formed_shim_executable_counts_as_rust(self) -> None:
+        shim = r"C:\Program Files\Orbis\fw-hook-shim.exe"
+        for command, rust, python in (
+            ('fw-hook-shim --module "usage_hook', 0, 0),
+            ('"fw-hook-shim --module usage_hook', 0, 0),
+            ('fw-hook-shim --module="usage_hook', 0, 0),
+            (f"{shim} --module usage_hook", 0, 0),
+            ('python.exe hook.py "fw-hook-shim.exe"', 0, 1),
+            ("FW_SHIM=/opt/fw-hook-shim python3 /opt/usage_hook.py", 0, 1),
+            ("FW_SHIM=/opt/fw-hook-shim CUSTOM=1 python3 -m usage_hook", 0, 1),
+            (f'CUSTOM="env value" MODE=on "{shim}" --module usage_hook', 1, 0),
+            ('echo fw-hook-shim', 0, 0),
+            (f'"{shim}" --module usage_hook', 1, 0),
+        ):
+            with self.subTest(command=command):
+                entry = {"type": "command", "command": command}
+                _write_file(self.tmp / ".claude" / "settings.json",
+                            json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [entry]}]}}))
+                check = doctor.check_claude_hooks(self.tmp)
+                self.assertEqual(check["rust_hook_count"], rust)
+                self.assertEqual(check["legacy_python_hook_count"], python)
+                self.assertEqual(check["status"], "pass" if rust else "fail")
+
+    def test_malformed_registration_cannot_hide_beside_a_valid_shim(self) -> None:
+        for broken in ('python3 "/opt/usage_hook.py', 'fw-hook-shim --module "usage_hook'):
+            with self.subTest(broken=broken):
+                entries = [{"command": "fw-hook-shim --module usage_hook"}, {"command": broken}]
+                _write_file(self.tmp / ".claude" / "settings.json",
+                            json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": entries}]}}))
+                check = doctor.check_claude_hooks(self.tmp)
+                self.assertEqual(check["total_hook_count"], 2)
+                self.assertEqual(check["rust_hook_count"], 1)
+                self.assertEqual(check["status"], "fail")
+                self.assertEqual(check["reason"], "malformed_hook_command")
+
+    def test_invalid_command_entries_fail_with_a_valid_shim_in_either_layout(self) -> None:
+        valid = {"type": "command", "command": "fw-hook-shim --module usage_hook"}
+        invalid = [{"type": "command"}] + [
+            {"type": "command", "command": cmd}
+            for cmd in (" \t", None, 15, [], '"" --module usage_hook', "''", '" "')
+        ]
+        for entry in invalid:
+            for groups in ([valid, entry], [{"hooks": [valid, entry]}]):
+                with self.subTest(groups=groups):
+                    _write_file(self.tmp / ".claude" / "settings.json",
+                                json.dumps({"hooks": {"UserPromptSubmit": groups}}))
+                    check = doctor.check_claude_hooks(self.tmp)
+                    self.assertEqual(check["status"], "fail")
+                    self.assertEqual(check["reason"], "malformed_hook_command")
+                    self.assertEqual(check["total_hook_count"], 2)
+                    self.assertEqual(check["rust_hook_count"], 1)
+
+    def test_non_command_hooks_are_ignored(self) -> None:
+        entries = [{"command": "fw-hook-shim --module usage_hook"},
+                   {"type": "prompt", "prompt": "check this", "command": None},
+                   {"type": "http", "url": "https://example.org", "command": "python hook.py"}]
+        _write_file(self.tmp / ".claude" / "settings.json",
+                    json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": entries}]}}))
+        check = doctor.check_claude_hooks(self.tmp)
+        self.assertEqual(check["status"], "pass")
+        self.assertEqual(check["total_hook_count"], 1)
 
     def test_claude_mcp_legacy_missing_and_corrupt(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "legacy-mcp")
@@ -448,6 +471,123 @@ class RustLiveDoctorTests(unittest.TestCase):
     def _probe(self, status_code: int, body: bytes) -> dict:
         with _ReadyServer(status_code, body) as srv:
             return doctor.check_daemon_probe(srv.url, timeout_s=doctor.MAX_DAEMON_TIMEOUT_S)
+
+    def test_truncated_chunked_response_is_a_structured_cli_failure(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "truncated")
+        with _ReadyServer(raw_response=lambda stream: stream.write(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort"
+        )) as srv:
+            code, out, err = _run_cli(["--home", str(home), "--install-dir", str(install_dir),
+                                       "--probe-daemon", srv.url, "--json"])
+        self.assertEqual(code, 1, err)
+        probe = json.loads(out)["checks"]["daemon_probe"]
+        self.assertEqual(probe["status"], "fail")
+        self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+        self.assertIn("IncompleteRead", probe["reason"])
+
+    def test_valid_json_shorter_than_content_length_fails_as_incomplete(self) -> None:
+        body = b'{"schema_version":1,"ready":true}'
+        headers = f"HTTP/1.0 200 OK\r\nContent-Length: {len(body) + 1}\r\n\r\n".encode()
+        with _ReadyServer(raw_response=lambda stream: stream.write(headers + body)) as srv:
+            probe = doctor.check_daemon_probe(srv.url)
+        self.assertEqual(probe["status"], "fail")
+        self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+        self.assertIn("IncompleteRead", probe["reason"])
+
+    def test_localhost_reaches_ipv4_only_daemon(self) -> None:
+        with _ReadyServer() as srv:
+            probe = doctor.check_daemon_probe(f"http://localhost:{srv.port}")
+            self.assertEqual(probe["status"], "pass", probe)
+            self.assertEqual(srv.paths_seen, ["/v1/ready"])
+
+    def test_loopback_refusals_on_writable_and_exceptional_sockets(self) -> None:
+        ipv6, ipv4 = mock.Mock(), mock.Mock()
+        for sock in (ipv6, ipv4):
+            sock.connect_ex.return_value = errno.EINPROGRESS
+            sock.getsockopt.return_value = errno.ECONNREFUSED
+
+        def refuse(readers, writers, exceptional, timeout):
+            self.assertCountEqual(writers, [ipv6, ipv4])
+            self.assertCountEqual(exceptional, [ipv6, ipv4])
+            return [], [ipv4], [ipv6]
+
+        with (mock.patch("socket.socket", side_effect=[ipv6, ipv4]),
+              mock.patch("select.select", side_effect=refuse)):
+            probe = doctor.check_daemon_probe("http://localhost:1234")
+        self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+        for sock in (ipv6, ipv4):
+            sock.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_ERROR)
+            sock.close.assert_called_once()
+
+    def test_loopback_race_and_tls_share_one_timeout(self) -> None:
+        wait = select.select
+        budgets = []
+        handshakes = []
+
+        def delayed_connect(readers, writers, exceptional, timeout):
+            budgets.append(timeout)
+            time.sleep(0.08)
+            return wait(readers, writers, exceptional, timeout)
+
+        def check_handshake(context, sock, *, server_hostname):
+            handshakes.append((server_hostname, sock.gettimeout()))
+            raise TimeoutError("timed out")
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with (mock.patch("select.select", side_effect=delayed_connect),
+                  mock.patch.object(ssl.SSLContext, "wrap_socket", check_handshake)):
+                probe = doctor.check_daemon_probe(f"https://localhost:{port}")
+        self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+        self.assertEqual([host for host, _ in handshakes], ["localhost"])
+        self.assertLess(handshakes[0][1], budgets[0] - 0.05)
+
+    def test_slow_headers_then_silent_body_stop_at_original_deadline(self) -> None:
+        for budget, limit in ((0.3, 0.6), (2.0, 2.6)):
+            done = threading.Event()
+
+            def stall(stream):
+                stream.write(b"HTTP/1.0 200 OK\r\n")
+                if not done.wait(0.8 * budget):
+                    stream.write(b"Content-Length: 33\r\n\r\n")
+                    done.wait(budget + 1)
+
+            with self.subTest(budget=budget), _ReadyServer(raw_response=stall) as srv:
+                start = time.monotonic()
+                try:
+                    probe = doctor.check_daemon_probe(srv.url, timeout_s=budget)
+                finally:
+                    done.set()
+                elapsed = time.monotonic() - start
+                self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+                self.assertIn("timed out", probe["reason"])
+                self.assertLess(elapsed, limit)
+
+    def test_slow_drip_cannot_extend_the_overall_probe_budget(self) -> None:
+        for phase in ("headers", "body"):
+            def drip(stream):
+                try:
+                    stream.write(b"HTTP/1.0 200 OK\r\n")
+                    stream.write(b"X-Slow: " if phase == "headers" else b"\r\n")
+                    for _ in range(30):
+                        stream.write(b" ")
+                        time.sleep(0.05)
+                    if phase == "headers":
+                        stream.write(b"\r\n\r\n")
+                    stream.write(READY_OK_BODY)
+                except OSError:
+                    pass  # The probe closed its connection at the deadline.
+
+            with self.subTest(phase=phase), _ReadyServer(raw_response=drip) as srv:
+                start = time.monotonic()
+                probe = doctor.check_daemon_probe(srv.url, timeout_s=0.3)
+                elapsed = time.monotonic() - start
+                self.assertEqual(probe["status"], "fail")
+                self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_CONNECTION)
+                self.assertIn("timed out", probe["reason"])
+                self.assertLess(elapsed, 1.0)
 
     def test_readiness_supported_ready_true_passes(self) -> None:
         probe = self._probe(200, READY_OK_BODY)
@@ -709,7 +849,7 @@ class RustLiveDoctorTests(unittest.TestCase):
                 self.assertEqual(json.loads(out)["overall"], "error")
 
         # Invalid timeout (> 2.0 or <= 0)
-        for bad_timeout in ("0", "-1", "2.5"):
+        for bad_timeout in ("0", "-1", "2.5", "nan"):
             code, _, _ = _run_cli(
                 [
                     "--home",
@@ -773,6 +913,15 @@ class RustLiveDoctorTests(unittest.TestCase):
                 self.assertIn(doctor.REDACTED, command)
                 self.assertEqual(checks["claude_mcp"]["path"], str(root / ".claude.json"))
                 self.assertEqual(checks["manifest"]["path"], str(root / manifest.name))
+
+    def test_nan_timeout_fails_before_inspecting_the_installation(self) -> None:
+        for probe in ([], ["--probe-daemon", "http://127.0.0.1:1234"]):
+            with self.subTest(probe=probe), mock.patch.object(doctor, "check_binaries") as check_binaries:
+                code, out, _ = _run_cli(["--home", str(self.tmp), "--install-dir", str(self.tmp),
+                                         *probe, "--daemon-timeout", "nan", "--json"])
+                self.assertEqual(code, 2)
+                self.assertIn("timeout", json.loads(out)["error"])
+                check_binaries.assert_not_called()
 
     def test_secret_redaction_never_leaks_tokens_or_authorization_or_api_key(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "redact")

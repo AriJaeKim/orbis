@@ -1,8 +1,15 @@
 """Loopback daemon and readiness response validation."""
 from __future__ import annotations
+import errno
+from functools import partial
+import http.client
+import io
 import ipaddress
 import json
 import re
+import select
+import socket
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -63,6 +70,113 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect blocked", headers, fp)
 
 
+class _DeadlineReader(io.RawIOBase):
+    """Refresh the socket timeout below buffering, including for header lines."""
+
+    def __init__(self, raw, sock, remaining):
+        self.raw = raw
+        self.sock = sock
+        self.remaining = remaining
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.remaining())
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class _DeadlineResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, remaining, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        self.fp = io.BufferedReader(_DeadlineReader(self.fp.detach(), sock, remaining))
+
+
+class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Use one budget for loopback connection attempts, TLS and response reads."""
+
+    def __init__(self, deadline: float):
+        super().__init__()
+        self.deadline = deadline
+
+    def remaining(self) -> float:
+        budget = self.deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("timed out")
+        return budget
+
+    def _connect_localhost(self, port, source_address):
+        # On Windows a refused IPv6 connection alone can use the entire budget.
+        pending = []
+        try:
+            for family, host in ((socket.AF_INET6, "::1"), (socket.AF_INET, "127.0.0.1")):
+                sock = None
+                try:
+                    sock = socket.socket(family, socket.SOCK_STREAM)
+                    sock.setblocking(False)
+                    if source_address:
+                        sock.bind(source_address)
+                    code = sock.connect_ex((host, port))
+                except OSError:
+                    if sock is not None:
+                        sock.close()
+                    continue  # One address family may be unavailable.
+                if code in (0, errno.EWOULDBLOCK, errno.EINPROGRESS, errno.EALREADY, errno.EINTR):
+                    pending.append(sock)
+                else:
+                    sock.close()
+
+            while pending:
+                # Winsock signals failed connects in the exceptional set.
+                _, writable, exceptional = select.select([], pending, pending, self.remaining())
+                if not writable and not exceptional:
+                    raise TimeoutError("timed out")
+                for sock in dict.fromkeys(writable + exceptional):
+                    error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    pending.remove(sock)
+                    if not error:
+                        return sock
+                    sock.close()
+            raise ConnectionRefusedError("no loopback address accepted the connection")
+        finally:
+            for sock in pending:
+                sock.close()
+
+    def _connect_tcp(self, address, timeout, source_address):
+        # Keep the original hostname on HTTPSConnection for certificate checks.
+        host, port = address
+        if host == "localhost":
+            sock = self._connect_localhost(port, source_address)
+        else:
+            sock = socket.create_connection(address, self.remaining(), source_address)
+        try:
+            # HTTPSConnection.connect wraps this socket and inherits its timeout.
+            sock.settimeout(self.remaining())
+            return sock
+        except OSError:
+            sock.close()
+            raise
+
+    def do_open(self, http_class, req, **kwargs):
+        def connect(host, **options):
+            conn = http_class(host, **options)
+            conn._create_connection = self._connect_tcp
+            conn.response_class = partial(_DeadlineResponse, remaining=self.remaining)
+            try:
+                conn.connect()
+                conn.sock.settimeout(self.remaining())
+                return conn
+            except OSError:
+                conn.close()
+                raise
+
+        return super().do_open(connect, req, **kwargs)
+
+
 def _readiness_excerpt(body: bytes, homes: re.Pattern[str] | None) -> str:
     """Mask decoded JSON fields before truncation, independently of validation."""
     try:
@@ -94,16 +208,23 @@ def check_daemon_probe(
         }
 
     ready_url = validate_loopback_daemon_url(probe_url)
-    if timeout_s <= 0 or timeout_s > MAX_DAEMON_TIMEOUT_S:
+    if not 0 < timeout_s <= MAX_DAEMON_TIMEOUT_S:
         raise ConfigError(f"daemon probe timeout must be in (0, {MAX_DAEMON_TIMEOUT_S}], got {timeout_s}")
 
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    deadline = time.monotonic() + timeout_s
+    handler = _DeadlineHandler(deadline)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler(), handler)
     req = urllib.request.Request(ready_url, method="GET", headers={"Accept": "application/json"})
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=handler.remaining()) as resp:
             http_status = int(getattr(resp, "status", resp.getcode()))
             # One byte past the ceiling tells "exactly at the limit" from "over it".
+            expected = resp.length
             body_bytes = resp.read(MAX_PROBE_BODY_BYTES + 1)
+            # A bounded read can return a short but syntactically complete JSON body.
+            if expected is not None and len(body_bytes) < min(expected, MAX_PROBE_BODY_BYTES + 1):
+                raise http.client.IncompleteRead(body_bytes, expected - len(body_bytes))
+        handler.remaining()
     except urllib.error.HTTPError as exc:
         exc.close()
         return {
@@ -113,13 +234,14 @@ def check_daemon_probe(
             "failure_kind": PROBE_FAILURE_HTTP_STATUS,
             "reason": redact_text(f"http_error_{exc.code}"),
         }
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (http.client.HTTPException, OSError) as exc:
+        reason = "timed out" if time.monotonic() >= deadline else str(exc)
         return {
             "status": "fail",
             "url": ready_url,
             "http_status": None,
             "failure_kind": PROBE_FAILURE_CONNECTION,
-            "reason": redact_obj(f"connection_error: {exc}", homes=homes),
+            "reason": redact_obj(f"connection_error: {reason}", homes=homes),
         }
 
     oversized = len(body_bytes) > MAX_PROBE_BODY_BYTES
