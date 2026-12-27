@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { apiJson } from "../panelWorkbench/panelFeeds";
+import { V1_ROUTES } from "../generated/v1-client";
 import { PeerThreads } from "./PeerThreads";
 
 vi.mock("../panelWorkbench/panelFeeds", () => ({ apiJson: vi.fn() }));
@@ -15,7 +16,7 @@ const hosts = [{ ...host, host_name: "Local", is_local: true }, host,
   { host_id: "desk", host_name: "DESKTOP-5PR6M9A", status: "unreachable", is_local: false, threads: null }];
 const target = { peer_id: "pc.example", thread_id: "same", source: "t3" };
 const page = { thread_id: "same", source: "t3", messages: [{ role: "assistant", content: "Remote text" }] };
-const route = "/v1/peers?scope=thread_proxy";
+const route = V1_ROUTES.postPeers + "?scope=thread_proxy";
 
 it("groups both recent and active chats by peer and opens a read-only native transcript", async () => {
   api.mockResolvedValueOnce({ hosts }).mockResolvedValueOnce({ ...page, source: "daemon" });
