@@ -45,21 +45,49 @@ test("nine categories cover every catalog group once and navigate to real editor
   doc.defaultView.close();
 });
 
-test("late-mounted settings use the original editor and preserve its listeners", () => {
+test("all 15 late groups focus their original editor, including Routing in Fleet Safety", () => {
   const doc = page();
   sections.mount(doc);
-  const card = doc.createElement("section");
-  card.className = "setting-group";
-  card.innerHTML = '<div class="setting-group-label">Drawer Swipes</div><button>Save</button>';
-  doc.getElementById("settingsPageGeneral").append(card);
-  let saves = 0;
-  card.querySelector("button").onclick = () => saves++;
+  const $ = id => doc.getElementById(id);
+  const late = Object.values(sections.CATEGORIES).flat().filter(title => !sections.findEditor(doc, title));
+  assert.equal(late.length, 15);
   const select = doc.querySelector('[aria-label="Open setting"]');
-  select.value = "Drawer Swipes";
-  select.dispatchEvent(new doc.defaultView.Event("change"));
-  assert.equal(doc.activeElement, card.firstChild);
-  card.querySelector("button").click();
-  assert.equal(saves, 1);
+  let openedSafety = 0, clicks = 0;
+  $("engineJumpSafetyBtn").onclick = () => { openedSafety++; $("fleet-safety").classList.add("is-active"); };
+  for (const title of late) {
+    let target;
+    if (title === "Pro Routing Rules") {
+      const source = read("web/assets/bundles/ux-w2/05-on-applied.js");
+      $("settingsPageGeneral").append(vm.runInNewContext(
+        source.slice(source.indexOf("const routing = document"), source.indexOf("const anchor =")) + "routing",
+        { document: doc }));
+      const cols = doc.createElement("div");
+      cols.id = "fwW4SafetyCols";
+      $("fleetSafetyProSection").append(cols);
+      const move = read("web/assets/bundles/ux-w4/01-fwx-w4-demo.js");
+      vm.runInNewContext(move.slice(move.indexOf("function moveGroups()"), move.indexOf("async function initPacing")) +
+        "moveGroups()", { $ });
+      target = $("fwxRoutingAdd");
+    } else {
+      const card = doc.createElement("section");
+      card.className = "setting-group";
+      target = doc.createElement("div");
+      target.className = "setting-group-label";
+      target.textContent = title;
+      if (title === "Connect a page to Orbis") target.id = "fwPairingPrompt";
+      card.append(target);
+      const root = title === "Pick a project folder & start" ? doc.querySelector(".onboarding-body") : $("settingsPageGeneral");
+      root.append(card);
+    }
+    target.onclick = () => clicks++;
+    select.value = title;
+    select.dispatchEvent(new doc.defaultView.Event("change"));
+    assert.equal(doc.activeElement, target, title);
+    target.click();
+  }
+  assert.equal(openedSafety, 1);
+  assert.ok($("fwxRoutingDetails").open);
+  assert.equal(clicks, 15);
   doc.defaultView.close();
 });
 
@@ -82,7 +110,7 @@ test("fleet loading, unknown, stale and malformed readings never receive a posit
   }
   const pill = doc.getElementById("timelineQuotaSummaryPill");
   const sub = doc.getElementById("timelineQuotaSummarySub");
-  sub.textContent = "Standard pacing (~40% baseline) · Codex active (2%)";
+  sub.textContent = "Standard pacing · Codex active (2%)";
   pill.className = "tag ok";
   pill.textContent = "Claude 37% · Codex Unknown";
   await Promise.resolve();
@@ -105,16 +133,97 @@ test("Maximize Token removes unmeasured gains and holds unknown providers", () =
     document: doc, window: doc.defaultView, $, MAX_USAGE_LEVERS: keys.map(key => ({ key })),
     state: { maximizeUsage: { enabled: true, modules: Object.fromEntries(keys.map(key => [key, true])) } },
     computeMaxUsageProjection: () => proj, getMaximizeUsageLiveCopy: () => ({ badgeText: "Maximize Token: HOLD" }),
-    renderMaxTokenProviderChips() {}, syncTimelineQuotaSummary() {}, maxUsageLive: () => true,
+    renderMaxTokenProviderChips() {}, syncTimelineQuotaSummary() {}, maxUsageScope: () => "Confirmed by daemon", maxUsageEditable: () => true, hydrateLiveMaximizeUsage() {},
   });
   vm.runInContext(dashboard("10-render-maximize-usage"), context);
   context.renderMaximizeUsage();
   assert.equal($("maxuMasterLed").classList.contains("ok"), false);
   assert.equal($("maxuLiveStatusPill").classList.contains("is-on"), false);
   assert.match($("settingsMaxUsageNote").textContent, /daemon/);
-  for (const key of keys) assert.equal($("maxuGain-" + key).textContent, "");
+  for (const key of keys) {
+    assert.equal($("maxuGain-" + key), null);
+    assert.equal($("maxuSwitch-" + key).getAttribute("aria-checked"), "true");
+  }
   proj.telemetryUnknown = false;
   context.renderMaximizeUsage();
   assert.doesNotMatch($("maximizeUsageCard").textContent, /\+\d+%|~40%|96%/);
   doc.defaultView.close();
+});
+
+function usage(t) {
+  const doc = page();
+  t.after(() => doc.defaultView.close());
+  const $ = id => doc.getElementById(id);
+  const keys = ["kickoff", "glidePath", "endBurn", "cacheBatch", "spillover"];
+  const modules = Object.fromEntries(keys.map(key => [key, true]));
+  const record = { enabled: false, modules, cache_quote: { provider: "lab", model: "tiny" } };
+  const writes = [];
+  const server = { record };
+  const context = vm.createContext({
+    document: doc, window: doc.defaultView, $, liveData: null, liveRenderFp: {},
+    state: { providers: [], maximizeUsage: { enabled: true, modules: {} } },
+    MAX_USAGE_LEVERS: keys.map(key => ({ key })), escapeHtml: String, fmtPctOrUnknown: () => "Unknown",
+    saveLivePrefs() {}, renderOverviewStatus() {}, showToast() {},
+    async fetch(path, init) {
+      assert.equal(path, "/v1/toggles");
+      if (init.method === "PATCH") {
+        const body = JSON.parse(init.body);
+        writes.push(body);
+        if (server.reject) return { ok: false, status: 409 };
+        if (!server.ignore) server.record = body.maximize_usage;
+      }
+      return { ok: true, json: async () => ({ toggles: { maximize_usage: structuredClone(server.record) } }) };
+    },
+  });
+  const defs = dashboard("08-render-pro-env-settings");
+  vm.runInContext(defs.slice(defs.indexOf("const MAX_USAGE_STORAGE_KEY")) +
+    dashboard("09-save-maximize-usage") + dashboard("10-render-maximize-usage"), context);
+  return { context, $, record, server, writes, flush: () => new Promise(resolve => setImmediate(resolve)) };
+}
+
+test("first read gates every switch and saves compare the full record including cache quotes", async t => {
+  const { context, $, record, writes, flush } = usage(t);
+  const hydrate = context.hydrateLiveMaximizeUsage();
+  for (const id of ["maxuMasterToggle", "settingsMaxUsageToggle", "maxuSwitch-kickoff"]) assert.ok($(id).disabled);
+  assert.equal(context.setMaxUsageEnabled(true), false);
+  await hydrate;
+  assert.equal(writes.length, 0);
+  assert.equal($("settingsMaxUsageToggle").getAttribute("aria-checked"), "false");
+  context.setMaxUsageEnabled(true);
+  assert.match($("maxuReadoutSummary").textContent, /Saving to daemon/);
+  assert.equal(context.setMaxUsageEnabled(false), false);
+  await flush();
+  assert.deepEqual(writes, [{ expected_maximize_usage: record, maximize_usage: { ...record, enabled: true } }]);
+  assert.match($("settingsMaxUsageNote").textContent, /Confirmed by/);
+  assert.ok(!$("settingsMaxUsageToggle").disabled);
+  const copy = context.getMaximizeUsageLiveCopy({ enabled: true, activeCount: 5, total: 5, providers: [], projected: 96 });
+  assert.doesNotMatch(JSON.stringify(copy), /40%|96%|projected/i);
+});
+
+test("concurrent edits, rejected writes and wrong acknowledgments need a fresh read", async t => {
+  const { context, $, record, server, writes, flush } = usage(t);
+  await context.hydrateLiveMaximizeUsage();
+  server.record = { ...record, cache_quote: { ...record.cache_quote, model: "changed" } };
+  context.setMaxUsageEnabled(true);
+  await flush();
+  assert.equal(writes.length, 0);
+  assert.match($("settingsMaxUsageNote").textContent, /Changed elsewhere/);
+  assert.ok($("maxuMasterToggle").disabled);
+  $("settingsMaxUsageNoteRetry").click();
+  await flush();
+  server.reject = true;
+  context.setMaxUsageEnabled(true);
+  await flush();
+  assert.match($("settingsMaxUsageNote").textContent, /Changed elsewhere/);
+  await context.hydrateLiveMaximizeUsage();
+  server.reject = false;
+  server.ignore = true;
+  context.setMaxUsageEnabled(true);
+  await flush();
+  assert.match($("settingsMaxUsageNote").textContent, /browser only.*unconfirmed/);
+  assert.equal($("maxuMasterToggle").getAttribute("aria-checked"), "false");
+  context.window.FW_DEMO = true;
+  context.setMaxUsageEnabled(true);
+  assert.equal(writes.length, 2);
+  assert.match($("settingsMaxUsageNote").textContent, /on this browser only$/);
 });

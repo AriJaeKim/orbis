@@ -2,7 +2,8 @@
 // layered SVG with keyboard-focusable nodes and an inspector listing the selected node's metrics, links and
 // backlinks. Pure React + SVG; the graph and layout rules live in fleetGraph.ts.
 
-import { lazy, Suspense, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { lazyPanel } from "./lazyPanels";
+import { Suspense, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { LoadState } from "./App";
 import { ErrorBanner, OfflineBanner } from "./Banners";
 import type { DataSource } from "./daemonApi";
@@ -38,7 +39,7 @@ export interface FleetGraphPanelProps {
   initialSelected?: string | null;
 }
 
-const LiveOrbitMap = lazy(() => import("./components/orbit/LiveOrbitMap"));
+const { Panel: LiveOrbitMap } = lazyPanel(() => import("./components/orbit/LiveOrbitMap"));
 
 export function FleetGraphPanel(props: FleetGraphPanelProps) {
   const [requested, setRequested] = useState("topology");

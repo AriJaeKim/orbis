@@ -7,7 +7,7 @@ import {
   findWorkbenchPanel, WorkbenchPanelHost, WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS,
   type WorkbenchPanelDef,
 } from "./panelRegistry";
-import { LocalEstop } from "../components/settings-shell/LocalEstop";
+import { useLocalEstop } from "../components/settings-shell/LocalEstop";
 import "./panelWorkbench.css";
 
 export interface PanelWorkbenchProps {
@@ -113,11 +113,12 @@ export function PanelWorkbench({ sourceKind, live = true, visible = true, initia
     const text = [group?.label, panel.label, panel.summary, panel.notice, panel.id].join(" ").toLowerCase();
     return terms.every(term => text.includes(term));
   });
+  const estop = useLocalEstop(sourceKind === "live" && live, visible);
   const workbench = visible && (
     <div className="workbench" data-testid="panel-workbench">
       <header className="workbench-head">
         <h1>Settings</h1>
-        <LocalEstop connected={sourceKind === "live" && live} />
+        {estop}
         <p className="muted small" role="status" data-testid="workbench-connection" data-source={sourceKind === "live" && !live ? "stale" : sourceKind ?? "pending"}>
           {workbenchConnectionText(sourceKind, live)}
         </p>

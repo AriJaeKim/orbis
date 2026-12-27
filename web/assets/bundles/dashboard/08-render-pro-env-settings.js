@@ -480,8 +480,9 @@
 
   const MAX_USAGE_STORAGE_KEY = "fw_demo_maximize_usage_v1";
   let maxUsageRevision = 0;
-  let pendingMaxUsage = null;
-  let maxUsageSaving = false;
+  let confirmedMaxUsage; // undefined until read, null for an absent daemon setting
+  let maxUsagePhase = "loading";
+  let maxUsageDeviceSaved = false;
 
   function maxUsageLive() {
     return !(window.fwDemoActive?.() || window.FW_DEMO || window.FWX_DEMO) && /^https?:$/.test(window.location.protocol);

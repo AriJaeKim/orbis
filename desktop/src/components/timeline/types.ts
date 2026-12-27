@@ -162,6 +162,7 @@ export interface StorageLike {
 }
 
 export interface MaximizeUsageControlProps {
+  connected?: boolean;
   providers?: ProviderQuotaPill[];
   /** External fail-closed unknown signal (e.g. stale daemon or missing meter probe). */
   telemetryUnknown?: boolean;

@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { PanelWorkbench } from "../../panelWorkbench/PanelWorkbench";
 import { WORKBENCH_GROUPS, WORKBENCH_PANELS } from "../../panelWorkbench/panelRegistry";
-import { LocalEstop } from "./LocalEstop";
+import { useLocalEstop } from "./LocalEstop";
+
+function LocalEstop({ connected }: { connected: boolean }) {
+  return useLocalEstop(connected, true);
+}
+const identity = { activated_at: "2026-12-27T01:00:00Z", activated_by: "local_api" };
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => true }));
 const ipc = vi.mocked(invoke);
@@ -40,7 +45,7 @@ describe("Local emergency stop", () => {
     ipc.mockImplementation(async (_command, args) => {
       const { method } = (args as { request: { method: string } }).request;
       if (method !== "GET") active = method === "POST";
-      return { active };
+      return { active, ...identity };
     });
     render(<LocalEstop connected />);
     const action = await screen.findByText("Stop new work on this computer");
@@ -52,9 +57,44 @@ describe("Local emergency stop", () => {
     fireEvent.click(await screen.findByText("Resume new work on this computer"));
     fireEvent.click(screen.getByText("Confirm resume"));
     await screen.findByText("Local stop inactive");
-    expect(ipc.mock.calls).toEqual(["GET", "POST", "GET", "DELETE", "GET"].map(method => [
-      "daemon_panel_request", { request: { method, route: "/v1/estop", ...(method === "POST" ? { body: {} } : {}) } },
+    expect(ipc.mock.calls).toEqual(["GET", "POST", "GET", "GET", "DELETE", "GET"].map(method => [
+      "daemon_panel_request", { request: { method, route: "/v1/estop", ...(method === "POST" ? { body: {} } : method === "DELETE" ? { body: identity } : {}) } },
     ]));
+  });
+
+  it.each([{ activated_by: "another" }, { activated_at: "later" }])("never resumes a replacement stop %o", async change => {
+    const stop = { active: true, ...identity };
+    ipc.mockResolvedValueOnce(stop).mockResolvedValueOnce({ ...stop, ...change });
+    render(<LocalEstop connected />);
+    fireEvent.click(await screen.findByText("Resume new work on this computer"));
+    fireEvent.click(screen.getByText("Confirm resume"));
+    await screen.findByText(/Stop changed/);
+    expect(ipc.mock.calls.map(([, args]) => (args as { request: { method: string } }).request.method)).toEqual(["GET", "GET"]);
+    expect(screen.queryByText("Confirm resume")).toBeNull();
+  });
+
+  it("keeps a pending stop through navigation and a failed reconnect until readback", async () => {
+    let reject!: () => void;
+    const estop = vi.fn().mockResolvedValueOnce({ active: false })
+      .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+      .mockRejectedValueOnce(Error()).mockResolvedValueOnce({ active: true, ...identity });
+    ipc.mockImplementation(async (_command, args) =>
+      (args as { request?: { route: string } })?.request?.route === "/v1/estop" ? estop() : null);
+    const shell = (visible: boolean, live: boolean) => <PanelWorkbench sourceKind="live" visible={visible} live={live} />;
+    const view = render(shell(true, true));
+    fireEvent.click(await screen.findByText("Stop new work on this computer"));
+    fireEvent.click(screen.getByText("Confirm stop"));
+    view.rerender(shell(false, true));
+    view.rerender(shell(true, true));
+    expect(screen.getByText(/Checking local daemon/)).toBeTruthy();
+    view.rerender(shell(true, false));
+    expect(screen.getByText(/Change unconfirmed/)).toBeTruthy();
+    view.rerender(shell(true, true));
+    reject();
+    await screen.findByText(/status unknown/);
+    fireEvent.click(screen.getByText("Refresh emergency stop"));
+    await screen.findByText("Resume new work on this computer");
+    expect(screen.queryByText(/status unknown/)).toBeNull();
   });
 
   it("rejects a successful POST contradicted by GET, and disables actions on read failure or disconnect", async () => {

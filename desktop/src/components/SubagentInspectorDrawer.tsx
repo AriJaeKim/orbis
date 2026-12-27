@@ -255,7 +255,12 @@ export function SubagentInspectorDrawer({
   const isControlled = selectedId !== undefined;
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
   const [pendingStops, setPendingStops] = useState<ReadonlySet<string>>(new Set());
-  const [stopError, setStopError] = useState<string | null>(null);
+  const [stopErrors, setStopErrors] = useState<ReadonlyMap<string, string>>(new Map());
+  const dismiss = (id: string) => setStopErrors(previous => {
+    const next = new Map(previous);
+    next.delete(id);
+    return next;
+  });
   const stopInFlight = useRef(new Set<string>());
   const rowDescriptionPrefix = useId();
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -312,11 +317,11 @@ export function SubagentInspectorDrawer({
     if (!onStop || stopInFlight.current.has(node.id) || !window.confirm(`Stop ${node.name}?`)) return;
     stopInFlight.current.add(node.id);
     setPendingStops(new Set(stopInFlight.current));
-    setStopError(null);
+    dismiss(node.id);
     try {
       await onStop(node.id);
     } catch {
-      setStopError(node.id);
+      setStopErrors(previous => new Map(previous).set(node.id, node.name));
     } finally {
       stopInFlight.current.delete(node.id);
       setPendingStops(new Set(stopInFlight.current));
@@ -365,8 +370,12 @@ export function SubagentInspectorDrawer({
         ) : null}
       </header>
 
-      {stopError && (!selectedNode || selectedNode.id === stopError) &&
-        <p className="fw-subagent-stop-error" role="alert">Could not stop the agent. Try again.</p>}
+      {Array.from(stopErrors, ([id, name]) => (
+        <p key={id} className="fw-subagent-stop-error" role="alert">
+          Could not stop {redactLogStream(name)} ({redactLogStream(id)}). Try again.
+          <button type="button" className="btn" onClick={() => dismiss(id)}>Dismiss</button>
+        </p>
+      ))}
       {root && selectedNode ? (
         <div className="fw-subagent-drawer-body">
           <section className="fw-subagent-tree-section" aria-label="Subagent execution tree">

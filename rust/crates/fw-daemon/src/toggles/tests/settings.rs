@@ -284,7 +284,7 @@ fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
             "cacheBatch": true, "spillover": false
         }
     });
-    let body = json!({"maximize_usage": settings}).to_string();
+    let body = json!({"maximize_usage": settings, "expected_maximize_usage": null}).to_string();
     let (status, providers) = snap_values();
     let snap = Snapshot {
         status: &status,
@@ -295,6 +295,9 @@ fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
     let request = req_bytes("POST", TOGGLES_PATH, &headers, body.as_bytes());
     let response = route_with_toggles(&request, &snap, Some(&store), Some(&bearer), at_now());
     assert_eq!(response.status, 200);
+    // A second first-time writer can no longer replace the newly stored value.
+    let stale = route_with_toggles(&request, &snap, Some(&store), Some(&bearer), at_now());
+    assert_eq!(stale.status, 409);
     let reopened = ToggleStore::new(&root);
     let request = req_bytes("GET", TOGGLES_PATH, &auth_hdr(), b"");
     let response = route_with_toggles(&request, &snap, Some(&reopened), Some(&bearer), at_now());

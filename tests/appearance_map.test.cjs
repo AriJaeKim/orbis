@@ -144,3 +144,40 @@ test("missing provider, service and RAG status stay unknown", () => {
   assert.equal(status("prov-codex"), "up");
   assert.equal(status("prov-gemini"), "down");
 });
+
+test("WebGL cancels the running frame, snaps both cameras and repaints statically on changes", () => {
+  const part = (file, from, to) => {
+    const text = read("bundles/dashboard/" + file + ".js");
+    return text.slice(text.indexOf(from), to ? text.indexOf(to, text.indexOf(from)) : undefined);
+  };
+  const frames = [], cancelled = [], paints = [];
+  const ctx = vm.createContext({
+    oState: { isActive: true, webglActive: true, mode: "3d", tween: { endPos: 3, endTarget: 4, endFov: 5 } },
+    view2d: { svgRaf: 22, tween: { endPanX: 1, endPanY: 2, endZoom: 3 } },
+    document: { getElementById: () => null }, performance: { now: () => 1 },
+    requestAnimationFrame: fn => frames.push(fn), cancelAnimationFrame: id => cancelled.push(id),
+    reducedMotionMQ: { addEventListener: (_, fn) => { ctx.change = fn; } },
+    camera: { position: { copy(value) { this.value = value; } }, updateProjectionMatrix() {} },
+    controls: { target: { copy(value) { this.value = value; } }, update() {} },
+    sync2DStageVisual() {}, updateMotionUi() {}, renderWebGLFrame: dt => paints.push(dt)
+  });
+  vm.runInContext(part("28-wire-canvas-interaction", "let updatingControls") +
+    part("29-update-cam-hud", "function isOrbisTabActive", "let resizeStageRafId") +
+    part("31-set-license-tag", "if (reducedMotionMQ", "window.addEventListener"), ctx);
+  ctx.startLoop();
+  ctx.change({ matches: true });
+  assert.deepEqual(cancelled, [1, 22]);
+  assert.equal(ctx.camera.position.value, 3);
+  assert.equal(ctx.camera.fov, 5);
+  assert.equal(ctx.controls.target.value, 4);
+  assert.equal(ctx.controls.enableDamping, false);
+  assert.equal(ctx.view2d.zoom, 3);
+  assert.equal(ctx.oState.tween, null);
+  ctx.requestRenderOnce();
+  ctx.startLoop();
+  assert.deepEqual(paints, [0, 0]);
+  assert.equal(frames.length, 1);
+  ctx.change({ matches: false });
+  assert.equal(frames.length, 2);
+  assert.match(read("fleet_graph.js"), /fwxGraphSvg" role="group"/);
+});

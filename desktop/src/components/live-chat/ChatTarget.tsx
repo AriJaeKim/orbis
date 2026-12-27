@@ -13,8 +13,8 @@ type Target = {
 
 export function ChatRoute({ host, route }: Pick<Target, "host" | "route">) {
   return <>
-    <span className="fw-mono-meta">{route || "Route unknown"}</span>
-    <HostBadge name={host} />
+    <span className="fw-mono-meta">{redactLogStream(route || "Route unknown")}</span>
+    <HostBadge name={redactLogStream(host ?? "")} />
   </>;
 }
 
@@ -25,7 +25,7 @@ export function ChatTarget({ id, title, host, route }: Target) {
     <summary>
       <span>To</span>
       <strong title={label}>{label}</strong>
-      <HostBadge name={host} />
+      <HostBadge name={redactLogStream(host ?? "")} />
     </summary>
     <div>
       {id && <span>Thread · {redactLogStream(id)}</span>}

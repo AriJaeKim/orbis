@@ -116,22 +116,24 @@ Before creating a new component, reuse these existing primitives:
 
 ---
 
-## 4. Information Architecture: 4-Tab Navigation
+## 4. Information architecture for v0.8.0
 
-The previous 5-tab bar (`Overview`, `Project`, `Orbis`, `Safety`, `Fleet`) consolidates into **4 focused tabs**:
+Home · Chats · Work · Fleet · Usage · Settings
 
-| Position | Tab Label | `data-tab` | Purpose |
-|---|---|---|---|
-| **1 (Default)** | **Chats** | `chats` *(migrated from `overview`)* | T3-inspired chat workspace: active conversation, thread list + **Thread Conversation RAG** search, pill composer, inline subagent cards, floating `agents | queue` pill |
-| **2** | **Project** | `project` *(migrated from `quotas`)* | Project-scoped engineering workspace: project switcher, workspace files/git, **Open PRs**, **CORE Gate Queue**, **Feature Request Bucket / Backlog**, **Regression Suites**, and **Design Docs** |
-| **3 (Center)** | **Orbis** | `constellation` | Live 3D/2D orbital fleet visualizer & topology map with node inspection |
-| **4** | **Fleet** | `fleet` | All infrastructure, compute, devices, autopilot loops, connectors, and **Safety & Guardrails** (absorbed from `Safety` tab) organized into clear collapsible sections |
+Web shows the first five destinations in both navigation bars and opens Settings from the header. Desktop uses six destinations. Preserve old links, keyboard commands and restored selections through the route registries.
 
----
+| Destination | Web entry and retained targets | Desktop sections |
+|---|---|---|
+| Home | Default landing page with live summaries and shortcuts | Overview |
+| Chats | Chats opens the overview conversation workspace | Chat composer, threads and inspector |
+| Work | Project and quotas links open Work | Projects, Flowchart, Schedules and loops |
+| Fleet | Computers, Safety and the Orbit map (constellation) | Computers and services, Orbit |
+| Usage | Monitor links open Usage with compute, devices and pipeline sections | Timeline, limits and pacing |
+| Settings | Header directory with 76 groups and links to existing editors | Settings directory with 27 workbench entries, Safety |
 
-## 5. Page-by-Page Blueprint & Element Relocation Map
+## 5. Destination behavior and element locations
 
-### 5.1 Tab 1: `Chats` (Replaces `Overview`)
+### 5.1 Chats
 - **Primary Canvas:**
   - Active thread header (thread title, project badge, source connector badge e.g. `Native` / `T3 Code`, Clear/Handoff button, New Chat `+` button).
   - Borderless dark Markdown message stream with inline subagent execution cards (`[SUBAGENT]` / `[HOOK]` / `[DONE]` drill-down) and collapsible Live Execution Console drawer when needed.
@@ -142,7 +144,7 @@ The previous 5-tab bar (`Overview`, `Project`, `Orbis`, `Safety`, `Fleet`) conso
   - Filter chips: `All` | `Running` | `Completed` | `Scheduled` + connector filter (`All Sources` | `Native` | `T3 Code` | `Claude Code` | `Codex` | `Antigravity`).
   - Thread list sorted by recent activity; click opens thread directly in the main chat canvas.
 
-### 5.2 Tab 2: `Project` (Workspace, PRs, Gates, Backlog & Regression)
+### 5.2 Work
 Dedicated sections (scrollable, collapsible via `data-min-id`):
 1. **Project Header & Workspace:** Active project selector, repo branch/git status, workspace file explorer (`/v1/workspace/*`), Project Design Docs (`/v1/projects/{id}/design-doc`).
 2. **Open PRs (`#overviewOpenPrsPanel` relocated here):** Live open PR list with head SHA, review status, mergeability, and CI state.
@@ -150,11 +152,11 @@ Dedicated sections (scrollable, collapsible via `data-min-id`):
 4. **Feature Request Bucket & Backlog (`#backlogPanel` relocated here):** Per-project Ad-Hoc feature requests (`/v1/feature-requests`), priority queue, and one-tap dispatch to Chats.
 5. **Regression Suites & Auto-Checks:** Regression summary (`/v1/regression/summary`), pass/fail counts, and auto-generated regression checks on bug fixes.
 
-### 5.3 Tab 3: `Orbis` (3D/2D Constellation)
+### 5.3 Orbit within Fleet
 - Full-bleed live orbital visualizer (`#tab-constellation`) showing providers, local/Colab GPU nodes, devices, schedules, watchdog, and active firing links.
 - Tapping any node opens its live detail/control drawer (e.g., tapping `Colab GPU` shows live CU balance + Start/Stop controls; tapping a provider shows pace/quota).
 
-### 5.4 Tab 4: `Fleet` (Compute, Devices, Schedules, Connectors & Absorbed Safety)
+### 5.4 Fleet
 Organized into **6 clean, anchored sections** (each toggleable/collapsible):
 1. **System Status & Guidance:** Relocated `#simpleStatusCard`, `#proGuidanceCard`, `#proKpiCard`, and `#simpleTempoCard` / `#newGuidedCard` (live status headline, KPI strip, Safe/Fast tempo rocker).
 2. **Providers & Compute:** Relocated `#overviewProvidersSlotSimple` / `#overviewProvidersSlotPro` (Claude, Codex, Gemini, **Colab (CLB)** with live CU balance + **▶ Start Colab / ■ Stop Colab** + GPU tier `T4`/`L4`/`A100`, Local Qwen4/Ollama), pace mode selectors, and Maximize Usage / Token Economics (`/v1/token-economics`).
@@ -166,15 +168,19 @@ Organized into **6 clean, anchored sections** (each toggleable/collapsible):
    - **Engineer / Complex (`data-mode="engineer"|"complex"`):** Full hook & policy matrix (`#proSafeFiles`, `#proSafeDeploy`, `#proSafeSecrets`, destructive FS guard, production deploy gate, secret redactor, standing grants SHA verification, OSS privacy guard status).
    - **Optional Companion (`#companionCard` — Mika):** Relocated to an opt-in collapsible card at the bottom of `Fleet` (or toggleable in Customize).
 
-### 5.5 Complete Element Relocation Table (Zero Orphaned Widgets)
+### 5.5 Home, Usage and Settings
+
+Home links to the live views. Keep missing readings unknown. Usage shows measured data and distinguishes a pending save, confirmation by the daemon and local browser storage. Reload the authoritative settings after a conflict. Settings opens the existing editor even when it loads after the directory. Pro Routing Rules opens Fleet Safety and focuses Add Rule. Resume applies only to the stop the operator confirmed. Pending requests and failures remain visible on return.
+
+### 5.6 Element locations
 | Current DOM ID / Block | Old Tab | New Tab | New Section |
 |---|---|---|---|
 | `#composerSlotSimple` / `#composerSlotPro` | Overview | **Chats** | Bottom-pinned single-line pill composer |
 | `#fwThreadInspectorDialog` + `#fwTiSearchInput` | Modal from Overview | **Chats** | Left Thread Sidebar / Drawer + Floating `agents \| queue` pill |
 | Live Execution Console | Overview | **Chats** | Embedded inline subagent cards + collapsible console drawer |
-| `#overviewOpenPrsPanel` (`openPrs`) | Overview | **Project** | Open PRs |
-| `#overviewGateQueuePanel` (`gateQueue`) | Overview | **Project** | CORE Gate Queue |
-| `#backlogPanel` (`backlog`) | Overview | **Project** | Feature Request Bucket & Backlog |
+| `#overviewOpenPrsPanel` (`openPrs`) | Overview | **Work** | Open PRs |
+| `#overviewGateQueuePanel` (`gateQueue`) | Overview | **Work** | CORE Gate Queue |
+| `#backlogPanel` (`backlog`) | Overview | **Work** | Feature Request Bucket & Backlog |
 | `#simpleStatusCard` / `#proGuidanceCard` (`statusBanner`) | Overview | **Fleet** | Section 1: System Status & Guidance |
 | `#proKpiCard` (`kpiStrip`) | Overview | **Fleet** | Section 1: System Status & Guidance |
 | `#simpleTempoCard` / `#newGuidedCard` (`tempoCard`) | Overview | **Fleet** | Section 1: System Status & Guidance |

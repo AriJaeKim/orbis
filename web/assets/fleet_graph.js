@@ -140,7 +140,7 @@ const createFleetGraph = ({
   }
   function mountTopology(mount) {
     mount.innerHTML =
-      '<div class="fwx-viz-pane" data-pane="graph"><svg class="fwx-graph" id="fwxGraphSvg" role="img" aria-label="Live fleet graph"><g class="fwx-graph-vp"></g></svg>' +
+      '<div class="fwx-viz-pane" data-pane="graph"><svg class="fwx-graph" id="fwxGraphSvg" role="group" aria-label="Live fleet graph"><g class="fwx-graph-vp"></g></svg>' +
       '<div class="fwx-viz-caption" id="fwxGraphCaption"></div><div class="fwx-graph-legend" id="fwxGraphLegend"></div></div>';
   }
   function renderGraph() {
@@ -187,6 +187,7 @@ const createFleetGraph = ({
         g = document.createElementNS(SVGNS, "g");
         g.setAttribute("class", "fwx-gn");
         g.setAttribute("tabindex", "0");
+        g.setAttribute("role", "group");
         g.dataset.id = id;
         g.appendChild(document.createElementNS(SVGNS, "circle"));
         g.appendChild(document.createElementNS(SVGNS, "text"));

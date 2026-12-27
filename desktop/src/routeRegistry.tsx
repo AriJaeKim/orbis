@@ -14,14 +14,14 @@ export const DESTINATIONS = [
 ] as const;
 export type Destination = typeof DESTINATIONS[number]["id"];
 export const LEGACY_VIEWS = [
-  { id: "overview", label: "Home", destination: "home" },
-  { id: "providers", label: "Limits & pacing", destination: "usage" },
-  { id: "graph", label: "Orbit", destination: "fleet" },
-  { id: "flowchart", label: "Flowchart", destination: "work" },
-  { id: "diagnostics", label: "Safety", destination: "settings" },
-  { id: "updates", label: "Computers & services", destination: "fleet" },
-  { id: "schedules", label: "Schedules & loops", destination: "work" },
-  { id: "panels", label: "Settings directory", destination: "settings" },
+  { id: "overview", label: "Home", destination: "home", catalog: "Overview" },
+  { id: "providers", label: "Limits & pacing", destination: "usage", catalog: "Timeline" },
+  { id: "graph", label: "Orbit", destination: "fleet", catalog: "Orbit" },
+  { id: "flowchart", label: "Flowchart", destination: "work", catalog: "Flowchart" },
+  { id: "diagnostics", label: "Safety", destination: "settings", catalog: "Safety" },
+  { id: "updates", label: "Computers & services", destination: "fleet", catalog: "Fleet" },
+  { id: "schedules", label: "Schedules & loops", destination: "work", catalog: "Schedules" },
+  { id: "panels", label: "Settings directory", destination: "settings", catalog: "Panels" },
 ] as const;
 export const ROUTE_KEYWORDS: Partial<Record<Route, string[]>> = {
   home: ["overview", "dashboard", "telemetry"], chats: ["prompter"], work: ["projects"],

@@ -1,3 +1,26 @@
+#[test]
+fn estop_conditional_resume_rejects_a_replacement_and_a_changed_actor() {
+    let mesh = PeerMesh::new();
+    let clear = |query: &str| {
+        let request = format!("DELETE /v1/estop?{query} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{}\r\n", mesh.owner);
+        mesh.send(request.as_bytes()).0
+    };
+    let stop = |time| {
+        let status = crate::estop::audit::mutate(&mesh.root, true, None, time).unwrap();
+        let at = status.activated_at.unwrap().replace('+', "%2B");
+        format!("activated_at={at}&activated_by=local_api")
+    };
+    let now = chrono::Utc::now();
+    let old = stop(now);
+    let current = stop(now + chrono::Duration::seconds(1));
+    assert_eq!(clear("activated_at=missing_actor"), 400);
+    assert_eq!(clear(&old), 409);
+    assert_eq!(clear(&current.replace("local_api", "another")), 409);
+    assert!(crate::estop::active(&mesh.root));
+    assert_eq!(clear(&current), 200);
+    assert!(!crate::estop::active(&mesh.root));
+}
+
 const PEER_ESTOP: &str = "/v1/peers/estop";
 
 #[test]

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useOnReshow } from "../../KeepAlive";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "../../api";
 import { browserDaemonFetchJson } from "../../browserDaemonTransport";
@@ -56,8 +57,8 @@ const keys = Object.keys(DEFAULT_MODULES) as (keyof MaximizeUsageModules)[];
 
 type Usage = Omit<MaximizeUsageState, "telemetryUnknown">;
 
-async function toggles(update?: Usage): Promise<Usage | undefined> {
-  const payload = update && { maximize_usage: update };
+async function toggles(update?: Usage, expected?: Usage): Promise<Usage | undefined> {
+  const payload = update && { maximize_usage: update, expected_maximize_usage: expected ?? null };
   const reply: unknown = isLiveTauri()
     ? await (payload ? invoke("daemon_patch_toggles", { payload }) : invoke("daemon_get_toggles"))
     : await browserDaemonFetchJson({
@@ -85,7 +86,7 @@ async function requestUsage(change?: { previous: Usage; next: Usage }): Promise<
   }
   const saved = await toggles({
     ...current, enabled: next.enabled, modules: { ...current?.modules, ...next.modules },
-  });
+  }, current);
   if (!saved || saved.enabled !== next.enabled ||
       keys.some(key => saved.modules[key] !== next.modules[key])) {
     throw Error("Daemon did not confirm Maximize Usage");
@@ -438,6 +439,7 @@ export function MaximizeUsageControl({
   initialState,
   spilloverRouteLabel,
   demo = false,
+  connected = true,
   onStateChange,
   children,
 }: MaximizeUsageControlProps) {
@@ -450,43 +452,55 @@ export function MaximizeUsageControl({
   }));
   const [phase, setPhase] = useState<"loading" | "ready" | "saving" | "error">("loading");
   const [attempt, setAttempt] = useState(0);
-  // eslint-disable-next-line no-restricted-syntax -- Synchronize with the external daemon on connect or explicit retry only.
+  const pending = useRef<ReturnType<typeof requestUsage> | null>(null);
+  const generation = useRef(0);
+  useOnReshow(() => setAttempt(n => n + 1));
+  // eslint-disable-next-line no-restricted-syntax -- Revalidate after a reconnect, reshow or explicit retry.
   useEffect(() => {
-    if (demo) return;
-    let current = true;
+    const id = ++generation.current;
+    if (demo || !connected) return;
     setPhase("loading");
-    void requestUsage().then(saved => {
-      if (!current) return;
+    // A reshow during a save waits for that write before refreshing.
+    const read = pending.current ? pending.current.catch(() => undefined).then(() => requestUsage()) : requestUsage();
+    void read.then(saved => {
+      if (generation.current !== id) return;
       // An absent setting means the daemon hasn't enabled this feature yet.
       setState(saved ?? createDefaultMaximizeUsageState({ enabled: false }));
       setPhase("ready");
-    }).catch(() => { if (current) setPhase("error"); });
-    return () => { current = false; };
-  }, [attempt, demo]);
+    }).catch(() => { if (generation.current === id) setPhase("error"); });
+    return () => { generation.current++; };
+  }, [attempt, demo, connected]);
 
   const externalUnknown = Boolean(externalUnknownProp || deriveTelemetryUnknownFromProviders(providers));
   const unmeteredOnly = hasOnlyUnmeteredProviders(providers);
-  const projection = computeMaximizeUsageProjection(state, externalUnknown || (!demo && phase !== "ready"), unmeteredOnly);
+  const projection = computeMaximizeUsageProjection(state, externalUnknown || (!demo && (!connected || phase !== "ready")), unmeteredOnly);
   const scope = demo ? "Demo · saved on this device only." :
+    !connected ? "Disconnected. Changes disabled." :
     phase === "loading" ? "Reading local daemon…" :
     phase === "saving" ? "Saving to local daemon…" :
     phase === "error" ? "Daemon setting unconfirmed. Changes disabled." :
     "Changes apply to the connected daemon and Web.";
 
   const updateState = async (next: MaximizeUsageState) => {
-    if (!demo && phase !== "ready") return;
+    if (!demo && (!connected || phase !== "ready")) return;
     if (demo) {
       saveMaximizeUsageState(next, storageKey, storage);
     } else {
+      if (pending.current) return;
       setPhase("saving");
+      const id = generation.current;
       try {
-        const saved = await requestUsage({ previous: state, next });
+        pending.current = requestUsage({ previous: state, next });
+        const saved = await pending.current;
+        if (generation.current !== id) return;
         if (!saved) throw Error();
         next = saved;
         setPhase("ready");
       } catch {
-        setPhase("error");
+        if (generation.current === id) setPhase("error");
         return;
+      } finally {
+        pending.current = null;
       }
     }
     setState(next);
@@ -519,9 +533,9 @@ export function MaximizeUsageControl({
       providers={providers}
       defaultOpen={defaultOpen}
       spilloverRouteLabel={spilloverRouteLabel}
-      disabled={!demo && phase !== "ready"}
+      disabled={!demo && (!connected || phase !== "ready")}
       scope={scope}
-      onRetry={!demo && phase === "error" ? () => setAttempt(n => n + 1) : undefined}
+      onRetry={!demo && connected && phase === "error" ? () => setAttempt(n => n + 1) : undefined}
       onToggleEnabled={handleToggleEnabled}
       onToggleLever={handleToggleLever}
     >

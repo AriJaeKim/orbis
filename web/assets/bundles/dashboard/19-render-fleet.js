@@ -6,19 +6,12 @@
       ["dfhSummaryTag", "dfhStatusLed"], ["dfhDevicesCountTag"], ["dfhPendingCountTag"],
       ["obPillarDevicesTag"], ["obPillarAgentsTag"], ["obPillarReviewsTag"],
       ["simpleStatusSentence", "simpleStatusLed"], ["timelineQuotaSummaryPill"], ["timelineMaxUsageBadge"],
-      ["timelineQuotaSummarySub"],
       ["kpiRamSub", "kpiRamLed"], ["kpiPrsSub", "kpiPrsLed"], ["kpiRagSub", "kpiRagLed"],
     ];
     for (const [id, ledId] of targets) {
       const el = doc.getElementById(id);
       if (!el?.classList) continue;
       const neutralize = () => {
-        if (id === "timelineQuotaSummarySub") {
-          // The legacy overview refresh can rewrite the summary independently.
-          const text = el.textContent.replace(/ \(~[\d.]+%(?: baseline)?\)/g, "");
-          if (text !== el.textContent) el.textContent = text;
-          return;
-        }
         if (!pending.test(el.textContent.trim()) && !/\bHOLD\b/.test(el.textContent)) return;
         if (el.classList.contains("ok")) el.classList.remove("ok");
         if (ledId) doc.getElementById(ledId)?.classList.remove("ok");
@@ -377,8 +370,7 @@
     }
     if (low.includes("maximize usage")) {
       const next = low.includes("off") || low.includes("disable") ? false : true;
-      setMaxUsageEnabled(next, true);
-      changes.push("Maximize Usage Mode -> " + (next ? "ON" : "OFF"));
+      if (setMaxUsageEnabled(next, true)) changes.push("Maximize Usage Mode · " + maxUsageScope());
     }
 
     if (changes.length > 0) {

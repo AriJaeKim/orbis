@@ -56,7 +56,7 @@ Found client requests for **255 of 259** distinct literals or dynamic prefixes a
 | API route families | Partially Wired / Drifted | `v1/(root)`, `v1/loops`, `v1/providers`, `v1/schedules` |
 | MCP tools | Live & Wired | `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release`, `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `fetch_url`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `message_ack`, `message_poll`, `message_send`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_notepad`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove` |
 | CLI commands | Live & Wired | `auth`, `backlog`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch` |
-| Web tabs | Live & Wired | `chats`, `constellation`, `fleet`, `monitor`, `project` |
+| Web tabs | Live & Wired | `chats`, `fleet`, `home`, `usage`, `work` |
 | Settings groups | Live & Wired | `Account Watch`, `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Automation Blueprints`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Check this computer`, `Connect a page to Orbis`, `Connected browsers`, `Context Lifecycle & Clear/Restore`, `Custom Color Pickers`, `Custom Harnesses`, `Customizability Prompt`, `Diagnostics & Reset`, `Drawer Swipes`, `Engine Limits & Refill`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Hook Timers & Custom Scripts`, `Import & Export`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `Interface Style`, `License & Build`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Local Engine Core (Bundled or Custom Daemon)`, `Login & Remote Access`, `MCP Servers`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Model Drift`, `Model catalog & runtime checks`, `Multi-Project Elastic Pools`, `OSS reuse`, `Opt-In Companion Widget`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Overview Compute & Provider Cards`, `PR Watch & CI Logs`, `Peer Nodes`, `Per-Provider Granularity`, `Phone Settings`, `Pick a project folder & start`, `Polymath Packs`, `Pro Operator Envelope`, `Prompt Budget`, `Provider & Compute Blocks`, `Providers & Models`, `Quick Jump & Live Commands`, `RAG Engine Type`, `Reply defaults`, `Reset Layout (Per Page)`, `Restart Daemon`, `Safety & Hooks`, `Saved Model Preference`, `Saved Themes`, `Schedule Incidents`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme Studio`, `Thread Mailbox`, `Turn Events`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme`, `Write Scan Waivers` |
 | Settings groups | Partially Wired / Drifted | `Pro Routing Rules`, `Quick Connect` |
 | Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_ack_message`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_peer_config`, `daemon_change_thread`, `daemon_clear_thread`, `daemon_close_events`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_evaluate_thread_lifecycle`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_peers`, `daemon_get_t3_thread`, `daemon_get_thread`, `daemon_get_thread_bookmark`, `daemon_get_thread_health`, `daemon_get_thread_page`, `daemon_get_thread_profile`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegate_directory`, `daemon_list_delegates`, `daemon_list_messages`, `daemon_list_projects`, `daemon_list_t3_threads`, `daemon_list_thread_summaries`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_thread_profile`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_read_image`, `daemon_restore_thread_bookmark`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_save_thread_bookmark`, `daemon_schedule`, `daemon_send_message`, `daemon_steer_thread`, `daemon_upload_attachment`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `start_local_daemon`, `take_deep_link`, `verify_license_token` |
@@ -363,9 +363,9 @@ Discovery patterns cover standalone test suites; inline Rust tests run under `ca
 
 ### Web tabs & Settings groups
 
-The Orbis tab uses the internal ID constellation.
+Home, Chats, Work, Fleet and Usage share navigation with Desktop. Settings opens from the header. Legacy links to Project and Monitor open Work and Usage. Constellation opens Orbit under Fleet.
 
-Tab IDs · `chats`, `project`, `constellation`, `monitor`, `fleet`
+Tab IDs · `home`, `chats`, `work`, `fleet`, `usage`
 
 | Catalog category | Settings labels |
 | --- | --- |
@@ -385,7 +385,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 
 | Folder | TSX components |
 | --- | --- |
-| . | `App`, `BacklogLease`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `HostBadge`, `KeepAlive`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel`, `chatViewport`, `lazyPanels` |
+| . | `App`, `BacklogLease`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `HostBadge`, `KeepAlive`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel`, `chatViewport`, `lazyPanels`, `routeRegistry` |
 | components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `DaemonRecoveryCard`, `FleetMeshSharingCard`, `FleetThreads`, `MasterDetailPane`, `MemoryPressureBanner`, `PanelErrorBoundary`, `PeerConfigSyncCard`, `PeerSecurityCard`, `PeerThreads`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `T3ThreadTranscript`, `TraceInspectorCard`, `TranscriptImages`, `TufteMicroCharts`, `streamSettings` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
@@ -403,12 +403,12 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components/glass-theme | `InterfaceStylePicker` |
 | components/layout-canvas | `DesktopLayoutCanvas` |
 | components/license | `LicenseCard` |
-| components/live-chat | `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame` |
+| components/live-chat | `ChatComposer`, `ChatTarget`, `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame` |
 | components/miro-flowchart | `MiroFlowchartCanvas` |
 | components/onboarding | `CohortFeedbackModal`, `ProviderConnectCard`, `ReadinessCards` |
 | components/operator-controls | `ContextWindowPanel`, `HardwareResourceGatesPanel`, `ProSafetyHooksPanel` |
 | components/orbis-flowchart | `OrbisFlowchartView` |
-| components/orbit | `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
+| components/orbit | `LiveOrbitMap`, `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
 | components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `PromptInput`, `SideChatsStrip`, `ThreadRouteFields` |
 | components/pretool-settings | `PreToolSettingsPanel` |
 | components/pro-power | `AirGapAndRollbackCard`, `DaemonUpdaterCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
@@ -424,7 +424,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components/rule-builder | `RuleBuilderPanel`, `RuleBuilderPreviews` |
 | components/safety-guardrails | `SafetyGuardrailsCard` |
 | components/scheduled-tasks | `AutomationBlueprints`, `ImprovementLoops`, `ScheduleForm`, `ScheduleIncidents`, `ScheduledTasksPanel`, `SchedulerStatus`, `SchedulesView` |
-| components/settings-shell | `WideSettingsShell` |
+| components/settings-shell | `LocalEstop`, `WideSettingsShell` |
 | components/tailscale-qr | `TailscalePairingCard`, `TailscaleQrCard` |
 | components/theme-studio | `CompanionWidget`, `ThemeStudioPanel` |
 | components/thread-mailbox | `MailboxComposerSection`, `ThreadMailboxPanel` |

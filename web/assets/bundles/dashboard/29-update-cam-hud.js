@@ -267,7 +267,7 @@
           controls.autoRotate = oState.autoOrbit && !oState.userInteracting && !oState.tween && !isAnimationPaused();
           controls.autoRotateSpeed = isFlashy ? 0.85 : 0.48;
           controls.enableRotate = true;
-          controls.update();
+          updateOrbitControls();
         }
       }
 
@@ -283,7 +283,7 @@
     }
 
     function isAnimationPaused() {
-      return !isOrbisTabActive() || oState.manualPaused || oState.docHidden;
+      return !isOrbisTabActive() || oState.manualPaused || oState.docHidden || oState.reducedMotion;
     }
 
     function startLoop() {

@@ -341,9 +341,7 @@ def settings_rows(labels):
 
 
 def desktop():
-    app = atlas.read(DESKTOP / "App.tsx")
-    views = app.split("export const VIEWS:", 1)[1].split("];", 1)[0]
-    labels = re.findall(r'label:\s*"([\w -]+)"', views)
+    labels = list(feature_reality.desktop_view_ids(atlas.read(DESKTOP / "routeRegistry.tsx")).values())
     groups = defaultdict(list)
     for path in sorted(DESKTOP.rglob("*.tsx"), key=lambda p: p.as_posix()):
         if (re.fullmatch(r"[A-Za-z]\w*", path.stem) and path.stem != "main"
@@ -444,7 +442,8 @@ def render():
     sections.extend([
         "## Client Surfaces",
         "### Web tabs & Settings groups",
-        "The Orbis tab uses the internal ID constellation.",
+        "Home, Chats, Work, Fleet and Usage share navigation with Desktop. Settings opens from the header. "
+        "Legacy links to Project and Monitor open Work and Usage. Constellation opens Orbit under Fleet.",
         "Tab IDs · " + codes(tabs),
         table(["Catalog category", "Settings labels"], settings_rows(settings)),
         "### Desktop Tauri views, panels & components",

@@ -15,14 +15,23 @@ export function InterfaceStylePicker() {
   const latestRequest = useRef(0);
   const mounted = useRef(true);
 
-  // eslint-disable-next-line no-restricted-syntax -- loads the saved style from the daemon/device store once on mount
+  // eslint-disable-next-line no-restricted-syntax -- Read saved style on mount and after reconnect
   useEffect(() => {
     let cancelled = false;
     mounted.current = true;
-    void loadInterfaceStyle().then((style) => {
-      if (!cancelled) setSelected(style);
-    });
+    const refresh = () => {
+      const request = latestRequest.current;
+      void loadInterfaceStyle().then((style) => {
+        if (!cancelled && request === latestRequest.current) {
+          setSelected(style);
+          setNotice("");
+        }
+      });
+    };
+    refresh();
+    window.addEventListener("online", refresh);
     return () => {
+      window.removeEventListener("online", refresh);
       cancelled = true;
       mounted.current = false;
     };

@@ -125,7 +125,7 @@ for (const [state, label, tone] of [
       between("function classifySubStatus", "</script>"),
       between("let agentTimes = new Map()", "function renderRagHits"),
       between("function statusTone(st)", "function fmtTime(iso)"),
-      between("function agentStatus(node)", "async function openThreadInFullChatById"),
+      between("function agentStatus(node)", "async function openThreadInFullChat("),
       `const filterBar = null, currentFilter = "completed";
        const agents = collectAgentRows([{ thread_id: "other", status: "working" }], [window.run]);
        renderTree();

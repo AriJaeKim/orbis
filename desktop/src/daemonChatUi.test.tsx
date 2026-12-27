@@ -985,7 +985,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     expect(await screen.findByText("Current page")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     await waitFor(() => expect(rejectOlder).toBeTypeOf("function"));
-    fireEvent.click(screen.getByText("Error Race Thread"));
+    fireEvent.click(screen.getByText("Error Race Thread", { selector: ".threads-row-title" }));
     await waitFor(() => expect(tauriMocks.invoke.mock.calls.filter(([name, args]) => name === "daemon_get_thread_page" && (args as { cursor: string | null }).cursor === null).length).toBe(2));
     rejectOlder(new Error("cursor_expired"));
     await waitFor(() => expect(screen.getByRole("button", { name: "Load older messages" })).toBeTruthy());

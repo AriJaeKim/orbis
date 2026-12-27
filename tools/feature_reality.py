@@ -217,9 +217,15 @@ def tauri_commands(directory, graph):
             for name in sorted(defined | called)}
 
 
+def desktop_view_ids(registry):
+    """Keep catalog identities stable when destination labels change."""
+    block = registry.partition("export const LEGACY_VIEWS = [")[2].partition("] as const")[0]
+    return dict(re.findall(r'id:\s*"(\w+)"[^{}]*catalog:\s*"([\w -]+)"', block))
+
+
 def desktop(views, panels, graph):
     app = graph.get((ROOT / "desktop/src/App.tsx").resolve(), "")
-    ids = dict(re.findall(r'id:\s*"(\w+)",\s*label:\s*"([\w -]+)"', app))
+    ids = desktop_view_ids(graph.get((ROOT / "desktop/src/routeRegistry.tsx").resolve(), ""))
     active = {ids[key] for key in re.findall(r'view === "(\w+)" &&', app) if key in ids}
     mounted_names = {p.stem for p in graph if p.suffix == ".tsx"}
     return {
@@ -232,7 +238,8 @@ def web_tabs(tabs, script, page):
     switch = script.partition("function switchTab(")[2].partition("\n  }")[0]
     targets = set(re.findall(r'id="tab-([\w-]+)"', page))
     bound = 'switchTab(btn.getAttribute("data-tab"))' in script and '"tab-" + targetTab' in switch
-    aliases = {}
+    routes = switch.partition("const routes = {")[2].partition("};")[0]
+    aliases = dict(re.findall(r'(\w+):\s*"(\w+)"', routes)) if "routes[tabName]" in switch else {}
     for checks, target in re.findall(r'if \(([^)]+)\) \{\s*targetTab = "(\w+)"', switch):
         aliases.update(dict.fromkeys(re.findall(r'targetTab === "(\w+)"', checks), target))
     return {tab: LIVE if bound and aliases.get(tab, tab) in targets else BUILT for tab in tabs}

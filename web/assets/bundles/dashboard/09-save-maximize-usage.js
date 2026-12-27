@@ -5,40 +5,80 @@
     };
     try {
       window.localStorage.setItem(MAX_USAGE_STORAGE_KEY, JSON.stringify(payload));
+      maxUsageDeviceSaved = true;
     } catch (_e) {
-      // Storage may be unavailable.
+      maxUsageDeviceSaved = false;
     }
     saveLivePrefs();
     return payload;
   }
 
+  function maxUsageEditable() {
+    return !maxUsageLive() || maxUsagePhase === "confirmed";
+  }
+
+  function maxUsageScope() {
+    if (!maxUsageLive()) return maxUsageDeviceSaved ? "Saved on this browser only" : "This browser only";
+    return {
+      loading: "Reading daemon settings…", pending: "Saving to daemon…",
+      confirmed: "Confirmed by the connected daemon",
+      conflict: "Changed elsewhere. Reload the daemon settings before editing.",
+      failed: maxUsageDeviceSaved ? "Saved on this browser only. Daemon change unconfirmed." : "Daemon settings unconfirmed."
+    }[maxUsagePhase];
+  }
+
+  function usageRecord(toggles) {
+    if (!toggles || typeof toggles !== "object" || Array.isArray(toggles)) throw Error();
+    const record = toggles.maximize_usage;
+    if (record === undefined) return null;
+    if (typeof record?.enabled !== "boolean" ||
+        MAX_USAGE_LEVERS.some(({ key }) => typeof record.modules?.[key] !== "boolean")) throw Error();
+    return record;
+  }
+
+  function sameUsage(a, b) {
+    const ordered = (_, value) => value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([x], [y]) => x < y ? -1 : x > y ? 1 : 0)) : value;
+    return JSON.stringify(a, ordered) === JSON.stringify(b, ordered);
+  }
+
+  function showUsage(record) {
+    state.maximizeUsage.enabled = record?.enabled ?? false;
+    for (const { key } of MAX_USAGE_LEVERS) state.maximizeUsage.modules[key] = record?.modules[key] ?? true;
+  }
+
   async function persistMaximizeUsage() {
-    maxUsageRevision++;
+    if (!maxUsageEditable()) return;
     const payload = saveMaximizeUsage();
     if (!maxUsageLive()) return;
-    pendingMaxUsage = payload;
-    if (maxUsageSaving) return;
-    maxUsageSaving = true;
+    maxUsageRevision++;
+    maxUsagePhase = "pending";
+    const expected = confirmedMaxUsage;
     try {
-      while (pendingMaxUsage) {
-        const update = pendingMaxUsage;
-        pendingMaxUsage = null;
-        try {
-          const response = await fetch("/v1/toggles", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ maximize_usage: update }),
-            signal: window.AbortSignal?.timeout?.(4000)
-          });
-          if (!response.ok) console.info("[FW] Maximize Token Mode saved locally");
-        } catch (_e) {
-          console.info("[FW] Maximize Token Mode saved locally");
-        }
+      const latest = usageRecord(await readUsageToggles());
+      if (!sameUsage(latest, expected)) {
+        maxUsagePhase = "conflict";
+        return;
       }
+      const update = { ...latest, enabled: payload.enabled, modules: { ...latest?.modules, ...payload.modules } };
+      const response = await fetch("/v1/toggles", {
+        method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ maximize_usage: update, expected_maximize_usage: latest }),
+        signal: window.AbortSignal?.timeout?.(4000)
+      });
+      if (response.status === 409) { maxUsagePhase = "conflict"; return; }
+      if (!response.ok) throw Error();
+      const result = await response.json();
+      if (result.ok === false || !sameUsage(usageRecord(result.toggles), update)) throw Error();
+      confirmedMaxUsage = update;
+      maxUsagePhase = "confirmed";
+    } catch {
+      maxUsagePhase = "failed";
     } finally {
-      maxUsageSaving = false;
+      if (maxUsagePhase !== "confirmed") showUsage(expected);
       liveRenderFp.snapshot = null;
+      renderMaximizeUsage();
+      renderOverviewStatus();
     }
   }
 
@@ -83,32 +123,36 @@
   const hydrateDelegatePreference = delegateSwitch.hydrate;
   const ossSwitch = bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check", "the OSS reuse check");
 
+  async function readUsageToggles() {
+    const response = await fetch("/v1/toggles", {
+      cache: "no-store", credentials: "same-origin", signal: window.AbortSignal?.timeout?.(4000)
+    });
+    if (!response.ok) throw Error();
+    const result = await response.json();
+    if (result.ok === false) throw Error();
+    return result.toggles;
+  }
+
   async function hydrateLiveMaximizeUsage() {
-    if (!maxUsageLive()) return;
-    const revision = maxUsageRevision;
+    if (!maxUsageLive() || maxUsagePhase === "pending") return;
+    const revision = ++maxUsageRevision;
     const preferenceRevision = delegateSwitch.revision(), ossRevision = ossSwitch.revision();
+    maxUsagePhase = "loading";
+    renderMaximizeUsage();
     try {
-      const response = await fetch("/v1/toggles", {
-        cache: "no-store",
-        credentials: "same-origin",
-        signal: window.AbortSignal?.timeout?.(4000)
-      });
-      if (!response.ok) return;
-      const settings = (await response.json()).toggles;
+      const settings = await readUsageToggles();
+      if (revision !== maxUsageRevision) return;
       hydrateDelegatePreference(settings, preferenceRevision);
       ossSwitch.hydrate(settings, ossRevision);
-      const saved = settings?.maximize_usage;
-      if (revision !== maxUsageRevision || typeof saved?.enabled !== "boolean") return;
-      state.maximizeUsage.enabled = saved.enabled;
-      for (const { key } of MAX_USAGE_LEVERS) {
-        if (typeof saved.modules?.[key] === "boolean") state.maximizeUsage.modules[key] = saved.modules[key];
-      }
-      saveMaximizeUsage();
-      renderMaximizeUsage();
-      renderOverviewStatus();
-    } catch (_e) {
-      // The local preference remains available offline.
+      confirmedMaxUsage = usageRecord(settings);
+      showUsage(confirmedMaxUsage);
+      maxUsagePhase = "confirmed";
+    } catch {
+      if (revision !== maxUsageRevision) return;
+      maxUsagePhase = "failed";
     }
+    renderMaximizeUsage();
+    renderOverviewStatus();
   }
 
   function loadMaximizeUsage() {
@@ -343,18 +387,17 @@
         badgeClass: "tag mono",
         pillClass: "maxu-live-pill is-off",
         ledClass: "led",
-        liveText: "Maximize Token Mode: OFF · Standard pacing (~40% baseline)" + (cloudSummary ? (" · " + cloudSummary) : ""),
-        shortNote: "Maximize Token Mode: OFF (~40% baseline)."
+        liveText: "Maximize Token Mode: OFF · Standard pacing" + (cloudSummary ? (" · " + cloudSummary) : ""),
+        shortNote: "Maximize Token Mode: OFF."
       };
     }
-    const isPeak = proj.projected >= 90;
     return {
       badgeText: "Maximize Token: ON" + holdSuffix,
-      badgeClass: "tag " + (isPeak ? "ok" : "accent") + " mono",
-      pillClass: "maxu-live-pill " + (isPeak ? "is-on" : "is-partial"),
-      ledClass: "led " + (isPeak ? "ok" : "accent"),
-      liveText: "Maximize Token Mode: ON · " + (cloudSummary || (proj.activeCount + "/5 levers active (~" + proj.projected + "%)")),
-      shortNote: "Maximize Token Mode: ON (~" + proj.projected + "% on known live providers)."
+      badgeClass: "tag accent mono",
+      pillClass: "maxu-live-pill is-partial",
+      ledClass: "led accent",
+      liveText: "Maximize Token Mode: ON · " + (cloudSummary || (proj.activeCount + "/" + proj.total + " levers selected")),
+      shortNote: "Maximize Token Mode: ON for known providers."
     };
   }
 
@@ -381,22 +424,13 @@
 
   function computeMaxUsageProjection() {
     const mu = state.maximizeUsage;
-    let activeCount = 0;
-    let gain = 0;
-    MAX_USAGE_LEVERS.forEach((lv) => {
-      if (mu.modules[lv.key]) {
-        activeCount++;
-        if (mu.enabled) gain += lv.gain;
-      }
-    });
+    const activeCount = MAX_USAGE_LEVERS.filter(lv => mu.modules[lv.key]).length;
     const providers = getMaximizeProviderStates(liveData);
     const unknownProviders = providers.filter((p) => p.unknown);
     const knownCloudProviders = providers.filter((p) => p.id !== "bonsai" && !p.unknown);
     const eligibleProviders = providers.filter((p) => p.eligible);
     const allUnknown = knownCloudProviders.length === 0;
     const partialUnknown = !allUnknown && unknownProviders.length > 0;
-    const baseline = 40;
-    const projected = mu.enabled ? Math.min(98, baseline + gain) : baseline;
     return {
       telemetryUnknown: allUnknown,
       allUnknown,
@@ -407,14 +441,12 @@
       eligibleProviders,
       enabled: mu.enabled,
       activeCount,
-      total: MAX_USAGE_LEVERS.length,
-      baseline,
-      gain: mu.enabled ? gain : 0,
-      projected
+      total: MAX_USAGE_LEVERS.length
     };
   }
 
   function setMaxUsageEnabled(on, silent) {
+    if (!maxUsageEditable()) return false;
     state.maximizeUsage.enabled = !!on;
     void persistMaximizeUsage();
     renderMaximizeUsage();
@@ -430,13 +462,15 @@
           ? (" · " + proj.unknownProviders.map((p) => p.name).join("/") + " stays HOLD (Unknown ≠ 0%)")
           : "";
         showToast(state.maximizeUsage.enabled
-          ? ("Maximize Token Mode: ON (~" + proj.projected + "%)" + holdNote)
-          : ("Maximize Token Mode: OFF (~40% baseline)" + holdNote));
+          ? ("Maximize Token Mode: ON" + holdNote)
+          : ("Maximize Token Mode: OFF" + holdNote));
       }
     }
+    return true;
   }
 
   function toggleMaxUsageModule(modKey, silent) {
+    if (!maxUsageEditable()) return;
     if (!Object.prototype.hasOwnProperty.call(state.maximizeUsage.modules, modKey)) return;
     state.maximizeUsage.modules[modKey] = !state.maximizeUsage.modules[modKey];
     if (state.maximizeUsage.modules[modKey] && !state.maximizeUsage.enabled) {

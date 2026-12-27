@@ -164,7 +164,7 @@ test("Open in Full Chat selects the inspector target and preserves the previous 
   start("b", "pb");
   ctx.dlg = { open: true, close() { this.open = false; } };
   window.__fwLoadChatThread = ctx.loadThread;
-  vm.runInContext(section("function openThreadInFullChat(th)", "async function loadDetail("), ctx);
+  vm.runInContext(section("async function openThreadInFullChat(th)", "async function loadDetail("), ctx);
   await ctx.openThreadInFullChat({ thread_id: "a", title: "Thread A" });
   assert.equal(ctx.dlg.open, false);
   assert.equal(window.__fwActiveChatThreadId, "a");

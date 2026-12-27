@@ -6,8 +6,26 @@
     const enabled = proj.enabled && proj.activeCount > 0;
     const tone = hold ? "amber" : enabled ? "accent" : "";
     const mode = proj.telemetryUnknown ? "HOLD" : enabled ? "ON" : "OFF";
-    const scope = typeof maxUsageLive === "function" && maxUsageLive()
-      ? "This browser and the connected daemon" : "This browser only";
+    const scope = maxUsageScope();
+    const disabled = !maxUsageEditable();
+    document.querySelectorAll("#maxuMasterToggle, #settingsMaxUsageToggle, #ovMaxTokenToggle, [data-maxu-mod]")
+      .forEach(button => { button.disabled = disabled; });
+    for (const id of ["maxuReadoutSummary", "settingsMaxUsageNote"]) {
+      const label = $(id);
+      if (!label) continue;
+      label.setAttribute("role", "status");
+      let retry = $(id + "Retry");
+      if (!retry) {
+        retry = document.createElement("button");
+        retry.id = id + "Retry";
+        retry.type = "button";
+        retry.className = "mini-btn";
+        retry.textContent = "Reload daemon settings";
+        retry.addEventListener("click", hydrateLiveMaximizeUsage);
+        label.after(retry);
+      }
+      retry.hidden = !disabled || !["failed", "conflict"].includes(maxUsagePhase);
+    }
     const selected = proj.activeCount + " / " + proj.total + " levers selected";
     const measured = proj.providers.map(provider => provider.shortSummary).filter(Boolean).join(" · ");
     const detail = proj.telemetryUnknown ? "All cloud readings unknown (≠ 0%)" :
@@ -98,12 +116,7 @@
     MAX_USAGE_LEVERS.forEach((lv) => {
       const isOn = !!mu.modules[lv.key];
       const sw = $("maxuSwitch-" + lv.key);
-      const gainEl = $("maxuGain-" + lv.key);
       if (sw) sw.setAttribute("aria-checked", String(isOn));
-      if (gainEl) {
-        gainEl.hidden = true;
-        gainEl.textContent = "";
-      }
     });
 
     document.querySelectorAll("#settingsMaxUsageChips [data-maxu-mod]").forEach((chip) => {

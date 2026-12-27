@@ -7,6 +7,7 @@ import { OrchestratorPage } from "../orchestrator-page/OrchestratorPage";
 import { SubagentInspectorDrawer } from "../SubagentInspectorDrawer";
 import { LiveChatComposerView } from "./LiveChatComposerPanel";
 import { createInitialLiveChatState } from "./liveChatState";
+import { ChatTarget } from "./ChatTarget";
 import { WorkbenchChatContext } from "./WorkbenchChatContext";
 
 afterEach(() => {
@@ -64,6 +65,22 @@ it("inspects the same destination on both composers without dispatching or leaki
   expect(stop).toHaveBeenCalledTimes(1);
   workbench.rerender(live("b"));
   expect(screen.getByLabelText("Chat target").textContent).not.toContain("PC A");
+});
+
+it.each([true, false])("redacts multiline private keys in text, titles and inspector logs (complete=%s)", complete => {
+  const lines = ["before", "-----BEGIN RSA PRIVATE KEY-----", "SYNTHETIC_PRIVATE_MATERIAL",
+    ...(complete ? ["-----END RSA PRIVATE KEY-----", "after"] : [])];
+  const text = lines.join("\n");
+  const view = render(<>
+    <ChatTarget title={text} id={text} route={text} host={text} />
+    <SubagentInspectorDrawer open root={{ ...thread, name: "Build", status: "working", logs: lines }}
+      selectedId="a" onClose={vi.fn()} />
+  </>);
+  const target = screen.getByLabelText("Chat target");
+  expect(target.querySelector("strong")?.title).toContain("[REDACTED]");
+  expect(screen.getByLabelText("Selected subagent details").textContent).toContain("[REDACTED]");
+  expect(view.container.innerHTML).not.toMatch(/SYNTHETIC_PRIVATE_MATERIAL|PRIVATE KEY/);
+  if (complete) expect(target.textContent).toContain("after");
 });
 
 it("keeps the pending Stop on the selected agent when moving between detail and list", async () => {

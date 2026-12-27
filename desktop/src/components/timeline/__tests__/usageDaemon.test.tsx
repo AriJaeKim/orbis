@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { KeepAlive } from "../../../KeepAlive";
 import { invoke } from "@tauri-apps/api/core";
 import { MaximizeUsageControl, createDefaultMaximizeUsageState } from "../MaximizeUsageControl";
 
@@ -27,7 +28,7 @@ it("hydrates from the daemon without writing the device preference or the daemon
   fireEvent.click(master());
   await waitFor(() => expect(master().getAttribute("aria-checked")).toBe("true"));
   expect(ipc).toHaveBeenLastCalledWith("daemon_patch_toggles",
-    { payload: { maximize_usage: { ...saved, enabled: true } } });
+    { payload: { maximize_usage: { ...saved, enabled: true }, expected_maximize_usage: saved } });
   expect(view.container.querySelector(".ok, .is-on, [data-maxu-telemetry-toggle]")).toBeNull();
   expect(view.container.textContent).not.toMatch(/\+\d+%|~\d+%/);
 });
@@ -53,4 +54,22 @@ it("refuses to overwrite a newer Web edit", async () => {
   fireEvent.click(master());
   await screen.findByText("Retry daemon");
   expect(ipc.mock.calls.map(([name]) => name)).toEqual(["daemon_get_toggles", "daemon_get_toggles"]);
+});
+
+it("revalidates without writing on reshow and reconnect", async () => {
+  ipc.mockResolvedValueOnce(reply).mockResolvedValueOnce({ toggles: { maximize_usage: { ...saved, enabled: true } } })
+    .mockResolvedValueOnce(reply);
+  const panel = (active: boolean, connected = true) => <KeepAlive active={active}>
+    <MaximizeUsageControl defaultOpen connected={connected} />
+  </KeepAlive>;
+  const view = render(panel(true));
+  await waitFor(() => expect(master().disabled).toBe(false));
+  view.rerender(panel(false));
+  view.rerender(panel(true));
+  await waitFor(() => expect(master().getAttribute("aria-checked")).toBe("true"));
+  view.rerender(panel(true, false));
+  expect(master().disabled).toBe(true);
+  view.rerender(panel(true));
+  await waitFor(() => expect(master().getAttribute("aria-checked")).toBe("false"));
+  expect(ipc.mock.calls.map(([name]) => name)).toEqual(Array(3).fill("daemon_get_toggles"));
 });

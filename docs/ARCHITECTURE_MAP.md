@@ -38,8 +38,8 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 | fw-auth | `lib fw_auth` | 9 | `lib.rs` |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 27 | `lib.rs`, `main.rs` |
 | fw-contract | `lib fw_contract` | 32 | `lib.rs` |
-| fw-core | `lib fw_core` | 132 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1377 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-core | `lib fw_core` | 134 | `lib.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1378 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
 | fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 73 | `lib.rs`, `main.rs` |
@@ -431,7 +431,7 @@ Large scripts and styles are bundles under `web/assets/bundles/`. A bundle eithe
 The daemon joins the parts in list order (`web_host_routes/web_ui/bundles.rs`). Parts are fragments that share one scope, so
 they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the same order.
 
-Tab IDs (Orbis uses the constellation ID) · `chats`, `project`, `constellation`, `monitor`, `fleet`
+Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `work`, `fleet`, `usage`
 
 ### Dashboard assets in document order
 
@@ -663,7 +663,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include `__tests__`, `components`, `generated`, `panelWorkbench`, `settings`, `styles`, `timeline`.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
-- Tauri IPC registers 64 `#[tauri::command]` handlers across `daemon_start.rs` (1), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 73 allowlisted `PANEL_ROUTES`).
+- Tauri IPC registers 64 `#[tauri::command]` handlers across `daemon_start.rs` (1), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 76 allowlisted `PANEL_ROUTES`).
 - Android APK build entrypoints include `android/build_apk.py`, `android/fw-app/build_fw_apk.py`. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.

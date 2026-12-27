@@ -41,7 +41,7 @@
     .list-row, .switch-row, .setting-group, .fw-ti-node, .fws-dialog,
     .settings-sheet, .bottom-nav, .fw-ov-pill-bar, .orch-compose-card, .orch-t3-quick-bar
   ),
-  :root[data-fw-surface="transparent"][data-design-theme="glass"] #orchPageDialog :is(
+  :root[data-fw-surface="transparent"][data-design-theme="glass"] #orchPage :is(
     .orch-compose-card, .orch-page-head, .orch-msg, .orch-floating-pill, .fw-working-bubble
   ) {
     background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 34%, transparent) !important;
@@ -53,7 +53,7 @@
     .panel, .card, .list-row, .switch-row, .setting-group, .fw-ti-node, .fws-dialog,
     .settings-sheet, .bottom-nav, .fw-ov-pill-bar, .orch-compose-card, .orch-t3-quick-bar
   ),
-  :root[data-fw-surface="ultra_clear"][data-design-theme="glass"] #orchPageDialog :is(
+  :root[data-fw-surface="ultra_clear"][data-design-theme="glass"] #orchPage :is(
     .orch-compose-card, .orch-page-head, .orch-msg, .orch-floating-pill, .fw-working-bubble
   ) {
     background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent) !important;

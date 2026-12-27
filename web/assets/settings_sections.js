@@ -125,6 +125,7 @@
     "Provider & Compute Blocks": "settingsOverviewProvidersGroup",
     "Model catalog & runtime checks": "modelCatalogPanel",
     "Connect a page to Orbis": "fwPairingPrompt",
+    "Pro Routing Rules": "fwxRoutingAdd",
   };
 
   function findEditor(doc, title) {
@@ -185,6 +186,10 @@
       }
       search.value = "";
       search.dispatchEvent(new doc.defaultView.Event("input", { bubbles: true }));
+      if (target.closest("#fleet-safety")) {
+        doc.getElementById("engineJumpSafetyBtn")?.click();
+        target.closest(".pro-only")?.classList.add("work-expanded");
+      }
       if (target.closest(".onboarding-body")) doc.getElementById("settingsOpenOnboardingBtn")?.click();
       for (const panel of [target.closest(".settings-page"), target.closest(".fwx-pane")]) {
         if (panel) doc.getElementById(panel.getAttribute("aria-labelledby"))?.click();

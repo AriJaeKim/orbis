@@ -181,131 +181,22 @@
     };
   }
 
-  async function openThreadInFullChatById(threadId, fallbackThread) {
+  async function openThreadInFullChat(th) {
+    const id = th?.thread_id || th?.id;
+    const target = id && th.delegate_id === id && !id.startsWith("delegate:") ? "delegate:" + id : id;
     try {
-      const data = await readActivityThread(threadId, fallbackThread);
-      openThreadInFullChat(data && data.ok ? data : (fallbackThread || { thread_id: threadId, title: threadId, messages: [] }));
-    } catch (_) {
-      openThreadInFullChat(fallbackThread || { thread_id: threadId, title: threadId, messages: [] });
+      if (!target || typeof window.__fwLoadChatThread !== "function") throw Error();
+      const opened = await window.__fwLoadChatThread(target);
+      if (opened === false) throw Error();
+      if (dlg.open) dlg.close();
+      return true;
+    } catch {
+      const error = body.querySelector(".fw-agent-open-error") || document.createElement("p");
+      error.className = "fw-agent-open-error";
+      error.setAttribute("role", "alert");
+      error.textContent = "Could not open this conversation in Chats. Try again.";
+      body.prepend(error);
+      return false;
     }
-  }
-
-  function openThreadInFullChat(th) {
-    try { if (dlg.open) dlg.close(); } catch (_) {}
-    // Follow the same selection path as the rail. Painting a transcript alone leaves the
-    // previous thread's draft, uploads and send/stop handlers active under a different title.
-    const id = th.thread_id || th.id;
-    if (id && typeof window.__fwLoadChatThread === "function") {
-      const target = th.delegate_id && id === th.delegate_id && !id.startsWith("delegate:")
-        ? "delegate:" + id : id;
-      return window.__fwLoadChatThread(target);
-    }
-    const orchDlg = document.getElementById("orchPageOverlay");
-    const orchOpen = document.getElementById("orchOpen");
-    const stream = document.getElementById("orchStream");
-    const titleEl = document.getElementById("orchPageTitle");
-    if (orchDlg && !orchDlg.open) {
-      if (orchOpen) orchOpen.click();
-      else { try { orchDlg.showModal(); } catch (_) {} }
-    }
-    if (titleEl) {
-      titleEl.textContent = th.title || th.thread_id || "Thread";
-    }
-    if (!stream) return;
-    stream.replaceChildren();
-    const banner = document.createElement("div");
-    banner.className = "orch-entry is-system";
-    banner.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 12px;border-radius:12px;" +
-      "background:color-mix(in srgb, var(--bg-card) 72%, transparent);border:1px solid var(--line);margin-bottom:8px;";
-    const bInfo = document.createElement("span");
-    bInfo.className = "mono";
-    bInfo.style.cssText = "font-size:11px;color:var(--ink-3);";
-    banner.dataset.inspectedThread = th.thread_id || th.id || "";
-    bInfo.textContent = "Loaded thread · " + [th.status || "completed", th.provider || "", th.model || ""].filter(Boolean).join(" · ");
-    const bInspect = document.createElement("button");
-    bInspect.type = "button";
-    bInspect.className = "mini-btn";
-    bInspect.textContent = "← All Threads";
-    bInspect.addEventListener("click", () => {
-      const openBtnEl = document.getElementById("openThreadInspectorBtn");
-      if (openBtnEl) openBtnEl.click();
-    });
-    banner.append(bInfo, bInspect);
-    stream.appendChild(banner);
-    const msgs = Array.isArray(th.messages) ? th.messages : [];
-    if (!msgs.length) {
-      const empty = document.createElement("div");
-      empty.className = "live-empty-note";
-      empty.textContent = th.summary || "No transcript messages recorded for this thread yet.";
-      stream.appendChild(empty);
-    } else {
-      msgs.forEach((m) => {
-        const roleRaw = String(m.role || "assistant").toLowerCase();
-        const isUser = roleRaw === "user" || roleRaw === "human";
-        const entry = document.createElement("article");
-        entry.className = "orch-entry " + (isUser ? "is-user" : "is-assistant");
-        const metaRow = document.createElement("div");
-        metaRow.className = "orch-entry-meta";
-        const who = document.createElement("span");
-        who.className = "orch-entry-role";
-        who.textContent = isUser ? "You" : (th.model || th.provider || "Assistant");
-        const when = document.createElement("span");
-        when.className = "orch-entry-time mono";
-        when.textContent = fmtTime(m.time || m.created_at) || "";
-        metaRow.append(who, when);
-        const bodyDiv = document.createElement("div");
-        bodyDiv.className = "fw-md";
-        const txt = String(m.content || m.text || "");
-        entry.dataset.replyThread = th.thread_id || th.id || "";
-        entry.dataset.replyId = m.id ?? m.message_id ?? "";
-        entry.dataset.rawMessage = txt;
-        entry.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
-        if (typeof window.fwRenderRichText === "function") {
-          try { window.fwRenderRichText(bodyDiv, txt); }
-          catch (_) { bodyDiv.textContent = txt; }
-        } else {
-          bodyDiv.style.whiteSpace = "pre-wrap";
-          bodyDiv.textContent = txt;
-        }
-        const msgRag = !isUser
-          ? (m.rag_trace || (m.metadata && (m.metadata.rag_trace || m.metadata.rag)) || m.rag || null)
-          : null;
-        const msgRagCtx = !isUser
-          ? (m.rag_context_preview || (m.metadata && m.metadata.rag_context_preview) || "")
-          : "";
-        const ragCard = msgRag && typeof window.fwCreateRagTraceCard === "function"
-          ? window.fwCreateRagTraceCard(msgRag, msgRagCtx)
-          : null;
-        if (ragCard) entry.append(metaRow, ragCard, bodyDiv);
-        else entry.append(metaRow, bodyDiv);
-        stream.appendChild(entry);
-      });
-    }
-    const kids = Array.isArray(th.children) ? th.children : [];
-    if (kids.length) {
-      const subCard = document.createElement("div");
-      subCard.className = "fw-ti-node fw-subagents-card";
-      subCard.style.marginTop = "8px";
-      const subListWrap = document.createElement("div");
-      subListWrap.className = "fw-subagents-list";
-      const subBar = subThreadToggle(kids, subListWrap, "fw_subagents_minimized_v1");
-      kids.forEach((k) => {
-        const row = document.createElement("button");
-        row.type = "button";
-        row.className = "fw-ti-sub-row";
-        row.innerHTML = '<span class="fw-ti-node-left"><span class="led ' + classifySubStatus(k).tone + '"></span><span class="fw-ti-node-title"></span></span><span class="tag mono"></span>';
-        row.querySelector(".fw-ti-node-title").textContent = k.title || k.thread_id || "Subagent";
-        const info = classifySubStatus(k);
-        row.querySelector(".tag").classList.add(info.tone);
-        row.querySelector(".tag").textContent = [k.model, info.label].filter(Boolean).join(" · ");
-        row.addEventListener("click", () => openThreadInFullChatById(k.thread_id || k.subagent_id, k));
-        subListWrap.appendChild(row);
-      });
-
-      subCard.append(subBar, subListWrap);
-      subCard.classList.toggle("is-minimized", subListWrap.hidden);
-      stream.appendChild(subCard);
-    }
-    stream.scrollTop = stream.scrollHeight;
   }
 

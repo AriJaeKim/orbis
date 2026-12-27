@@ -97,7 +97,7 @@ test("inspector uses generated routes and supports the native thread detail fall
   ctx.V1_ROUTES = (await import("../web/assets/generated/v1-routes.js")).V1_ROUTES;
   vm.runInContext(
     section("async function fwReadThread(", "const fwPanelReads").replace(/const \{ V1_ROUTES \} = await import\(.*\);/, "") +
-    section("async function readActivityThread(", "async function openThreadInFullChatById("), ctx);
+    section("async function readActivityThread(", "async function openThreadInFullChat("), ctx);
   const thread = await ctx.readActivityThread("a:b");
   assert.deepEqual(calls, ["/v1/thread-output?id=a%3Ab", "/v1/threads/a%3Ab"]);
   assert.equal(thread.messages[0].content, "saved");

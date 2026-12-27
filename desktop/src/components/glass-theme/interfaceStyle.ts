@@ -24,7 +24,6 @@ export type StyleStorageScope = "daemon" | "device";
 export const INTERFACE_STYLE_STORAGE_KEY = "fw.interfaceStyle";
 
 let selectionRevision = 0;
-let webGallery = false;
 /** Tail of the save chain, so the daemon receives picks in click order. */
 let saveQueue: Promise<unknown> = Promise.resolve();
 
@@ -42,7 +41,6 @@ export function applyInterfaceStyle(style: StoredInterfaceStyle): void {
   // Never write the desktop fallback back to the shared Gallery preference.
   if (style === "gallery") {
     style = "glass";
-    webGallery = true;
   }
   document.documentElement.setAttribute("data-design-theme", style);
   document.documentElement.setAttribute("data-interface-style", style);
@@ -61,7 +59,6 @@ export async function loadInterfaceStyle(): Promise<StoredInterfaceStyle> {
   } catch {
     cached = null;
   }
-  if (cached === "gallery") webGallery = true;
   applyInterfaceStyle(isStoredStyle(cached) ? cached : currentInterfaceStyle());
   if (isLiveTauri()) return currentInterfaceStyle();
 
@@ -70,14 +67,12 @@ export async function loadInterfaceStyle(): Promise<StoredInterfaceStyle> {
   // but needs the daemon's Gallery flag before deciding where to save.
   saveQueue = saveQueue.then(async () => {
     const saved = await browserDaemonFetchJson({ method: "GET", path: V1_ROUTES.getUiTheme });
-    webGallery = saved.interface_style === "gallery";
     const style = saved.interface_style;
-    if (!webGallery && startedAt === selectionRevision && Number(saved.revision) > 0 && isStoredStyle(style)) {
+    if (style !== "gallery" && startedAt === selectionRevision && Number(saved.revision) > 0 && isStoredStyle(style)) {
       applyInterfaceStyle(style);
     }
   }).catch(() => {
     // Offline or signed out: keep the cached style and leave Web untouched.
-    webGallery = true;
   });
   await saveQueue;
   return currentInterfaceStyle();
@@ -89,12 +84,19 @@ export async function saveInterfaceStyle(style: StoredInterfaceStyle): Promise<S
   applyInterfaceStyle(style);
   if (isLiveTauri() || style === "gallery") return "device";
   const write = saveQueue.then(async (): Promise<StyleStorageScope> => {
-    if (webGallery) return "device";
-    await browserDaemonFetchJson({
+    // Re-read inside the queue. Gallery may have changed on Web since mount,
+    // or the initial read may have happened while this computer was offline.
+    const current = await browserDaemonFetchJson({ method: "GET", path: V1_ROUTES.getUiTheme });
+    if (current.interface_style === "gallery") return "device";
+    const revision = current.revision;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
+        !isStoredStyle(current.interface_style)) throw Error("Cannot verify the current interface style");
+    const saved = await browserDaemonFetchJson({
       method: "PATCH",
       path: V1_ROUTES.patchUiTheme,
-      body: { interface_style: style },
+      body: { interface_style: style, expected_revision: revision },
     });
+    if (saved.interface_style !== style || saved.revision !== revision + 1) throw Error("Style change unconfirmed");
     return "daemon";
   });
   saveQueue = write.catch(() => {});

@@ -19,7 +19,9 @@ describe("interface style picker", () => {
     localStorage.clear();
     document.documentElement.removeAttribute("data-design-theme");
     document.documentElement.removeAttribute("data-interface-style");
-    fetchJson.mockReset().mockResolvedValue({ revision: 0, interface_style: "glass" });
+    fetchJson.mockReset().mockImplementation(async ({ method, body }) => method === "GET"
+      ? { revision: 0, interface_style: "glass" }
+      : { revision: body.expected_revision + 1, interface_style: body.interface_style });
   });
   afterEach(cleanup);
 
@@ -34,7 +36,7 @@ describe("interface style picker", () => {
     expect(fetchJson).toHaveBeenCalledWith({
       method: "PATCH",
       path: V1_ROUTES.patchUiTheme,
-      body: { interface_style: "material" },
+      body: { interface_style: "material", expected_revision: 0 },
     });
   });
 
@@ -84,13 +86,13 @@ describe("interface style picker", () => {
     const loading = loadInterfaceStyle();
     await expect(saveInterfaceStyle("instrument")).resolves.toBe("device");
     await expect(loading).resolves.toBe("instrument");
-    expect(fetchJson).toHaveBeenCalledOnce();
+    expect(fetchJson).toHaveBeenCalledTimes(2);
   });
 
   it("says so when the daemon refuses the save", async () => {
     fetchJson.mockImplementation(async ({ method }) => {
       if (method === "PATCH") throw new Error("refused");
-      return { revision: 0 };
+      return { revision: 0, interface_style: "glass" };
     });
     render(<InterfaceStylePicker />);
     fireEvent.click(screen.getByRole("button", { name: "Material 3" }));
@@ -102,7 +104,7 @@ describe("interface style picker", () => {
     const sent: string[] = [];
     const settle: Array<{ resolve: (value: unknown) => void; reject: (cause: Error) => void }> = [];
     fetchJson.mockImplementation(({ method, body }) => {
-      if (method !== "PATCH") return Promise.resolve({ revision: 0 });
+      if (method !== "PATCH") return Promise.resolve({ revision: 0, interface_style: "glass" });
       sent.push(body.interface_style);
       return new Promise((resolve, reject) => { settle.push({ resolve, reject }); });
     });
@@ -116,10 +118,26 @@ describe("interface style picker", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
 
-    settle[1].resolve({ revision: 2 });
+    settle[1].resolve({ revision: 1, interface_style: "instrument" });
     await screen.findByText("Interface style saved.");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(root()).toBe("instrument");
+  });
+
+  it("rechecks Gallery on each pick and detects the shared scope again after reconnect", async () => {
+    fetchJson.mockRejectedValueOnce(Error("offline"))
+      .mockResolvedValueOnce({ revision: 4, interface_style: "gallery" })
+      .mockResolvedValueOnce({ revision: 5, interface_style: "instrument" })
+      .mockResolvedValueOnce({ revision: 6, interface_style: "instrument" });
+    render(<InterfaceStylePicker />);
+    fireEvent.click(screen.getByRole("button", { name: "Material 3" }));
+    await screen.findByText("Saved on this device only.");
+    expect(fetchJson.mock.calls.every(([r]) => r.method === "GET")).toBe(true);
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => expect(root()).toBe("instrument"));
+    fireEvent.click(screen.getByRole("button", { name: "Glass" }));
+    await screen.findByText("Interface style saved.");
+    expect(fetchJson.mock.calls[fetchJson.mock.calls.length - 1]?.[0].body).toEqual({ interface_style: "glass", expected_revision: 6 });
   });
 
   it("stores on the device only in the native app", async () => {

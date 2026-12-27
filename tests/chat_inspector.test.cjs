@@ -105,3 +105,18 @@ test("chat inspector opens once without retargeting a queued follow-up, draft, u
   assert.equal(m.stopInlineBtn.hidden, false);
   assert.equal(m.calls.dispatches.length, 0);
 });
+
+test("failed, missing and rejected chat navigation leave the inspector and composer intact", async t => {
+  const window = page(t, '<div id="body"></div><div id="orchStream">previous</div>');
+  const document = window.document, body = document.getElementById("body");
+  const dlg = { open: true, close() { this.open = false; } };
+  const context = vm.createContext({ window, document, body, dlg });
+  vm.runInContext(section("async function openThreadInFullChat(th)", "async function loadDetail("), context);
+  for (const load of [undefined, async () => false, async () => { throw Error(); }]) {
+    window.__fwLoadChatThread = load;
+    assert.equal(await context.openThreadInFullChat({ thread_id: "remote" }), false);
+    assert.equal(dlg.open, true);
+    assert.match(body.querySelector('[role="alert"]').textContent, /Could not open/);
+    assert.equal(document.getElementById("orchStream").textContent, "previous");
+  }
+});

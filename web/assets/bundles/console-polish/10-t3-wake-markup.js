@@ -202,7 +202,7 @@
       if (currentT3() !== chat || chat.removed) return;
       if (error?.status === 404 && ["thread_deleted", "t3_thread_not_found"].includes(error.message)) {
         forgetT3Transcript(chat.id);
-        return;
+        return false;
       }
       if (!chat.snapshot) {
         const stream = isDockedOrch && orchStream ? orchStream : streamEl;
