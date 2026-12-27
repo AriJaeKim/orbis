@@ -110,12 +110,17 @@ impl Lease {
     }
 
     /// Reservations only grow, so the union of two histories is safe.
-    fn absorb(&mut self, other: &Self) {
-        ClaimLog::absorb(&mut self.backlog, other.backlog.as_ref());
+    /// `None` if the claim logs disagree about one version of a claim.
+    fn absorb(&mut self, other: &Self) -> Option<()> {
+        if !ClaimLog::absorb(&mut self.backlog, other.backlog.as_ref()) {
+            eprintln!("fw-daemon: backlog claim logs diverge; refusing to merge them");
+            return None;
+        }
         for (key, stamp) in &other.claims {
             let kept = self.claims.entry(key.clone()).or_insert(*stamp);
             *kept = (*kept).max(*stamp);
         }
+        Some(())
     }
 
     fn covers(&self, prior: &Self, prior_node: &str) -> bool {

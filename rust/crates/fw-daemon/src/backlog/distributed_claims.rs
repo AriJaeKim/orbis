@@ -6,7 +6,9 @@
 //! Pre-dispatch `git merge-tree` probes execute outside SQLite write transactions
 //! and outside `Mutex<Ledger>` (via `execute_with_access`), then re-verify active
 //! holders inside a short `BEGIN IMMEDIATE` grant transaction.
+use super::replication::Staging;
 use super::*;
+use crate::failover_leases::backlog_log::{is_lease_digest, lease_digest};
 use fw_contract::backlog_claims::*;
 use fw_core::boot_clock::{BootClock, ClockReading};
 use serde_json::{Value, json};
@@ -107,18 +109,19 @@ impl LedgerAccess for &Mutex<Ledger> {
     }
 }
 
-struct Worker {
-    host: String,
-    id: String,
+pub(super) struct Worker<'a> {
+    pub(super) host: String,
+    pub(super) id: String,
     ttl: i64,
+    log: &'a dyn Staging,
 }
-impl Worker {
-    fn new(caller: &Caller, host: Option<String>, id: String, ttl: Option<i64>) -> Result<Self> {
+impl<'a> Worker<'a> {
+    pub(super) fn new(caller: &Caller, host: Option<String>, id: String, ttl: Option<i64>, log: &'a dyn Staging) -> Result<Self> {
         let host = match caller {
             Caller::Local => host.or_else(sysinfo::System::host_name).ok_or(Error::Invalid)?,
             Caller::Peer { host, .. } => (*host).to_owned(),
         };
-        Ok(Self { host: label(host, MAX_HOST_BYTES)?, id: label(id, MAX_WORKER_BYTES)?, ttl: ttl_ms(ttl)? })
+        Ok(Self { host: label(host, MAX_HOST_BYTES)?, id: label(id, MAX_WORKER_BYTES)?, ttl: ttl_ms(ttl)?, log })
     }
 }
 fn label(text: String, max: usize) -> Result<String> {
@@ -386,6 +389,7 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     let lease = crate::storage::nonce().map_err(|_| Error::Unavailable)?;
     let expires = now.timestamp_millis() + by.ttl;
     let stamp = now.to_rfc3339();
+    let prior = by.log.image(tx, id)?;
     let changed = tx.execute(
         &format!(
             "UPDATE backlog_items AS q SET status='in_progress',claim_lease_id=?2,claim_owner_host=?3,
@@ -396,11 +400,19 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     )?;
     if changed == 0 { return Ok(None); }
     event(tx, id, &stamp, "lease_claimed")?;
-    Ok(Some((200, json!({
-        "ok": true, "item": caller.view(tx, id)?, "lease_id": lease,
-        "claimed_by_host": by.host, "worker_id": by.id, "expires_at": timestamp(expires)?,
+    by.log.stage(tx, id, prior)?;
+    granted(tx, id, caller).map(Some)
+}
+
+/// The reply that hands a claimant its lease.
+pub(super) fn granted(tx: &Transaction, id: &str, caller: &Caller) -> Result<Reply> {
+    let row = load(tx, id, caller)?;
+    Ok((200, json!({
+        "ok": true, "item": caller.view(tx, id)?, "lease_id": row.lease,
+        "claimed_by_host": row.host, "worker_id": row.worker,
+        "expires_at": row.expires.map(timestamp).transpose()?,
         "claim_fence_epoch": fencing::fence_epoch(tx, id)?,
-    }))))
+    })))
 }
 
 enum ClaimSnapshot {
@@ -588,7 +600,10 @@ fn claim_next_access<A: LedgerAccess>(
 /// `Err` holds the refusal for a caller that does not have the live lease.
 fn holding(tx: &Transaction, id: &str, lease: &str, caller: &Caller) -> Result<std::result::Result<Row, Reply>> {
     let row = load(tx, id, caller)?;
-    if row.lease.as_deref() == Some(lease) && caller.holds(row.host.as_deref()) {
+    // A leader that took this claim from the lease holds only its digest.
+    let same = row.lease.as_deref()
+        .is_some_and(|kept| if is_lease_digest(kept) { kept == lease_digest(lease) } else { kept == lease });
+    if same && caller.holds(row.host.as_deref()) {
         return Ok(Ok(row));
     }
     let code = if row.terminal {
@@ -609,12 +624,15 @@ fn last_lease_event(tx: &Transaction, id: &str) -> Result<Option<String>> {
 
 fn heartbeat(tx: &Transaction, id: &str, r: HeartbeatBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
     let ttl = ttl_ms(r.extend_ttl_s)?;
-    if let Err(reply) = holding(tx, id, &r.lease_id, caller)? { return Ok(reply); }
+    let lease = match holding(tx, id, &r.lease_id, caller)? {
+        Ok(row) => row.lease,
+        Err(reply) => return Ok(reply),
+    };
     let at = now.timestamp_millis();
     let expires: i64 = tx.query_row(
         "UPDATE backlog_items SET claim_expires_at=max(claim_expires_at,?1)
          WHERE id=?2 AND claim_lease_id=?3 AND claim_expires_at>?4 RETURNING claim_expires_at",
-        params![at + ttl, id, r.lease_id, at],
+        params![at + ttl, id, lease, at],
         |r| r.get(0),
     )?;
     Ok((200, json!({"ok": true, "id": id, "expires_at": timestamp(expires)?})))
@@ -664,7 +682,7 @@ fn complete(tx: &Transaction, id: &str, r: CompleteBacklogRequest, now: DateTime
          head_sha=coalesce(?3,head_sha),claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,
          claim_expires_at=NULL,updated_at=?4
          WHERE id=?5 AND claim_lease_id=?6 AND claim_expires_at>?7 AND terminal_receipt_json IS NULL",
-        params![receipt, r.pr_url, r.head_sha, stamp, id, r.lease_id, now.timestamp_millis()],
+        params![receipt, r.pr_url, r.head_sha, stamp, id, row.lease, now.timestamp_millis()],
     )?;
     if changed != 1 { return Err(Error::Conflict); }
     event(tx, id, &stamp, "lease_completed")?;
@@ -729,8 +747,15 @@ fn split(tx: &Transaction, r: SplitSliceRequest, now: DateTime<Utc>, caller: &Ca
 /// Runs lease operations via any `LedgerAccess` (`&mut Ledger` or `&Mutex<Ledger>`), ensuring git
 /// probes run outside both SQLite `BEGIN IMMEDIATE` and `Mutex<Ledger>` when given a mutex.
 pub(super) fn execute<A: LedgerAccess>(
+    access: A, op: Op, id: Option<&str>, request: Value, caller: Caller, clock: &dyn Fn() -> DateTime<Utc>,
+) -> Result<Reply> {
+    execute_staged(access, op, id, request, caller, clock, &())
+}
+
+/// `execute`, with `log` told about the changed item inside the write transaction.
+pub(super) fn execute_staged<A: LedgerAccess>(
     mut access: A, op: Op, id: Option<&str>, mut request: Value, caller: Caller,
-    clock: &dyn Fn() -> DateTime<Utc>,
+    clock: &dyn Fn() -> DateTime<Utc>, log: &dyn Staging,
 ) -> Result<Reply> {
     fn body<T: serde::de::DeserializeOwned>(request: Value) -> Result<T> {
         serde_json::from_value(request).map_err(|_| Error::Invalid)
@@ -739,12 +764,12 @@ pub(super) fn execute<A: LedgerAccess>(
     match op {
         Op::Claim => {
             let r: ClaimBacklogRequest = body(request)?;
-            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
+            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s, log)?;
             claim_with_probe_access(&mut access, req_id()?, &by, &caller, clock, None)
         }
         Op::ClaimNext => {
             let r: ClaimNextBacklogRequest = body(request)?;
-            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
+            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s, log)?;
             let repo = r.project_id.as_deref().map(normalize_repo).transpose()?;
             claim_next_access(&mut access, repo, r.slice_id, &by, &caller, clock)
         }
@@ -755,42 +780,19 @@ pub(super) fn execute<A: LedgerAccess>(
                     load(tx, req_id()?, &caller)?;
                     if let Some(stale) = fencing::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
                 }
-                match op {
+                let prior = match id { Some(id) => log.image(tx, id)?, None => None };
+                let reply = match op {
                     Op::SplitSlice => split(tx, body(request)?, now, &caller),
                     Op::Heartbeat => heartbeat(tx, req_id()?, body(request)?, now, &caller),
                     Op::Release => release(tx, req_id()?, body(request)?, now, &caller),
                     Op::Complete => complete(tx, req_id()?, body(request)?, now, &caller),
                     Op::Claim | Op::ClaimNext => unreachable!(),
-                }
+                }?;
+                if reply.0 == 200 && let Some(id) = id { log.stage(tx, id, prior)?; }
+                Ok(reply)
             })
         }),
     }
-}
-
-#[test]
-fn stale_request_time_cannot_shorten_or_extend_a_claim() {
-    use fw_core::boot_clock::FakeBootClock;
-    let dir = crate::storage::tests::TempDir::new("claim-boot");
-    let mut db = Ledger::open(dir.path()).unwrap();
-    let id = db.upsert(&Entry { repo: "fw".into(), title: "task".into(), ..Entry::default() }).unwrap();
-    let clock = Arc::new(FakeBootClock::new(10_000, 1_780_000_000_000));
-    struct Restore(Option<Arc<FakeBootClock>>);
-    impl Drop for Restore {
-        fn drop(&mut self) { schema::TEST_CLOCK.set(self.0.take()); }
-    }
-    let _restore = Restore(schema::TEST_CLOCK.replace(Some(clock.clone())));
-    let stale = DateTime::from_timestamp_millis(clock.wall_ms()).unwrap();
-    let mut run = |op, body| execute(&mut db, op, Some(&id), body, Caller::Local, &|| stale).unwrap();
-    let claim = run(Op::Claim, json!({"host_id":"pc","worker_id":"w","lease_ttl_s":60}));
-    assert_eq!(claim.0, 200);
-    let lease = &claim.1["lease_id"];
-    clock.advance(59_999);
-    clock.step_wall(-3_600_000);
-    assert_eq!(run(Op::Heartbeat, json!({"lease_id":lease,"extend_ttl_s":60})).0, 200);
-    clock.advance(60_000);
-    clock.step_wall(7_200_000);
-    let late = run(Op::Complete, json!({"lease_id":lease}));
-    assert_eq!((late.0, late.1["error"].as_str()), (409, Some("lease_expired")));
 }
 
 #[cfg(test)]

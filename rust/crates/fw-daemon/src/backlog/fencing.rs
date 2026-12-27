@@ -46,10 +46,13 @@ pub(crate) fn current(conn: &Connection) -> rusqlite::Result<u64> {
 /// Claim columns and tables added after the first ledger, without a rebuild.
 pub(super) fn migrate_claims(conn: &Connection) -> rusqlite::Result<()> {
     // Which leader event each item last took, and whether successors have it.
+    // `prior` is the item before an unconfirmed change. `unreported` marks a
+    // claim whose lease ID never reached its claimant.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS replicated_claims (
             item_id TEXT PRIMARY KEY REFERENCES backlog_items(id),
-            term INTEGER NOT NULL, rev INTEGER NOT NULL, node TEXT, acked INTEGER NOT NULL
+            term INTEGER NOT NULL, rev INTEGER NOT NULL, node TEXT, acked INTEGER NOT NULL,
+            prior TEXT, unreported INTEGER NOT NULL DEFAULT 0
         );",
     )?;
     let missing = || {

@@ -154,8 +154,7 @@ impl Fence {
                 if s.local.lease.as_ref().is_some_and(behind) {
                     s = self.change(|state| {
                         let lease = state.local.lease.as_mut().filter(|l| behind(l))?;
-                        lease.absorb(next);
-                        Some(())
+                        lease.absorb(next)
                     })?;
                     continue;
                 }

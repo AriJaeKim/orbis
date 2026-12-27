@@ -111,7 +111,6 @@ impl Fence {
         let read_ms = self.boot_ms()?;
         let mut newest = old.epoch;
         let mut current = false;
-        let mut replaced = &old.owner_node != me;
         if let Some(record) = &record
             && let Some(held) = lease(record, &next)
         {
@@ -122,8 +121,7 @@ impl Fence {
                 return None;
             }
             newest = newest.max(held.epoch);
-            next.absorb(&held);
-            replaced |= &held.owner_node != me;
+            next.absorb(&held)?;
         } else if record.as_ref().is_some_and(|r| !is_placeholder(r)) {
             eprintln!("fw-daemon: failover witness holds an unusable record");
             return None;
@@ -146,9 +144,7 @@ impl Fence {
         // The previous owner can pass its last record by two epochs alone: one to
         // let a peer rejoin and one to drain. Skip both so the new lease covers them.
         next.epoch = newest.checked_add(2)?;
-        if replaced && let Some(log) = &mut next.backlog {
-            log.term = next.epoch;
-        }
+        next.retake_claims(old);
         let body = serde_json::to_vec(&next).ok().filter(|b| b.len() <= MAX_BYTES)?;
         let expected = record.as_ref().map(|r| r.tag.as_str());
         before_write();

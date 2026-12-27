@@ -308,17 +308,36 @@ replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
 - Without a lease holder, claims are refused (`lease_fenced`). Two computers need
   a witness to replace an offline leader.
 - `replication_unconfirmed` means that a successor did not confirm. Retry after
-  the next lease poll. An unconfirmed claim expires unless the retry replicates it.
+  the next lease poll from the same host and worker: a claim that was made but
+  not reported is returned to you. Otherwise it expires.
+- A change that the group never confirmed, made before leadership moved, is
+  undone when that computer leads again. A change that lost the lease before it
+  was made is refused with `lease_fenced`.
 - A new leader gives each held claim the time it had left when last replicated.
 - `split-slice` and automatic refill are off in this mode. Closing an item with
   `PATCH` or a collector is not replicated.
 - Only the leader's ledger is current. Lists on other computers can lag.
-- Linked computers that can read the lease can read claim lease IDs.
-- The lease holds a limited number of claimed items, roughly a thousand. Entries
-  are never removed, and a full log refuses further claims.
-- To opt out, run `fleet-watch backlog main clear` or choose a fixed Main. A lease
-  that has a claim log keeps it, so do not downgrade a member without removing
-  its `failover-leases.json` while all members are stopped.
+- The lease and the witness store hold a SHA-256 digest of each lease ID, not
+  the ID. They do hold worker names, pull request links and receipts.
+- Claims get 96 KiB of the 192 KiB lease. That is about 40 live claims at once.
+  Entries are never removed, so over the life of a log it is a few hundred
+  items, fewer if most are completed. A new claim that does not fit is refused
+  with `claim_log_full` and changes nothing. Room is kept so that live claims
+  can still be renewed, released and completed.
+- A completion's `pr_url` is at most 256 bytes in this mode.
+- To opt out, run `fleet-watch backlog main clear` or choose a fixed Main.
+
+A lease that has a claim log keeps it, and older versions cannot read it. To
+downgrade a member:
+
+1. Stop every member.
+2. On each, remove `failover-leases.json`.
+3. On each, remove the replication state from `backlog.sqlite3`:
+   `DELETE FROM replicated_claims;`
+4. A computer that took over a claim holds only the digest of its lease ID, so
+   an older version cannot renew or complete it. Let those claims expire, or
+   release them with `force` on that computer.
+5. Downgrade, start the members, and set up failover again.
 
 ## Check results
 

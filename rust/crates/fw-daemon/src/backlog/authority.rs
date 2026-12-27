@@ -173,6 +173,11 @@ pub(crate) fn receive(
     let Ok(asked) = parse_json_body_with_limit::<Envelope>(body, MAX_BODY_BYTES) else {
         return error(400, "invalid_backlog_request");
     };
+    // Only an operation on one item names it.
+    let names_item = !matches!(asked.op, Op::SplitSlice | Op::ClaimNext);
+    if names_item != asked.id.is_some() || asked.id.as_deref() == Some("") {
+        return error(400, "invalid_backlog_request");
+    }
     if asked.op == Op::Release && asked.request["force"] == true {
         return error(403, "force_requires_main");
     }
