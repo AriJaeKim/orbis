@@ -27,12 +27,12 @@ export const Theme = createContext(palettes.dark);
 export const usePalette = () => useContext(Theme);
 export const paletteFor = (theme: ThemeName) => palettes[theme];
 export const errorText = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
-export const NOT_CONNECTED = 'Set up a daemon connection in Settings.';
+export const NOT_CONNECTED = 'Add a host in Settings.';
 
 export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, intervalMs?: number, enabled = true) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(true);
+  const [busy, setBusy] = useState(enabled);
   const active = useRef(false);
   const lifetime = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
@@ -67,6 +67,8 @@ export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, interva
       lifetime.current?.abort();
       lifetime.current = null;
       active.current = false;
+      // The aborted read never reports back, so end its spinner here.
+      setBusy(false);
       clearInterval(timer);
     };
   }, [refresh, intervalMs, enabled]);
@@ -117,9 +119,9 @@ export function Card({ title, children, onLayout }: {
   </View>;
 }
 
-export function Copy({ children, tone }: { children: ReactNode; tone?: 'error' | 'muted' }) {
+export function Copy({ children, tone, lines }: { children: ReactNode; tone?: 'error' | 'muted'; lines?: number }) {
   const colors = usePalette();
-  return <Text accessibilityRole={tone === 'error' ? 'alert' : undefined}
+  return <Text accessibilityRole={tone === 'error' ? 'alert' : undefined} numberOfLines={lines}
     style={[styles.copy, { color: tone ? colors[tone] : colors.text }]}>{children}</Text>;
 }
 
@@ -169,6 +171,8 @@ export const styles = StyleSheet.create({
     alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth },
   row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
   field: { gap: 6 },
+  bar: { paddingHorizontal: 18, paddingTop: 8, gap: 8 },
+  hosts: { gap: 8 },
   input: { borderWidth: 1, borderRadius: 9, minHeight: 46, padding: 10, fontSize: 16 },
   editor: { minHeight: 120, textAlignVertical: 'top' },
   tabs: { flexDirection: 'row', justifyContent: 'space-evenly', paddingVertical: 8,

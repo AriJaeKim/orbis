@@ -218,3 +218,24 @@ test('transient image failures retry once, cancel when hidden and leave permanen
   t.mock.timers.tick(IMAGE_RETRY_MS);
   assert.equal(calls.length, 5);
 });
+
+test('a saved tail is the first frame, survives a failed read, and merges later synced tails', async t => {
+  let fail = true;
+  const reader = new ThreadHistory(async () => {
+    if (fail) throw new DaemonError('Could not reach the daemon.');
+    return page(['2', '3'], 'c');
+  }, 't', page(['1', '2'], 'b'));
+  t.after(() => reader.pause());
+  assert.deepEqual(reader.snapshot().page?.messages.map(message => message.id), ['1', '2']);
+  await reader.start();
+  assert.deepEqual(reader.snapshot().page?.messages.map(message => message.id), ['1', '2']);
+  assert.match(reader.snapshot().error, /reach/);
+  reader.receive(page(['2', '3'], 'c'));
+  assert.deepEqual(reader.snapshot().page?.messages.map(message => message.id), ['1', '2', '3']);
+  const { page: before } = reader.snapshot();
+  reader.receive(null);
+  fail = false;
+  await reader.refresh();
+  assert.equal(reader.snapshot().page, before);
+  assert.equal(reader.snapshot().error, '');
+});
