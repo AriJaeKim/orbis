@@ -366,7 +366,7 @@ test("Resume reconciles a daemon conflict and never retries an unidentified stop
     fetch: async (url, opts) => {
       if (opts.method === "GET") return jsonRes(200, record);
       assert.equal(opts.body, undefined, "DELETE /v1/estop must send no body");
-      const q = new URL(url, "https://orbis.local").searchParams;
+      const q = new URL(url, "https://example.invalid").searchParams;
       seen.push({ activated_at: q.get("activated_at"), activated_by: q.get("activated_by") });
       record = { ...record, activated_by: "replacement" };
       return jsonRes(409, { error: { code: "estop_changed" } });
