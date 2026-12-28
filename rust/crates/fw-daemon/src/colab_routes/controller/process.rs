@@ -109,7 +109,8 @@ impl StdColabProcessRunner {
             ColabError::Unavailable("colab warm-server script unavailable or redirected".into())
         })?;
 
-        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
+        let mut cmd =
+            fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         cmd.args(&spec.args);
         match (spec.action, expected_daily_cap) {
             (ColabAction::Start, Some(cap)) if validate_local_daily_cu_cap(cap) => {
@@ -131,10 +132,13 @@ impl StdColabProcessRunner {
 }
 
 impl ColabProcessRunner for StdColabProcessRunner {
-    fn sessions_absent(&self, python: &str, names: &[String]) -> bool {
+    fn idle_balance(&self, python: &str, names: &[String]) -> Option<f64> {
         if !is_allowed_python_program(python) {
-            return false;
+            return None;
         }
+        let tools = PathBuf::from(std::env::var_os(fw_core::skill_dir::HOME_ENV)?)
+            .join(".fleet-watch/tools");
+        verify_file_no_reparse(&tools.join("qwen4_colab_warm_server.py")).ok()?;
         let mut cmd = fw_core::child_env::command(python, fw_core::child_env::Child::ModelRuntime);
         cmd.args([
             "-I",
@@ -146,15 +150,24 @@ impl ColabProcessRunner for StdColabProcessRunner {
             "check-sessions",
         ])
         .args(names)
+        .current_dir(tools)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.status().is_ok_and(|status| status.success())
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     fn first_start_cap(&self, fw_dir: &Path) -> Option<f64> {
@@ -198,7 +211,8 @@ impl ColabProcessRunner for StdColabProcessRunner {
             (spec.action == ColabAction::Start).then_some(cap),
             home.as_deref(),
         )?;
-        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
+        let mut cmd =
+            fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         // Only the validated warm-server tools directory is added to isolated Python's imports.
         cmd.current_dir(
             Path::new(&spec.args[3])
@@ -444,7 +458,10 @@ pub(in crate::colab_routes) fn runner_failure_message(
 #[test]
 fn colab_early_exit_carries_scrubbed_stderr() {
     let dir = crate::storage::tests::TempDir::new("colab-early-exit");
-    let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    let mut cmd = fw_core::child_env::command(
+        if cfg!(windows) { "python" } else { "python3" },
+        fw_core::child_env::Child::ModelRuntime,
+    );
     cmd.args([
         "-I",
         "-c",

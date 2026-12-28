@@ -145,6 +145,9 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
             doc = self.status()
             doc.update(lease_id=self.lease, busy=self.busy, server_pid=os.getpid())
             w._save_json(self.root / "status.json", doc)
+            if self.phase == "ready":
+                with contextlib.suppress(OSError):
+                    (self.root / "last-error.txt").unlink(missing_ok=True)
 
         def reserve(self):
             t = self.transport
@@ -174,6 +177,7 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                     require(self.phase == "starting")
                     self.launch_uncertain = False
                     self.launched = False
+                    self.rejected = False
                     self.lease = uuid.uuid4().hex
                     t.pilot.NAME = w.PROFILE["session_prefix"] + self.lease
                     a = dict(lease_id=self.lease, session=t.pilot.NAME, lock=t.lock, job=job,
@@ -195,9 +199,11 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                         result = t.allocate(before_launch=recheck)
                         if isinstance(result, subprocess.CompletedProcess):
                             result.check_returncode()
-                    except (subprocess.CalledProcessError, FileNotFoundError, PermissionError):
-                        # A rejected command or failed spawn cannot create a late session.
-                        # Timeouts and lost replies retain the observation requirement.
+                    except subprocess.CalledProcessError:
+                        # The CLI may fail after creating the remote session.
+                        self.rejected = True
+                        raise
+                    except (FileNotFoundError, PermissionError):
                         self.launch_uncertain = False
                         raise
                     self.launch_uncertain = False
@@ -230,8 +236,10 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                 # A timed-out launch can still appear later. Only retire that lease
                 # after observing its unique session and proving its removal.
                 if self.launch_uncertain:
-                    require(t.pilot.NAME in meter(t.pilot)[0])
-                if self.launched or self.launch_uncertain:
+                    self.launched = t.pilot.NAME in meter(t.pilot)[0]
+                    require(self.launched or self.rejected)
+                    self.launch_uncertain = False
+                if self.launched:
                     t.pilot.colab("stop", "--session", t.pilot.NAME, timeout=30, check=False)
                 _, _, members = totals(w, w._today_utc_date())
                 require(members.pop(w.PROFILE_NAME) == a)
@@ -291,13 +299,18 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
     w.Colab, w.Warm, w.Handler = Transport, Warm, LeaseHandler
 
 
-def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
+def warm_server(script):
     path = Path(script)
     require(path == Path.home() / ".fleet-watch" / "tools" / "qwen4_colab_warm_server.py")
     require(Path.cwd() == path.parent)
     sys.path.insert(0, ".")
     import qwen4_colab_warm_server as w
     require(Path(w.__file__) == path)
+    return w
+
+
+def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
+    w = warm_server(script)
     w.use_profile(profile)
     w._guard_root(w.ROOT)
     receipt = w.ROOT / "status.json"
@@ -320,7 +333,15 @@ def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
 
 
 def report_error(exc):
-    message = " ".join(str(exc).split())
+    if isinstance(exc, subprocess.CalledProcessError):
+        # Avoid echoing argv. Prefer the provider diagnostic, even for binary stderr.
+        reason = (exc.stderr or "")[:2048]
+        if isinstance(reason, bytes):
+            reason = reason.decode("utf8", errors="replace")
+        message = f"exit {exc.returncode} {reason}"
+    else:
+        message = str(exc)
+    message = " ".join(message.split())
     message = re.sub(r"(?i)https?://\S+|(?:bearer|basic|auth(?:orization)?|password|passwd|pwd|secret|token|key|credentials?|cookie)\b.*",
                      "[redacted]", message)
     detail = f"{type(exc).__name__}: {message}"[:240]
@@ -336,19 +357,17 @@ def report_error(exc):
 
 
 def check_sessions(names):
-    class Pilot:
-        @staticmethod
-        def colab(action, timeout):
-            return subprocess.run(["colab.exe", action], check=True, capture_output=True,
-                                  text=True, timeout=timeout)
-
-    require(names and meter(Pilot)[0].isdisjoint(names))
+    # Use the same pilot (and its venv) as allocation. No other runtime may be billing.
+    w = warm_server(Path.cwd() / "qwen4_colab_warm_server.py")
+    live, ticks, balance = meter(w.Colab().pilot)
+    require(names and not live and ticks == 0)
+    return balance
 
 
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "check-sessions":
-            check_sessions(sys.argv[2:])
+            print(check_sessions(sys.argv[2:]))
         else:
             main(*sys.argv[1:])
     except Exception as exc:

@@ -34,6 +34,7 @@ test("colab status refresh clears stale fleet when response omits fleet", async 
   const responses = [
     {
       status: "running",
+      lock_held: true,
       gpu_tier: "t4",
       fleet: {
         max_concurrent_runtimes: 2,
@@ -53,6 +54,7 @@ test("colab status refresh clears stale fleet when response omits fleet", async 
 
   await win.__fwRefreshColabStatus(true);
   assert.equal(win.__fwColabRuntime.fleet.runtimes.length, 1);
+  assert.doesNotMatch(win.__fwRenderColabControlsHtml(), /data-colab-action="clear-lock"/);
 
   await win.__fwRefreshColabStatus(true);
   assert.equal(win.__fwColabRuntime.status, "stopped");

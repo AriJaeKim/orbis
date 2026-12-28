@@ -246,11 +246,58 @@ class PoolTests(unittest.TestCase):
         self.worker.settle()
         self.pin.sample()
 
-    def test_remote_probe_refuses_a_matching_session(self):
-        with patch.object(subprocess, "run", lambda args, **kw: self.api.colab(args[1])):
-            pool.check_sessions(["missing"])
+    def test_remote_probe_requires_idle_pilot_and_returns_balance(self):
+        with patch.object(pool, "warm_server", return_value=self.worker.module), patch.object(
+                subprocess, "run", side_effect=AssertionError("unexpected PATH lookup")):
+            for name in ["missing", self.pin.transport.pilot.NAME]:
+                with self.assertRaises(ValueError):
+                    pool.check_sessions([name])
+            self.api.sessions = {"unrelated": 0}
             with self.assertRaises(ValueError):
-                pool.check_sessions([self.pin.transport.pilot.NAME])
+                pool.check_sessions(["missing"])
+            self.api.sessions.clear()
+            self.api.extra_ticks = 1
+            with self.assertRaises(ValueError):
+                pool.check_sessions(["missing"])
+            self.api.extra_ticks = 0
+            self.assertEqual(pool.check_sessions(["missing"]), self.api.balance)
+
+    def test_failed_new_after_allocation_stops_and_charges_remote(self):
+        self.worker.settle()
+        self.pin.settle()
+        self.worker.phase = "starting"
+        original = self.worker.transport.allocate
+
+        def rejected(before_launch):
+            original(before_launch)
+            self.api.balance -= 0.5
+            return subprocess.CompletedProcess(["colab.exe", "new"], 1)
+
+        with patch.object(self.worker.transport, "allocate", rejected), self.assertRaises(subprocess.CalledProcessError):
+            self.worker.reserve()
+        name = self.worker.transport.pilot.NAME
+        self.assertIn(name, self.api.sessions)
+        self.worker.settle()
+        self.assertEqual(self.api.stops[-1], name)
+        self.assertFalse(self.api.sessions)
+        self.assertEqual(self.worker.ledger["daily_spent"], 0.5)
+        self.assertIsNone(self.worker.ledger["active"])
+        self.assertIsNone(self.api.lock)
+
+    def test_cli_stderr_is_safe_and_bounded(self):
+        for reason in [b"quota exceeded\xff token=PRIVATE", "quota exceeded " + "x" * 500]:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                pool.report_error(subprocess.CalledProcessError(1, ["new", "PRIVATE"], stderr=reason))
+            self.assertIn("quota exceeded", err.getvalue())
+            self.assertNotIn("PRIVATE", err.getvalue())
+            self.assertLessEqual(len(err.getvalue().strip()), 240)
+
+    def test_ready_removes_previous_failure(self):
+        error = self.worker.root / "last-error.txt"
+        error.write_text("old failure")
+        self.worker.phase = "ready"
+        self.worker.publish()
+        self.assertFalse(error.exists())
 
     def test_rejected_new_after_recheck_releases_last_lock(self):
         self.worker.settle()

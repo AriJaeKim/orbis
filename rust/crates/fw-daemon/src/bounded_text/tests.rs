@@ -81,11 +81,16 @@ fn t4_active_reservation_counts_toward_monthly_cap() {
     live["balance_before_cu"] = json!(2974.0 * 0.031);
     live["cap_cu"] = json!(200.0);
     live["committed_cu"] = json!(30.0);
-    let report = manager_pacing(&live, 200.0, now).unwrap();
+    let mut report = manager_pacing(&live, 200.0, now).unwrap();
+    // The default T4 limit holds both amounts. Isolate monthly pacing with a larger runtime cap.
+    assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Err(HELD));
+    report["per_runtime_cu_cap"] = json!(50.0);
     assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Ok(()));
     live["committed_cu"] = json!(40.0);
-    let report = manager_pacing(&live, 200.0, now).unwrap();
+    let mut report = manager_pacing(&live, 200.0, now).unwrap();
+    report["per_runtime_cu_cap"] = json!(50.0);
     assert!(report["available_headroom_cu"].as_f64().unwrap() > 40.0);
+    assert_eq!(report["dispatch_recommended"], false);
     assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Err(HELD));
 }
 

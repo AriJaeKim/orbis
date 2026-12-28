@@ -105,6 +105,10 @@ impl LocalColabController {
         if verify_dir_no_reparse(&self.fw_dir).is_err() {
             return (ColabStatus::unknown(), None);
         }
+        let admission_held = self
+            .admission_lock_path
+            .as_deref()
+            .is_some_and(|p| regular_exists_no_follow(p).unwrap_or(false));
         match fs::symlink_metadata(&self.fw_dir) {
             Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_dir() => {}
             Ok(_) => return (ColabStatus::unknown(), None),
@@ -112,6 +116,7 @@ impl LocalColabController {
                 let daily_cu_cap = toggles.as_ref().and_then(|t| t.daily_cu_cap);
                 let status = ColabStatus {
                     per_runtime_cu_cap: toggles.as_ref().and_then(|t| t.runtime_cap),
+                    lock_held: admission_held,
                     cap_cu: daily_cu_cap,
                     daily_cu_cap,
                     always_active: toggles.as_ref().is_some_and(|t| t.always_active),
@@ -545,12 +550,13 @@ impl LocalColabController {
             idle_timeout_s: selected.and_then(|r| r.idle_timeout_s),
             always_active,
             per_runtime_cu_cap: toggles.as_ref().and_then(|t| t.runtime_cap),
-            lock_held: self
-                .admission_lock_path
-                .as_ref()
-                .is_some_and(|p| p.exists())
-                || self.fw_dir.join(".colab-run-unverified").exists(),
-            last_error: latest_error.map(|(_, detail)| detail),
+            lock_held: admission_held
+                || regular_exists_no_follow(&self.fw_dir.join(".colab-run-unverified"))
+                    .unwrap_or(false),
+            last_error: match status {
+                ColabRuntimeState::Running | ColabRuntimeState::Starting => None,
+                _ => latest_error.map(|(_, detail)| detail),
+            },
         };
         (status, first_start_cap)
     }

@@ -102,7 +102,7 @@
           // last_error is fw-daemon's reason; action_error a request this page could not complete.
           const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · ");
           const statusError = String(rt.status_error || "");
-          const lockHeld = !isStarting && !isStopping &&
+          const lockHeld = !isRunning && !isStarting && !isStopping &&
             (rt.lock_held ?? /admission|teardown|unverified|lock/i.test(lastError));
           const isFailed = !isRunning && !isStarting && !isStopping && Boolean(lastError);
           const shownTier = (activeTier || selTier).toUpperCase();

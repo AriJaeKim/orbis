@@ -162,12 +162,65 @@ pub(crate) fn prepare_cleared_receipts(fw_dir: &Path) -> Result<(), ColabError> 
     Ok(())
 }
 
+fn pool_charge(fw_dir: &Path, lock: &Path, balance: f64) -> Option<(String, f64)> {
+    let (record, _) = read_strict_json_object(lock).ok()??;
+    let token = record
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let (baseline, _) = read_strict_json_object(&fw_dir.join("colab-pool/meter.json")).ok()??;
+    let start = baseline.get("balance").and_then(Value::as_f64)?;
+    if baseline.get("lock").and_then(Value::as_str) != Some(token)
+        || !start.is_finite()
+        || !(0.0..=start).contains(&balance)
+    {
+        return None;
+    }
+    Some((token.to_owned(), start - balance))
+}
+
+fn reconcile_ledger(
+    doc: &mut serde_json::Map<String, Value>,
+    token: &str,
+    today: chrono::NaiveDate,
+    delta: f64,
+) -> Option<()> {
+    let active = &doc["active"];
+    if active["lock"] != token
+        || !active["committed_cu"]
+            .as_f64()
+            .is_some_and(|n| n.is_finite() && n > 0.0)
+    {
+        return None;
+    }
+    let amount = |k: &str| {
+        doc.get(k)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
+    let spent = amount("spent")?;
+    let daily = amount("daily_spent")?;
+    let date = doc
+        .get("daily_date")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<chrono::NaiveDate>().ok())?;
+    if date > today || daily > spent || !(spent + delta).is_finite() {
+        return None;
+    }
+    let daily = if date == today { daily } else { 0.0 };
+    doc.insert("spent".into(), Value::from(spent + delta));
+    doc.insert("daily_spent".into(), Value::from(daily + delta));
+    doc.insert("daily_date".into(), Value::from(today.to_string()));
+    doc.insert("active".into(), Value::Null);
+    Some(())
+}
+
 /// Only clear state when admission is absent or its owner is verifiably dead.
 pub(crate) fn clear_stale_locks(
     admission: Option<&Path>,
     fw_dir: &Path,
     is_alive: &dyn Fn(u32) -> bool,
-    sessions_absent: &dyn Fn(&[String]) -> bool,
+    idle_balance: &dyn Fn(&[String]) -> Option<f64>,
 ) -> Result<(), ColabError> {
     if let Some(path) = admission
         && regular_file_present(path)?
@@ -201,6 +254,7 @@ pub(crate) fn clear_stale_locks(
     let mut updates = Vec::new();
     let mut errors = Vec::new();
     let mut sessions = Vec::new();
+    let mut managed = Vec::new();
     for dir in warm_dirs(fw_dir) {
         storage::verify_dir_no_reparse(&dir).map_err(warm_state_error)?;
         if !dir.try_exists().map_err(warm_state_error)? {
@@ -211,9 +265,12 @@ pub(crate) fn clear_stale_locks(
         let result = dir.join("last-result.json");
         let error = dir.join("last-error.txt");
         if let Some((mut doc, _)) = read_strict_json_object(&budget).map_err(warm_state_error)?
-            && let Some(active @ Value::Object(_)) = doc.get_mut("active")
+            && let Some(active @ Value::Object(_)) = doc.get("active")
         {
-            if active.get("lease_id").is_some() || active["pinned"] == true {
+            if active.get("lease_id").is_some()
+                || active["pinned"] == true
+                || active.get("committed_cu").is_some()
+            {
                 if admission.is_none() {
                     return Err(conflict());
                 }
@@ -235,8 +292,10 @@ pub(crate) fn clear_stale_locks(
                     receipt.remove("lease_id");
                     updates.push((status, receipt));
                 }
+                managed.push(updates.len());
+            } else {
+                doc.insert("active".into(), Value::Null);
             }
-            *active = Value::Null;
             updates.push((budget, doc));
         }
         if let Some((mut doc, _)) = read_strict_json_object(&result).map_err(warm_state_error)?
@@ -250,8 +309,21 @@ pub(crate) fn clear_stale_locks(
             errors.push(error);
         }
     }
-    // Admission may have changed while acquiring the service locks.
-    if (!sessions.is_empty() && !sessions_absent(&sessions)) || holder() != initial {
+    if !managed.is_empty() {
+        let balance = idle_balance(&sessions).ok_or_else(conflict)?;
+        let lock = admission.ok_or_else(conflict)?;
+        let (token, mut delta) = pool_charge(fw_dir, lock, balance).ok_or_else(conflict)?;
+        // One shared account interval, as in pool.settle(). Attribute its full cost to
+        // the last ledger so a partial write cannot cause a retry to double charge.
+        let today = chrono::Utc::now().date_naive();
+        for &index in managed.iter().rev() {
+            let doc = &mut updates[index].1;
+            reconcile_ledger(doc, &token, today, delta).ok_or_else(conflict)?;
+            delta = 0.0;
+        }
+    }
+    // Admission may have changed while acquiring the service locks or reading the meter.
+    if holder() != initial {
         return Err(conflict());
     }
     for (path, doc) in updates {
@@ -326,12 +398,48 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
-        clear_stale_locks(Some(&lock), &root, &|_| false, &|_| false).unwrap();
+        clear_stale_locks(Some(&lock), &root, &|_| false, &|_| None).unwrap();
         assert!(!lock.exists());
         assert!(!root.join(TEARDOWN_MARKER).exists());
-        clear_stale_locks(Some(&lock), &root, &|_| true, &|_| false)
+        clear_stale_locks(Some(&lock), &root, &|_| true, &|_| None)
             .expect("absent locks are a no-op");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crashed_pool_charges_shared_delta_once_after_day_rollover() {
+        let dir = crate::storage::tests::TempDir::new("colab-pool-reconcile");
+        let root = dir.path();
+        let lock = root.join("admission.lock");
+        fs::write(&lock, r#"{"pid":2147483647,"token":"pool"}"#).unwrap();
+        fs::create_dir(root.join("colab-pool")).unwrap();
+        let meter = root.join("colab-pool/meter.json");
+        let budgets: Vec<_> = warm_dirs(root).take(2).enumerate().map(|(id, path)| {
+            fs::create_dir_all(&path).unwrap();
+            let budget = path.join("budget.json");
+            let ledger = serde_json::json!({"spent":10,"daily_spent":8,"daily_date":"2020-01-01",
+                "active":{"session":format!("lease-{id}"),"lease_id":id,"lock":"pool","committed_cu":5}});
+            fs::write(&budget, ledger.to_string()).unwrap();
+            budget
+        }).collect();
+        let clear = || clear_stale_locks(Some(&lock), root, &|_| false, &|_| Some(90.0));
+        assert!(matches!(clear(), Err(ColabError::Conflict(_))));
+        fs::write(&meter, r#"{"lock":"old","balance":97}"#).unwrap();
+        assert!(matches!(clear(), Err(ColabError::Conflict(_))));
+        fs::write(&meter, r#"{"lock":"pool","balance":97}"#).unwrap();
+        clear().unwrap();
+        clear().unwrap();
+        let mut total = 0.0;
+        for path in budgets {
+            let doc = read_strict_json_object(&path).unwrap().unwrap().0;
+            assert!(doc["active"].is_null());
+            assert_eq!(
+                doc["daily_date"],
+                chrono::Utc::now().date_naive().to_string()
+            );
+            total += doc["daily_spent"].as_f64().unwrap();
+        }
+        assert_eq!(total, 7.0);
     }
 
     #[test]
@@ -340,8 +448,7 @@ mod tests {
         let lock = root.join("admission.lock");
         fs::write(&lock, r#"{"pid":4242}"#).unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
-        let err =
-            clear_stale_locks(Some(&lock), &root, &|pid| pid == 4242, &|_| false).unwrap_err();
+        let err = clear_stale_locks(Some(&lock), &root, &|pid| pid == 4242, &|_| None).unwrap_err();
         assert!(matches!(err, ColabError::Conflict(_)), "{err:?}");
         assert!(lock.exists() && root.join(TEARDOWN_MARKER).exists());
         let _ = fs::remove_dir_all(&root);
@@ -354,9 +461,9 @@ mod tests {
         fs::write(&lock, r#"{"pid":4242}"#).unwrap();
         fs::write(f.target.join(TEARDOWN_MARKER), "x").unwrap();
         let via_link = f.link.join("admission.lock");
-        let err = clear_stale_locks(Some(&via_link), &f.root, &|_| false, &|_| false).unwrap_err();
+        let err = clear_stale_locks(Some(&via_link), &f.root, &|_| false, &|_| None).unwrap_err();
         assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
-        let err = clear_stale_locks(None, &f.link, &|_| false, &|_| false).unwrap_err();
+        let err = clear_stale_locks(None, &f.link, &|_| false, &|_| None).unwrap_err();
         assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
         assert!(lock.exists() && f.target.join(TEARDOWN_MARKER).exists());
     }
@@ -380,7 +487,7 @@ mod tests {
         fs::write(&marker, "unverified").unwrap();
         let path = default_admission_lock_path();
         assert!(path.is_none());
-        let result = clear_stale_locks(path.as_deref(), dir.path(), &|_| false, &|_| false);
+        let result = clear_stale_locks(path.as_deref(), dir.path(), &|_| false, &|_| None);
         assert!(matches!(result, Err(ColabError::Conflict(_))));
         assert!(marker.exists());
     }
@@ -399,7 +506,7 @@ mod tests {
             .share_mode(0)
             .open(&lock)
             .unwrap();
-        assert!(clear_stale_locks(Some(&lock), dir.path(), &|_| false, &|_| false).is_err());
+        assert!(clear_stale_locks(Some(&lock), dir.path(), &|_| false, &|_| None).is_err());
         assert!(lock.exists() && marker.exists());
     }
 
@@ -435,7 +542,7 @@ mod tests {
             &live,
         ] {
             fs::write(&lock, record).unwrap();
-            let result = clear_stale_locks(Some(&lock), &root, &|_| false, &|_| false);
+            let result = clear_stale_locks(Some(&lock), &root, &|_| false, &|_| None);
             assert!(matches!(result, Err(ColabError::Conflict(_))));
             assert_eq!(fs::read_to_string(&lock).unwrap(), record);
             for (path, data) in &files {

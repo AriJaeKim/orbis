@@ -6,6 +6,7 @@ router, lifecycle action on Colab, or a prompt from argv/environment.
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -65,19 +66,43 @@ def t4():
         checked_lock()
         emit({"ready": False})
         return
-    require(set(active) == {"session", "lock", "before"})
-    require(active["session"].startswith(warm.PROFILE["session_prefix"]) and active["lock"])
+    prefix = warm.PROFILE["session_prefix"]
+    require(active["session"].startswith(prefix) and active["lock"])
+    pooled = "lease_id" in active
+    if pooled:
+        require(set(active) == {"lease_id", "session", "lock", "job", "pinned",
+                                "committed_cu", "rate_ticks", "cu_per_hour"})
+        require(active["pinned"] is True and re.fullmatch("[a-f0-9]{32}", active["lease_id"]))
+        require(active["session"] == prefix + active["lease_id"])
+        require(warm.valid_number(active["committed_cu"]) and active["committed_cu"] > 0)
+        require(type(active["rate_ticks"]) is int and active["rate_ticks"] > 0
+                and active["cu_per_hour"] == active["rate_ticks"] / 100 <= warm.RATE)
+    else:
+        require(set(active) == {"session", "lock", "before"})
 
     def verify():
         lock = checked_lock()
         require(lock)
-        require(lock["token"] == active["lock"] and lock["session"] == active["session"])
-        require(lock["owner"] == warm.PROFILE["session_prefix"].rstrip("-"))
+        require(lock["token"] == active["lock"])
+        if pooled:
+            # A shared lock cannot prove exclusive monthly headroom. Only accept
+            # the pinned, single-runtime pool and bind it to its saved meter.
+            require(lock["owner"] == "orbis-pool" and warm.load_ledger(root) == ledger)
+            config = warm._strict_object(warm.RUST_TOGGLES_PATH)["provider_pacing"]["colab"]
+            require(config.get("max_concurrent_runtimes", 1) == 1)
+            baseline = warm._strict_object(root.parent / "colab-pool" / "meter.json")
+            require(baseline["lock"] == active["lock"])
+            before = baseline["balance"]
+            receipt = warm._strict_object(root / "status.json")
+            require(receipt["lease_id"] == active["lease_id"] and receipt["status"] == "ready")
+        else:
+            require(lock["session"] == active["session"] and lock["owner"] == prefix.rstrip("-"))
+            before = active["before"]
         require(warm._configured_cap(strict=True) == warm.CAP)
-        return warm._daily_total(root, today, ledger)
+        return warm._daily_total(root, today, ledger), before
 
-    daily = verify()
-    require(warm.valid_number(daily) and warm.valid_number(active["before"]))
+    daily, before = verify()
+    require(warm.valid_number(daily) and warm.valid_number(before))
     try:
         status = warm.local_request(root, 8099, "/status")
     except ConnectionRefusedError:
@@ -88,7 +113,7 @@ def t4():
         emit({"ready": False})
         return
     require(status["model"] == warm.MODEL)
-    require(warm.valid_number(status["estimated_cumulative_cu"]) and warm.valid_number(active["before"]))
+    require(warm.valid_number(status["estimated_cumulative_cu"]))
     require(status["cap_cu"] == warm.CAP and status["settled_cu"] == ledger["spent"])
     require(status["gpu"]["gpu"] == "Tesla T4" and not status.get("reason"))
     # The global lease is exclusive. Include unsettled runtime cost plus the
@@ -96,15 +121,16 @@ def t4():
     spent = status["estimated_cumulative_cu"] - ledger["spent"]
     require(math.isfinite(spent) and spent >= 0 and warm.RATE > 0)
     committed = spent + warm.RATE * (240 + warm.RESERVE) / 3600 + 0.01
-    if active["before"] <= committed or daily + committed >= warm.CAP:
+    if (before <= committed or daily + committed >= warm.CAP
+            or pooled and committed >= active["committed_cu"]):
         emit({"ready": False})
         return
     emit(dict(provider="colab", profile=warm.PROFILE_NAME, url="http://127.0.0.1:8099",
               ready=True, busy=False, model=warm.MODEL, gpu=status["gpu"]["gpu"],
-              period_id=today[:7], balance_before_cu=active["before"],
+              period_id=today[:7], balance_before_cu=before,
               cap_cu=warm.CAP, daily_cu=daily, committed_cu=committed, lease_verified=True))
     body = packet(warm.MODEL)
-    require(verify() == daily)
+    require(verify() == (daily, before))
     # Authenticated same-connection challenge, no redirect or auto-start.
     # The manager atomically rejects contention (429) before forwarding.
     try:

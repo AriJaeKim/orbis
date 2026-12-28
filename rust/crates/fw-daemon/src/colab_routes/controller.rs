@@ -458,6 +458,7 @@ impl ColabController for LocalColabController {
             .clone();
         match inflight.action {
             Some(ColabAction::Start) => {
+                st.last_error = None;
                 if st
                     .fleet
                     .as_ref()
@@ -609,7 +610,7 @@ impl ColabController for LocalColabController {
                 self.admission_lock_path.as_deref(),
                 &self.fw_dir,
                 &crate::launcher_watch::is_process_alive,
-                &|names| self.runner.sessions_absent(&self.python_exe, names),
+                &|names| self.runner.idle_balance(&self.python_exe, names),
             )?;
             inflight.last_error = None;
         }

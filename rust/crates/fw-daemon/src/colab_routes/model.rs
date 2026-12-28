@@ -29,7 +29,7 @@ impl GpuTier {
     /// A100 and G4 retain the previous 50 CU fallback alongside H100.
     pub const fn runtime_cap(self) -> f64 {
         match self {
-            Self::T4 => 10.0,
+            Self::T4 => crate::colab_pacing::DEFAULT_T4_CAP_CU,
             Self::L4 => 25.0,
             Self::A100 | Self::G4 | Self::H100 => 50.0,
         }
@@ -318,8 +318,8 @@ pub struct ColabCommandOutput {
 /// Injectable subprocess runner for [`LocalColabController::start`] / `stop`.
 pub trait ColabProcessRunner: Send + Sync {
     /// Unknown remote state must never authorize clearing a managed lease.
-    fn sessions_absent(&self, _python: &str, _names: &[String]) -> bool {
-        false
+    fn idle_balance(&self, _python: &str, _names: &[String]) -> Option<f64> {
+        None
     }
 
     /// Explicit cap the runner enforces when initializing a ledger in this profile root.

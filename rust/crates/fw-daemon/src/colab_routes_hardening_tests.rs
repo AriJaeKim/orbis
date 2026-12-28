@@ -41,8 +41,8 @@ struct SlowRunner {
 }
 
 impl ColabProcessRunner for SlowRunner {
-    fn sessions_absent(&self, _: &str, names: &[String]) -> bool {
-        names == ["managed-test"] && self.result.is_ok()
+    fn idle_balance(&self, _: &str, names: &[String]) -> Option<f64> {
+        (names == ["managed-test"] && self.result.is_ok()).then_some(96.5)
     }
 
     fn run(&self, _spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
@@ -230,19 +230,27 @@ fn pinned_lock_requires_dead_owner_and_confirmed_remote_absence() {
     let dir = fw.join("qwen4-abliterated-colab-t4-warm");
     fs::create_dir_all(&dir).unwrap();
     let budget = dir.join("budget.json");
-    fs::write(
-        &budget,
-        json!({"spent":0,"active":{"lease_id":"test","pinned":true,"session":"managed-test"}})
-            .to_string(),
-    )
-    .unwrap();
+    let pool = fw.join("colab-pool");
+    fs::create_dir_all(&pool).unwrap();
+    let meter = pool.join("meter.json");
+    let today = Utc::now().date_naive().to_string();
+    let original = json!({"spent":6,"daily_date":today,"daily_spent":2,
+        "active":{"lease_id":"test","pinned":true,"session":"managed-test",
+                  "lock":"pool-token","committed_cu":10}});
+    fs::write(&budget, original.to_string()).unwrap();
     fs::write(dir.join("last-error.txt"), "launch failed token=SECRET").unwrap();
-    for (pid, absent, expected) in [
-        (std::process::id(), true, 409),
-        (DEAD_PID, false, 409),
-        (DEAD_PID, true, 200),
+    for (pid, absent, baseline, expected) in [
+        (std::process::id(), true, 100, 409),
+        (DEAD_PID, false, 100, 409),
+        (DEAD_PID, true, 95, 409),
+        (DEAD_PID, true, 100, 200),
     ] {
-        fs::write(&lock, json!({"pid":pid}).to_string()).unwrap();
+        fs::write(&lock, json!({"pid":pid,"token":"pool-token"}).to_string()).unwrap();
+        fs::write(
+            &meter,
+            json!({"balance":baseline,"lock":"pool-token"}).to_string(),
+        )
+        .unwrap();
         let probe = absent
             .then(ColabCommandOutput::default)
             .ok_or(ColabError::CuBudgetUnknown);
@@ -257,13 +265,15 @@ fn pinned_lock_requires_dead_owner_and_confirmed_remote_absence() {
         let (code, body) = post_clear_lock(Some(&ctrl), true, "{}");
         assert_eq!(code, expected, "{body}");
         assert_eq!(lock.exists(), expected == 409);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(&budget).unwrap()).unwrap()["active"]
-                .is_null(),
-            expected == 200
-        );
+        let ledger = serde_json::from_slice::<Value>(&fs::read(&budget).unwrap()).unwrap();
         if expected == 200 {
             assert_eq!(body["lock_held"], false);
+            assert!(ledger["active"].is_null());
+            assert_eq!(ledger["spent"], 9.5);
+            assert_eq!(ledger["daily_spent"], 5.5);
+            assert_eq!(body["daily_settled_cu"], 15.5);
+        } else {
+            assert_eq!(ledger, original);
         }
     }
 }
@@ -420,4 +430,42 @@ fn clear_lock_route_requires_auth_and_strict_object_body() {
     }
     assert_eq!(post_clear_lock(None, true, "{}").0, 503);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn admission_is_visible_before_setup_and_ready_suppresses_old_errors() {
+    let (root, fw, toggles) = fw_dir_with_headroom("colab-retry");
+    let lock = root.join("admission.lock");
+    fs::write(&lock, "{}").unwrap();
+    let controller = |path: &Path| {
+        LocalColabController::new(path, &toggles, runner(0, Ok(ColabCommandOutput::default())))
+            .with_admission_lock_path(Some(lock.clone()))
+    };
+    assert!(
+        controller(&root.join("missing"))
+            .status()
+            .unwrap()
+            .lock_held
+    );
+    let dir = fw.join("qwen4-abliterated-colab-t4-warm");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        fw.join("qwen4-abliterated-colab-l4-warm/last-error.txt"),
+        "failed worker",
+    )
+    .unwrap();
+    fs::write(dir.join("last-error.txt"), "failed first launch").unwrap();
+    fs::write(
+        dir.join("budget.json"),
+        r#"{"spent":0,"active":{"lease_id":"test"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("status.json"),
+        r#"{"status":"ready","lease_id":"test"}"#,
+    )
+    .unwrap();
+    let state = controller(&fw).status().unwrap();
+    assert_eq!(state.status, ColabRuntimeState::Running);
+    assert!(state.last_error.is_none());
 }

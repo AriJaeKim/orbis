@@ -145,7 +145,7 @@ impl ProviderPacingSettings {
     pub(super) fn validate_saved(&self) -> Result<(), ToggleError> {
         if self
             .per_runtime_cu_cap
-            .is_some_and(|n| !crate::colab_routes::validate_local_daily_cu_cap(n))
+            .is_some_and(|n| !validate_daily_cu_cap(n))
         {
             return Err(ToggleError::InvalidInput("invalid_per_runtime_cu_cap"));
         }
@@ -278,7 +278,7 @@ impl ProviderPacingPatch {
         if self
             .per_runtime_cu_cap
             .flatten()
-            .is_some_and(|n| !crate::colab_routes::validate_local_daily_cu_cap(n))
+            .is_some_and(|n| !validate_daily_cu_cap(n))
         {
             return Err(ToggleError::InvalidInput("invalid_per_runtime_cu_cap"));
         }

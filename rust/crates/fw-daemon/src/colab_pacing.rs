@@ -14,6 +14,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MONTHLY_BANKED_CU: f64 = 2974.0;
+pub(crate) const DEFAULT_T4_CAP_CU: f64 = 10.0;
 pub const AT_CAP_PCT: f64 = 98.0;
 pub const BUDGET_LABEL: &str = "fleet_watch_planning_budget";
 
@@ -36,7 +37,7 @@ impl Default for ColabPacingConfig {
     fn default() -> Self {
         Self {
             monthly_banked_cu: DEFAULT_MONTHLY_BANKED_CU,
-            per_session_cap_cu: crate::colab_routes::GpuTier::T4.runtime_cap(),
+            per_session_cap_cu: DEFAULT_T4_CAP_CU,
         }
     }
 }
