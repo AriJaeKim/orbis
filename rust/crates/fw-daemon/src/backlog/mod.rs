@@ -9,7 +9,11 @@ pub use fencing::StaleFenceEpoch;
 pub(crate) use distributed_claims::is_lease_path;
 pub(crate) mod file_scope;
 mod queue;
+pub(crate) mod replication;
+#[cfg(test)]
+pub(crate) use replication::seam;
 pub(crate) use queue::QueueSync;
+pub(crate) use replication::pending_records;
 mod routes;
 pub(crate) mod scheduled_actions;
 mod scheduled_work;
@@ -436,6 +440,11 @@ fn validate_entry(e: &Entry) -> Result<String> {
 fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     let repo = validate_entry(e)?;
     let scope = file_scope::store(&file_scope::normalize(&e.file_scope)?)?;
+    // Taking a reserved key would leave an unconfirmed completion impossible to undo.
+    if let Some(done) = replication::reserved_key(tx, &repo, e.branch.as_deref(), e.pr_number)? {
+        // A collector sees the work again on its next pass.
+        return if kind == "reconcile" { Ok(done) } else { Err(Error::Conflict) };
+    }
     let mut stmt = tx.prepare(
         "SELECT id,pr_number,claim_lease_id IS NOT NULL,file_scope,parent_id FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
          AND (pr_number=?2 OR branch=?3) ORDER BY pr_number=?2 DESC",
@@ -506,8 +515,8 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         }
         tx.query_row(
             "INSERT INTO backlog_items(repo,title,priority,status,owner,source,branch,worktree,
-             pr_number,head_sha,notes,created_at,updated_at,slice_id,parent_id,file_scope)
-             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15)
+             pr_number,head_sha,notes,created_at,updated_at,slice_id,parent_id,file_scope,identity_hash)
+             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16)
              RETURNING id",
             params![
                 repo,
@@ -524,7 +533,8 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
                 now,
                 e.slice_id,
                 e.parent_id,
-                scope
+                scope,
+                replication::digest(&repo, &e.title)
             ],
             |r| r.get(0),
         )?

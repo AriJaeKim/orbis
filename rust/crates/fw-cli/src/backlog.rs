@@ -18,7 +18,7 @@ Usage:
   fleet-watch backlog release ID (--lease LEASE | --force)
   fleet-watch backlog complete ID --lease LEASE [--pr URL] [--sha COMMIT]
   fleet-watch backlog split-slice [PARENT-ID] [--project REPO] [--slice ID] --child TITLE [--files PATH,PATH] ...
-  fleet-watch backlog main (local | COMPUTER | clear)
+  fleet-watch backlog main (local | COMPUTER | lease_leader | clear)
 
 Claim a task before you start it. Exit code 0 means that you hold the lease.
 Any other exit code means that you must not start the task.

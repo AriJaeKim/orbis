@@ -27,10 +27,18 @@ use std::{
     },
 };
 
+pub(crate) mod backlog_log;
 mod coordinator;
 mod witness;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod backlog_log_tests;
+#[cfg(test)]
+mod backlog_review_tests;
+#[cfg(test)]
+mod backlog_takeover_tests;
+use backlog_log::ClaimLog;
 
 /// A standby waits this long after it received a lease before it takes over.
 const TTL_SECS: u64 = 32;
@@ -80,6 +88,9 @@ pub(crate) struct Lease {
     // High water per schedule and durable item reservations. No peer prompts,
     // local paths or credentials cross this boundary. Never evict on overflow.
     claims: BTreeMap<String, i64>,
+    /// Absent unless `backlog_main = lease_leader`, so older peers keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backlog: Option<ClaimLog>,
 }
 
 impl Lease {
@@ -99,14 +110,21 @@ impl Lease {
             && self.witness.as_deref().is_none_or(valid_id)
             && (self.draining || self.successor.is_none())
             && self.claims.iter().all(|(k, v)| valid_id(k) && *v >= 0)
+            && self.backlog.as_ref().is_none_or(ClaimLog::valid)
     }
 
     /// Reservations only grow, so the union of two histories is safe.
-    fn absorb(&mut self, claims: &BTreeMap<String, i64>) {
-        for (key, stamp) in claims {
+    /// `None` if the claim logs disagree about one version of a claim.
+    fn absorb(&mut self, other: &Self) -> Option<()> {
+        if !ClaimLog::absorb(&mut self.backlog, other.backlog.as_ref()) {
+            eprintln!("fw-daemon: backlog claim logs diverge; refusing to merge them");
+            return None;
+        }
+        for (key, stamp) in &other.claims {
             let kept = self.claims.entry(key.clone()).or_insert(*stamp);
             *kept = (*kept).max(*stamp);
         }
+        Some(())
     }
 
     fn covers(&self, prior: &Self, prior_node: &str) -> bool {
@@ -118,6 +136,7 @@ impl Lease {
             && self.owner_node != prior_node;
         (self.epoch > prior.epoch || (self.epoch == prior.epoch && replaces_drain))
             && self.members == prior.members
+            && ClaimLog::covers(self.backlog.as_ref(), prior.backlog.as_ref())
             && prior
                 .claims
                 .iter()
@@ -279,12 +298,17 @@ pub(crate) struct Fence {
     polling: AtomicBool,
     unwitnessed: AtomicBool,
     outgoing: Mutex<()>,
+    /// Serializes leader claim operations. Taken before `outgoing`.
+    backlog_ops: Mutex<()>,
     ready: Mutex<Option<Authority>>,
     clock: Arc<dyn BootClock>,
     clock_steps: Mutex<ClockStepDetector>,
     seen: Mutex<Option<Seen>>,
     witness: Option<Arc<dyn witness::WitnessClient>>,
     witness_seen: Mutex<Option<WitnessSeen>>,
+    /// The group whose witness record `record_claim_history` has seen to, and the
+    /// boot time before which it does not try again after a failure.
+    witness_recorded: Mutex<(Option<String>, u64)>,
 }
 
 impl Fence {
@@ -299,6 +323,7 @@ impl Fence {
             polling: AtomicBool::new(false),
             unwitnessed: AtomicBool::new(false),
             outgoing: Mutex::new(()),
+            backlog_ops: Mutex::default(),
             ready: Mutex::new(None),
             clock: Arc::new(SystemBootClock),
             clock_steps: Mutex::default(),
@@ -306,6 +331,7 @@ impl Fence {
             // Tests must not reach a store configured on the developer's computer.
             witness: if cfg!(test) { None } else { witness::from_env() },
             witness_seen: Mutex::new(None),
+            witness_recorded: Mutex::default(),
         }
     }
 
@@ -532,6 +558,14 @@ impl WorkloadBalancer {
         }
         let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Unavailable)?;
         next.reserve(scope, id, stamp).ok_or(Refused)?;
+        // Claims already made must stay able to publish and complete.
+        let pending = match next.backlog.as_ref() {
+            Some(log) => crate::backlog::pending_records(self.state_dir(), log.term).map_err(|_| Refused)?,
+            None => Vec::new(),
+        };
+        if !next.leaves_claim_room(pending) {
+            return Err(Refused);
+        }
         // Replication can write locally, to the witness or to a peer before failing.
         let mut failure = Unavailable;
         f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;

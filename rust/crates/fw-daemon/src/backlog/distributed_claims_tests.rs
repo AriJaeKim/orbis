@@ -594,7 +594,7 @@ fn merge_tree_claim_ignores_candidate_policy_tampering_and_fails_closed_on_expli
     assert_eq!(next_rej.1["conflicting_paths"], json!(["shared.txt"]));
 
     // Explicit probe context rejects hard conflict and fails closed on bad/missing git refs.
-    let worker = Worker::new(&Caller::Local, Some("pc-e".into()), "w-e".into(), Some(60)).unwrap();
+    let worker = Worker::new(&Caller::Local, Some("pc-e".into()), "w-e".into(), Some(60), &()).unwrap();
     let mut mutex_ref = &shared;
     let valid_ctx = GitProbeContext {
         repo_path: git_dir.path(),
@@ -727,7 +727,7 @@ fn claim_retries_on_toctou_holder_change_and_validates_dot_git_pointer_files() {
         }
     }
     let mut access = InjectOnce { shared: &shared, calls: 0, inject_id: item_a.clone() };
-    let worker = Worker::new(&Caller::Local, Some("pc-b".into()), "w-b".into(), Some(60)).unwrap();
+    let worker = Worker::new(&Caller::Local, Some("pc-b".into()), "w-b".into(), Some(60), &()).unwrap();
     let reply = claim_with_probe_access(&mut access, &item_b, &worker, &Caller::Local, &|| at(1), None).unwrap();
     assert_eq!(reply.0, 409);
     assert_eq!(reply.1["error"], "file_scope_conflict");
@@ -767,4 +767,30 @@ fn claim_next_non_git_fast_path_avoids_thundering_herd_retries() {
         claimed.insert(body["item"]["id"].as_str().unwrap().to_string());
     }
     assert_eq!(claimed.len(), 8);
+}
+
+#[test]
+fn stale_request_time_cannot_shorten_or_extend_a_claim() {
+    use fw_core::boot_clock::FakeBootClock;
+    let dir = crate::storage::tests::TempDir::new("claim-boot");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = db.upsert(&Entry { repo: "fw".into(), title: "task".into(), ..Entry::default() }).unwrap();
+    let clock = Arc::new(FakeBootClock::new(10_000, 1_780_000_000_000));
+    struct Restore(Option<Arc<FakeBootClock>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { schema::TEST_CLOCK.set(self.0.take()); }
+    }
+    let _restore = Restore(schema::TEST_CLOCK.replace(Some(clock.clone())));
+    let stale = DateTime::from_timestamp_millis(clock.wall_ms()).unwrap();
+    let mut run = |op, body| execute(&mut db, op, Some(&id), body, Caller::Local, &|| stale).unwrap();
+    let claim = run(Op::Claim, json!({"host_id":"pc","worker_id":"w","lease_ttl_s":60}));
+    assert_eq!(claim.0, 200);
+    let lease = &claim.1["lease_id"];
+    clock.advance(59_999);
+    clock.step_wall(-3_600_000);
+    assert_eq!(run(Op::Heartbeat, json!({"lease_id":lease,"extend_ttl_s":60})).0, 200);
+    clock.advance(60_000);
+    clock.step_wall(7_200_000);
+    let late = run(Op::Complete, json!({"lease_id":lease}));
+    assert_eq!((late.0, late.1["error"].as_str()), (409, Some("lease_expired")));
 }

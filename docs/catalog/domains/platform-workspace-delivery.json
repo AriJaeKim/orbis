@@ -149,6 +149,10 @@
         ],
         [
           "rust/crates/fw-daemon/src/http/peers.rs",
+          "backlog_claim::receive("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/peers/backlog_claim.rs",
           "crate::backlog::receive("
         ],
         [

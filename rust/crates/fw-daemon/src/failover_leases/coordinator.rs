@@ -16,6 +16,7 @@ impl State {
         let ids = self.ids();
         let mut epoch = 1;
         let mut claims = BTreeMap::new();
+        let mut backlog = None;
         let mut witness = store.map(String::from);
         if let Some(old) = &self.local.lease {
             let witnessed = missing.is_some() && old.witness.is_some();
@@ -66,6 +67,12 @@ impl State {
             }
             epoch = old.epoch.checked_add(1)?;
             claims.clone_from(&old.claims);
+            backlog.clone_from(&old.backlog);
+            if &old.owner_node != me
+                && let Some(log) = &mut backlog
+            {
+                log.term = epoch;
+            }
         } else if missing.is_some() || ids.first()? != me {
             return None;
         }
@@ -82,6 +89,7 @@ impl State {
             witness,
             scopes: SCOPES.map(String::from).into(),
             claims,
+            backlog,
         })
     }
 
@@ -146,8 +154,7 @@ impl Fence {
                 if s.local.lease.as_ref().is_some_and(behind) {
                     s = self.change(|state| {
                         let lease = state.local.lease.as_mut().filter(|l| behind(l))?;
-                        lease.absorb(&next.claims);
-                        Some(())
+                        lease.absorb(next)
                     })?;
                     continue;
                 }
@@ -239,6 +246,7 @@ impl Fence {
             return None;
         }
         *self.ready.lock().ok()? = Some(Authority { epoch: next.epoch, started_ms });
+        self.record_claim_history(&next);
         self.holds(&state.local.node_id, &next).then_some(())
     }
 }
@@ -282,6 +290,10 @@ impl WorkloadBalancer {
             } else if missing.replace(name).is_some() {
                 return None;
             }
+        }
+        // A member that returns may find the witness record gone.
+        if missing.is_some() {
+            f.forget_witness_record();
         }
         let state = f.observe(&group, &views)?;
         let missing = missing.and_then(|k| state.peers.get(k)).map(String::as_str);
@@ -437,7 +449,7 @@ impl WorkloadBalancer {
                 return None;
             }
             next.epoch = ahead.epoch.checked_add(1)?;
-            next.absorb(&ahead.claims);
+            next.absorb(&ahead)?;
             s.accept(next)
         });
         newer.and_then(|s| s.local.lease).is_some_and(|next| acked(&next))

@@ -555,6 +555,8 @@ fn upgrades_legacy_drop_constraint_without_rewriting_history() {
     db.0.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", "").replace(",'completed_by_claim'", ""))
         .unwrap();
+    // `upsert` writes columns that every opened ledger has had added.
+    fencing::migrate_claims(&db.0).unwrap();
     let old = db.upsert(&entry("old")).unwrap();
     let receipt = serde_json::to_string(&close().receipt)
         .unwrap()

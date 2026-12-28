@@ -6,11 +6,18 @@
 //! Pre-dispatch `git merge-tree` probes execute outside SQLite write transactions
 //! and outside `Mutex<Ledger>` (via `execute_with_access`), then re-verify active
 //! holders inside a short `BEGIN IMMEDIATE` grant transaction.
+use super::replication::Staging;
 use super::*;
+use crate::failover_leases::backlog_log::{is_lease_digest, lease_digest};
 use fw_contract::backlog_claims::*;
 use fw_core::boot_clock::{BootClock, ClockReading};
 use serde_json::{Value, json};
 use std::time::Instant;
+
+mod conflicts;
+mod transitions;
+use conflicts::*;
+use transitions::{complete, heartbeat, release, split};
 
 const MAX_WORKER_BYTES: usize = 128;
 const MAX_HOST_BYTES: usize = 253;
@@ -107,18 +114,19 @@ impl LedgerAccess for &Mutex<Ledger> {
     }
 }
 
-struct Worker {
-    host: String,
-    id: String,
+pub(super) struct Worker<'a> {
+    pub(super) host: String,
+    pub(super) id: String,
     ttl: i64,
+    log: &'a dyn Staging,
 }
-impl Worker {
-    fn new(caller: &Caller, host: Option<String>, id: String, ttl: Option<i64>) -> Result<Self> {
+impl<'a> Worker<'a> {
+    pub(super) fn new(caller: &Caller, host: Option<String>, id: String, ttl: Option<i64>, log: &'a dyn Staging) -> Result<Self> {
         let host = match caller {
             Caller::Local => host.or_else(sysinfo::System::host_name).ok_or(Error::Invalid)?,
             Caller::Peer { host, .. } => (*host).to_owned(),
         };
-        Ok(Self { host: label(host, MAX_HOST_BYTES)?, id: label(id, MAX_WORKER_BYTES)?, ttl: ttl_ms(ttl)? })
+        Ok(Self { host: label(host, MAX_HOST_BYTES)?, id: label(id, MAX_WORKER_BYTES)?, ttl: ttl_ms(ttl)?, log })
     }
 }
 fn label(text: String, max: usize) -> Result<String> {
@@ -188,133 +196,8 @@ fn held_by(
         "expires_at": expires.map(timestamp).transpose()?,
     })))
 }
-fn file_scope_conflict_reply(
-    holder: &Holder, conflicts: &[file_scope::ConflictEntry], source: &str,
-) -> Result<Reply> {
-    let conflicting_paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
-    Ok((409, json!({
-        "error": "file_scope_conflict", "id": holder.id, "claimed_by_host": holder.host,
-        "worker_id": holder.worker, "expires_at": holder.expires.map(timestamp).transpose()?,
-        "holder": {"id": holder.id, "claimed_by_host": holder.host, "worker_id": holder.worker},
-        "conflicting_paths": conflicting_paths, "conflicts": conflicts, "conflict_source": source,
-    })))
-}
 fn refused(code: &str, id: &str, row: &Row) -> Result<Reply> {
     Ok((409, json!({"error": code, "id": id, "status": row.status})))
-}
-
-/// Unfinished work with a file scope or git ref in one repository.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Holder {
-    id: String, host: Option<String>, worker: Option<String>, expires: Option<i64>,
-    scope: Vec<String>, git: GitLoc,
-}
-
-/// Optional explicit git refs for pre-dispatch `git merge-tree --write-tree` conflict evaluation.
-pub(super) struct GitProbeContext<'a> {
-    pub(super) repo_path: &'a Path,
-    pub(super) base_ref: &'a str,
-    pub(super) candidate_ref: &'a str,
-}
-
-fn resolve_repo_path<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a Path> {
-    a.map(Path::new).filter(|p| file_scope::is_git_checkout(p))
-        .or_else(|| b.map(Path::new).filter(|p| file_scope::is_git_checkout(p)))
-}
-
-fn holders_conn(conn: &Connection, repo: &str) -> Result<Vec<Holder>> {
-    let mut stmt = conn.prepare(
-        "SELECT id,claim_owner_host,claim_worker_id,claim_expires_at,file_scope,worktree,head_sha,branch
-         FROM backlog_items
-         WHERE repo=? AND terminal_receipt_json IS NULL
-         AND (status='in_progress' OR claim_lease_id IS NOT NULL)
-         AND (file_scope IS NOT NULL OR head_sha IS NOT NULL OR branch IS NOT NULL)
-         ORDER BY seq",
-    )?;
-    let mut rows = stmt.query([repo])?;
-    let mut found = Vec::new();
-    while let Some(r) = rows.next()? {
-        found.push(Holder {
-            id: r.get(0)?, host: r.get(1)?, worker: r.get(2)?, expires: r.get(3)?,
-            scope: file_scope::parse(r.get(4)?)?,
-            git: GitLoc { worktree: r.get(5)?, head_sha: r.get(6)?, branch: r.get(7)? },
-        });
-    }
-    Ok(found)
-}
-
-type HolderSig = Vec<(String, Vec<String>, GitLoc)>;
-
-fn holder_signature(active: &[Holder]) -> HolderSig {
-    active.iter().map(|h| (h.id.clone(), h.scope.clone(), h.git.clone())).collect()
-}
-
-fn find_static_conflict<'a>(
-    active: &'a [Holder], candidate_id: &str, candidate_scope: &[String],
-) -> Option<(&'a Holder, Vec<file_scope::ConflictEntry>)> {
-    let policy = file_scope::ConflictPolicy::trusted_policy();
-    active.iter().filter(|h| h.id != candidate_id).find_map(|holder| {
-        let conflicts = file_scope::find_conflicts_with_policy(&holder.scope, candidate_scope, policy);
-        (!conflicts.is_empty()).then_some((holder, conflicts))
-    })
-}
-
-type GitProbeHit<'a> = (&'a Holder, Vec<file_scope::ConflictEntry>);
-
-fn probe_git_conflict<'a>(
-    active: &'a [Holder],
-    candidate_id: &str,
-    candidate_git: &GitLoc,
-    explicit_probe: Option<&GitProbeContext<'_>>,
-    deadline: Instant,
-) -> Result<Option<GitProbeHit<'a>>> {
-    use file_scope::{MergeProbeError as Mpe, MergeTreeProbe as Mtp};
-    let policy = file_scope::ConflictPolicy::trusted_policy();
-    for holder in active.iter().filter(|h| h.id != candidate_id) {
-        let Some(holder_ref) = holder.git.git_ref() else { continue };
-        let (repo_dir, base_ref, cand_ref) = match explicit_probe {
-            Some(ctx) => (ctx.repo_path, ctx.base_ref.to_owned(), ctx.candidate_ref),
-            None => {
-                let Some(cand_ref) = candidate_git.git_ref() else { continue };
-                let Some(repo_dir) = resolve_repo_path(
-                    candidate_git.worktree.as_deref(), holder.git.worktree.as_deref(),
-                ) else {
-                    if candidate_git.worktree.is_some() || holder.git.worktree.is_some() {
-                        eprintln!(
-                            "fw-daemon: skipping merge-tree probe for {candidate_id} vs {}: local git checkout unavailable",
-                            holder.id
-                        );
-                    }
-                    continue;
-                };
-                let base = match file_scope::resolve_merge_base_by(repo_dir, holder_ref, cand_ref, deadline) {
-                    Ok(base) => base,
-                    Err(err) => {
-                        eprintln!("fw-daemon: merge-base probe failed for {candidate_id} vs {}: {err:?}", holder.id);
-                        if matches!(err, Mpe::OutputTruncated | Mpe::GitTimedOut) {
-                            return Err(Error::Unavailable);
-                        }
-                        continue;
-                    }
-                };
-                (repo_dir, base, cand_ref)
-            }
-        };
-        match file_scope::probe_merge_tree_conflicts_by(repo_dir, &base_ref, holder_ref, cand_ref, policy, deadline) {
-            Ok(Mtp::Conflict { blocking, .. }) if !blocking.is_empty() => return Ok(Some((holder, blocking))),
-            Ok(Mtp::Clean { .. } | Mtp::GeneratedOnly { .. }) => {}
-            Ok(Mtp::Conflict { .. }) => return Err(Error::Unavailable),
-            Err(err) => {
-                eprintln!("fw-daemon: merge-tree probe failed for {candidate_id} vs {}: {err:?}", holder.id);
-                if explicit_probe.is_some()
-                    || matches!(err, Mpe::OutputTruncated | Mpe::EmptyConflictOutput | Mpe::GitTimedOut)
-                {
-                    return Err(Error::Unavailable);
-                }
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// Whether automatic refill must leave `id` alone.
@@ -386,6 +269,7 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     let lease = crate::storage::nonce().map_err(|_| Error::Unavailable)?;
     let expires = now.timestamp_millis() + by.ttl;
     let stamp = now.to_rfc3339();
+    let prior = by.log.image(tx, id)?;
     let changed = tx.execute(
         &format!(
             "UPDATE backlog_items AS q SET status='in_progress',claim_lease_id=?2,claim_owner_host=?3,
@@ -396,11 +280,19 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     )?;
     if changed == 0 { return Ok(None); }
     event(tx, id, &stamp, "lease_claimed")?;
-    Ok(Some((200, json!({
-        "ok": true, "item": caller.view(tx, id)?, "lease_id": lease,
-        "claimed_by_host": by.host, "worker_id": by.id, "expires_at": timestamp(expires)?,
-        "claim_fence_epoch": schema::fence_epoch(tx, id)?,
-    }))))
+    by.log.stage(tx, id, prior, now)?;
+    granted(tx, id, caller).map(Some)
+}
+
+/// The reply that hands a claimant its lease.
+pub(super) fn granted(tx: &Transaction, id: &str, caller: &Caller) -> Result<Reply> {
+    let row = load(tx, id, caller)?;
+    Ok((200, json!({
+        "ok": true, "item": caller.view(tx, id)?, "lease_id": row.lease,
+        "claimed_by_host": row.host, "worker_id": row.worker,
+        "expires_at": row.expires.map(timestamp).transpose()?,
+        "claim_fence_epoch": fencing::fence_epoch(tx, id)?,
+    })))
 }
 
 enum ClaimSnapshot {
@@ -585,152 +477,18 @@ fn claim_next_access<A: LedgerAccess>(
     Err(Error::Conflict)
 }
 
-/// `Err` holds the refusal for a caller that does not have the live lease.
-fn holding(tx: &Transaction, id: &str, lease: &str, caller: &Caller) -> Result<std::result::Result<Row, Reply>> {
-    let row = load(tx, id, caller)?;
-    if row.lease.as_deref() == Some(lease) && caller.holds(row.host.as_deref()) {
-        return Ok(Ok(row));
-    }
-    let code = if row.terminal {
-        "already_terminal"
-    } else if row.lease.is_none() && last_lease_event(tx, id)?.as_deref() == Some("lease_expired") {
-        "lease_expired"
-    } else {
-        "lease_mismatch"
-    };
-    refused(code, id, &row).map(Err)
-}
-fn last_lease_event(tx: &Transaction, id: &str) -> Result<Option<String>> {
-    let sql = "SELECT event_kind FROM backlog_events WHERE item_id=? AND event_kind IN
-        ('lease_claimed','lease_expired','lease_released','lease_force_released')
-        ORDER BY event_id DESC LIMIT 1";
-    Ok(tx.query_row(sql, [id], |r| r.get(0)).optional()?)
-}
-
-fn heartbeat(tx: &Transaction, id: &str, r: HeartbeatBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
-    let ttl = ttl_ms(r.extend_ttl_s)?;
-    if let Err(reply) = holding(tx, id, &r.lease_id, caller)? { return Ok(reply); }
-    let at = now.timestamp_millis();
-    let expires: i64 = tx.query_row(
-        "UPDATE backlog_items SET claim_expires_at=max(claim_expires_at,?1)
-         WHERE id=?2 AND claim_lease_id=?3 AND claim_expires_at>?4 RETURNING claim_expires_at",
-        params![at + ttl, id, r.lease_id, at],
-        |r| r.get(0),
-    )?;
-    Ok((200, json!({"ok": true, "id": id, "expires_at": timestamp(expires)?})))
-}
-
-fn release(tx: &Transaction, id: &str, r: ReleaseBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
-    if r.force {
-        // The peer route refuses this first, with a clearer error.
-        if !matches!(caller, Caller::Local) { return Err(Error::Invalid); }
-        let row = load(tx, id, caller)?;
-        if row.lease.is_none() { return refused("not_claimed", id, &row); }
-        reopen(tx, id, now, "lease_force_released")?;
-    } else {
-        let lease = r.lease_id.ok_or(Error::Invalid)?;
-        if let Err(reply) = holding(tx, id, &lease, caller)? { return Ok(reply); }
-        reopen(tx, id, now, "lease_released")?;
-    }
-    Ok((200, json!({"ok": true, "item": caller.view(tx, id)?})))
-}
-
-fn complete(tx: &Transaction, id: &str, r: CompleteBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
-    if r.pr_url.as_deref().is_some_and(|url| {
-        url.len() > MAX_PR_URL_BYTES
-            || url.strip_prefix("https://").is_none_or(str::is_empty)
-            || url.chars().any(|c| c.is_control() || c.is_whitespace())
-    }) || r.head_sha.as_deref().is_some_and(|sha| {
-        !(7..=MAX_HEAD_SHA_BYTES).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-    }) {
-        return Err(Error::Invalid);
-    }
-    let row = match holding(tx, id, &r.lease_id, caller)? {
-        Ok(row) => row,
-        Err(reply) => return Ok(reply),
-    };
-    let holder = format!("{} on {}", row.worker.unwrap_or_default(), row.host.unwrap_or_default());
-    // This is the worker's report, not merge evidence, so the receipt kind says so.
-    let receipt = serde_json::to_string(&TerminalReceipt {
-        kind: "completed_by_claim".into(),
-        reference: r.pr_url.clone().or_else(|| r.head_sha.clone()).unwrap_or_else(|| holder.clone()),
-        at: now,
-        note: format!("Completed by {holder}"),
-    })
-    .map_err(|_| Error::Invalid)?;
-    let stamp = now.to_rfc3339();
-    let changed = tx.execute(
-        "UPDATE backlog_items SET status='done',terminal_receipt_json=?1,claim_pr_url=?2,
-         head_sha=coalesce(?3,head_sha),claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,
-         claim_expires_at=NULL,updated_at=?4
-         WHERE id=?5 AND claim_lease_id=?6 AND claim_expires_at>?7 AND terminal_receipt_json IS NULL",
-        params![receipt, r.pr_url, r.head_sha, stamp, id, r.lease_id, now.timestamp_millis()],
-    )?;
-    if changed != 1 { return Err(Error::Conflict); }
-    event(tx, id, &stamp, "lease_completed")?;
-    Ok((200, json!({"ok": true, "item": caller.view(tx, id)?})))
-}
-
-fn split(tx: &Transaction, r: SplitSliceRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
-    if !(1..=MAX_CHILDREN).contains(&r.children.len()) {
-        return Err(Error::Invalid);
-    }
-    let asked = r.project_id.as_deref().map(normalize_repo).transpose()?;
-    let parent = r.parent_id.as_deref().map(|id| load(tx, id, caller).map(|row| (id, row))).transpose()?;
-    let (repo, slice, priority) = match parent {
-        Some((id, row)) => {
-            if asked.is_some_and(|repo| repo != row.repo) {
-                return Err(Error::Invalid);
-            }
-            if row.lease.is_some() {
-                return held_by("already_claimed", id, &row.host, &row.worker, row.expires);
-            }
-            let working = tx.prepare("SELECT 1 FROM refill_claims WHERE item_id=?")?.exists([id])?;
-            if row.status != "todo" || working {
-                return refused("not_claimable", id, &row);
-            }
-            // Children cannot be split, so a slice has one level.
-            if row.child {
-                return refused("split_too_deep", id, &row);
-            }
-            let (total, unfinished): (u32, u32) = tx.query_row(
-                "SELECT count(*),count(*) FILTER (WHERE terminal_receipt_json IS NULL)
-                 FROM backlog_items WHERE parent_id=?",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            // A retry after a lost reply stops here instead of adding the children again.
-            if unfinished > 0 {
-                return refused("already_split", id, &row);
-            }
-            if total as usize + r.children.len() > MAX_CHILDREN {
-                return refused("too_many_children", id, &row);
-            }
-            (row.repo, r.slice_id.or(row.slice).unwrap_or_else(|| id.into()), Some(row.priority))
-        }
-        None => (asked.ok_or(Error::Invalid)?, r.slice_id.ok_or(Error::Invalid)?, None),
-    };
-    if !caller.sees(&repo) {
-        return Err(Error::Missing);
-    }
-    let stamp = now.to_rfc3339();
-    let mut items = Vec::with_capacity(r.children.len());
-    for child in r.children {
-        let id = merge(tx, &Entry {
-            repo: repo.clone(), title: child.title, priority: child.priority.or_else(|| priority.clone()),
-            notes: child.notes, source: Some("slice_split".into()), slice_id: Some(slice.clone()),
-            parent_id: r.parent_id.clone(), file_scope: child.file_scope, ..Entry::default()
-        }, &stamp, "slice_split")?;
-        items.push(caller.view(tx, &id)?);
-    }
-    Ok((200, json!({"ok": true, "slice_id": slice, "parent_id": r.parent_id, "items": items})))
-}
-
 /// Runs lease operations via any `LedgerAccess` (`&mut Ledger` or `&Mutex<Ledger>`), ensuring git
 /// probes run outside both SQLite `BEGIN IMMEDIATE` and `Mutex<Ledger>` when given a mutex.
 pub(super) fn execute<A: LedgerAccess>(
+    access: A, op: Op, id: Option<&str>, request: Value, caller: Caller, clock: &dyn Fn() -> DateTime<Utc>,
+) -> Result<Reply> {
+    execute_staged(access, op, id, request, caller, clock, &())
+}
+
+/// `execute`, with `log` told about the changed item inside the write transaction.
+pub(super) fn execute_staged<A: LedgerAccess>(
     mut access: A, op: Op, id: Option<&str>, mut request: Value, caller: Caller,
-    clock: &dyn Fn() -> DateTime<Utc>,
+    clock: &dyn Fn() -> DateTime<Utc>, log: &dyn Staging,
 ) -> Result<Reply> {
     fn body<T: serde::de::DeserializeOwned>(request: Value) -> Result<T> {
         serde_json::from_value(request).map_err(|_| Error::Invalid)
@@ -739,58 +497,35 @@ pub(super) fn execute<A: LedgerAccess>(
     match op {
         Op::Claim => {
             let r: ClaimBacklogRequest = body(request)?;
-            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
+            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s, log)?;
             claim_with_probe_access(&mut access, req_id()?, &by, &caller, clock, None)
         }
         Op::ClaimNext => {
             let r: ClaimNextBacklogRequest = body(request)?;
-            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s)?;
+            let by = Worker::new(&caller, r.host_id, r.worker_id, r.lease_ttl_s, log)?;
             let repo = r.project_id.as_deref().map(normalize_repo).transpose()?;
             claim_next_access(&mut access, repo, r.slice_id, &by, &caller, clock)
         }
         _ => access.with_ledger(|db| {
             db.write(|tx| {
                 let now = sweep(tx, clock())?;
-                if op != Op::SplitSlice && let Some(token) = schema::take_fence(&mut request)? {
+                if op != Op::SplitSlice && let Some(token) = fencing::take_fence(&mut request)? {
                     load(tx, req_id()?, &caller)?;
-                    if let Some(stale) = schema::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
+                    if let Some(stale) = fencing::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
                 }
-                match op {
+                let prior = match id { Some(id) => log.image(tx, id)?, None => None };
+                let reply = match op {
                     Op::SplitSlice => split(tx, body(request)?, now, &caller),
                     Op::Heartbeat => heartbeat(tx, req_id()?, body(request)?, now, &caller),
                     Op::Release => release(tx, req_id()?, body(request)?, now, &caller),
                     Op::Complete => complete(tx, req_id()?, body(request)?, now, &caller),
                     Op::Claim | Op::ClaimNext => unreachable!(),
-                }
+                }?;
+                if reply.0 == 200 && let Some(id) = id { log.stage(tx, id, prior, now)?; }
+                Ok(reply)
             })
         }),
     }
-}
-
-#[test]
-fn stale_request_time_cannot_shorten_or_extend_a_claim() {
-    use fw_core::boot_clock::FakeBootClock;
-    let dir = crate::storage::tests::TempDir::new("claim-boot");
-    let mut db = Ledger::open(dir.path()).unwrap();
-    let id = db.upsert(&Entry { repo: "fw".into(), title: "task".into(), ..Entry::default() }).unwrap();
-    let clock = Arc::new(FakeBootClock::new(10_000, 1_780_000_000_000));
-    struct Restore(Option<Arc<FakeBootClock>>);
-    impl Drop for Restore {
-        fn drop(&mut self) { schema::TEST_CLOCK.set(self.0.take()); }
-    }
-    let _restore = Restore(schema::TEST_CLOCK.replace(Some(clock.clone())));
-    let stale = DateTime::from_timestamp_millis(clock.wall_ms()).unwrap();
-    let mut run = |op, body| execute(&mut db, op, Some(&id), body, Caller::Local, &|| stale).unwrap();
-    let claim = run(Op::Claim, json!({"host_id":"pc","worker_id":"w","lease_ttl_s":60}));
-    assert_eq!(claim.0, 200);
-    let lease = &claim.1["lease_id"];
-    clock.advance(59_999);
-    clock.step_wall(-3_600_000);
-    assert_eq!(run(Op::Heartbeat, json!({"lease_id":lease,"extend_ttl_s":60})).0, 200);
-    clock.advance(60_000);
-    clock.step_wall(7_200_000);
-    let late = run(Op::Complete, json!({"lease_id":lease}));
-    assert_eq!((late.0, late.1["error"].as_str()), (409, Some("lease_expired")));
 }
 
 #[cfg(test)]

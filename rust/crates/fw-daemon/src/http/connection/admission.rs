@@ -174,7 +174,8 @@ impl LoopbackServer {
             Some(self.harness.as_ref().map_or(0, |harness| harness.in_flight())),
             Some(
                 self.active_script_runs.load(Ordering::Acquire)
-                    + self.active_peer_dispatches.load(Ordering::Acquire),
+                    + self.active_peer_dispatches.load(Ordering::Acquire)
+                    + self.active_backlog_claims.load(Ordering::Acquire),
             ),
         )
     }

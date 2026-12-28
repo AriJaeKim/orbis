@@ -614,6 +614,11 @@ impl LoopbackServer {
                 });
                 return;
             }
+            if res == Resource::Peers && peers::backlog_claim::forwarded(&head) {
+                let token = request_token.cloned();
+                self.serve_backlog_claim(&mut stream, conn_slot, raw, token, verified);
+                return;
+            }
             if (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))
                 || (res == Resource::BacklogLease && self.toggles.as_ref().is_some_and(crate::backlog::forwards))
                 || matches!(res, Resource::Delegate(id) if id.contains(':') && self.token.is_some() && sessions.is_some()) {

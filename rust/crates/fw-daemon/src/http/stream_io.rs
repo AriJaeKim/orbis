@@ -106,6 +106,9 @@ fn read_body_until(
 }
 
 const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
+/// Forwarded claims being answered. Separate from the dispatch slots, so two
+/// computers that replicate to each other cannot hold up one another's claims.
+const MAX_CONCURRENT_BACKLOG_CLAIMS: usize = 2;
 
 impl LoopbackServer {
     // Share the outbound worker budget with dispatch. DNS and TLS can block.
@@ -156,6 +159,50 @@ impl LoopbackServer {
             write_response(&mut reply, response);
         }).is_err() {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
+        }
+    }
+
+    /// Answers a forwarded claim off the request loop. The sender is already
+    /// verified, and the reply is sealed for it.
+    pub(super) fn serve_backlog_claim(
+        &self,
+        stream: &mut crate::tls::HttpStream,
+        conn_slot: ActiveSlotGuard,
+        raw: Vec<u8>,
+        token: Option<BearerToken>,
+        verified: Option<crate::peer_identity::VerifiedPeerRequest>,
+    ) {
+        let Some(balancer) = self.workload_balancer.clone() else {
+            write_response(stream, error(503, "balance_unavailable"));
+            return;
+        };
+        let (toggles, live) = (self.toggles.clone(), self.live_services.clone());
+        let Some(slot) =
+            try_acquire_slot(&self.active_backlog_claims, MAX_CONCURRENT_BACKLOG_CLAIMS)
+        else {
+            write_response(stream, error(429, "backlog_claim_busy"));
+            return;
+        };
+        let Ok(mut reply) = stream.try_clone() else {
+            write_response(stream, error(503, "backlog_unavailable"));
+            return;
+        };
+        if spawn_response_worker("fw-backlog-claim", move || {
+            let _guards = (conn_slot, slot);
+            let response = parse_head(&raw).map(|head| {
+                let mut response = peers::backlog_claim::receive(
+                    &head, token.as_ref(), &balancer, toggles.as_ref(), live.as_ref(), verified.as_ref(),
+                );
+                if (200..300).contains(&response.status) && let Some(live) = &live {
+                    live.invalidate_live_cache();
+                }
+                encode_api_json(&head, &mut response);
+                peer_verify::seal_reply(toggles.as_ref(), verified.as_ref(), &head, &mut response);
+                response
+            }).unwrap_or_else(|err| err);
+            write_response(&mut reply, response);
+        }).is_err() {
+            write_response(stream, error(503, "backlog_unavailable"));
         }
     }
 
