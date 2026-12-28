@@ -804,9 +804,7 @@ fn slot_refill_aggregates_alias_caps_and_reserves() {
     use ProviderGateDecision::{Allow, Hold};
     assert_eq!(gate(&t, "normal", 10080, 85.0), Hold);
     assert_eq!(gate(&t, "burn", 10080, 84.9), Allow);
-    for minutes in [300, 10080] {
-        assert_eq!(gate(&t, "burn", minutes, 85.0), Hold);
-    }
+    assert_eq!([300, 10080].map(|m| gate(&t, "burn", m, 85.0)), [Hold, Hold]);
     t.provider_pacing.insert(
         "agy".into(),
         ProviderPacingSettings {
