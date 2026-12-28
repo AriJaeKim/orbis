@@ -88,6 +88,14 @@ class ReviewBriefTests(unittest.TestCase):
                 ),
             },
         )
+        # Create a moved base branch with an unrelated upstream commit after base_sha.
+        cls.git("switch", "--quiet", "-c", "moved-base", cls.base_sha)
+        cls.moved_base_sha = cls.write_and_commit(
+            "unrelated upstream commit",
+            {
+                "src/unrelated_upstream.py": "UPSTREAM_ONLY = True\n",
+            },
+        )
         # Create a sibling non-ancestor branch to simulate a force-push/rebase.
         cls.git("switch", "--quiet", "-c", "rebased", cls.base_sha)
         cls.rebased_sha = cls.write_and_commit(
@@ -160,7 +168,7 @@ class ReviewBriefTests(unittest.TestCase):
 
     def test_delta_r2_falls_back_to_high_on_non_ancestor_history(self):
         proc = self.run_cli(
-            "--base", self.base_sha,
+            "--base", self.moved_base_sha,
             "--head", self.rebased_sha,
             "--prev-head", self.r1_sha,
             "--format", "json",
@@ -171,6 +179,25 @@ class ReviewBriefTests(unittest.TestCase):
         self.assertEqual(packet["recommended_effort"], "high")
         self.assertFalse(packet["delta_recheck"])
         self.assertEqual(packet["effort_reason"], "non_linear_history")
+        self.assertEqual(packet["base_sha"], self.moved_base_sha)
+        self.assertEqual(packet["diff_base_sha"], self.base_sha)
+        self.assertEqual(packet["changed_files"], ["src/billing_engine.py"])
+        self.assertNotIn("unrelated_upstream.py", packet["unified_diff"])
+        self.assertIn("-    return sum(items)", packet["unified_diff"])
+
+    def test_full_brief_uses_merge_base_when_base_branch_moved(self):
+        proc = self.run_cli(
+            "--base", self.moved_base_sha,
+            "--head", self.r1_sha,
+            "--format", "json",
+        )
+        packet = json.loads(proc.stdout)
+        self.assertEqual(packet["mode"], "full")
+        self.assertEqual(packet["base_sha"], self.moved_base_sha)
+        self.assertEqual(packet["head_sha"], self.r1_sha)
+        self.assertEqual(packet["diff_base_sha"], self.base_sha)
+        self.assertEqual(packet["changed_files"], ["src/billing_engine.py"])
+        self.assertNotIn("unrelated_upstream.py", packet["unified_diff"])
 
     def test_markdown_rendering_and_diff_truncation_notice(self):
         proc = self.run_cli(

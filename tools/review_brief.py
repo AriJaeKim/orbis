@@ -31,48 +31,12 @@ GIT_TIMEOUT_SECONDS = 30
 
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~:+\\-]+$")
 _GENERIC_STEMS = frozenset({
-    "__init__",
-    "__main__",
-    "index",
-    "lib",
-    "main",
-    "mod",
-    "test",
-    "tests",
-    "types",
-    "utils",
+    "__init__", "__main__", "index", "lib", "main", "mod", "test", "tests", "types", "utils",
 })
 _GENERIC_SYMBOLS = frozenset({
-    "build",
-    "call",
-    "check",
-    "close",
-    "create",
-    "default",
-    "delete",
-    "drop",
-    "error",
-    "from",
-    "handle",
-    "init",
-    "into",
-    "load",
-    "main",
-    "new",
-    "open",
-    "parse",
-    "read",
-    "reset",
-    "run",
-    "save",
-    "send",
-    "setup",
-    "start",
-    "stop",
-    "test",
-    "update",
-    "validate",
-    "write",
+    "build", "call", "check", "close", "create", "default", "delete", "drop", "error", "from",
+    "handle", "init", "into", "load", "main", "new", "open", "parse", "read", "reset", "run",
+    "save", "send", "setup", "start", "stop", "test", "update", "validate", "write",
 })
 _SYMBOL_PATTERNS = (
     re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]{3,})\s*\("),
@@ -106,55 +70,62 @@ def _validate_ref(value: str, label: str) -> str:
     return ref
 
 
-def _run_cmd(args: list[str], cwd: Path) -> str:
-    try:
-        proc = subprocess.run(
-            args,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except OSError as exc:
-        raise BriefError(f"failed to run {args[0]}: {exc}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise BriefError(f"command timed out: {' '.join(args[:4])}") from exc
+def _check_proc(tool: str, args: tuple[str, ...], proc: subprocess.CompletedProcess[str]) -> str:
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-        raise BriefError(f"{' '.join(args[:4])} failed: {detail}")
+        raise BriefError(f"{tool} {' '.join(args[:3])} failed: {detail}")
     return proc.stdout
 
 
-def _git(repo: Path, *args: str) -> str:
-    return _run_cmd(["git", *args], cwd=repo)
+def _run_git(repo: Path, *args: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
+        )
+    except OSError as exc:
+        raise BriefError(f"failed to run git: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise BriefError(f"command timed out: git {' '.join(args[:3])}") from exc
+    return _check_proc("git", args, proc)
+
+
+def _run_gh(repo: Path, *args: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["gh", *args], cwd=repo, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
+        )
+    except OSError as exc:
+        raise BriefError(f"failed to run gh: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise BriefError(f"command timed out: gh {' '.join(args[:3])}") from exc
+    return _check_proc("gh", args, proc)
 
 
 def _resolve_commit(repo: Path, ref: str, label: str) -> str:
     clean = _validate_ref(ref, label)
-    out = _git(repo, "rev-parse", "--verify", f"{clean}^{{commit}}").strip()
+    out = _run_git(repo, "rev-parse", "--verify", f"{clean}^{{commit}}").strip()
     if not re.fullmatch(r"[0-9a-f]{40}", out):
         raise BriefError(f"could not resolve {label} commit SHA for {ref!r}")
+    return out
+
+
+def _resolve_merge_base(repo: Path, base_sha: str, head_sha: str) -> str:
+    out = _run_git(repo, "merge-base", base_sha, head_sha).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", out):
+        raise BriefError(f"could not resolve merge-base for {base_sha} and {head_sha}")
     return out
 
 
 def _is_ancestor(repo: Path, ancestor_sha: str, descendant_sha: str) -> bool:
     proc = subprocess.run(
         ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=GIT_TIMEOUT_SECONDS,
-        check=False,
+        cwd=repo, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
     )
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
+    if proc.returncode in (0, 1):
+        return proc.returncode == 0
     detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
     raise BriefError(f"git merge-base --is-ancestor failed: {detail}")
 
@@ -162,16 +133,9 @@ def _is_ancestor(repo: Path, ancestor_sha: str, descendant_sha: str) -> bool:
 def _resolve_pr_metadata(repo: Path, pr_number: int) -> dict[str, object]:
     if pr_number <= 0:
         raise BriefError(f"--pr must be a positive integer, got {pr_number}")
-    raw = _run_cmd(
-        [
-            "gh",
-            "pr",
-            "view",
-            str(pr_number),
-            "--json",
-            "number,title,url,baseRefName,headRefName,baseRefOid,headRefOid",
-        ],
-        cwd=repo,
+    raw = _run_gh(
+        repo, "pr", "view", str(pr_number), "--json",
+        "number,title,url,baseRefName,headRefName,baseRefOid,headRefOid",
     )
     try:
         data = json.loads(raw)
@@ -180,18 +144,15 @@ def _resolve_pr_metadata(repo: Path, pr_number: int) -> dict[str, object]:
     if not isinstance(data, dict) or not data.get("baseRefOid") or not data.get("headRefOid"):
         raise BriefError("gh pr view response missing baseRefOid/headRefOid")
     return {
-        "number": int(data.get("number", pr_number)),
-        "title": str(data.get("title", "")),
-        "url": str(data.get("url", "")),
-        "base_ref": str(data.get("baseRefName", "")),
+        "number": int(data.get("number", pr_number)), "title": str(data.get("title", "")),
+        "url": str(data.get("url", "")), "base_ref": str(data.get("baseRefName", "")),
         "head_ref": str(data.get("headRefName", "")),
-        "base_oid": str(data["baseRefOid"]),
-        "head_oid": str(data["headRefOid"]),
+        "base_oid": str(data["baseRefOid"]), "head_oid": str(data["headRefOid"]),
     }
 
 
 def _count_changed_lines(repo: Path, diff_base: str, head_sha: str) -> int:
-    raw = _git(repo, "diff", "--numstat", diff_base, head_sha)
+    raw = _run_git(repo, "diff", "--numstat", diff_base, head_sha)
     total = 0
     for line in raw.splitlines():
         parts = line.split("\t")
@@ -276,13 +237,8 @@ def _discover_callers(
     for symbol in symbols:
         proc = subprocess.run(
             ["git", "grep", "-n", "-I", "-F", "-w", "--", symbol, head_sha],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
+            cwd=repo, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
         )
         if proc.returncode not in (0, 1):
             detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
@@ -302,14 +258,7 @@ def _discover_callers(
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            hits.append(
-                {
-                    "symbol": symbol,
-                    "path": path_str,
-                    "line": line_no,
-                    "text": snippet.strip()[:200],
-                }
-            )
+            hits.append({"symbol": symbol, "path": path_str, "line": line_no, "text": snippet.strip()[:200]})
 
     hits.sort(key=lambda item: (str(item["path"]), int(item["line"]), str(item["symbol"])))
     total_found = len(hits)
@@ -376,77 +325,57 @@ def build_review_brief(
 
     base_sha = _resolve_commit(repo, base_ref, "base")
     head_sha = _resolve_commit(repo, head_ref, "head")
+    merge_base_sha = _resolve_merge_base(repo, base_sha, head_sha)
 
     prev_head_sha: Optional[str] = None
     prev_head_is_ancestor: Optional[bool] = None
     mode = "full"
-    diff_base_sha = base_sha
+    diff_base_sha = merge_base_sha
     if prev_head is not None:
         prev_head_sha = _resolve_commit(repo, prev_head, "prev-head")
         prev_head_is_ancestor = _is_ancestor(repo, prev_head_sha, head_sha)
         mode = "delta_r2"
-        diff_base_sha = prev_head_sha
+        diff_base_sha = prev_head_sha if prev_head_is_ancestor else merge_base_sha
 
-    commit_count_raw = _git(repo, "rev-list", "--count", f"{diff_base_sha}..{head_sha}").strip()
+    commit_count_raw = _run_git(repo, "rev-list", "--count", f"{diff_base_sha}..{head_sha}").strip()
     commits_in_range = int(commit_count_raw) if commit_count_raw.isdigit() else 0
 
     changed_files = sorted(
         line.strip()
-        for line in _git(repo, "diff", "--name-only", diff_base_sha, head_sha).splitlines()
+        for line in _run_git(repo, "diff", "--name-only", diff_base_sha, head_sha).splitlines()
         if line.strip()
     )
-    diff_stat = _git(repo, "diff", "--no-color", "--stat", diff_base_sha, head_sha).rstrip("\n")
+    diff_stat = _run_git(repo, "diff", "--no-color", "--stat", diff_base_sha, head_sha).rstrip("\n")
     changed_lines = _count_changed_lines(repo, diff_base_sha, head_sha)
-    raw_diff = _git(repo, "diff", "--no-color", "--unified=3", diff_base_sha, head_sha)
+    raw_diff = _run_git(repo, "diff", "--no-color", "--unified=3", diff_base_sha, head_sha)
 
     effort = recommend_effort(
-        prev_head_sha=prev_head_sha,
-        head_sha=head_sha,
-        prev_head_is_ancestor=prev_head_is_ancestor,
-        commit_count=commits_in_range,
-        changed_files=len(changed_files),
-        changed_lines=changed_lines,
+        prev_head_sha=prev_head_sha, head_sha=head_sha,
+        prev_head_is_ancestor=prev_head_is_ancestor, commit_count=commits_in_range,
+        changed_files=len(changed_files), changed_lines=changed_lines,
     )
 
     symbols = _extract_symbols(changed_files, raw_diff, max_symbols=max_symbols)
     callers, callers_total, callers_truncated = _discover_callers(
-        repo=repo,
-        head_sha=head_sha,
-        changed_files=changed_files,
-        symbols=symbols,
-        max_caller_lines=max_caller_lines,
+        repo=repo, head_sha=head_sha, changed_files=changed_files,
+        symbols=symbols, max_caller_lines=max_caller_lines,
     )
     bounded_diff, diff_total, diff_included, diff_truncated = _bound_diff(
-        raw_diff,
-        max_diff_bytes=max_diff_bytes,
-        diff_base=diff_base_sha,
-        head_sha=head_sha,
+        raw_diff, max_diff_bytes=max_diff_bytes, diff_base=diff_base_sha, head_sha=head_sha,
     )
 
     return {
-        "schema_version": SCHEMA_VERSION,
-        "mode": mode,
-        "recommended_effort": effort.effort,
-        "delta_recheck": effort.delta_recheck,
-        "effort_reason": effort.reason,
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "diff_base_sha": diff_base_sha,
-        "prev_head_sha": prev_head_sha,
-        "prev_head_is_ancestor": prev_head_is_ancestor,
-        "pr": pr_info,
-        "commits_in_range": commits_in_range,
-        "changed_lines": changed_lines,
-        "changed_files": changed_files,
-        "diff_stat": diff_stat,
-        "diff_bytes_total": diff_total,
-        "diff_bytes_included": diff_included,
-        "diff_truncated": diff_truncated,
-        "unified_diff": bounded_diff,
-        "symbols_searched": symbols,
-        "callers_total_found": callers_total,
-        "callers_truncated": callers_truncated,
-        "callers": callers,
+        "schema_version": SCHEMA_VERSION, "mode": mode,
+        "recommended_effort": effort.effort, "delta_recheck": effort.delta_recheck,
+        "effort_reason": effort.reason, "base_sha": base_sha, "head_sha": head_sha,
+        "diff_base_sha": diff_base_sha, "prev_head_sha": prev_head_sha,
+        "prev_head_is_ancestor": prev_head_is_ancestor, "pr": pr_info,
+        "commits_in_range": commits_in_range, "changed_lines": changed_lines,
+        "changed_files": changed_files, "diff_stat": diff_stat,
+        "diff_bytes_total": diff_total, "diff_bytes_included": diff_included,
+        "diff_truncated": diff_truncated, "unified_diff": bounded_diff,
+        "symbols_searched": symbols, "callers_total_found": callers_total,
+        "callers_truncated": callers_truncated, "callers": callers,
     }
 
 
@@ -514,35 +443,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", help="Base commit SHA or ref to diff against.")
     parser.add_argument("--head", help="Head commit SHA or ref (default: HEAD or PR head).")
     parser.add_argument("--pr", type=int, help="PR number to resolve base/head SHAs via gh.")
-    parser.add_argument(
-        "--prev-head",
-        help="Previously reviewed head SHA/ref for delta-only R2 re-check mode.",
-    )
-    parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-        help="Output format (default: markdown).",
-    )
+    parser.add_argument("--prev-head", help="Previously reviewed head SHA/ref for delta-only R2 re-check mode.")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Output format (default: markdown).")
     parser.add_argument("--repo", default=".", help="Git repository path (default: .).")
-    parser.add_argument(
-        "--max-diff-bytes",
-        type=int,
-        default=DEFAULT_MAX_DIFF_BYTES,
-        help=f"Maximum UTF-8 bytes of unified diff (default: {DEFAULT_MAX_DIFF_BYTES}).",
-    )
-    parser.add_argument(
-        "--max-caller-lines",
-        type=int,
-        default=DEFAULT_MAX_CALLER_LINES,
-        help=f"Maximum external caller lines to include (default: {DEFAULT_MAX_CALLER_LINES}).",
-    )
-    parser.add_argument(
-        "--max-symbols",
-        type=int,
-        default=DEFAULT_MAX_SYMBOLS,
-        help=f"Maximum symbols to grep for callers (default: {DEFAULT_MAX_SYMBOLS}).",
-    )
+    parser.add_argument("--max-diff-bytes", type=int, default=DEFAULT_MAX_DIFF_BYTES, help=f"Maximum UTF-8 bytes of unified diff (default: {DEFAULT_MAX_DIFF_BYTES}).")
+    parser.add_argument("--max-caller-lines", type=int, default=DEFAULT_MAX_CALLER_LINES, help=f"Maximum external caller lines to include (default: {DEFAULT_MAX_CALLER_LINES}).")
+    parser.add_argument("--max-symbols", type=int, default=DEFAULT_MAX_SYMBOLS, help=f"Maximum symbols to grep for callers (default: {DEFAULT_MAX_SYMBOLS}).")
     parser.add_argument("--output", help="Optional file path to write UTF-8 output.")
     return parser
 
