@@ -123,3 +123,29 @@ impl FileScopes {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_ownership_is_per_domain_and_the_compiled_view_is_shared() {
+        let first = "docs/catalog/domains/platform-clients-ui.json";
+        let other = "docs/catalog/domains/platform-workspace-delivery.json";
+        let compiled = "docs/FEATURE_CATALOG.md";
+        let batch = |second: &str| {
+            FileScopes(BTreeMap::from([
+                (1, vec![first.into(), compiled.into()]),
+                (2, vec![second.into(), compiled.into()]),
+            ]))
+        };
+        assert!(batch(other).check().is_ok());
+        let blocked = batch(first).check().unwrap_err();
+        let body: Value = serde_json::from_slice(&blocked.body).unwrap();
+        assert_eq!(blocked.status, 409);
+        assert_eq!(
+            body["conflicts"],
+            json!([{"path":first,"class":"implicit_hub_lock"}])
+        );
+    }
+}

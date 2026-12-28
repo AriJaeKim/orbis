@@ -15,6 +15,7 @@
     "desktop/package-lock.json",
     "desktop/src-tauri/Cargo.toml",
     "desktop/src-tauri/Cargo.lock",
+    "docs/catalog/domains/**",
     "rust/Cargo.toml",
     "rust/Cargo.lock",
     "rust/crates/fw-daemon/Cargo.toml",
@@ -40,7 +41,10 @@
     "tools/verify.py",
     "tests/test_store_registry.py"
   ],
-  "hard_source": [],
+  "hard_source": [
+    "docs/catalog/changelog.d/**",
+    "docs/catalog/overrides/**"
+  ],
   "regenerators": {
     "docs/ARCHITECTURE_MAP.md": "python -I -B -X utf8 tools/generate_architecture_map.py",
     "docs/FEATURE_CATALOG.md": "python -I -B -X utf8 tools/generate_feature_catalog.py",

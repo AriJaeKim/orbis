@@ -393,6 +393,10 @@ impl GitMergeTreeOps for SystemGitMergeTree {
 /// With --name-only --no-messages -z the entire answer is an OID followed by
 /// unquoted path records. Never infer paths or missing objects from prose in a filename.
 fn merge_result(out: &GitOutput) -> Result<(String, BTreeSet<String>), MergeTrainError> {
+    // Git also uses exit 1 with no tree when a head is missing.
+    if out.code == Some(1) && let Some(missing) = detect_missing_object("", &out.stderr) {
+        return Err(MergeTrainError::MissingObject(missing));
+    }
     if !matches!(out.code, Some(0 | 1)) {
         return Err(unexpected_exit("merge_tree", out.code, &out.stdout, &out.stderr));
     }
