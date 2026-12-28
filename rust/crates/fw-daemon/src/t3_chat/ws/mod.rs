@@ -11,8 +11,23 @@
 //! decide before it opens the socket. [`client::respond`] consumes a
 //! [`human::HumanSession`], which only a signed-in browser session can produce. An Orbis
 //! API bearer, a scoped token, a legacy UI cookie, a paired device, a peer and a delegated
-//! run all fail that check, so an agent cannot approve its own request with a credential
-//! Orbis gave it. With Orbis login turned off nobody can pass it.
+//! run all fail that check when presented directly.
+//!
+//! # Before a route uses this: close `/v1/auth/init`
+//!
+//! While Orbis login is off no request passes the check, but that alone does not keep an
+//! agent out. `POST /v1/auth/init` accepts the main API token or the legacy UI cookie over
+//! loopback and turns login on with a username and password the caller picks. It returns a
+//! session cookie when the request has an `Origin` or a session cookie, and otherwise the
+//! caller can log in with that password. Either way an API token becomes a
+//! `Browser::Session`, which [`human::HumanSession`] accepts.
+//!
+//! Before any HTTP route wires `HumanSession` (slice 0B-2), `/v1/auth/init` MUST require a
+//! local human confirmation that an API token cannot satisfy. Withholding the cookie is not
+//! enough. `http::auth::tests::auth_init_lets_an_api_token_reach_a_t3_chat_human_session`
+//! records the gap and must be inverted by that change.
+//!
+//! # Limits
 //!
 //! The T3 credential is an argument, never an authority. It must not be the `mcp-client`
 //! grant used for sends, which T3 refuses outside `/mcp`, and must never reach an agent.
