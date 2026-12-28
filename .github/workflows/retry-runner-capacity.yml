@@ -1,0 +1,60 @@
+name: Retry runner capacity failures
+
+# GitHub cancels a job after 15 minutes when no hosted runner picks it up, which
+# marks the whole run as failed. Rerun only those jobs. Real failures stay red.
+# Release is left out because a retry there could publish without anyone watching.
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - Preview Builds (Android APK, iOS IPA, macOS DMG)
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Retry jobs that never got a runner
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Rerun when runner capacity is the only failure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+        run: |
+          set -euo pipefail
+          say() { echo "::notice::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          failed=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | "\(.id) \(.steps | length)"')
+          if [[ -z "$failed" ]]; then
+            say "Run $RUN_ID has no failed jobs to retry."
+            exit 0
+          fi
+          while read -r job steps; do
+            lost=$(gh api "repos/$REPO/check-runs/$job/annotations" \
+              --jq 'any(.[]; .message | startswith("The job was not acquired by Runner"))')
+            if [[ "$steps" != 0 || "$lost" != true ]]; then
+              say "Run $RUN_ID has a failure that is not runner capacity (job $job). Not retrying."
+              exit 0
+            fi
+          done <<< "$failed"
+          # Rerunning an older run would cancel a newer one in the same concurrency group.
+          newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$HEAD_BRANCH" -f event="$RUN_EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+          if [[ "$newest" != "$RUN_ID" ]]; then
+            say "Run $RUN_ID was replaced by a newer run. Not retrying."
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs" > /dev/null
+          say "No runner was available for run $RUN_ID. Started attempt $((RUN_ATTEMPT + 1)) of 4."
