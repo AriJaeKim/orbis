@@ -160,13 +160,13 @@
       if (submittedInput && submittedInput.value === submitted) submittedInput.value = "";
       else submittedInput = null;
       if (scope === "forget") {
-        status.textContent = result?.peer_notified === false ?
-          "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
+        status.textContent = result?.peer_notified === false ? "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
       } else {
         status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
       }
     } catch (error) {
-      status.textContent = error?.code === "t3_cancel_pending" ? "An earlier cancellation has not reached that computer. Try again after it reconnects." : error?.code === "t3_publication_pending" ? "The other computer has not confirmed this mirror yet. Try again after it reconnects." : "Transfer unconfirmed. Check the peer link, T3 and local project before retrying."; submittedInput = null;
+      const wait = {t3_cancel_pending: "An earlier cancellation has not reached that computer.", t3_publication_pending: "The other computer has not confirmed this mirror yet."}[error?.code];
+      status.textContent = wait ? wait + " Try again after it reconnects." : "Transfer unconfirmed. Check the peer link, T3 and local project before retrying."; submittedInput = null;
     } finally {
       busy = false;
       await refresh(true, submittedInput);
