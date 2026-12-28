@@ -79,7 +79,7 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | --- | --- | --- |
 | API route families | `v1/harness` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm the native harness is enabled for prompt execution. |
 | API route families | `v1/schedules`, `v1/loops` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Distinguish enrollment, recording and actual execution. |
-| Settings groups | `Pro Routing Rules` | [05-on-applied.js](../web/assets/bundles/ux-w2/05-on-applied.js) · Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows. |
+| Settings groups | `Pro Routing Rules` | [05-on-applied.js](../web/assets/bundles/ux-w2/05-on-applied.js) · Rules save to the daemon as auto_routing_rules and Auto dispatch evaluates primary and fallback models in order; offload_target is saved but not wired yet. |
 | Settings groups | `Quick Connect` | [02-init-providers.js](../web/assets/bundles/ux5/02-init-providers.js) · Provider installation requires running the displayed script manually, and per-provider ON/OFF switches (data-fwx-onoff) persist only to browser localStorage. |
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
