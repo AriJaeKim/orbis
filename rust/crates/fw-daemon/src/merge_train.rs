@@ -14,7 +14,6 @@ mod generated;
 pub mod plan;
 mod probe;
 pub(crate) mod routes;
-mod scope;
 
 pub use build::{CheckFailure, MAX_BISECT_ROUNDS, TrainBuildReport, build_rollup};
 pub use generated::RegenerationStep;

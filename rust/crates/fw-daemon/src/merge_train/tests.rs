@@ -285,12 +285,16 @@ impl Server {
     }
 }
 
-fn server_for(dir: &TempDir) -> (Server, std::path::PathBuf) {
+fn server_for<T>(
+    dir: &TempDir,
+    prepare: impl FnOnce(&Path) -> T,
+) -> (Server, std::path::PathBuf, T) {
     let (repo, trees, state) =
         (dir.path().join("repo"), dir.path().join("trees"), dir.path().join("state"));
     for path in [&repo, &trees, &state] {
         std::fs::create_dir_all(path).unwrap();
     }
+    let fixture = prepare(&repo);
     let mut sessions =
         SessionService::new(ThreadStore::open(&state).unwrap(), Arc::new(StubAgentRunner::new()));
     let watcher = PrWatcher::new(Arc::new(FakeGh::default()), sessions.wake_inbox(), None).unwrap();
@@ -300,14 +304,13 @@ fn server_for(dir: &TempDir) -> (Server, std::path::PathBuf) {
         worktrees: WorktreeService::new(&trees, &repo).unwrap(),
         bearer: BearerToken::new(TOKEN).unwrap(),
     };
-    (server, repo)
+    (server, repo, fixture)
 }
 
 #[test]
 fn routes_plan_and_build_a_train_and_refuse_bad_requests() {
     let dir = TempDir::new().unwrap();
-    let (server, repo) = server_for(&dir);
-    let (base, candidates) = six_pr_train(&repo);
+    let (server, repo, (base, candidates)) = server_for(&dir, six_pr_train);
     let (plan_path, build_path) = ("/v1/merge-train/plan", "/v1/merge-train/build");
     let request = json!({"base_sha": base, "candidates": candidates});
 
@@ -357,8 +360,7 @@ fn routes_plan_and_build_a_train_and_refuse_bad_requests() {
 #[test]
 fn disjoint_scopes_round_trip_and_shared_generated_paths_are_allowed() {
     let dir = TempDir::new().unwrap();
-    let (server, repo) = server_for(&dir);
-    let base = init_base_repo(&repo);
+    let (server, repo, base) = server_for(&dir, init_base_repo);
     let a = slice(
         2,
         commit_branch_change(&repo, &base, "a", "src/ab/a.rs", "a\n"),
@@ -401,8 +403,7 @@ fn disjoint_scopes_round_trip_and_shared_generated_paths_are_allowed() {
 #[test]
 fn overlapping_file_scope_blocks_before_git_and_rejects_invalid_declarations() {
     let dir = TempDir::new().unwrap();
-    let (server, repo) = server_for(&dir);
-    let base = init_base_repo(&repo);
+    let (server, _, base) = server_for(&dir, init_base_repo);
     // Missing heads would fail with missing_git_object if we dispatched probes.
     let mut request =
         json!({"base_sha":base, "candidates":[slice(1,"a".repeat(40)),slice(2,"b".repeat(40))]});
