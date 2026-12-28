@@ -8,7 +8,7 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
    - [Rust workspace](../rust/Cargo.toml) and all 11 members (`fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`).
    - `desktop/` and `mobile/` each have `package.json` and `package-lock.json`. Check both the top-level and root package versions in each lockfile.
    - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native [Android](../android/fw-app/AndroidManifest.xml) and [iOS](../ios/FleetWatchApp/project.yml) versions are separate from Expo. Raise the Android `versionCode` and the iOS `CURRENT_PROJECT_VERSION` in every release.
-   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.7.0` these include 11 Rust crates and 74 MCP tools.
+   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.8.0` these include 11 Rust crates and 74 MCP tools.
 2. Run the offline checks with Python 3.11+ on a clean checkout. Substitute the proposed tag for `vX.Y.Z`.
    ```bash
    python -I -B -X utf8 tools/check_release_docs.py --strict-release --tag vX.Y.Z
@@ -93,7 +93,7 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
 
 ## 4. Upgrade to 0.8.0
 
-1. **Upgrade linked computers together.** `0.8.0` replicates backlog claims alongside failover leases, validates signed configuration archives, and enforces a 5-second HLC skew bound across peers. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
+1. **Upgrade linked computers together.** Keep linked computers' system clocks within 5 seconds of each other (`0.8.0` rejects peer timestamps more than 5 seconds out of sync). When `backlog_main = lease_leader` is set, `0.8.0` replicates backlog claims alongside failover leases and validates signed configuration archives. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
 2. **Review Colab runtime budgets.** Single-runtime Colab starts now use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
 3. **Do not share one state directory between versions.** Stop every `0.7.0` daemon on a shared state directory before starting `0.8.0`.
 4. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.0` with the archives or installers.
@@ -104,12 +104,12 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
 2. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
-   - Before stopping `0.8.0`, clear any custom Colab `per_runtime_cu_cap` override in the dashboard so `0.7.0` reads the standard settings file cleanly.
+   - Before stopping `0.8.0`, set `backlog_main` back from `lease_leader` to a `0.7.0`-supported setting (if enabled), and clear any custom Colab `per_runtime_cu_cap` override in the dashboard so `0.7.0` reads the settings file cleanly.
    - Let running backlog tasks finish or release their claims, and stop any managed Colab workers via their lease controls.
-   - Roll back all linked computers together so `0.8.0` and `0.7.0` peers do not mix signed config archives or replicated backlog claims.
+   - Roll back all linked computers together. With every daemon stopped, move `failover-leases.json` out of each state directory before starting `0.7.0` (`0.8.0` writes `owner_epoch`, `handoff_epoch`, and optional `backlog` fields that `0.7.0` rejects with `deny_unknown_fields`, which stops schedules and refills on linked peers).
    - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.0` keeps the `0.7.0` on-disk key formats).
 3. **Native binaries and desktop app**
    - Stop the daemon and desktop app. Preserve the state directory.
    - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
-   - Keep the daemon stopped while recovering browser login. If you moved `auth/` aside, use the installed CLI to run `fleet-watch auth init` on the host. If restoring older login state, run `fleet-watch auth reset-password` to invalidate restored sessions. Save the new recovery codes privately and confirm `fleet-watch auth status` reports enabled before restarting.
+   - Only if you are restoring an older pre-upgrade `auth/` backup or resetting browser login: keep the daemon stopped, run `fleet-watch auth init` (if `auth/` was moved aside) or `fleet-watch auth reset-password` (if restoring an older backup) to invalidate restored sessions, save the new recovery codes privately, and confirm `fleet-watch auth status` reports enabled before restarting.
    - Restart the daemon and check `fw-daemon --status --json` and `fleet-watch doctor --json`. Verify browser sign-in if enabled.
