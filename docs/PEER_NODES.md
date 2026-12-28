@@ -386,8 +386,9 @@ leader as Main and reconcile it first.
    complete them. Let them expire, or release them with `force` on the new Main.
 4. Stop every member.
 5. On each, back up `failover-leases.json` and `backlog.sqlite3`.
-6. On each, delete only the `backlog` field of `local.lease` in
-   `failover-leases.json`. Leave every other field as it is.
+6. On each, delete only top-level `owner_epoch`, top-level `handoff_epoch`, and
+   the `backlog` field of `local.lease` in `failover-leases.json` (if present).
+   Leave every other field as it is.
 7. If you use a witness, its record holds the same lease. Delete only its
    top-level `backlog` field and keep every other field, including `claims`.
    The record is `lease.json` on the `orbis-lease-<group>` branch of the GitHub

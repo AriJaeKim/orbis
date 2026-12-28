@@ -2,19 +2,35 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-28
 
-### Fixes
+**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so peer metadata reconciliation stays consistent alongside backlog-claim failover and signed configuration sync. See the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
 
-- **Backlog claims:** A task closed on the computer that takes over is no longer offered again, and a claim number never goes down when records from linked computers are merged.
-- **Handoffs between computers:** An expired standby copy still refuses a replayed checkpoint, and a computer no longer reports that it mirrors a handoff it has dropped.
-- **Small MCP output limits:** A low `--max-output-bytes` shortens a long answer instead of returning an internal error.
-- **Mobile chats:** Queued follow-ups stay paused when a failed message could not be saved. Tapping back to the open chat cancels one that is still loading.
-- **Maximize usage:** The dashboard says a change was saved only after the daemon confirms it.
+### Linked computers & failover
+
+- **Backlog claims follow the failover lease:** When `backlog_main = lease_leader` is set, claims replicate with the active failover lease, closed tasks on a takeover host are no longer re-offered, and claim fencing numbers never decrease when merging peer records.
+- **Signed configuration sync & peer metadata reconciliation:** Linked peers sync configuration snapshots and deltas over signed peer requests, and signed config archives can be exported and previewed on the same computer; peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead and records which peer's value won for each reconciled backlog metadata record.
+- **Cross-PC handoffs & peer routing:** Handoffs survive restarts, retry cancellation after restart, reject replayed checkpoints on expired standby copies, and clear dropped mirror flags. Peers route by measured latency and fence stale schedule writes and retries.
+
+### Web, Desktop & Mobile
+
+- **Unified 0.8.0 interface:** Consolidated navigation across Settings, Chats, Usage, and fleet maps, with Material 3 appearance, linked chats, and live daemon trace inspection.
+- **Chat & dashboard reliability:** Confirmed sent prompts before updating history, preserved new Orbit drafts across chat switches, paused mobile queued follow-ups when failure persistence fails, cancelled in-flight chat loads when returning to an open chat, and confirmed Maximize Usage writes with the daemon before reporting saved.
+- **Android & Desktop hardening:** Added offline host switching and VPN/network reconnect recovery on Android, closed stale Android bubbles and late WebView cookie writes, and guarded Desktop settings, update checks, approvals, keyboard focus, and modal accessibility against stale refreshes.
+
+### Colab, usage & search
+
+- **Managed Colab leases & per-runtime CU limits:** Rejected launches release reservations while uncertain timeouts keep them until verified. Clear Lock checks local owners, profile locks, and remote sessions before retiring a lease, and daemon restarts preserve lock state and redacted errors. The dashboard accepts a per-runtime CU limit (blank defaults to 10 on T4, 25 on L4, 50 on H100/A100/G4).
+- **Bounded binary search & pacing:** Binary search retains only requested results in memory and reports index sync failures. Team Gate decisions and quota windows are validated across readers, and automatic burn guards against clock skew with monotonic schedule timeouts.
+
+### Performance, security & tooling
+
+- **Local Git, caching & context trimming:** Switched Git inspection to local reads, added HTTP caching, cut idle dashboard redraws, and trimmed resource snapshots, delegation briefs, and wave reports.
+- **Install, MCP & release hardening:** Masked home paths in `doctor --json` by default, restored Windows installs on copy failure, verified signed release history and patch bases, and shortened oversized MCP answers under low `--max-output-bytes` instead of returning an internal error.
 
 ## [0.7.0] - 2026-12-26
 
-**Before you upgrade:** Upgrade linked computers together. `0.7.0` failover leases last 32 seconds and `0.6.0` accepts only 45, so schedules and refills stop in a mixed group. Rolling back needs a few steps first; see the [release checklist](docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
+**Before you upgrade:** Upgrade linked computers together. `0.7.0` failover leases last 32 seconds and `0.6.0` accepts only 45, so schedules and refills stop in a mixed group. Rolling back needs a few steps first; see the [v0.7.0 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.7.0/docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
 
 ### Automatic work
 

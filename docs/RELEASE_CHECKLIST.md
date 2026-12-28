@@ -8,7 +8,7 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
    - [Rust workspace](../rust/Cargo.toml) and all 11 members (`fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`).
    - `desktop/` and `mobile/` each have `package.json` and `package-lock.json`. Check both the top-level and root package versions in each lockfile.
    - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native [Android](../android/fw-app/AndroidManifest.xml) and [iOS](../ios/FleetWatchApp/project.yml) versions are separate from Expo. Raise the Android `versionCode` and the iOS `CURRENT_PROJECT_VERSION` in every release.
-   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.7.0` these include 11 Rust crates and 74 MCP tools.
+   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.8.0` these include 11 Rust crates and 74 MCP tools.
 2. Run the offline checks with Python 3.11+ on a clean checkout. Substitute the proposed tag for `vX.Y.Z`.
    ```bash
    python -I -B -X utf8 tools/check_release_docs.py --strict-release --tag vX.Y.Z
@@ -91,26 +91,29 @@ Use unsigned mobile artifacts for build verification. Before commercial distribu
 
 GitHub asset checksums cover the downloaded files. The [signed update channel](UPDATES.md) uses `tools/release.py` and an Ed25519 key matching `rust/assets/update_key.pub`. Verify its output with `python -I -B -X utf8 tools/release.py verify --out OUTPUT`. The CLI checks a signed manifest offline with `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY --artifact PACKAGE`.
 
-## 4. Upgrade to 0.7.0
+## 4. Upgrade to 0.8.0
 
-1. **Upgrade linked computers together.** With failover on, `0.7.0` writes 32-second leases and also accepts the 45-second ones `0.6.0` writes. `0.6.0` accepts only 45 seconds, so in a mixed group schedules and refills stop.
-2. **Do not share one state directory between versions.** `0.6.0` does not take the `toggles.json` lock that `0.7.0` uses, so settings can be lost. It also skips the claim number on backlog tasks. Stop every `0.6.0` daemon on shared state first.
-3. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.7.0` with the archives or installers.
+1. **Upgrade linked computers together.** Keep linked computers' system clocks within 5 seconds of each other (`0.8.0` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0` replicates backlog claims alongside failover leases. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
+2. **Review Colab runtime budgets.** Single-runtime Colab starts now use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
+3. **Do not share one state directory between versions.** Stop every `0.7.0` daemon on a shared state directory before starting `0.8.0`.
+4. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.0` with the archives or installers.
 
 ## 5. Rollback Procedure
 
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
-2. **Prepare a downgrade from 0.7.0 to 0.6.0 before reinstalling**
-   - Before stopping `0.7.0`, clear every provider's `burn_deadline_at`, and set `peer_verify_mode` and each project's `refill_mode` back to their defaults. `0.6.0` refuses settings that contain either of the first two. It ignores `refill_mode`, so a burn-only project would refill all the time.
-   - Let running backlog tasks finish, or release them.
-   - Roll back all linked computers together. With every daemon stopped, move `failover-leases.json` out of the state directory. `0.6.0` refuses the 32-second leases in it.
-   - Keep `peer_identity/host_key.json` in place. It is the `0.7.0` signing identity. `0.6.0` does not use it.
-   - A `peer-links/links.key` created by `0.6.0` still works. If `0.7.0` created the key, `0.6.0` cannot read its wrapped format, even when linking again. Restore `peer-links/links.key` and `peer-links/links.enc` together from one pre-upgrade backup, or move both aside securely and link again after restarting.
-   - **Browser login** also has a versioned key. If login was initialized or re-enabled in `0.7.0`, `0.6.0` cannot read the wrapped `auth/auth.key`. With all daemons stopped, securely preserve the `auth/` directory. Restore `auth.key`, `auth.enc` and `auth.generation` together from one trusted `0.6.0` backup, or move the directory aside and plan to initialize login again. An unrelated key or generation file will prevent sign-in.
+2. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
+   - Clear any custom Colab `per_runtime_cu_cap` override in the dashboard and stop any managed Colab workers via their lease controls so `0.7.0` reads the settings file cleanly.
+   - If you selected the `material` (Material 3) interface style, switch back to `gallery`, `instrument`, or `glass` before stopping `0.8.0` (otherwise `0.7.0` rejects `ui_theme.json` until it is edited or removed).
+   - If you use failover or `backlog_main = lease_leader`, prepare the whole group in the exact order documented in [Peer Nodes — Claims that follow the failover lease](PEER_NODES.md#claims-that-follow-the-failover-lease):
+     1. **Only if `backlog_main = lease_leader` is set:** finish or release live claims first, then reconcile the current lease leader while `lease_leader` is still set, and only then switch `backlog_main` to that leader as the fixed Main (`fleet-watch backlog main local` on it, `fleet-watch backlog main COMPUTER` on each other member) and end any taken-over claims. (Groups using schedule failover with an existing fixed backlog Main keep their existing Main routing.)
+     2. Stop every linked daemon and back up `failover-leases.json` and `backlog.sqlite3`. **Keep `failover-leases.json`** (it holds members, epoch, and schedule reservations); delete **only** top-level `owner_epoch`, top-level `handoff_epoch`, and `local.lease.backlog` (fields `0.7.0` rejects with `deny_unknown_fields`).
+     3. If using a GitHub or R2 witness, delete only its top-level `backlog` field (do not delete the witness record).
+     4. If `backlog_main = lease_leader` was used, clear replication state from `backlog.sqlite3` on each member (`DELETE FROM replicated_claims;`).
+   - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.0` keeps the `0.7.0` on-disk key formats).
 3. **Native binaries and desktop app**
    - Stop the daemon and desktop app. Preserve the state directory.
    - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
-   - Keep the daemon stopped while recovering browser login. If you moved `auth/` aside, use the installed `0.6.0` CLI to run `fleet-watch auth init` on the host. If restoring older login state, run `fleet-watch auth reset-password` to invalidate restored sessions. Save the new recovery codes privately and confirm `fleet-watch auth status` reports enabled before restarting.
+   - Only if you are restoring an older pre-upgrade `auth/` backup or resetting browser login: keep the daemon stopped, run `fleet-watch auth init` (if `auth/` was moved aside) or `fleet-watch auth reset-password` (if restoring an older backup) to invalidate restored sessions, save the new recovery codes privately, and confirm `fleet-watch auth status` reports enabled before restarting.
    - Restart the daemon and check `fw-daemon --status --json` and `fleet-watch doctor --json`. Verify browser sign-in if enabled.
