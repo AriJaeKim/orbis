@@ -6,6 +6,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+HARNESS = {
+    "tools/verify.py", "tools/verify_suites.py", "tools/verify_rust.py",
+    "tools/checkout_imports.py", "tools/scc_ratchet.py", "tools/scc_graph.py",
+    "tools/run_smoke_shard.py",
+}
 
 
 def add_impact_flags(parser):
@@ -51,19 +56,29 @@ def workspace(root):
 
 def affected(paths, owners, reverse):
     crates, checks = set(), set()
+    core_tests = False
     prefixes = sorted(owners, key=len, reverse=True)
     for path in sorted(paths):
         filename = path.rsplit("/", 1)[-1]
         if (filename in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"}
                 or ".cargo" in path.split("/")):
             raise ValueError(f"workspace configuration {path!r}")
-        owner = next((owners[p] for p in prefixes if path.startswith(p)), None)
-        if owner:
-            crates.add(owner)
-        elif path.startswith(("tools/", "tests/")) and path.endswith(".py"):
+        if path in HARNESS:
+            raise ValueError(f"verification harness {path!r}")
+        prefix = next((p for p in prefixes if path.startswith(p)), None)
+        if prefix:
+            crates.add(owners[prefix])
+            # fw-core's child_env integration test scans every crate's sources.
+            if prefix.startswith("rust/crates/") and path.startswith(prefix + "src/"):
+                core_tests = True
+        elif path.startswith("tools/") and path.endswith(".py"):
+            checks.update(("python", "docs"))
+        elif path.startswith(("tests/support/", "tests/fixtures/")):
+            checks.update(("desktop_frontend", "python", "web_node"))
+        elif path.startswith("tests/") and path.endswith(".py"):
             checks.add("python")
-        elif path.startswith("tests/") and path.endswith((".js", ".cjs", ".mjs")):
-            checks.add("web_node")
+        elif path.startswith("tests/") and path.endswith((".test.js", ".test.cjs", ".test.mjs")):
+            checks.update(("python", "web_node"))
         elif path.startswith("web/"):
             # The daemon embeds assets and desktop parity tests read them directly.
             crates.add("fw-daemon")
@@ -77,6 +92,10 @@ def affected(paths, owners, reverse):
             checks.update(("docs", "python"))
             if path == "docs/custom-core-template.md":
                 crates.add("fw-daemon")
+            elif path == "docs/FEATURE_CATALOG.md":
+                checks.add("web_node")
+            elif path == "docs/HOOKS_AUTOCLEAR.md":
+                core_tests = True
         else:
             raise ValueError(f"unmapped path {path!r}")
     pending = list(crates)
@@ -84,6 +103,9 @@ def affected(paths, owners, reverse):
         new = reverse[pending.pop()] - crates
         crates.update(new)
         pending.extend(new)
+    # Test inputs do not change the library used by downstream crates.
+    if core_tests:
+        crates.add("fw-core")
     if crates:
         checks.update(("rust", "python"))
         # Desktop is a separate workspace. Node contract tests also read Rust source.
@@ -145,6 +167,8 @@ def main(argv=()):
     add_impact_flags(parser)
     parser.add_argument("-p", "--package", action="append", help="test a workspace package (repeatable)")
     args = parser.parse_args(argv)
+    if args.package and (args.changed_only or args.base_sha is not None or args.full):
+        parser.error("--package cannot be combined with --changed-only, --base-sha or --full")
     plan = impact(args, ROOT)
     packages = args.package
     if plan:

@@ -87,7 +87,7 @@ class VerifySuites(unittest.TestCase):
                 patch.object(verify.verify_rust, "changed_paths", return_value={"tools/sample.py"}) as diff:
             report = self.invoke("--changed-only")
             self.focused(report)
-            self.assertEqual([c["name"] for c in report["checks"]], ["python"])
+            self.assertEqual([c["name"] for c in report["checks"]], ["docs", "python"])
             self.assertEqual(report["impact"]["skipped_crates"], ["lib"])
             self.assertEqual(report["changed_base"], "origin/dev")
             full = self.invoke("--full", "--changed-only", "--suite", "web")
