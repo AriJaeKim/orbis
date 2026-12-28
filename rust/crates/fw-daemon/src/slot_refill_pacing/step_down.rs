@@ -175,14 +175,17 @@ impl Work {
     fn effort_floor(self) -> EffortLevel {
         match self.tier {
             _ if self.critical => EffortLevel::Xhigh,
-            TaskTier::Light => EffortLevel::Low,
+            TaskTier::Trivial | TaskTier::Light => EffortLevel::Low,
             TaskTier::Standard => EffortLevel::Medium,
-            TaskTier::Complex => EffortLevel::High,
+            TaskTier::Complex | TaskTier::Deep => EffortLevel::High,
+            TaskTier::Critical => EffortLevel::Xhigh,
         }
     }
 
     fn may_change_model(self) -> bool {
-        self.tier != TaskTier::Complex && !self.critical && !self.pinned
+        !matches!(self.tier, TaskTier::Complex | TaskTier::Deep | TaskTier::Critical)
+            && !self.critical
+            && !self.pinned
     }
 }
 
