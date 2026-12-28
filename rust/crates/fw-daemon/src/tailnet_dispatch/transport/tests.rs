@@ -361,3 +361,42 @@ fn a_connection_invalidated_after_checkout_is_redialed_before_writing() {
     assert_eq!(sent.unwrap().status, 200);
     server.join().unwrap();
 }
+
+#[test]
+fn admission_withdrawn_during_the_redial_writes_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (listener, rpc) = fixture();
+    let withdrawn = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&withdrawn);
+    let server = std::thread::spawn(move || {
+        let mut first = accept(&listener);
+        read_head(&mut first);
+        first.write_all(OK).unwrap();
+        first.flush().unwrap();
+        let (socket, _) = listener.socket.accept().unwrap();
+        // ESTOP or a revocation lands while the replacement is being dialled.
+        seen.store(true, Ordering::Release);
+        let mut fresh = listener
+            .handshake(socket, Mode::default(), Duration::from_secs(5))
+            .unwrap();
+        assert!(!matches!(fresh.read(&mut [0]), Ok(n) if n > 0));
+        assert!(!matches!(first.read(&mut [0]), Ok(n) if n > 0));
+    });
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let head = || b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let sent = rpc.send_on(&pool, head, &[], false, || Some(()));
+    assert_eq!(sent.unwrap().status, 200);
+    let mut checks = 0;
+    let guard = || {
+        checks += 1;
+        if checks == 1 {
+            pool.observe_gap(Ok(Duration::from_secs(60)));
+        }
+        (!withdrawn.load(Ordering::Acquire)).then_some(())
+    };
+    let sent = rpc.send_on(&pool, head, &[], false, guard);
+    assert!(matches!(sent, Err(Failure::Refused)));
+    assert_eq!(checks, 2);
+    drop(pool);
+    server.join().unwrap();
+}

@@ -68,19 +68,32 @@ pub(in crate::t3_handoff) fn classify(reply: Option<(u16, Vec<u8>)>) -> Delivery
 
 /// Delay after failures, by peer or by entry. In memory: a restart probes again.
 #[derive(Default)]
-pub(in crate::t3_handoff) struct Backoff(BTreeMap<String, (u32, Instant)>);
+pub(in crate::t3_handoff) struct Backoff {
+    delays: BTreeMap<String, (u32, Instant)>,
+    /// Peers whose link was unhealthy when last looked at.
+    down: BTreeSet<String>,
+}
 
 impl Backoff {
+    /// A recovered link ends the peer's delay early.
+    pub(super) fn link(&mut self, peer: &str, healthy: bool) {
+        if !healthy {
+            self.down.insert(peer.into());
+        } else if self.down.remove(peer) {
+            self.delays.remove(peer);
+        }
+    }
+
     pub(super) fn clear(&mut self, key: &str) {
-        self.0.remove(key);
+        self.delays.remove(key);
     }
 
     pub(super) fn blocked(&self, peer: &str, now: Instant) -> bool {
-        self.0.get(peer).is_some_and(|(_, until)| now < *until)
+        self.delays.get(peer).is_some_and(|(_, until)| now < *until)
     }
 
     pub(super) fn fail(&mut self, peer: &str, now: Instant) {
-        let entry = self.0.entry(peer.into()).or_insert((0, now));
+        let entry = self.delays.entry(peer.into()).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         let secs = BACKOFF_BASE_SECS << (entry.0 - 1).min(8);
         entry.1 = now + Duration::from_secs(secs.min(BACKOFF_MAX_SECS));
@@ -133,21 +146,27 @@ pub(in crate::t3_handoff) fn enqueue(root: &Path, node: &str, r: &Record) -> Res
         if !r.originated_here || r.checkpoint.source_node != node || r.stopping || r.released() {
             return Err("t3_forget_fenced");
         }
-        let pending = Pending {
-            source: node.into(),
-            standby: r.standby.clone(),
-            id: r.checkpoint.source_thread_id.clone(),
-            epoch: r.checkpoint.epoch,
-            queued_at_secs: now_secs(),
-        };
-        let mut items = read(root)?;
-        items.retain(|p| p.id != pending.id || p.standby != pending.standby);
-        items.push(pending.clone());
-        save(root, &items)?;
+        let pending = file(root, r)?;
         watermark::retire(root, pending.epoch)?;
         rows.remove(i);
         Ok(pending)
     })
+}
+
+/// Queue an epoch-bound cancel of this mirror. Callers hold the checkpoint lock.
+pub(in crate::t3_handoff) fn file(root: &Path, r: &Record) -> Result<Pending> {
+    let pending = Pending {
+        source: r.checkpoint.source_node.clone(),
+        standby: r.standby.clone(),
+        id: r.checkpoint.source_thread_id.clone(),
+        epoch: r.checkpoint.epoch,
+        queued_at_secs: now_secs(),
+    };
+    let mut items = read(root)?;
+    items.retain(|p| p.id != pending.id || p.standby != pending.standby);
+    items.push(pending.clone());
+    save(root, &items)?;
+    Ok(pending)
 }
 
 // Persist each outcome at once so a later failure or crash cannot lose it.
@@ -178,6 +197,7 @@ pub(in crate::t3_handoff) fn deliver(
     only: Option<&Pending>,
     backoff: &mut Backoff,
     clock: impl Fn() -> Instant,
+    healthy: impl Fn(&str) -> bool,
     mut notify: impl FnMut(&str, Cancel) -> Delivery,
 ) -> Result<bool> {
     storage::verify_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
@@ -202,6 +222,7 @@ pub(in crate::t3_handoff) fn deliver(
     let mut acked = false;
     for p in &items {
         let item = format!("{}#{}", p.standby, p.id);
+        backoff.link(&p.standby, healthy(&p.standby));
         if p.source != node
             || only.is_some_and(|one| one != p)
             || down.contains(&p.standby)
@@ -251,6 +272,7 @@ pub(in crate::t3_handoff) fn deliver_shared(
     node: &str,
     only: Option<&Pending>,
     clock: impl Fn() -> Instant,
+    healthy: impl Fn(&str) -> bool,
     notify: impl FnMut(&str, Cancel) -> Delivery,
 ) -> Result<bool> {
     static SHARED: Mutex<BTreeMap<PathBuf, Arc<Mutex<Backoff>>>> = Mutex::new(BTreeMap::new());
@@ -266,7 +288,7 @@ pub(in crate::t3_handoff) fn deliver_shared(
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return Err("t3_busy"),
     };
-    deliver(root, node, only, &mut backoff, clock, notify)
+    deliver(root, node, only, &mut backoff, clock, healthy, notify)
 }
 
 pub(super) fn retry(
@@ -275,9 +297,14 @@ pub(super) fn retry(
     node: &str,
     only: Option<&Pending>,
 ) -> bool {
-    deliver_shared(root, node, only, Instant::now, |peer, cancel| {
-        send(b, root, peer, &json!({"cancel":cancel}), false, || true)
-    })
+    deliver_shared(
+        root,
+        node,
+        only,
+        Instant::now,
+        |peer| linked(b, root, peer, true),
+        |peer, cancel| send(b, root, peer, &json!({"cancel":cancel}), false, || true),
+    )
     .unwrap_or(false)
 }
 

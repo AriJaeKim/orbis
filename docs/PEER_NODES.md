@@ -134,6 +134,12 @@ The archive is limited to 16 KiB. A larger one fails with `config_archive_too_la
 key or a readable snapshot, export fails with `config_archive_unavailable`. A changed archive, or
 one signed by another computer or an earlier key, fails with `invalid_config_archive`.
 
+The preview also fails with `invalid_config_archive` when the `source_node_id` in the archive
+differs from the one in the stored snapshot. A snapshot records the computer whose settings it
+holds, so this happens after the computer starts following a different Main or becomes Main
+itself. A stored snapshot that is `null` accepts any source. A `config-sync.json` without the
+`snapshot` field is incomplete and is rejected.
+
 ## Signed peer requests
 
 Use Peer security on the web dashboard or desktop to manage keys and choose a verification mode.
@@ -313,9 +319,13 @@ both T3 threads intact. The source sends a cancellation to the standby when link
 expires after seven days. Until then, that thread cannot be mirrored again to the same standby.
 The standby remembers recent cancellations and rejects older checkpoints for them.
 The source also keeps the last forgotten epoch, so a new mirror ranks above it after a clock correction.
-If the standby still answers a new mirror as stale, mirroring fails and the local entry is removed.
+If the standby still answers a new mirror as stale, mirroring fails, the local entry is removed and
+a cancellation is queued, because an older standby gives that answer for a copy it already holds.
 Until the standby acknowledges a new mirror, the source resends it and will not stop the thread.
-Finished entries expire after 30 days on the next store update. Shutdown waits up to
+The standby keeps the receipt of a completed transfer until the source has it, including after
+**Forget checkpoint**. An undelivered receipt does not expire. It counts toward the 64 checkpoints
+while it is shown, and not after it is forgotten.
+Finished entries that the other computer knows about expire after 30 days on the next store update. Shutdown waits up to
 1.5 seconds for transfers. The next start retries pending stops.
 
 The local GET peers response includes discovery and checkpoint state. The existing POST peers
@@ -324,6 +334,10 @@ source_thread_id and the displayed epoch (zero for a new mirror). Supply standby
 auto_failover for a toggle or project_id to select an explicit local project when the origin
 has no unique match. Only reciprocal peer sessions can push t3_checkpoints. A peer cannot
 enable auto-resume or initiate a launch.
+
+Delivery state is kept in `t3-handoff-delivery.json`, apart from `t3-handoff-checkpoints.json`,
+so an older version can still read the checkpoints. An older version ignores the delivery file.
+While it runs, forgotten receipts are not delivered and unacknowledged mirrors are not marked.
 
 ## Polling the peer list
 

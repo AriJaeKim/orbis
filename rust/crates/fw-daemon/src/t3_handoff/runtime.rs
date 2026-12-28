@@ -124,7 +124,12 @@ pub(crate) fn action(
         };
         let record = update(root, |rows| insert_mirror(root, rows, record))?;
         let delivery = push(b, root, &record);
-        return confirm_mirror(root, &record, delivery);
+        let result = confirm_mirror(root, &record, delivery);
+        if result.is_err() {
+            // Clear the queued cancel now, so the user can mirror again.
+            outbox::retry(b, root, &node, None);
+        }
+        return result;
     }
     let mut rows = load(root)?;
     let r = find(&mut rows, &a.source_node, id, a.epoch)?;
@@ -134,13 +139,12 @@ pub(crate) fn action(
             outbox::retry(b, root, &node, Some(&pending))
         } else {
             forget(root, &node, r)?;
-            // The user can forget before the first periodic receipt push.
-            r.originated_here || {
-                let source = &r.checkpoint.source_node;
-                let delivery = send(b, root, source, &r.wire(), false, || true);
-                let _ = receipt_delivered(root, r, delivery);
-                delivery == Delivery::Acked
+            // An outstanding receipt stays with the delivery worker and its backoff.
+            let delivered = r.originated_here || r.receipt_acked;
+            if !delivered {
+                wake::signal();
             }
+            delivered
         };
         return Ok(json!({"forgotten":true, "peer_notified":notified}));
     }
@@ -193,7 +197,7 @@ pub(super) fn insert_mirror(
     let c = &mut record.checkpoint;
     if rows
         .iter()
-        .any(|r| r.checkpoint.source_thread_id == c.source_thread_id)
+        .any(|r| !r.dismissed && r.checkpoint.source_thread_id == c.source_thread_id)
     {
         return Err(STALE);
     }
@@ -206,8 +210,10 @@ pub(super) fn insert_mirror(
 }
 
 /// Settle a reply to a publication that was never acknowledged. A standby that
-/// answers it as stale will reject the release too, so drop the mirror. The
-/// pending flag is on disk: if the store is busy, the next tick settles it.
+/// answers it as stale will reject the release too, so drop the mirror. An older
+/// standby also answers a replay that way after a lost reply, while still holding
+/// the mirror, so queue an epoch-bound cancel first. The pending flag is on disk:
+/// if the store is busy, the next tick settles it.
 pub(super) fn confirm_mirror(root: &Path, record: &Record, delivery: Delivery) -> Result<Value> {
     let mirroring = json!({"mirroring":true});
     let stale = delivery == Delivery::Stale;
@@ -228,6 +234,7 @@ pub(super) fn confirm_mirror(root: &Path, record: &Record, delivery: Delivery) -
             return Ok(false);
         }
         if stale {
+            outbox::file(root, &rows[i])?;
             watermark::retire(root, c.epoch)?;
             rows.remove(i);
         } else {
@@ -271,7 +278,7 @@ pub(super) fn takeover(
     explicit: Option<&str>,
     auto: bool,
 ) -> Result<String> {
-    let stopping = || live.t3_view.stopping.load(Ordering::Acquire);
+    let stopping = || live.t3_view.stopping();
     if stopping() {
         return Err("t3_shutting_down");
     }
@@ -295,6 +302,7 @@ pub(super) fn takeover(
     )
     .ok_or("t3_project_required")?;
     resume(root, r, &project, auto, |checkpoint, key| {
+        // The MCP recheck asks again just before submission.
         if stopping() {
             return Err("t3_unavailable");
         }
@@ -306,7 +314,7 @@ pub(super) fn takeover(
     })
 }
 
-fn drain(
+pub(super) fn drain(
     live: &LiveServices,
     b: &WorkloadBalancer,
     r: &Record,
@@ -389,7 +397,7 @@ fn push(b: &WorkloadBalancer, root: &Path, r: &Record) -> Delivery {
     } else {
         &r.standby
     };
-    send(b, root, name, &r.wire(), true, || {
+    send(b, root, name, r, true, || {
         load(root).is_ok_and(|rows| rows.contains(r))
     })
 }

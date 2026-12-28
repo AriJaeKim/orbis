@@ -51,6 +51,7 @@ pub(in crate::t3_handoff) fn deliver_receipts(
     node: &str,
     backoff: &mut Backoff,
     clock: impl Fn() -> Instant,
+    healthy: impl Fn(&str) -> bool,
     mut notify: impl FnMut(&Record) -> Delivery,
 ) -> Result<()> {
     let mut rows = load(root)?;
@@ -65,6 +66,7 @@ pub(in crate::t3_handoff) fn deliver_receipts(
     for r in &rows {
         let peer = &r.checkpoint.source_node;
         let item = format!("{peer}#{}", r.checkpoint.source_thread_id);
+        backoff.link(peer, healthy(peer));
         if backoff.blocked(peer, clock()) || backoff.blocked(&item, clock()) {
             continue;
         }
@@ -129,9 +131,14 @@ pub(super) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
             if let Some(b) = weak.upgrade()
                 && let (Ok(root), Ok(node)) = (root(&live), local(&live))
             {
-                let _ = deliver_receipts(root, &node, &mut backoff, Instant::now, |r| {
-                    push(&b, root, r)
-                });
+                let _ = deliver_receipts(
+                    root,
+                    &node,
+                    &mut backoff,
+                    Instant::now,
+                    |peer| linked(&b, root, peer, true),
+                    |r| push(&b, root, r),
+                );
             }
         },
     );

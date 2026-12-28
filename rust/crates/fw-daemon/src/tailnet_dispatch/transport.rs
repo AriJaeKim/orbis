@@ -120,7 +120,7 @@ impl Rpc {
         head: impl Fn() -> Vec<u8>,
         body: &[u8],
         get: bool,
-        before_send: impl FnOnce() -> Option<()>,
+        before_send: impl FnMut() -> Option<()>,
     ) -> Result<HttpReply, Failure> {
         let pool = keepalive::global_pool();
         if self.keep_alive {
@@ -135,7 +135,7 @@ impl Rpc {
         head: impl Fn() -> Vec<u8>,
         body: &[u8],
         get: bool,
-        before_send: impl FnOnce() -> Option<()>,
+        mut before_send: impl FnMut() -> Option<()>,
     ) -> Result<HttpReply, Failure> {
         // Busy pooled channels are not a failed health check. Overflow uses
         // a one-shot connection that cannot enter the idle pool.
@@ -177,6 +177,11 @@ impl Rpc {
                 generation = pool.generation();
                 stream = dial(self.timeout)?;
                 reused = false;
+                // ESTOP or a link revocation can land during the redial.
+                if before_send().is_none() {
+                    pool.put_if_current(self.key.clone(), stream, generation);
+                    return Err(Failure::Refused);
+                }
             }
         }
         let until = Instant::now() + self.timeout;

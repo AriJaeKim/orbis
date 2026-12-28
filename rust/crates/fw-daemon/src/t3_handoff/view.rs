@@ -49,6 +49,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl ViewCache {
+    /// Takeovers must not be submitted once this is set.
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     fn due(&self, max_age: Duration) -> bool {
         lock(&self.state).scanned.is_none_or(|(at, cost)| {
             at.elapsed() >= max_age.max(cost.saturating_mul(COST_FACTOR))
@@ -70,7 +75,19 @@ impl ViewCache {
 
     fn render(&self, has_links: bool) -> Option<Value> {
         let state = lock(&self.state);
-        let rows: Vec<&Record> = state.rows.as_ref()?.iter().filter(|r| !r.dismissed).collect();
+        let rows: Vec<Value> = state
+            .rows
+            .as_ref()?
+            .iter()
+            .filter(|r| !r.dismissed)
+            .map(|r| {
+                let mut row = json!(r);
+                if r.unacked {
+                    row["acknowledged"] = false.into();
+                }
+                row
+            })
+            .collect();
         if !has_links && rows.is_empty() {
             return None;
         }

@@ -13,6 +13,7 @@ fn pass(root: &Path, node: &str, mut notify: impl FnMut(&str, Cancel) -> Deliver
         None,
         &mut Backoff::default(),
         Instant::now,
+        |_| true,
         &mut notify,
     )
     .unwrap()
@@ -154,7 +155,7 @@ fn unreachable_peer_is_tried_once_backs_off_and_keeps_earlier_acks() {
     let mut backoff = Backoff::default();
     let mut tried = Vec::new();
     let pass = |backoff: &mut Backoff, at, tried: &mut Vec<String>| {
-        outbox::deliver(root, A, None, backoff, || at, |peer, cancel| {
+        outbox::deliver(root, A, None, backoff, || at, |_| true, |peer, cancel| {
             tried.push(cancel.source_thread_id.clone());
             // Every earlier acknowledgement is already on disk.
             let queued = outbox::read(root).unwrap().len();
@@ -204,17 +205,17 @@ fn immediate_cancels_share_the_workers_backoff() {
     for id in ["b-1", "b-2"] {
         queue(root, B, id);
         let pending = outbox::read(root).unwrap().pop().unwrap();
-        outbox::deliver_shared(root, A, Some(&pending), || start, |_, _| {
+        outbox::deliver_shared(root, A, Some(&pending), || start, |_| true, |_, _| {
             attempts += 1;
             Delivery::Unreachable
         })
         .unwrap();
     }
-    outbox::deliver_shared(root, A, None, || start, |_, _| panic!("still backing off")).unwrap();
+    outbox::deliver_shared(root, A, None, || start, |_| true, |_, _| panic!("still backing off")).unwrap();
     assert_eq!(attempts, 1);
     assert_eq!(outbox::read(root).unwrap().len(), 2);
     let later = start + Duration::from_secs(30);
-    assert!(outbox::deliver_shared(root, A, None, || later, |_, _| Delivery::Acked).unwrap());
+    assert!(outbox::deliver_shared(root, A, None, || later, |_| true, |_, _| Delivery::Acked).unwrap());
     assert!(outbox::read(root).unwrap().is_empty());
 }
 
@@ -277,6 +278,7 @@ fn a_stale_first_publication_is_an_error_and_drops_the_mirror() {
         Err(STALE)
     );
     assert!(load(root).unwrap().is_empty());
+    assert!(pass(root, A, |_, _| Delivery::Acked));
     let retry = update(root, |rows| {
         runtime::insert_mirror(root, rows, mirror(B, "thread-a"))
     })

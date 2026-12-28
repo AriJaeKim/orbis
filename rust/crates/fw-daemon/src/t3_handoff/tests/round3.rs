@@ -31,7 +31,7 @@ fn receipts(
     mut answer: impl FnMut(&str) -> Delivery,
 ) -> Vec<String> {
     let mut tried = Vec::new();
-    wake::deliver_receipts(root, B, backoff, clock, |r| {
+    wake::deliver_receipts(root, B, backoff, clock, |_| true, |r| {
         let id = r.checkpoint.source_thread_id.clone();
         tried.push(id.clone());
         answer(&id)
@@ -68,7 +68,7 @@ fn a_busy_store_or_a_toggle_cannot_strand_a_rejected_mirror() {
     let mirror = added(root);
     assert!(load(root).unwrap()[0].unacked);
     // Local delivery state never reaches a peer.
-    let wire = serde_json::to_string(&mirror.wire()).unwrap();
+    let wire = serde_json::to_string(&mirror).unwrap();
     assert!(!wire.contains("unacked"));
     {
         let _other = storage::lock(&root.join(LOCK)).unwrap().unwrap();
@@ -89,6 +89,17 @@ fn a_busy_store_or_a_toggle_cannot_strand_a_rejected_mirror() {
         Err(STALE)
     );
     assert!(load(root).unwrap().is_empty());
+    // The queued cancel has to reach the standby before the thread is mirrored again.
+    outbox::deliver(
+        root,
+        A,
+        None,
+        &mut Backoff::default(),
+        Instant::now,
+        |_| true,
+        |_, _| Delivery::Acked,
+    )
+    .unwrap();
     // After an acknowledgement, a late duplicate reply changes nothing.
     let mirror = added(root);
     runtime::confirm_mirror(root, &mirror, Delivery::Acked).unwrap();
@@ -132,7 +143,7 @@ fn forgetting_a_completed_standby_keeps_the_receipt_and_fences_the_release() {
     let source = TempDir::new("r3-forgotten-source");
     let root = source.path();
     watermark::retire(root, done.checkpoint.epoch).unwrap();
-    let receipt = Message::Checkpoint(Box::new(done.wire()));
+    let receipt = Message::Checkpoint(Box::new(done.clone()));
     update(root, |rows| apply(root, rows, A, B, receipt)).unwrap();
     assert!(load(root).unwrap().is_empty());
 }
@@ -172,7 +183,7 @@ fn backoff_starts_at_failure_completion_and_covers_refusals() {
         let mut backoff = Backoff::default();
         let mut attempts = 0;
         let mut pass = |backoff: &mut Backoff| {
-            outbox::deliver(root, A, None, backoff, || now.get(), |_, _| {
+            outbox::deliver(root, A, None, backoff, || now.get(), |_| true, |_, _| {
                 attempts += 1;
                 // The request itself takes longer than the first delay.
                 now.set(now.get() + Duration::from_secs(40));

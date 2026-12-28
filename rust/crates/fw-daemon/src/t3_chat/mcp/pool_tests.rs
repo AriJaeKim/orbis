@@ -274,6 +274,38 @@ fn a_transfer_launches_nothing_while_estop_is_active() {
 }
 
 #[test]
+fn a_takeover_in_flight_launches_nothing_once_shutdown_begins() {
+    use crate::live_routes::LiveServices;
+    let shared = Arc::new(std::sync::OnceLock::<LiveServices>::new());
+    let seen = Arc::clone(&shared);
+    let (server, _dir, live) = running_thread(move |_| {
+        Box::new(move |body| {
+            // Shutdown begins after admission, while the session is opening.
+            if body["method"] == "initialize" {
+                let live = seen.get().unwrap();
+                let root = live.daemon_dir.clone().unwrap();
+                let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+                crate::t3_handoff::shutdown(live, &Arc::new(balancer));
+            }
+        })
+    });
+    assert!(shared.set(live.clone()).is_ok());
+    std::fs::create_dir_all(live.daemon_dir.as_ref().unwrap()).unwrap();
+    let checkpoint = crate::t3_handoff::Checkpoint {
+        source_node: "source".into(), source_thread_id: "one".into(), title: "Demo".into(),
+        repo_remote_url: "https://git.example/team/demo".into(), branch: "topic".into(),
+        head_sha: "0".repeat(40), handoff_summary: "Demo".into(), bookmark_sha256: None,
+        generation: None, ml_tainted: false, auto_failover: false, epoch: 1,
+        active_node: "source".into(), tombstone_target_node: None, resumed_thread_id: None,
+        updated_at_secs: 0,
+    };
+    let sent = crate::t3_chat::transfer::launch(&live, "p", &checkpoint, "key");
+    assert_eq!(sent, Err("t3_unavailable"));
+    assert_eq!(server.count("initialize"), 1);
+    assert_eq!(server.count("tools/call"), 0);
+}
+
+#[test]
 fn a_restarted_server_never_receives_the_old_session() {
     let server = Server::start();
     let dir = runtime(server.port);

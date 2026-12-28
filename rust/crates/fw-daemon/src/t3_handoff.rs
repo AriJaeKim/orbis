@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod runtime;
+mod sidecar;
 mod view;
 mod watermark;
 pub(crate) use runtime::{shutdown, start};
@@ -67,13 +68,13 @@ pub(crate) struct Record {
     profile_pending: bool,
     // Local delivery state, never sent to a peer (see `wire`).
     // The source has no acknowledgement of the first publication yet.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing)]
     unacked: bool,
     // The standby's completed receipt reached the source.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing)]
     receipt_acked: bool,
     // Forgotten on the standby, kept only until its receipt is delivered.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing)]
     dismissed: bool,
 }
 
@@ -156,14 +157,9 @@ impl Record {
         self.checkpoint.tombstone_target_node.is_some()
     }
 
-    /// The record as peers know it. Older peers reject unknown fields.
-    fn wire(&self) -> Self {
-        Self {
-            unacked: false,
-            receipt_acked: false,
-            dismissed: false,
-            ..self.clone()
-        }
+    /// A completed takeover whose source may not have heard of it.
+    fn undelivered(&self) -> bool {
+        !self.originated_here && self.checkpoint.resumed_thread_id.is_some() && !self.receipt_acked
     }
 
     fn valid(&self) -> bool {
@@ -197,24 +193,31 @@ impl Record {
 fn load(root: &Path) -> Result<Vec<Record>> {
     storage::verify_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
     let path = root.join(FILE);
-    if !storage::regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
-        return Ok(Vec::new());
-    }
-    let bytes = storage::read(&path, MAX_BYTES).map_err(|_| UNAVAILABLE)?;
-    let rows: Vec<Record> = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+    let mut rows: Vec<Record> =
+        if storage::regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
+            let bytes = storage::read(&path, MAX_BYTES).map_err(|_| UNAVAILABLE)?;
+            serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?
+        } else {
+            Vec::new()
+        };
+    // Read second: the writer replaces it first.
+    sidecar::overlay(root, &mut rows)?;
     validate(&rows)?;
     Ok(rows)
 }
 
 fn validate(rows: &[Record]) -> Result<()> {
-    if rows.len() > MAX_ROWS {
+    // Forgotten receipts live in the sidecar, outside this capacity.
+    if rows.iter().filter(|r| !r.dismissed).count() > MAX_ROWS {
         return Err("t3_checkpoint_capacity");
     }
     for (i, row) in rows.iter().enumerate() {
         if !row.valid()
-            || rows[..i]
-                .iter()
-                .any(|r| r.checkpoint.source_thread_id == row.checkpoint.source_thread_id)
+            || !row.dismissed
+                && rows[..i].iter().any(|r| {
+                    !r.dismissed
+                        && r.checkpoint.source_thread_id == row.checkpoint.source_thread_id
+                })
         {
             return Err(INVALID);
         }
@@ -236,20 +239,19 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Resu
 fn save_rows(root: &Path, rows: &mut Vec<Record>) -> Result<()> {
     let cutoff = chrono::Utc::now().timestamp() - FINISHED_TTL_SECS;
     rows.retain(|r| {
-        r.profile_pending || r.checkpoint.resumed_thread_id.is_none() || r.checkpoint.updated_at_secs >= cutoff
+        r.profile_pending
+            || r.dismissed
+            || r.undelivered()
+            || r.checkpoint.resumed_thread_id.is_none()
+            || r.checkpoint.updated_at_secs >= cutoff
     });
-    // A forgotten receipt is already fenced, so it yields to live checkpoints.
-    while rows.len() > MAX_ROWS {
-        let Some(i) = rows.iter().position(|r| r.dismissed) else {
-            break;
-        };
-        rows.remove(i);
-    }
     validate(rows)?;
-    let bytes = serde_json::to_vec(rows).map_err(|_| UNAVAILABLE)?;
+    let kept: Vec<&Record> = rows.iter().filter(|r| !r.dismissed).collect();
+    let bytes = serde_json::to_vec(&kept).map_err(|_| UNAVAILABLE)?;
     if bytes.len() > MAX_BYTES {
         return Err("t3_checkpoint_capacity");
     }
+    sidecar::save(root, rows)?;
     storage::atomic_private(&root.join(FILE), &bytes).map_err(|_| UNAVAILABLE)
 }
 
@@ -277,7 +279,7 @@ pub(crate) fn send_allowed(root: &Path, id: &str) -> Result<bool> {
 
 fn find<'a>(rows: &'a mut [Record], source: &str, id: &str, epoch: u64) -> Result<&'a mut Record> {
     rows.iter_mut()
-        .find(|r| r.checkpoint.same(source, id) && r.checkpoint.epoch == epoch)
+        .find(|r| !r.dismissed && r.checkpoint.same(source, id) && r.checkpoint.epoch == epoch)
         .ok_or(STALE)
 }
 
@@ -331,7 +333,7 @@ pub(crate) enum Message {
 fn cancel_mirror(rows: &mut Vec<Record>, local: &str, sender: &str, cancel: Cancel) -> Result<()> {
     let Some(i) = rows
         .iter()
-        .position(|r| r.checkpoint.same(sender, &cancel.source_thread_id))
+        .position(|r| !r.dismissed && r.checkpoint.same(sender, &cancel.source_thread_id))
     else {
         return Ok(());
     };
@@ -368,7 +370,9 @@ fn apply(
             if c.source_node == local
                 && c.resumed_thread_id.is_some()
                 && c.epoch <= watermark::floor(root)?
-                && !rows.iter().any(|r| r.checkpoint.source_thread_id == c.source_thread_id)
+                && !rows
+                    .iter()
+                    .any(|r| !r.dismissed && r.checkpoint.source_thread_id == c.source_thread_id)
             {
                 return Ok(());
             }
@@ -396,17 +400,16 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
         return Err(INVALID);
     }
     let c = &incoming.checkpoint;
-    if rows.iter().any(|r| duplicate(r, &incoming, local, sender)) {
+    // A forgotten receipt is only outbound: nothing received replaces it.
+    if rows
+        .iter()
+        .any(|r| !r.dismissed && duplicate(r, &incoming, local, sender))
+    {
         return Ok(());
     }
-    rows.retain(|r| {
-        !(r.dismissed
-            && r.checkpoint.source_thread_id == c.source_thread_id
-            && r.checkpoint.epoch < c.epoch)
-    });
     let old = rows
         .iter_mut()
-        .find(|r| r.checkpoint.source_thread_id == c.source_thread_id);
+        .find(|r| !r.dismissed && r.checkpoint.source_thread_id == c.source_thread_id);
     if old.as_ref().is_some_and(|r| r.checkpoint.epoch >= c.epoch) {
         return Err(STALE);
     }

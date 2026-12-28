@@ -471,6 +471,22 @@ test("T3 source drain and tombstone use only the selected linked computer", asyn
   assert.equal(action().onclick, undefined);
 });
 
+test("an unacknowledged mirror shows as pending and cannot be transferred yet", async () => {
+  const {window, list, set} = mount();
+  const entry = {standby, checkpoint: {...mirror}, acknowledged: false};
+  set([{node_id: standby, status: "online"}], {local_node: primary, checkpoints: [entry]});
+  await window.poll();
+  const row = () => list.children.at(-1).children[1].children;
+  const waiting = "Waiting for " + standby + " to confirm the mirror";
+  assert.equal(row().at(-1).disabled, true);
+  assert.ok(row().some(n => n.textContent === waiting));
+  assert.ok(row().some(n => n.textContent === "Cancel mirror"));
+  delete entry.acknowledged;
+  await window.poll();
+  assert.equal(row().at(-1).disabled, false);
+  assert.ok(!row().some(n => n.textContent === waiting));
+});
+
 test("only unfinished local mirrors and completed transfers offer removal", async () => {
   const {window, list, calls, set} = mount();
   for (const [local_node, stopping, released, resumed, label] of [
@@ -505,7 +521,8 @@ test("a pending cancellation is explained and other failures stay generic", asyn
   const area = list.children.at(-1);
   area.children.find(n => n["aria-label"] === "Local T3 thread").value = mirror.source_thread_id;
   const send = area.children.find(n => n.textContent === "Mirror to " + standby);
-  for (const [code, message] of [["t3_cancel_pending", /earlier cancellation/], ["t3_busy", /Transfer unconfirmed/]]) {
+  for (const [code, message] of [["t3_cancel_pending", /earlier cancellation/],
+    ["t3_publication_pending", /has not confirmed this mirror/], ["t3_busy", /Transfer unconfirmed/]]) {
     fail({error: {code}});
     await send.onclick();
     const post = calls.filter(c => c.opts.method === "POST").at(-1);

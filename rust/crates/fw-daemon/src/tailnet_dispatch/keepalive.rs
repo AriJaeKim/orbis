@@ -237,14 +237,28 @@ pub(super) fn global_pool() -> &'static KeepAlivePool {
 pub(super) fn watch_resume(pool: &'static KeepAlivePool) {
     static WATCH: OnceLock<()> = OnceLock::new();
     WATCH.get_or_init(|| {
-        let mut previous = std::time::SystemTime::now();
-        pool.mark_beat(previous);
-        let _ = std::thread::Builder::new().name("fw-peer-resume".into()).spawn(move || {
-            loop {
-                pool.heartbeat(&mut previous);
-            }
+        watch_with(pool, |watch| {
+            std::thread::Builder::new()
+                .name("fw-peer-resume".into())
+                .spawn(watch)
+                .map(drop)
         });
     });
+}
+
+/// The first beat belongs to the watcher. Without a running watcher a recorded
+/// beat would age, and every checkout would look like a resume from suspend.
+pub(super) fn watch_with(
+    pool: &'static KeepAlivePool,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    let _ = spawn(Box::new(move || {
+        let mut previous = std::time::SystemTime::now();
+        pool.mark_beat(previous);
+        loop {
+            pool.heartbeat(&mut previous);
+        }
+    }));
 }
 
 pub(super) fn dial_tls(
@@ -397,6 +411,17 @@ pub(super) fn read_http_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watcher_that_fails_to_start_records_no_beat() {
+        let pool: &'static KeepAlivePool = Box::leak(Box::new(KeepAlivePool::new(
+            2,
+            4,
+            std::time::Duration::from_secs(30),
+        )));
+        watch_with(pool, |_| Err(std::io::Error::other("no threads")));
+        assert!(pool.beat.lock().unwrap().is_none());
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]

@@ -30,6 +30,15 @@ mod tests {
         assert!(current(root).is_none());
         assert!(restore(root, serde_json::from_str(&content).unwrap()).is_none());
         assert_eq!(pack(root, 42), Err(UNAVAILABLE));
+        // An otherwise complete store is still incomplete without the field.
+        let partial = json!({
+            "schema_version":1, "node_id":"a".repeat(32), "role":"main", "peers":{},
+            "last_sync_at_ms":null
+        });
+        let bytes = serde_json::to_vec(&partial).unwrap();
+        storage::atomic_private(&root.join("config-sync.json"), &bytes).unwrap();
+        assert!(current(root).is_none());
+        assert!(restore(root, serde_json::from_str(&content).unwrap()).is_none());
     }
 
     #[test]

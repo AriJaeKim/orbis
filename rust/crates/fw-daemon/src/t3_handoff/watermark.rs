@@ -7,6 +7,11 @@ use super::*;
 pub(super) const WATERMARKS: &str = "t3-handoff-cancel-watermarks.json";
 /// Receiver cancellations kept for each sending peer.
 pub(super) const MAX_WATERMARKS: usize = 1024;
+/// Stored bytes of those cancellations. Identifiers can be long, so the count
+/// alone would let one peer fill the store.
+pub(super) const MAX_PEER_BYTES: usize = 128 * 1024;
+// Raising the source floor must never fail for lack of space.
+const FLOOR_ROOM: usize = 64;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,37 +40,29 @@ fn read(root: &Path) -> Result<Store> {
     serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)
 }
 
-fn save(root: &Path, store: &mut Store) -> Result<()> {
-    loop {
-        let bytes = serde_json::to_vec(store).map_err(|_| UNAVAILABLE)?;
-        if bytes.len() <= MAX_BYTES {
-            return storage::atomic_private(&root.join(WATERMARKS), &bytes)
-                .map_err(|_| UNAVAILABLE);
-        }
-        // Take space from whichever peer holds the most.
-        let mut held = std::collections::BTreeMap::<&str, usize>::new();
-        for m in &store.marks {
-            *held.entry(&m.source).or_default() += 1;
-        }
-        let largest = held
-            .into_iter()
-            .max_by_key(|(_, n)| *n)
-            .map(|(peer, _)| peer.to_owned())
-            .ok_or(UNAVAILABLE)?;
-        let i = store.marks.iter().position(|m| m.source == largest);
-        store.marks.remove(i.ok_or(UNAVAILABLE)?);
+fn save(root: &Path, store: &Store) -> Result<()> {
+    let bytes = serde_json::to_vec(store).map_err(|_| UNAVAILABLE)?;
+    if bytes.len() > MAX_BYTES {
+        return Err("t3_cancel_capacity");
     }
+    storage::atomic_private(&root.join(WATERMARKS), &bytes).map_err(|_| UNAVAILABLE)
+}
+
+fn size(mark: &Watermark) -> usize {
+    // The separating comma included.
+    serde_json::to_vec(mark).map_or(usize::MAX, |bytes| bytes.len() + 1)
 }
 
 /// Raise the source's own high-water mark.
 pub(super) fn retire(root: &Path, epoch: u64) -> Result<()> {
     let mut store = read(root)?;
     store.floor = store.floor.max(epoch);
-    save(root, &mut store)
+    save(root, &store)
 }
 
-/// Raise a receiver watermark for `(peer, id)`. A full peer evicts only its own
-/// least recently cancelled entry.
+/// Raise a receiver watermark for `(peer, id)`. A peer over its count or byte
+/// quota, or writing into a full store, gives up only its own least recently
+/// cancelled entries. An insertion that would need another peer's is refused.
 pub(super) fn record(root: &Path, source: &str, id: &str, epoch: u64) -> Result<()> {
     if !host(source) || !identifier(id) {
         return Err(INVALID);
@@ -81,12 +78,21 @@ pub(super) fn record(root: &Path, source: &str, id: &str, epoch: u64) -> Result<
         mark.epoch = mark.epoch.max(marks.remove(i).epoch);
     }
     marks.push(mark);
-    if marks.iter().filter(|m| m.source == source).count() > MAX_WATERMARKS
-        && let Some(i) = marks.iter().position(|m| m.source == source)
-    {
-        marks.remove(i);
+    let mut total = serde_json::to_vec(&store).map_err(|_| UNAVAILABLE)?.len();
+    let own = store.marks.iter().filter(|m| m.source == source);
+    let (mut count, mut bytes) = own.fold((0, 0), |(n, b), m| (n + 1, b + size(m)));
+    while count > MAX_WATERMARKS || bytes > MAX_PEER_BYTES || total > MAX_BYTES - FLOOR_ROOM {
+        // The newest entry is the one being recorded.
+        if count <= 1 {
+            return Err("t3_cancel_capacity");
+        }
+        let i = store.marks.iter().position(|m| m.source == source);
+        let gone = size(&store.marks.remove(i.ok_or(UNAVAILABLE)?));
+        count -= 1;
+        bytes -= gone;
+        total -= gone;
     }
-    save(root, &mut store)
+    save(root, &store)
 }
 
 /// The highest epoch this source has retired, or zero.

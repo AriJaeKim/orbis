@@ -121,6 +121,8 @@ fn decode_state(bytes: &[u8]) -> Option<State> {
 
 /// The stored snapshot, for read-only consumers of the sync store.
 pub(crate) fn stored_snapshot(bytes: &[u8]) -> Option<Option<Snapshot>> {
+    // Serde reads a missing `Option` as `None`. Only an explicit null is empty.
+    serde_json::from_slice::<Value>(bytes).ok()?.get("snapshot")?;
     decode_state(bytes).map(|state| state.snapshot)
 }
 

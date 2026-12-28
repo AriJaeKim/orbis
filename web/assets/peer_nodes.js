@@ -167,6 +167,7 @@
       }
     } catch (error) {
       status.textContent = error?.code === "t3_cancel_pending" ? "An earlier cancellation has not reached that computer. Try again after it reconnects." :
+        error?.code === "t3_publication_pending" ? "The other computer has not confirmed this mirror yet. Try again after it reconnects." :
         "Transfer unconfirmed. Check the peer link, T3 and local project before retrying."; submittedInput = null;
     } finally {
       busy = false;
@@ -179,7 +180,7 @@
     const area = element("div", "", "stack");
     area.append(element("strong", "T3 threads", "panel-title"));
     const known = new Set();
-    for (const {checkpoint: c, standby, stopping, pending_project} of t3.checkpoints) {
+    for (const {checkpoint: c, standby, stopping, pending_project, acknowledged} of t3.checkpoints) {
       const {source_node, source_thread_id, epoch} = c;
       const body = {source_node, source_thread_id, epoch};
       const here = source_node === t3.local_node;
@@ -207,7 +208,9 @@
         row.append(label);
         if (here) {
           const drain = button("Stop and transfer to " + standby, () => transfer("drain", body));
-          drain.disabled = target?.status !== "online";
+          const pending = acknowledged === false;
+          drain.disabled = pending || target?.status !== "online";
+          if (pending) row.append(element("span", "Waiting for " + standby + " to confirm the mirror", "lane-sub"));
           row.append(button("Cancel mirror", () => transfer("forget", body)), drain);
         } else if (standby === t3.local_node) {
           const released = c.tombstone_target_node === standby;
