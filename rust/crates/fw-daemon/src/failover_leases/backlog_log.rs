@@ -11,6 +11,8 @@ use fw_contract::backlog_claims::MAX_LEASE_TTL_S;
 pub(super) const CLAIM_LOG_BYTES: usize = 96 * 1024;
 /// Room kept for each live claim, so that recording its completion always fits.
 const SETTLE_RESERVE_BYTES: usize = 2 * 1024;
+/// Room left under `MAX_BYTES` for the lease fields that a renewal can add.
+const LEASE_MARGIN_BYTES: usize = 1024;
 /// Terms and revisions are stored in SQLite integers.
 const MAX_VERSION: u64 = i64::MAX as u64;
 /// Longest node ID, worker, pull request URL and receipt in a record.
@@ -105,6 +107,8 @@ impl ClaimRecord {
             && bounded(&self.node, MAX_NODE_BYTES)
             && bounded(&self.worker, MAX_WORKER_BYTES)
             && bounded(&self.pr_url, MAX_PR_URL_BYTES)
+            // Escaping them would outgrow the settlement reserve.
+            && !self.pr_url.as_deref().is_some_and(|url| url.contains(['"', '\\']))
             && bounded(&self.receipt, MAX_RECEIPT_BYTES)
             && self.receipt.as_deref().is_none_or(|text| receipt_fits(text, &self.status))
             && self.head_sha.as_deref().is_none_or(is_head_sha)
@@ -130,6 +134,7 @@ impl ClaimLog {
     pub(super) fn valid(&self) -> bool {
         (1..=MAX_VERSION).contains(&self.term)
             && self.items.iter().all(|(id, r)| !id.is_empty() && id.len() <= 32 && r.valid(self.term))
+            && Self::fits(&self.items, false)
     }
 
     /// Nothing in `prior` is lost, rewritten or moved backwards.
@@ -139,33 +144,41 @@ impl ClaimLog {
             next.term >= prior.term
                 && prior.items.iter().all(|(id, old)| {
                     next.items.get(id).is_some_and(|new| {
-                        new == old || (new.version() > old.version() && new.fence >= old.fence)
+                        new == old
+                            || (new.version() > old.version() && new.fence >= old.fence && new.item == old.item)
                     })
                 })
         })
     }
 
-    /// `false` if the two hold different records under one version.
+    /// `false` if the two hold different records under one version, disagree on
+    /// what an ID names, or do not fit the claim budget together.
     pub(super) fn absorb(kept: &mut Option<Self>, other: Option<&Self>) -> bool {
         let Some(other) = other else { return true };
         let kept = kept.get_or_insert_with(|| other.clone());
         kept.term = kept.term.max(other.term);
         for (id, record) in &other.items {
             let entry = kept.items.entry(id.clone()).or_insert_with(|| record.clone());
+            if record.item != entry.item {
+                return false;
+            }
             if record.version() > entry.version() {
                 entry.clone_from(record);
             } else if record.version() == entry.version() && record != entry {
                 return false;
             }
         }
-        true
+        Self::fits(&kept.items, false)
+    }
+
+    fn live(items: &BTreeMap<String, ClaimRecord>) -> usize {
+        items.values().filter(|r| r.lease_id.is_some()).count()
     }
 
     /// Whether `items` fits the claim budget. A new claim also has to leave room
     /// for every live claim to complete.
     pub(crate) fn fits(items: &BTreeMap<String, ClaimRecord>, new_claim: bool) -> bool {
-        let live = items.values().filter(|r| r.lease_id.is_some()).count();
-        let reserve = if new_claim { live.saturating_mul(SETTLE_RESERVE_BYTES) } else { 0 };
+        let reserve = if new_claim { Self::live(items).saturating_mul(SETTLE_RESERVE_BYTES) } else { 0 };
         serde_json::to_vec(items).is_ok_and(|b| b.len().saturating_add(reserve) <= CLAIM_LOG_BYTES)
     }
 }
@@ -178,6 +191,22 @@ impl Lease {
         if let Some(log) = self.backlog.as_mut().filter(|_| replaced) {
             log.term = self.epoch;
         }
+    }
+}
+
+impl Lease {
+    /// Whether peers accept this lease and `spare` more settlements would still fit.
+    pub(super) fn leaves_room(&self, spare: usize) -> bool {
+        let reserve = spare.saturating_mul(SETTLE_RESERVE_BYTES);
+        serde_json::to_vec(self)
+            .is_ok_and(|b| b.len().saturating_add(reserve) <= MAX_BYTES - LEASE_MARGIN_BYTES)
+    }
+
+    /// Whether a schedule reservation on this lease still lets claims settle. One
+    /// claim may be staged and not yet published, so keep room for it too.
+    pub(super) fn leaves_claim_room(&self) -> bool {
+        let claims = self.backlog.as_ref();
+        claims.is_none_or(|log| self.leaves_room(ClaimLog::live(&log.items) + 2))
     }
 }
 
@@ -237,6 +266,20 @@ impl WorkloadBalancer {
         view(self.admission(&self.lease_links()?)??)
     }
 
+    /// Whether the whole lease can be published with `items` as its claim log.
+    /// Checked before the ledger commits, so no change is staged that cannot go out.
+    pub(crate) fn claims_publishable(
+        &self, items: &BTreeMap<String, ClaimRecord>, new_claim: bool,
+    ) -> bool {
+        let Some(mut lease) = self.fence.read().and_then(|state| state.local.lease) else {
+            return false;
+        };
+        let Some(log) = lease.backlog.as_mut() else { return false };
+        log.items.clone_from(items);
+        let spare = if new_claim { ClaimLog::live(items) } else { 0 };
+        lease.leaves_room(spare)
+    }
+
     /// Stores the records on every eligible successor, then here.
     pub(crate) fn publish_claims(
         &self, records: BTreeMap<String, ClaimRecord>,
@@ -259,13 +302,13 @@ impl WorkloadBalancer {
             }
             log.items.insert(id, record);
         }
-        if !log.valid() {
+        let fits = ClaimLog::fits(&log.items, false);
+        if fits && !log.valid() {
             eprintln!("fw-daemon: backlog claim record is invalid; the claim was not replicated");
             return Err(Refused);
         }
-        let fits = ClaimLog::fits(&log.items, false);
         // Peers refuse a larger lease. Say so before any of them stores it.
-        if !fits || !serde_json::to_vec(&next).is_ok_and(|bytes| bytes.len() <= MAX_BYTES - 1024) {
+        if !fits || !next.leaves_room(0) {
             eprintln!("fw-daemon: backlog claim log is full; the claim was not replicated");
             return Err(Refused);
         }

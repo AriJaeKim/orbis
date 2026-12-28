@@ -381,6 +381,7 @@ pub struct LoopbackServer {
     active_web_prompts: Arc<AtomicUsize>,
     active_local_llm: Arc<AtomicUsize>,
     active_peer_dispatches: Arc<AtomicUsize>,
+    active_backlog_claims: Arc<AtomicUsize>,
     active_script_runs: Arc<AtomicUsize>,
     active_trace_sse: Arc<AtomicUsize>,
     active_secret_waits: Arc<AtomicUsize>,

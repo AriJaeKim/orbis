@@ -52,7 +52,7 @@ pub(super) fn migrate_claims(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS replicated_claims (
             item_id TEXT PRIMARY KEY REFERENCES backlog_items(id),
             term INTEGER NOT NULL, rev INTEGER NOT NULL, node TEXT, acked INTEGER NOT NULL,
-            prior TEXT, unreported INTEGER NOT NULL DEFAULT 0
+            prior TEXT, unreported INTEGER NOT NULL DEFAULT 0, staged TEXT
         );",
     )?;
     let missing = || {

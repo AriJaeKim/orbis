@@ -218,7 +218,8 @@ or an agreed witness, neither computer can renew or take over alone. The daemon
 logs a degraded, unwitnessed state. If a lease names a witness, its vote is
 required whenever a member is missing. Takeover may require an additional
 32 seconds of observing an unchanged witness record. Healthy linked members
-make no witness requests.
+make no witness requests, except that with `backlog_main = lease_leader` the
+owner writes the record once if the store has none.
 
 Configure the same store on both daemons while they are linked. Set one
 complete group of environment variables.
@@ -297,6 +298,10 @@ failover as above, then run this on each one.
 fleet-watch backlog main lease_leader
 ```
 
+Before you switch, finish or release the claims that are already live. A claim
+made before the switch is not in the lease, so a new leader does not know about
+it and can grant the same task again.
+
 The leader sends each claim, renewal, release and completion to every eligible
 successor before it reports success. Replies carry `leader_epoch`, which changes
 only when leadership does. Send it back to have a request from before a
@@ -312,7 +317,15 @@ replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
   not reported is returned to you. Otherwise it expires.
 - A change that the group never confirmed, made before leadership moved, is
   undone when that computer leads again. A change that lost the lease before it
-  was made is refused with `lease_fenced`.
+  was made is refused with `lease_fenced`. An item that was closed another way
+  in the meantime, such as with `/close`, stays closed.
+- A `release` or `complete` that answered `replication_unconfirmed` has already
+  ended the claim here. Repeating it returns HTTP 409 (`lease_mismatch` or
+  `already_terminal`). Read the item to see the result.
+- If the witness record is deleted or unreadable, a computer that was not the
+  active owner does not take over, because claims it never received may exist.
+  Reconnect every member. This also applies if the owner could not reach the
+  store to write the first record.
 - A new leader gives each held claim the time it had left when last replicated.
 - `split-slice` and automatic refill are off in this mode. Closing an item with
   `PATCH` or a collector is not replicated.
@@ -321,23 +334,31 @@ replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
   the ID. They do hold worker names, pull request links and receipts.
 - Claims get 96 KiB of the 192 KiB lease. That is about 40 live claims at once.
   Entries are never removed, so over the life of a log it is a few hundred
-  items, fewer if most are completed. A new claim that does not fit is refused
-  with `claim_log_full` and changes nothing. Room is kept so that live claims
-  can still be renewed, released and completed.
-- A completion's `pr_url` is at most 256 bytes in this mode.
+  items, fewer if most are completed. An expired or closed claim stops counting
+  as live at the next claim request. A new claim that does not fit, including
+  beside the schedule reservations in the same lease, is refused with
+  `claim_log_full` and changes nothing. Room is kept so that live claims can
+  still be renewed, released and completed.
+- A completion's `pr_url` is at most 256 bytes in this mode, with no `"` or `\`.
 - To opt out, run `fleet-watch backlog main clear` or choose a fixed Main.
 
 A lease that has a claim log keeps it, and older versions cannot read it. To
-downgrade a member:
+downgrade, convert the whole group while it is stopped. Keep
+`failover-leases.json`: it holds the members, the schedule reservations that stop
+a launch from running twice, and the lease epoch.
 
-1. Stop every member.
-2. On each, remove `failover-leases.json`.
-3. On each, remove the replication state from `backlog.sqlite3`:
+1. Finish or release the live claims, then stop every member.
+2. On each, back up `failover-leases.json` and `backlog.sqlite3`.
+3. On each, delete only the `backlog` field of `local.lease` in
+   `failover-leases.json`. Leave every other field as it is.
+4. On each, remove the replication state from `backlog.sqlite3`:
    `DELETE FROM replicated_claims;`
-4. A computer that took over a claim holds only the digest of its lease ID, so
+5. A computer that took over a claim holds only the digest of its lease ID, so
    an older version cannot renew or complete it. Let those claims expire, or
    release them with `force` on that computer.
-5. Downgrade, start the members, and set up failover again.
+6. On each, run `fleet-watch backlog main clear`, or set a fixed Main. Older
+   versions do not know `lease_leader`.
+7. Downgrade every member, then start them.
 
 ## Check results
 

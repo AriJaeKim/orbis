@@ -1,6 +1,7 @@
 //! Only export this session’s workers and explicitly shared local projects.
 //! Never forward a local session, or aggregate remote rows into the outbound report.
 use super::*;
+pub(super) mod backlog_claim;
 mod thread_proxy;
 #[path = "peer_reconciliation.rs"]
 pub(crate) mod reconciliation;
@@ -659,11 +660,9 @@ pub(super) fn respond(
                 let store = toggles.ok_or_else(|| error(503, "backlog_unavailable"))?;
                 reconciliation::receive(store, &name, head.body)
             }
-            ("POST", Some("scope=backlog_claim")) => {
-                let name = linked_peer("unlinked_peer")?;
-                let store = toggles.ok_or_else(|| error(503, "backlog_unavailable"))?;
-                let projects = shared_projects(toggles, &sharing.shared_project_ids)?;
-                Ok(crate::backlog::receive(store, b, &name, &projects, head.body))
+            // Direct in-process callers. Socket requests use the bounded worker.
+            ("POST", Some(backlog_claim::QUERY)) => {
+                Ok(backlog_claim::receive(head, token, b, toggles, live, verified))
             }
             ("GET", Some("scope=projects")) => {
                 bind_linked_if_present()?;

@@ -70,6 +70,7 @@ impl LoopbackServer {
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
             active_local_llm: Arc::default(),
             active_peer_dispatches: Arc::new(AtomicUsize::new(0)),
+            active_backlog_claims: Arc::default(),
             active_script_runs: Arc::new(AtomicUsize::new(0)),
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
             active_secret_waits: Arc::new(AtomicUsize::new(0)),

@@ -246,6 +246,7 @@ impl Fence {
             return None;
         }
         *self.ready.lock().ok()? = Some(Authority { epoch: next.epoch, started_ms });
+        self.record_claim_history(&next);
         self.holds(&state.local.node_id, &next).then_some(())
     }
 }

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 const PEER: &str = "linked.example.org";
 
 /// Opts a computer in and gives it the same items as every other member.
-fn enable(b: &WorkloadBalancer, items: usize) -> Vec<String> {
+pub(super) fn enable(b: &WorkloadBalancer, items: usize) -> Vec<String> {
     let patch = json!({"fleet_sharing": {"backlog_main": "lease_leader"}});
     ToggleStore::new(b.state_dir())
         .apply_patch(&serde_json::from_value(patch).unwrap(), 2)
@@ -26,7 +26,7 @@ fn enable(b: &WorkloadBalancer, items: usize) -> Vec<String> {
 }
 
 /// A request from this computer's own client.
-fn local(b: &WorkloadBalancer, path: &str, body: &Value) -> (u16, Value) {
+pub(super) fn local(b: &WorkloadBalancer, path: &str, body: &Value) -> (u16, Value) {
     let body = body.to_string();
     let raw = format!(
         "POST /v1/backlog/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
@@ -37,7 +37,7 @@ fn local(b: &WorkloadBalancer, path: &str, body: &Value) -> (u16, Value) {
 }
 
 /// A request the other member forwarded to `leader`.
-fn peer(leader: &WorkloadBalancer, op: &str, id: &str, request: Value) -> (u16, Value) {
+pub(super) fn peer(leader: &WorkloadBalancer, op: &str, id: &str, request: Value) -> (u16, Value) {
     let store = ToggleStore::new(leader.state_dir());
     let projects = [SharedProject { id: "orbis".into(), name: "Orbis".into(), repo_tag: "orbis".into() }];
     let body = json!({"op": op, "id": id, "request": request}).to_string();
@@ -46,7 +46,7 @@ fn peer(leader: &WorkloadBalancer, op: &str, id: &str, request: Value) -> (u16, 
 }
 
 /// Every claim column of every item.
-fn claims(b: &WorkloadBalancer) -> Vec<String> {
+pub(super) fn claims(b: &WorkloadBalancer) -> Vec<String> {
     let db = Ledger::open_readonly(b.state_dir(), 1_000).unwrap();
     let sql = "SELECT json_array(id,status,claim_owner_host,claim_worker_id,claim_lease_id,
         claim_expires_at,claim_fence_epoch,terminal_receipt_json) FROM backlog_items ORDER BY seq";
@@ -54,7 +54,7 @@ fn claims(b: &WorkloadBalancer) -> Vec<String> {
     query.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
-fn claim(b: &WorkloadBalancer, id: &str) -> (u16, Value) {
+pub(super) fn claim(b: &WorkloadBalancer, id: &str) -> (u16, Value) {
     local(b, &format!("{id}/claim"), &json!({"host_id": "pc", "worker_id": "w"}))
 }
 

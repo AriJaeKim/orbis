@@ -27,6 +27,14 @@ fn a_linked_computer_leases_backlog_tasks_under_its_own_name() {
     let (status, won) = ask(&peer);
     assert_eq!(status, 200, "{won}");
     assert_eq!(won["claimed_by_host"], "linked.example.org");
+    // Forwarded claims have their own bounded workers.
+    server.active_backlog_claims.store(2, std::sync::atomic::Ordering::SeqCst);
+    let (status, busy) = ask(&peer);
+    assert_eq!((status, &busy["error"]["code"]), (429, &json!("backlog_claim_busy")));
+    server.active_backlog_claims.store(0, std::sync::atomic::Ordering::SeqCst);
+    // Full dispatch slots do not hold up claims.
+    server.active_peer_dispatches.store(2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ask(&peer).0, 409);
     // A peer session cannot use the local route.
     assert_ne!(send(&post(&format!("/v1/backlog/{id}/release"), &peer, br#"{"force":true}"#)).0, 200);
     set(json!({"backlog_main": "linked.example.org"}));

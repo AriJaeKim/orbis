@@ -34,6 +34,8 @@ mod witness;
 pub(crate) mod tests;
 #[cfg(test)]
 mod backlog_log_tests;
+#[cfg(test)]
+mod backlog_review_tests;
 use backlog_log::ClaimLog;
 
 /// A standby waits this long after it received a lease before it takes over.
@@ -302,6 +304,8 @@ pub(crate) struct Fence {
     seen: Mutex<Option<Seen>>,
     witness: Option<Arc<dyn witness::WitnessClient>>,
     witness_seen: Mutex<Option<WitnessSeen>>,
+    /// The group whose witness record `record_claim_history` has seen to.
+    witness_recorded: Mutex<Option<String>>,
 }
 
 impl Fence {
@@ -324,6 +328,7 @@ impl Fence {
             // Tests must not reach a store configured on the developer's computer.
             witness: if cfg!(test) { None } else { witness::from_env() },
             witness_seen: Mutex::new(None),
+            witness_recorded: Mutex::new(None),
         }
     }
 
@@ -550,6 +555,10 @@ impl WorkloadBalancer {
         }
         let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Unavailable)?;
         next.reserve(scope, id, stamp).ok_or(Refused)?;
+        // Claims already made must stay able to complete.
+        if !next.leaves_claim_room() {
+            return Err(Refused);
+        }
         // Replication can write locally, to the witness or to a peer before failing.
         let mut failure = Unavailable;
         f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;
