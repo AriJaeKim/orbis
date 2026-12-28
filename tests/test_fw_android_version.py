@@ -32,8 +32,8 @@ class AndroidVersionTests(unittest.TestCase):
     def test_package_metadata(self):
         manifest = ET.parse(APP / "AndroidManifest.xml").getroot()
         self.assertEqual(manifest.get(ANDROID + "versionName"), VERSION)
-        # 0.6.0 used code 14. Android refuses an update whose code is not higher.
-        self.assertGreater(int(manifest.attrib[ANDROID + "versionCode"]), 14)
+        # 0.7.0 used code 15. Android refuses an update whose code is not higher.
+        self.assertGreater(int(manifest.attrib[ANDROID + "versionCode"]), 15)
 
     def test_artifact_metadata(self):
         self.assertEqual(BUILDER["APK_NAME"], f"fleet-watch-{VERSION}.apk")

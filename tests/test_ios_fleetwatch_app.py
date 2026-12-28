@@ -51,7 +51,7 @@ class IosFleetWatchAppContractTests(unittest.TestCase):
         self.assertEqual(re.findall(r'^ +MARKETING_VERSION: "([^"]+)"$', spec, re.M), [version])
         builds = re.findall(r'^ +CURRENT_PROJECT_VERSION: "([0-9]+)"$', spec, re.M)
         self.assertEqual(len(builds), 1)
-        self.assertGreater(int(builds[0]), 1)  # The original 0.1.0 app used build 1.
+        self.assertGreater(int(builds[0]), 6)  # 0.7.0 used build 6.
         plist = plistlib.loads((IOS_APP / "Info.plist").read_bytes())
         self.assertEqual(plist["CFBundleShortVersionString"], "$(MARKETING_VERSION)")
         self.assertEqual(plist["CFBundleVersion"], "$(CURRENT_PROJECT_VERSION)")

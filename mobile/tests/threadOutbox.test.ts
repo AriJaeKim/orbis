@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test, { afterEach } from 'node:test';
 import { createDaemonClient, type DaemonFetch } from '../src/api/daemonClient';
 import { AUTO_RETRY_MS, canSteer, ThreadOutbox } from '../src/screens/threadOutbox';
+import { fixture, input, response } from '../src/storage/nodeSqlite';
 import type { DurableOutbox } from '../src/storage/types';
 
 type OutboxInput = Parameters<DurableOutbox['enqueue']>[0];
@@ -691,5 +692,72 @@ test('a pause outlives its follow-up when a failure could not be saved', async (
     assert.equal(resumed, saved ? 1 : 0);
     assert.deepEqual(removed, refused ? [] : ['keep']);
     assert.equal(box.snapshot().failed.some(item => /Could not record this/.test(item.error)), !saved);
+  }
+});
+
+test('a parent whose failure could not be saved is not resent after a restart', async t => {
+  // What happens to the follow-up, and to its row once it has failed.
+  for (const end of ['rejected', 'delivered', 'cancelled', 'retried']) {
+    const finish: ((reply: ReturnType<typeof response>) => void)[] = [];
+    const sent: string[] = [];
+    let restarted = false;
+    const f = fixture(t, async (_, init) => {
+      const body = JSON.parse(init.body!);
+      sent.push(body.message ?? body.prompt);
+      return restarted ? response({ ok: true, reply: 'done' }) : new Promise(resolve => { finish.push(resolve); });
+    });
+    const store = await f.open();
+    const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+    let failures = 0;
+    // Only the write of the parent's failure fails.
+    const durable: DurableOutbox = { ...outbox, markFailed: async (...args) => {
+      if (!failures++) throw new Error('disk full');
+      return outbox.markFailed(...args);
+    } };
+    const box = new ThreadOutbox('thread:a', { client, durable });
+    boxes.push(box);
+    box.setOnline(true);
+    const settled = async () => { for (let turn = 0; turn < 20; turn++) await flush(); };
+    await submit(box, 'parent');
+    await settled();
+    await submit(box, 'follow up');
+    await settled();
+    assert.equal(finish.length, 2, end);
+    const parent = (await outbox.list())[0].clientRequestId;
+    finish[0](response({ ok: true }));
+    await settled();
+    const followUp = (await outbox.list())[1].clientRequestId;
+    const receipt = { schema_version: 1, ok: true, target_active: true, delivery: 'active_turn', queued_count: 1,
+      steer: { id: 'steer_abc', status: 'waiting', target_id: 'thread:a', requestId: followUp } };
+    finish[1](end === 'delivered' ? response(receipt) : response({ schema_version: 1, error: { code: 'refused' } }, 422));
+    await settled();
+    if (end === 'cancelled') assert.equal(await box.cancel(followUp), true);
+    if (end === 'retried') {
+      await box.retry(followUp);
+      await settled();
+      assert.equal(finish.length, 3);
+      finish[2](response(receipt));
+      await settled();
+    }
+    const row = (await outbox.list()).find(item => item.clientRequestId === parent);
+    assert.equal(row?.state, 'pending', end + ': the failure itself was never saved');
+    box.dispose();
+
+    restarted = true;
+    const before = sent.length;
+    const session = (await (await f.open()).active())!;
+    await session.outbox.flush();
+    const reopened = new ThreadOutbox('thread:a', {
+      client: session.client, durable: session.outbox, rows: await session.outbox.list(),
+    });
+    boxes.push(reopened);
+    reopened.setOnline(true);
+    await settled();
+    assert.equal(sent.length, before, end + ': nothing is sent on restart');
+    assert.equal(reopened.snapshot().held, 'unconfirmed', end);
+    assert.deepEqual(reopened.snapshot().queue.map(item => item.id), [parent], end);
+    await reopened.resume();
+    await settled();
+    assert.deepEqual(sent.slice(before), ['parent'], end + ': only the user sends it');
   }
 });

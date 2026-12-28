@@ -534,6 +534,16 @@ fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>)
             retaken.push((id, next));
         }
     }
+    // `absorb` can raise a token without a new version, so take every token. The
+    // next claim made here then never repeats one that was given out elsewhere. A
+    // closed item is never claimed again, and its row can no longer change.
+    for (id, next) in &lead.items {
+        tx.execute(
+            "UPDATE backlog_items SET claim_fence_epoch=?2 WHERE id=?1 AND claim_fence_epoch<?2
+             AND terminal_receipt_json IS NULL",
+            params![id, next.fence],
+        )?;
+    }
     let stamp = now.to_rfc3339();
     let adopted = i64::try_from(lead.term).map_err(|_| Error::Unavailable)?;
     // Another computer led since, and gave these claims their full time again.
@@ -575,12 +585,12 @@ fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>)
             tx.execute(
                 "UPDATE backlog_items SET status=CASE WHEN ?1 OR status='in_progress' THEN ?2 ELSE status END,
                  claim_owner_host=?3,claim_worker_id=?4,claim_lease_id=?5,claim_expires_at=?6,claim_pr_url=?7,
-                 terminal_receipt_json=?8,claim_fence_epoch=max(claim_fence_epoch,?9),updated_at=?10,
-                 head_sha=coalesce(?12,head_sha),file_scope=CASE WHEN ?13 THEN ?14 ELSE file_scope END
-                 WHERE id=?11",
+                 terminal_receipt_json=?8,updated_at=?9,
+                 head_sha=coalesce(?11,head_sha),file_scope=CASE WHEN ?12 THEN ?13 ELSE file_scope END
+                 WHERE id=?10",
                 params![
                     held || next.receipt.is_some(), next.status, host.filter(|_| held), next.worker,
-                    next.lease_id, expires, next.pr_url, next.receipt, next.fence, stamp, id, next.head_sha,
+                    next.lease_id, expires, next.pr_url, next.receipt, stamp, id, next.head_sha,
                     held, scope
                 ],
             )?;
