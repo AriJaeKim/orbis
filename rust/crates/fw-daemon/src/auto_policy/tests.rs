@@ -460,7 +460,6 @@
             "contract tests for the parser", "impatient record player",
             "design contracts between modules", "document the type contract",
             "change the interface contract", "version the data contract",
-            "describe the service contract",
         ] {
             assert_eq!(risk(prompt), RiskLevel::Normal, "{prompt}");
         }
@@ -469,7 +468,9 @@
             "review our legal contracts", "patient record", "Export the patient's records",
             "open patient_data.csv", "Set up ACH for vendor payouts", "export the patient list",
             "review the lease contract", "legal contract", "review the contract",
-            "sign the service contract", "compare the API contract with the vendor contract",
+            "sign the service contract", "Renew the service contract",
+            "Approve the service contract for signature", "cancel our service contract",
+            "compare the API contract with the vendor contract",
             // Other rules keep prefix matching.
             "rotate the tokens", "session handling", "update the updater", "install it", "release it",
         ] {
@@ -479,15 +480,17 @@
 
     #[test]
     fn custom_rules_keep_prefix_matching_for_ambiguous_words() {
-        let mut policy = AutoPolicy::default();
-        policy.high_risk_rules = vec![HighRiskRule {
-            id: "custom_words".into(),
-            domain: RiskDomain::Custom,
-            label: "Custom words".into(),
-            patterns: vec!["ach".into(), "contract".into(), "patient".into()],
-            enabled: true,
-            action: RiskAction::default(),
-        }];
+        let policy = AutoPolicy {
+            high_risk_rules: vec![HighRiskRule {
+                id: "custom_words".into(),
+                domain: RiskDomain::Custom,
+                label: "Custom words".into(),
+                patterns: vec!["ach".into(), "contract".into(), "patient".into()],
+                enabled: true,
+                action: RiskAction::default(),
+            }],
+            ..AutoPolicy::default()
+        };
         for prompt in ["achieve the goal", "Document the API contract", "wait patiently"] {
             let risk = policy.classify_risk_text(prompt, prompt, &[]).risk_level;
             assert_eq!(risk, RiskLevel::High, "{prompt}");

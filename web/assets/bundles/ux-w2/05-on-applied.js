@@ -69,7 +69,9 @@
         '</summary>' +
         '<div class="fwx-routing-body">' +
           '<div class="setting-desc">Match a task, then pick its primary model and the fallbacks to try next. ' +
-            'Apply saves these rules to the daemon. For a matching task, Auto dispatch tries the models in order and skips any the provider does not serve. If none are served, it uses the Auto Routing tiers. The offload target is saved but not used yet.</div>' +
+            'Apply saves these rules to the daemon. For a matching task, Auto dispatch tries the models in order ' +
+            'and skips any the provider does not serve. If none are served, it uses the Auto Routing tiers. ' +
+            'The offload target is saved but not used yet.</div>' +
           '<div id="fwxRoutingList"></div>' +
           '<button class="keycap-btn fwx-rule-add" type="button" id="fwxRoutingAdd">+ Add Rule</button>' +
         '</div>' +

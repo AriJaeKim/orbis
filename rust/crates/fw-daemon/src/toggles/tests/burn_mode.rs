@@ -250,7 +250,7 @@ fn burn_mode_models_rejects_invalid_model_ids_and_cap_exceeded() {
 #[test]
 fn legacy_model_burn_choice_covers_its_successor_until_overridden() {
     let burn = |models: serde_json::Value| {
-        let store = ToggleStore::new(&crate::storage::tests::temp_root("burn-successor"));
+        let store = ToggleStore::new(crate::storage::tests::temp_root("burn-successor"));
         let patch = serde_json::from_value(serde_json::json!({
             "burn_mode": {"claude": true}, "burn_mode_models": models
         }))
@@ -263,6 +263,7 @@ fn legacy_model_burn_choice_covers_its_successor_until_overridden() {
     };
     assert!(burn(serde_json::json!({})));
     assert!(!burn(serde_json::json!({"claude-sonnet-5-5": false})));
+    assert!(!burn(serde_json::json!({"CLAUDE-SONNET-5-5": false})));
     // Two legacy models map to Sonnet 5.6. "Off" wins.
     assert!(!burn(serde_json::json!({"claude-fable-5-2": true, "claude-sonnet-5-5": false})));
     assert!(burn(serde_json::json!({"claude-sonnet-5-5": false, "claude-sonnet-5-6": true})));

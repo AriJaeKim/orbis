@@ -372,14 +372,14 @@ fn same_word(word: &str, want: &str) -> bool {
 }
 
 /// `contract` in the sense of a legal agreement. An engineering contract is named by the word
-/// next to it, unless a legal term is close by ("sign the service contract").
+/// next to it, unless a legal term is close by ("sign the data contract").
 fn mentions_agreement(words: &[&str]) -> bool {
-    const BEFORE: [&str; 8] =
-        ["api", "type", "interface", "data", "service", "design", "module", "schema"];
+    const BEFORE: [&str; 7] =
+        ["api", "type", "interface", "data", "design", "module", "schema"];
     const AFTER: [&str; 2] = ["test", "testing"];
-    const LEGAL: [&str; 9] = [
-        "sign", "signed", "signing", "legal", "lease", "vendor", "employment", "negotiate",
-        "terminate",
+    const LEGAL: [&str; 14] = [
+        "sign", "signed", "signing", "signature", "legal", "lease", "vendor", "employment",
+        "negotiate", "terminate", "renew", "renewal", "cancel", "approve",
     ];
     const LEGAL_WINDOW_WORDS: usize = 3;
     let listed = |word: &str, list: &[&str]| list.iter().any(|want| same_word(word, want));

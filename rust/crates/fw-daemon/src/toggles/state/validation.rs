@@ -108,8 +108,9 @@ impl ToggleState {
             // A choice saved for a legacy model still covers the model that replaced it.
             // Two legacy models can share a replacement, so "off" wins.
             let mut inherited = self.burn_mode_models.iter().filter_map(|(k, &enabled)| {
-                let current = crate::dispatch_eval::effort_matrix::successor(k);
-                (current != k && current.eq_ignore_ascii_case(trimmed_model)).then_some(enabled)
+                let lower = k.trim().to_ascii_lowercase();
+                let current = crate::dispatch_eval::effort_matrix::successor(&lower);
+                (current != lower && current.eq_ignore_ascii_case(trimmed_model)).then_some(enabled)
             });
             if let Some(first) = inherited.next() {
                 return first && inherited.all(|enabled| enabled);
