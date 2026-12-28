@@ -1,5 +1,6 @@
 //! What a successor or a rollback relies on: the item identity and file scope,
 //! the staged record and version, reserved keys and the witness record.
+use super::backlog_log::ClaimLog;
 use super::backlog_log_tests::{claim, claims, enable, local, peer};
 use super::coordinator::boot_clock_tests::{POLL_MS, advance, link, wait_ttl, witnessed};
 use super::tests::{after_vote, pair, poll, transfer};
@@ -144,6 +145,28 @@ fn a_large_close_receipt_over_an_unconfirmed_claim_does_not_wedge_claims() {
     poll(&a);
     let (status, body) = claim(&a, &ids[1]);
     assert_eq!(status, 200, "{body}");
+    assert_eq!(text(&a, "status", &ids[0]).unwrap(), "done");
+}
+
+#[test]
+fn an_item_closed_on_the_next_leader_is_never_granted_again() {
+    let (a, b) = pair();
+    let ids = enable(&a, 2);
+    enable(&b, 2);
+    let (status, first) = claim(&a, &ids[0]);
+    assert_eq!(status, 200, "{first}");
+    transfer(&a, &b);
+    // The new leader has not applied the claim yet.
+    close(&b, &ids[0], &"\u{1}\"".repeat(1_000));
+    let (status, body) = claim(&b, &ids[1]);
+    assert_eq!(status, 200, "{body}");
+    let ended = b.fence.read().unwrap().local.lease.unwrap().backlog.unwrap().items[&ids[0]].clone();
+    assert_eq!((ended.status.as_str(), &ended.lease_id, ended.fence), ("done", &None, 1));
+    assert!(ended.receipt.unwrap().contains("orbis#1"));
+
+    transfer(&b, &a);
+    let (status, body) = claim(&a, &ids[0]);
+    assert_eq!((status, &body["error"]), (409, &json!("already_terminal")), "{body}");
     assert_eq!(text(&a, "status", &ids[0]).unwrap(), "done");
 }
 
@@ -391,4 +414,45 @@ fn a_leader_that_takes_over_again_restarts_the_held_time_once() {
         let (status, body) = local(&a, &format!("{}/heartbeat", ids[0]), &token(&first));
         assert_eq!(status, 200, "ran_out={ran_out}: {body}");
     }
+}
+
+#[test]
+fn a_token_raised_without_a_new_version_reaches_the_ledger() {
+    let (a, _b) = pair();
+    let ids = enable(&a, 2);
+    for _ in 0..3 {
+        let (status, lease) = claim(&a, &ids[0]);
+        assert_eq!(status, 200, "{lease}");
+        assert_eq!(local(&a, &format!("{}/release", ids[0]), &token(&lease)).0, 200);
+    }
+    let fence = || -> i64 {
+        database(&a)
+            .query_row("SELECT claim_fence_epoch FROM backlog_items WHERE id=?", [&ids[0]], |r| r.get(0))
+            .unwrap()
+    };
+    let version = || -> (i64, i64) {
+        database(&a)
+            .query_row("SELECT term,rev FROM replicated_claims WHERE item_id=?", [&ids[0]], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    };
+    assert_eq!(fence(), 3);
+    let applied = version();
+    // Another member's log has the same record, but gave out one more token.
+    a.fence
+        .change(|state| {
+            let kept = &mut state.local.lease.as_mut()?.backlog;
+            let mut other = kept.clone()?;
+            other.items.get_mut(&ids[0])?.fence = 4;
+            assert!(ClaimLog::absorb(kept, Some(&other)));
+            Some(())
+        })
+        .unwrap();
+    // Any later claim applies the log.
+    let (status, body) = claim(&a, &ids[1]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!((fence(), version()), (4, applied));
+    let (status, lease) = claim(&a, &ids[0]);
+    assert_eq!((status, &lease["claim_fence_epoch"]), (200, &json!(5)), "{lease}");
 }

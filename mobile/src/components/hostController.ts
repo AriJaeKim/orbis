@@ -222,9 +222,11 @@ export class HostController {
 
   select = async (threadId: string) => {
     const { host } = this;
-    if (!host || host.view.threadId === threadId) return;
+    if (!host) return;
     const { uuid } = host.view.profile;
+    // First, so a tap back to the current thread cancels one that is still loading.
     this.selected.set(uuid, threadId);
+    if (host.view.threadId === threadId) return;
     let tail: ThreadPage | null = null;
     try { tail = await host.session.tail(threadId); }
     catch (error) { if (!host.closed) this.update({ error: message(error) }); }

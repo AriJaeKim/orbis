@@ -746,11 +746,11 @@ mod tests {
         let mut host = Host::new("test", true, "online");
         host.stamp(rows.clone());
         let payload = serde_json::to_vec(&json!({"schema_version":1,"hosts":[host]})).unwrap();
-        let peer = remote("Ariels-PC.example", Some((200, payload)));
+        let peer = remote("peer-pc.example", Some((200, payload)));
         assert_eq!(peer.threads.unwrap().len(), 1);
-        assert_eq!(peer.peer_id.as_deref(), Some("Ariels-PC.example"));
+        assert_eq!(peer.peer_id.as_deref(), Some("peer-pc.example"));
         assert_eq!(peer.recent[0].thread_id, "c");
-        assert_eq!(peer.recent[0].host_name, "Ariels-PC");
+        assert_eq!(peer.recent[0].host_name, "peer-pc");
         assert!(!peer.recent[0].is_local);
         assert_eq!(rows[0].model.as_deref(), Some("active"));
         assert_eq!(rows[0].current_activity.as_deref(), Some("Editing files"));

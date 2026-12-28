@@ -2,6 +2,16 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [Unreleased]
+
+### Fixes
+
+- **Backlog claims:** A task closed on the computer that takes over is no longer offered again, and a claim number never goes down when records from linked computers are merged.
+- **Handoffs between computers:** An expired standby copy still refuses a replayed checkpoint, and a computer no longer reports that it mirrors a handoff it has dropped.
+- **Small MCP output limits:** A low `--max-output-bytes` shortens a long answer instead of returning an internal error.
+- **Mobile chats:** Queued follow-ups stay paused when a failed message could not be saved. Tapping back to the open chat cancels one that is still loading.
+- **Maximize usage:** The dashboard says a change was saved only after the daemon confirms it.
+
 ## [0.7.0] - 2026-12-26
 
 **Before you upgrade:** Upgrade linked computers together. `0.7.0` failover leases last 32 seconds and `0.6.0` accepts only 45, so schedules and refills stop in a mixed group. Rolling back needs a few steps first; see the [release checklist](docs/RELEASE_CHECKLIST.md#5-rollback-procedure).

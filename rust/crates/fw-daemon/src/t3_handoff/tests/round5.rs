@@ -1,6 +1,7 @@
 use super::*;
 use outbox::{Backoff, Delivery};
 use runtime::outbox;
+use serde_json::json;
 use std::time::Instant;
 
 const ID: &str = "mcp:launch:example";
@@ -138,4 +139,39 @@ fn a_failed_mirror_tries_only_its_own_cancel() {
     assert_eq!(*probed.borrow(), [B]);
     assert_eq!(notified, [B]);
     assert_eq!(outbox::read(root).unwrap().len(), 1);
+}
+
+#[test]
+fn an_expired_standby_receipt_still_refuses_a_replayed_checkpoint() {
+    let dir = TempDir::new("r5-expired-standby");
+    let root = dir.path();
+    let mut finished = release();
+    finished.checkpoint.active_node = B.into();
+    finished.checkpoint.resumed_thread_id = Some("continued".into());
+    finished.receipt_acked = true;
+    persist(root, finished);
+    assert!(load(root).unwrap().is_empty());
+    for replayed in [record(), release()] {
+        let replayed = Message::Checkpoint(Box::new(replayed));
+        assert_eq!(update(root, |rows| apply(root, rows, B, A, replayed)), Err(STALE));
+    }
+    assert!(load(root).unwrap().is_empty());
+    let mut next = record();
+    next.checkpoint.epoch = release().checkpoint.epoch + 1;
+    let next = Message::Checkpoint(Box::new(next));
+    update(root, |rows| apply(root, rows, B, A, next)).unwrap();
+    assert_eq!(load(root).unwrap().len(), 1);
+}
+
+#[test]
+fn an_acknowledgement_for_a_dropped_mirror_does_not_claim_to_mirror() {
+    let dir = TempDir::new("r5-dropped");
+    let root = dir.path();
+    let mut r = record();
+    r.originated_here = true;
+    let mirror = update(root, |rows| runtime::insert_mirror(root, rows, r)).unwrap();
+    assert_eq!(runtime::confirm_mirror(root, &mirror, Delivery::Stale), Err(STALE));
+    let late = runtime::confirm_mirror(root, &mirror, Delivery::Acked).unwrap();
+    assert_eq!(late, json!({"mirroring":false}));
+    assert!(load(root).unwrap().is_empty());
 }

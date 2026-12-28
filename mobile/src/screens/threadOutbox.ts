@@ -102,6 +102,7 @@ export class ThreadOutbox {
   private disposed = false;
   private heldAt = 0;
   private timer?: ReturnType<typeof setTimeout>;
+  private persisting: Promise<unknown> = Promise.resolve();
   private saves = Promise.resolve();
   private readonly client: OutboxDependencies['client'];
   private readonly durable: OutboxDependencies['durable'];
@@ -148,10 +149,7 @@ export class ThreadOutbox {
   setOnline(online: boolean) {
     if (this.online === online) return;
     this.online = online;
-    if (!online) {
-      clearTimeout(this.timer);
-      return;
-    }
+    if (!online) return clearTimeout(this.timer);
     if (this.state.held && this.state.held !== 'unconfirmed') this.release('held');
     else this.drain();
   }
@@ -280,21 +278,20 @@ export class ThreadOutbox {
     if (!item) return true;
     const rest = without(queue, id);
     const paused = this.state.held === 'unconfirmed';
-    const releasePause = paused && !rest.length && !this.state.saving.length
-      && !this.state.steering;
+    const releasePause = paused && !rest.length && !this.state.saving.length && !this.state.steering;
+    const unsaved = this.unsaved(id);
     // Leave the queue before any await, so no drain can pick this message up.
     this.update({ queue: rest, failed: without(failed, id),
       ...(!rest.length && this.state.held !== 'unconfirmed' && { held: undefined, heldReason: undefined }) });
     try {
       if (paused && this.state.saving.length) await this.saves;
-      await this.durable.discard(id, paused ? {
-        threadId: this.threadId, action: releasePause ? 'release' : 'keep',
+      await this.durable.discard(id, paused || unsaved ? {
+        threadId: this.threadId, action: releasePause && !unsaved ? 'release' : 'keep',
       } : undefined);
     } catch {
-      this.update({ failed: [...this.state.failed, {
-        ...item, needsNewId: failure?.needsNewId ?? false, error: DISCARD_FAILED,
-      }] });
-      if (!failure) void this.persistFailure(id, DISCARD_FAILED);
+      this.update({ failed: [...this.state.failed,
+        { ...item, needsNewId: failure?.needsNewId ?? false, error: DISCARD_FAILED }] });
+      if (!failure || failure.error.endsWith(NOT_PERSISTED)) void this.persistFailure(id, DISCARD_FAILED);
       return false;
     }
     if (releasePause) this.release('held');
@@ -327,7 +324,7 @@ export class ThreadOutbox {
       // Both changes commit together. An ended session keeps the pause.
       try { return await this.durable.discard(id, { threadId: this.threadId, action: 'release' }); }
       catch { /* Still remove the delivered row below. */ }
-    } else if (this.state.held === 'unconfirmed') {
+    } else if (this.state.held === 'unconfirmed' || this.unsaved()) {
       // This row may be the only durable evidence of the pause. Once the saves land,
       // hand it to what is still queued, or a restart sends that without Resume.
       await this.saves;
@@ -362,22 +359,32 @@ export class ThreadOutbox {
       : error instanceof InvalidDaemonResponse ? 'The daemon answered without a usable receipt.'
       : error instanceof Error ? error.message : 'Request failed.';
     const text = detail + (selfExplanatory(error) ? '' : notSent ? ' Not sent.' : UNCONFIRMED);
+    // The write of an earlier failure may still fail. Then only this row can hold its pause.
+    const paused = this.state.held === 'unconfirmed' || this.unsaved();
     this.update({
       failed: [...this.state.failed, { ...item, needsNewId: !!conflictCode, error: text }],
       // A pending steer can still be refused and return to the queue.
       held: this.state.queue.length || this.state.saving.length || this.state.steering?.steerFor === item.id ? 'unconfirmed' : undefined,
       heldReason: undefined,
     });
-    void this.persistFailure(item.id, conflictCode ?? text);
+    void this.persistFailure(item.id, conflictCode ?? text, paused);
   }
 
   // Storage runs one write at a time, so a Retry or Cancel tapped now lands after this.
-  private async persistFailure(id: string, error: string) {
-    try { await this.durable.markFailed(id, error, this.state.held === 'unconfirmed'); }
-    catch {
+  private persistFailure(id: string, error: string, paused = false) {
+    const write = this.durable.markFailed(id, error, paused || this.state.held === 'unconfirmed').catch(() => {
       this.update({ failed: this.state.failed.map(item =>
         item.id === id && !item.error.endsWith(NOT_PERSISTED) ? { ...item, error: item.error + NOT_PERSISTED } : item) });
-    }
+    });
+    this.persisting = Promise.all([this.persisting, write]);
+  }
+
+  /** An unsaved failure is sent again after a restart unless another row keeps its pause. */
+  private unsaved = (except?: string) => this.state.failed.some(item => item.id !== except && item.error.endsWith(NOT_PERSISTED));
+
+  private async failuresSaved() {
+    for (let seen; seen !== this.persisting;) await (seen = this.persisting);
+    return !this.unsaved();
   }
 
   private hold(item: Submission, held: 'busy' | 'unreached', heldReason?: string) {
@@ -452,7 +459,7 @@ export class ThreadOutbox {
       }
       transmitting = true;
       const { status } = await this.client.steerThread(this.threadId, item.text, item.id, item.steerFor);
-      const atomic = finalPause();
+      const atomic = await this.failuresSaved() && finalPause();
       // Drop the hold before the await, so a message submitted meanwhile is not covered by it.
       if (atomic) this.update({ held: undefined });
       await this.discard(item.id, atomic);
@@ -484,7 +491,7 @@ export class ThreadOutbox {
     const waiting = this.state.queue.length || this.state.saving.length;
     this.update({ steering: undefined, held: waiting ? this.state.held : undefined });
     // The pause also covers a parent that failed while this follow-up was settling.
-    if (release && !waiting) {
+    if (release && !waiting && await this.failuresSaved() && this.state.held !== 'unconfirmed') {
       try { await this.durable.resumeThread(this.threadId); }
       catch { /* A restart pauses the thread again, which is safe. */ }
     }

@@ -230,6 +230,17 @@ test('a slow turn blocks neither another thread nor another host, and its late r
   await until(() => view().unsent === 0, 'last reply');
 });
 
+test('tapping back to the current thread cancels one that is still loading', async t => {
+  const { controller, view } = await network(t).seeded(1);
+  assert.equal(view().threadId, 'shared');
+  const loading = controller.select('only-1');
+  await controller.select('shared');
+  await loading;
+  assert.equal(view().threadId, 'shared');
+  await controller.select('only-1');
+  assert.equal(view().threadId, 'only-1');
+});
+
 test('a failed switch keeps the current host, and deleting the active host moves to a remaining one', async t => {
   const { seeded, f } = network(t);
   const { controller, view } = await seeded(2);

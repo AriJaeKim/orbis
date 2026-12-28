@@ -448,6 +448,10 @@ impl McpServer {
                 }
                 let compact_call = is_compact_call(tool_name, &args_map);
                 let now = self.now_secs();
+                // The frame carries both structured JSON and an escaped text copy.
+                let framing = tool_result(id_val.clone(), "", Value::Null, false).to_string().len() + 1;
+                let frame_budget = self.config.max_output_bytes.saturating_sub(framing) / 3;
+                let text_budget = opts.max_tool_text_bytes.min(frame_budget);
                 #[cfg(test)]
                 let call_outcome = if let Some((_, handler)) = self
                     .test_tools
@@ -465,7 +469,7 @@ impl McpServer {
                         self.config.pinned_agent.as_deref(),
                         now,
                         self.config.permission_mode.as_deref(),
-                        opts.max_tool_text_bytes,
+                        text_budget,
                     )
                 };
                 #[cfg(not(test))]
@@ -478,7 +482,7 @@ impl McpServer {
                     self.config.pinned_agent.as_deref(),
                     now,
                     self.config.permission_mode.as_deref(),
-                    opts.max_tool_text_bytes,
+                    text_budget,
                 );
                 trace.set_success(call_outcome.as_ref().is_ok_and(|output| !output.is_error));
                 match call_outcome {
@@ -497,13 +501,8 @@ impl McpServer {
                         }
                         let mut is_error = output.is_error;
                         if tool_name == "message_poll" && !is_error {
-                            // The frame carries both structured JSON and an escaped text copy.
-                            let framing = tool_result(id_val.clone(), "", Value::Null, false)
-                                .to_string().len() + 1;
-                            let frame_budget = self.config.max_output_bytes.saturating_sub(framing) / 3;
-                            let budget = opts.max_tool_text_bytes.min(frame_budget);
                             let since = args_map.get("since").and_then(Value::as_u64).unwrap_or(0);
-                            is_error = !message_tools::fit_poll_page(&mut payload, since, budget);
+                            is_error = !message_tools::fit_poll_page(&mut payload, since, text_budget);
                         }
                         let Ok(text) = encode_compact_string(&payload) else {
                             return Some(jsonrpc_error(id_val, ERR_INTERNAL, "internal error"));
@@ -518,7 +517,7 @@ impl McpServer {
                                 // still applies.
                                 (text, payload)
                             } else {
-                                bound_tool_answer(payload, text, opts.max_tool_text_bytes)
+                                bound_tool_answer(payload, text, text_budget)
                             };
                         Some(tool_result(id_val, &text, structured, is_error))
                     }

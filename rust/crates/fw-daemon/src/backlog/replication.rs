@@ -24,6 +24,11 @@ type Reply = (u16, Value);
 
 /// Keeps room in the claim log for every live claim to complete.
 const MAX_PR_URL_BYTES: usize = 256;
+/// Stored size of the receipt sent for an item that was closed outside its claim.
+/// With the link and head commit it stays inside the log's settlement reserve.
+const MAX_CLOSE_RECEIPT_BYTES: usize = 1024;
+/// What is kept of the reference and of the note when that receipt is too long.
+const MAX_CLOSE_TEXT_BYTES: usize = 256;
 /// Wait for a writer while reading unpublished records.
 const PENDING_READ_TIMEOUT_MS: u64 = 1_000;
 /// Attempts at a claim while other claims keep ending under it.
@@ -347,26 +352,61 @@ fn time_left(end: i64, now: i64) -> i64 {
     end.saturating_sub(now).clamp(0, MAX_LEASE_TTL_S * 1000)
 }
 
+/// The record for an item that is closed here while the log still holds its claim.
+/// The full receipt stays in this ledger. A long one is shortened for the others.
+fn closed(mut next: ClaimRecord) -> Result<ClaimRecord> {
+    let escaped = |c: char| c.is_control() || matches!(c, '"' | '\\');
+    let brief = |text: &str| {
+        let mut kept = String::new();
+        for c in text.chars().map(|c| if escaped(c) { ' ' } else { c }) {
+            if kept.len() + c.len_utf8() > MAX_CLOSE_TEXT_BYTES {
+                break;
+            }
+            kept.push(c);
+        }
+        let kept = kept.trim();
+        if kept.is_empty() { "shortened".to_owned() } else { kept.to_owned() }
+    };
+    (next.node, next.worker, next.lease_id, next.ttl_ms) = (None, None, None, None);
+    next.scope = None;
+    next.pr_url = next
+        .pr_url
+        .filter(|url| !url.is_empty() && url.len() <= MAX_PR_URL_BYTES && !url.contains(escaped));
+    let text = next.receipt.take().ok_or(Error::Unavailable)?;
+    let stored = serde_json::to_vec(&text).map_err(|_| Error::Unavailable)?.len();
+    next.receipt = Some(if stored <= MAX_CLOSE_RECEIPT_BYTES {
+        text
+    } else {
+        let mut receipt: TerminalReceipt = serde_json::from_str(&text).map_err(|_| Error::Unavailable)?;
+        receipt.reference = brief(&receipt.reference);
+        receipt.note = brief(&receipt.note);
+        serde_json::to_string(&receipt).map_err(|_| Error::Unavailable)?
+    });
+    Ok(next)
+}
+
 /// Publishes the end of each claim that the log still holds but this ledger no
-/// longer does (expired or closed), so it stops taking room. The item and its
-/// claim token stay in the log. Call it after `adopt`.
+/// longer does (expired or closed), so it stops taking room. A closed item is
+/// published as closed: as `todo`, a later leader could grant it again. The item
+/// and its claim token stay in the log. Call it after `adopt`.
 fn retire(
     balancer: &WorkloadBalancer, shared: &Mutex<Ledger>, lead: &Leadership,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<bool> {
     let ended = with(shared, |tx| {
-        distributed_claims::sweep(tx, clock())?;
+        let now = distributed_claims::sweep(tx, clock())?.timestamp_millis();
         let mut ended = BTreeMap::new();
         for (id, held) in lead.items.iter().filter(|(_, r)| r.lease_id.is_some()) {
-            let fence = tx
+            let found = tx
                 .query_row(
-                    "SELECT claim_fence_epoch FROM backlog_items WHERE id=? AND claim_lease_id IS NULL",
+                    "SELECT claim_fence_epoch,terminal_receipt_json IS NOT NULL FROM backlog_items
+                     WHERE id=? AND claim_lease_id IS NULL",
                     [id],
-                    |r| r.get::<_, i64>(0),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
                 )
                 .optional()?;
-            let Some(fence) = fence else { continue };
-            let mut next = held.clone();
+            let Some((fence, terminal)) = found else { continue };
+            let mut next = if terminal { closed(record(tx, id, now)?)? } else { held.clone() };
             (next.term, next.rev, next.fence) = (lead.term, held.rev.saturating_add(1), held.fence.max(fence));
             (next.node, next.worker, next.lease_id, next.ttl_ms) = (None, None, None, None);
             next.scope = None;
@@ -494,6 +534,16 @@ fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>)
             retaken.push((id, next));
         }
     }
+    // `absorb` can raise a token without a new version, so take every token. The
+    // next claim made here then never repeats one that was given out elsewhere. A
+    // closed item is never claimed again, and its row can no longer change.
+    for (id, next) in &lead.items {
+        tx.execute(
+            "UPDATE backlog_items SET claim_fence_epoch=?2 WHERE id=?1 AND claim_fence_epoch<?2
+             AND terminal_receipt_json IS NULL",
+            params![id, next.fence],
+        )?;
+    }
     let stamp = now.to_rfc3339();
     let adopted = i64::try_from(lead.term).map_err(|_| Error::Unavailable)?;
     // Another computer led since, and gave these claims their full time again.
@@ -516,7 +566,7 @@ fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>)
         event(tx, id, &stamp, "lease_adopted")?;
     }
     for (id, next, terminal) in newer {
-        // A closed item never reopens.
+        // A closed item never reopens. `retire` tells the group that it is closed.
         if !terminal {
             let held = next.lease_id.is_some();
             let host = next.node.as_ref().map(|node| {
@@ -535,12 +585,12 @@ fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>)
             tx.execute(
                 "UPDATE backlog_items SET status=CASE WHEN ?1 OR status='in_progress' THEN ?2 ELSE status END,
                  claim_owner_host=?3,claim_worker_id=?4,claim_lease_id=?5,claim_expires_at=?6,claim_pr_url=?7,
-                 terminal_receipt_json=?8,claim_fence_epoch=max(claim_fence_epoch,?9),updated_at=?10,
-                 head_sha=coalesce(?12,head_sha),file_scope=CASE WHEN ?13 THEN ?14 ELSE file_scope END
-                 WHERE id=?11",
+                 terminal_receipt_json=?8,updated_at=?9,
+                 head_sha=coalesce(?11,head_sha),file_scope=CASE WHEN ?12 THEN ?13 ELSE file_scope END
+                 WHERE id=?10",
                 params![
                     held || next.receipt.is_some(), next.status, host.filter(|_| held), next.worker,
-                    next.lease_id, expires, next.pr_url, next.receipt, next.fence, stamp, id, next.head_sha,
+                    next.lease_id, expires, next.pr_url, next.receipt, stamp, id, next.head_sha,
                     held, scope
                 ],
             )?;

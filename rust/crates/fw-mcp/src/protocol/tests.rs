@@ -176,3 +176,24 @@ fn tools_call_rejects_nul_revealed_by_argument_coercion() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_large_answer_is_cut_to_fit_a_small_output_frame() {
+    const FRAME: usize = 65_536;
+    let mut config = ServerConfig::eager(PathBuf::new());
+    config.max_output_bytes = FRAME;
+    let mut server = McpServer::new(config);
+    server.register_test_tool(
+        json!({"name":"large","description":"Large quoted answer",
+            "inputSchema":{"type":"object","properties":{}}}),
+        // Under the default text cap. Every quote doubles again in the text copy.
+        |_| Ok(ToolOutput { payload: json!({"available":true, "text":"\"".repeat(40_000)}), is_error:false }),
+    );
+    let response = server.handle_value(json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"large","arguments":{}}
+    })).unwrap();
+    assert_eq!(response["result"]["structuredContent"]["truncated"], true);
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.ends_with(crate::compact::TRUNCATION_MARKER));
+    crate::strict_json::encode_frame(&response, FRAME).expect("the answer fits the frame");
+}

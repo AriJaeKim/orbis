@@ -144,6 +144,12 @@ impl ClaimLog {
             && Self::fits(&self.items, false)
     }
 
+    /// Whether two records of one version differ in nothing but the token, which
+    /// `absorb` can raise above the one the record was written with.
+    fn same_event(a: &ClaimRecord, b: &ClaimRecord) -> bool {
+        *a == ClaimRecord { fence: a.fence, ..b.clone() }
+    }
+
     /// Nothing in `prior` is lost, rewritten or moved backwards.
     pub(super) fn covers(next: Option<&Self>, prior: Option<&Self>) -> bool {
         let Some(prior) = prior else { return true };
@@ -151,15 +157,17 @@ impl ClaimLog {
             next.term >= prior.term
                 && prior.items.iter().all(|(id, old)| {
                     next.items.get(id).is_some_and(|new| {
-                        new == old
-                            || (new.version() > old.version() && new.fence >= old.fence && new.item == old.item)
+                        new.fence >= old.fence
+                            && new.item == old.item
+                            && (new.version() > old.version() || Self::same_event(new, old))
                     })
                 })
         })
     }
 
     /// `false` if the two hold different records under one version, disagree on
-    /// what an ID names, or do not fit the claim budget together.
+    /// what an ID names, or do not fit the claim budget together. The newer record
+    /// wins, but each token stays at the highest value either log has given out.
     pub(super) fn absorb(kept: &mut Option<Self>, other: Option<&Self>) -> bool {
         let Some(other) = other else { return true };
         let kept = kept.get_or_insert_with(|| other.clone());
@@ -169,11 +177,13 @@ impl ClaimLog {
             if record.item != entry.item {
                 return false;
             }
+            let fence = entry.fence.max(record.fence);
             if record.version() > entry.version() {
                 entry.clone_from(record);
-            } else if record.version() == entry.version() && record != entry {
+            } else if record.version() == entry.version() && !Self::same_event(record, entry) {
                 return false;
             }
+            entry.fence = fence;
         }
         Self::fits(&kept.items, false)
     }

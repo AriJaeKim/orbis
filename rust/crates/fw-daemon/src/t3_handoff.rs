@@ -261,7 +261,19 @@ fn commit_rows(
     if let Some(epoch) = retiring.map(|r| r.checkpoint.epoch).max() {
         watermark::retire(root, epoch)?;
     }
-    rows.retain(|r| !expired(r));
+    // A standby remembers the epoch, so a late replay cannot recreate the mirror.
+    // Without room for that mark the row itself stays as the memory.
+    let mut unmarked = Vec::new();
+    for r in rows.iter().filter(|r| !r.originated_here && expired(r)) {
+        let c = &r.checkpoint;
+        match watermark::record(root, &c.source_node, &c.source_thread_id, c.epoch) {
+            Err("t3_cancel_capacity") => unmarked.push(c.source_thread_id.clone()),
+            other => other?,
+        }
+    }
+    rows.retain(|r| {
+        !expired(r) || !r.originated_here && unmarked.contains(&r.checkpoint.source_thread_id)
+    });
     validate(rows)?;
     let kept: Vec<&Record> = rows.iter().filter(|r| !r.dismissed).collect();
     let bytes = serde_json::to_vec(&kept).map_err(|_| UNAVAILABLE)?;
