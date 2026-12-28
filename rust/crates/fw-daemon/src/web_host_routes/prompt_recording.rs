@@ -28,7 +28,9 @@ pub(super) fn record_prompt<'a>(
     explicit: Option<&mut AutoRoutePolicy>,
     mut deferred: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
-    let frozen_bytes = core.len();
+    let frozen_bytes = config
+        .and_then(|cfg| cfg.frozen_context.as_ref())
+        .map(|_| core.len());
     // An Auto primary with eligible fallback peers or a classified primary names only
     // the first attempt. Dispatch checks each candidate's window on a private copy.
     let classified = config.is_some_and(|cfg| cfg.scheduled_compute.is_some());
@@ -127,7 +129,12 @@ pub(super) fn record_prompt<'a>(
                             resolved.history = history;
                             Some(window)
                         }
-                        Ok(None) => None,
+                        Ok(None) => {
+                            if frozen_bytes.is_some() {
+                                apply_thread_epoch(&thread, &mut resolved.history);
+                            }
+                            None
+                        }
                         Err(response) => return Err(response),
                     };
                     // A changed batch or restart continuation needs its own message and run ID.

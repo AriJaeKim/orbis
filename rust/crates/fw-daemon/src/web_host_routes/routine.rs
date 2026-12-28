@@ -193,36 +193,49 @@ pub(super) fn refit_supplement(request: &mut ResolvedPromptRequest, raw_bytes: u
     Ok(())
 }
 
-/// Replay append epochs so a rebuilt thread keeps the same cut until the next
-/// crossing. Protected messages have already been charged against the budget.
-fn select_history(history: &mut Vec<ChatMessage>, budget: usize) {
-    let high = budget.saturating_mul(85) / 100;
-    let low = budget.saturating_mul(60) / 100;
-    let mut cut = 0;
+/// Replay both limits before taking a suffix. A sliding suffix alone loses the
+/// previous eviction boundary. Keep a single fitting turn even above low water.
+pub(crate) fn epoch_len(sizes: impl Iterator<Item = usize>, bytes: usize, items: usize) -> usize {
+    let mut retained = std::collections::VecDeque::new();
     let mut used = 0;
-    for message in history.iter().filter(|m| !m.protected()) {
-        used += message.content.len();
-        if used > high {
-            while used > low {
-                let oldest = &history[cut];
-                if !oldest.protected() {
-                    used -= oldest.content.len();
+    for size in sizes {
+        retained.push_back(size);
+        used += size;
+        if used > bytes.saturating_mul(85) / 100 || retained.len() > items.saturating_mul(85) / 100 {
+            while used > bytes.saturating_mul(60) / 100 || retained.len() > items.saturating_mul(60) / 100 {
+                if retained.len() == 1 && size <= bytes && items > 0 {
+                    break;
                 }
-                cut += 1;
+                used -= retained.pop_front().unwrap();
             }
         }
     }
-    let mut index = 0;
+    retained.len()
+}
+
+fn select_history(history: &mut Vec<ChatMessage>, budget: usize) {
+    let sizes = history.iter().filter(|m| !m.protected()).map(|m| m.content.len());
+    let mut skip = sizes.clone().count() - epoch_len(sizes, budget, usize::MAX);
     history.retain(|message| {
-        let keep = index >= cut || message.protected();
-        index += 1;
-        keep
+        if message.protected() || skip == 0 {
+            return true;
+        }
+        skip -= 1;
+        false
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newest_fitting_turn_survives_low_water_eviction() {
+        let newest = ChatMessage::assistant("b".repeat(65));
+        let mut history = vec![ChatMessage::user("a".repeat(25)), newest.clone()];
+        select_history(&mut history, 100);
+        assert_eq!(history, [newest]);
+    }
 
     #[test]
     fn rebuilt_history_advances_only_at_epoch_boundaries() {
