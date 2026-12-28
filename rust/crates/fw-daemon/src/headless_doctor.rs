@@ -11,6 +11,7 @@ use crate::{
     },
     schedules::{SCHEDULES_FILE_NAME, ScheduleStore},
     storage::regular_exists_no_follow,
+    toggles::ToggleStore,
     tailscale::{SystemTailscaleProbe, TailscaleProbe, TailscaleProbeError, collect_status},
 };
 use fw_core::headless_doctor::{
@@ -24,6 +25,8 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+const RAG_INDEX_FILE_NAME: &str = "symbols.sqlite3";
 
 /// One doctor run: the JSON result and the matching human-readable table.
 pub struct DoctorRun {
@@ -41,7 +44,51 @@ pub fn run(state_dir: &Path) -> DoctorRun {
         state_dir,
         skill_dir.as_deref().unwrap_or(Path::new(".")),
     );
-    run_with(state_dir, index.as_deref(), &SystemTailscaleProbe)
+    let mut run = run_with(state_dir, index.as_deref(), &SystemTailscaleProbe);
+    // The index of the default install sits beside its state folder, not inside it.
+    let default_install = skill_dir.is_some()
+        && (skill_dir == fw_dir || skill_dir == fw_core::skill_dir::default_skill_dir());
+    let mut hints = reserve_hints(state_dir);
+    if !default_install {
+        hints.extend(fw_dir.and_then(|fw_dir| rag_state_dir_hint(state_dir, &fw_dir)));
+    }
+    add_hints(&mut run, &hints);
+    run
+}
+
+/// Hints never change `ok` or the check counts.
+fn add_hints(run: &mut DoctorRun, hints: &[String]) {
+    run.json["hints"] = json!(hints);
+    for hint in hints {
+        run.table = format!("{}\nHint: {hint}\n", run.table.trim_end());
+    }
+}
+
+/// A daemon with its own `--state-dir` reads `<state_dir>/index/`, not the default index.
+fn rag_state_dir_hint(state_dir: &Path, default_fw_dir: &Path) -> Option<String> {
+    let own = state_dir.join("index").join(RAG_INDEX_FILE_NAME);
+    let default = default_fw_dir.join("index").join(RAG_INDEX_FILE_NAME);
+    let missing = own != default && matches!(regular_exists_no_follow(&own), Ok(false));
+    (missing && matches!(regular_exists_no_follow(&default), Ok(true))).then(|| {
+        format!(
+            "--state-dir is isolated: no RAG index at {}, but the default index exists at {}. \
+             To use it here, stop the daemon and copy the folder {} to {}.",
+            own.display(),
+            default.display(),
+            default_fw_dir.join("index").display(),
+            state_dir.join("index").display(),
+        )
+    })
+}
+
+fn reserve_hints(state_dir: &Path) -> Vec<String> {
+    // An unreadable toggle store is reported by the daemon itself.
+    let toggles = ToggleStore::new(state_dir).load().unwrap_or_default();
+    toggles
+        .provider_pacing
+        .iter()
+        .filter_map(|(name, pacing)| Some(format!("{name}: {}", pacing.reserve_5h_warning()?)))
+        .collect()
 }
 
 fn run_with(state_dir: &Path, index: Option<&Path>, tailscale: &dyn TailscaleProbe) -> DoctorRun {
@@ -228,6 +275,45 @@ mod tests {
             }})),
             Some(vec!["claude".to_owned()])
         );
+    }
+
+    #[test]
+    fn isolated_state_dir_without_an_index_gets_a_non_fatal_copy_hint() {
+        let default = TempDir::new("fw-doctor-default-fw");
+        let state = TempDir::new("fw-doctor-isolated");
+        assert_eq!(rag_state_dir_hint(state.path(), default.path()), None);
+
+        fs::create_dir_all(default.path().join("index")).unwrap();
+        fs::write(default.path().join("index").join(RAG_INDEX_FILE_NAME), b"db").unwrap();
+        let hint = rag_state_dir_hint(state.path(), default.path()).unwrap();
+        for dir in [default.path(), state.path()] {
+            assert!(hint.contains(&dir.join("index").display().to_string()), "{hint}");
+        }
+        assert_eq!(rag_state_dir_hint(default.path(), default.path()), None);
+
+        let mut run = run_with(state.path(), None, &OFFLINE);
+        let (ok, report) = (run.json["ok"].clone(), run.json["report"].clone());
+        add_hints(&mut run, std::slice::from_ref(&hint));
+        assert_eq!(run.json["hints"], json!([hint]));
+        assert!(run.table.ends_with(&format!("Hint: {hint}\n")));
+        assert_eq!((&run.json["ok"], &run.json["report"]), (&ok, &report));
+
+        fs::create_dir_all(state.path().join("index")).unwrap();
+        fs::write(state.path().join("index").join(RAG_INDEX_FILE_NAME), b"db").unwrap();
+        assert_eq!(rag_state_dir_hint(state.path(), default.path()), None);
+    }
+
+    #[test]
+    fn a_large_saved_5h_reserve_is_hinted() {
+        let dir = TempDir::new("fw-doctor-reserve");
+        assert!(reserve_hints(dir.path()).is_empty());
+        let patch = serde_json::from_value(json!({"provider_pacing": {
+            "claude": {"reserve_5h_pct": 90.0}, "codex": {"reserve_5h_pct": 50.0}
+        }}));
+        ToggleStore::new(dir.path()).apply_patch(&patch.unwrap(), 1).unwrap();
+        let hints = reserve_hints(dir.path());
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert!(hints[0].starts_with("claude: ") && hints[0].contains("stop at 10% used"));
     }
 
     #[test]

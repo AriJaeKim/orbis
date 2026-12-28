@@ -417,7 +417,8 @@
 
   var PACING_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"], ["bonsai", "Bonsai"], ["ollama", "Ollama"]];
   var PACING_MODES = window.ORBIS_PACING_MODES.map(function (m) { return [m.wire, m.label]; });
-  var PACING_DEFAULT = { mode: "auto", reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: null };
+  var PACING_DEFAULT = { mode: "auto", reserve_5h_pct: 15, hard_cap_pct: 85, max_streams: null };
+  var RESERVE_WARN_PCT = 50; // Same limit as RESERVE_5H_WARN_PCT in toggles/providers.rs.
   var RESET_BURN_DISABLED_MINS = 0;
   var DEMO_RESET_BURN_MAX_MINS = 180;
 

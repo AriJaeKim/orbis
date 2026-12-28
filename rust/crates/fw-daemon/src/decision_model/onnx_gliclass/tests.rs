@@ -111,6 +111,7 @@ fn write_two_label_policy(store: &crate::auto_policy::AutoPolicyStore) {
     policy.categories.truncate(2);
     for (category, id) in policy.categories.iter_mut().zip(["low", "high"]) {
         category.id = id.into();
+        category.classifier_label = Some(id.into());
         category.allowed_providers = vec!["cloud".into()];
     }
     fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
@@ -248,8 +249,10 @@ fn assert_auto_classify_route(
         const FIXTURE_LABELS: usize = 2;
         policy.categories.truncate(FIXTURE_LABELS);
         policy.categories[0].id = first.into();
+        policy.categories[0].classifier_label = Some(first.into());
         policy.categories[0].allowed_providers = vec!["codex".into()];
         policy.categories[1].id = label.into();
+        policy.categories[1].classifier_label = Some(label.into());
         policy.categories[1].allowed_providers = vec!["cloud".into(), "colab".into()];
         fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
         let response = post_classify(&store, br#"{"prompt":"notes"}"#);
@@ -299,15 +302,15 @@ fn assert_auto_classify_route(
         assert_eq!(body["fallback_reason"], "prediction_unavailable");
         assert_eq!(body.get("confidence"), Some(&serde_json::Value::Null));
 
-        // Even a confident model escalation cannot rewrite deterministic risk.
+        // The model is never offered the sensitive label, so it cannot pick it: one
+        // label for two logits abstains and the deterministic category stays.
         let escalated = classify("low", CATEGORY_HIGH_RISK_SENSITIVE);
         assert_eq!(escalated["risk_level"], "normal");
         assert_eq!(escalated["suggested_category"], "low");
-        assert_eq!(escalated["fallback_reason"], "model_escalated");
+        assert_eq!(escalated["fallback_reason"], "prediction_unavailable");
         assert_eq!(escalated.get("confidence"), Some(&serde_json::Value::Null));
-        // Logits [2, 3] select the sensitive label below the confidence threshold.
         let uncertain = classify("mid", CATEGORY_HIGH_RISK_SENSITIVE);
-        assert_eq!(uncertain["fallback_reason"], "low_confidence");
+        assert_eq!(uncertain["fallback_reason"], "prediction_unavailable");
         assert_eq!(uncertain["suggested_category"], "mid");
         assert_eq!(uncertain.get("confidence"), Some(&serde_json::Value::Null));
         let protected = post_classify(&store, br#"{"prompt":"notes","touched_paths":["auth.rs"]}"#);

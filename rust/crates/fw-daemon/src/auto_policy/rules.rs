@@ -251,6 +251,21 @@ pub fn default_high_risk_rules() -> Vec<HighRiskRule> {
     ]
 }
 
+/// Outcome phrases for the prediction model. High-risk work has none: only the
+/// deterministic rules may select it.
+#[cfg(any(test, feature = "onnx-decision"))]
+fn default_classifier_label(category_id: &str) -> Option<&'static str> {
+    Some(match category_id {
+        CATEGORY_GENERAL_CHAT => "Answer a casual question or explain a concept",
+        CATEGORY_WRITING_COMMS => "Write, rewrite, summarize or edit prose",
+        CATEGORY_RESEARCH_ANALYSIS => "Investigate evidence, compare options or design a solution",
+        CATEGORY_CODING_REFACTORING => "Create or modify source code to implement a change",
+        CATEGORY_REVIEW_QA => "Inspect existing work for defects and report findings",
+        CATEGORY_TESTING_VERIFICATION => "Run checks, reproduce failures or verify regressions",
+        _ => return None,
+    })
+}
+
 /// Default 7-category Auto Mode routing matrix.
 #[must_use]
 pub fn default_task_categories() -> Vec<TaskCategory> {
@@ -258,42 +273,49 @@ pub fn default_task_categories() -> Vec<TaskCategory> {
         TaskCategory {
             id: CATEGORY_GENERAL_CHAT.into(),
             label: "General / Chat".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_WRITING_COMMS.into(),
             label: "Writing & Comms".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_RESEARCH_ANALYSIS.into(),
             label: "Research & Analysis".into(),
+            classifier_label: None,
             allowed_providers: vec!["colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_CODING_REFACTORING.into(),
             label: "Coding & Refactoring".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_REVIEW_QA.into(),
             label: "Review & QA".into(),
+            classifier_label: None,
             allowed_providers: vec!["cloud".into(), "colab".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_TESTING_VERIFICATION.into(),
             label: "Testing & Verification".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_HIGH_RISK_SENSITIVE.into(),
             label: "High-Risk / Sensitive".into(),
+            classifier_label: None,
             allowed_providers: vec!["cloud".into()],
             custom: false,
         },
@@ -344,13 +366,52 @@ fn is_test_path(path_lower: &str) -> bool {
         })
 }
 
+/// Phrases that make an ambiguous word high-risk. Saved policies contain the bare words,
+/// so they are narrowed here rather than in the default rules.
+fn ambiguous_phrases(pattern: &str) -> Option<&'static [[&'static str; 2]]> {
+    Some(match pattern {
+        "ach" => &[
+            ["ach", "transfer"], ["ach", "payment"], ["ach", "debit"], ["ach", "credit"],
+            ["ach", "deposit"], ["ach", "withdrawal"], ["ach", "routing"],
+        ],
+        "contract" => &[
+            ["legal", "contract"], ["sign", "contract"], ["signed", "contract"],
+            ["signing", "contract"], ["contract", "signing"], ["contract", "signature"],
+            ["employment", "contract"], ["vendor", "contract"], ["contract", "negotiation"],
+            ["terminate", "contract"], ["contract", "termination"],
+        ],
+        "patient" => &[
+            ["patient", "record"], ["patient", "data"], ["patient", "chart"],
+            ["patient", "information"], ["patient", "history"], ["patient", "diagnosis"],
+        ],
+        _ => return None,
+    })
+}
+
+/// Whole adjacent words, ignoring articles, possessives and a plural `s`.
+fn contains_phrase(haystack: &str, phrases: &[[&str; 2]]) -> bool {
+    const SKIPPED: [&str; 9] = ["a", "an", "the", "this", "that", "our", "my", "your", "s"];
+    let words: Vec<&str> = haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty() && !SKIPPED.contains(word))
+        .collect();
+    let same = |word: &str, want: &str| word == want || word.strip_suffix('s') == Some(want);
+    words
+        .windows(2)
+        .any(|pair| phrases.iter().any(|want| same(pair[0], want[0]) && same(pair[1], want[1])))
+}
+
 /// Match `pattern` (already trimmed & lowercase) against `haystack` (already lowercase).
 /// Purely alphanumeric patterns require a left word boundary (prefix match) so e.g.
 /// `"tax"` does not match `"syntax"`, while `"auth"` catches `"authentication"` and
 /// `"token"` catches `"tokens"` (preferring safe recall over silent high-risk misses).
+/// Words in [`ambiguous_phrases`] match only as part of a listed phrase.
 fn pattern_matches_text(pattern: &str, haystack: &str) -> bool {
     if pattern.is_empty() || haystack.is_empty() {
         return false;
+    }
+    if let Some(phrases) = ambiguous_phrases(pattern) {
+        return contains_phrase(haystack, phrases);
     }
     let require_left_boundary = pattern.bytes().all(is_word_char);
     if !require_left_boundary {

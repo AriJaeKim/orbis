@@ -59,11 +59,7 @@ pub(super) fn reading(
     let reserve = settings
         .filter_map(|p| p.reserve_5h_pct)
         .fold(0.0, f64::max);
-    let authorized_cap = if pacing::raises_cap(modes, t, key) {
-        100.0
-    } else {
-        eval::WORKER_CAP_PCT
-    };
+    let authorized_cap = pacing::WORKER_HARD_CAP_PCT;
     let (short_cap, weekly_cap) = eval::provider_caps(providers, kind);
     let window = |q: QuotaWindow, configured: Option<f64>, reserved: &str| {
         Some(Window {

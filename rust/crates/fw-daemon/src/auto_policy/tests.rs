@@ -385,6 +385,7 @@
         categories.push(TaskCategory {
             id: "firmware_ops".into(),
             label: "Firmware Ops".into(),
+            classifier_label: Some("Flash or update device firmware".into()),
             allowed_providers: vec!["cloud".into(), "local".into()],
             custom: true,
         });
@@ -444,6 +445,32 @@
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_words_are_high_risk_only_in_a_whole_word_phrase() {
+        let policy = AutoPolicy::default();
+        // Saved policies and defaults both still list the bare words.
+        for word in ["ach", "contract", "patient"] {
+            assert!(policy.high_risk_rules.iter().any(|r| r.patterns.iter().any(|p| p == word)));
+        }
+        let risk = |prompt: &str| policy.classify_risk_text(prompt, prompt, &[]).risk_level;
+        for prompt in [
+            "achieve the goal", "Reach each cache", "Document the API contract",
+            "contract tests for the parser", "Be patient with slow machines",
+            "impatient record player", "design contracts between modules",
+        ] {
+            assert_eq!(risk(prompt), RiskLevel::Normal, "{prompt}");
+        }
+        for prompt in [
+            "ACH transfer", "Send two ACH payments", "sign contract", "Sign the contract today",
+            "review our legal contracts", "patient record", "Export the patient's records",
+            "open patient_data.csv",
+            // Other rules keep prefix matching.
+            "rotate the tokens", "session handling", "update the updater", "install it", "release it",
+        ] {
+            assert_eq!(risk(prompt), RiskLevel::High, "{prompt}");
+        }
     }
 
 include!("resource_guard_tests.rs");

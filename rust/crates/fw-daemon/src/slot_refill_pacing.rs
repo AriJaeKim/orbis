@@ -1,12 +1,14 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
-use crate::slot_refill_concurrency::{burn_deadline, burn_raises_quota_cap, burn_requests_parallel};
+use crate::slot_refill_concurrency::{burn_deadline, burn_requests_parallel};
 use fw_core::maximize_usage::GlidePathPosture;
 use std::collections::BTreeSet;
 
-pub(super) fn raises_cap(modes: &Value, t: &ToggleState, key: &str) -> bool {
-    burn_raises_quota_cap(modes, Some(t), key)
-}
+#[path = "slot_refill_pacing/step_down.rs"]
+pub(crate) mod step_down;
+
+/// No worker path exceeds this, including Burn. A saved cap can only lower it.
+pub(crate) const WORKER_HARD_CAP_PCT: f64 = crate::dispatch_eval::WORKER_CAP_PCT;
 
 /// Returns true when a provider may admit `RefillMode::BurnUntilOnPace` work.
 /// Fails closed when the gate is not `Allow` or when posture is `Even`, `StepDown`,
@@ -269,7 +271,9 @@ pub(crate) fn pacing_gate_with_toggles(
     {
         return ProviderGateDecision::Hold;
     }
-    const DEFAULT_HARD_CAP_PCT: f64 = 85.0;
+    if step_down::holds(status, toggles, provider, now) {
+        return ProviderGateDecision::Hold;
+    }
     let mut names = std::iter::once(provider).chain(
         provider_name_aliases(provider)
             .iter()
@@ -289,12 +293,7 @@ pub(crate) fn pacing_gate_with_toggles(
             reserve = reserve.max(pacing.reserve_5h_pct.unwrap_or_default());
         }
     }
-    let burn = burn_raises_quota_cap(modes, toggles, provider);
-    let hard_cap = configured_cap.unwrap_or(DEFAULT_HARD_CAP_PCT).min(if burn {
-        100.0
-    } else {
-        DEFAULT_HARD_CAP_PCT
-    });
+    let hard_cap = configured_cap.map_or(WORKER_HARD_CAP_PCT, |cap| cap.min(WORKER_HARD_CAP_PCT));
     let five_h_cap = (100.0 - reserve).min(hard_cap);
 
     let now_epoch_secs = now.timestamp() as f64;
