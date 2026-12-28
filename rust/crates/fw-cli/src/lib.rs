@@ -650,6 +650,8 @@ fn run_diagnostics_cmd(args: &[String]) -> CliOutput {
 }
 
 fn run_doctor_cmd(args: &[String]) -> CliOutput {
+    use fw_hooks::doctor::ReportMode;
+    let mut mode = ReportMode::Full;
     let json_hint = has_json_flag(args);
     let mut as_json = false;
     let mut plan = false;
@@ -669,6 +671,8 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
             "--plan" => plan = true,
             "--dry-run" => dry_run = true,
             "--soak-check" => soak_check = true,
+            "--compact" if mode == ReportMode::Full => mode = ReportMode::Compact,
+            "--summary" if mode == ReportMode::Full => mode = ReportMode::Summary,
             "--select" => match take_value(args, &mut i, "--select").and_then(doctor::parse_selection) {
                 Ok(v) => selected = Some(v),
                 Err(e) => return invalid_args(&e, json_hint),
@@ -697,7 +701,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
             },
             "-h" | "--help" => {
                 return ok_out(format!(
-                    "Usage: {BINARY_NAME} doctor [--json] [--dry-run | --plan [--select LIST] | --soak-check]\n\
+                    "Usage: {BINARY_NAME} doctor [--json] [--compact | --summary | --dry-run | --plan [--select LIST] | --soak-check]\n\
                      [--skill-dir DIR] [--config PATH] [--bin-dir DIR]... [--max-snapshot-age SECONDS] [--now ISO]\n\n\
                      Plain-English preflight diagnostics (also documented as `orbis doctor`): config, provider auth names,\n\
                      daemon heartbeat, local-api.json + /v1/health reachability, native binaries, and state dir permissions.\n\
@@ -713,6 +717,9 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
         i += 1;
     }
 
+    if mode != ReportMode::Full && (plan || dry_run || soak_check) {
+        return invalid_args("--compact and --summary require a standard doctor report", json_hint);
+    }
     if (plan && soak_check) || (dry_run && (plan || soak_check)) {
         return invalid_args("--dry-run, --plan, and --soak-check cannot be combined", json_hint);
     }
@@ -746,7 +753,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
     } else if soak_check {
         doctor::run_soak_check(&inputs)
     } else {
-        doctor::run_doctor(&inputs)
+        doctor::run_doctor(&inputs).with_mode(mode)
     };
     // Both verdicts go to stdout so probes can parse the reasons, like status --check-ready.
     let text = if as_json {

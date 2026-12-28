@@ -22,6 +22,7 @@ struct Options {
     home: Option<PathBuf>,
     t3_root: Option<PathBuf>,
     apply: bool,
+    mode: doctor::ReportMode,
 }
 
 pub(crate) fn run(args: &[String], help: &str) -> CliOutput {
@@ -46,6 +47,7 @@ fn render(result: BoxResult<Value>, verb: &str) -> CliOutput {
 fn parse(args: &[String], help: &str, repair: bool) -> BoxResult<Options> {
     let (mut skill, mut home, mut t3_root) = (None, None::<PathBuf>, None::<PathBuf>);
     let (mut dry, mut apply) = (false, false);
+    let mut mode = doctor::ReportMode::Full;
     let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
         let mut value = || option_value(it.next()).map(PathBuf::from).ok_or(help);
@@ -55,6 +57,8 @@ fn parse(args: &[String], help: &str, repair: bool) -> BoxResult<Options> {
             "--t3-providers-dir" if t3_root.is_none() => t3_root = Some(value()?),
             "--dry-run" if repair && !dry => dry = true,
             "--apply" if repair && !apply => apply = true,
+            "--compact" if !repair && mode == doctor::ReportMode::Full => mode = doctor::ReportMode::Compact,
+            "--summary" if !repair && mode == doctor::ReportMode::Full => mode = doctor::ReportMode::Summary,
             _ => return Err(help.into()),
         }
     }
@@ -67,7 +71,7 @@ fn parse(args: &[String], help: &str, repair: bool) -> BoxResult<Options> {
         }
     }
     let skill = std::path::absolute(skill.unwrap_or_else(default_skill_dir))?;
-    Ok(Options { skill, home, t3_root, apply })
+    Ok(Options { skill, home, t3_root, apply, mode })
 }
 
 /// Files to inspect; an explicit `--host-home` ignores `CLAUDE_CONFIG_DIR`/`CODEX_HOME`.
@@ -83,7 +87,7 @@ fn doctor_report(o: &Options) -> BoxResult<Value> {
     let (files, home) = files(o);
     let report = doctor::inspect(&files, &o.skill, home.as_deref());
     let skill_issue = registry::ephemeral_worktree_root(&o.skill).map(|w| w.display().to_string());
-    let mut value = serde_json::to_value(&report)?;
+    let mut value = o.mode.hook_report(&report)?;
     value["ok"] = json!(report.ok && skill_issue.is_none());
     value["skill_dir_worktree"] = json!(skill_issue);
     Ok(value)
@@ -143,6 +147,14 @@ mod tests {
         let out = run(&args(&fx, &[]), "help");
         assert_eq!(out.exit_code, EXIT_ERROR, "{}", out.stdout);
         let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        for flag in ["--compact", "--summary"] {
+            let reduced = run(&args(&fx, &[flag]), "help");
+            assert_eq!(reduced.exit_code, out.exit_code);
+            assert!(reduced.stdout.len() < out.stdout.len());
+            let value: Value = serde_json::from_str(&reduced.stdout).unwrap();
+            assert_eq!(value["finding_count"], report["findings"].as_array().unwrap().len());
+            assert!(parse(&args(&fx, &[flag]), "help", true).is_err());
+        }
         let paths: Vec<String> = report["findings"].as_array().unwrap().iter()
             .map(|f| f["path"].as_str().unwrap().replace('\\', "/")).collect();
         for planted in fx.planted() {

@@ -2,8 +2,114 @@ use super::*;
 use crate::runner::PermissionModeExt;
 use crate::schedules::{DueScheduleRun, ExecutionMode};
 
+#[test]
+fn schedule_detail_views_preserve_full_and_reject_invalid_queries() {
+    let dir = crate::storage::tests::TempDir::new("schedule-detail-views");
+    let access = ScheduleAccess::open(dir.path());
+    let service = access.service().unwrap();
+    let now = Utc::now();
+    let record = service.store().create(serde_json::from_value(json!({
+        "name":"example", "prompt":"long prompt ".repeat(100),
+        "cadence":{"kind":"interval","interval_secs":60}
+    })).unwrap(), now.timestamp_millis()).unwrap();
+    let get = |suffix: &str| {
+        let raw = format!("GET /v1/schedules/{}{suffix} HTTP/1.1\r\nHost: localhost\r\n\r\n", record.id);
+        let head = parse_head(raw.as_bytes()).unwrap();
+        respond_schedules(Resource::Schedule(&record.id), &head, Some(&access), now)
+    };
+    let full = get("");
+    let mut expected = service.store().detail(&record.id).unwrap();
+    service.annotate_run(&mut expected);
+    assert_eq!(full.body, schedule_response(200, "schedule", &expected).body);
+    for query in ["?compact=1", "?summary=1", "?fields=id,name"] {
+        let res = get(query);
+        assert_eq!(res.status, 200);
+        assert!(res.body.len() < full.body.len());
+        let body: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(body["schedule"]["id"], record.id);
+        assert!(body["schedule"].get("prompt").is_none());
+    }
+    for query in ["?compact=2", "?fields=prompt", "?summary=1&compact=1"] {
+        assert_eq!(get(query).status, 400);
+    }
+}
+
+#[test]
+fn dashboard_views_keep_peer_scopes_separate() {
+    let dir = crate::storage::tests::TempDir::new("dashboard-views");
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(dir.path().to_owned());
+    const TOKEN: &str = "dashboard-view-test-token-0123456789abcdef";
+    let token = BearerToken::new(TOKEN).unwrap();
+    let get = |suffix: &str| {
+        let raw = format!(
+            "GET /v1/peers{suffix} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        );
+        route_full(
+            raw.as_bytes(),
+            &Snapshot { status: &json!({}), providers: &json!({}) },
+            RouteServices { workload_balancer: Some(&balancer), ..Default::default() },
+            Some(&token), &T3QuotaConfig::default(), Utc::now(),
+        )
+    };
+    let full = get("");
+    assert_eq!(full.status, 200);
+    for suffix in ["?compact=1", "?summary=1", "?fields=local_node"] {
+        let response = get(suffix);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body.get("t3"), Some(&Value::Null));
+    }
+    assert_eq!(get("?fields=bad").status, 400);
+    assert_eq!(get("?summary=1&scope=local").status, 400);
+    assert_eq!(get("?scope=local").status, 403);
+}
+
 #[path = "schedule_blueprint_routes.rs"]
 mod blueprint_routes;
+
+/// One response selector per GET. Only keys from the route's wire schema are selectable.
+pub(crate) enum ReadView<'a> {
+    Full,
+    Compact,
+    Summary,
+    Fields(Vec<&'a str>),
+}
+
+impl<'a> ReadView<'a> {
+    pub(crate) fn parse(query: Option<&'a str>, allowed: &[&str]) -> Result<Self, Response> {
+        match query.unwrap_or_default() {
+            "" => Ok(Self::Full),
+            "compact=1" | "compact=true" => Ok(Self::Compact),
+            "summary=1" | "summary=true" => Ok(Self::Summary),
+            "compact=0" | "compact=false" | "summary=0" | "summary=false" => Ok(Self::Full),
+            q => {
+                let Some(list) = q.strip_prefix("fields=") else {
+                    return Err(error(400, "unknown_query_parameter"));
+                };
+                let mut fields = Vec::new();
+                for key in list.split(',') {
+                    if !allowed.contains(&key) || fields.contains(&key) {
+                        return Err(error(400, "invalid_fields"));
+                    }
+                    fields.push(key);
+                }
+                Ok(Self::Fields(fields))
+            }
+        }
+    }
+
+    pub(crate) fn project(&self, row: &mut Value, compact: &[&str], summary: &[&str]) {
+        let keys = match self {
+            Self::Full => return,
+            Self::Compact => compact,
+            Self::Summary => summary,
+            Self::Fields(keys) => keys,
+        };
+        if let Some(map) = row.as_object_mut() {
+            map.retain(|key, _| keys.contains(&key.as_str()));
+        }
+    }
+}
 
 pub(super) fn respond_schedules(
     res: Resource<'_>,
@@ -81,13 +187,33 @@ pub(super) fn respond_schedules(
                 Err(err) => map_schedule_error(err),
             }
         }
-        (Resource::Schedule(id), "GET" | "HEAD") => match service.store().detail(id) {
-            Ok(mut schedule) => {
-                service.annotate_run(&mut schedule);
-                schedule_response(200, "schedule", &schedule)
+        (Resource::Schedule(id), "GET" | "HEAD") => {
+            const FIELDS: &[&str] = &[
+                "id", "name", "status", "category", "cadence", "provider", "model", "run_count",
+                "created_at_ms", "last_run_at_ms", "next_run_at_ms", "last_outcome", "target_thread_id",
+            ];
+            let view = match ReadView::parse(head.query, FIELDS) {
+                Ok(view) => view,
+                Err(response) => return response,
+            };
+            // Projected views never read stored output files or attach run history.
+            let result = if matches!(view, ReadView::Full) {
+                service.store().detail(id)
+            } else {
+                service.store().get(id).and_then(|record| {
+                    record.map(|r| json!(r.to_compact()))
+                        .ok_or_else(|| crate::schedules::ScheduleError::NotFound(id.into()))
+                })
+            };
+            match result {
+                Ok(mut schedule) => {
+                    service.annotate_run(&mut schedule);
+                    view.project(&mut schedule, FIELDS, &["id", "name", "status", "next_run_at_ms"]);
+                    schedule_response(200, "schedule", &schedule)
+                }
+                Err(err) => map_schedule_error(err),
             }
-            Err(err) => map_schedule_error(err),
-        },
+        }
         (Resource::ScheduleArtifact(id, number), "GET" | "HEAD") => {
             match service.store().run_artifact(id, number) {
                 Ok(artifact) => json_response(200, &artifact),

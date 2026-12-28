@@ -238,6 +238,37 @@ pub struct DoctorOutcome {
     pub text_output: String,
 }
 
+impl DoctorOutcome {
+    pub(crate) fn with_mode(mut self, mode: fw_hooks::doctor::ReportMode) -> Self {
+        use fw_hooks::doctor::ReportMode;
+        if mode == ReportMode::Full {
+            return self;
+        }
+        let doc = &mut self.json_output;
+        let counts = &doc["summary"];
+        self.text_output = format!(
+            "doctor: {} ({} pass, {} warn, {} fail, {} unknown)",
+            doc["outcome"].as_str().unwrap_or_default(),
+            counts["pass"], counts["warn"], counts["fail"], counts["unknown"]
+        );
+        if mode == ReportMode::Summary {
+            doc.as_object_mut().unwrap().retain(|key, _| matches!(key.as_str(),
+                "schema" | "schema_version" | "ok" | "outcome" | "checked_at" | "summary"));
+        } else {
+            for check in doc["checks"].as_array_mut().unwrap() {
+                check.as_object_mut().unwrap().retain(|key, _| matches!(key.as_str(),
+                    "component" | "state" | "reason" | "blocking"));
+                if check["state"] != "ok" {
+                    self.text_output.push_str(&format!("\n{}: {}",
+                        check["component"].as_str().unwrap_or_default(),
+                        check["reason"].as_str().unwrap_or_default()));
+                }
+            }
+        }
+        self
+    }
+}
+
 /// Facts gathered by the read-only checks, reused by the planner and capability verdicts.
 #[derive(Debug, Default)]
 struct Facts {
@@ -1802,6 +1833,35 @@ fn build_soak_outcome(checks: Vec<Check>, metrics: Value, observed_at: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_flags_preserve_verdict_and_reduce_text_and_json() {
+        let root = std::env::temp_dir().join(format!("absent-doctor-{}", std::process::id()));
+        let run = |flags: &[&str]| {
+            let mut args = vec!["doctor".into(), "--skill-dir".into(), root.display().to_string(),
+                "--now".into(), "2026-01-01T00:00:00Z".into()];
+            args.extend(flags.iter().map(|s| s.to_string()));
+            crate::run_args(&args)
+        };
+        let full = run(&["--json"]);
+        let text = run(&[]);
+        let expected: Value = serde_json::from_str(&full.stdout).unwrap();
+        assert!(expected["checks"][0].get("details").is_some());
+        assert!(text.stdout.starts_with("doctor: "));
+        for flag in ["--compact", "--summary"] {
+            let short = run(&[flag, "--json"]);
+            let plain = run(&[flag]);
+            assert_eq!(short.exit_code, full.exit_code);
+            assert_eq!(plain.exit_code, text.exit_code);
+            assert!(short.stdout.len() < full.stdout.len());
+            assert!(plain.stdout.len() < text.stdout.len());
+            let doc: Value = serde_json::from_str(&short.stdout).unwrap();
+            assert_eq!(doc["summary"], expected["summary"]);
+            assert_eq!(doc["outcome"], expected["outcome"]);
+            assert_eq!(doc.get("checks").is_some(), flag == "--compact");
+        }
+        assert_eq!(run(&["--summary", "--compact"]).exit_code, crate::EXIT_INVALID_ARGS);
+    }
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
