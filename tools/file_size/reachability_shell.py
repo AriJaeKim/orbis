@@ -406,4 +406,4 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             a in INLINE_FLAGS or (not assignment and PYTHON_ENTRY.match(a)
                                   and not (powershell and PS_COMPARISON.fullmatch(a))) for a in args[1:]
         )
-        command(g, name, argv, cwd, stdin=stdin, strict=strict)
+        g.visit(command, name, argv, cwd, stdin=stdin, strict=strict)
