@@ -6,10 +6,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-HARNESS = {
-    "tools/verify.py", "tools/verify_suites.py", "tools/verify_rust.py",
-    "tools/checkout_imports.py", "tools/scc_ratchet.py", "tools/scc_graph.py",
-    "tools/run_smoke_shard.py",
+VERIFIER_HELPERS = {
+    "tools/signed_junit_receipt.py", "tools/protected_path_overlay.py",
+    "tools/mutation_checks.py", "tools/checkout_imports.py", "tools/run_smoke_shard.py",
 }
 
 
@@ -63,7 +62,10 @@ def affected(paths, owners, reverse):
         if (filename in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"}
                 or ".cargo" in path.split("/")):
             raise ValueError(f"workspace configuration {path!r}")
-        if path in HARNESS:
+        if path.startswith(("tests/support/", "tests/fixtures/")):
+            raise ValueError(f"shared test input {path!r}")
+        if path in VERIFIER_HELPERS or (path.startswith(("tools/verify", "tools/scc_"))
+                                        and path.endswith(".py")):
             raise ValueError(f"verification harness {path!r}")
         prefix = next((p for p in prefixes if path.startswith(p)), None)
         if prefix:
@@ -73,8 +75,6 @@ def affected(paths, owners, reverse):
                 core_tests = True
         elif path.startswith("tools/") and path.endswith(".py"):
             checks.update(("python", "docs"))
-        elif path.startswith(("tests/support/", "tests/fixtures/")):
-            checks.update(("desktop_frontend", "python", "web_node"))
         elif path.startswith("tests/") and path.endswith(".py"):
             checks.add("python")
         elif path.startswith("tests/") and path.endswith((".test.js", ".test.cjs", ".test.mjs")):

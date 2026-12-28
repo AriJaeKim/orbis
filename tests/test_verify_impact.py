@@ -65,19 +65,20 @@ class Impact(unittest.TestCase):
         self.assertEqual(hooks["selected_crates"], ["fw-core"])
         self.assertCountEqual(hooks["selected_suites"], ["docs", "python", "rust"])
 
-    def test_tool_links_and_shared_test_inputs(self):
+    def test_tool_links(self):
         for path in ("tools/check_docs_links.py", "tools/removed.py"):
             with self.subTest(path=path):
                 self.assertCountEqual(self.plan(path)["selected_suites"], ["docs", "python"])
-        for path in ("tests/support/helper.js", "tests/fixtures/input.py", "tests/fixtures/a.test.js"):
-            with self.subTest(path=path):
-                self.assertCountEqual(self.plan(path)["selected_suites"],
-                                      ["desktop_frontend", "python", "web_node"])
 
     def test_fallback_is_workspace_wide(self):
         for path in ("rust/Cargo.toml", "rust/Cargo.lock", "rust/crates/fw-core/Cargo.toml",
                      "desktop/src-tauri/Cargo.lock", "rust/.cargo/config.toml",
                      ".github/workflows/tests.yml", "unknown.py", "rust/new/src/lib.rs",
+                     "tests/fixtures/status_ready/cases.json", "tests/fixtures/ci_heal/case.json",
+                     "tests/support/web_page.cjs", "tests/fixtures/input.py", "tests/fixtures/a.test.js",
+                     "tools/verify_android_apk.py", "tools/signed_junit_receipt.py",
+                     "tools/protected_path_overlay.py", "tools/mutation_checks.py",
+                     "tools/verify_future.py", "tools/scc_future.py",
                      "tests/helper.js", "tools/verify.py", "tools/verify_suites.py",
                      "tools/verify_rust.py", "tools/checkout_imports.py", "tools/scc_ratchet.py",
                      "tools/scc_graph.py", "tools/run_smoke_shard.py"):
