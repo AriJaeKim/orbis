@@ -412,9 +412,9 @@ fn place_admitted_delegate(
         (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
     } else if let Some(mut route_policy) = routing.filter(|_| input.provider == "auto") {
         route_policy.claude_ml_context_isolation = ml_isolation;
-        let rules = if let Some(state) = toggle_state {
+        let rules = if let Some(state) = &toggle_state {
             prefer = state.prefer_local_colab_mesh_delegates;
-            state.auto_routing_rules
+            state.auto_routing_rules.clone()
         } else {
             crate::auto_task_routing::default_rules()
         };
@@ -427,7 +427,7 @@ fn place_admitted_delegate(
         let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
             balancer.allows_implicit_local(name, svc, balance.telemetry, ram_pct).unwrap_or(false)
         });
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), false, now)
+        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), toggle_state.as_ref(), false, now)
             .and_then(|route| route.first_available(&mut attempted, |name, model| {
                 let key = peers::provider_key(name);
                 if input.required_capabilities.iter().any(|cap| cap.strip_prefix("provider:")

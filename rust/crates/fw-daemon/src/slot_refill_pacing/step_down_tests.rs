@@ -5,11 +5,12 @@ use crate::{
 use Band::{CrossFamilyFailover, EffortDrop, HardHold, ModelDowngrade, Normal, Offload};
 use EffortLevel::{High, Low, Max, Medium, Xhigh};
 use ProviderKind::{Antigravity, Bonsai, Claude, Codex};
-use TaskTier::{Complex, Light, Standard};
+use TaskTier::{Complex, Light, Standard, Trivial};
 use serde_json::json;
 
 const HELIUM: &str = "gemini-helium";
 const NEON: &str = "gemini-4-neon";
+const HYDROGEN: &str = "gemini-4-hydrogen";
 const OPUS: &str = "claude-opus-5-6";
 const SOL: &str = "gpt-6.2-sol";
 
@@ -66,7 +67,7 @@ fn stepped(
     bands: &[(ProviderKind, Band)],
 ) -> DispatchDecision {
     let mut out = decision(routes);
-    step_down(&mut out, work, |kind| {
+    step_down(&mut out, work, &|_, _, effort| Some(effort), |kind| {
         bands
             .iter()
             .find(|(k, _)| *k == kind)
@@ -225,10 +226,12 @@ fn step_down_offload_moves_only_light_work_to_an_unmetered_provider() {
         (Codex, SOL, Medium),
         (Bonsai, "bonsai", Low),
     ];
-    let light = stepped(&routes, work(Light), &[(Claude, Offload)]);
-    assert_eq!(pick(&light), (Bonsai, "bonsai", Low));
-    assert_eq!(light.reason, "step_down_offload");
-    assert_eq!(light.fallback.as_ref().unwrap().provider, Claude);
+    for tier in [Trivial, Light] {
+        let light = stepped(&routes, work(tier), &[(Claude, Offload)]);
+        assert_eq!(pick(&light), (Bonsai, "bonsai", Low), "{tier:?}");
+        assert_eq!(light.reason, "step_down_offload");
+        assert_eq!(light.fallback.as_ref().unwrap().provider, Claude);
+    }
     let standard = stepped(&routes, work(Standard), &[(Claude, Offload)]);
     assert_eq!(standard, decision(&routes));
 }
@@ -251,10 +254,49 @@ fn step_down_effort_drop_keeps_the_model_and_never_swaps_helium_for_neon() {
         ..work(Standard)
     };
     assert_eq!(stepped(&routes, critical, &hot), decision(&routes));
-    for band in [Offload, EffortDrop, CrossFamilyFailover, ModelDowngrade] {
+    for band in [Offload, EffortDrop, CrossFamilyFailover] {
         let out = stepped(&routes[..1], work(Standard), &[(Antigravity, band)]);
         assert_eq!(out.model.as_deref(), Some(HELIUM), "{band:?}");
     }
+    let out = stepped(
+        &routes[..1],
+        work(Standard),
+        &[(Antigravity, ModelDowngrade)],
+    );
+    assert_ne!(out.model.as_deref(), Some(NEON));
+    assert_eq!(out.model.as_deref(), Some(HYDROGEN));
+}
+
+#[test]
+fn step_down_downgrade_needs_a_served_model_and_clamps_its_effort() {
+    let routes = [(Antigravity, HELIUM, High)];
+    let run = |served: ServedEffort| {
+        let mut out = decision(&routes);
+        step_down(&mut out, work(Standard), served, |_| ModelDowngrade);
+        out
+    };
+    let out = run(&|_, _, _| None);
+    assert_eq!(pick(&out), (Antigravity, HELIUM, Medium));
+    assert_eq!(out.reason, "step_down_effort_drop");
+    let out = run(&|_, model, _| (model == HYDROGEN).then_some(Low));
+    assert_eq!(pick(&out), (Antigravity, HYDROGEN, Low));
+}
+
+#[test]
+fn step_down_lists_each_provider_model_pair_once() {
+    let routes = [
+        (Antigravity, HELIUM, High),
+        (Antigravity, NEON, Medium),
+        (Claude, OPUS, High),
+    ];
+    let out = stepped(&routes, work(Standard), &[(Antigravity, ModelDowngrade)]);
+    let all: Vec<_> = std::iter::once(out.model.as_deref().unwrap())
+        .chain(out.eligible_fallbacks.iter().map(|r| r.model.as_str()))
+        .collect();
+    assert_eq!(all, [OPUS, HYDROGEN]);
+    // Different models of one provider are separate routes.
+    let out = stepped(&routes, work(Standard), &[(Antigravity, EffortDrop)]);
+    assert_eq!(out.eligible_fallbacks.len(), 2);
 }
 
 #[test]

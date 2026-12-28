@@ -478,18 +478,15 @@ mod tests {
             dispatcher.dispatch(&run).unwrap();
             run.routing.read_only = false;
             run.category = crate::schedules::ScheduleCategory::ModelCalibration;
-            // Claude never runs calibration. The others run, then fail to save their
-            // report because this fixture has no store.
-            let (error, expected): (_, &[_]) = if provider == "claude" {
-                ("claude_ml_context_excluded", &[FullAccess, ReadOnly])
-            } else {
-                ("calibration_store_unavailable", &[FullAccess, ReadOnly, ReadOnly])
-            };
-            assert_eq!(dispatcher.dispatch(&run).unwrap_err(), error);
+            // Every provider runs calibration on an approved ML model, then fails to
+            // save its report because this fixture has no store.
+            assert_eq!(dispatcher.dispatch(&run).unwrap_err(), "calibration_store_unavailable");
             let calls = std::mem::take(&mut *exec.recorded.lock().unwrap());
             assert_eq!(calls[0].provider, provider);
             let access: Vec<_> = calls.iter().map(|call| call.agy_mode.access).collect();
-            assert_eq!(access, expected, "{provider}");
+            assert_eq!(access, [FullAccess, ReadOnly, ReadOnly], "{provider}");
+            let model = calls[2].model.as_deref().unwrap_or_default();
+            assert!(crate::runner::targets::ml_target(provider, model), "{provider}: {model}");
         }
     }
 

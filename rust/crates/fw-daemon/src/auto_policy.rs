@@ -322,8 +322,8 @@ impl HighRiskRule {
         self.patterns.iter().any(|pattern| {
             let pat = pattern.trim().to_ascii_lowercase();
             !pat.is_empty()
-                && (pattern_matches_text(&pat, prompt_lower)
-                    || paths_lower.iter().any(|p| pattern_matches_text(&pat, p)))
+                && (rule_pattern_matches(self, &pat, prompt_lower)
+                    || paths_lower.iter().any(|p| rule_pattern_matches(self, &pat, p)))
         })
     }
 }

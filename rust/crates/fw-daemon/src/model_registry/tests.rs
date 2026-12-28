@@ -579,3 +579,29 @@ fn registry_reconciles_successors_only_within_each_instance() {
         assert_eq!(model.superseded_by.as_deref(),old.then_some("claude-opus-5-6"));
     }
 }
+
+#[test]
+fn sundown_fields_are_served_but_never_saved() {
+    let registry = store().registry;
+    registry.ingest_discovered_models("claudeAgent",
+        ["claude-opus-5-5","claude-opus-5-6"].map(|id| (id,Capabilities::default())),now()).unwrap();
+    let path = registry.dir.join(FILE);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("sundowned") && !saved.contains("superseded_by"), "{saved}");
+    let check = || {
+        let views: Vec<_> = registry.list().unwrap().iter().map(Model::view).collect();
+        assert_eq!(views[0]["sundowned"], true);
+        assert_eq!(views[0]["superseded_by"], "claude-opus-5-6");
+        assert_eq!(views[1]["sundowned"], false);
+        assert!(views[1]["superseded_by"].is_null());
+    };
+    check();
+    // A file written by an earlier 0.8.1 build has the keys. It loads, and the next save drops them.
+    let mut old: Value = serde_json::from_str(&saved).unwrap();
+    old["models"][0]["sundowned"] = json!(true);
+    old["models"][0]["superseded_by"] = json!("claude-opus-5-6");
+    std::fs::write(&path, old.to_string()).unwrap();
+    check();
+    registry.ingest_discovered_models("claudeAgent",[("claude-haiku-5-5",Capabilities::default())],now()).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("sundowned"));
+}

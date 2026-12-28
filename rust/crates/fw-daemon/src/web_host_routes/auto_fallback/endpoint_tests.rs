@@ -311,7 +311,8 @@ impl PromptExecutor for ScheduledRetry {
             }
             return Err(PromptError::Unavailable("cli_spawn_failed".into()));
         }
-        assert_eq!(req.provider, "codex");
+        assert!(matches!(req.provider.as_str(), "claude" | "codex"), "{}", req.provider);
+        assert!(req.provider != "claude" || req.model.as_deref() == Some("claude-opus-5-6"), "{:?}", req.model);
         if !self.succeed {
             return Err(PromptError::Unavailable("cli_spawn_failed".into()));
         }
@@ -341,7 +342,7 @@ fn pinned_quota_fallback_inherits_ml_before_first_selection_and_confirms_only_su
             "provider":"agy","model":"gemini-4-neon"});
         let response = respond_api_prompt(None, input.to_string().as_bytes(), &snap, Some(&cfg), fixed_now());
         let body: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(*exec.calls.lock().unwrap(), ["gemini", "codex"], "{body}");
+        assert_eq!(*exec.calls.lock().unwrap(), if succeed { vec!["gemini", "codex"] } else { vec!["gemini", "codex", "claude"] }, "{body}");
         assert_eq!(response.status == 200, succeed, "{body}");
         if succeed {
             assert_eq!(body["attempts"][0]["provider"], "codex", "{body}");

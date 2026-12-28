@@ -21,6 +21,7 @@ fn source(
         ("antigravity", "gemini-4-carbon"),
         ("antigravity", "gemini-4-neon"),
         ("antigravity", "gemini-helium"),
+        ("bonsai", DEFAULT_BONSAI_MODEL),
     ] {
         store
             .registry
@@ -177,7 +178,8 @@ fn profile_applies_even_on_first_attempt_and_promotes_allowed_targets() {
         )
         .unwrap();
     for (provider, expected) in [
-        ("claude", None),
+        ("bonsai", None),
+        ("claude", Some("claude-opus-5-6")),
         ("codex", Some("gpt-6.3-astra")),
         ("antigravity", Some("gemini-4-neon")),
     ] {
@@ -201,6 +203,7 @@ fn late_bookmark_promotes_model_and_rejection_keeps_original_history() {
     let (source, save) = source(&dir, 4096);
     save("review embeddings");
     for (provider, model, expected) in [
+        ("claude", "claude-opus-5-5", "claude-opus-5-6"),
         ("codex", "gpt-6-luna", "gpt-6.3-astra"),
         ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
     ] {
@@ -216,8 +219,8 @@ fn late_bookmark_promotes_model_and_rejection_keeps_original_history() {
     }
     save("ordinary summary");
     let mut req = request();
-    req.provider = "claude".into();
-    req.model = Some("claude-opus-5-5".into());
+    req.provider = "bonsai".into();
+    req.model = Some(DEFAULT_BONSAI_MODEL.into());
     req.history = protected_history(20);
     req.prompt = "review embeddings".into();
     let before = req.history.clone();

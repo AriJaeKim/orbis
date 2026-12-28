@@ -88,7 +88,8 @@ impl ToggleState {
     /// An explicit per-model override in [`Self::burn_mode_models`] takes precedence
     /// over provider-level [`ProviderToggleSettings::burn_mode`], allowing shared
     /// providers to burn specific models without burning other models on the same
-    /// provider. When no per-model override is set, falls back to the provider-level
+    /// provider. An override saved for a legacy model also covers its successor.
+    /// When no per-model override is set, falls back to the provider-level
     /// `burn_mode` (defaulting to `false` when unset).
     #[must_use]
     pub fn is_model_burn_enabled(&self, provider: &str, model: &str) -> bool {
@@ -103,6 +104,15 @@ impl ToggleState {
                 .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_model))
             {
                 return enabled;
+            }
+            // A choice saved for a legacy model still covers the model that replaced it.
+            // Two legacy models can share a replacement, so "off" wins.
+            let mut inherited = self.burn_mode_models.iter().filter_map(|(k, &enabled)| {
+                let current = crate::dispatch_eval::effort_matrix::successor(k);
+                (current != k && current.eq_ignore_ascii_case(trimmed_model)).then_some(enabled)
+            });
+            if let Some(first) = inherited.next() {
+                return first && inherited.all(|enabled| enabled);
             }
         }
         let trimmed_provider = provider.trim();

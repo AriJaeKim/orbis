@@ -560,7 +560,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
         } else {
             configured_rule.as_ref().is_some_and(|rule| {
                 select_task_route_from_providers(
-                    snap.status, &peers, rule, policy_ref, true, false, now,
+                    &Snapshot { status: snap.status, providers: &peers },
+                    rule, policy_ref, toggle_state.as_ref(), true, false, now,
                 )
                 .is_ok()
             }) || select_cloud_candidate(

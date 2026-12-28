@@ -372,10 +372,10 @@ pub(crate) fn dispatch_auto(
                             && let Some(ref rule) = ctx.task_rule
                         {
                             match select_task_route_from_providers(
-                                &ctx.status,
-                                &remaining_providers,
+                                &Snapshot { status: &ctx.status, providers: &remaining_providers },
                                 rule,
                                 Some(&ctx.policy),
+                                ctx.toggles.as_ref(),
                                 true,
                                 false,
                                 ctx.now,

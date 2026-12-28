@@ -197,8 +197,11 @@ pub(crate) struct TaskRoute {
 
 impl TaskRoute {
     /// Probe only before launch. Never retry an ambiguous submission.
-    pub(crate) fn first_available(mut self, attempted: &mut Vec<String>,
-        mut ready: impl FnMut(&str, &str) -> bool) -> Result<Self, &'static str> {
+    pub(crate) fn first_available(
+        mut self,
+        attempted: &mut Vec<String>,
+        mut ready: impl FnMut(&str, &str) -> bool,
+    ) -> Result<Self, &'static str> {
         if ready(&self.provider, &self.model) {
             return Ok(self);
         }
@@ -223,31 +226,26 @@ pub(crate) fn select_task_route(
     snap: &Snapshot<'_>,
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
+    toggles: Option<&ToggleState>,
     is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    select_task_route_from_providers(
-        snap.status,
-        snap.providers,
-        rule,
-        policy,
-        false,
-        is_orchestrator,
-        now,
-    )
+    select_task_route_from_providers(snap, rule, policy, toggles, false, is_orchestrator, now)
 }
 
+/// Workers follow the same step-down ladder as `POST /v1/dispatch/evaluate` when the
+/// toggles are known. Orchestrators bypass pacing.
 pub(crate) fn select_task_route_from_providers(
-    status: &Value,
-    providers: &Value,
+    snap: &Snapshot<'_>,
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
+    toggles: Option<&ToggleState>,
     allow_unpin_on_fallback: bool,
     is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    let decision = evaluate_worker(
-        &Snapshot { status, providers },
+    let mut decision = evaluate_worker(
+        snap,
         None,
         now,
         TierSelection {
@@ -258,6 +256,17 @@ pub(crate) fn select_task_route_from_providers(
         },
         allow_unpin_on_fallback,
     );
+    if let Some(toggles) = toggles.filter(|_| !is_orchestrator) {
+        let default_policy = AutoRoutePolicy::default();
+        crate::slot_refill_publisher::live::step_down::apply(
+            &mut decision,
+            toggles,
+            snap,
+            rule,
+            policy.unwrap_or(&default_policy),
+            now,
+        );
+    }
     match (decision.allowed, decision.provider, decision.model) {
         (true, Some(provider), Some(model)) => Ok(TaskRoute {
             provider: provider.as_str().into(),
@@ -333,21 +342,31 @@ pub(crate) fn configured_task_route_with_rule(
     {
         return Err("auto_policy_unavailable");
     }
-    let rules = match store {
-        Some(store) => {
-            store
-                .load()
-                .map_err(|_| "auto_routing_unavailable")?
-                .auto_routing_rules
+    let toggles = store
+        .map(|store| store.load().map_err(|_| "auto_routing_unavailable"))
+        .transpose()?;
+    let default_rules;
+    let rules = match &toggles {
+        Some(state) => &state.auto_routing_rules,
+        None => {
+            default_rules = crate::auto_task_routing::default_rules();
+            &default_rules
         }
-        None => crate::auto_task_routing::default_rules(),
     };
     let rule = if policy.task.is_some() {
-        crate::auto_task_routing::resolve_task(&rules, prompt, policy)
+        crate::auto_task_routing::resolve_task(rules, prompt, policy)
     } else {
-        resolve_rule(&rules, prompt, touched_paths, policy.is_high_risk)
+        resolve_rule(rules, prompt, touched_paths, policy.is_high_risk)
     };
-    select_task_route(snap, &rule, Some(policy), orchestrator, now).map(|route| Some((route, rule)))
+    select_task_route(
+        snap,
+        &rule,
+        Some(policy),
+        toggles.as_ref(),
+        orchestrator,
+        now,
+    )
+    .map(|route| Some((route, rule)))
 }
 
 #[test]
@@ -356,13 +375,19 @@ fn auto_select_probes_eligible_routes_in_rank_order_before_launch() {
         provider: "claude".into(),
         model: "first".into(),
         effort: EffortLevel::Medium,
-        alternatives: [ProviderKind::Codex, ProviderKind::Antigravity].into_iter()
+        alternatives: [ProviderKind::Codex, ProviderKind::Antigravity]
+            .into_iter()
             .map(|provider| crate::dispatch_eval::FallbackRoute {
-                provider, model: provider.as_str().into(), effort: EffortLevel::High,
-            }).collect(),
+                provider,
+                model: provider.as_str().into(),
+                effort: EffortLevel::High,
+            })
+            .collect(),
     };
     let mut failed = Vec::new();
-    let selected = route.first_available(&mut failed, |name, _| name == "antigravity").unwrap();
+    let selected = route
+        .first_available(&mut failed, |name, _| name == "antigravity")
+        .unwrap();
     assert_eq!(failed, ["claude", "codex"]);
     assert_eq!(selected.provider, "antigravity");
     assert_eq!(selected.effort, EffortLevel::High);

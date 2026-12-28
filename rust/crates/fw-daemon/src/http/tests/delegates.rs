@@ -51,10 +51,14 @@ fn project_rules_require_confirmation_before_auto_delegate_creation() {
     let runs = stub.recorded_runs();
     let plan = &runs[0].plan;
     assert_eq!(plan.program, "agy");
+    // Standard work runs on Helium at high effort.
+    assert!(plan.args.windows(2).any(|pair| pair == ["--model", "gemini-helium"]));
     assert!(
         plan.args
             .windows(2)
-            .any(|pair| pair == ["--effort", "medium"])
+            .any(|pair| pair == ["--effort", "high"]),
+        "{:?}",
+        plan.args
     );
     let prompt = plan
         .args

@@ -422,15 +422,22 @@ pub(crate) fn resolve_rule(
 impl AutoRoutingRule {
     /// Consume only a failed model on a replay-safe attempt. Quota and outage
     /// failures are still handled at provider scope by the caller.
+    /// Returns whether the chain held the model, under its own ID or a legacy one.
     pub(crate) fn skip_attempted_model(&mut self, id: &str) -> bool {
         let Some(pro) = self.pro.as_mut() else {
             return false;
         };
-        if pro.primary == id {
+        let attempted = |stored: &str| {
+            !stored.is_empty()
+                && (stored == id || crate::dispatch_eval::effort_matrix::successor(stored) == id)
+        };
+        let before = pro.fallbacks.len();
+        pro.fallbacks.retain(|other| !attempted(other));
+        let primary = attempted(&pro.primary);
+        if primary {
             pro.primary.clear();
         }
-        pro.fallbacks.retain(|other| other != id);
-        true
+        primary || pro.fallbacks.len() < before
     }
 
     pub(crate) fn chain(&self) -> impl Iterator<Item = &str> {
@@ -643,6 +650,25 @@ mod tests {
             rule.validate().unwrap();
             assert_eq!(rule.pinned_provider(), Some(provider));
         }
+    }
+
+    #[test]
+    fn skip_attempted_model_reports_only_a_real_removal() {
+        let mut rule = ml_retry_rule(None);
+        let pro = rule.pro.as_mut().unwrap();
+        pro.primary = "claude-opus-5-5".into();
+        pro.fallbacks = vec!["gpt-6.2-sol".into()];
+        for (id, removed) in [
+            ("gemini-helium", false),
+            ("", false),
+            ("claude-opus-5-6", true), // the successor that ran for the stored legacy ID
+            ("claude-opus-5-6", false),
+            ("gpt-6.2-sol", true),
+        ] {
+            assert_eq!(rule.skip_attempted_model(id), removed, "{id}");
+        }
+        assert!(rule.chain().all(str::is_empty));
+        assert!(!default_rule(TaskTier::Light).skip_attempted_model("gpt-6-luna"));
     }
 
     #[test]

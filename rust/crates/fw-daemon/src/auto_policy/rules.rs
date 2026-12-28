@@ -366,52 +366,62 @@ fn is_test_path(path_lower: &str) -> bool {
         })
 }
 
-/// Phrases that make an ambiguous word high-risk. Saved policies contain the bare words,
-/// so they are narrowed here rather than in the default rules.
-fn ambiguous_phrases(pattern: &str) -> Option<&'static [[&'static str; 2]]> {
-    Some(match pattern {
-        "ach" => &[
-            ["ach", "transfer"], ["ach", "payment"], ["ach", "debit"], ["ach", "credit"],
-            ["ach", "deposit"], ["ach", "withdrawal"], ["ach", "routing"],
-        ],
-        "contract" => &[
-            ["legal", "contract"], ["sign", "contract"], ["signed", "contract"],
-            ["signing", "contract"], ["contract", "signing"], ["contract", "signature"],
-            ["employment", "contract"], ["vendor", "contract"], ["contract", "negotiation"],
-            ["terminate", "contract"], ["contract", "termination"],
-        ],
-        "patient" => &[
-            ["patient", "record"], ["patient", "data"], ["patient", "chart"],
-            ["patient", "information"], ["patient", "history"], ["patient", "diagnosis"],
-        ],
-        _ => return None,
+/// Whether `word` is `want`, allowing a plural `s`.
+fn same_word(word: &str, want: &str) -> bool {
+    word == want || word.strip_suffix('s') == Some(want)
+}
+
+/// `contract` in the sense of a legal agreement. An engineering contract is named by the word
+/// next to it, unless a legal term is close by ("sign the service contract").
+fn mentions_agreement(words: &[&str]) -> bool {
+    const BEFORE: [&str; 8] =
+        ["api", "type", "interface", "data", "service", "design", "module", "schema"];
+    const AFTER: [&str; 2] = ["test", "testing"];
+    const LEGAL: [&str; 9] = [
+        "sign", "signed", "signing", "legal", "lease", "vendor", "employment", "negotiate",
+        "terminate",
+    ];
+    const LEGAL_WINDOW_WORDS: usize = 3;
+    let listed = |word: &str, list: &[&str]| list.iter().any(|want| same_word(word, want));
+    words.iter().enumerate().any(|(i, word)| {
+        if !word.starts_with("contract") {
+            return false;
+        }
+        let engineering = i.checked_sub(1).is_some_and(|prev| listed(words[prev], &BEFORE))
+            || words.get(i + 1).is_some_and(|next| listed(next, &AFTER));
+        let near = i.saturating_sub(LEGAL_WINDOW_WORDS)
+            ..words.len().min(i + LEGAL_WINDOW_WORDS + 1);
+        !engineering || words[near].iter().any(|w| listed(w, &LEGAL))
     })
 }
 
-/// Whole adjacent words, ignoring articles, possessives and a plural `s`.
-fn contains_phrase(haystack: &str, phrases: &[[&str; 2]]) -> bool {
-    const SKIPPED: [&str; 9] = ["a", "an", "the", "this", "that", "our", "my", "your", "s"];
-    let words: Vec<&str> = haystack
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty() && !SKIPPED.contains(word))
-        .collect();
-    let same = |word: &str, want: &str| word == want || word.strip_suffix('s') == Some(want);
-    words
-        .windows(2)
-        .any(|pair| phrases.iter().any(|want| same(pair[0], want[0]) && same(pair[1], want[1])))
+/// Match one pattern of a high-risk rule. Saved policies contain the bare words `ach`,
+/// `patient` and `contract`, so the built-in rules that ship them narrow them here. Every
+/// other pattern, and the same words in any other rule, use [`pattern_matches_text`].
+fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, haystack: &str) -> bool {
+    let words = || -> Vec<&str> {
+        haystack
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect()
+    };
+    match (rule.domain, rule.id.as_str(), pattern) {
+        (RiskDomain::NonCoder, "non_coder_financial", "ach")
+        | (RiskDomain::NonCoder, "non_coder_legal_medical_hr", "patient") => {
+            words().iter().any(|word| same_word(word, pattern))
+        }
+        (RiskDomain::NonCoder, "non_coder_financial", "contract") => mentions_agreement(&words()),
+        _ => pattern_matches_text(pattern, haystack),
+    }
 }
 
 /// Match `pattern` (already trimmed & lowercase) against `haystack` (already lowercase).
 /// Purely alphanumeric patterns require a left word boundary (prefix match) so e.g.
 /// `"tax"` does not match `"syntax"`, while `"auth"` catches `"authentication"` and
 /// `"token"` catches `"tokens"` (preferring safe recall over silent high-risk misses).
-/// Words in [`ambiguous_phrases`] match only as part of a listed phrase.
 fn pattern_matches_text(pattern: &str, haystack: &str) -> bool {
     if pattern.is_empty() || haystack.is_empty() {
         return false;
-    }
-    if let Some(phrases) = ambiguous_phrases(pattern) {
-        return contains_phrase(haystack, phrases);
     }
     let require_left_boundary = pattern.bytes().all(is_word_char);
     if !require_left_boundary {

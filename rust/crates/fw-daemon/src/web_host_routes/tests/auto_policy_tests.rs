@@ -132,7 +132,9 @@ fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
         let status = quota_status_with_meters(
             usage, usage, 20.0, 20.0, 80.0, 80.0, json!({}),
         );
-        select_task_route_from_providers(&status, &providers, rule, Some(policy), false, false, now)
+        select_task_route_from_providers(
+            &Snapshot { status: &status, providers: &providers }, rule, Some(policy), None, false, false, now,
+        )
             .unwrap()
             .provider
     };
@@ -154,6 +156,30 @@ fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
     );
     rule.model = "gpt-6.2-sol".into();
     assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+}
+
+#[test]
+fn task_routes_follow_the_step_down_ladder_except_for_orchestrators() {
+    let now = fixed_now();
+    let rule = crate::auto_task_routing::default_rules()
+        .into_iter()
+        .find(|r| r.tier == TaskTier::Standard)
+        .unwrap();
+    let mut toggles = crate::toggles::ToggleState::default();
+    toggles.providers.entry("claude".into()).or_default().step_down_enabled = true;
+    // Only Claude has room, and it is inside the model-downgrade band.
+    let status = quota_status_with_meters(83.0, 83.0, 20.0, 20.0, 20.0, 20.0, json!({}));
+    let providers = json!({"codex":{"enabled":false},"antigravity":{"enabled":false}});
+    let snap = Snapshot { status: &status, providers: &providers };
+    let policy = AutoRoutePolicy::default();
+    let model = |toggles, orchestrator| {
+        select_task_route(&snap, &rule, Some(&policy), toggles, orchestrator, now)
+            .unwrap()
+            .model
+    };
+    assert_eq!(model(None, false), "claude-sonnet-5-6");
+    assert_eq!(model(Some(&toggles), false), "claude-haiku-5-5");
+    assert_eq!(model(Some(&toggles), true), "claude-sonnet-5-6");
 }
 
 #[test]
@@ -179,7 +205,9 @@ fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
             80.0,
             json!({}),
         );
-        select_task_route_from_providers(&status, &providers, rule, Some(&policy()), false, false, now)
+        select_task_route_from_providers(
+            &Snapshot { status: &status, providers: &providers }, rule, Some(&policy()), None, false, false, now,
+        )
             .unwrap()
             .provider
     };

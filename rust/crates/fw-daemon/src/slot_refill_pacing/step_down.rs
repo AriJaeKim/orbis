@@ -10,7 +10,8 @@ use crate::{
     auto_task_routing::{AutoRoutingRule, TaskTier},
     dispatch_eval::{
         DispatchDecision, EffortLevel, FallbackRoute, MeterReading, ModelTier, ProviderKind,
-        RiskLevel, TaskKind, model_for, read_cloud_meter, usage::provider_pace,
+        RiskLevel, TaskKind, effort_matrix::served_effort, model_for, read_cloud_meter,
+        usage::provider_pace,
     },
     slot_refill_concurrency::burn_requests_parallel,
     toggles::ToggleState,
@@ -18,7 +19,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const HYSTERESIS_PCT: f64 = 3.0;
 
@@ -160,6 +161,9 @@ pub(super) fn holds(
     })
 }
 
+/// Effort at which a provider can run a model, or `None` when it does not serve it.
+type ServedEffort<'a> = &'a dyn Fn(ProviderKind, &str, EffortLevel) -> Option<EffortLevel>;
+
 /// The parts of a routed task that limit how far it may step down.
 #[derive(Debug, Clone, Copy)]
 struct Work {
@@ -183,8 +187,10 @@ impl Work {
     }
 
     fn may_change_model(self) -> bool {
-        !matches!(self.tier, TaskTier::Complex | TaskTier::Deep | TaskTier::Critical)
-            && !self.critical
+        !matches!(
+            self.tier,
+            TaskTier::Complex | TaskTier::Deep | TaskTier::Critical
+        ) && !self.critical
             && !self.pinned
     }
 }
@@ -206,11 +212,14 @@ fn drop_effort(effort: EffortLevel, floor: EffortLevel) -> EffortLevel {
     }
 }
 
-fn downgrade_model(route: &mut FallbackRoute, work: Work) {
+/// Keeps the route when its provider does not serve the lighter model at a usable effort.
+fn downgrade_model(route: &mut FallbackRoute, work: Work, served: ServedEffort) {
     if let Some((model, _)) = model_for(route.provider, ModelTier::Lightweight)
         && (!work.ml || crate::runner::targets::ml_target(route.provider.as_str(), model))
+        && let Some(effort) = served(route.provider, model, route.effort)
     {
         route.model = model.to_owned();
+        route.effort = effort;
     }
 }
 
@@ -224,7 +233,12 @@ fn failover_rank(route: &FallbackRoute, band: Band) -> u8 {
     }
 }
 
-fn step_down(decision: &mut DispatchDecision, work: Work, band_of: impl Fn(ProviderKind) -> Band) {
+fn step_down(
+    decision: &mut DispatchDecision,
+    work: Work,
+    served: ServedEffort,
+    band_of: impl Fn(ProviderKind) -> Band,
+) {
     let (true, Some(provider), Some(model), Some(effort)) = (
         decision.allowed,
         decision.provider,
@@ -252,7 +266,9 @@ fn step_down(decision: &mut DispatchDecision, work: Work, band_of: impl Fn(Provi
     if !work.pinned {
         if primary_band >= Band::CrossFamilyFailover {
             routes.sort_by_key(|route| failover_rank(route, band_of(route.provider)));
-        } else if primary_band >= Band::Offload && work.tier == TaskTier::Light {
+        } else if primary_band >= Band::Offload
+            && matches!(work.tier, TaskTier::Trivial | TaskTier::Light)
+        {
             routes.sort_by_key(|route| route.provider.has_weekly_quota());
         }
     }
@@ -262,9 +278,12 @@ fn step_down(decision: &mut DispatchDecision, work: Work, band_of: impl Fn(Provi
             route.effort = drop_effort(route.effort, work.effort_floor());
         }
         if band >= Band::ModelDowngrade && work.may_change_model() {
-            downgrade_model(route, work);
+            downgrade_model(route, work, served);
         }
     }
+    // A Pro chain can hold several models of one provider that step down to the same one.
+    let mut seen = BTreeSet::new();
+    routes.retain(|route| seen.insert((route.provider.as_str(), route.model.clone())));
     for row in decision
         .considered_providers
         .iter_mut()
@@ -343,7 +362,7 @@ pub(crate) fn apply(
         pinned: rule.pinned_provider().is_some(),
         ml: policy.ml_isolation(),
     };
-    step_down(decision, work, |kind| {
+    step_down(decision, work, &served_effort, |kind| {
         bands.get(kind.as_str()).copied().unwrap_or_default()
     });
 }

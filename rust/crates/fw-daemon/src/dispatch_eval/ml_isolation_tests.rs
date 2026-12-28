@@ -117,7 +117,7 @@ fn auto_endpoint_isolation_precedes_risk_and_provider_aliases() {
     for high in [false, true] {
         policy.is_high_risk = high;
         policy.claude_ml_context_isolation = true;
-        for alias in ["claude", "anthropic", " CLAUDE "] {
+        for alias in ["claude", "claudeAgent", "anthropic", " CLAUDE "] {
             assert!(policy.allows_endpoint(alias), "{alias} high={high}");
         }
         assert!(policy.allows_endpoint("codex"));

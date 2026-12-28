@@ -15,7 +15,7 @@ pub(crate) const MODELS: &[(P, &str)] = &[
     (P::Antigravity, "gemini-4-neon"),
     (P::Antigravity, "gemini-4-carbon"),
     (P::Antigravity, "gemini-4-hydrogen"),
-    // Legacy IDs are accepted only as explicit pins.
+    // Legacy IDs run only as explicit pins. Pro chains use their `successor`.
     (P::Claude, "claude-opus-5-5"),
     (P::Claude, "claude-sonnet-5-5"),
     (P::Claude, "claude-fable-5-2"),
@@ -71,6 +71,67 @@ fn clamp(wanted: E, values: &[String]) -> Option<E> {
         .last()
 }
 
+/// Current model for a stored legacy ID. Saved chains keep the ID the user wrote.
+pub(crate) fn successor(id: &str) -> &str {
+    match id {
+        "claude-opus-5-5" => "claude-opus-5-6",
+        "claude-sonnet-5-5" | "claude-fable-5-2" => "claude-sonnet-5-6",
+        "gpt-6-astra" | "gpt-6.2-astra" => ASTRA_MODEL,
+        "gpt-6-sol" | "gpt-6.1-sol" => "gpt-6.2-sol",
+        "gpt-5.6-luna" => "gpt-6-luna",
+        current => current,
+    }
+}
+
+/// Effort at which `id` can run, or `None` when the provider does not serve it.
+/// Without a discovery cache the static matrix decides. A model superseded only by a
+/// generation missing from [`MODELS`] stays eligible, because nothing here can replace it.
+fn served(catalog: Option<&ProviderDiscovery>, id: &str, wanted: E, manual: bool) -> Option<E> {
+    let Some(catalog) = catalog else {
+        return Some(wanted);
+    };
+    let model = catalog.models.iter().find(|m| m.id == id)?;
+    let replaceable = model
+        .superseded_by
+        .as_deref()
+        .is_none_or(|next| MODELS.iter().any(|&(_, known)| known == next));
+    if model.sundowned && replaceable && !manual {
+        None
+    } else if model.supported_effort_levels.is_empty() {
+        Some(wanted)
+    } else {
+        clamp(wanted, &model.supported_effort_levels)
+    }
+}
+
+fn discovery() -> impl Fn(P) -> Option<ProviderDiscovery> {
+    let probe = (!cfg!(test))
+        .then(crate::model_catalog_routes::LocalProbe::from_env)
+        .flatten();
+    move |p| {
+        if let Some(probe) = &probe {
+            return probe.discover(crate::model_registry::catalog_provider(p.as_str()), false);
+        }
+        #[cfg(test)]
+        {
+            fixture_catalog(p)
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+}
+
+/// [`served`] against the provider's current discovery cache.
+pub(crate) fn served_effort(provider: P, id: &str, wanted: E) -> Option<E> {
+    let catalog = provider
+        .has_weekly_quota()
+        .then(|| discovery()(provider))
+        .flatten();
+    served(catalog.as_ref(), id, wanted, false)
+}
+
 type Choice = (P, &'static str, E);
 pub(super) struct Plan {
     choices: Vec<Choice>,
@@ -92,23 +153,7 @@ impl Plan {
         s: &TierSelection<'_>,
         ml: bool,
     ) -> Self {
-        let probe = (!cfg!(test))
-            .then(crate::model_catalog_routes::LocalProbe::from_env)
-            .flatten();
-        let discover = |p: P| {
-            if let Some(probe) = &probe {
-                return probe.discover(crate::model_registry::catalog_provider(p.as_str()), false);
-            }
-            #[cfg(test)]
-            {
-                fixture_catalog(p)
-            }
-            #[cfg(not(test))]
-            {
-                None
-            }
-        };
-        Self::build(req, tier, s, ml, discover)
+        Self::build(req, tier, s, ml, discovery())
     }
 
     fn build(
@@ -116,7 +161,29 @@ impl Plan {
         tier: ModelTier,
         s: &TierSelection<'_>,
         ml: bool,
-        mut discover: impl FnMut(P) -> Option<ProviderDiscovery>,
+        discover: impl Fn(P) -> Option<ProviderDiscovery>,
+    ) -> Self {
+        let catalogs: Vec<_> = P::ALL
+            .into_iter()
+            .map(|p| (p, p.has_weekly_quota().then(|| discover(p)).flatten()))
+            .collect();
+        let plan = Self::from_catalogs(req, tier, s, ml, &catalogs, true);
+        // A chain emptied by failed attempts stays empty. One that names only unserved
+        // models falls back to the tier defaults.
+        let named = s.rule.is_some_and(|r| r.chain().any(|id| !id.is_empty()));
+        if plan.choices.is_empty() && named {
+            return Self::from_catalogs(req, tier, s, ml, &catalogs, false);
+        }
+        plan
+    }
+
+    fn from_catalogs(
+        req: &DispatchEvalRequest,
+        tier: ModelTier,
+        s: &TierSelection<'_>,
+        ml: bool,
+        catalogs: &[(P, Option<ProviderDiscovery>)],
+        use_chain: bool,
     ) -> Self {
         let t = s.rule.map(|r| r.tier).unwrap_or(match tier {
             ModelTier::Lightweight => T::Light,
@@ -125,8 +192,11 @@ impl Plan {
         });
         let pin = s.rule.and_then(|r| r.pinned_model());
         let blind = req.task_kind == TaskKind::BlindReview;
-        let pro =
-            s.rule.is_some_and(|r| r.is_pro()) && pin.is_none() && !blind && !s.is_orchestrator;
+        let pro = use_chain
+            && s.rule.is_some_and(|r| r.is_pro())
+            && pin.is_none()
+            && !blind
+            && !s.is_orchestrator;
         let ordered = pro || (ml && !blind && pin.is_none() && !s.is_orchestrator);
         let mut choices = Vec::new();
         let mut chain: Vec<_> = s
@@ -134,35 +204,18 @@ impl Plan {
             .filter(|_| pro)
             .into_iter()
             .flat_map(|r| r.chain())
+            .map(successor)
             .collect();
         if ordered && ml && !pro {
             chain.extend_from_slice(ML);
         }
-        for provider in P::ALL {
-            let catalog = provider
-                .has_weekly_quota()
-                .then(|| discover(provider))
-                .flatten();
+        for &(provider, ref catalog) in catalogs {
             let mut add = |id: &'static str, wanted: E, manual: bool| {
                 if ml && !crate::runner::targets::ml_target(provider.as_str(), id) {
                     return;
                 }
-                let effort = if let Some(c) = &catalog {
-                    let Some(model) = c
-                        .models
-                        .iter()
-                        .find(|m| m.id == id && (manual || !m.sundowned))
-                    else {
-                        return;
-                    };
-                    let Some(level) = clamp(wanted, &model.supported_effort_levels) else {
-                        return;
-                    };
-                    level
-                } else if provider.has_weekly_quota() {
+                let Some(effort) = served(catalog.as_ref(), id, wanted, manual) else {
                     return;
-                } else {
-                    wanted
                 };
                 if !choices
                     .iter()
@@ -177,9 +230,6 @@ impl Plan {
                     else {
                         continue;
                     };
-                    if legacy(id) {
-                        continue;
-                    }
                     if let Some(e) = target(id, t) {
                         add(
                             id,
@@ -259,20 +309,6 @@ impl Plan {
     }
 }
 
-fn legacy(id: &str) -> bool {
-    matches!(
-        id,
-        "claude-opus-5-5"
-            | "claude-sonnet-5-5"
-            | "claude-fable-5-2"
-            | "gpt-5.6-luna"
-            | "gpt-6.2-astra"
-            | "gpt-6.1-sol"
-            | "gpt-6-astra"
-            | "gpt-6-sol"
-    )
-}
-
 #[cfg(test)]
 fn fixture_catalog(p: P) -> Option<ProviderDiscovery> {
     let mut models: Vec<_> = MODELS
@@ -302,7 +338,7 @@ fn fixture_catalog(p: P) -> Option<ProviderDiscovery> {
 mod tests {
     use super::super::tests::{healthy_meters, now, req};
     use super::*;
-    use crate::auto_task_routing::{default_rules, ml_retry_rule, resolve_rule};
+    use crate::auto_task_routing::{AutoRoutingRule, default_rules, ml_retry_rule, resolve_rule};
     use serde_json::json;
 
     #[test]
@@ -397,7 +433,12 @@ mod tests {
                 .iter()
                 .map(|m| m.model.as_str())
                 .collect::<Vec<_>>(),
-            ["gemini-helium", ASTRA_MODEL, "gemini-4-neon"]
+            [
+                "claude-opus-5-6",
+                "gemini-helium",
+                ASTRA_MODEL,
+                "gemini-4-neon"
+            ]
         );
         let d = decide(&r, 85.);
         assert_eq!(d.model.as_deref(), Some("gemini-helium"));
@@ -431,6 +472,146 @@ mod tests {
                 (P::Antigravity, "gemini-helium", E::High),
                 (P::Antigravity, "gemini-4-neon", E::Medium)
             ]
+        );
+    }
+
+    fn pro_rule(primary: &str, fallbacks: &[&str]) -> AutoRoutingRule {
+        let mut rules = default_rules();
+        rules.push(
+            serde_json::from_value(json!({
+                "name":"Code","id":"code","enabled":true,"priority":10,
+                "task_match":"rust","primary":primary,"fallbacks":fallbacks
+            }))
+            .unwrap(),
+        );
+        resolve_rule(&rules, "rust", &[], false)
+    }
+
+    fn pro_plan(
+        rule: &AutoRoutingRule,
+        catalog: impl Fn(P) -> Option<ProviderDiscovery>,
+    ) -> Vec<Choice> {
+        let s = TierSelection {
+            rule: Some(rule),
+            ..Default::default()
+        };
+        let r = req(TaskKind::Implementation, RiskLevel::Medium);
+        Plan::build(&r, ModelTier::MidWeight, &s, false, catalog).choices
+    }
+
+    fn ids(choices: &[Choice]) -> Vec<&'static str> {
+        choices.iter().map(|c| c.1).collect()
+    }
+
+    #[test]
+    fn legacy_pro_rows_run_their_successors() {
+        // The dashboard shipped these rows before the 5.6 / 6.2 generation.
+        for (primary, fallbacks, want) in [
+            (
+                "claude-opus-5-5",
+                &["claude-sonnet-5-5", "gpt-6-sol"][..],
+                &["claude-opus-5-6", "claude-sonnet-5-6", "gpt-6.2-sol"][..],
+            ),
+            (
+                "gpt-6-sol",
+                &["claude-opus-5-5"],
+                &["gpt-6.2-sol", "claude-opus-5-6"],
+            ),
+            (
+                "claude-sonnet-5-5",
+                &["gpt-6-sol"],
+                &["claude-sonnet-5-6", "gpt-6.2-sol"],
+            ),
+            (
+                "claude-haiku-5-5",
+                &["claude-sonnet-5-5"],
+                &["claude-haiku-5-5", "claude-sonnet-5-6"],
+            ),
+            // Two IDs with one successor give one route.
+            (
+                "claude-fable-5-2",
+                &["claude-sonnet-5-5", "gpt-6-astra", "gpt-5.6-luna"],
+                &["claude-sonnet-5-6", ASTRA_MODEL, "gpt-6-luna"],
+            ),
+        ] {
+            assert_eq!(
+                ids(&pro_plan(&pro_rule(primary, fallbacks), fixture_catalog)),
+                want
+            );
+        }
+        for &(provider, id) in MODELS {
+            assert!(MODELS.contains(&(provider, successor(id))), "{id}");
+        }
+    }
+
+    #[test]
+    fn unserved_pro_chain_uses_tier_defaults_but_an_exhausted_one_stays_empty() {
+        let mut rule = pro_rule("claude-haiku-5-5", &[]);
+        let without_haiku = |p| {
+            let mut c = fixture_catalog(p)?;
+            c.models.retain(|m| m.id != "claude-haiku-5-5");
+            Some(c)
+        };
+        let defaults = ids(&pro_plan(&rule, without_haiku));
+        assert!(defaults.contains(&"claude-sonnet-5-6"), "{defaults:?}");
+        assert!(defaults.contains(&"gemini-helium"), "{defaults:?}");
+        assert!(rule.skip_attempted_model("claude-haiku-5-5"));
+        assert!(pro_plan(&rule, fixture_catalog).is_empty());
+    }
+
+    #[test]
+    fn unknown_new_generation_keeps_the_known_model_eligible() {
+        let newer = |p| {
+            let mut c = fixture_catalog(p)?;
+            let next = match p {
+                P::Claude => "claude-opus-5-7",
+                P::Codex => "gpt-6.4-astra",
+                _ => return Some(c),
+            };
+            let mut model = c.models[0].clone();
+            model.id = next.into();
+            c.models.push(model);
+            crate::model_catalog_routes::reconcile(&mut c.models);
+            assert!(c.models[0].sundowned);
+            Some(c)
+        };
+        assert_eq!(
+            ids(&pro_plan(
+                &pro_rule("claude-opus-5-6", &[ASTRA_MODEL]),
+                newer
+            )),
+            ["claude-opus-5-6", ASTRA_MODEL]
+        );
+        // A known successor still retires the old model.
+        let catalog = fixture_catalog(P::Claude);
+        let run = |id, manual| served(catalog.as_ref(), id, E::High, manual);
+        assert_eq!(run("claude-opus-5-5", false), None);
+        assert_eq!(run("claude-opus-5-5", true), Some(E::High));
+    }
+
+    #[test]
+    fn missing_cache_or_effort_list_keeps_the_static_choice() {
+        let want = [
+            (P::Claude, "claude-opus-5-6", E::Medium),
+            (P::Codex, "gpt-6.2-sol", E::Medium),
+        ];
+        let plan = |catalog: fn(P) -> Option<ProviderDiscovery>| {
+            pro_plan(&pro_rule("claude-opus-5-6", &["gpt-6.2-sol"]), catalog)
+        };
+        assert_eq!(plan(|_| None), want);
+        assert_eq!(
+            plan(|p| {
+                let mut c = fixture_catalog(p)?;
+                for model in &mut c.models {
+                    model.supported_effort_levels.clear();
+                }
+                Some(c)
+            }),
+            want
+        );
+        assert_eq!(
+            served(None, "claude-opus-5-6", E::Xhigh, false),
+            Some(E::Xhigh)
         );
     }
 }

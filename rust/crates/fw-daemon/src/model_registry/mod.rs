@@ -58,10 +58,11 @@ pub enum Status {
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub model_id: String,
-    #[serde(default)]
-    pub sundowned: bool,
-    #[serde(default)]
-    pub superseded_by: Option<String>,
+    // Derived on load and never saved. v0.8.0 rejects a file with unknown fields.
+    #[serde(default, skip_serializing)]
+    pub(crate) sundowned: bool,
+    #[serde(default, skip_serializing)]
+    pub(crate) superseded_by: Option<String>,
     pub provider_id: String,
     pub family: String,
     pub discovered_at: DateTime<Utc>,
@@ -173,12 +174,30 @@ impl Model {
     }
     fn view(&self) -> Value {
         let mut v = json!(self);
-        v.as_object_mut().unwrap().remove("samples");
+        let fields = v.as_object_mut().unwrap();
+        fields.remove("samples");
+        fields.insert("sundowned".into(), json!(self.sundowned));
+        fields.insert("superseded_by".into(), json!(self.superseded_by));
         apply_model_options(&self.model_id, &mut v);
         v
     }
 }
 impl Document {
+    /// Derive the sundown fields. A successor counts only within the same provider instance.
+    fn mark_sundowned(&mut self) {
+        let mut providers = std::collections::BTreeMap::new();
+        for model in &mut self.models {
+            providers.entry(model.provider_id.clone()).or_insert_with(Vec::new).push(model);
+        }
+        for rows in providers.into_values() {
+            let ids: Vec<_> = rows.iter().map(|m| m.model_id.clone()).collect();
+            let replacements = crate::model_catalog_routes::successors(ids.iter().map(String::as_str));
+            for row in rows {
+                row.superseded_by = replacements.get(row.model_id.as_str()).map(|id| id.to_string());
+                row.sundowned = row.superseded_by.is_some();
+            }
+        }
+    }
     fn index(&self, id: &str, provider: Option<&str>) -> Result<usize> {
         let mut found = self
             .models
@@ -234,8 +253,9 @@ impl ModelRegistry {
             });
         }
         let bytes = storage::read(&path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
-        let doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
         doc.validate()?;
+        doc.mark_sundowned();
         Ok(doc)
     }
     fn edit<T>(&self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
@@ -320,18 +340,6 @@ impl ModelRegistry {
                     }
                     m.capabilities.fill(caps);
                     m.refresh();
-                }
-            }
-            let mut providers = std::collections::BTreeMap::new();
-            for model in &mut doc.models {
-                providers.entry(model.provider_id.clone()).or_insert_with(Vec::new).push(model);
-            }
-            for rows in providers.into_values() {
-                let ids: Vec<_> = rows.iter().map(|m| m.model_id.clone()).collect();
-                let replacements = crate::model_catalog_routes::successors(ids.iter().map(String::as_str));
-                for row in rows {
-                    row.superseded_by = replacements.get(row.model_id.as_str()).map(|id| id.to_string());
-                    row.sundowned = row.superseded_by.is_some();
                 }
             }
             Ok(doc.models.len() - before)
