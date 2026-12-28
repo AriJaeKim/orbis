@@ -2,12 +2,12 @@ name: Retry runner capacity failures
 
 # GitHub cancels a job after 15 minutes when no hosted runner picks it up, which
 # marks the whole run as failed. Rerun only those jobs. Real failures stay red.
-# Release is left out because a retry there could publish without anyone watching.
+# Only CI is listed. Never add a workflow that publishes, such as Preview Builds or
+# Release, because a retry there could publish without anyone watching.
 on:
   workflow_run:
     workflows:
       - CI
-      - Preview Builds (Android APK, iOS IPA, macOS DMG)
     types: [completed]
 
 permissions: {}
@@ -54,6 +54,13 @@ jobs:
             -f branch="$HEAD_BRANCH" -f event="$RUN_EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
           if [[ "$newest" != "$RUN_ID" ]]; then
             say "Run $RUN_ID was replaced by a newer run. Not retrying."
+            exit 0
+          fi
+          # This job may have been delayed. Check the live run right before the rerun so a
+          # later attempt, which may have failed for a real reason, is never rerun.
+          live=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status) \(.conclusion)"')
+          if [[ "$live" != "$RUN_ATTEMPT completed failure" || "$RUN_ATTEMPT" -ge 4 ]]; then
+            say "Run $RUN_ID changed since attempt $RUN_ATTEMPT failed (now: $live). Not retrying."
             exit 0
           fi
           gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs" > /dev/null
