@@ -9,7 +9,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 ### Linked computers & failover
 
 - **Backlog claims follow the failover lease:** When `backlog_main = lease_leader` is set, claims replicate with the active failover lease, closed tasks on a takeover host are no longer re-offered, and claim fencing numbers never decrease when merging peer records.
-- **Signed configuration archives & clock-skew bounds:** Linked peers sync signed configuration archives and deltas, reject peer timestamps more than 5 seconds out of sync, and record which peer's value won for each synced setting key.
+- **Signed configuration archives & clock-skew bounds:** Linked peers sync signed configuration archives and deltas, reject peer timestamps more than 5 seconds ahead, and record which peer's value won for each synced setting key.
 - **Cross-PC handoffs & peer routing:** Handoffs survive restarts, retry cancellation after restart, reject replayed checkpoints on expired standby copies, and clear dropped mirror flags. Peers route by measured latency and fence stale schedule writes and retries.
 
 ### Web, Desktop & Mobile
