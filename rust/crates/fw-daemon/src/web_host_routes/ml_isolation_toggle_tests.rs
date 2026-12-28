@@ -46,11 +46,12 @@ fn ml_isolation_off_allows_auto_saved_route_project_claude_and_local_gates() {
         route_with_web_host(&req, &snap, &cfg, None, fixed_now())
     };
 
-    // With isolation enabled (default), Auto, saved-route, and project-assigned Claude reject ML prompts.
+    // Auto can select current Claude. Legacy saved pins are still excluded.
     assert_eq!(
         send(json!({"provider": "auto", "prompt": "Review Qwen embeddings"})).status,
-        503
+        200
     );
+    assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().model.as_deref(),Some("claude-opus-5-6"));
     let saved_blocked = send(json!({
         "thread_id": "saved-claude", "record_in_thread": true, "provider": "auto",
         "prompt": "Review Qwen embeddings"
@@ -452,7 +453,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
             } else {
                 assert_eq!(wait_for_result(response).status, AdHocStatus::Completed);
             }
-            assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().effort.as_deref(), (e != "auto").then_some(e));
+            assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().effort.as_deref(), Some(if e == "auto" { "high" } else { e }));
         }
     }
     }

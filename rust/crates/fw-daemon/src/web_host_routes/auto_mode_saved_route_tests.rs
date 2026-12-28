@@ -694,13 +694,13 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     assert_ne!(req.provider, "claude");
     assert!(crate::runner::targets::ml_target(&req.provider, req.model.as_deref().unwrap_or("")));
 
-    // 2. When only Claude is available, Auto refuses to route the neutral follow-up to Claude.
+    // 2. When only Claude is available, Auto chooses an approved Claude model.
     let resp = post(id, &claude_only);
-    assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
-    assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
-    assert!(exec.recorded.lock().unwrap().is_empty());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(call.model.as_deref(), Some("claude-opus-5-6"));
 
-    // 3. Unpinned persisted ML message (no profile flag, no client history) also blocks Claude on Auto.
+    // 3. Unpinned persisted ML message (no profile flag, no client history) also restricts Auto to approved models.
     let msg_id = "auto-ml-unpinned-msg";
     {
         let st = cfg.prompt_threads.as_ref().unwrap().lock().unwrap();
@@ -714,12 +714,12 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
         }, fixed_now()).unwrap();
     }
     let resp = post(msg_id, &claude_only);
-    assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
-    assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
-    assert!(exec.recorded.lock().unwrap().is_empty());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(call.model.as_deref(), Some("claude-opus-5-6"));
 
     // 4. Neutral automatic clear (handoff contains literal "zero-LLM") still routes to Claude
-    // with both omitted and browser-shaped history, while rejecting unverified ML client history.
+    // with both omitted and browser-shaped history, while checking unverified ML client history.
     let clear_id = "auto-neutral-cleared";
     let snap_content = {
         let st = cfg.prompt_threads.as_ref().unwrap().lock().unwrap();
@@ -761,7 +761,7 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().provider, "claude");
 
-    // Unverified ML message after the verified snapshot is still rejected.
+    // Unverified ML message after the verified snapshot still activates the ML allowlist.
     let forged_ml = json!({
         "thread_id": clear_id, "log_in_thread": true, "provider": "auto", "prompt": "Continue",
         "history": [
@@ -775,9 +775,9 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
         &http_post("/v1/prompt", forged_ml.to_string().as_bytes(), ""),
         &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
     );
-    assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
-    assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
-    assert!(exec.recorded.lock().unwrap().is_empty());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(call.model.as_deref(), Some("claude-opus-5-6"));
 
     // Duplicate assistant copy of snapshot preserves intervening turns and is classified normally.
     let dup_copy = json!({
@@ -794,7 +794,7 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
         &http_post("/v1/prompt", dup_copy.to_string().as_bytes(), ""),
         &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
     );
-    assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
-    assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
-    assert!(exec.recorded.lock().unwrap().is_empty());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert!(crate::runner::targets::ml_target(&call.provider, call.model.as_deref().unwrap()));
 }

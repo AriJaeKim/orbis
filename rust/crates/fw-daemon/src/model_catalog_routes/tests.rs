@@ -25,7 +25,7 @@ fn carbon_catalog_and_registry_limit_thought_level() {
     })).unwrap();
     let model = &discovery.models[0];
     assert_eq!(model.label, "Gemini 4 Carbon");
-    assert_eq!(model.supported_effort_levels, ["low", "medium", "high"]);
+    assert!(model.supported_effort_levels.is_empty());
     let mut row = json!(model);
     crate::model_registry::apply_model_options(&model.id, &mut row);
     assert_eq!(row["default_effort"], "high");
@@ -87,6 +87,7 @@ fn single_refresh_projects_only_discovered_allowed_models() {
             "id": "observed",
             "label": "Observed",
             "tier": "high",
+            "sundowned": false, "superseded_by": null,
             "supported_effort_levels": ["medium", "high"]
         }])
     );
@@ -169,6 +170,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
             Some(ProviderDiscovery {
                 models: vec![
                     DiscoveredModel {
+                    sundowned: false, superseded_by: None,
                         capabilities: Default::default(),
                         id: "gemini-4-blocked".to_owned(),
                         label: "Blocked".to_owned(),
@@ -176,6 +178,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                         tier: Some("flagship".to_owned()),
                     },
                     DiscoveredModel {
+                    sundowned: false, superseded_by: None,
                         capabilities: Default::default(),
                         id: "gemini-4-neon".to_owned(),
                         label: "Allowed".to_owned(),
@@ -344,6 +347,7 @@ fn local_probe_reads_t3_and_codex_caches_from_disk() {
         json!([{
             "id": "gpt-5.4",
             "label": "GPT 5.4",
+            "sundowned": false, "superseded_by": null,
             "supported_effort_levels": ["low", "high"],
             "tier": "flagship"
         }])

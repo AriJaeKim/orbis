@@ -17,27 +17,27 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     for (task, model, effort) in [
         (
             json!({"task_kind":"mechanical","risk_level":"low"}),
-            "gemini-helium",
+            "gemini-4-hydrogen",
             "low",
         ),
         (
             json!({"task_kind":"implementation","risk_level":"medium"}),
-            "gemini-4-neon",
-            "medium",
+            "gemini-helium",
+            "high",
         ),
         (
             json!({"task_kind":"review","risk_level":"medium"}),
-            "gemini-4-neon",
-            "medium",
+            "gemini-helium",
+            "high",
         ),
         (
             json!({"task_kind":"implementation","risk_level":"medium","scope_size":"large"}),
-            "gemini-4-neon",
+            "gemini-helium",
             "high",
         ),
         (
             json!({"task_kind":"fix","risk_level":"high"}),
-            "gemini-4-neon",
+            "gemini-helium",
             "high",
         ),
     ] {
@@ -194,7 +194,7 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
     let mut task = json!({"task_kind":"blind_review", "risk_level":"medium",
         "author_provider":"gemini","reviewer_family":"codex","prompt":"Review the change","touched_paths":["src/reader.rs"]});
     let preview = body(&request("/v1/dispatch/evaluate", &task));
-    assert_eq!(preview["model_id"], "gpt-6.2-sol");
+    assert_eq!(preview["model_id"], "gpt-6.3-astra");
     let delegate = |task: &Value| {
         let mut input = task.clone();
         input["parent_thread_id"] = json!("parent");

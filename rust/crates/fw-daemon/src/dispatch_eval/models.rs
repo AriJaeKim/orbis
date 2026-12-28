@@ -26,19 +26,19 @@ pub(crate) fn model_for(
     tier: ModelTier,
 ) -> Option<(&'static str, EffortLevel)> {
     let selected = match (tier, provider) {
-        (ModelTier::Flagship, ProviderKind::Claude) => Some(("claude-opus-5-5", EffortLevel::High)),
+        (ModelTier::Flagship, ProviderKind::Claude) => Some(("claude-opus-5-6", EffortLevel::High)),
         (ModelTier::Flagship, ProviderKind::Codex) => Some((ASTRA_MODEL, EffortLevel::High)),
         (ModelTier::Flagship, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::High))
+            Some(("gemini-helium", EffortLevel::High))
         }
         (ModelTier::Flagship, ProviderKind::Bonsai | ProviderKind::Qwen4) => None,
 
         (ModelTier::MidWeight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::Medium))
+            Some(("gemini-helium", EffortLevel::High))
         }
         (ModelTier::MidWeight, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::Medium)),
         (ModelTier::MidWeight, ProviderKind::Claude) => {
-            Some(("claude-sonnet-5-5", EffortLevel::Medium))
+            Some(("claude-sonnet-5-6", EffortLevel::Medium))
         }
         (ModelTier::MidWeight, ProviderKind::Bonsai | ProviderKind::Qwen4) => None,
 
@@ -50,7 +50,7 @@ pub(crate) fn model_for(
             Some(("bonsai-2.5-27b", EffortLevel::Low))
         }
         (ModelTier::Lightweight, ProviderKind::Antigravity) => {
-            Some(("gemini-helium", EffortLevel::Low))
+            Some(("gemini-4-hydrogen", EffortLevel::Low))
         }
         (ModelTier::Lightweight, ProviderKind::Codex) => Some(("gpt-6-luna", EffortLevel::Low)),
         (ModelTier::Lightweight, ProviderKind::Claude) => {

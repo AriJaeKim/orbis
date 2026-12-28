@@ -58,6 +58,10 @@ pub enum Status {
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub model_id: String,
+    #[serde(default)]
+    pub sundowned: bool,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
     pub provider_id: String,
     pub family: String,
     pub discovered_at: DateTime<Utc>,
@@ -113,14 +117,19 @@ fn family(provider: &str, id: &str) -> String {
 
 pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
     use fw_core::direct_cli_runner::{CARBON_DEFAULT, CARBON_EFFORTS, is_carbon};
-    if id == "gemini-helium" {
+    if matches!(id, "claude-opus-5-6" | "claude-sonnet-5-6") {
+        row["option_key"] = json!("effort");
+        if row["supported_effort_levels"].is_null() {
+            row["supported_effort_levels"] = json!(["low","medium","high","xhigh","max"]);
+        }
+    } else if id == "gemini-helium" {
         row["label"] = json!("Gemini Helium");
-        row["supported_effort_levels"] = json!(["low", "medium", "high", "xhigh"]);
+        if row["supported_effort_levels"].is_null() { row["supported_effort_levels"] = json!(["low", "medium", "high", "xhigh"]); }
         row["default_effort"] = json!("high");
         row["option_key"] = json!("thought_level");
     } else if is_carbon(id) {
         row["label"] = json!("Gemini 4 Carbon");
-        row["supported_effort_levels"] = json!(CARBON_EFFORTS);
+        if row["supported_effort_levels"].is_null() { row["supported_effort_levels"] = json!(CARBON_EFFORTS); }
         row["default_effort"] = json!(CARBON_DEFAULT);
         row["option_key"] = json!("thought_level");
     }
@@ -132,6 +141,8 @@ impl Model {
         let known = matches!(family.as_str(), "openai" | "anthropic" | "google" | "qwen");
         Self {
             model_id: id.into(),
+            sundowned: false,
+            superseded_by: None,
             provider_id: provider.into(),
             family,
             discovered_at: now,
@@ -309,6 +320,18 @@ impl ModelRegistry {
                     }
                     m.capabilities.fill(caps);
                     m.refresh();
+                }
+            }
+            let mut providers = std::collections::BTreeMap::new();
+            for model in &mut doc.models {
+                providers.entry(model.provider_id.clone()).or_insert_with(Vec::new).push(model);
+            }
+            for rows in providers.into_values() {
+                let ids: Vec<_> = rows.iter().map(|m| m.model_id.clone()).collect();
+                let replacements = crate::model_catalog_routes::successors(ids.iter().map(String::as_str));
+                for row in rows {
+                    row.superseded_by = replacements.get(row.model_id.as_str()).map(|id| id.to_string());
+                    row.sundowned = row.superseded_by.is_some();
                 }
             }
             Ok(doc.models.len() - before)

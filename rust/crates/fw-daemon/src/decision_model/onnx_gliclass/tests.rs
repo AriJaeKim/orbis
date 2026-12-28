@@ -143,8 +143,8 @@ fn configured_auto_classify_keeps_ml_isolation() {
             chrono::Utc::now(),
         );
         assert_eq!(result["suggested_category"], route.category);
-        for endpoint in ["claude", "claudeAgent", "anthropic"] {
-            assert!(!route.allows_endpoint(endpoint));
+        for endpoint in ["claude", "anthropic"] {
+            assert!(route.allows_endpoint(endpoint));
         }
         assert!(route.allows_endpoint("codex"));
     });

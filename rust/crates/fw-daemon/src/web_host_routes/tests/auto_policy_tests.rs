@@ -185,7 +185,7 @@ fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
     };
     assert_eq!(choose(&rule, 20.0, json!({})), "codex");
     let mut report = json!({"stall_count":0, "models":[
-        {"provider":"claude","model":"claude-sonnet-5-5","samples":10,"passed":9,"tool_calling":true},
+        {"provider":"claude","model":"claude-sonnet-5-6","samples":10,"passed":9,"tool_calling":true},
         {"provider":"codex","model":"gpt-6.2-sol","samples":10,"passed":null,"tool_calling":true}
     ]});
     crate::calibration::record(&dir, &report.to_string(), now).unwrap();

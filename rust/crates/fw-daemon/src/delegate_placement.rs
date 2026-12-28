@@ -282,7 +282,7 @@ fn place_admitted_delegate(
     } else {
         true
     };
-    if ml_isolation && task.excludes_claude_endpoint(&input.provider) { return Err(error(409, "claude_ml_context_excluded")); }
+    if ml_isolation && task.excludes_claude_target(&input.provider, input.model.as_deref()) { return Err(error(409, "claude_ml_context_excluded")); }
     let mut build = input.task_kind.is_some_and(|kind| kind.requires_worktree(false));
     let mut pinned = None;
     let text_only = packet_allowed && isolation.is_none() && input.worktree.is_none()

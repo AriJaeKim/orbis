@@ -77,7 +77,9 @@ pub(crate) fn dispatch_auto(
     let mut only_local_attempts = true;
     let mut only_unavailable = true;
 
-    for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES {
+    // An ML Claude decline has up to three non-Claude retries.
+    let mut attempt_limit = MAX_AUTO_FALLBACK_CANDIDATES;
+    for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES + 3 {
         let attempt_started = Instant::now();
         // A local model hint can try a named endpoint, then the loopback pool,
         // before the first cloud selection. Preserve actual cloud failures.
@@ -283,10 +285,24 @@ pub(crate) fn dispatch_auto(
                     tried_loopback = true;
                     disable_provider_in_map(&mut remaining_providers, "bonsai");
                 } else {
-                    disable_provider_in_map(&mut remaining_providers, &current_req.provider);
+                    if ctx.policy.ml_isolation()
+                        && crate::dispatch_eval::ml_isolation::is_claude_identifier(&current_req.provider)
+                    {
+                        // A declined Claude attempt invalidates the whole family for this replay.
+                        disable_provider_in_map(&mut remaining_providers, "claude");
+                        ctx.task_rule = Some(crate::auto_task_routing::ml_retry_rule(ctx.task_rule.as_ref()));
+                        task_fallback_exhausted = false;
+                        attempt_limit = attempt_num + 3;
+                    } else if matches!(err, PromptError::QuotaExhausted(_) | PromptError::ProviderOutage(_))
+                        || !ctx.task_rule.as_mut().is_some_and(|rule| {
+                            current_req.model.as_deref().is_some_and(|id| rule.skip_attempted_model(id))
+                        })
+                    {
+                        disable_provider_in_map(&mut remaining_providers, &current_req.provider);
+                    }
                 }
 
-                if attempt_num >= MAX_AUTO_FALLBACK_CANDIDATES {
+                if attempt_num >= attempt_limit {
                     break;
                 }
 
@@ -377,7 +393,7 @@ pub(crate) fn dispatch_auto(
                                 }
                             }
                         }
-                        if picked.is_none() && ctx.policy.allows_tier(AutoRouteTier::Cloud) {
+                        if picked.is_none() && !ctx.task_rule.as_ref().is_some_and(|r|r.is_pro()) && ctx.policy.allows_tier(AutoRouteTier::Cloud) {
                             match select_cloud_candidate(
                                 &ctx.status,
                                 &remaining_providers,
@@ -403,7 +419,7 @@ pub(crate) fn dispatch_auto(
                                 Err(_) => {}
                             }
                         }
-                        if picked.is_none() && !cloud_capacity
+                        if picked.is_none() && !ctx.task_rule.as_ref().is_some_and(|r|r.is_pro()) && !cloud_capacity
                             && !matches!(last_err, Some(PromptError::ForbiddenModel(_)))
                             && !tried_loopback
                             && ctx.local_auto_fallback
@@ -463,9 +479,13 @@ pub(crate) fn dispatch_auto(
                     )
                     .or(next_effort);
                     let effort = match next_provider.as_str() {
+                        _ if next_model.as_deref()==Some("gemini-pro-orchestrator-neon") => None,
                         _ if agy => fw_core::direct_cli_runner::agy_effort(
                             next_model.as_deref().unwrap_or(AGY_DEFAULT_MODEL),
-                            normalize_agy_effort(next_effort.as_deref()),
+                            normalize_agy_effort(next_effort.as_deref()).or_else(|| {
+                                let tier = ctx.task_rule.as_ref().map_or(TaskTier::Standard, |r|r.tier);
+                                crate::dispatch_eval::effort_matrix::target(next_model.as_deref()?,tier).map(|e|e.as_str())
+                            }),
                         ).map(str::to_owned),
                         _ => next_effort.filter(|level| {
                             request_validation::model_effort(next_model.as_deref(), level)

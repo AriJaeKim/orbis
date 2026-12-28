@@ -304,6 +304,7 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                 fetched_at: now(),
                 live: refresh,
                 models: vec![DiscoveredModel {
+                    sundowned: false, superseded_by: None,
                     capabilities: Default::default(),
                     id: ID.into(),
                     label: ID.into(),
@@ -560,5 +561,21 @@ fn batch_keys_include_provider_and_merge_duplicate_discoveries() {
     assert_eq!(rows.len(), 2);
     for row in rows {
         assert_eq!(row.capabilities.supports_tools, (row.provider_id == "first").then_some(true));
+    }
+}
+
+#[test]
+fn registry_reconciles_successors_only_within_each_instance() {
+    let registry = store().registry;
+    for provider in ["claudeAgent","other-instance"] {
+        registry.ingest_discovered_models(provider,
+            [("claude-opus-5-5",Capabilities::default())],now()).unwrap();
+    }
+    registry.ingest_discovered_models("claudeAgent",
+        [("claude-opus-5-6",Capabilities::default())],now()).unwrap();
+    for model in registry.list().unwrap() {
+        let old = model.provider_id=="claudeAgent" && model.model_id=="claude-opus-5-5";
+        assert_eq!(model.sundowned,old);
+        assert_eq!(model.superseded_by.as_deref(),old.then_some("claude-opus-5-6"));
     }
 }

@@ -300,6 +300,9 @@ impl AdHocStore {
             }
             DetachedRoute::Explicit(Box::new(explicit))
         };
+        let tier = if is_high_risk { crate::auto_task_routing::TaskTier::Deep }
+            else { crate::auto_task_routing::TaskTier::Standard };
+        let effort = crate::dispatch_eval::effort_matrix::explicit_gemini_effort(resolved_model.as_deref(), effort, tier);
         let mut worker_guard = self.try_reserve_worker_slot()?;
         let (attachments, mut uploads) = stage_prompt_attachments(
             req.attachments,

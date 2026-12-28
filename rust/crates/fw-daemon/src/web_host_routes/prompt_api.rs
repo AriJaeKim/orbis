@@ -292,7 +292,11 @@ pub(super) fn respond_api_prompt_inner<'a>(
             && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), p)
             && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, p)
     });
-    if admission.recorded_thread_ml && !native_local_pin {
+    // apply_context has already consumed the wire history. Inspect the verified
+    // messages before an Auto model hint can select a provider.
+    if (admission.recorded_thread_ml && !native_local_pin)
+        || history_messages.iter().any(|message| message.has_ml_context())
+    {
         req.touches_ml = Some(true);
         context_task.touches_ml = Some(true);
     }

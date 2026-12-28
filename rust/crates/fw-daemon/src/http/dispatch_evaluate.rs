@@ -487,7 +487,7 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
         r#""prompt_context":"LLM""#,
         r#""prompt":"fix RAG","touches_ml":false,"prompt_context":"unrelated""#,
     ] {
-        assert_eq!(evaluate(extra), "claude_ml_context_excluded");
+        assert_eq!(evaluate(extra), "eligible");
     }
     store
         .apply_patch(
@@ -498,6 +498,6 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
             now.timestamp_millis(),
         )
         .unwrap();
-    // Disabling safety_guardrails.claude_ml_context_isolation restores Claude eligibility.
+    // Current Claude models are also eligible without the ML allowlist.
     assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
 }

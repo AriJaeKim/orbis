@@ -780,12 +780,12 @@ mod volatile_tail_tests {
     fn ml_marker_in_volatile_tail_still_triggers_409_ml_provider_excluded() {
         let dir = crate::storage::tests::temp_root("harness-volatile-ml-guard");
         let (_frozen, thread, sessions, service) =
-            setup(&dir, WorkspaceRoots::new(), None, "claude", "claude", "claude-opus-5-6");
+            setup(&dir, WorkspaceRoots::new(), None, "claude", "claude", "claude-opus-5-5");
         let mem_files = MemoryFileStore::new(&dir);
         let slot = MemorySlot::ProjectShared { project_id: "demo".into() };
         save_obs(&mem_files, &slot, "Run qwen fine-tuning training loop with colab gpu weights");
         let body = serde_json::json!({
-            "target": "claude", "model": "claude-opus-5-6",
+            "target": "claude", "model": "claude-opus-5-5",
             "thread_id": thread.id, "prompt": "Summarize today's notes."
         });
         let resp = service

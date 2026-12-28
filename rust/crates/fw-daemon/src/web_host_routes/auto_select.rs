@@ -262,7 +262,7 @@ pub(crate) fn select_task_route_from_providers(
         (true, Some(provider), Some(model)) => Ok(TaskRoute {
             provider: provider.as_str().into(),
             model,
-            effort: rule.effort,
+            effort: decision.effort.ok_or("missing_task_effort")?,
             alternatives: decision.eligible_fallbacks,
         }),
         _ => Err("no_eligible_provider_for_task_tier"),
@@ -272,7 +272,7 @@ pub(crate) fn select_task_route_from_providers(
 pub(crate) fn allows_text_delegate(rule: &AutoRoutingRule, policy: &AutoRoutePolicy) -> bool {
     (!policy.claude_ml_context_isolation || !policy.ml_isolation())
         && rule.pinned_provider().is_none()
-        && rule.tier != TaskTier::Complex
+        && rule.tier.model_tier() != crate::dispatch_eval::ModelTier::Flagship
         && policy.task.as_ref().is_some_and(|task| {
             (!policy.claude_ml_context_isolation || !task.has_ml_context())
                 && task.task_kind != crate::dispatch_eval::TaskKind::BlindReview

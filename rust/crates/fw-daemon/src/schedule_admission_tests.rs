@@ -53,7 +53,7 @@ mod schedule_admission_tests {
         let calls = exec.recorded.lock().unwrap();
         assert_eq!(calls.len(), 3);
         for call in &calls[..2] {
-            assert_ne!(call.provider, "claude");
+            if call.provider == "claude" { assert_eq!(call.model.as_deref(), Some("claude-opus-5-6")); }
             assert!(crate::runner::targets::ml_target(
                 &call.provider,
                 call.model.as_deref().unwrap_or_default()

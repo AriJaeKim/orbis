@@ -21,6 +21,7 @@
 
 pub(crate) mod usage;
 mod models;
+pub(crate) mod effort_matrix;
 pub(crate) mod ml_isolation;
 #[cfg(test)]
 mod ml_isolation_tests;
@@ -1032,13 +1033,13 @@ pub(crate) fn evaluate_for_tier(
         req.task_kind == TaskKind::BlindReview && req.author_provider.is_none();
 
     let ml = req.has_ml_context() || selection.policy.is_some_and(|p| p.ml_isolation());
-    let exclude_claude = ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation);
+    let plan = effort_matrix::Plan::new(req, tier, &selection, ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation));
     let mut considerations = Vec::with_capacity(ProviderKind::ALL.len());
     let mut route_candidates = Vec::with_capacity(ProviderKind::ALL.len());
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = worker_model(provider, tier, req, selection.rule, exclude_claude);
+        let model_pair = plan.first(provider);
         let (model_name, effort) = match model_pair {
             Some((m, e)) => (Some(m.to_owned()), Some(e)),
             None => (None, None),
@@ -1055,10 +1056,7 @@ pub(crate) fn evaluate_for_tier(
         let mut reject_reason: Option<&'static str> = None;
         let mut auto_burn = false;
 
-        if provider == ProviderKind::Claude && exclude_claude {
-            enabled = false;
-            reject_reason = Some("claude_ml_context_excluded");
-        } else if snapshot_demo {
+        if snapshot_demo {
             login_valid = false;
             reject_reason = Some("demo_telemetry");
         } else if ram_critical {
@@ -1246,6 +1244,7 @@ pub(crate) fn evaluate_for_tier(
             shadow = Some(ShadowRouting {baseline, selected, suggested, sample_count, demoted, recovery_probe});
         }
     }
+    plan.order(&mut ranked);
     if let Some((_, primary)) = ranked.first() {
         let eligible_fallbacks: Vec<_> = ranked.iter().skip(1).map(|(_, fb)| FallbackRoute {
             provider: fb.provider,
@@ -1547,7 +1546,7 @@ mod tests {
             assert!(
                 matches!(
                     decision.model.as_deref(),
-                    Some("claude-opus-5-5" | "gpt-6.3-astra" | "gemini-4-neon")
+                    Some("claude-opus-5-6" | "gpt-6.3-astra" | "gemini-helium")
                 ),
                 "unexpected model for {path}: {:?}",
                 decision.model
@@ -1579,7 +1578,7 @@ mod tests {
         assert!(decision.allowed);
         assert!(!decision.escalated_risk);
         assert_eq!(decision.provider, Some(ProviderKind::Antigravity));
-        assert_eq!(decision.model.as_deref(), Some("gemini-helium"));
+        assert_eq!(decision.model.as_deref(), Some("gemini-4-hydrogen"));
         assert_eq!(decision.effort, Some(EffortLevel::Low));
         assert_eq!(
             decision.fallback,
@@ -1625,10 +1624,10 @@ mod tests {
         let r = req(TaskKind::Implementation, RiskLevel::Medium);
         let d = evaluate_at(&r, &snap, &json!({}), None, now());
         assert!(d.allowed);
-        assert_eq!(d.effort, Some(EffortLevel::Medium));
+        assert_eq!(d.effort, Some(EffortLevel::High));
         assert!(matches!(
             d.model.as_deref(),
-            Some("gemini-4-neon" | "gpt-6.2-sol" | "claude-sonnet-5-5")
+            Some("gemini-helium" | "gpt-6.2-sol" | "claude-sonnet-5-6")
         ));
     }
 
@@ -1661,7 +1660,7 @@ mod tests {
         assert!(d.allowed);
         assert_ne!(d.provider, Some(ProviderKind::Claude));
         assert_eq!(d.provider, Some(ProviderKind::Codex));
-        assert_eq!(d.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(d.model.as_deref(), Some(ASTRA_MODEL));
         assert_eq!(d.effort, Some(EffortLevel::Medium));
         assert!(d.fallback.is_none());
         assert!(d.eligible_fallbacks.is_empty());

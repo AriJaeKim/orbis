@@ -55,6 +55,10 @@ const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// A single allowed, live-discovered model projected into the catalog response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
+    #[serde(default)]
+    pub sundowned: bool,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
     pub id: String,
     pub label: String,
     pub supported_effort_levels: Vec<String>,
@@ -168,15 +172,22 @@ fn build_model(
             supported_effort_levels.push(trimmed.to_owned());
         }
     }
+    let advertised = item.pointer("/capabilities/optionDescriptors").is_some();
     let label = if id == "gemini-helium" {
-        supported_effort_levels = ["low", "medium", "high", "xhigh"]
-            .map(str::to_owned)
-            .to_vec();
+        if !advertised && supported_effort_levels.is_empty() {
+            supported_effort_levels = ["low", "medium", "high", "xhigh"]
+                .map(str::to_owned)
+                .to_vec();
+        }
         "Gemini Helium"
     } else if fw_core::direct_cli_runner::is_carbon(id) {
-        supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS
-            .map(str::to_owned)
-            .to_vec();
+        if advertised || !supported_effort_levels.is_empty() {
+            supported_effort_levels.retain(|v| fw_core::direct_cli_runner::CARBON_EFFORTS.contains(&v.as_str()));
+        } else {
+            supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
         "Gemini 4 Carbon"
     } else {
         label
@@ -186,6 +197,8 @@ fn build_model(
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
     Some(DiscoveredModel {
+        sundowned: false,
+        superseded_by: None,
         id: id.to_owned(),
         label: label.to_owned(),
         supported_effort_levels,
@@ -201,12 +214,14 @@ pub(crate) fn ready(record: &Value) -> bool {
         && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
 }
 
+mod model_sundown;
+pub(crate) use model_sundown::{reconcile, successors};
 fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
     if !ready(record) {
         return None;
     }
     let fetched_at = record["checkedAt"].as_str()?.parse().ok()?;
-    let models = record["models"]
+    let mut models: Vec<_> = record["models"]
         .as_array()?
         .iter()
         .filter_map(|m| {
@@ -217,10 +232,11 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
                 .into_iter()
                 .flatten()
                 .filter(|o| {
-                    matches!(
-                        o["id"].as_str(),
-                        Some("effort" | "reasoningEffort" | "thought_level")
-                    )
+                    let key = o["id"].as_str();
+                    if id.starts_with("gemini-") { key == Some("thought_level") }
+                    else if id.starts_with("claude-") { key == Some("effort") }
+                    else if id.starts_with("gpt-") { key == Some("reasoningEffort") }
+                    else { matches!(key, Some("effort" | "reasoningEffort" | "thought_level")) }
                 })
                 .filter_map(|o| o["options"].as_array())
                 .flatten()
@@ -235,6 +251,7 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
             )
         })
         .collect();
+    reconcile(&mut models);
     Some(ProviderDiscovery {
         models,
         fetched_at,
@@ -318,7 +335,7 @@ fn refresh_succeeded(cmd: &mut Command, timeout: Duration) -> bool {
 fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
     let data = read_json(path)?;
     let fetched_at = data["fetched_at"].as_str()?.parse().ok()?;
-    let models = data["models"]
+    let mut models: Vec<_> = data["models"]
         .as_array()?
         .iter()
         .filter(|m| m["visibility"] == "list")
@@ -339,6 +356,7 @@ fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
             )
         })
         .collect();
+    reconcile(&mut models);
     Some(ProviderDiscovery {
         models,
         fetched_at,
