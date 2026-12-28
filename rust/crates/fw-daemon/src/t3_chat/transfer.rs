@@ -229,7 +229,9 @@ pub(crate) fn launch_args(project: &str, c: &Checkpoint, key: &str, ml_isolation
 
 pub(crate) fn launch(live: &LiveServices, project: &str, c: &Checkpoint, key: &str) -> Transfer<String> {
     let isolate = live.daemon_dir.as_deref().is_none_or(crate::toggles::ml_isolation_enabled);
-    let allowed = |_| !live.daemon_dir.as_deref().is_some_and(crate::estop::active);
+    let allowed = |_| {
+        !live.t3_view.stopping() && !live.daemon_dir.as_deref().is_some_and(crate::estop::active)
+    };
     let args = launch_args(project, c, key, isolate);
     let result = call(live, "t3_thread_launch", args, Some(&allowed))?;
     if result["projectId"] != project || !result["runId"].as_str().is_some_and(identifier) {

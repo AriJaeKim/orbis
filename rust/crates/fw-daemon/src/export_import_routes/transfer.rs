@@ -1,3 +1,6 @@
+#[path = "transfer/archive.rs"]
+mod archive;
+
 /// Handle `POST /v1/export/info`.
 pub(crate) fn respond_export_info(
     head: &Head<'_>,
@@ -15,6 +18,9 @@ pub(crate) fn respond_export_info(
         Ok(parsed) => parsed,
         Err(_) => return error(400, "invalid_payload"),
     };
+    if req.sections == [archive::SERVICE] && req.pipeline.is_none() && req.other_glob.is_none() {
+        return archive::export(live, now);
+    }
     let sections = match select_sections(&req.sections, EXPORT_INFO_SECTIONS) {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -181,8 +187,15 @@ pub(crate) fn respond_import_service(
     if head.body.len() > MAX_EXPORT_BODY_BYTES {
         return error(413, "body_too_large");
     }
-    let req: ImportServiceRequest = match serde_json::from_slice(head.body) {
-        Ok(parsed) => parsed,
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Import {
+        Service(ImportServiceRequest),
+        Archive(archive::Archive),
+    }
+    let req = match serde_json::from_slice(head.body) {
+        Ok(Import::Service(req)) => req,
+        Ok(Import::Archive(archive)) => return archive::preview(live, archive),
         Err(_) => return error(400, "invalid_payload"),
     };
     let service = req.service.trim();

@@ -120,7 +120,22 @@ impl Rpc {
         head: impl Fn() -> Vec<u8>,
         body: &[u8],
         get: bool,
-        before_send: impl FnOnce() -> Option<()>,
+        before_send: impl FnMut() -> Option<()>,
+    ) -> Result<HttpReply, Failure> {
+        let pool = keepalive::global_pool();
+        if self.keep_alive {
+            keepalive::watch_resume(pool);
+        }
+        self.send_on(pool, head, body, get, before_send)
+    }
+
+    fn send_on(
+        &self,
+        pool: &keepalive::KeepAlivePool,
+        head: impl Fn() -> Vec<u8>,
+        body: &[u8],
+        get: bool,
+        mut before_send: impl FnMut() -> Option<()>,
     ) -> Result<HttpReply, Failure> {
         // Busy pooled channels are not a failed health check. Overflow uses
         // a one-shot connection that cannot enter the idle pool.
@@ -129,7 +144,7 @@ impl Rpc {
             .then(|| Permit::acquire(&self.key))
             .flatten();
         let pooled = permit.is_some();
-        let pool = keepalive::global_pool();
+        let mut generation = pool.generation();
         let until = Instant::now() + self.timeout;
         let dial = |budget| {
             keepalive::dial_tls(
@@ -144,16 +159,30 @@ impl Rpc {
             .then(|| pool.take(&self.key, until))
             .flatten()
             .and_then(|mut stream| idle_socket_open(&mut stream).then_some(stream));
-        let reused = warm.is_some();
+        let mut reused = warm.is_some();
         let mut stream = match warm {
             Some(s) => s,
             None => dial(self.timeout)?,
         };
         if before_send().is_none() {
             if reused {
-                pool.put(self.key.clone(), stream);
+                pool.put_if_current(self.key.clone(), stream, generation);
             }
             return Err(Failure::Refused);
+        }
+        // A suspend can land after checkout. Nothing is written yet, so redial.
+        if reused {
+            pool.check_beat();
+            if pool.generation() != generation {
+                generation = pool.generation();
+                stream = dial(self.timeout).map_err(Failure::not_written)?;
+                reused = false;
+                // ESTOP or a link revocation can land during the redial.
+                if before_send().is_none() {
+                    pool.put_if_current(self.key.clone(), stream, generation);
+                    return Err(Failure::Refused);
+                }
+            }
         }
         let until = Instant::now() + self.timeout;
         stream.sock.until = until;
@@ -185,7 +214,7 @@ impl Rpc {
             result => result?,
         };
         if reply.reusable {
-            pool.put(self.key.clone(), stream);
+            pool.put_if_current(self.key.clone(), stream, generation);
         }
         Ok(reply)
     }

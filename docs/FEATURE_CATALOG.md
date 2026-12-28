@@ -20,7 +20,7 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Hook modes | 14 |
 | Curated loops | 16 |
 | Mobile shells and screens | 7 |
-| Daemon stores (registered) | 113 |
+| Daemon stores (registered) | 117 |
 
 Workspace · `fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`
 
@@ -196,6 +196,8 @@ Source · [tailscale](../rust/crates/fw-daemon/src/tailscale.rs), [secrets_promp
 **Peer computers** · Live & Wired. Open Parallel Work Lanes, then Peer computers. Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node set to auto and permission_mode set to read_only can place portable tasks from project-free threads. Full Fleet with mesh preference also supports implicit auto placement. Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md).
 
 **Main and backup configuration** · Live & Wired. Choose Main, Backup or Worker for each computer in Peer computers on the web or Fleet settings on desktop. Main shares auto routing rules, safety guardrails, slot refill and provider pacing with linked peers. Credentials, account data and local paths are never included. Followers reject changed, stale or conflicting snapshots. Backup serves its last verified copy while Main is offline. Use POST /v1/peers with `set_role` or `sync_config`. GET /v1/peers reports the revision and sync status. See [Main and backup configuration](PEER_NODES.md).
+
+**Config archive preview** · Live & Wired. POST /v1/export/info with `sections` set to `config_archive` to download a signed copy of the current config snapshot, then POST it to /v1/import/service on the same computer to check it. Older revisions are marked stale and nothing is applied. See [Preview a config archive](PEER_NODES.md).
 
 **Signed peer requests** · Live & Wired. Each computer can hold an Ed25519 key and pin the public keys of linked computers. It signs outgoing peer requests and config sync replies. The `peer_verify_mode` toggle is `observe` (default, logs failures) or `require` (refuses unsigned peer sessions and unsigned remote/forwarded bearer requests with HTTP 403 and a reason). Set up with `fleet-watch ops peer-host`, `peer-pin`, `peer-rotate` and `peer-revoke`. There is no web or desktop screen for it yet. See [Signed peer requests](PEER_NODES.md).
 

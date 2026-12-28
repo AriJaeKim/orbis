@@ -43,6 +43,7 @@ function mount(hasBackdrop = true) {
     nextPeer = { started, response };
     return { started: started.promise, resolve: response.resolve, reject: response.reject };
   }
+  let failure;
   const fetch = async (url, opts) => {
     calls.push({url,opts});
     if (url === "/v1/peers" && (opts.method ?? "GET") === "GET" && nextPeer) {
@@ -51,6 +52,7 @@ function mount(hasBackdrop = true) {
       started.resolve(opts);
       return response.promise; // Deliberately allow late completion after abort.
     }
+    if (!ok && failure) return {ok, status:409, json:async () => failure};
     return {ok, json:async () => ({
       pairing_code:"a".repeat(32), expires_in_s:300,
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
@@ -64,7 +66,7 @@ function mount(hasBackdrop = true) {
   });
   assert.equal(panel.children[0],section);
   return {document, deferPeer, button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea,
-    fail: (failed = true) => {ok = !failed;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
+    fail: (failed = true) => {ok = !failed; failure = typeof failed === "object" ? failed : null;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
 }
 test("settings without a backdrop skip the close observer", () => {
   assert.equal(mount(false).backdrop.close, undefined);
@@ -469,6 +471,22 @@ test("T3 source drain and tombstone use only the selected linked computer", asyn
   assert.equal(action().onclick, undefined);
 });
 
+test("an unacknowledged mirror shows as pending and cannot be transferred yet", async () => {
+  const {window, list, set} = mount();
+  const entry = {standby, checkpoint: {...mirror}, acknowledged: false};
+  set([{node_id: standby, status: "online"}], {local_node: primary, checkpoints: [entry]});
+  await window.poll();
+  const row = () => list.children.at(-1).children[1].children;
+  const waiting = "Waiting for " + standby + " to confirm the mirror";
+  assert.equal(row().at(-1).disabled, true);
+  assert.ok(row().some(n => n.textContent === waiting));
+  assert.ok(row().some(n => n.textContent === "Cancel mirror"));
+  delete entry.acknowledged;
+  await window.poll();
+  assert.equal(row().at(-1).disabled, false);
+  assert.ok(!row().some(n => n.textContent === waiting));
+});
+
 test("only unfinished local mirrors and completed transfers offer removal", async () => {
   const {window, list, calls, set} = mount();
   for (const [local_node, stopping, released, resumed, label] of [
@@ -492,6 +510,27 @@ test("only unfinished local mirrors and completed transfers offer removal", asyn
     const post = calls.filter(c => c.opts.method === "POST").at(-1);
     assert.equal(post.url, "/v1/peers?scope=t3_forget");
     assert.deepEqual(JSON.parse(post.opts.body), {source_node: primary, source_thread_id: mirror.source_thread_id, epoch: mirror.epoch});
+  }
+});
+
+test("a pending cancellation is explained and other failures stay generic", async () => {
+  const {window, list, status, set, fail, calls} = mount();
+  set([{node_id: standby, status: "online"}],
+    {local_node: primary, checkpoints: [], threads: [{source_thread_id: mirror.source_thread_id, title: "Tests"}]});
+  await window.poll();
+  const area = list.children.at(-1);
+  area.children.find(n => n["aria-label"] === "Local T3 thread").value = mirror.source_thread_id;
+  const send = area.children.find(n => n.textContent === "Mirror to " + standby);
+  for (const [code, message] of [["t3_cancel_pending", /earlier cancellation/],
+    ["t3_publication_pending", /has not confirmed this mirror/], ["t3_busy", /Transfer unconfirmed/]]) {
+    fail({error: {code}});
+    await send.onclick();
+    const post = calls.filter(c => c.opts.method === "POST").at(-1);
+    assert.equal(post.url, "/v1/peers?scope=t3_mirror");
+    assert.deepEqual(JSON.parse(post.opts.body), {source_node: primary,
+      source_thread_id: mirror.source_thread_id, epoch: 0, standby});
+    assert.match(status.textContent, message);
+    fail(false);
   }
 });
 

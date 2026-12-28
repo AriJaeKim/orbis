@@ -52,6 +52,55 @@ fn shared_config_and_per_peer_limit_release_after_drop() {
 }
 
 #[test]
+fn resume_invalidates_idle_tls_and_fences_late_returns_without_checkpoint_poll() {
+    let (listener, rpc) = fixture();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.socket.accept().unwrap();
+        listener.handshake(socket, Mode::default(), Duration::from_secs(5)).unwrap()
+    });
+    let client = keepalive::dial_tls(
+        rpc.config, &rpc.key.host, rpc.addr, rpc.timeout, || Some(()),
+    ).unwrap();
+    let _peer = server.join().unwrap();
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let before = pool.generation();
+    pool.put(rpc.key.clone(), client);
+    pool.observe_gap(Ok(Duration::from_millis(500)));
+    assert_eq!(pool.len(), 1);
+    let client = pool.take(&rpc.key, Instant::now() + rpc.timeout).unwrap();
+    let started = Instant::now();
+    let mut previous = std::time::SystemTime::now() - Duration::from_secs(60);
+    pool.heartbeat(&mut previous);
+    assert!(started.elapsed() <= Duration::from_secs(3));
+    pool.put_if_current(rpc.key.clone(), client, before);
+    assert_eq!(pool.len(), 0);
+    assert_ne!(pool.generation(), before);
+}
+
+#[test]
+fn take_checks_the_wall_clock_gap_before_the_resume_watcher_runs() {
+    let (listener, rpc) = fixture();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.socket.accept().unwrap();
+        listener.handshake(socket, Mode::default(), Duration::from_secs(5)).unwrap()
+    });
+    let client = keepalive::dial_tls(
+        rpc.config, &rpc.key.host, rpc.addr, rpc.timeout, || Some(()),
+    ).unwrap();
+    let _peer = server.join().unwrap();
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    pool.put(rpc.key.clone(), client);
+    pool.mark_beat(std::time::SystemTime::now());
+    let client = pool.take(&rpc.key, Instant::now() + rpc.timeout).unwrap();
+    pool.put(rpc.key.clone(), client);
+    let before = pool.generation();
+    pool.mark_beat(std::time::SystemTime::now() - Duration::from_secs(60));
+    assert!(pool.take(&rpc.key, Instant::now() + rpc.timeout).is_none());
+    assert_eq!(pool.len(), 0);
+    assert_ne!(pool.generation(), before);
+}
+
+#[test]
 fn expired_idle_socket_is_discarded_before_checkout() {
     let (listener, rpc) = fixture();
     let server = std::thread::spawn(move || {
@@ -282,4 +331,108 @@ fn stale_get_resigns_the_retry_with_a_fresh_nonce() {
     assert_eq!(rpc.send(head, &[], true, || Some(())).unwrap().status, 200);
     server.join().unwrap();
     keepalive::global_pool().take(&rpc.key, Instant::now());
+}
+
+#[test]
+fn a_connection_invalidated_after_checkout_is_redialed_before_writing() {
+    let (listener, rpc) = fixture();
+    let server = std::thread::spawn(move || {
+        let mut first = accept(&listener);
+        read_head(&mut first);
+        first.write_all(OK).unwrap();
+        first.flush().unwrap();
+        let mut fresh = accept(&listener);
+        read_head(&mut fresh);
+        fresh.write_all(OK).unwrap();
+        fresh.flush().unwrap();
+        // Nothing was written to the invalidated connection.
+        assert!(!matches!(first.read(&mut [0]), Ok(n) if n > 0));
+    });
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let head = || b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let sent = rpc.send_on(&pool, head, &[], false, || Some(()));
+    assert_eq!(sent.unwrap().status, 200);
+    assert_eq!(pool.len(), 1);
+    let resumed = || {
+        pool.observe_gap(Ok(Duration::from_secs(60)));
+        Some(())
+    };
+    let sent = rpc.send_on(&pool, head, &[], false, resumed);
+    assert_eq!(sent.unwrap().status, 200);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_failed_redial_reports_not_written_so_dispatch_can_fail_over() {
+    let (listener, rpc) = fixture();
+    let (closed, wait) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut first = accept(&listener);
+        read_head(&mut first);
+        first.write_all(OK).unwrap();
+        first.flush().unwrap();
+        // Closing the listener makes the replacement dial fail.
+        drop(listener);
+        closed.send(()).unwrap();
+        assert!(!matches!(first.read(&mut [0]), Ok(n) if n > 0));
+    });
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let head = || b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let sent = rpc.send_on(&pool, head, &[], false, || Some(()));
+    assert_eq!(sent.unwrap().status, 200);
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    let resumed = || {
+        pool.observe_gap(Ok(Duration::from_secs(60)));
+        Some(())
+    };
+    let failure = rpc.send_on(&pool, head, &[], false, resumed).unwrap_err();
+    assert_eq!(failure, Failure::NotWritten { unreachable: true });
+    server.join().unwrap();
+    let endpoint = crate::workload_balancer::PeerEndpoint {
+        session: None,
+        name: "mac-mini.tail1234.ts.net".into(),
+        ip: "100.64.0.12".into(),
+        config: crate::workload_balancer::PeerConfig { port: 8444 },
+    };
+    let attempt = super::super::attempt(Some(Ok(())), Err(failure), &endpoint, "id", || panic!());
+    assert!(matches!(attempt, super::super::Attempt::BeforeWrite(r) if r.status == 503));
+}
+
+#[test]
+fn admission_withdrawn_during_the_redial_writes_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (listener, rpc) = fixture();
+    let withdrawn = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&withdrawn);
+    let server = std::thread::spawn(move || {
+        let mut first = accept(&listener);
+        read_head(&mut first);
+        first.write_all(OK).unwrap();
+        first.flush().unwrap();
+        let (socket, _) = listener.socket.accept().unwrap();
+        // ESTOP or a revocation lands while the replacement is being dialled.
+        seen.store(true, Ordering::Release);
+        let mut fresh = listener
+            .handshake(socket, Mode::default(), Duration::from_secs(5))
+            .unwrap();
+        assert!(!matches!(fresh.read(&mut [0]), Ok(n) if n > 0));
+        assert!(!matches!(first.read(&mut [0]), Ok(n) if n > 0));
+    });
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let head = || b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let sent = rpc.send_on(&pool, head, &[], false, || Some(()));
+    assert_eq!(sent.unwrap().status, 200);
+    let mut checks = 0;
+    let guard = || {
+        checks += 1;
+        if checks == 1 {
+            pool.observe_gap(Ok(Duration::from_secs(60)));
+        }
+        (!withdrawn.load(Ordering::Acquire)).then_some(())
+    };
+    let sent = rpc.send_on(&pool, head, &[], false, guard);
+    assert!(matches!(sent, Err(Failure::Refused)));
+    assert_eq!(checks, 2);
+    drop(pool);
+    server.join().unwrap();
 }

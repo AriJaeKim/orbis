@@ -24,8 +24,7 @@ impl ConfigSync {
                 return Some(None);
             }
             let bytes = storage::read(&path, MAX_BYTES + 16 * 1024).ok()?;
-            let state: State = serde_json::from_slice(&bytes).ok()?;
-            state.valid().then_some(Some(state))
+            decode_state(&bytes).map(Some)
         };
         load().ok_or(UNAVAILABLE)
     }
@@ -189,11 +188,11 @@ impl ConfigSync {
             crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm)
         });
         match result {
-            Err(Failure::Unreachable) => {
+            Err(Failure::Unreachable | Failure::NotWritten { unreachable: true }) => {
                 locked(&self.live).peer_etags.remove(&peer.name);
                 Reply::Unreachable
             }
-            Err(Failure::Refused) => {
+            Err(Failure::Refused | Failure::NotWritten { unreachable: false }) => {
                 locked(&self.live).peer_etags.remove(&peer.name);
                 Reply::Refused
             }

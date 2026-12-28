@@ -301,6 +301,26 @@
       ]
     },
     {
+      "id": "config-archive-preview",
+      "status": "Live & Wired",
+      "summary": "**Config archive preview** · {status}. POST /v1/export/info with `sections` set to `config_archive` to download a signed copy of the current config snapshot, then POST it to /v1/import/service on the same computer to check it. Older revisions are marked stale and nothing is applied. See [Preview a config archive](PEER_NODES.md).",
+      "title": "Config archive preview",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/export_import_routes/transfer.rs",
+          "archive::export("
+        ],
+        [
+          "rust/crates/fw-daemon/src/export_import_routes/transfer.rs",
+          "archive::preview("
+        ],
+        [
+          "rust/crates/fw-daemon/src/export_import_routes/transfer/archive.rs",
+          "config_sync::stored_snapshot("
+        ]
+      ]
+    },
+    {
       "id": "signed-peer-requests",
       "status": "Live & Wired",
       "summary": "**Signed peer requests** · {status}. Each computer can hold an Ed25519 key and pin the public keys of linked computers. It signs outgoing peer requests and config sync replies. The `peer_verify_mode` toggle is `observe` (default, logs failures) or `require` (refuses unsigned peer sessions and unsigned remote/forwarded bearer requests with HTTP 403 and a reason). Set up with `fleet-watch ops peer-host`, `peer-pin`, `peer-rotate` and `peer-revoke`. There is no web or desktop screen for it yet. See [Signed peer requests](PEER_NODES.md).",

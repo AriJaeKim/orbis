@@ -96,6 +96,9 @@ struct IdleEntry {
 
 /// Bounded per-peer and global idle TLS 1.3 HTTP/1.1 keep-alive pool.
 pub(super) struct KeepAlivePool {
+    generation: std::sync::atomic::AtomicU64,
+    // Wall time of the resume watcher's last pass. `None` until it runs.
+    beat: Mutex<Option<std::time::SystemTime>>,
     inner: Mutex<BTreeMap<PoolKey, VecDeque<IdleEntry>>>,
     max_per_peer: usize,
     max_total: usize,
@@ -105,6 +108,8 @@ pub(super) struct KeepAlivePool {
 impl KeepAlivePool {
     pub(super) fn new(max_per_peer: usize, max_total: usize, idle_ttl: Duration) -> Self {
         Self {
+            generation: Default::default(),
+            beat: Mutex::default(),
             inner: Mutex::new(BTreeMap::new()),
             max_per_peer,
             max_total,
@@ -119,7 +124,20 @@ impl KeepAlivePool {
         });
     }
 
+    pub(super) fn mark_beat(&self, at: std::time::SystemTime) {
+        *self.beat.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+    }
+
+    /// After a suspend, a request can run before the watcher thread does.
+    pub(super) fn check_beat(&self) {
+        let beat = *self.beat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(beat) = beat {
+            self.observe_gap(std::time::SystemTime::now().duration_since(beat));
+        }
+    }
+
     pub(super) fn take(&self, key: &PoolKey, until: Instant) -> Option<PeerTlsStream> {
+        self.check_beat();
         let now = Instant::now();
         let mut map = self
             .inner
@@ -135,13 +153,42 @@ impl KeepAlivePool {
         Some(entry.stream)
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // Windows can pause monotonic timers during suspend. An independent wall
+    // clock heartbeat detects the gap even with no handoff or network traffic.
+    pub(super) fn heartbeat(&self, previous: &mut std::time::SystemTime) {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = std::time::SystemTime::now();
+        self.observe_gap(now.duration_since(*previous));
+        *previous = now;
+        self.mark_beat(now);
+    }
+
+    pub(super) fn observe_gap(&self, gap: Result<Duration, std::time::SystemTimeError>) {
+        if gap.is_ok_and(|d| d < Duration::from_secs(2)) {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        map.clear();
+    }
+
+    #[cfg(test)]
     pub(super) fn put(&self, key: PoolKey, stream: PeerTlsStream) {
+        self.put_if_current(key, stream, self.generation());
+    }
+
+    pub(super) fn put_if_current(&self, key: PoolKey, stream: PeerTlsStream, generation: u64) {
         let now = Instant::now();
         let mut map = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::prune(&mut map, self.idle_ttl, now);
+        if self.generation() != generation { return; }
         let entry = IdleEntry {
             stream,
             idle_since: now,
@@ -185,6 +232,33 @@ impl KeepAlivePool {
 pub(super) fn global_pool() -> &'static KeepAlivePool {
     static POOL: OnceLock<KeepAlivePool> = OnceLock::new();
     POOL.get_or_init(|| KeepAlivePool::new(MAX_IDLE_PER_PEER, MAX_IDLE_TOTAL, IDLE_TTL))
+}
+
+pub(super) fn watch_resume(pool: &'static KeepAlivePool) {
+    static WATCH: OnceLock<()> = OnceLock::new();
+    WATCH.get_or_init(|| {
+        watch_with(pool, |watch| {
+            std::thread::Builder::new()
+                .name("fw-peer-resume".into())
+                .spawn(watch)
+                .map(drop)
+        });
+    });
+}
+
+/// The first beat belongs to the watcher. Without a running watcher a recorded
+/// beat would age, and every checkout would look like a resume from suspend.
+pub(super) fn watch_with(
+    pool: &'static KeepAlivePool,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    let _ = spawn(Box::new(move || {
+        let mut previous = std::time::SystemTime::now();
+        pool.mark_beat(previous);
+        loop {
+            pool.heartbeat(&mut previous);
+        }
+    }));
 }
 
 pub(super) fn dial_tls(
@@ -337,6 +411,17 @@ pub(super) fn read_http_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watcher_that_fails_to_start_records_no_beat() {
+        let pool: &'static KeepAlivePool = Box::leak(Box::new(KeepAlivePool::new(
+            2,
+            4,
+            std::time::Duration::from_secs(30),
+        )));
+        watch_with(pool, |_| Err(std::io::Error::other("no threads")));
+        assert!(pool.beat.lock().unwrap().is_none());
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]

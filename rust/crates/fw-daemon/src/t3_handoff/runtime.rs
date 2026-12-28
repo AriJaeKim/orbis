@@ -1,4 +1,7 @@
 use super::*;
+pub(super) mod outbox;
+pub(super) mod wake;
+use outbox::Delivery;
 use crate::{
     live_routes::LiveServices,
     t3_chat::transfer,
@@ -7,7 +10,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Weak, mpsc},
+    sync::{Arc, Weak, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
@@ -68,10 +71,12 @@ pub(crate) fn receive(
     {
         return Err(NO_LINK);
     }
-    update(root, |rows| match message {
-        Message::Checkpoint(record) => accept(rows, &node, sender, *record),
-        Message::Cancel { cancel } => cancel_mirror(rows, &node, sender, cancel),
-    })
+    let released = matches!(&message, Message::Checkpoint(r) if r.released() && r.checkpoint.resumed_thread_id.is_none());
+    update(root, |rows| apply(root, rows, &node, sender, message))?;
+    if released {
+        wake::signal();
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -113,39 +118,30 @@ pub(crate) fn action(
             snapshot_pending: false,
             pending_project: None,
             profile_pending: false,
+            unacked: false,
+            receipt_acked: false,
+            dismissed: false,
         };
-        update(root, |rows| {
-            if rows.iter().any(|r| r.checkpoint.source_thread_id == *id) {
-                return Err(STALE);
-            }
-            rows.push(record.clone());
-            Ok(())
-        })?;
-        push(b, root, &record);
-        return Ok(json!({"mirroring":true}));
+        let record = update(root, |rows| insert_mirror(root, rows, record))?;
+        let delivery = push(b, root, &record);
+        return settle_mirror(root, &record, delivery, |cancel| {
+            outbox::retry(b, root, &node, Some(cancel));
+        });
     }
     let mut rows = load(root)?;
     let r = find(&mut rows, &a.source_node, id, a.epoch)?;
     if scope == "scope=t3_forget" {
-        forget(root, &node, r)?;
         let notified = if !r.released() {
-            let cancel = Cancel {
-                source_thread_id: id.clone(),
-                epoch: a.epoch,
-            };
-            send(
-                b,
-                root,
-                &r.standby,
-                &json!({"cancel":cancel}),
-                false,
-                || true,
-            )
-        } else if !r.originated_here {
-            // The user can forget before the first periodic receipt push.
-            send(b, root, &r.checkpoint.source_node, r, false, || true)
+            let pending = outbox::enqueue(root, &node, r)?;
+            outbox::retry(b, root, &node, Some(&pending))
         } else {
-            true
+            forget(root, &node, r)?;
+            // An outstanding receipt stays with the delivery worker and its backoff.
+            let delivered = r.originated_here || r.receipt_acked;
+            if !delivered {
+                wake::signal();
+            }
+            delivered
         };
         return Ok(json!({"forgotten":true, "peer_notified":notified}));
     }
@@ -171,6 +167,9 @@ pub(crate) fn action(
                 r.checkpoint.auto_failover = enabled;
                 Ok(())
             })?;
+            if enabled && r.released() {
+                wake::signal();
+            }
             Ok(json!({"auto_failover":enabled}))
         }
         "scope=t3_drain" if node == *source && !r.released() => {
@@ -185,13 +184,119 @@ pub(crate) fn action(
     }
 }
 
-fn takeover(
+/// Add a new mirror above every epoch this source has already retired, even if
+/// its clock has since moved backwards. Callers hold the checkpoint lock.
+pub(super) fn insert_mirror(
+    root: &Path,
+    rows: &mut Vec<Record>,
+    mut record: Record,
+) -> Result<Record> {
+    let c = &mut record.checkpoint;
+    if rows
+        .iter()
+        .any(|r| !r.dismissed && r.checkpoint.source_thread_id == c.source_thread_id)
+    {
+        return Err(STALE);
+    }
+    outbox::check_new(root, &c.source_thread_id, &record.standby)?;
+    let floor = watermark::floor(root)?;
+    c.epoch = c.epoch.max(floor.checked_add(1).ok_or(STALE)?);
+    record.unacked = true;
+    rows.push(record.clone());
+    Ok(record)
+}
+
+/// Settle a reply to a publication that was never acknowledged. A standby that
+/// answers it as stale will reject the release too, so drop the mirror. An older
+/// standby also answers a replay that way after a lost reply, while still holding
+/// the mirror, so queue an epoch-bound cancel first. The pending flag is on disk:
+/// if the store is busy, the next tick settles it.
+pub(super) fn confirm_mirror(root: &Path, record: &Record, delivery: Delivery) -> Result<Value> {
+    let mirroring = json!({"mirroring":true});
+    let stale = delivery == Delivery::Stale;
+    if !stale && delivery != Delivery::Acked {
+        return Ok(mirroring);
+    }
+    let c = &record.checkpoint;
+    // Match the mirror, not the whole record: the user can toggle it meanwhile.
+    let settled = update(root, |rows| {
+        let Some(i) = rows.iter().position(|r| {
+            r.originated_here
+                && r.standby == record.standby
+                && r.checkpoint.same(&c.source_node, &c.source_thread_id)
+        }) else {
+            return Ok(stale);
+        };
+        if !rows[i].unacked || rows[i].checkpoint.epoch != c.epoch {
+            return Ok(false);
+        }
+        if stale {
+            outbox::file(root, &rows[i])?;
+            watermark::retire(root, c.epoch)?;
+            rows.remove(i);
+        } else {
+            rows[i].unacked = false;
+        }
+        Ok(stale)
+    });
+    if settled.unwrap_or(stale) {
+        Err(STALE)
+    } else {
+        Ok(mirroring)
+    }
+}
+
+/// Settle the first publication of a new mirror. A failed one tries its own
+/// queued cancel at once, so the user can mirror again. Cancels for other peers
+/// stay with the worker: a slow one must not hold up this request.
+pub(super) fn settle_mirror(
+    root: &Path,
+    record: &Record,
+    delivery: Delivery,
+    cancel_now: impl FnOnce(&outbox::Pending),
+) -> Result<Value> {
+    let result = confirm_mirror(root, record, delivery);
+    if result.is_err()
+        && let Some(cancel) = outbox::queued(root, record)
+    {
+        cancel_now(&cancel);
+    }
+    result
+}
+
+/// Record that the source has the receipt, or will never accept it.
+pub(super) fn receipt_delivered(root: &Path, record: &Record, delivery: Delivery) -> Result<()> {
+    if !matches!(delivery, Delivery::Acked | Delivery::Stale) {
+        return Ok(());
+    }
+    let c = &record.checkpoint;
+    update(root, |rows| {
+        if let Some(i) = rows.iter().position(|r| {
+            !r.originated_here
+                && r.checkpoint.same(&c.source_node, &c.source_thread_id)
+                && r.checkpoint.epoch == c.epoch
+        }) {
+            if rows[i].dismissed {
+                rows.remove(i);
+            } else {
+                rows[i].receipt_acked = true;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn takeover(
     live: &LiveServices,
     b: &WorkloadBalancer,
     r: &Record,
     explicit: Option<&str>,
     auto: bool,
 ) -> Result<String> {
+    let stopping = || live.t3_view.stopping();
+    if stopping() {
+        return Err("t3_shutting_down");
+    }
     let root = root(live)?;
     if crate::estop::active(root) {
         return Err(crate::estop::BLOCKED);
@@ -212,17 +317,29 @@ fn takeover(
     )
     .ok_or("t3_project_required")?;
     resume(root, r, &project, auto, |checkpoint, key| {
+        // The MCP recheck asks again just before submission.
+        if stopping() {
+            return Err("t3_unavailable");
+        }
         transfer::launch(live, &project, checkpoint, key)
+    }).inspect(|_| {
+        // Invalidate both the checkpoint and discovered-thread views immediately.
+        super::view::reload(live, b.linked());
+        wake::signal();
     })
 }
 
-fn drain(
+pub(super) fn drain(
     live: &LiveServices,
     b: &WorkloadBalancer,
     r: &Record,
     deadline: Option<Instant>,
 ) -> Result<()> {
     let root = root(live)?;
+    // The standby may not hold this mirror yet, or may have rejected it.
+    if r.unacked {
+        return Err("t3_publication_pending");
+    }
     if !linked(b, root, &r.standby, true) || r.released() || (deadline.is_some() && !r.stopping) {
         return Err(NO_LINK);
     }
@@ -289,7 +406,7 @@ pub(super) fn drain_local(
     })
 }
 
-fn push(b: &WorkloadBalancer, root: &Path, r: &Record) {
+fn push(b: &WorkloadBalancer, root: &Path, r: &Record) -> Delivery {
     let name = if r.checkpoint.resumed_thread_id.is_some() {
         &r.checkpoint.source_node
     } else {
@@ -297,7 +414,7 @@ fn push(b: &WorkloadBalancer, root: &Path, r: &Record) {
     };
     send(b, root, name, r, true, || {
         load(root).is_ok_and(|rows| rows.contains(r))
-    });
+    })
 }
 
 fn send(
@@ -307,25 +424,21 @@ fn send(
     message: &impl Serialize,
     healthy: bool,
     current: impl Fn() -> bool,
-) -> bool {
+) -> Delivery {
     if !linked(b, root, name, healthy) {
-        return false;
+        return Delivery::Unreachable;
     }
     let Some(endpoint) = b.transfer_link(name, healthy) else {
-        return false;
+        return Delivery::Unreachable;
     };
     let store = ToggleStore::new(root);
-    matches!(
-        crate::tailnet_dispatch::request(
-            &store,
-            &endpoint,
-            "/v1/peers?scope=t3_checkpoints",
-            Some(message),
-            || (b.transfer_link(name, healthy).as_ref() == Some(&endpoint) && current())
-                .then_some(()),
-        ),
-        Some((200, _))
-    )
+    outbox::classify(crate::tailnet_dispatch::request(
+        &store,
+        &endpoint,
+        "/v1/peers?scope=t3_checkpoints",
+        Some(message),
+        || (b.transfer_link(name, healthy).as_ref() == Some(&endpoint) && current()).then_some(()),
+    ))
 }
 
 pub(super) fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {
@@ -362,6 +475,7 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
     }
     let node = local(live)?;
     b.refresh_links();
+    let mut receipts = false;
     for r in rows {
         let c = &r.checkpoint;
         if r.originated_here && node == c.source_node {
@@ -372,6 +486,11 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
                 {
                     push(b, root, &r);
                 }
+            } else if r.unacked {
+                // Replay the same epoch until the standby accepts or rejects it.
+                if linked(b, root, &r.standby, true) {
+                    let _ = confirm_mirror(root, &r, push(b, root, &r));
+                }
             } else if r.stopping {
                 let _ = drain(live, b, &r, None);
             } else if linked(b, root, &r.standby, true)
@@ -381,9 +500,7 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
             }
         } else if !r.originated_here && node == r.standby && r.released() {
             if c.resumed_thread_id.is_some() {
-                if !r.profile_pending {
-                    push(b, root, &r);
-                }
+                receipts |= !r.profile_pending && !r.receipt_acked;
             } else if r.pending_project.is_some() {
                 // Manual and automatic launches both pinned a project and request ID
                 // before transport. Recover that exact launch, even after a crash.
@@ -393,13 +510,20 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
             }
         }
     }
+    // Only the receipt worker delivers, so its per-peer backoff applies.
+    if receipts {
+        wake::signal();
+    }
     Ok(())
 }
 
 // Fence the whole batch before the first slow Git, MCP or peer request.
 pub(super) fn queue_shutdown(root: &Path) -> Result<Vec<Record>> {
     let eligible = |r: &Record| {
-        r.originated_here && !r.released() && (r.stopping || r.checkpoint.auto_failover)
+        r.originated_here
+            && !r.released()
+            && !r.unacked
+            && (r.stopping || r.checkpoint.auto_failover)
     };
     if !load(root)?.iter().any(eligible) {
         return Ok(Vec::new());
@@ -460,6 +584,9 @@ pub(super) fn bounded_drain(budget: Duration, work: impl FnOnce(Instant) + Send 
 }
 
 pub(crate) fn shutdown(live: &LiveServices, b: &Arc<WorkloadBalancer>) {
+    // Stop takeovers first: a launch holds the checkpoint lock the drain needs.
+    live.t3_view.stopping.store(true, Ordering::Release);
+    wake::signal();
     let live = live.clone();
     let b = Arc::clone(b);
     bounded_drain(
@@ -471,9 +598,14 @@ pub(crate) fn shutdown(live: &LiveServices, b: &Arc<WorkloadBalancer>) {
 }
 
 pub(crate) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
-    if live.bridge_userdata.is_none() || live.daemon_dir.is_none() {
+    if live.daemon_dir.is_none() {
         return;
     }
+    outbox::start(weak.clone(), live.clone());
+    if live.bridge_userdata.is_none() {
+        return;
+    }
+    wake::start(weak.clone(), live.clone());
     let _ = std::thread::Builder::new()
         .name("fw-t3-checkpoints".into())
         .spawn(move || {

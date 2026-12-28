@@ -160,14 +160,13 @@
       if (submittedInput && submittedInput.value === submitted) submittedInput.value = "";
       else submittedInput = null;
       if (scope === "forget") {
-        status.textContent = result?.peer_notified === false ?
-          "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
+        status.textContent = result?.peer_notified === false ? "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
       } else {
         status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
       }
-    } catch {
-      submittedInput = null;
-      status.textContent = "Transfer unconfirmed. Check the peer link, T3 and local project before retrying.";
+    } catch (error) {
+      const wait = {t3_cancel_pending: "An earlier cancellation has not reached that computer.", t3_publication_pending: "The other computer has not confirmed this mirror yet."}[error?.code];
+      status.textContent = wait ? wait + " Try again after it reconnects." : "Transfer unconfirmed. Check the peer link, T3 and local project before retrying."; submittedInput = null;
     } finally {
       busy = false;
       await refresh(true, submittedInput);
@@ -179,7 +178,7 @@
     const area = element("div", "", "stack");
     area.append(element("strong", "T3 threads", "panel-title"));
     const known = new Set();
-    for (const {checkpoint: c, standby, stopping, pending_project} of t3.checkpoints) {
+    for (const {checkpoint: c, standby, stopping, pending_project, acknowledged} of t3.checkpoints) {
       const {source_node, source_thread_id, epoch} = c;
       const body = {source_node, source_thread_id, epoch};
       const here = source_node === t3.local_node;
@@ -207,7 +206,8 @@
         row.append(label);
         if (here) {
           const drain = button("Stop and transfer to " + standby, () => transfer("drain", body));
-          drain.disabled = target?.status !== "online";
+          drain.disabled = acknowledged === false || target?.status !== "online";
+          if (acknowledged === false) row.append(element("span", "Waiting for " + standby + " to confirm the mirror", "lane-sub"));
           row.append(button("Cancel mirror", () => transfer("forget", body)), drain);
         } else if (standby === t3.local_node) {
           const released = c.tombstone_target_node === standby;
@@ -347,7 +347,7 @@
     const options = {credentials: "same-origin", cache: "no-store", redirect: "error", signal};
     if (body) Object.assign(options, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const response = await fetch(url, options);
-    if (!response.ok) throw new Error("HTTP " + response.status);
+    if (!response.ok) throw Object.assign(new Error("HTTP " + response.status), {code: (await response.json?.().catch(() => null))?.error?.code});
     return response.json();
   }
   async function change(body) {

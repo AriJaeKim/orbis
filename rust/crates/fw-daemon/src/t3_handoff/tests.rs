@@ -30,6 +30,9 @@ fn record() -> Record {
         snapshot_pending: false,
         pending_project: None,
         profile_pending: false,
+        unacked: false,
+        receipt_acked: false,
+        dismissed: false,
     }
 }
 fn release() -> Record {
@@ -104,7 +107,8 @@ fn sender_cannot_arm_takeover_or_replay_or_redirect_a_grant() {
     assert_eq!(accept(&mut rows, B, C, r.clone()), Err(INVALID));
     accept(&mut rows, B, A, r.clone()).unwrap();
     assert!(!rows[0].checkpoint.auto_failover);
-    assert_eq!(accept(&mut rows, B, A, r.clone()), Err(STALE));
+    assert_eq!(accept(&mut rows, B, A, r.clone()), Ok(()));
+    assert_eq!(rows.len(), 1);
     r.checkpoint.epoch -= 1;
     assert_eq!(accept(&mut rows, B, A, r), Err(STALE));
     rows[0].checkpoint.auto_failover = true;
@@ -189,10 +193,10 @@ fn automatic_takeover_and_wake_receipt_fence_the_primary() {
     assert!(accept(&mut vec![record()], A, B, receipt.clone()).is_err());
     assert!(update(source.path(), |rows| accept(rows, A, C, receipt.clone())).is_err());
     update(source.path(), |rows| accept(rows, A, B, receipt.clone())).unwrap();
-    assert_eq!(
-        update(source.path(), |rows| accept(rows, A, B, receipt)),
-        Err(STALE)
-    );
+    // A replayed receipt is acknowledged and changes nothing.
+    let settled = load(source.path()).unwrap();
+    update(source.path(), |rows| accept(rows, A, B, receipt)).unwrap();
+    assert!(load(source.path()).unwrap() == settled);
     let primary = load(source.path()).unwrap().remove(0);
     assert_eq!(primary.checkpoint.tombstone_target_node.as_deref(), Some(B));
     assert_eq!(
@@ -246,7 +250,10 @@ fn sixty_five_mirror_resume_forget_cycles_reclaim_both_stores() {
         let receipt = load(standby.path()).unwrap().remove(0);
         update(source.path(), |rows| accept(rows, A, B, receipt.clone())).unwrap();
         forget(source.path(), A, &load(source.path()).unwrap()[0]).unwrap();
-        forget(standby.path(), B, &receipt).unwrap();
+        runtime::receipt_delivered(standby.path(), &receipt, runtime::outbox::Delivery::Acked)
+            .unwrap();
+        let settled = load(standby.path()).unwrap().remove(0);
+        forget(standby.path(), B, &settled).unwrap();
     }
     for dir in [source, standby] {
         assert!(load(dir.path()).unwrap().is_empty());
@@ -417,3 +424,7 @@ fn bookmark_checkpoint_survives_fenced_launch_retry() {
 }
 
 mod reconciliation;
+mod retry;
+mod round3;
+mod round4;
+mod round5;
