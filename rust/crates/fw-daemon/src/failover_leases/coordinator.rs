@@ -449,7 +449,7 @@ impl WorkloadBalancer {
                 return None;
             }
             next.epoch = ahead.epoch.checked_add(1)?;
-            next.absorb(&ahead.claims);
+            next.absorb(&ahead)?;
             s.accept(next)
         });
         newer.and_then(|s| s.local.lease).is_some_and(|next| acked(&next))
