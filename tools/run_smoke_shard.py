@@ -78,6 +78,7 @@ PURE = (
     "test_release_workflow.py",
     "test_research_dedup.py",
     "test_research_dedup_watch.py",
+    "test_review_brief.py",
     "test_rust_live_cutover_smoke.py",
     "test_rust_live_doctor.py",
     "test_sabotage_guards.py",
