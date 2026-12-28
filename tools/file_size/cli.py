@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import sys
 
 from .constants import BOOTSTRAP_PRE_GATE_SHA, EXPECTED_SEED, POLICY, BASELINE, WAIVERS, require
+from .fast_check import fast_verify
 from .git_io import Tree
 from .release_check import release
 from .state import Snapshot, verify
@@ -27,7 +28,11 @@ def self_check(tree):
 
 def run(args):
     now = datetime.now(timezone.utc)
-    tree = Tree(args.candidate_tree)
+    if args.base_sha and not args.full:
+        checked = fast_verify(args.base_sha, args.candidate_tree, now, main_ref=args.main_ref)
+        print(f"PASS: checked {checked} capped files")
+        return
+    tree = Tree(args.candidate_tree or "HEAD")
     if args.self_check:
         self_check(tree)
         return
@@ -63,10 +68,12 @@ def main():
     modes.add_argument("--audit", action="store_true")
     modes.add_argument("--release-mode", action="store_true")
     modes.add_argument("--base-sha")
+    parser.add_argument("--full", action="store_true",
+                        help="Force full-repository scan even when --base-sha is provided")
     parser.add_argument("--dev-sha")
     parser.add_argument("--main-sha")
     parser.add_argument("--main-ref")
-    parser.add_argument("--candidate-tree", default="HEAD")
+    parser.add_argument("--candidate-tree", default=None)
     args = parser.parse_args()
     if args.release_mode and not (args.dev_sha and args.main_sha):
         parser.error("release requires both --dev-sha and --main-sha")
