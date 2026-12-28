@@ -201,19 +201,21 @@ fn pool_charge(
         let charge = pending["charge"].as_f64()?;
         let spent = ledger.get("spent")?.as_f64()?;
         let settled = pending["spent"].as_f64()?;
-        if !(0.0..=settled).contains(&charge) || spent < 0.0 {
+        // Subtracting provider balances can differ slightly from a rounded CU debit.
+        const CU_EPSILON: f64 = 1e-6;
+        if settled < 0.0
+            || !(0.0..=settled + CU_EPSILON).contains(&charge)
+            || spent < 0.0
+            || charge > start - balance + CU_EPSILON
+        {
             return None;
         }
         let active = ledger.get("active")?;
         if active.is_null() && spent == settled {
-            start -= charge;
-            if start + 1e-8 < balance {
-                return None;
-            }
-            start = start.max(balance);
+            start = (start - charge).max(balance);
         } else if active["lock"] != token
             || active["lease_id"] != lease
-            || (spent + charge - settled).abs() > 1e-8
+            || (spent + charge - settled).abs() > CU_EPSILON
         {
             return None;
         }
@@ -246,6 +248,8 @@ fn balance_updates(
     }
     if let Some((doc, _)) = existing {
         updates.push((fallback, doc));
+    } else if updates.is_empty() {
+        updates.push((fallback, serde_json::Map::new()));
     }
     for (_, doc) in &mut updates {
         doc.insert("balance_cu".into(), Value::from(balance));
@@ -396,7 +400,7 @@ pub(crate) fn clear_stale_locks(
         }
     }
     let mut checkpoints = Vec::new();
-    if !receipts.is_empty() || !managed.is_empty() {
+    if admission.is_some() || !receipts.is_empty() {
         let lock = admission.ok_or_else(conflict)?;
         let balance = idle_balance(&sessions)
             .filter(|b| b.is_finite() && *b >= 0.0)
@@ -491,7 +495,7 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
-        clear_stale_locks(Some(&lock), &root, None, &|_| false, &|_| None).unwrap();
+        clear_stale_locks(Some(&lock), &root, None, &|_| false, &|_| Some(197.)).unwrap();
         assert!(!lock.exists());
         assert!(!root.join(TEARDOWN_MARKER).exists());
         clear_stale_locks(Some(&lock), &root, None, &|_| true, &|_| None)
@@ -537,7 +541,14 @@ mod tests {
 
     #[test]
     fn interrupted_settlement_charges_only_unposted_cu() {
-        for (posted, provider, extra) in [(true, 197., 0.), (true, 195., 2.), (false, 197., 3.)] {
+        for (posted, charge, provider, extra) in [
+            (true, 3., 197., 0.),
+            (true, 3., 195., 2.),
+            (false, 3., 197., 3.),
+            (true, 0.02, 199.98, 0.),
+            (true, 0.02, 199.9800001, 0.),
+            (false, 0.02, 199.98, 0.02),
+        ] {
             let dir = crate::storage::tests::TempDir::new("colab-interrupted");
             let root = dir.path();
             let lock = root.join("admission.lock");
@@ -550,27 +561,57 @@ mod tests {
             let meter = pool.join("meter.json");
             let journal = serde_json::json!({"lock":"pool","balance":200,
                 "pending":{"directory":worker.file_name().unwrap().to_str().unwrap(),
-                    "lease_id":"worker","spent":13,"charge":3}});
+                    "lease_id":"worker","spent":10. + charge,"charge":charge}});
             fs::write(&meter, journal.to_string()).unwrap();
             for (path, lease) in [(&worker, "worker"), (&pin, "pin")] {
                 fs::create_dir_all(path).unwrap();
                 let mut budget = serde_json::json!({"spent":10,"daily_spent":0,"daily_date":"2020-01-01",
                     "active":{"lease_id":lease,"session":lease,"lock":"pool","committed_cu":5}});
                 if lease == "worker" && posted {
-                    budget["spent"] = Value::from(13);
+                    budget["spent"] = Value::from(10. + charge);
                     budget["active"] = Value::Null;
                 }
                 fs::write(path.join("budget.json"), budget.to_string()).unwrap();
             }
-            clear_stale_locks(Some(&lock), root, None, &|_| false, &|_| Some(provider)).unwrap();
+            let clear = |b| clear_stale_locks(Some(&lock), root, None, &|_| false, &|_| Some(b));
+            assert!(matches!(clear(200.), Err(ColabError::Conflict(_))));
+            clear(provider).unwrap();
             let read = |p: &Path| read_strict_json_object(p).unwrap().unwrap().0;
             assert!(!read(&meter).contains_key("pending"));
-            assert_eq!(read(&pin.join("budget.json"))["spent"], 10. + extra);
+            let spent = read(&pin.join("budget.json"))["spent"].as_f64().unwrap();
+            assert!((spent - (10. + extra)).abs() < 1e-10);
             assert_eq!(
                 read(&worker.join("budget.json"))["spent"].as_f64().unwrap(),
-                if posted { 13. } else { 10. }
+                if posted { 10. + charge } else { 10. }
             );
         }
+    }
+
+    #[test]
+    fn stopped_receipt_still_requires_idle_provider_and_balance_refresh() {
+        let dir = crate::storage::tests::TempDir::new("colab-stopped");
+        let root = dir.path();
+        let lock = root.join("admission.lock");
+        let profile = warm_dirs(root).next().unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(&lock, r#"{"pid":2147483647}"#).unwrap();
+        fs::write(profile.join("status.json"), r#"{"status":"stopped"}"#).unwrap();
+        let balance = root.join(COLAB_BALANCE_FILE_NAME);
+        fs::write(&balance, r#"{"balance_cu":200}"#).unwrap();
+        let clear = |value| {
+            clear_stale_locks(Some(&lock), root, None, &|_| false, &|names| {
+                assert!(names.is_empty() && lock.exists());
+                value
+            })
+        };
+        assert!(clear(None).is_err());
+        assert!(lock.exists());
+        clear(Some(199.98)).unwrap();
+        assert_eq!(
+            read_strict_json_object(&balance).unwrap().unwrap().0["balance_cu"],
+            199.98
+        );
+        assert!(!lock.exists());
     }
 
     #[test]

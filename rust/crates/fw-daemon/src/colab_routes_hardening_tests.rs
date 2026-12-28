@@ -42,7 +42,8 @@ struct SlowRunner {
 
 impl ColabProcessRunner for SlowRunner {
     fn idle_balance(&self, _: &str, names: &[String]) -> Option<f64> {
-        (names == ["managed-test"] && self.result.is_ok()).then_some(96.5)
+        // A failed launch can leave a dead lock even when the provider is idle.
+        (names.is_empty() || (names == ["managed-test"] && self.result.is_ok())).then_some(96.5)
     }
 
     fn run(&self, _spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
