@@ -34,7 +34,7 @@ fn machine(id: &str) -> Arc<WorkloadBalancer> {
     b
 }
 
-fn connect(a: &Arc<WorkloadBalancer>, b: &Arc<WorkloadBalancer>) {
+pub(crate) fn connect(a: &Arc<WorkloadBalancer>, b: &Arc<WorkloadBalancer>) {
     *a.fence.remote.lock().unwrap() = Some(Arc::downgrade(b));
     *b.fence.remote.lock().unwrap() = Some(Arc::downgrade(a));
 }
@@ -65,6 +65,18 @@ pub(crate) fn join(a: &Arc<WorkloadBalancer>) -> Arc<WorkloadBalancer> {
     assert!(a.can_dispatch());
     assert!(!b.can_dispatch());
     b
+}
+
+#[test]
+fn a_standalone_reservation_that_meets_the_first_pairing_is_retryable() {
+    let a = alone();
+    assert_eq!(a.schedule_epoch(), Ok(None));
+    let _b = join(&a);
+    assert_eq!(a.reserve_retry("schedules", "daily", 42, 0, false), Err(ReservationError::Unavailable));
+    assert!(!has_claim(&a, "schedules", "daily"), "nothing was written");
+    let term = a.schedule_epoch().unwrap().unwrap();
+    assert_eq!(a.reserve_retry("schedules", "daily", 42, term, false), Ok(Reservation::Replicated));
+    assert_eq!(a.reserve_retry("schedules", "other", 1, term + 1, false), Err(ReservationError::Refused));
 }
 
 #[test]
@@ -276,7 +288,7 @@ fn missing_ack_denies_launch_and_stale_cas_cannot_resurrect_owner() {
     let (a, b) = pair();
     let s = a.fence.read().unwrap();
     *a.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
-    assert_eq!(a.reserve_launch("schedules", "a", 123), Err(ReservationError::Refused));
+    assert_eq!(a.reserve_launch("schedules", "a", 123), Err(ReservationError::Unavailable));
     assert_eq!(a.fence.read().unwrap(), s);
     connect(&a, &b);
     transfer(&a, &b);
@@ -341,6 +353,7 @@ fn only_one_of_multiple_standbys_can_claim_expiry() {
             lease: None,
         },
         handoff_epoch: None,
+        owner_epoch: None,
         peers: Members::from([("second".into(), b.clone()), ("third".into(), c.clone())]),
     };
     let old = state.proposal(10, None).unwrap();
@@ -351,6 +364,7 @@ fn only_one_of_multiple_standbys_can_claim_expiry() {
             lease: Some(old.clone()),
         },
         handoff_epoch: None,
+        owner_epoch: None,
         peers: Members::from([("owner".into(), a.clone()), ("other".into(), other)]),
     };
     let second = standby(b.clone(), c.clone());
@@ -374,4 +388,108 @@ fn no_election_on_cold_partition_or_ambiguous_membership() {
     connect(&a, &b);
     assert!(poll(&a).is_none());
     assert!(poll(&b).is_none());
+}
+
+/// The peer stops answering while this computer's last vote is still fresh.
+pub(crate) fn unreach(b: &WorkloadBalancer) {
+    *b.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
+}
+
+#[test]
+fn drain_waits_for_a_renewal_the_peer_persisted_but_this_computer_has_not() {
+    let (a, b) = pair();
+    let (entered, in_vote) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    after_vote(&a, move || {
+        entered.send(()).unwrap();
+        released.recv_timeout(std::time::Duration::from_secs(20)).is_ok()
+    });
+    let renewing = a.clone();
+    let renewal = std::thread::spawn(move || poll(&renewing));
+    in_vote.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert!(current(&b).epoch > current(&a).epoch);
+    // Shutdown fences at once, without waiting for the renewal.
+    let completion = a.drain_lease().unwrap();
+    assert!(!a.can_dispatch());
+    release.send(()).unwrap();
+    completion.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    renewal.join().unwrap();
+    assert!(current(&b).draining);
+    assert_eq!(current(&b), current(&a));
+}
+
+pub(crate) fn draining(b: &WorkloadBalancer) -> bool {
+    current(b).draining
+}
+
+pub(crate) fn lose_vote(b: &WorkloadBalancer) {
+    *b.fence.ready.lock().unwrap() = None;
+}
+
+#[test]
+fn same_owner_reacquiring_at_expiry_starts_a_new_term() {
+    let (a, _b) = pair();
+    let state = a.fence.read().unwrap();
+    let old = state.local.lease.as_ref().unwrap();
+    let term = a.schedule_epoch().unwrap().unwrap();
+    let next = state.proposal(old.expires_at_secs, None).unwrap();
+    let renewed = a.fence.commit(&state, next.clone()).unwrap();
+    assert_eq!(renewed.owner_epoch, Some(next.epoch));
+    assert!(next.epoch > term);
+    assert!(matches!(a.schedule_writer(term), Err("term_changed")));
+}
+
+#[test]
+fn standalone_writer_can_finish_after_admission_stops() {
+    let a = alone();
+    a.drain_lease();
+    assert!(!a.can_dispatch());
+    assert!(a.schedule_writer(0).is_ok());
+}
+
+/// Advance both linked clocks only after each asynchronous renewal lands.
+pub(crate) fn slow_shutdown_pair() -> (Arc<WorkloadBalancer>, impl Fn() + Send + Sync) {
+    use super::coordinator::boot_clock_tests::{advance, witnessed, POLL_MS};
+    let (a, b, _, _) = witnessed();
+    (a.b.clone(), move || {
+        for _ in 0..3 {
+            advance(&a, &b, POLL_MS);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while a.b.fence.authority().map(|v| v.started_ms) != a.b.fence.boot_ms() {
+                assert!(std::time::Instant::now() < deadline, "missed shutdown renewal");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    })
+}
+
+#[test]
+fn drain_outranks_a_renewal_whose_reply_was_lost_so_the_successor_takes_over() {
+    let (a, b) = pair();
+    // B stores the reservation and A never hears back.
+    after_vote(&a, || false);
+    assert_eq!(a.reserve_launch("backlog", "item", 0), Err(ReservationError::Unknown));
+    let ahead = current(&b);
+    assert!(ahead.epoch > current(&a).epoch);
+    a.drain_lease()
+        .unwrap()
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let drain = current(&b);
+    assert!(drain.draining && drain.epoch > ahead.epoch);
+    assert_eq!(drain, current(&a));
+    assert!(has_claim(&a, "backlog", "item"), "the lost reservation was reconciled");
+    poll(&b).unwrap();
+    assert!(b.can_dispatch());
+    assert!(b.reserve_launch("backlog", "item", 0).is_err());
+}
+
+#[test]
+fn explicit_yield_outranks_a_lost_renewal_and_reports_the_acknowledgment() {
+    let (a, b) = pair();
+    after_vote(&a, || false);
+    assert!(poll(&a).is_none());
+    assert_eq!(a.yield_lease(), Some(true));
+    assert_eq!(current(&a), current(&b));
+    assert!(current(&b).draining);
 }

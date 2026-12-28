@@ -147,7 +147,7 @@ fn read_keeps_delegates_by_default_and_on_explicit_true() {
     ] {
         let args = validated("thread_read", args);
         let page = json!({"thread":{"id":"t"},"delegates":[{"id":"child"}]});
-        let result = read_page("/v1/threads/t", &args, |route| {
+        let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |route| {
             assert_eq!(route, path);
             Ok(page.clone())
         });
@@ -164,7 +164,7 @@ fn history_opt_out_forwards_the_encoded_cursor_and_returns_messages() {
     );
     let page =
         json!({"thread":{"id":"t","messages":[{"id":"m1"}]},"has_more":false,"older_cursor":null});
-    let result = read_page("/v1/threads/t", &args, |path| {
+    let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
         assert_eq!(
             path,
             format!("/v1/threads/t?max_bytes=512&cursor={cursor}&include_delegates=0")
@@ -187,7 +187,7 @@ fn history_preview_reuses_cursor_without_delegates_flag_or_limit() {
         json!({"id":"t","cursor":"aBcd","include_delegates":false}),
     );
     let mut paths = Vec::new();
-    let result = read_page("/v1/threads/t", &args, |path| {
+    let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
         paths.push(path.to_owned());
         if paths.len() == 1 {
             return Err(http_error(413));
@@ -213,7 +213,7 @@ fn history_does_not_retry_explicit_limits_or_cursor_errors() {
         }
         let args = validated("thread_read", args);
         let mut requests = 0;
-        let result = read_page("/v1/threads/t", &args, |path| {
+        let result = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
             requests += 1;
             assert_eq!(
                 path,
@@ -252,7 +252,7 @@ fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
         let args = body.as_object().unwrap();
         for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
             let out =
-                handle_call_with_permission(tool_name, args, Path::new("."), Some(mode))
+                handle_call_with_permission(tool_name, args, Path::new("."), Some(mode), TOOL_BYTES)
                     .expect("limited caller returns structured blocker");
             assert!(out.is_error, "{tool_name} {mode}");
             assert_eq!(out.payload["ok"], false, "{tool_name} {mode}");
@@ -280,6 +280,7 @@ fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
         no_prompt_launch.as_object().unwrap(),
         missing_dir,
         Some("read_only"),
+        TOOL_BYTES,
     )
     .unwrap();
     assert_ne!(out.payload["reason"], "thread_prompt_requires_full_access");
@@ -290,7 +291,170 @@ fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
         no_prompt_batch.as_object().unwrap(),
         missing_dir,
         Some("read_only"),
+        TOOL_BYTES,
     )
     .unwrap();
     assert_ne!(out.payload["reason"], "thread_prompt_requires_full_access");
+}
+
+#[test]
+fn oversized_summary_repages_on_the_daemon_without_skipping_rows() {
+    let cursor = format!("0000000000000001{}", "ab".repeat(32));
+    let next = format!("0000000000000002{}", "ab".repeat(32));
+    let args = validated("thread_list", json!({"limit":1000,"cursor":cursor}));
+    let mut calls = 0;
+    let page = list_page(&args, TOOL_BYTES, |path| {
+        calls += 1;
+        let route = format!("/v1/threads?limit=1000&cursor={cursor}");
+        if calls == 1 {
+            assert_eq!(path, route);
+            return Ok(json!({"threads":["界\"".repeat(60000)], "next_cursor":"would-skip"}));
+        }
+        assert_eq!(path, format!("{route}&max_bytes=262144"));
+        Ok(json!({"threads":[{"id":"one"}],"has_more":true,"next_cursor":next}))
+    }).unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(page["next_cursor"], next);
+    assert_eq!(page["threads"][0]["id"], "one");
+}
+
+#[test]
+fn oversized_history_including_delegates_uses_preview_at_the_same_cursor() {
+    let args = validated("thread_read", json!({"id":"t","max_bytes":786432,"cursor":"abcd"}));
+    for status in [200, 413] {
+        let mut paths = Vec::new();
+        let page = read_page("/v1/threads/t", &args, TOOL_BYTES, |path| {
+            paths.push(path.to_string());
+            if paths.len() == 1 {
+                if status == 413 { return Err(http_error(413)); }
+                return Ok(json!({"delegates":["\n".repeat(140000)],"older_cursor":"would-skip"}));
+            }
+            Ok(json!({"preview":true,"older_cursor":"ef01","thread":{"messages":[{"id":"m"}]}}))
+        }).unwrap();
+        assert_eq!(paths, ["/v1/threads/t?max_bytes=262144&cursor=abcd", "/v1/threads/t?preview=1&cursor=abcd"]);
+        let (text, structured) = crate::compact::bound_tool_answer(page.clone(), page.to_string(), TOOL_BYTES);
+        assert_eq!(structured["older_cursor"], "ef01");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), structured);
+    }
+}
+
+#[test]
+fn pages_are_selected_against_the_configured_answer_cap() {
+    let cap = 1024;
+    let large = json!({"threads":["x".repeat(2000)],"older_cursor":"would-skip"});
+    let args = validated("thread_list", json!({}));
+    let mut paths = Vec::new();
+    let page = list_page(&args, cap, |path| {
+        paths.push(path.to_string());
+        Ok(if paths.len() == 1 { large.clone() } else { json!({"threads":[]}) })
+    });
+    assert_eq!(page.unwrap(), json!({"threads":[]}));
+    assert_eq!(paths, ["/v1/threads", "/v1/threads?max_bytes=1024"]);
+    let args = validated("thread_read", json!({"id":"t","max_bytes":4096}));
+    let mut paths = Vec::new();
+    let page = read_page("/v1/threads/t", &args, cap, |path| {
+        paths.push(path.to_string());
+        Ok(if paths.len() == 1 { large.clone() } else { json!({"preview":true}) })
+    });
+    assert_eq!(page.unwrap(), json!({"preview":true}));
+    assert_eq!(paths, ["/v1/threads/t?max_bytes=1024", "/v1/threads/t?preview=1"]);
+}
+
+#[test]
+fn oversized_preview_is_shortened_and_keeps_its_cursor() {
+    let cap = 1024;
+    let args = validated("thread_read", json!({"id":"t"}));
+    let read = |preview: Value| {
+        let mut calls = 0;
+        read_page("/v1/threads/t", &args, cap, |_| {
+            calls += 1;
+            if calls == 1 { Err(http_error(413)) } else { Ok(preview.clone()) }
+        })
+    };
+    let preview = json!({"preview":true,"content_truncated":false,"older_cursor":"ef01",
+        "thread":{"messages":[{"id":"m","content":"界".repeat(768)}]}});
+    let page = read(preview).unwrap();
+    assert!(page.to_string().len() <= cap);
+    assert_eq!(page["older_cursor"], "ef01");
+    assert_eq!(page["content_truncated"], true);
+    assert!(page["thread"]["messages"][0]["content"].as_str().unwrap().starts_with('界'));
+    let (_, structured) = crate::compact::bound_tool_answer(page.clone(), page.to_string(), cap);
+    assert_eq!(structured, page);
+    let unfittable = read(json!({"older_cursor":"ef01","delegates":["x".repeat(cap)]}));
+    assert_eq!(unfittable.unwrap_err().payload["reason"], "thread_preview_too_large");
+}
+
+// Every "/tmp/a" grows when redacted, so a page that fits raw can overflow.
+fn expanding(bytes: usize, cursor_field: &str) -> Value {
+    let mut page = json!({"preview":true,"thread":{"messages":[{"content":""}]}});
+    page[cursor_field] = json!("ef01");
+    let room = bytes - page.to_string().len();
+    let content: String = "/tmp/a ".chars().cycle().take(room).collect();
+    page["thread"]["messages"][0]["content"] = json!(content);
+    assert_eq!(page.to_string().len(), bytes);
+    assert!(redacted(page.clone()).to_string().len() > 1024);
+    page
+}
+
+fn assert_cursor_survives(page: Value, cursor_field: &str, cap: usize) {
+    let sent = output(Ok(page)).payload;
+    assert!(sent.to_string().len() <= cap, "{sent}");
+    let (_, structured) = crate::compact::bound_tool_answer(sent.clone(), sent.to_string(), cap);
+    assert_eq!(structured[cursor_field], "ef01");
+}
+
+#[test]
+fn a_list_page_that_redaction_lengthens_is_repaged_smaller() {
+    let args = validated("thread_list", json!({}));
+    let mut paths = Vec::new();
+    let page = list_page(&args, 1024, |path| {
+        paths.push(path.to_string());
+        Ok(match paths.len() {
+            1 | 2 => expanding(1020, "next_cursor"),
+            _ => json!({"threads":[],"next_cursor":"ef01"}),
+        })
+    })
+    .unwrap();
+    assert_eq!(paths.len(), 3);
+    let limit: usize = paths[2].rsplit('=').next().unwrap().parse().unwrap();
+    assert!(limit < 1024, "{paths:?}");
+    assert_cursor_survives(page, "next_cursor", 1024);
+    let stuck = list_page(&args, 1024, |_| Ok(expanding(1020, "next_cursor")));
+    assert_eq!(stuck.unwrap_err().payload["reason"], "thread_list_page_too_large");
+}
+
+#[test]
+fn a_repage_asks_for_less_than_the_raw_page_so_rows_can_drop() {
+    let mut big = json!({"threads":[{"title":"/tmp/a"},{"title":""}],"next_cursor":"ef01"});
+    let room = 1016 - big.to_string().len();
+    big["threads"][1]["title"] = json!("x".repeat(room));
+    assert_eq!(big.to_string().len(), 1016);
+    assert_eq!(redacted(big.clone()).to_string().len(), 1025);
+    let args = validated("thread_list", json!({}));
+    // The daemon drops a row only when asked for less than both rows need.
+    let page = list_page(&args, 1024, |path| {
+        let limit = path.rsplit_once("max_bytes=").map(|(_, n)| n.parse::<usize>().unwrap());
+        Ok(if limit.is_none_or(|n| n >= 1016) {
+            big.clone()
+        } else {
+            json!({"threads":[{"title":"/tmp/a"}],"next_cursor":"ab02"})
+        })
+    })
+    .unwrap();
+    assert_eq!(page["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(page["next_cursor"], "ab02");
+}
+
+#[test]
+fn history_and_preview_budget_the_redacted_page() {
+    let args = validated("thread_read", json!({"id":"t"}));
+    let mut calls = 0;
+    let page = read_page("/v1/threads/t", &args, 1024, |_| {
+        calls += 1;
+        Ok(expanding(1020, "older_cursor"))
+    })
+    .unwrap();
+    assert_eq!(calls, 2, "history falls back to the preview");
+    assert_eq!(page["content_truncated"], true);
+    assert_cursor_survives(page, "older_cursor", 1024);
 }

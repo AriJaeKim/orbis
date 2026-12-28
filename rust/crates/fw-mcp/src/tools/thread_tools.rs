@@ -1,6 +1,6 @@
 use super::daemon_client::{
     boolean, caller_requires_full_access, descriptor, id, integer, output, string, tool_error,
-    valid_id, validate, DaemonClient, PERMISSION_MODE_ENV, WEB_PROMPT_PATH,
+    redacted, valid_id, validate, DaemonClient, PERMISSION_MODE_ENV, WEB_PROMPT_PATH,
 };
 use super::{BadArguments, ToolOutput};
 use fw_contract::thread_api::{MAX_THREAD_ID_LEN, OUTPUT_ID_PATTERN};
@@ -22,7 +22,10 @@ pub(super) const NAMES: &[&str] = &[
 
 const MAX_BATCH: usize = 20;
 const DEFAULT_PAGE_BYTES: u64 = 12 * 1024;
+const TOOL_BYTES: usize = crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES;
 const MAX_PAGE_BYTES: u64 = 768 * 1024;
+// Daemon list requests allowed while shrinking a page that redaction lengthens.
+const MAX_LIST_REPAGES: usize = 4;
 // The summary cursor is a nonzero offset followed by a snapshot digest, both hex.
 const SUMMARY_OFFSET_LEN: usize = 16;
 const SUMMARY_CURSOR_LEN: usize = SUMMARY_OFFSET_LEN + 64;
@@ -37,7 +40,7 @@ pub(super) fn tool(name: &str) -> Value {
                 "view":{"type":"string","enum":["full","summary"]},"include_children":boolean(),
                 "cursor":{"type":"string","minLength":SUMMARY_CURSOR_LEN,"maxLength":SUMMARY_CURSOR_LEN}}), &[], true, false),
         "thread_read" => descriptor(name, concat!(
-            "Read the newest page of a thread (default 12 KiB, oversized messages previewed). ",
+            "Read the newest page (default 12 KiB, capped at 256 KiB, oversized messages previewed). ",
             "Pass older_cursor as cursor for earlier messages. Only those pages allow ",
             "include_delegates=false to skip delegate details."
         ),
@@ -76,9 +79,10 @@ pub(super) fn handle_call(
     name: &str,
     args: &Map<String, Value>,
     skill_dir: &Path,
+    max_text_bytes: usize,
 ) -> Result<ToolOutput, BadArguments> {
     let caller_mode = std::env::var(PERMISSION_MODE_ENV).ok();
-    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref())
+    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref(), max_text_bytes)
 }
 
 fn handle_call_with_permission(
@@ -86,7 +90,10 @@ fn handle_call_with_permission(
     args: &Map<String, Value>,
     skill_dir: &Path,
     caller_permission_mode: Option<&str>,
+    max_text_bytes: usize,
 ) -> Result<ToolOutput, BadArguments> {
+    // A page larger than the answer cap is cut mid-JSON and loses its cursor.
+    let budget = max_text_bytes.min(TOOL_BYTES);
     if name == "create_threads" {
         return create_threads(args, skill_dir, caller_permission_mode);
     }
@@ -103,8 +110,8 @@ fn handle_call_with_permission(
         let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
         let route = format!("/v1/threads/{id}");
         match name {
-            "thread_list" => client.request("GET", &list_route(args), None),
-            "thread_read" => read_page(&route, args, |path| client.request("GET", path, None)),
+            "thread_list" => list_page(args, budget, |path| client.request("GET", path, None)),
+            "thread_read" => read_page(&route, args, budget, |path| client.request("GET", path, None)),
             "thread_send" => run_prompt(&client, id, args),
             "thread_launch" => launch(&client, args),
             "thread_interrupt" => client.request(
@@ -149,9 +156,45 @@ fn list_route(args: &Map<String, Value>) -> String {
     route
 }
 
+// Only the daemon can issue a cursor for the last row that actually fit.
+// Leave normal requests compatible with hosts predating summary byte limits.
+fn list_page(
+    args: &Map<String, Value>,
+    budget: usize,
+    mut get: impl FnMut(&str) -> Result<Value, ToolOutput>,
+) -> Result<Value, ToolOutput> {
+    let route = list_route(args);
+    let page = redacted(get(&route)?);
+    if page.to_string().len() <= budget {
+        return Ok(page);
+    }
+    if args.get("view").and_then(Value::as_str) == Some("full") {
+        return Err(tool_error("thread_list_too_large_use_summary"));
+    }
+    let separator = if route.contains('?') { '&' } else { '?' };
+    let mut limit = budget;
+    for _ in 0..MAX_LIST_REPAGES {
+        let raw = get(&format!("{route}{separator}max_bytes={limit}"))?;
+        let raw_len = raw.to_string().len();
+        let page = redacted(raw);
+        let sent = page.to_string().len();
+        if sent <= budget {
+            return Ok(page);
+        }
+        // Proportional, so a page that more than doubles still gets a positive limit.
+        // Shrinking from the raw length asks for less than the page just returned.
+        limit = limit.min(raw_len) * budget / sent;
+        if limit == 0 {
+            break;
+        }
+    }
+    Err(tool_error("thread_list_page_too_large"))
+}
+
 fn read_page(
     route: &str,
     args: &Map<String, Value>,
+    budget: usize,
     mut get: impl FnMut(&str) -> Result<Value, ToolOutput>,
 ) -> Result<Value, ToolOutput> {
     let max_bytes = args.get("max_bytes").and_then(Value::as_u64);
@@ -162,18 +205,47 @@ fn read_page(
         .unwrap_or_default();
     let mut path = format!(
         "{route}?max_bytes={}{cursor}",
-        max_bytes.unwrap_or(DEFAULT_PAGE_BYTES)
+        max_bytes.unwrap_or(DEFAULT_PAGE_BYTES).min(budget as u64)
     );
     if args.get("include_delegates") == Some(&Value::Bool(false)) {
         path.push_str("&include_delegates=0");
     }
-    match get(&path) {
+    match get(&path).map(redacted) {
         // Preview already omits delegates and rejects the opt-out parameter.
-        Err(err) if err.payload["http_status"] == 413 && max_bytes.is_none() => {
-            get(&format!("{route}?preview=1{cursor}"))
-        }
-        result => result,
+        Err(err) if err.payload["http_status"] == 413
+            && max_bytes.is_none_or(|n| n > budget as u64) => {}
+        // The daemon counts messages before adding the delegate tray.
+        Ok(page) if page.to_string().len() > budget => {}
+        result => return result,
     }
+    fit_preview(get(&format!("{route}?preview=1{cursor}"))?, budget)
+}
+
+// Generic truncation would drop `older_cursor`, so shorten the message itself.
+fn fit_preview(page: Value, budget: usize) -> Result<Value, ToolOutput> {
+    const CONTENT: &str = "/thread/messages/0/content";
+    // Redact before cutting: half a secret no longer matches.
+    let mut page = redacted(page);
+    if page.to_string().len() <= budget {
+        return Ok(page);
+    }
+    let too_large = || tool_error("thread_preview_too_large");
+    let content = page.pointer(CONTENT).and_then(Value::as_str).ok_or_else(too_large)?.to_owned();
+    page["content_truncated"] = json!(true);
+    let set = |page: &mut Value, end: usize| {
+        if let Some(slot) = page.pointer_mut(CONTENT) {
+            *slot = json!(&content[..end]);
+        }
+    };
+    let ends: Vec<usize> = content.char_indices().map(|(end, _)| end).collect();
+    let fitting = ends.partition_point(|&end| {
+        set(&mut page, end);
+        // A cut through a redaction marker can match again and grow.
+        redacted(page.clone()).to_string().len() <= budget
+    });
+    let end = *fitting.checked_sub(1).and_then(|i| ends.get(i)).ok_or_else(too_large)?;
+    set(&mut page, end);
+    Ok(page)
 }
 
 fn run_prompt(

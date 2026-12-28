@@ -8,7 +8,7 @@ fn replay_worker(worker: &crate::threads::DelegateRun, prompt_id: Option<String>
     json_response(200, &json!({
         "schema_version": SCHEMA_VERSION, "prompt_id": prompt_id.as_ref().unwrap_or(&worker.id),
         "replayed": true, "run_id": worker.id, "reply": prompt_dispatch::receipt(worker),
-        "phase": phase, "ok": true,
+        "phase": phase, "ok": true, "accepted": true,
     }))
 }
 
@@ -38,7 +38,7 @@ fn recorded_replay(
     {
         data["reply"] = json!(message.content);
     }
-    response.body = data.to_string().into_bytes();
+    response.replace_json(&data);
     response
 }
 
@@ -224,6 +224,14 @@ pub(super) fn validate_prompt(
                 && response.header("X-Orbis-Idempotent-Replay").is_some()
             {
                 return Break(recorded_replay(response, config, &req, Some(r.phase)));
+            }
+            if r.phase == crate::execution_journal::Phase::Submitted {
+                // Submission precedes busy checks and delivery. Only a durable worker
+                // or a confirmed receipt above can acknowledge this request.
+                return Break(json_response(202, &json!({
+                    "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
+                    "client_request_id": key, "phase": r.phase, "replayed": true, "accepted": false,
+                })));
             }
             return Break(json_response(r.status.unwrap_or(202), &json!({
                 "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
@@ -458,6 +466,7 @@ fn idempotency_receipts_restart_recovers_live_worker_before_unfinished_claim() {
     let data: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(reply.status, 200, "{data}");
     assert_eq!(data["phase"], "submitted");
+    assert_eq!(data["accepted"], true);
     assert_eq!(data["run_id"], id);
     assert_eq!(data["reply"], prompt_dispatch::receipt(&worker));
     assert_eq!(data["replayed"], true);
@@ -474,6 +483,11 @@ fn idempotency_receipts_dispatched_5xx_keeps_unknown_fence() {
     let mut turn = PromptTurn::default();
     let services = PromptServices { config: Some(&cfg), auto_policy: None, provider_eval: None, now };
     assert!(validate_prompt(None, body, &snap, services, None, None, None, &mut turn).is_continue());
+    let replay = respond_api_prompt(None, body, &snap, Some(&cfg), now);
+    let provisional: Value = serde_json::from_slice(&replay.body).unwrap();
+    assert_eq!(replay.status, 202, "{provisional}");
+    assert_eq!(provisional["phase"], "submitted");
+    assert_eq!(provisional["accepted"], false);
     turn.dispatched = true;
     turn.finish(&error(502, "outcome_unknown"));
     let response = respond_api_prompt(None, body, &snap, Some(&cfg), now);

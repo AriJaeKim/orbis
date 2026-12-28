@@ -119,6 +119,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
             None
         }
     };
+    // A concurrent delivery can finish between observing the thread and taking its slot.
+    if recovery.is_none() && req.delivery_mode.is_some() && turn.active.is_some()
+        && let Some(cfg) = config
+        && prompt_delivery::traced_without_journal(cfg, options.prompt_id.as_deref())
+    {
+        return error(409, "duplicate_request_id");
+    }
     if recovery.is_none()
         && let Some((id, cfg)) = thread_id.as_deref().zip(config)
         && cfg.scheduled_turn

@@ -129,6 +129,7 @@ const DEFAULT_THREAD_LIST_ROWS: usize = 100;
 
 #[derive(Default)]
 pub(super) struct ThreadsListQuery {
+    pub(super) max_bytes: Option<usize>,
     pub(super) project: Option<String>,
     pub(super) limit: Option<usize>,
     pub(super) archived: Option<bool>,
@@ -154,6 +155,12 @@ pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery
                 }
                 if view.replace(value).is_some() {
                     return Err("duplicate_query_parameter");
+                }
+            }
+            "max_bytes" => {
+                let bytes = value.parse::<usize>().map_err(|_| "invalid_max_bytes")?;
+                if bytes == 0 || result.max_bytes.replace(bytes).is_some() {
+                    return Err("invalid_max_bytes");
                 }
             }
             "include_children" => {
@@ -204,7 +211,7 @@ pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery
         result.include_children |= result.project.is_none() && result.archived != Some(true);
         result.limit = Some(DEFAULT_THREAD_LIST_ROWS);
     }
-    if result.include_children && !result.summary {
+    if (result.include_children || result.max_bytes.is_some()) && !result.summary {
         return Err("invalid_query_parameter");
     }
     if !result.summary && result.cursor.is_some() {

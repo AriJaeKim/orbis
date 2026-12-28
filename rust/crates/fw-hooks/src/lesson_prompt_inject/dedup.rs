@@ -4,8 +4,8 @@
 //! `<skill_dir>/daemon/lesson-inject-dedup.json` under a sidecar lock with atomic writes.
 
 use super::{
-    strict_limits, validate_id, verify_dir_no_reparse, DAEMON_DIR, EXPECTED_SCHEMA_VERSION,
-    MAX_NODE_CHARS,
+    lesson_line, strict_limits, validate_id, verify_dir_no_reparse, MatchedLesson, DAEMON_DIR,
+    EXPECTED_SCHEMA_VERSION, MAX_NODE_CHARS,
 };
 use crate::core_compat::json::{parse_strict, to_python_json_compact};
 use crate::core_compat::storage::{
@@ -24,6 +24,23 @@ const MAX_DEDUP_IDS_PER_SESSION: usize = 256;
 pub(super) const MAX_DEDUP_FILE_BYTES: usize = 256 * 1024;
 pub(super) const DEDUP_STORE_FILE: &str = "lesson-inject-dedup.json";
 pub(super) const DEDUP_LOCK_FILE: &str = "lesson-inject-dedup.lock";
+
+/// Only lessons the model can read in full count as injected. A spill preview or byte fit can
+/// drop or cut them, and a cut lesson is offered again.
+pub(super) fn represented(
+    envelope: &Value,
+    matches: &[MatchedLesson],
+    mut ids: Vec<String>,
+) -> Vec<String> {
+    let context = envelope["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default();
+    ids.retain(|id| {
+        matches.iter().find(|m| m.lesson.id == *id).is_some_and(|m| {
+            let line = lesson_line(m);
+            context.lines().any(|shown| shown == line)
+        })
+    });
+    ids
+}
 
 /// Bounded LRU tracking lesson IDs already injected per session (zero duplicates across turns
 /// and across one-shot `fw-hook-shim` process invocations).

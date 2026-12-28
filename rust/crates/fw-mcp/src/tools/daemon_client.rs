@@ -129,6 +129,13 @@ pub(super) fn output(result: Result<Value, ToolOutput>) -> ToolOutput {
     )
 }
 
+/// The value as `output` will send it. Redaction can lengthen a string, so page
+/// budgets are measured on this.
+pub(super) fn redacted(mut value: Value) -> Value {
+    redact_text(&mut value);
+    value
+}
+
 fn redact_text(value: &mut Value) {
     match value {
         Value::String(text) => *text = redact_secrets(text),

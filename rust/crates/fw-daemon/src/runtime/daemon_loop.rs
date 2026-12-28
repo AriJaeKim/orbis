@@ -425,9 +425,7 @@ where
     let failover = http.as_ref().and_then(|server| server.lease_balancer());
     if let Some(b) = &failover {
         refill.failover = Some(b.clone());
-        if let Some(service) = schedule_access.service().or_else(|| schedule_access.manual_run_service()) {
-            let _ = service.failover.set(b.clone());
-        }
+        schedule_access.bind_failover(b.clone());
     }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
@@ -787,10 +785,7 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
-    let handoff = failover
-        .as_ref()
-        .filter(|_| !options.shared_state)
-        .and_then(|b| b.drain_lease());
+    let handoff = failover.filter(|_| !options.shared_state);
     let (sessions, http) = (sessions.as_ref(), http.as_ref());
     let exit = shutdown::Exit { dir, stop, restarting, gate, sessions, http, handoff };
     Ok(shutdown::finish(exit, (coach_worker, dispatch), workers))

@@ -20,12 +20,23 @@ export type CacheSnapshot = Readonly<{
   lastEventId: string | null;
   lastSyncedAt: number | null;
 }>;
-export type Prompt = Readonly<{ threadId: string; prompt: string; uploadIds?: readonly string[] }>;
+export type Prompt = Readonly<{
+  threadId: string; prompt: string; uploadIds?: readonly string[];
+  deliveryMode?: 'prompt' | 'steer'; expectedRequestId?: string;
+}>;
 export type OutboxItem = Prompt & Readonly<{
   clientRequestId: string;
+  unconfirmed?: boolean;
   createdAt: number;
   state: 'pending' | 'held' | 'failed';
   error: string | null;
+}>;
+export type Requeued = Readonly<{
+  id: string;
+  /** Another row of the thread still owns a pause. */
+  paused: boolean;
+  /** Pending rows of the thread that precede this one in send order. */
+  ahead: readonly string[];
 }>;
 export interface DurableOutbox {
   /** Resolves after SQLite commit. Call flush after enqueue and on reconnect. */
@@ -34,11 +45,14 @@ export interface DurableOutbox {
   flush(): Promise<void>;
   confirmHeld(url: string): Promise<void>;
   /** Like markFailed, still commits when the session ends first. Neither can cause a send. */
-  discard(clientRequestId: string): Promise<void>;
+  discard(clientRequestId: string, pause?: { threadId: string; action: 'keep' | 'release' }): Promise<void>;
   /** Stops a pending prompt from ever being sent again until requeue. */
-  markFailed(clientRequestId: string, error: string): Promise<void>;
-  /** The user asked to resend a failed prompt with its original ID. */
-  requeue(clientRequestId: string): Promise<void>;
+  markFailed(clientRequestId: string, error: string, pause?: boolean): Promise<void>;
+  setDelivery(clientRequestId: string, mode: 'prompt' | 'steer', expectedRequestId?: string): Promise<void>;
+  resumeThread(threadId: string): Promise<void>;
+  /** The user asked to resend a failed prompt. Releases only this row's pause. A new
+   *  request ID replaces the old one in place, so the message keeps its queue position. */
+  requeue(clientRequestId: string, newId?: boolean): Promise<Requeued>;
 }
 export type WatchOptions = Readonly<{
   /** Default true. False leaves every send to the caller. */

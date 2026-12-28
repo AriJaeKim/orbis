@@ -82,6 +82,22 @@ pub fn json_response(status: u16, value: &Value) -> Response {
     json_bytes_response(status, body)
 }
 
+impl Response {
+    fn replace_body(&mut self, body: Vec<u8>) {
+        self.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Length"));
+        self.headers.push(("Content-Length", body.len().to_string()));
+        self.body = body;
+    }
+
+    /// Project a JSON reply before content negotiation, preserving receipt and retry headers.
+    pub fn replace_json(&mut self, value: &Value) {
+        self.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("Content-Encoding") && !name.eq_ignore_ascii_case("ETag")
+        });
+        self.replace_body(serde_json::to_vec(value).expect("serializable JSON response"));
+    }
+}
+
 pub fn encode_api_json(head: &Head<'_>, response: &mut Response) {
     use crate::compression::negotiate;
 
@@ -97,13 +113,7 @@ pub fn encode_api_json(head: &Head<'_>, response: &mut Response) {
         && let Some(coding) = negotiate(head.accept_encoding.as_deref(), response.body.len())
         && let Ok(encoded) = coding.compress(&response.body)
     {
-        response.body = encoded;
-        response
-            .headers
-            .retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Length"));
-        response
-            .headers
-            .push(("Content-Length", response.body.len().to_string()));
+        response.replace_body(encoded);
         response
             .headers
             .push(("Content-Encoding", coding.name().into()));
@@ -182,4 +192,35 @@ pub fn json_etag_response(value: &Value, head: &Head<'_>) -> Response {
 pub fn etag(body: &[u8]) -> String {
     let digest = hex::encode(Sha256::digest(body));
     format!("\"{}\"", &digest[..ETAG_HEX_LEN])
+}
+
+#[cfg(test)]
+#[test]
+fn projected_replay_has_one_exact_wire_length() {
+    use std::io::Read;
+    let projected = json!({"reply": "東京".repeat(1024), "replayed": true});
+    for coding in ["identity", "gzip"] {
+        let mut reply = json_response(200, &json!({}));
+        reply.headers.push(("X-Orbis-Idempotent-Replay", "true".into()));
+        reply.headers.push(("content-length", "0".into()));
+        reply.replace_json(&projected);
+        let raw = format!("GET /v1/status HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {coding}\r\n\r\n");
+        encode_api_json(&crate::parse_head(raw.as_bytes()).unwrap(), &mut reply);
+        let wire = reply.to_bytes();
+        let split = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&wire[..split]).unwrap();
+        let body = &wire[split + 4..];
+        assert!(headers.contains("X-Orbis-Idempotent-Replay: true"));
+        assert_eq!(headers.to_ascii_lowercase().matches("content-length:").count(), 1);
+        assert_eq!(reply.header("Content-Length").unwrap().parse::<usize>().unwrap(), body.len());
+        let mut decoded = Vec::new();
+        if coding == "gzip" {
+            assert!(headers.contains("Content-Encoding: gzip"));
+            flate2::read::GzDecoder::new(body).read_to_end(&mut decoded).unwrap();
+        } else {
+            assert!(!headers.contains("Content-Encoding"));
+            decoded.extend_from_slice(body);
+        }
+        assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), projected);
+    }
 }

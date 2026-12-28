@@ -210,13 +210,14 @@ impl ScheduleStore {
         &self,
         now_ms: i64,
         owned: &BTreeSet<&String>,
+        self_held: &BTreeSet<String>,
         expired: &mut BTreeSet<String>,
         report: &mut ScheduleTickReport,
     ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
         self.settle_pending(
             now_ms,
             |id| !owned.contains(id),
-            &BTreeSet::new(),
+            self_held,
             expired,
             "interrupted by scheduler restart or panic; outcome unknown, replay suppressed",
             report,

@@ -404,7 +404,7 @@ pub(super) fn with_attempts(mut response: Response, attempts: &[PromptAttemptRec
         && let Ok(Value::Object(mut body)) = serde_json::from_slice(&response.body)
     {
         body.insert("attempts".into(), json!(attempts));
-        response.body = Value::Object(body).to_string().into_bytes();
+        response.replace_json(&Value::Object(body));
     }
     response
 }

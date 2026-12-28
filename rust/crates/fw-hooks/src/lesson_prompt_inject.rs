@@ -625,6 +625,19 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
     render_injection_block_with_ids(matches, max_chars).map(|(block, _)| block)
 }
 
+fn lesson_prefix(m: &MatchedLesson) -> String {
+    let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
+    let category = sanitize_single_line(&m.lesson.category, MAX_CATEGORY_CHARS);
+    let op = sanitize_single_line(&m.lesson.op, MAX_OP_CHARS);
+    format!("- {id} ({category}/{op}): ")
+}
+
+/// The lesson as rendered when no budget cuts it.
+fn lesson_line(m: &MatchedLesson) -> String {
+    let claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
+    format!("{}{claim}", lesson_prefix(m))
+}
+
 fn render_injection_block_with_ids(
     matches: &[MatchedLesson],
     max_chars: usize,
@@ -643,13 +656,11 @@ fn render_injection_block_with_ids(
 
     for m in matches {
         let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
-        let category = sanitize_single_line(&m.lesson.category, MAX_CATEGORY_CHARS);
-        let op = sanitize_single_line(&m.lesson.op, MAX_OP_CHARS);
         let mut claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
         if id.is_empty() || claim.is_empty() {
             continue;
         }
-        let prefix = format!("- {id} ({category}/{op}): ");
+        let prefix = lesson_prefix(m);
         let prefix_chars = prefix.chars().count();
         let line_overhead = 1usize.saturating_add(prefix_chars);
         if used.saturating_add(line_overhead) >= max_chars {
@@ -686,7 +697,7 @@ fn fit_injection_block_with_ids(
     matches: &[MatchedLesson],
     event: &Map<String, Value>,
     cfg: &LessonInjectConfig,
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, Vec<String>, usize)> {
     let mut max_chars = cfg.max_chars.clamp(MIN_MAX_CHARS, MAX_CHARS_CEILING);
     if let Some(host_chars) = event
         .get(HOST_CHARS_KEY)
@@ -724,7 +735,7 @@ fn fit_injection_block_with_ids(
 
     let initial = render_injection_block_with_ids(matches, max_chars)?;
     if serialized_len(&initial.0) <= byte_budget {
-        return Some(initial);
+        return Some((initial.0, initial.1, byte_budget));
     }
 
     let mut best: Option<(String, Vec<String>)> = None;
@@ -754,7 +765,7 @@ fn fit_injection_block_with_ids(
         }
     }
 
-    best
+    best.map(|(block, ids)| (block, ids, byte_budget))
 }
 
 /// Load live (`active` / `approved`) Coach lessons from `cfg` in read-only, fail-closed mode.
@@ -1225,12 +1236,9 @@ pub fn evaluate_event_with_dedup(
         cfg.min_score_milli,
         seen_ids,
     );
-    let (block, emitted_ids) = fit_injection_block_with_ids(&matches, obj, cfg)?;
+    let (block, emitted_ids, budget) = fit_injection_block_with_ids(&matches, obj, cfg)?;
     if block.is_empty() || emitted_ids.is_empty() {
         return None;
-    }
-    if let (Some(sid), Some(state)) = (session_id, dedup) {
-        state.record(sid, emitted_ids);
     }
     let mut envelope = build_hook_envelope(block);
     crate::output_spill::spill_hook_envelope_context(
@@ -1239,6 +1247,14 @@ pub fn evaluate_event_with_dedup(
         MODULE_NAME,
         cfg.skill_dir.as_deref(),
     );
+    crate::output_spill::fit_context(&mut envelope, budget)?;
+    if let (Some(sid), Some(state)) = (session_id, dedup) {
+        let shown = dedup::represented(&envelope, &matches, emitted_ids);
+        // An empty session would take a slot from one with real history.
+        if !shown.is_empty() {
+            state.record(sid, shown);
+        }
+    }
     Some(envelope)
 }
 

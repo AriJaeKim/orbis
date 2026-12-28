@@ -153,7 +153,7 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
     <DeliveryList outbox={outbox} live={live} />
     {notices.map(item => <View key={item.id}>
       <Copy tone={item.error ? 'error' : 'muted'}>
-        {item.error ?? 'Queued by daemon. Read status unknown.'} · {item.text}
+        {item.error ?? (item.deliveredMode === 'steered' ? 'Accepted by running agent.' : 'Queued by daemon. Read status unknown.')} · {item.text}
       </Copy>
       {item.error && <Button label="Copy text to draft" disabled={!!draft} onPress={() => outbox.copyToDraft(item.id)} />}
       <Button label="Dismiss" onPress={() => outbox.dismiss(item.id)} />

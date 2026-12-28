@@ -18,7 +18,7 @@ use serde_json::json;
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    sync::{Mutex, mpsc::Sender},
+    sync::{Mutex, mpsc::{Receiver, Sender}},
 };
 
 const BUDGET: Duration = Duration::from_secs(30);
@@ -258,4 +258,120 @@ fn a_running_ad_hoc_prompt_blocks_idle_and_a_drain_refuses_new_ones() {
     wait_until(STARTED, || reading().is_idle());
     assert!(reading().is_idle());
     assert!(began.elapsed() < STARTED, "the worker did not see the restart");
+}
+
+#[test]
+fn graceful_shutdown_commits_in_flight_runs_before_handoff() {
+    use crate::failover_leases::tests::{alone, slow_shutdown_pair};
+    use crate::schedules::{OccurrenceStatus, ScheduleAccess};
+    struct InFlight(Sender<()>, Mutex<Receiver<()>>, Option<Box<dyn Fn() + Send + Sync>>);
+    impl ScheduleDispatcher for InFlight {
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            self.0.send(()).unwrap();
+            // finish drops the serving pool while the dispatch is in flight.
+            assert!(matches!(self.1.lock().unwrap().recv_timeout(BUDGET), Err(RecvTimeoutError::Disconnected)));
+            if let Some(advance) = &self.2 {
+                advance();
+            }
+            Ok("finished".into())
+        }
+    }
+    let (owner, advance) = slow_shutdown_pair();
+    for (balancer, clock) in [(alone(), None), (owner, Some(advance))] {
+        let dir = crate::storage::tests::TempDir::new("shutdown-schedule");
+        let (started, waiting) = mpsc::channel();
+        let (serving, stopped) = mpsc::channel();
+        let access = ScheduleAccess::open_with_dispatcher(
+            dir.path(), Box::new(InFlight(started, Mutex::new(stopped), clock.map(|f| Box::new(f) as _))),
+        );
+        access.bind_failover(balancer.clone());
+        let service = access.service().unwrap();
+        let request = json!({
+            "name": "shutdown", "prompt": "p", "provider": "gemini",
+            "cadence": ScheduleCadence::Interval { interval_secs: 3_000 },
+        });
+        let job = service.store().create(serde_json::from_value(request).unwrap(), an_hour_ago()).unwrap();
+        let gate = AdmissionGate::default();
+        let worker = SchedulerWorker::spawn_gated(service.clone(), TICK, gate.clone()).unwrap();
+        waiting.recv_timeout(STARTED).unwrap();
+        let stop = AtomicBool::new(true);
+        let exit = Exit {
+            dir: dir.path(), stop: &stop, restarting: false, gate: &gate,
+            sessions: None, http: None, handoff: Some(balancer.clone()),
+        };
+        finish(exit, serving, Workers { scheduler: Some(worker), ..workers() });
+        assert!(!balancer.can_dispatch());
+        let stored = service.store().get(&job.id).unwrap().unwrap();
+        assert_eq!(stored.run_history[0].status, OccurrenceStatus::Succeeded);
+        assert_eq!(stored.last_outcome.as_deref(), Some("finished"));
+    }
+}
+
+#[test]
+fn an_ordinary_stop_admits_no_new_scheduled_work_while_the_serving_pool_drops() {
+    struct Recording(Arc<Mutex<Vec<String>>>);
+    impl ScheduleDispatcher for Recording {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            self.0.lock().unwrap().push(run.name.clone());
+            Ok("ran".into())
+        }
+    }
+    /// A serving pool that is slow to drop while a schedule falls due.
+    struct DueDuringDrop(Arc<ScheduleService>);
+    impl Drop for DueDuringDrop {
+        fn drop(&mut self) {
+            let request = json!({
+                "name": "late", "prompt": "p", "provider": "gemini",
+                "cadence": ScheduleCadence::Interval { interval_secs: 3_000 },
+            });
+            self.0.store().create(serde_json::from_value(request).unwrap(), an_hour_ago()).unwrap();
+            thread::sleep(TICK * 20);
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("shutdown-admission");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let service = Arc::new(ScheduleService::new(
+        ScheduleStore::in_memory(), Box::new(Recording(seen.clone())),
+    ));
+    let gate = AdmissionGate::default();
+    let worker = SchedulerWorker::spawn_gated(service.clone(), TICK, gate.clone()).unwrap();
+    let stop = AtomicBool::new(true);
+    let exit = Exit {
+        dir: dir.path(), stop: &stop, restarting: false, gate: &gate,
+        sessions: None, http: None, handoff: None,
+    };
+    finish(exit, DueDuringDrop(service), Workers { scheduler: Some(worker), ..workers() });
+    assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+    assert!(gate.try_enter(crate::runtime::admission::WorkKind::Schedule).is_err());
+}
+
+#[test]
+fn shutdown_waits_out_a_slow_renewal_and_still_hands_the_lease_off() {
+    use crate::failover_leases::tests::{after_vote, draining, pair, poll};
+    let (a, b) = pair();
+    let (persisted, waiting) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    after_vote(&a, move || {
+        persisted.send(()).unwrap();
+        // Longer than the 1.5 s handoff wait that used to include this renewal.
+        let _ = held.recv_timeout(BUDGET);
+        true
+    });
+    let renewing = a.clone();
+    let renewal = thread::spawn(move || poll(&renewing));
+    waiting.recv_timeout(STARTED).unwrap();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(2_500));
+        release.send(()).unwrap();
+    });
+    let dir = temp_root("fw-shutdown-handoff");
+    let (stop, gate) = (AtomicBool::new(true), AdmissionGate::default());
+    let exit = Exit {
+        dir: &dir, stop: &stop, restarting: false, gate: &gate,
+        sessions: None, http: None, handoff: Some(a.clone()),
+    };
+    finish(exit, (), workers());
+    assert!(draining(&b), "the daemon would have exited before the peer got the drain");
+    releaser.join().unwrap();
+    renewal.join().unwrap();
 }

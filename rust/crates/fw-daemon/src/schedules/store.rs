@@ -141,7 +141,8 @@ impl ScheduleStore {
     /// Keep one epoch across the writer check, occurrence IDs and durable commit.
     pub fn set_fleet_epoch(&self, epoch: u64) {
         let _items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        *self.fleet_epoch.lock().unwrap_or_else(|e| e.into_inner()) = Some(epoch);
+        let mut current = self.fleet_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *current = Some(epoch.max(current.unwrap_or_default()));
     }
 
     fn read_records(path: &Path) -> Result<ScheduleSnapshot, ScheduleError> {

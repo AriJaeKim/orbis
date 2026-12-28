@@ -58,7 +58,7 @@ impl FullCatalog {
 
     fn call(&self, name: &str, mode: Option<&str>) -> Result<ToolOutput, super::super::BadArguments> {
         call_tool_with_context(
-            name, &Map::new(), &self.0, None, Some(&self.collab()), Some("N"), 0.0, mode,
+            name, &Map::new(), &self.0, None, Some(&self.collab()), Some("N"), 0.0, mode, 1024,
         )
     }
 
@@ -137,7 +137,7 @@ fn every_notepad_action_is_refused_to_limited_callers() {
         for args in &actions {
             let out = call_tool_with_context(
                 "schedule_notepad", args.as_object().unwrap(), &fixture.0, None,
-                Some(&fixture.collab()), Some("N"), 0.0, Some(mode),
+                Some(&fixture.collab()), Some("N"), 0.0, Some(mode), 1024,
             )
             .unwrap_or_else(|_| panic!("{args} {mode:?}"));
             assert!(out.is_error, "{args} {mode:?}");

@@ -400,12 +400,47 @@ impl WorkloadBalancer {
         let _serial = self.fence.outgoing.lock().ok()?;
         self.fence.read()?;
         let (peer, next) = self.begin_drain()?;
-        Some(peer.is_some_and(|peer| {
-            self.fence
-                .send(&peer, Some(&next), || {})
+        Some(peer.is_some_and(|peer| self.hand_off(&peer, next)))
+    }
+
+    /// Deliver a drain and require its acknowledgment. A successor that stored
+    /// a renewal whose reply was lost is ahead of this computer and refuses it,
+    /// so adopt that lease's reservations and cut a strictly newer drain.
+    fn hand_off(&self, peer: &PeerEndpoint, drain: Lease) -> bool {
+        let f = &self.fence;
+        let acked = |next: &Lease| {
+            f.send(peer, Some(next), || {})
                 .flatten()
-                .is_some_and(|ack| ack.lease.as_ref() == Some(&next))
-        }))
+                .is_some_and(|ack| ack.lease.as_ref() == Some(next))
+        };
+        if acked(&drain) {
+            return true;
+        }
+        let Some(View { node_id, lease: Some(ahead) }) = f.send(peer, None, || {}).flatten() else {
+            return false;
+        };
+        // The drain landed and only its reply was lost.
+        if ahead == drain {
+            return true;
+        }
+        let newer = f.change(|s| {
+            let mut next = s.local.lease.clone()?;
+            // Only this computer's own drain, outranked by its own renewal.
+            if s.peers.get(&peer.name) != Some(&node_id)
+                || !next.draining
+                || next.owner_node != s.local.node_id
+                || ahead.draining
+                || ahead.owner_node != next.owner_node
+                || ahead.members != next.members
+                || ahead.epoch < next.epoch
+            {
+                return None;
+            }
+            next.epoch = ahead.epoch.checked_add(1)?;
+            next.absorb(&ahead.claims);
+            s.accept(next)
+        });
+        newer.and_then(|s| s.local.lease).is_some_and(|next| acked(&next))
     }
 
     pub(crate) fn drain_lease(self: &Arc<Self>) -> Option<std::sync::mpsc::Receiver<()>> {
@@ -414,14 +449,30 @@ impl WorkloadBalancer {
         if !self.fence.exists()? {
             return None;
         }
-        let (peer, next) = self.begin_drain()?;
-        let peer = peer?;
+        // An outstanding renewal may already be persisted by the peer but not
+        // here, so a drain cut now could reuse its epoch and be rejected.
+        let ready = match self.fence.outgoing.try_lock() {
+            Ok(_serial) => {
+                let (peer, next) = self.begin_drain()?;
+                Some((peer?, next))
+            }
+            Err(_) => None,
+        };
         let (done, completion) = std::sync::mpsc::sync_channel(1);
         let b = self.clone();
         std::thread::Builder::new()
             .name("lease-handoff".into())
             .spawn(move || {
-                let _ = b.fence.send(&peer, Some(&next), || {});
+                let handoff = ready.or_else(|| {
+                    let _serial = b.fence.outgoing.lock().ok()?;
+                    let (peer, next) = b.begin_drain()?;
+                    Some((peer?, next))
+                });
+                if let Some((peer, next)) = handoff
+                    && !b.hand_off(&peer, next)
+                {
+                    eprintln!("fw-daemon: failover handoff was not acknowledged");
+                }
                 drop(b);
                 let _ = done.send(());
             })

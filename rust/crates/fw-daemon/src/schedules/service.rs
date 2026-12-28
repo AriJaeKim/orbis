@@ -61,11 +61,13 @@ pub(super) struct RetryState {
     pub(super) attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
     pub(super) pending_commits: Vec<(DispatchedOccurrenceOutcome, super::schedule_output::Output)>,
+    /// Reply effects withheld while the original lease vote was unavailable.
+    pub(super) pending_effects: BTreeMap<String, (DueScheduleRun, String, Option<super::prompt_context::Seen>)>,
     /// Output files whose atomic write failed and should be retried without re-dispatching.
     pub(super) pending_outputs: Vec<(String, String, super::schedule_output::Output)>,
     /// Manual occurrences enqueued on this service via `request_manual_run` (scoped recovery).
     pub(super) manual_occurrences: BTreeSet<String>,
-    /// Pre-acquired `.started` locks held by this service for its own manual occurrences.
+    /// Pre-acquired manual claims and locks awaiting a terminal commit.
     pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
 }
 
@@ -421,16 +423,6 @@ impl ScheduleService {
         Ok(())
     }
 
-    pub(super) fn check_lease(&self) -> Result<(), &'static str> {
-        if self.estopped() {
-            return Err(crate::estop::BLOCKED);
-        }
-        if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
-            return Err("lease_fenced");
-        }
-        Ok(())
-    }
-
     fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
         self.check_lease().map_err(|reason| ScheduleError::Io(reason.into()))?;
         let pending = self.lock_pending();
@@ -593,7 +585,7 @@ impl ScheduleService {
                         }
                     };
                     state.next_run_at_ms = next_run_at_ms;
-                    due.push(self.catalog_run(modular_choices, &entry, scheduled_for_ms));
+                    due.push(self.catalog_run(modular_choices, &entry, scheduled_for_ms, false));
                 }
             }
         }
@@ -637,12 +629,15 @@ impl ScheduleService {
             self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
             return;
         }
-        match self.store.reconcile_pending(now_ms, &owned, &mut expired, report) {
+        // Our own claim on a refused run must not read as another owner's.
+        let self_held: BTreeSet<String> =
+            state.manual_claims.keys().filter(|id| !owned.contains(id)).cloned().collect();
+        match self.store.reconcile_pending(now_ms, &owned, &self_held, &mut expired, report) {
             Ok((failed, active, settled)) => {
                 report.failed += failed;
                 state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
-                for id in &expired {
-                    state.forget_busy(id);
+                for id in expired.union(&self_held) {
+                    state.forget_settled(id, active);
                 }
                 state.recover_orphans = active;
                 recovered.extend(settled);
@@ -774,6 +769,9 @@ impl ScheduleService {
             return report;
         }
         self.flush_pending_commits(&mut report);
+        if self.failover.get().is_some() && self.check_lease().is_err() {
+            return report;
+        }
         self.reconcile_pending(now_ms, &mut report);
         if self.estopped() {
             return report;

@@ -34,6 +34,7 @@ export type HostState = Readonly<{
 type Boxes = Map<string, ThreadOutbox>;
 type Host = {
   session: HostSession; view: HostView; boxes: Boxes; previous?: Boxes;
+  unsubscribers: (() => void)[];
   closed: boolean; stop?: AbortController; watching: Promise<void>; reading: boolean; stale: boolean;
 };
 const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
@@ -155,6 +156,7 @@ export class HostController {
     // Closed first, so nothing below repaints the outgoing host.
     host.closed = true;
     host.stop?.abort();
+    host.unsubscribers.splice(0).forEach(unsubscribe => unsubscribe());
     host.boxes.forEach(box => box.dispose());
     this.boxes.set(host.view.profile.uuid, host.boxes);
     this.host = undefined;
@@ -174,7 +176,7 @@ export class HostController {
     const tail = threadId ? await session.tail(threadId) : null;
     this.retire();
     const host: Host = {
-      session, boxes: new Map(), previous: this.boxes.get(uuid),
+      session, boxes: new Map(), unsubscribers: [], previous: this.boxes.get(uuid),
       closed: false, watching: Promise.resolve(), reading: false, stale: false,
       view: {
         key: uuid + ':' + (++sessions), profile: session.profile, client: session.client, snapshot, threadId, tail,
@@ -199,7 +201,7 @@ export class HostController {
     });
     host.boxes.set(threadId, box);
     box.setOnline(host.view.connection === 'live');
-    box.subscribe(() => this.publishBoxes(host));
+    host.unsubscribers.push(box.subscribe(() => this.publishBoxes(host)));
   }
 
   private publishBoxes(host: Host) {

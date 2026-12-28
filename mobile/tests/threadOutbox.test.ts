@@ -29,7 +29,7 @@ function harness(timeoutMs?: number) {
     assert.equal(init.method, 'POST');
     calls.push({
       path: new URL(url).pathname, body: JSON.parse(init.body!),
-      finish: (data, status = 200) => resolve({ ok: status === 200, status, json: async () => data }),
+      finish: (data, status = 200) => resolve({ ok: status >= 200 && status < 300, status, json: async () => data }),
       fail: () => reject(new Error('offline')),
     });
   });
@@ -46,7 +46,19 @@ function harness(timeoutMs?: number) {
     },
     async discard(id: string) { rows.delete(id); },
     async markFailed() {},
-    async requeue() {},
+    async requeue(id: string, newId?: boolean) {
+      if (!newId) return { id, paused: false, ahead: [] };
+      if (disk.full) throw new Error('disk full');
+      const next = randomUUID();
+      rows.set(next, rows.get(id)!);
+      rows.delete(id);
+      return { id: next, paused: false, ahead: [] };
+    },
+    async setDelivery(id: string, deliveryMode: 'prompt' | 'steer', expectedRequestId?: string) {
+      if (disk.full) throw new Error('disk full');
+      rows.set(id, { ...rows.get(id)!, deliveryMode, expectedRequestId });
+    },
+    async resumeThread() {},
   };
   const box = (threadId: string) => new ThreadOutbox(threadId, { client, durable, now: () => clock.now });
   const a = box('thread:a');
@@ -108,7 +120,7 @@ test('Auto matches desktop single-line Unicode limits and excludes attachments',
 });
 
 test('short steers are serialized, scoped, and only acknowledged as queued', async () => {
-  const { a, calls, receipt } = harness();
+  const { a, calls, receipt, rows } = harness();
   await submit(a, 'first');
   await submit(a, 'second');
   await submit(a, 'third');
@@ -119,6 +131,8 @@ test('short steers are serialized, scoped, and only acknowledged as queued', asy
   assert.ok(expectedRequestId);
   assert.equal(expectedRequestId, calls[0].body.prompt_id);
   assert.notEqual(expectedRequestId, requestId);
+  assert.equal(rows.get(requestId)?.deliveryMode, 'steer');
+  assert.equal(rows.get(requestId)?.expectedRequestId, expectedRequestId);
   assert.deepEqual(calls[1].body, {
     thread_id: 'thread:a', message: 'second', requestId, whenIdle: 'reject', expectedRequestId,
   });
@@ -201,7 +215,7 @@ test('lost, ambiguous or mismatched steer receipts never fall back to a fresh pr
     }
     calls[0].finish({ ok: true, reply: 'ok' });
     await flush();
-    a.resume();
+    await a.resume();
     assert.equal(calls.length, 2);
     assert.equal(a.snapshot().draft, 'new draft');
     assert.match(a.snapshot().failed[0].error, /unconfirmed/);
@@ -237,7 +251,7 @@ test('unconfirmed prompts never replay on their own and only untouched queued wo
   a.copyToDraft(failedId);
   assert.equal(a.snapshot().draft, 'unknown');
   assert.equal(calls.length, 1);
-  a.resume();
+  await a.resume();
   assert.equal(calls[1].body.prompt, 'later\nturn');
   calls[1].finish({ ok: true, reply: 'done' });
   await flush();
@@ -278,18 +292,18 @@ for (const busyFirst of [true, false]) {
     assert.equal(a.snapshot().held, 'busy');
     assert.deepEqual(a.snapshot().queue.map(item => item.text), ['parent', 'correction', 'later']);
     assert.deepEqual(a.snapshot().notices, []);
-    a.resume();
+    await a.resume();
     calls[2].finish(busy, 409);
     await flush();
     assert.equal(calls.length, 3);
-    a.resume();
+    await a.resume();
     calls[3].finish({ ok: true, reply: 'parent' });
     await flush();
     calls[4].finish(busy, 409);
     await flush();
     assert.equal(calls.length, 5);
     assert.equal(a.snapshot().held, 'busy');
-    a.resume();
+    await a.resume();
     calls[5].finish({ ok: true, reply: 'correction' });
     await flush();
     assert.deepEqual(calls.slice(2).map(call => call.path), Array(5).fill(prompt));
@@ -330,7 +344,7 @@ test('a late mismatch after an unusable parent response waits for manual continu
   assert.equal(calls.length, 2);
   assert.equal(a.snapshot().held, 'unconfirmed');
   assert.deepEqual(a.snapshot().failed.map(item => item.text), ['parent']);
-  a.resume();
+  await a.resume();
   assert.equal(calls[2].body.prompt, 'correction');
   calls[2].finish({ ok: true, reply: 'done' });
   await flush();
@@ -347,8 +361,8 @@ test('busy first submission and idle steer stay in order when both were refused'
   await flush();
   assert.deepEqual(a.snapshot().queue.map(entry => entry.text), ['first', 'second']);
   assert.equal(calls.length, 2);
-  a.resume();
-  a.resume();
+  await a.resume();
+  await a.resume();
   assert.equal(calls.length, 3);
   assert.equal(calls[2].body.prompt_id, calls[0].body.prompt_id);
   calls[2].finish({ ok: true, reply: 'one' });
@@ -374,7 +388,7 @@ test('an ambiguous steer pauses untouched work without blocking another thread',
   assert.equal(calls.length, 3);
   assert.equal(a.snapshot().held, 'unconfirmed');
   assert.equal(b.snapshot().notices.length, 0);
-  a.resume();
+  await a.resume();
   assert.equal(calls[3].body.thread_id, 'thread:a');
   assert.equal(calls[3].body.prompt, 'still queued');
   calls[3].finish({ ok: true, reply: 'done' });
@@ -398,7 +412,7 @@ test('a message is saved before it is sent and leaves the device only after the 
   await submit(a, 'offline', ['att-one.png']);
   assert.equal(calls.length, 0);
   const [id] = rows.keys();
-  assert.deepEqual(rows.get(id), { threadId: 'thread:a', prompt: 'offline', uploadIds: ['att-one.png'] });
+  assert.deepEqual(rows.get(id), { deliveryMode: 'prompt', expectedRequestId: undefined, threadId: 'thread:a', prompt: 'offline', uploadIds: ['att-one.png'] });
   a.setOnline(true);
   assert.equal(calls[0].body.client_request_id, id);
   assert.equal(rows.size, 1);
@@ -460,4 +474,197 @@ test('manual retry reuses the ID, except after a conflict, and cancel deletes th
   assert.equal(rows.size, 0);
   assert.deepEqual(a.snapshot().failed, []);
   assert.equal(calls.length, 3);
+});
+
+test('a retried steer keeps the original parent and reports acknowledgement', async () => {
+  const { a, calls, receipt } = harness();
+  await submit(a, 'first');
+  await submit(a, 'follow up');
+  calls[1].fail();
+  calls[0].finish({ ok: true, reply: 'done' });
+  await flush();
+  await a.retry(calls[1].body.requestId);
+  assert.equal(calls[2].path, steer);
+  assert.deepEqual(calls[2].body, calls[1].body);
+  calls[2].finish({ ...receipt(2), delivered_mode: 'steered' });
+  await flush();
+  assert.equal(a.snapshot().notices[0].deliveredMode, 'steered');
+  let updates = 0;
+  a.subscribe(() => updates++);
+  a.dispose();
+  a.edit('retired');
+  assert.equal(updates, 0);
+});
+
+test('provisional submission waits for acceptance and retains its request ID and FIFO position', async () => {
+  const { a, calls, rows, clock } = harness();
+  await submit(a, 'first');
+  await submit(a, 'second\nturn');
+  const prompt_id = calls[0].body.prompt_id;
+  calls[0].finish({ replayed: true, phase: 'submitted', accepted: false, prompt_id }, 202);
+  await flush();
+  assert.equal(rows.size, 2);
+  assert.equal(a.snapshot().failed.length, 0);
+  assert.equal(calls.length, 1);
+  clock.now = AUTO_RETRY_MS;
+  a.nudge();
+  assert.deepEqual(calls[1].body, calls[0].body);
+  calls[1].finish({ replayed: true, phase: 'submitted', accepted: true, prompt_id, delivered_mode: 'started' }, 202);
+  await flush();
+  assert.equal(a.snapshot().sent[0].deliveredMode, 'started');
+  assert.equal(calls[2].body.prompt, 'second\nturn');
+  calls[2].finish({ ok: true, reply: 'done' });
+  await flush();
+  assert.equal(rows.size, 0);
+});
+
+test('a failed route write prevents transmission until the retry saves the steer', async () => {
+  const { a, calls, rows, disk, receipt } = harness();
+  await submit(a, 'parent');
+  await submit(a, 'first steer');
+  await submit(a, 'next');
+  const id = a.snapshot().queue[0].id;
+  disk.full = true;
+  calls[1].finish(receipt(1));
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(a.snapshot().failed[0].id, id);
+  assert.equal(rows.get(id)?.deliveryMode, 'prompt');
+  disk.full = false;
+  await a.retry(id);
+  await flush();
+  assert.equal(rows.get(id)?.deliveryMode, 'steer');
+  assert.equal(rows.get(id)?.expectedRequestId, calls[0].body.prompt_id);
+  assert.equal(calls[2].body.requestId, id);
+  calls[2].finish(receipt(2));
+  calls[0].finish({ ok: true, reply: 'done' });
+  await flush();
+});
+
+test('a provisional steer cannot clear the failed parent pause', async () => {
+  const { a, calls, clock, receipt } = harness();
+  await submit(a, 'parent');
+  await submit(a, 'follow up');
+  calls[0].finish({ ok: true });
+  await flush();
+  const client_request_id = calls[1].body.requestId;
+  calls[1].finish({ schema_version: 1, replayed: true, state: 'in_flight', client_request_id }, 202);
+  await flush();
+  assert.equal(a.snapshot().held, 'unconfirmed');
+  clock.now = AUTO_RETRY_MS;
+  a.nudge();
+  assert.equal(calls.length, 2);
+  await a.resume();
+  assert.deepEqual(calls[2].body, calls[1].body);
+  calls[2].finish(receipt(2));
+  await flush();
+});
+
+// Runs a box whose route write can be delayed or failed on demand.
+function routedBox() {
+  const calls: { path: string; body: Record<string, string>; finish(data: unknown, status?: number): void }[] = [];
+  const transport: DaemonFetch = (url, init) => new Promise(resolve => {
+    calls.push({
+      path: new URL(url).pathname, body: JSON.parse(init.body!),
+      finish: (data, status = 200) => resolve({ ok: status >= 200 && status < 300, status, json: async () => data }),
+    });
+  });
+  const route = { write: async () => {} };
+  const durable = {
+    async enqueue() { return randomUUID(); },
+    async discard(_id: string, _pause?: { action: string }) {}, async markFailed() {}, async resumeThread() {},
+    async requeue(id: string) { return { id, paused: false, ahead: [] }; },
+    async setDelivery() { await route.write(); },
+  };
+  const clock = { now: 0 };
+  const box = new ThreadOutbox('thread:a', { client: createDaemonClient(connection, transport), durable, now: () => clock.now });
+  boxes.push(box);
+  box.setOnline(true);
+  return { box, calls, route, clock, durable };
+}
+
+test('a follow-up cannot pass a message that is still being turned into a steer', async () => {
+  const { box, calls, route } = routedBox();
+  let saved = () => {};
+  route.write = () => new Promise<void>(resolve => { saved = resolve; });
+  await submit(box, 'first');
+  calls[0].finish(busy, 409);
+  await flush();
+  route.write = async () => {};
+  await submit(box, 'second');
+  assert.equal(calls.length, 1);
+  saved();
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].path, steer);
+  assert.equal(calls[1].body.message, 'first');
+});
+
+test('an unbound provisional steer waits for an explicit retry', async () => {
+  const { box, calls, clock } = routedBox();
+  await submit(box, 'first');
+  calls[0].finish(busy, 409);
+  await flush();
+  const id = calls[1].body.requestId;
+  calls[1].finish({ schema_version: 1, replayed: true, state: 'in_flight', client_request_id: id }, 202);
+  await flush();
+  clock.now = AUTO_RETRY_MS;
+  box.nudge();
+  assert.equal(calls.length, 2);
+  assert.equal(box.snapshot().failed[0].id, id);
+  await box.retry(id);
+  assert.equal(calls[2].body.requestId, id);
+});
+
+test('a storage error on a message that was never admitted reads as not sent', async () => {
+  const full = async () => { throw new Error('disk full'); };
+  // Refused as busy, then the steer route cannot be saved.
+  const busyRoute = routedBox();
+  busyRoute.route.write = full;
+  await submit(busyRoute.box, 'first');
+  busyRoute.calls[0].finish(busy, 409);
+  await flush();
+  // A steer definitively refused, then the prompt route cannot be saved.
+  const refused = routedBox();
+  await submit(refused.box, 'first');
+  refused.calls[0].finish(busy, 409);
+  await flush();
+  refused.route.write = full;
+  refused.calls[1].finish(idle, 409);
+  await flush();
+  // A queued follow-up whose steer route cannot be saved.
+  const queued = routedBox();
+  queued.route.write = full;
+  await submit(queued.box, 'parent');
+  await submit(queued.box, 'follow up');
+  await submit(queued.box, 'next');
+  const { thread_id, requestId } = queued.calls[1].body;
+  queued.calls[1].finish({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+    queued_count: 1, steer: { id: 'steer_abc', status: 'waiting', target_id: thread_id, requestId } });
+  await flush();
+  for (const { box } of [busyRoute, refused, queued]) {
+    assert.equal(box.snapshot().failed[0].error, 'disk full Not sent.');
+  }
+});
+
+test('delivering the row that holds a pause hands it to the queued follow-ups first', async () => {
+  const { box, calls, durable, clock } = routedBox();
+  const removed: (string | undefined)[] = [];
+  durable.discard = async (_id: string, pause?: { action: string }) => { removed.push(pause?.action); };
+  await submit(box, 'parent');
+  await submit(box, 'follow up');
+  calls[0].finish({ ok: true });
+  await flush();
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  await box.cancel(box.snapshot().failed[0].id);
+  await submit(box, 'queued behind the pause');
+  const { thread_id, requestId } = calls[1].body;
+  calls[1].finish({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+    queued_count: 1, steer: { id: 'steer_abc', status: 'waiting', target_id: thread_id, requestId } });
+  await flush();
+  assert.deepEqual(removed, ['keep', 'keep']);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  clock.now = AUTO_RETRY_MS;
+  box.nudge();
+  assert.equal(calls.length, 2);
 });

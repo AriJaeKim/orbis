@@ -256,7 +256,8 @@ pub fn call_tool(
         "dispatch_evaluate" => dispatch_evaluate::handle_call(args, skill_dir),
         "orchestrator_capabilities" => orchestrator_tools::handle_call(args, skill_dir),
         name if project_memory::NAMES.contains(&name) => project_memory::handle_call(name, args, skill_dir),
-        name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(name, args, skill_dir),
+        name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(
+            name, args, skill_dir, crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES),
         name if message_tools::NAMES.contains(&name) => message_tools::handle_call(name, args, skill_dir),
         name if schedule_tools::NAMES.contains(&name) => schedule_tools::handle_call(name, args, skill_dir),
         name if backlog_tools::NAMES.contains(&name) => backlog_tools::handle_call(name, args, skill_dir),
@@ -394,6 +395,7 @@ pub fn call_tool_with_context(
     pinned_agent: Option<&str>,
     now: f64,
     permission_mode: Option<&str>,
+    max_text_bytes: usize,
 ) -> Result<ToolOutput, BadArguments> {
     if let Some(mode) = permission_gate::limited(permission_mode) {
         let descriptor = raw_tool_descriptor_with_context(name, skill_dir, collab_file, pinned_agent)
@@ -404,6 +406,9 @@ pub fn call_tool_with_context(
     }
     if lesson_tools::is_lesson_tool(name) {
         return lesson_tools::handle_call(name, args, skill_dir, pinned_agent, now);
+    }
+    if thread_tools::NAMES.contains(&name) {
+        return thread_tools::handle_call(name, args, skill_dir, max_text_bytes);
     }
     call_tool_for(name, args, skill_dir, queue_file, collab_file, now)
 }

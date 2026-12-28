@@ -469,6 +469,21 @@ fn interrupt_rechecks_for_a_copy_queued_while_it_waited() {
 }
 
 #[test]
+fn completed_interrupt_cannot_run_again_on_an_idle_thread() {
+    let dir = TempDir::new("interrupt-idle-retry");
+    let (cfg, ready, release) = turns(&dir, true);
+    let message = prompt("second", "p2", Some("interrupt"));
+    release.send(()).unwrap();
+    assert_eq!(post(&cfg, "/v1/prompt", &message).status, 200);
+    assert!(ready.recv_timeout(TURN).unwrap().contains("second"));
+    release.send(()).unwrap();
+    let retry = post(&cfg, "/v1/prompt", &message);
+    assert_eq!(retry.status, 409);
+    assert_eq!(code(&retry), "duplicate_request_id");
+    assert!(ready.try_recv().is_err());
+}
+
+#[test]
 fn overlapping_interrupts_with_one_prompt_id_run_once() {
     let dir = TempDir::new("steer-overlap-ran");
     let (cfg, ready, release) = turns(&dir, true);

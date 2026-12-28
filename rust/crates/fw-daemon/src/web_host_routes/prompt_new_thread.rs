@@ -146,7 +146,7 @@ pub(super) fn with_thread_id(mut response: Response, thread_id: Option<&str>) ->
         && let Ok(Value::Object(mut body)) = serde_json::from_slice(&response.body)
     {
         body.entry("thread_id").or_insert_with(|| id.into());
-        response.body = Value::Object(body).to_string().into_bytes();
+        response.replace_json(&Value::Object(body));
     }
     response
 }

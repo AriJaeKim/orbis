@@ -194,7 +194,18 @@ fn capacity_and_request_limits_are_atomic() {
     full.apply(&data).unwrap();
     let before = full.fingerprint();
     let extra = record(999_999, ReplicaClock::default(), 1);
-    assert_eq!(full.apply(&[extra]), Err(Error::InvalidFrame));
+    assert_eq!(full.apply(&[extra]), Err(Error::Capacity));
+    let mut other = full.clone();
+    let mut partitions = BTreeSet::new();
+    full.reconcile(|frame| {
+        if frame[0] == 0 {
+            return Ok(vec![0]);
+        }
+        assert_eq!(frame[0], 4);
+        partitions.insert(frame[1]);
+        other.respond(frame)
+    }).unwrap();
+    assert_eq!(partitions.len(), 16);
     assert_eq!(before, full.fingerprint());
     let mut empty = Replica::default();
     let mut sender = Replica::default();
@@ -359,4 +370,28 @@ fn invalid_local_metadata_is_rejected_on_reload() {
         View::load(&path, &[1; 32], "origin"),
         Err(Error::Storage)
     ));
+}
+
+#[test]
+fn projection_capacity_allows_edits_and_preserves_tombstones_on_overflow() {
+    let mut rows = Projection::default();
+    rows.add("project", "host", "one", 1).unwrap();
+    let id = *rows.0.keys().next().unwrap();
+    for i in 1..MAX_RECORDS {
+        rows.0.insert((i as u128).rotate_right(8), 1);
+    }
+    rows.add("project", "host", "one", 2).unwrap();
+    assert_eq!(rows.add("project", "host", "extra", 1), Err(Error::Capacity));
+    let mut view = View::default();
+    view.refresh(rows, 10).unwrap();
+    let mut changed = Projection(view.local.clone());
+    changed.0.remove(&id);
+    view.refresh(changed, 11).unwrap();
+    let before = view.replica.clone();
+    assert_eq!(view.replica.records[&id][28], TOMBSTONE);
+    let mut replacement = Projection(view.local.clone());
+    replacement.add("project", "host", "extra", 1).unwrap();
+    assert_eq!(view.refresh(replacement, 12), Err(Error::Capacity));
+    assert_eq!(view.replica, before);
+    assert_eq!(view.local.len(), MAX_RECORDS - 1);
 }

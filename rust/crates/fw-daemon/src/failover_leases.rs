@@ -163,6 +163,9 @@ struct State {
     // evidence that the other member yielded. Clear on rejoin or drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff_epoch: Option<u64>,
+    // Local term start. Lease revisions also advance on every renewal and reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_epoch: Option<u64>,
 }
 
 impl State {
@@ -209,6 +212,14 @@ impl State {
         {
             return None;
         }
+        self.owner_epoch = if next.draining || next.owner_node != self.local.node_id {
+            None
+        } else {
+            Some(self.local.lease.as_ref()
+                .filter(|old| !old.draining && old.owner_node == next.owner_node
+                    && next.updated_at_secs < old.expires_at_secs)
+                .map_or(next.epoch, |old| self.owner_epoch.unwrap_or(old.epoch)))
+        };
         self.handoff_epoch = (next.owner_node == self.local.node_id
             && !next.draining && next.witness.is_none() && self.has_handoff(next.excluded.as_deref()))
             .then_some(next.epoch);
@@ -252,6 +263,8 @@ pub(crate) enum Reservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReservationError {
     Refused,
+    /// No authority or no peer, and nothing was written. Safe to retry.
+    Unavailable,
     /// A voter may already have persisted the claim. Never retry it blindly.
     Unknown,
 }
@@ -391,6 +404,7 @@ impl Fence {
                 },
                 peers: Members::new(),
                 handoff_epoch: None,
+                owner_epoch: None,
             }
         };
         apply(&mut state)?;
@@ -434,21 +448,92 @@ impl Fence {
 }
 
 impl WorkloadBalancer {
+    pub(crate) fn schedule_epoch(&self) -> Result<Option<u64>, &'static str> {
+        let state = self.lease_links().and_then(|g| self.admission(&g)).ok_or("lease_fenced")?;
+        let Some(state) = state else { return Ok(None) };
+        let lease = state.local.lease.ok_or("lease_fenced")?;
+        let term = state.owner_epoch.unwrap_or(lease.epoch);
+        (term > 0 && term <= lease.epoch).then_some(Some(term)).ok_or("lease_fenced")
+    }
+
+    /// The term this computer owns on disk, whether or not its vote is current.
+    pub(crate) fn owned_term(&self) -> Option<u64> {
+        let state = self.fence.read()?;
+        let lease = state.local.lease.as_ref()?;
+        (!lease.draining && lease.owner_node == state.local.node_id)
+            .then(|| state.owner_epoch.unwrap_or(lease.epoch))
+    }
+
+    // Serialize a local sink commit with durable ownership changes. Never hold
+    // this lock during lease replication or while waiting for a provider.
+    pub(crate) fn schedule_writer(&self, epoch: u64) -> Result<fw_core::storage::SidecarLock, &'static str> {
+        let lock = storage::store_lock(&self.fence.root.join(FILE).with_extension("json.lock"))
+            .map_err(|_| "authority_unavailable")?;
+        // A standalone completion needs no vote, even after admission stops.
+        if !self.fence.exists().ok_or("authority_unavailable")? {
+            return if epoch == 0 { Ok(lock) } else { Err("authority_unavailable") };
+        }
+        // Read the durable term independently of the short-lived vote. Only
+        // positive evidence of lost ownership invalidates completed work.
+        let state = self.fence.read().ok_or("authority_unavailable")?;
+        let lease = state.local.lease.as_ref().ok_or("authority_unavailable")?;
+        if lease.draining || lease.owner_node != state.local.node_id
+            || state.owner_epoch.unwrap_or(lease.epoch) != epoch
+        {
+            return Err("term_changed");
+        }
+        if self.schedule_epoch() != Ok(Some(epoch)) {
+            return Err("authority_unavailable");
+        }
+        Ok(lock)
+    }
+
     pub(crate) fn reserve_launch(
         &self, scope: &str, id: &str, stamp: i64,
     ) -> Result<Reservation, ReservationError> {
-        use ReservationError::{Refused, Unknown};
+        self.reserve_for_epoch(scope, id, stamp, None)
+    }
+
+    pub(crate) fn reserve_for_epoch(
+        &self, scope: &str, id: &str, stamp: i64, epoch: Option<u64>,
+    ) -> Result<Reservation, ReservationError> {
+        self.reserve_serialized(scope, id, stamp, epoch, false)
+    }
+
+    /// Reserve for a retry. `held` is the caller's proof that it replicated this
+    /// stamp itself, so finding it again is ownership and not a conflict.
+    pub(crate) fn reserve_retry(
+        &self, scope: &str, id: &str, stamp: i64, epoch: u64, held: bool,
+    ) -> Result<Reservation, ReservationError> {
+        self.reserve_serialized(scope, id, stamp, Some(epoch), held)
+    }
+
+    fn reserve_serialized(
+        &self, scope: &str, id: &str, stamp: i64, epoch: Option<u64>, held: bool,
+    ) -> Result<Reservation, ReservationError> {
+        use ReservationError::{Refused, Unavailable, Unknown};
         let f = &self.fence;
-        let _serial = f.outgoing.lock().map_err(|_| Refused)?;
-        let group = self.lease_links().ok_or(Refused)?;
-        let Some(state) = self.admission(&group).ok_or(Refused)? else {
-            return Ok(Reservation::Standalone);
+        let _serial = f.outgoing.lock().map_err(|_| Unavailable)?;
+        let group = self.lease_links().ok_or(Unavailable)?;
+        let Some(state) = self.admission(&group).ok_or(Unavailable)? else {
+            return if epoch.unwrap_or_default() == 0 { Ok(Reservation::Standalone) } else { Err(Refused) };
         };
-        let old = state.local.lease.as_ref().ok_or(Refused)?;
-        let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Refused)?;
+        let old = state.local.lease.as_ref().ok_or(Unavailable)?;
+        // Check the same snapshot used for replication, after waiting for
+        // any prior outgoing vote. A stale run cannot spend a new owner's slot.
+        if let Some(term) = epoch && term != state.owner_epoch.unwrap_or(old.epoch) {
+            // Term 0 was prepared standalone, and pairing arrived since. Nothing
+            // was written, so the caller can retry in the adopted term.
+            return Err(if term == 0 { Unavailable } else { Refused });
+        }
+        // A renewal can publish between the caller's own look and this lock.
+        if held && old.claims.get(&Lease::key(scope, id)) == Some(&stamp) {
+            return Ok(Reservation::Replicated);
+        }
+        let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Unavailable)?;
         next.reserve(scope, id, stamp).ok_or(Refused)?;
         // Replication can write locally, to the witness or to a peer before failing.
-        let mut failure = Refused;
+        let mut failure = Unavailable;
         f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;
         if self.lease_links().as_ref() != Some(&group) || !self.holds_reservation(scope, id, stamp) {
             return Err(Unknown);

@@ -945,3 +945,6 @@ fn edit_only_manual_shutdown_retries_scoped_recovery_after_transient_persist_fai
     dev.store().fail_persist.store(false, Ordering::SeqCst);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[path = "execution_leases.rs"]
+mod execution_leases;

@@ -209,7 +209,7 @@ fn page_as<'a, T: serde::Serialize, R: serde::Serialize>(
             ongoing
         };
         bytes += scratch.len() + usize::from(end != start);
-        if envelope + bytes > MAX_BYTES {
+        if envelope + bytes > query.max_bytes.unwrap_or(MAX_BYTES).min(MAX_BYTES) {
             if end == start {
                 return Err(error(413, "thread_summary_exceeds_page_limit"));
             }
@@ -219,5 +219,10 @@ fn page_as<'a, T: serde::Serialize, R: serde::Serialize>(
         shown.push(row);
     }
     let next = (end < rows.len()).then(|| cursor(&snapshot, end));
-    Ok(encode(&shown, next.as_deref(), rows.len()))
+    let body = encode(&shown, next.as_deref(), rows.len());
+    // The row loop never runs for an empty page, so bound the envelope itself.
+    if body.len() > query.max_bytes.unwrap_or(MAX_BYTES).min(MAX_BYTES) {
+        return Err(error(413, "thread_summary_exceeds_page_limit"));
+    }
+    Ok(body)
 }

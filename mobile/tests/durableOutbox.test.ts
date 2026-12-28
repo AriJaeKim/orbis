@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import test from 'node:test';
+import { ThreadOutbox } from '../src/screens/threadOutbox';
 import { fixture, input, response } from '../src/storage/nodeSqlite';
 
 const prompt = { threadId: 'shared', prompt: 'send once', uploadIds: ['att-1'] };
@@ -132,7 +133,7 @@ test('a late response after profile switch cannot dequeue another host or contin
 
 test('journal and durable turn receipts without replies settle only the matching request', async t => {
   const replies = [
-    { phase: 'submitted' }, { phase: 'confirmed' }, { phase: 'running' },
+    { phase: 'submitted', ok: true, accepted: true }, { phase: 'confirmed' }, { phase: 'running' },
     { phase: 'accepted', ok: true, accepted: true },
     { phase: 'completed', ok: true, accepted: true },
     { phase: 'failed' }, { phase: 'interrupted', ok: true, accepted: true },
@@ -277,4 +278,378 @@ test('fresh transient responses and mismatched error replays keep the original r
     assert.equal(row.clientRequestId, id);
   }
   assert.equal(replies.length, 0);
+});
+
+test('provisional receipts survive a restart and use the same identity until confirmed', async t => {
+  const requests: string[] = [];
+  const f = fixture(t, async (_, init) => {
+    const { prompt_id } = JSON.parse(init.body!);
+    requests.push(prompt_id);
+    if (requests.length === 1) return response({ replayed: true, client_request_id: prompt_id, state: 'in_flight' }, 202);
+    return response({ replayed: true, prompt_id, phase: requests.length === 2 ? 'submitted' : 'confirmed' }, 202);
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const id = await outbox.enqueue(prompt);
+  await assert.rejects(outbox.flush(), /confirmation/);
+  assert.equal((await outbox.list())[0].state, 'pending');
+  const restored = (await (await f.open()).active())!.outbox;
+  await assert.rejects(restored.flush(), /confirmation/);
+  await restored.flush();
+  assert.deepEqual(requests, [id, id, id]);
+  assert.deepEqual(await restored.list(), []);
+});
+
+test('SQLite preserves a paused thread and a steer target through failure, restart and retry', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async (url, init) => {
+    const body = JSON.parse(init.body!);
+    sent.push(body.thread_id);
+    if (body.thread_id === 'other') return response({ ok: true, reply: 'done' });
+    assert.ok(url.endsWith('/steer'));
+    assert.equal(body.expectedRequestId, 'parent');
+    assert.equal(body.requestId, id);
+    return response({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+      delivered_mode: 'steered', queued_count: 1,
+      steer: { target_id: 'shared', requestId: id, status: 'waiting', id: 'steer_abc' } });
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const id = await outbox.enqueue({ threadId: 'shared', prompt: 'follow up' });
+  await outbox.setDelivery(id, 'steer', 'parent');
+  await outbox.markFailed(id, 'unconfirmed', true);
+  await outbox.enqueue(prompt);
+  await outbox.enqueue({ ...prompt, threadId: 'other' });
+  const restored = (await (await f.open()).active())!.outbox;
+  await restored.flush();
+  assert.deepEqual(sent, ['other']);
+  const [failed, queued] = await restored.list();
+  assert.equal(failed.unconfirmed, true);
+  assert.equal(failed.expectedRequestId, 'parent');
+  await restored.discard(queued.clientRequestId);
+  await restored.requeue(id);
+  await restored.flush();
+  assert.deepEqual(sent, ['other', 'shared']);
+  assert.deepEqual(await restored.list(), []);
+});
+
+test('cancelling the final follow-up releases the failed parent across restart', async t => {
+  const f = fixture(t, async () => response({ ok: true, reply: 'done' }));
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  assert.equal(await box.cancel(first), true);
+  assert.equal((await outbox.list())[0].unconfirmed, true);
+  assert.equal(await box.cancel(last), true);
+  const restored = (await (await f.open()).active())!.outbox;
+  const rows = await restored.list();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'failed');
+  assert.equal(rows[0].unconfirmed, undefined);
+  await restored.enqueue(prompt);
+  await restored.flush();
+  assert.deepEqual(await restored.list(), rows);
+});
+
+test('cancelling the failed parent keeps follow-ups paused across restart until resume', async t => {
+  let sends = 0;
+  const f = fixture(t, async () => {
+    sends++;
+    return response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  assert.equal(await box.cancel(parent), true);
+  box.dispose();
+  const restored = (await (await f.open()).active())!;
+  await restored.outbox.flush();
+  assert.equal(sends, 0);
+  const rows = await restored.outbox.list();
+  assert.deepEqual(rows.map(row => row.clientRequestId), [first, last]);
+  const reopened = new ThreadOutbox(prompt.threadId, { client: restored.client, durable: restored.outbox, rows });
+  t.after(() => reopened.dispose());
+  assert.equal(reopened.snapshot().held, 'unconfirmed');
+  assert.equal(await reopened.cancel(first), true);
+  await restored.outbox.flush();
+  assert.equal(sends, 0);
+  await reopened.resume();
+  assert.ok((await restored.outbox.list()).every(row => !row.unconfirmed));
+  assert.equal(sends, 1);
+});
+
+test('retrying a failed final discard clears the hold when the queue empties', async t => {
+  const f = fixture(t, async () => response({ ok: true, reply: 'done' }));
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const last = await outbox.enqueue(prompt);
+  let fail = true;
+  const durable = { ...outbox, async discard(...args: Parameters<typeof outbox.discard>) {
+    if (fail) throw new Error('disk full');
+    await outbox.discard(...args);
+  } };
+  const box = new ThreadOutbox(prompt.threadId, { client, durable, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  assert.equal(await box.cancel(last), false);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  fail = false;
+  assert.equal(await box.cancel(last), true);
+  assert.equal(box.snapshot().held, undefined);
+  assert.equal((await outbox.list())[0].unconfirmed, undefined);
+});
+
+test('an unbound steer is not replayed into a later turn after restart until retried', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async url => {
+    sent.push(url);
+    return response({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+      delivered_mode: 'steered', queued_count: 1 });
+  });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  const steer = await outbox.enqueue(prompt);
+  await outbox.setDelivery(steer, 'steer');
+  const followUp = await outbox.enqueue(prompt);
+  const restored = (await (await f.open()).active())!;
+  const box = new ThreadOutbox(prompt.threadId, {
+    client: restored.client, durable: restored.outbox, rows: await restored.outbox.list(),
+  });
+  t.after(() => box.dispose());
+  box.setOnline(true);
+  await restored.outbox.flush();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(box.snapshot().failed.map(item => item.id), [steer]);
+  assert.deepEqual(box.snapshot().queue.map(item => item.id), [followUp]);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  const [row] = await restored.outbox.list();
+  assert.equal(row.state, 'failed');
+  assert.equal(row.unconfirmed, true);
+});
+
+test('flush never replays an unbound steer', async t => {
+  let sends = 0;
+  const f = fixture(t, async () => { sends++; return response({ ok: true, reply: 'done' }); });
+  const store = await f.open();
+  const { outbox } = await store.switchTo((await store.add(input())).uuid);
+  await outbox.setDelivery(await outbox.enqueue(prompt), 'steer');
+  await outbox.flush();
+  assert.equal(sends, 0);
+  assert.equal((await outbox.list())[0].state, 'failed');
+});
+
+test('a delivered final follow-up clears the durable pause its failed parent set', async t => {
+  let fail!: () => void;
+  let accept!: () => void;
+  const parentGate = new Promise<void>(done => { fail = done; });
+  const steerGate = new Promise<void>(done => { accept = done; });
+  const f = fixture(t, async (url, init) => {
+    if (url.endsWith('/steer')) {
+      await steerGate;
+      return response({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+        delivered_mode: 'steered', queued_count: 1,
+        steer: { target_id: prompt.threadId, requestId: JSON.parse(init.body!).requestId, status: 'waiting', id: 'steer_abc' } });
+    }
+    await parentGate;
+    return conflict('boom', 500);
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox });
+  t.after(() => box.dispose());
+  box.setOnline(true);
+  const until = async (done: () => boolean | Promise<boolean>) => {
+    for (let i = 0; i < 500 && !await done(); i++) await new Promise(next => setTimeout(next, 5));
+    assert.ok(await done());
+  };
+  box.edit('parent');
+  box.submit(box.snapshot().revision);
+  await until(() => !!box.snapshot().prompt);
+  box.edit('follow up');
+  box.submit(box.snapshot().revision);
+  await until(() => !!box.snapshot().steering);
+  fail();
+  await until(() => box.snapshot().held === 'unconfirmed');
+  accept();
+  await until(async () => !box.snapshot().steering
+    && (await outbox.list()).every(row => !row.unconfirmed));
+  assert.equal(box.snapshot().held, undefined);
+  const rows = await (await (await f.open()).active())!.outbox.list();
+  assert.deepEqual(rows.map(row => [row.state, row.unconfirmed]), [['failed', undefined]]);
+});
+
+const drained = async (box: ThreadOutbox) => {
+  while (box.snapshot().prompt || (!box.snapshot().held && box.snapshot().queue.length)) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+};
+
+test('retrying an ID conflict replaces the row in place, so a restart keeps follow-ups behind it', async t => {
+  const sent: string[] = [];
+  let broken = true;
+  const f = fixture(t, async (_, init) => {
+    sent.push(JSON.parse(init.body!).prompt_id);
+    return broken ? conflict('boom', 500) : response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'prompt_id_conflict', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  await box.retry(parent);
+  await drained(box);
+  const restored = (await (await f.open()).active())!.outbox;
+  const [fresh, ...rest] = (await restored.list()).map(row => row.clientRequestId);
+  assert.notEqual(fresh, parent);
+  assert.deepEqual(sent, [fresh]);
+  assert.deepEqual(rest, [first, last]);
+  await restored.flush();
+  assert.deepEqual(sent, [fresh]);
+  broken = false;
+  await restored.requeue(fresh);
+  await restored.flush();
+  assert.deepEqual(sent, [fresh, fresh, first, last]);
+});
+
+test('retrying an unrelated failure leaves another failure\'s pause in memory and on disk', async t => {
+  const sent: string[] = [];
+  const f = fixture(t, async (_, init) => {
+    sent.push(JSON.parse(init.body!).prompt_id);
+    return response({ ok: true, reply: 'done' });
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const unrelated = await outbox.enqueue(prompt);
+  await outbox.markFailed(unrelated, 'prompt_failed');
+  const owner = await outbox.enqueue(prompt);
+  await outbox.markFailed(owner, 'unconfirmed', true);
+  const followUp = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  box.setOnline(true);
+  await box.retry(unrelated);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  assert.deepEqual(box.snapshot().queue.map(item => item.id), [unrelated, followUp]);
+  await outbox.flush();
+  assert.deepEqual(sent, []);
+  assert.deepEqual((await outbox.list()).map(row => row.unconfirmed), [undefined, true, undefined]);
+  // Retrying the owner releases the last pause and takes its own place in line.
+  await box.retry(owner);
+  await drained(box);
+  assert.deepEqual(sent, [unrelated, owner, followUp]);
+  assert.deepEqual(await outbox.list(), []);
+});
+
+test('cancelling a follow-up leaves the pause with the row that owns it', async t => {
+  const f = fixture(t, async () => response({ ok: true, reply: 'done' }));
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const parent = await outbox.enqueue(prompt);
+  await outbox.markFailed(parent, 'unconfirmed', true);
+  const first = await outbox.enqueue(prompt);
+  const last = await outbox.enqueue(prompt);
+  const box = new ThreadOutbox(prompt.threadId, { client, durable: outbox, rows: await outbox.list() });
+  t.after(() => box.dispose());
+  assert.equal(await box.cancel(first), true);
+  const rows = await outbox.list();
+  assert.deepEqual(rows.map(row => [row.clientRequestId, row.unconfirmed]), [[parent, true], [last, undefined]]);
+  assert.equal((await outbox.requeue(parent)).paused, false);
+});
+
+// A parent fails with its steer still in flight. `breakWrites` picks the writes the disk refuses.
+async function failedParentWithSteer(t: import('node:test').TestContext, steerReply: () => ReturnType<typeof response>,
+  breakWrites: { discard?: string; setDelivery?: boolean }) {
+  let failParent!: () => void;
+  let finishSteer!: () => void;
+  const parentGate = new Promise<void>(done => { failParent = done; });
+  const steerGate = new Promise<void>(done => { finishSteer = done; });
+  const sent: string[] = [];
+  const f = fixture(t, async (url, init) => {
+    const body = JSON.parse(init.body!);
+    sent.push(body.requestId ?? body.client_request_id);
+    if (url.endsWith('/steer')) {
+      await steerGate;
+      return steerReply();
+    }
+    await parentGate;
+    return conflict('boom', 500);
+  });
+  const store = await f.open();
+  const { client, outbox } = await store.switchTo((await store.add(input())).uuid);
+  const durable: typeof outbox = {
+    ...outbox,
+    async discard(id, pause) {
+      if (breakWrites.discard && pause?.action === 'keep' && id === sent[1]) throw new Error(breakWrites.discard);
+      await outbox.discard(id, pause);
+    },
+    async setDelivery(id, mode, expected) {
+      if (breakWrites.setDelivery && mode === 'prompt') throw new Error('disk full');
+      await outbox.setDelivery(id, mode, expected);
+    },
+  };
+  const box = new ThreadOutbox(prompt.threadId, { client, durable });
+  t.after(() => box.dispose());
+  box.setOnline(true);
+  const until = async (done: () => boolean | Promise<boolean>) => {
+    for (let i = 0; i < 500 && !await done(); i++) await new Promise(next => setTimeout(next, 5));
+    assert.ok(await done());
+  };
+  const submit = (text: string) => { box.edit(text); box.submit(box.snapshot().revision); };
+  submit('parent');
+  await until(() => !!box.snapshot().prompt);
+  submit('follow up');
+  await until(() => sent.length === 2);
+  failParent();
+  await until(() => box.snapshot().failed.length === 1);
+  await until(async () => (await outbox.list()).some(row => row.unconfirmed));
+  return { f, box, outbox, sent, finishSteer, until, submit };
+}
+
+test('a failed pause handover keeps the delivered steer, so a restart stays paused', async t => {
+  const { f, box, outbox, sent, finishSteer, until, submit } = await failedParentWithSteer(t,
+    () => response({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+      delivered_mode: 'steered', queued_count: 1,
+      steer: { target_id: prompt.threadId, requestId: sent[1], status: 'waiting', id: 'steer_abc' } }),
+    { discard: 'disk full' });
+  assert.equal(await box.cancel(box.snapshot().failed[0].id), true);
+  submit('queued behind the pause');
+  await until(async () => (await outbox.list()).length === 2);
+  finishSteer();
+  await until(() => !box.snapshot().steering && box.snapshot().notices.length === 1);
+  const rows = await outbox.list();
+  assert.deepEqual(rows.map(row => [row.prompt, !!row.unconfirmed]),
+    [['follow up', true], ['queued behind the pause', false]]);
+  const restored = (await (await f.open()).active())!;
+  const next = new ThreadOutbox(prompt.threadId, {
+    client: restored.client, durable: restored.outbox, rows: await restored.outbox.list(),
+  });
+  t.after(() => next.dispose());
+  next.setOnline(true);
+  await restored.outbox.flush();
+  assert.equal(next.snapshot().held, 'unconfirmed');
+  assert.equal(sent.length, 2, 'nothing is sent without Resume');
+});
+
+test('a refused steer whose route cannot be saved releases the pause, so Retry sends', async t => {
+  const { box, outbox, sent, finishSteer, until } = await failedParentWithSteer(t,
+    () => conflict('thread_idle'), { setDelivery: true });
+  finishSteer();
+  await until(() => !box.snapshot().steering && box.snapshot().failed.length === 2);
+  await until(async () => (await outbox.list()).every(row => row.state === 'failed' && !row.unconfirmed));
+  await box.retry(sent[1]);
+  await until(() => sent.length === 3);
+  assert.equal(sent[2], sent[1]);
 });

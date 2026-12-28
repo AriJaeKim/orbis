@@ -46,8 +46,11 @@ fn writer_epoch_is_atomic_across_handles_and_reopen() {
     assert_eq!(open(7).close(&id, close()), stale);
     assert_eq!(open(8).close(&id, close()), Ok(()));
     open(u64::MAX).upsert(&entry("four")).unwrap();
+    let mut ordinary = Ledger::open(root.path()).unwrap();
+    let editable = ordinary.upsert(&entry("local")).unwrap();
+    ordinary.close(&editable, close()).unwrap();
     assert_eq!(
-        Ledger::open(root.path()).unwrap().upsert(&entry("five")),
+        open(0).upsert(&entry("five")),
         Err(Error::StaleFenceEpoch(StaleFenceEpoch {
             incoming: 0,
             current: u64::MAX,
@@ -548,7 +551,7 @@ fn poisoned_cache_is_cleared_only_once() {
 fn upgrades_legacy_drop_constraint_without_rewriting_history() {
     let root = TempDir::new("backlog-legacy-drop");
     let path = validate_ledger_dir(root.path()).unwrap();
-    let mut db = Ledger(Connection::open(path).unwrap(), 0);
+    let mut db = Ledger(Connection::open(path).unwrap(), None);
     db.0.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", "").replace(",'completed_by_claim'", ""))
         .unwrap();
