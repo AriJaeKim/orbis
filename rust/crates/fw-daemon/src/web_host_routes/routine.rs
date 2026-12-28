@@ -174,7 +174,7 @@ pub(crate) fn assemble(
         .saturating_sub(spent)
         .saturating_sub(core.len())
         .saturating_sub(split.volatile_tail.len());
-    select_history(request, remaining);
+    select_history(&mut request.history, remaining);
     Ok(())
 }
 
@@ -189,30 +189,70 @@ fn supplement_bytes(request: &ResolvedPromptRequest, raw_bytes: usize) -> usize 
 /// text that cannot be dropped is already over.
 pub(super) fn refit_supplement(request: &mut ResolvedPromptRequest, raw_bytes: usize, limit: usize) -> Result<(), ()> {
     let remaining = limit.checked_sub(supplement_bytes(request, raw_bytes)).ok_or(())?;
-    select_history(request, remaining);
+    select_history(&mut request.history, remaining);
     Ok(())
 }
 
-/// Keep protected turns. Select only complete turns, newest first.
-fn select_history(request: &mut ResolvedPromptRequest, mut remaining: usize) {
-    request.history.reverse();
-    request.history.retain(|item| {
-        if item.protected() {
-            return true;
+/// Replay append epochs so a rebuilt thread keeps the same cut until the next
+/// crossing. Protected messages have already been charged against the budget.
+fn select_history(history: &mut Vec<ChatMessage>, budget: usize) {
+    let high = budget.saturating_mul(85) / 100;
+    let low = budget.saturating_mul(60) / 100;
+    let mut cut = 0;
+    let mut used = 0;
+    for message in history.iter().filter(|m| !m.protected()) {
+        used += message.content.len();
+        if used > high {
+            while used > low {
+                let oldest = &history[cut];
+                if !oldest.protected() {
+                    used -= oldest.content.len();
+                }
+                cut += 1;
+            }
         }
-        if item.content.len() > remaining {
-            remaining = 0;
-            return false;
-        }
-        remaining -= item.content.len();
-        true
+    }
+    let mut index = 0;
+    history.retain(|message| {
+        let keep = index >= cut || message.protected();
+        index += 1;
+        keep
     });
-    request.history.reverse();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_history_advances_only_at_epoch_boundaries() {
+        let turns: Vec<_> = (0..23).map(|i| ChatMessage::user(format!("{i:05}"))).collect();
+        for (count, cut) in [(17, 0), (18, 6), (19, 6), (23, 6)] {
+            let mut history = turns[..count].to_vec();
+            select_history(&mut history, 100);
+            assert_eq!(history, turns[cut..count]);
+        }
+        let mut history = turns;
+        history.push(ChatMessage::assistant("00023"));
+        let expected = history[12..].to_vec();
+        select_history(&mut history, 100);
+        assert_eq!(history, expected);
+    }
+
+    #[test]
+    fn eviction_skips_protected_messages_and_never_splits_a_turn() {
+        let mut pin = ChatMessage::user("pinned");
+        pin.pinned = true;
+        let mut history = vec![
+            ChatMessage::user("aaaa"), pin.clone(), ChatMessage::assistant("bbb"),
+            ChatMessage::user("cc"), ChatMessage::assistant("ddd"),
+        ];
+        select_history(&mut history, 10);
+        assert_eq!(history, [pin.clone(), ChatMessage::assistant("bbb"),
+            ChatMessage::user("cc"), ChatMessage::assistant("ddd")]);
+        select_history(&mut history, 0);
+        assert_eq!(history, [pin]);
+    }
 
     #[test]
     fn routine_prefs_and_observation_digest_move_to_volatile_tail_leaving_frozen_core_identical() {
