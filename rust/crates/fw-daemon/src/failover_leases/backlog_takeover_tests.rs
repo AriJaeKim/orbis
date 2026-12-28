@@ -148,6 +148,28 @@ fn a_large_close_receipt_over_an_unconfirmed_claim_does_not_wedge_claims() {
 }
 
 #[test]
+fn an_item_closed_on_the_next_leader_is_never_granted_again() {
+    let (a, b) = pair();
+    let ids = enable(&a, 2);
+    enable(&b, 2);
+    let (status, first) = claim(&a, &ids[0]);
+    assert_eq!(status, 200, "{first}");
+    transfer(&a, &b);
+    // The new leader has not applied the claim yet.
+    close(&b, &ids[0], &"\u{1}\"".repeat(1_000));
+    let (status, body) = claim(&b, &ids[1]);
+    assert_eq!(status, 200, "{body}");
+    let ended = b.fence.read().unwrap().local.lease.unwrap().backlog.unwrap().items[&ids[0]].clone();
+    assert_eq!((ended.status.as_str(), &ended.lease_id, ended.fence), ("done", &None, 1));
+    assert!(ended.receipt.unwrap().contains("orbis#1"));
+
+    transfer(&b, &a);
+    let (status, body) = claim(&a, &ids[0]);
+    assert_eq!((status, &body["error"]), (409, &json!("already_terminal")), "{body}");
+    assert_eq!(text(&a, "status", &ids[0]).unwrap(), "done");
+}
+
+#[test]
 fn an_unconfirmed_completion_keeps_its_branch_until_it_is_settled() {
     let (a, b) = pair();
     enable(&a, 0);

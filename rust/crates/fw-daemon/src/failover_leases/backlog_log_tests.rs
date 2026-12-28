@@ -404,4 +404,18 @@ fn malformed_and_divergent_histories_are_refused() {
     let divergent = changed(|r| r.worker = Some("v".into()));
     assert!(!ClaimLog::absorb(&mut Some(prior.clone()), Some(&divergent)));
     assert!(ClaimLog::absorb(&mut Some(prior.clone()), Some(&changed(|r| r.rev = 3))));
+    // Merged in either order, a newer record never lowers a token already given out.
+    let lower = changed(|r| (r.rev, r.fence) = (3, 3));
+    for (first, second) in [(&prior, &lower), (&lower, &prior)] {
+        let mut merged = Some(first.clone());
+        assert!(ClaimLog::absorb(&mut merged, Some(second)));
+        let kept = merged.as_ref().unwrap().items.values().next().unwrap();
+        assert_eq!((kept.rev, kept.fence), (3, 4));
+        for held in [&prior, &lower] {
+            assert!(ClaimLog::covers(merged.as_ref(), Some(held)));
+        }
+        assert!(!ClaimLog::covers(Some(&lower), merged.as_ref()), "the raised token is kept");
+        assert!(ClaimLog::absorb(&mut merged, Some(&lower)));
+        assert_eq!(merged.unwrap().items.values().next().unwrap().fence, 4);
+    }
 }

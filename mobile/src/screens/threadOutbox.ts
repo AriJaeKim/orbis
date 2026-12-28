@@ -102,6 +102,7 @@ export class ThreadOutbox {
   private disposed = false;
   private heldAt = 0;
   private timer?: ReturnType<typeof setTimeout>;
+  private persisting: Promise<unknown> = Promise.resolve();
   private saves = Promise.resolve();
   private readonly client: OutboxDependencies['client'];
   private readonly durable: OutboxDependencies['durable'];
@@ -372,12 +373,18 @@ export class ThreadOutbox {
   }
 
   // Storage runs one write at a time, so a Retry or Cancel tapped now lands after this.
-  private async persistFailure(id: string, error: string) {
-    try { await this.durable.markFailed(id, error, this.state.held === 'unconfirmed'); }
-    catch {
+  private persistFailure(id: string, error: string) {
+    const write = this.durable.markFailed(id, error, this.state.held === 'unconfirmed').catch(() => {
       this.update({ failed: this.state.failed.map(item =>
         item.id === id && !item.error.endsWith(NOT_PERSISTED) ? { ...item, error: item.error + NOT_PERSISTED } : item) });
-    }
+    });
+    this.persisting = Promise.all([this.persisting, write]);
+  }
+
+  /** Whether every failure is saved. An unsaved one sends again after a restart unless its pause stays. */
+  private async failuresSaved() {
+    for (let seen; seen !== this.persisting;) await (seen = this.persisting);
+    return !this.state.failed.some(item => item.error.endsWith(NOT_PERSISTED));
   }
 
   private hold(item: Submission, held: 'busy' | 'unreached', heldReason?: string) {
@@ -452,7 +459,7 @@ export class ThreadOutbox {
       }
       transmitting = true;
       const { status } = await this.client.steerThread(this.threadId, item.text, item.id, item.steerFor);
-      const atomic = finalPause();
+      const atomic = await this.failuresSaved() && finalPause();
       // Drop the hold before the await, so a message submitted meanwhile is not covered by it.
       if (atomic) this.update({ held: undefined });
       await this.discard(item.id, atomic);
@@ -484,7 +491,7 @@ export class ThreadOutbox {
     const waiting = this.state.queue.length || this.state.saving.length;
     this.update({ steering: undefined, held: waiting ? this.state.held : undefined });
     // The pause also covers a parent that failed while this follow-up was settling.
-    if (release && !waiting) {
+    if (release && !waiting && await this.failuresSaved() && this.state.held !== 'unconfirmed') {
       try { await this.durable.resumeThread(this.threadId); }
       catch { /* A restart pauses the thread again, which is safe. */ }
     }

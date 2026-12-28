@@ -23,7 +23,7 @@ pub(crate) const DEFAULT_PROFILE_ID: &str = "three-model-blind";
 const DEFAULT_PROFILE_NAME: &str = "3-Model Blind Review";
 const DEFAULT_QUORUM: u32 = 2;
 const DEFAULT_EFFORT: &str = "high";
-/// Ariel's standing rule: (id, label, provider, model, weight).
+/// The owner's standing rule: (id, label, provider, model, weight).
 const SEED_REVIEWERS: [(&str, &str, &str, &str, f64); 3] = [
     ("astra", "Astra 6.3", "codex", "gpt-6.3-astra", 1.5),
     ("neon", "Blind Neon", "antigravity", "gemini-4-neon", 1.0),

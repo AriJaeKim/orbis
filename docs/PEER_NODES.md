@@ -326,16 +326,21 @@ replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
   undone when that computer leads again. A change that lost the lease before it
   was made is refused with `lease_fenced`. An item that was closed another way
   in the meantime, such as with `/close`, stays closed.
-- A `release` or `complete` that answered `replication_unconfirmed` has already
-  ended the claim here. Repeating it returns HTTP 409 (`lease_mismatch` or
-  `already_terminal`). Read the item to see the result.
+- A `release` or `complete` that answered HTTP 503 `replication_unconfirmed` has
+  an unknown outcome: the change can still be confirmed or be undone. Read the
+  item on the current leader. If the claim is still held there, repeat the
+  request with the same lease. If it is not, the change took effect or the claim
+  ended, and repeating it returns HTTP 409 (`lease_mismatch` or
+  `already_terminal`).
 - If the witness record is deleted or unreadable, a computer that was not the
   active owner does not take over, because claims it never received may exist.
   Reconnect every member. This also applies if the owner could not reach the
   store to write the first record.
 - A new leader gives each held claim the time it had left when last replicated.
 - `split-slice` and automatic refill are off in this mode. Closing an item with
-  `PATCH` or a collector is not replicated.
+  `PATCH` or a collector is not replicated by itself. If the item's claim was still
+  held, the next claim request publishes it as closed. A long receipt note is
+  shortened on the other computers.
 - Only the leader's ledger is current. Lists on other computers can lag.
 - The lease and the witness store hold a SHA-256 digest of each lease ID, not
   the ID. They do hold worker names, pull request links and receipts.
@@ -376,21 +381,21 @@ leader as Main and reconcile it first.
    Older versions do not know `lease_leader`. Check that each entry in
    `local.lease.backlog.items` that has a `receipt` is `done` or `dropped` in its
    backlog. If one is not, do not continue.
-3. Stop every member.
-4. On each, back up `failover-leases.json` and `backlog.sqlite3`.
-5. On each, delete only the `backlog` field of `local.lease` in
+3. While the daemons still run, end the claims that were taken over. The new Main
+   holds only the digest of their lease IDs, so an older version cannot renew or
+   complete them. Let them expire, or release them with `force` on the new Main.
+4. Stop every member.
+5. On each, back up `failover-leases.json` and `backlog.sqlite3`.
+6. On each, delete only the `backlog` field of `local.lease` in
    `failover-leases.json`. Leave every other field as it is.
-6. If you use a witness, its record holds the same lease. Delete only its
+7. If you use a witness, its record holds the same lease. Delete only its
    top-level `backlog` field and keep every other field, including `claims`.
    The record is `lease.json` on the `orbis-lease-<group>` branch of the GitHub
    repository, or the `orbis-lease-<group>.json` object in the R2 bucket. Do not
    delete the record: a computer that was not the active owner does not take over
    without it.
-7. On each, remove the replication state from `backlog.sqlite3`:
+8. On each, remove the replication state from `backlog.sqlite3`:
    `DELETE FROM replicated_claims;`
-8. A computer that took over a claim holds only the digest of its lease ID, so
-   an older version cannot renew or complete it. Let those claims expire, or
-   release them with `force` on that computer.
 9. Downgrade every member, then start them.
 
 The `identity_hash` column, its `keep_identity` trigger and the empty

@@ -668,3 +668,28 @@ test('delivering the row that holds a pause hands it to the queued follow-ups fi
   box.nudge();
   assert.equal(calls.length, 2);
 });
+
+test('a pause outlives its follow-up when a failure could not be saved', async () => {
+  for (const [saved, refused] of [[true, true], [false, true], [false, false]]) {
+    const { box, calls, durable } = routedBox();
+    let resumed = 0;
+    const removed: (string | undefined)[] = [];
+    durable.resumeThread = async () => { resumed++; };
+    durable.discard = async (_id: string, pause?: { action: string }) => { removed.push(pause?.action); };
+    if (!saved) durable.markFailed = async () => { throw new Error('disk full'); };
+    await submit(box, 'parent');
+    await submit(box, 'follow up');
+    calls[0].finish({ ok: true });
+    await flush();
+    assert.equal(box.snapshot().held, 'unconfirmed');
+    const { thread_id, requestId } = calls[1].body;
+    if (refused) calls[1].finish({ ok: true });
+    else calls[1].finish({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+      queued_count: 1, steer: { id: 'steer_abc', status: 'waiting', target_id: thread_id, requestId } });
+    await flush();
+    assert.equal(box.snapshot().steering, undefined);
+    assert.equal(resumed, saved ? 1 : 0);
+    assert.deepEqual(removed, refused ? [] : ['keep']);
+    assert.equal(box.snapshot().failed.some(item => /Could not record this/.test(item.error)), !saved);
+  }
+});

@@ -157,13 +157,13 @@ function usage(t) {
   const keys = ["kickoff", "glidePath", "endBurn", "cacheBatch", "spillover"];
   const modules = Object.fromEntries(keys.map(key => [key, true]));
   const record = { enabled: false, modules, cache_quote: { provider: "lab", model: "tiny" } };
-  const writes = [];
+  const writes = [], toasts = [];
   const server = { record };
   const context = vm.createContext({
     document: doc, window: doc.defaultView, $, liveData: null, liveRenderFp: {},
     state: { providers: [], maximizeUsage: { enabled: true, modules: {} } },
     MAX_USAGE_LEVERS: keys.map(key => ({ key })), escapeHtml: String, fmtPctOrUnknown: () => "Unknown",
-    saveLivePrefs() {}, renderOverviewStatus() {}, showToast() {},
+    saveLivePrefs() {}, renderOverviewStatus() {}, showToast: text => toasts.push(text),
     async fetch(path, init) {
       assert.equal(path, "/v1/toggles");
       if (init.method === "PATCH") {
@@ -178,7 +178,8 @@ function usage(t) {
   const defs = dashboard("08-render-pro-env-settings");
   vm.runInContext(defs.slice(defs.indexOf("const MAX_USAGE_STORAGE_KEY")) +
     dashboard("09-save-maximize-usage") + dashboard("10-render-maximize-usage"), context);
-  return { context, $, record, server, writes, flush: () => new Promise(resolve => setImmediate(resolve)) };
+  const stored = () => JSON.parse(doc.defaultView.localStorage.getItem(vm.runInContext("MAX_USAGE_STORAGE_KEY", context)));
+  return { context, $, record, server, writes, toasts, stored, flush: () => new Promise(resolve => setImmediate(resolve)) };
 }
 
 test("first read gates every switch and saves compare the full record including cache quotes", async t => {
@@ -201,7 +202,7 @@ test("first read gates every switch and saves compare the full record including 
 });
 
 test("concurrent edits, rejected writes and wrong acknowledgments need a fresh read", async t => {
-  const { context, $, record, server, writes, flush } = usage(t);
+  const { context, $, record, server, writes, toasts, stored, flush } = usage(t);
   await context.hydrateLiveMaximizeUsage();
   server.record = { ...record, cache_quote: { ...record.cache_quote, model: "changed" } };
   context.setMaxUsageEnabled(true);
@@ -215,12 +216,15 @@ test("concurrent edits, rejected writes and wrong acknowledgments need a fresh r
   context.setMaxUsageEnabled(true);
   await flush();
   assert.match($("settingsMaxUsageNote").textContent, /Changed elsewhere/);
+  assert.equal(stored().enabled, false, "a refused change is not kept in this browser");
   await context.hydrateLiveMaximizeUsage();
   server.reject = false;
   server.ignore = true;
   context.setMaxUsageEnabled(true);
   await flush();
-  assert.match($("settingsMaxUsageNote").textContent, /browser only.*unconfirmed/);
+  assert.match($("settingsMaxUsageNote").textContent, /^Daemon settings unconfirmed/);
+  assert.equal(stored().enabled, false);
+  assert.deepEqual(toasts, Array(3).fill("Maximize Token Mode was not saved"));
   assert.equal($("maxuMasterToggle").getAttribute("aria-checked"), "false");
   context.window.FW_DEMO = true;
   context.setMaxUsageEnabled(true);

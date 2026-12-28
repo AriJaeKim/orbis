@@ -47,10 +47,11 @@
     for (const { key } of MAX_USAGE_LEVERS) state.maximizeUsage.modules[key] = record?.modules[key] ?? true;
   }
 
+  // Resolves to true only when the change is saved where it takes effect.
   async function persistMaximizeUsage() {
-    if (!maxUsageEditable()) return;
+    if (!maxUsageEditable()) return false;
     const payload = saveMaximizeUsage();
-    if (!maxUsageLive()) return;
+    if (!maxUsageLive()) return true;
     maxUsageRevision++;
     maxUsagePhase = "pending";
     const expected = confirmedMaxUsage;
@@ -58,7 +59,7 @@
       const latest = usageRecord(await readUsageToggles());
       if (!sameUsage(latest, expected)) {
         maxUsagePhase = "conflict";
-        return;
+        return false;
       }
       const update = { ...latest, enabled: payload.enabled, modules: { ...latest?.modules, ...payload.modules } };
       const response = await fetch("/v1/toggles", {
@@ -66,16 +67,22 @@
         body: JSON.stringify({ maximize_usage: update, expected_maximize_usage: latest }),
         signal: window.AbortSignal?.timeout?.(4000)
       });
-      if (response.status === 409) { maxUsagePhase = "conflict"; return; }
+      if (response.status === 409) { maxUsagePhase = "conflict"; return false; }
       if (!response.ok) throw Error();
       const result = await response.json();
       if (result.ok === false || !sameUsage(usageRecord(result.toggles), update)) throw Error();
       confirmedMaxUsage = update;
       maxUsagePhase = "confirmed";
+      return true;
     } catch {
       maxUsagePhase = "failed";
+      return false;
     } finally {
-      if (maxUsagePhase !== "confirmed") showUsage(expected);
+      if (maxUsagePhase !== "confirmed") {
+        showUsage(expected);
+        saveMaximizeUsage();
+        maxUsageDeviceSaved = false; // The stored copy is the confirmed record, not the edit.
+      }
       liveRenderFp.snapshot = null;
       renderMaximizeUsage();
       renderOverviewStatus();
@@ -452,23 +459,17 @@
   function setMaxUsageEnabled(on, silent) {
     if (!maxUsageEditable()) return false;
     state.maximizeUsage.enabled = !!on;
-    void persistMaximizeUsage();
+    const saving = persistMaximizeUsage();
     renderMaximizeUsage();
     renderOverviewStatus();
     if (!silent) {
       const proj = computeMaxUsageProjection();
-      if (proj.telemetryUnknown) {
-        showToast(state.maximizeUsage.enabled
-          ? "Maximize Token Mode: ON (HOLD · UNKNOWN)"
-          : "Maximize Token Mode: OFF (HOLD · UNKNOWN)");
-      } else {
-        const holdNote = proj.partialUnknown
+      const holdNote = proj.telemetryUnknown ? " (HOLD · UNKNOWN)"
+        : proj.partialUnknown
           ? (" · " + proj.unknownProviders.map((p) => p.name).join("/") + " stays HOLD (Unknown ≠ 0%)")
           : "";
-        showToast(state.maximizeUsage.enabled
-          ? ("Maximize Token Mode: ON" + holdNote)
-          : ("Maximize Token Mode: OFF" + holdNote));
-      }
+      const done = "Maximize Token Mode: " + (on ? "ON" : "OFF") + holdNote;
+      void saving.then((saved) => showToast(saved ? done : "Maximize Token Mode was not saved"));
     }
     return true;
   }
@@ -480,13 +481,14 @@
     if (state.maximizeUsage.modules[modKey] && !state.maximizeUsage.enabled) {
       state.maximizeUsage.enabled = true;
     }
-    void persistMaximizeUsage();
+    const saving = persistMaximizeUsage();
     renderMaximizeUsage();
     renderOverviewStatus();
     if (!silent) {
       const lv = MAX_USAGE_LEVERS.find((x) => x.key === modKey);
       if (lv) {
-        showToast(lv.label + (state.maximizeUsage.modules[modKey] ? " ON" : " OFF"));
+        const done = lv.label + (state.maximizeUsage.modules[modKey] ? " ON" : " OFF");
+        void saving.then((saved) => showToast(saved ? done : lv.label + " was not saved"));
       }
     }
   }

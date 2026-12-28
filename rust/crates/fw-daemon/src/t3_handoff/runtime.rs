@@ -212,23 +212,24 @@ pub(super) fn insert_mirror(
 /// the mirror, so queue an epoch-bound cancel first. The pending flag is on disk:
 /// if the store is busy, the next tick settles it.
 pub(super) fn confirm_mirror(root: &Path, record: &Record, delivery: Delivery) -> Result<Value> {
-    let mirroring = json!({"mirroring":true});
     let stale = delivery == Delivery::Stale;
     if !stale && delivery != Delivery::Acked {
-        return Ok(mirroring);
+        return Ok(json!({"mirroring":true}));
     }
     let c = &record.checkpoint;
     // Match the mirror, not the whole record: the user can toggle it meanwhile.
+    // Returns whether the reply was stale for it, and whether it still exists.
     let settled = update(root, |rows| {
         let Some(i) = rows.iter().position(|r| {
             r.originated_here
                 && r.standby == record.standby
                 && r.checkpoint.same(&c.source_node, &c.source_thread_id)
         }) else {
-            return Ok(stale);
+            // A concurrent reply already dropped it.
+            return Ok((stale, false));
         };
         if !rows[i].unacked || rows[i].checkpoint.epoch != c.epoch {
-            return Ok(false);
+            return Ok((false, true));
         }
         if stale {
             outbox::file(root, &rows[i])?;
@@ -237,12 +238,13 @@ pub(super) fn confirm_mirror(root: &Path, record: &Record, delivery: Delivery) -
         } else {
             rows[i].unacked = false;
         }
-        Ok(stale)
+        Ok((stale, !stale))
     });
-    if settled.unwrap_or(stale) {
+    let (rejected, mirroring) = settled.unwrap_or((stale, true));
+    if rejected {
         Err(STALE)
     } else {
-        Ok(mirroring)
+        Ok(json!({"mirroring":mirroring}))
     }
 }
 
