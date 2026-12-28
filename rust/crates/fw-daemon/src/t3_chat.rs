@@ -30,6 +30,7 @@ pub(crate) use project::project_export;
 mod stuck_turn_watchdog;
 pub(crate) use stuck_turn_watchdog::StuckTurnWatchdog;
 pub(crate) mod transfer;
+mod ws;
 pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
