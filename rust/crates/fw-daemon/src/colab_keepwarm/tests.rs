@@ -16,6 +16,8 @@ fn status_ready_to_start() -> ColabStatus {
         daily_cu_cap: Some(200.0),
         idle_timeout_s: Some(3600),
         always_active: true,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     }
 }
@@ -203,6 +205,8 @@ fn evaluate_keepwarm_wakes_when_lifetime_settled_exceeds_daily_cap_with_banked_b
         daily_cu_cap: Some(500.0),
         idle_timeout_s: Some(3600),
         always_active: true,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     };
     assert_eq!(

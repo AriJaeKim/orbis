@@ -5,7 +5,9 @@ import math
 import os
 import re
 import secrets
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -103,14 +105,20 @@ def transition(w):
         yield folder / "meter.json"
 
 
-def settings(w, cap, limit):
+def settings(w, cap, limit, runtime_cap, default_cap):
     w._require_daily_cap(cap)
     config = w._strict_object(w.RUST_TOGGLES_PATH)["provider_pacing"]["colab"]
-    require(config["daily_cu_cap"] == cap and config["max_concurrent_runtimes"] == limit
-            and 2 <= limit <= 5 and not w._plain_file(w.MARKER))
+    override = config.get("per_runtime_cu_cap")
+    if override is None:
+        require(runtime_cap == default_cap)
+    else:
+        require(type(override) in (float, int) and override == runtime_cap)
+    require(config["daily_cu_cap"] == cap and config.get("max_concurrent_runtimes", 1) == limit
+            and 1 <= limit <= 5 and 1 <= runtime_cap <= 3000
+            and not w._plain_file(w.MARKER))
 
 
-def install(w, cap, limit, job):
+def install(w, cap, limit, job, runtime_cap, default_cap):
     """Use the existing server, authenticated tunnel, setup, remote watchdog and idle timer."""
     class LeaseHandler(w.Handler):
         def do_POST(self):
@@ -141,7 +149,7 @@ def install(w, cap, limit, job):
         def reserve(self):
             t = self.transport
             with transition(w) as path:
-                settings(w, cap, limit)
+                settings(w, cap, limit, runtime_cap, default_cap)
                 self.budget_day = w._today_utc_date()
                 daily, reserved, members = totals(w, self.budget_day)
                 require(w.PROFILE_NAME not in members and len(members) < limit)
@@ -158,31 +166,42 @@ def install(w, cap, limit, job):
                         w._save_json(path, dict(lock=t.lock, balance=balance))
                     else:
                         require(balance <= baseline["balance"])
-                    share = min(50., (cap - daily - reserved) / (limit - len(members)), balance - reserved)
+                    share = min(runtime_cap, (cap - daily - reserved) / (limit - len(members)), balance - reserved)
                     self.daily_total = cap - share
                     self.began, self.started_utc = self.clock(), self.wall()
                     self.deadline = self.began + self.allowance()
                     require(self.remaining() > w.ALLOC_TIMEOUT + w.METER_TIMEOUT + w.SAMPLE)
                     require(self.phase == "starting")
                     self.launch_uncertain = False
+                    self.launched = False
                     self.lease = uuid.uuid4().hex
                     t.pilot.NAME = w.PROFILE["session_prefix"] + self.lease
                     a = dict(lease_id=self.lease, session=t.pilot.NAME, lock=t.lock, job=job,
                              pinned=w.PROFILE_NAME == STANDING, committed_cu=share)
-                    self.ledger = dict(self.ledger, active=a)
-                    w.save_ledger(self.root, self.ledger)
+                    pending = dict(self.ledger, active=a)
+                    w.save_ledger(self.root, pending)
+                    self.ledger = pending
                     self.publish()
-                    settings(w, cap, limit)
+                    settings(w, cap, limit, runtime_cap, default_cap)
                     require(self.budget_day == w._today_utc_date())
                     def recheck():
-                        settings(w, cap, limit)
+                        settings(w, cap, limit, runtime_cap, default_cap)
                         require(self.phase == "starting" and self.budget_day == w._today_utc_date()
                                 and self.remaining() > w.ALLOC_TIMEOUT + w.METER_TIMEOUT + w.SAMPLE)
 
                         self.launch_uncertain = True
 
-                    t.allocate(before_launch=recheck)
+                    try:
+                        result = t.allocate(before_launch=recheck)
+                        if isinstance(result, subprocess.CompletedProcess):
+                            result.check_returncode()
+                    except (subprocess.CalledProcessError, FileNotFoundError, PermissionError):
+                        # A rejected command or failed spawn cannot create a late session.
+                        # Timeouts and lost replies retain the observation requirement.
+                        self.launch_uncertain = False
+                        raise
                     self.launch_uncertain = False
+                    self.launched = True
                     for attempt in range(METER_TRIES):
                         names, ticks, _ = meter(t.pilot)
                         require(names == {x["session"] for x in members.values()} | {t.pilot.NAME})
@@ -191,8 +210,9 @@ def install(w, cap, limit, job):
                             break
                         time.sleep(3)
                     require(0 < rate <= w.RATE * 100)
-                    a.update(rate_ticks=rate, cu_per_hour=rate / 100)
-                    w.save_ledger(self.root, self.ledger)
+                    confirmed = dict(self.ledger, active=dict(a, rate_ticks=rate, cu_per_hour=rate / 100))
+                    w.save_ledger(self.root, confirmed)
+                    self.ledger = confirmed
                 except BaseException:
                     if not members and self.ledger["active"] is None:
                         t.release()
@@ -211,7 +231,8 @@ def install(w, cap, limit, job):
                 # after observing its unique session and proving its removal.
                 if self.launch_uncertain:
                     require(t.pilot.NAME in meter(t.pilot)[0])
-                t.pilot.colab("stop", "--session", t.pilot.NAME, timeout=30, check=False)
+                if self.launched or self.launch_uncertain:
+                    t.pilot.colab("stop", "--session", t.pilot.NAME, timeout=30, check=False)
                 _, _, members = totals(w, w._today_utc_date())
                 require(members.pop(w.PROFILE_NAME) == a)
                 end = verify(t.pilot, members)
@@ -270,7 +291,7 @@ def install(w, cap, limit, job):
     w.Colab, w.Warm, w.Handler = Transport, Warm, LeaseHandler
 
 
-def main(script, action, profile, cap, limit, label):
+def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
     path = Path(script)
     require(path == Path.home() / ".fleet-watch" / "tools" / "qwen4_colab_warm_server.py")
     require(Path.cwd() == path.parent)
@@ -292,14 +313,44 @@ def main(script, action, profile, cap, limit, label):
                 return
             time.sleep(1)
         raise ValueError("Unverified teardown")
-    settings(w, float(cap), int(limit))
+    settings(w, float(cap), int(limit), float(runtime_cap), float(default_cap))
     require(action == "start")
-    install(w, float(cap), int(limit), label)
+    install(w, float(cap), int(limit), label, float(runtime_cap), float(default_cap))
     w.serve(w.ROOT, w.PORT)
+
+
+def report_error(exc):
+    message = " ".join(str(exc).split())
+    message = re.sub(r"(?i)https?://\S+|(?:bearer|basic|auth(?:orization)?|password|passwd|pwd|secret|token|key|credentials?|cookie)\b.*",
+                     "[redacted]", message)
+    detail = f"{type(exc).__name__}: {message}"[:240]
+    print(detail, file=sys.stderr)
+    w = sys.modules.get("qwen4_colab_warm_server")
+    if w and len(sys.argv) > 3 and getattr(w, "PROFILE_NAME", None) == sys.argv[3]:
+        with contextlib.suppress(Exception):
+            w._guard_root(w.ROOT)
+            path = w.ROOT / "last-error.txt"
+            with tempfile.NamedTemporaryFile(mode="w", dir=w.ROOT, encoding="utf8", delete=False) as tmp:
+                tmp.write(detail)
+            os.replace(tmp.name, path)
+
+
+def check_sessions(names):
+    class Pilot:
+        @staticmethod
+        def colab(action, timeout):
+            return subprocess.run(["colab.exe", action], check=True, capture_output=True,
+                                  text=True, timeout=timeout)
+
+    require(names and meter(Pilot)[0].isdisjoint(names))
 
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
-    except Exception:
-        sys.exit("Colab pool transition unverified")
+        if sys.argv[1] == "check-sessions":
+            check_sessions(sys.argv[2:])
+        else:
+            main(*sys.argv[1:])
+    except Exception as exc:
+        report_error(exc)
+        sys.exit(1)

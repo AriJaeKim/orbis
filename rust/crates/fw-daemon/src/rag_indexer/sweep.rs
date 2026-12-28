@@ -484,7 +484,12 @@ fn run(
         .is_ok_and(|cfg| cfg.engine == crate::modular_choices::RagEngineType::BinaryCompact1Bit);
     if binary_active || binary_store.db_path().exists() {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let _ = binary_store.sync_from_symbols_db(path, now_ms);
+        if let Err(error) = binary_store.sync_from_symbols_db(path, now_ms) {
+            eprintln!("event=binary_index_sync_failed active={binary_active} error={error:?}");
+            if binary_active {
+                failure.get_or_insert("binary_index_sync_failed");
+            }
+        }
     }
     failure.map_or(Ok(progress), Err)
 }

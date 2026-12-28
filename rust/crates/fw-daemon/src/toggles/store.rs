@@ -357,6 +357,9 @@ impl ToggleStore {
                         if let Some(v) = pacing_patch.always_active {
                             entry.always_active = v;
                         }
+                        if let Some(cap) = pacing_patch.per_runtime_cu_cap {
+                            entry.per_runtime_cu_cap = cap;
+                        }
                         if let Some(limit) = pacing_patch.max_concurrent_runtimes {
                             entry.max_concurrent_runtimes = Some(limit);
                         }

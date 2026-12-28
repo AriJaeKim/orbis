@@ -41,6 +41,10 @@ struct SlowRunner {
 }
 
 impl ColabProcessRunner for SlowRunner {
+    fn sessions_absent(&self, _: &str, names: &[String]) -> bool {
+        names == ["managed-test"] && self.result.is_ok()
+    }
+
     fn run(&self, _spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match &self.gate {
@@ -217,6 +221,51 @@ fn clear_lock_route_clears_stale_lock_and_last_error() {
     // Idempotent with an empty object body.
     assert_eq!(post_clear_lock(Some(&dynamic), true, "{}").0, 200);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pinned_lock_requires_dead_owner_and_confirmed_remote_absence() {
+    let (root, fw, toggles) = fw_dir_with_headroom("colab-pinned-recovery");
+    let lock = root.join("admission.lock");
+    let dir = fw.join("qwen4-abliterated-colab-t4-warm");
+    fs::create_dir_all(&dir).unwrap();
+    let budget = dir.join("budget.json");
+    fs::write(
+        &budget,
+        json!({"spent":0,"active":{"lease_id":"test","pinned":true,"session":"managed-test"}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("last-error.txt"), "launch failed token=SECRET").unwrap();
+    for (pid, absent, expected) in [
+        (std::process::id(), true, 409),
+        (DEAD_PID, false, 409),
+        (DEAD_PID, true, 200),
+    ] {
+        fs::write(&lock, json!({"pid":pid}).to_string()).unwrap();
+        let probe = absent
+            .then(ColabCommandOutput::default)
+            .ok_or(ColabError::CuBudgetUnknown);
+        let ctrl: Arc<dyn ColabController> = Arc::new(
+            LocalColabController::new(&fw, &toggles, runner(0, probe))
+                .with_admission_lock_path(Some(lock.clone())),
+        );
+        let state = ctrl.status().unwrap();
+        assert!(state.lock_held);
+        let detail = state.last_error.unwrap();
+        assert!(detail.contains("launch failed") && !detail.contains("SECRET"));
+        let (code, body) = post_clear_lock(Some(&ctrl), true, "{}");
+        assert_eq!(code, expected, "{body}");
+        assert_eq!(lock.exists(), expected == 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&budget).unwrap()).unwrap()["active"]
+                .is_null(),
+            expected == 200
+        );
+        if expected == 200 {
+            assert_eq!(body["lock_held"], false);
+        }
+    }
 }
 
 #[test]

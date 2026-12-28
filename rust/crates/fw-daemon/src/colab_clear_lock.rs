@@ -167,6 +167,7 @@ pub(crate) fn clear_stale_locks(
     admission: Option<&Path>,
     fw_dir: &Path,
     is_alive: &dyn Fn(u32) -> bool,
+    sessions_absent: &dyn Fn(&[String]) -> bool,
 ) -> Result<(), ColabError> {
     if let Some(path) = admission
         && regular_file_present(path)?
@@ -199,6 +200,7 @@ pub(crate) fn clear_stale_locks(
     let mut guards = Vec::new();
     let mut updates = Vec::new();
     let mut errors = Vec::new();
+    let mut sessions = Vec::new();
     for dir in warm_dirs(fw_dir) {
         storage::verify_dir_no_reparse(&dir).map_err(warm_state_error)?;
         if !dir.try_exists().map_err(warm_state_error)? {
@@ -211,6 +213,29 @@ pub(crate) fn clear_stale_locks(
         if let Some((mut doc, _)) = read_strict_json_object(&budget).map_err(warm_state_error)?
             && let Some(active @ Value::Object(_)) = doc.get_mut("active")
         {
+            if active.get("lease_id").is_some() || active["pinned"] == true {
+                if admission.is_none() {
+                    return Err(conflict());
+                }
+                let session = active["session"]
+                    .as_str()
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 256
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    })
+                    .ok_or_else(conflict)?;
+                sessions.push(session.to_owned());
+                let status = dir.join("status.json");
+                if let Some((mut receipt, _)) =
+                    read_strict_json_object(&status).map_err(warm_state_error)?
+                {
+                    receipt.insert("status".into(), Value::from("stopped"));
+                    receipt.remove("lease_id");
+                    updates.push((status, receipt));
+                }
+            }
             *active = Value::Null;
             updates.push((budget, doc));
         }
@@ -226,7 +251,7 @@ pub(crate) fn clear_stale_locks(
         }
     }
     // Admission may have changed while acquiring the service locks.
-    if holder() != initial {
+    if (!sessions.is_empty() && !sessions_absent(&sessions)) || holder() != initial {
         return Err(conflict());
     }
     for (path, doc) in updates {
@@ -301,10 +326,11 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
-        clear_stale_locks(Some(&lock), &root, &|_| false).unwrap();
+        clear_stale_locks(Some(&lock), &root, &|_| false, &|_| false).unwrap();
         assert!(!lock.exists());
         assert!(!root.join(TEARDOWN_MARKER).exists());
-        clear_stale_locks(Some(&lock), &root, &|_| true).expect("absent locks are a no-op");
+        clear_stale_locks(Some(&lock), &root, &|_| true, &|_| false)
+            .expect("absent locks are a no-op");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -314,7 +340,8 @@ mod tests {
         let lock = root.join("admission.lock");
         fs::write(&lock, r#"{"pid":4242}"#).unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
-        let err = clear_stale_locks(Some(&lock), &root, &|pid| pid == 4242).unwrap_err();
+        let err =
+            clear_stale_locks(Some(&lock), &root, &|pid| pid == 4242, &|_| false).unwrap_err();
         assert!(matches!(err, ColabError::Conflict(_)), "{err:?}");
         assert!(lock.exists() && root.join(TEARDOWN_MARKER).exists());
         let _ = fs::remove_dir_all(&root);
@@ -327,9 +354,9 @@ mod tests {
         fs::write(&lock, r#"{"pid":4242}"#).unwrap();
         fs::write(f.target.join(TEARDOWN_MARKER), "x").unwrap();
         let via_link = f.link.join("admission.lock");
-        let err = clear_stale_locks(Some(&via_link), &f.root, &|_| false).unwrap_err();
+        let err = clear_stale_locks(Some(&via_link), &f.root, &|_| false, &|_| false).unwrap_err();
         assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
-        let err = clear_stale_locks(None, &f.link, &|_| false).unwrap_err();
+        let err = clear_stale_locks(None, &f.link, &|_| false, &|_| false).unwrap_err();
         assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
         assert!(lock.exists() && f.target.join(TEARDOWN_MARKER).exists());
     }
@@ -353,7 +380,7 @@ mod tests {
         fs::write(&marker, "unverified").unwrap();
         let path = default_admission_lock_path();
         assert!(path.is_none());
-        let result = clear_stale_locks(path.as_deref(), dir.path(), &|_| false);
+        let result = clear_stale_locks(path.as_deref(), dir.path(), &|_| false, &|_| false);
         assert!(matches!(result, Err(ColabError::Conflict(_))));
         assert!(marker.exists());
     }
@@ -372,7 +399,7 @@ mod tests {
             .share_mode(0)
             .open(&lock)
             .unwrap();
-        assert!(clear_stale_locks(Some(&lock), dir.path(), &|_| false).is_err());
+        assert!(clear_stale_locks(Some(&lock), dir.path(), &|_| false, &|_| false).is_err());
         assert!(lock.exists() && marker.exists());
     }
 
@@ -408,7 +435,7 @@ mod tests {
             &live,
         ] {
             fs::write(&lock, record).unwrap();
-            let result = clear_stale_locks(Some(&lock), &root, &|_| false);
+            let result = clear_stale_locks(Some(&lock), &root, &|_| false, &|_| false);
             assert!(matches!(result, Err(ColabError::Conflict(_))));
             assert_eq!(fs::read_to_string(&lock).unwrap(), record);
             for (path, data) in &files {

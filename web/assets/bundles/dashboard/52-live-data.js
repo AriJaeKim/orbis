@@ -103,7 +103,7 @@
           const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · ");
           const statusError = String(rt.status_error || "");
           const lockHeld = !isStarting && !isStopping &&
-            /admission|teardown|unverified|lock/i.test(lastError);
+            (rt.lock_held ?? /admission|teardown|unverified|lock/i.test(lastError));
           const isFailed = !isRunning && !isStarting && !isStopping && Boolean(lastError);
           const shownTier = (activeTier || selTier).toUpperCase();
           const badgeColor = isRunning ? "var(--ok, #34d399)"
@@ -150,6 +150,9 @@
               return '<option' + (selected ? ' selected' : '') + '>' + n + '</option>';
             }).join("") +
             '</select></label> \u00b7 ' +
+            '<label title="Leave blank for tier defaults: T4 10, L4 25, A100/G4/H100 50">CU/runtime ' +
+            '<input data-colab-runtime-cap type="number" min="1" max="3000" step="any" placeholder="Auto" style="width:6em" value="' +
+            (Number.isFinite(rt.per_runtime_cu_cap) ? rt.per_runtime_cu_cap : "") + '"></label> \u00b7 ' +
             cu(fleet.cu_per_hour) + ' CU/hr \u00b7 ' +
             cu(rt.daily_settled_cu) + ' spent today \u00b7 ' +
             cu(fleet.committed_cu) + ' reserved \u00b7 ' +
@@ -196,7 +199,7 @@
           return next => {
             if (revision === window.fwColabSettings?.revision) return next;
             const current = window.__fwColabRuntime;
-            for (const key of ["daily_cu_cap", "always_active", "max_concurrent_runtimes"]) {
+            for (const key of ["daily_cu_cap", "per_runtime_cu_cap", "always_active", "max_concurrent_runtimes"]) {
               if (key in current) next[key] = current[key];
             }
             if (current.fleet?.max_concurrent_runtimes != null) {
@@ -285,6 +288,20 @@
           }); root.querySelectorAll("[data-colab-tier-select]").forEach((sel) => {
             sel.addEventListener("change", (e) => {
               window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase(); window.__fwColabTierUserPicked = true; colabRerender();
+            });
+          }); root.querySelectorAll("[data-colab-runtime-cap]").forEach(input => {
+            input.addEventListener("change", async e => {
+              e.stopPropagation();
+              if (!input.reportValidity() || window.fwColabSettings.pending) {
+                input.value = window.__fwColabRuntime?.per_runtime_cu_cap ?? "";
+                return;
+              }
+              input.disabled = true;
+              const {res, data} = await saveColabSettings({
+                per_runtime_cu_cap: input.value === "" ? null : input.valueAsNumber
+              });
+              input.disabled = false;
+              colabPatch(res?.ok ? data : {action_error: "Could not save the per-runtime CU cap"});
             });
           }); root.querySelectorAll("[data-colab-limit]").forEach(sel => {
             sel.addEventListener("change", async e => {

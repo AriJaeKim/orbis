@@ -82,6 +82,8 @@ impl MockColabController {
             daily_cu_cap: Some(25.0),
             idle_timeout_s: Some(1800),
             always_active: false,
+            lock_held: false,
+            per_runtime_cu_cap: None,
             last_error: None,
         })
     }

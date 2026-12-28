@@ -36,7 +36,7 @@ impl Default for ColabPacingConfig {
     fn default() -> Self {
         Self {
             monthly_banked_cu: DEFAULT_MONTHLY_BANKED_CU,
-            per_session_cap_cu: 50.0,
+            per_session_cap_cu: crate::colab_routes::GpuTier::T4.runtime_cap(),
         }
     }
 }
