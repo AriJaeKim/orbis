@@ -91,26 +91,25 @@ Use unsigned mobile artifacts for build verification. Before commercial distribu
 
 GitHub asset checksums cover the downloaded files. The [signed update channel](UPDATES.md) uses `tools/release.py` and an Ed25519 key matching `rust/assets/update_key.pub`. Verify its output with `python -I -B -X utf8 tools/release.py verify --out OUTPUT`. The CLI checks a signed manifest offline with `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY --artifact PACKAGE`.
 
-## 4. Upgrade to 0.7.0
+## 4. Upgrade to 0.8.0
 
-1. **Upgrade linked computers together.** With failover on, `0.7.0` writes 32-second leases and also accepts the 45-second ones `0.6.0` writes. `0.6.0` accepts only 45 seconds, so in a mixed group schedules and refills stop.
-2. **Do not share one state directory between versions.** `0.6.0` does not take the `toggles.json` lock that `0.7.0` uses, so settings can be lost. It also skips the claim number on backlog tasks. Stop every `0.6.0` daemon on shared state first.
-3. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.7.0` with the archives or installers.
+1. **Upgrade linked computers together.** `0.8.0` replicates backlog claims alongside failover leases, validates signed configuration archives, and enforces a 5-second HLC skew bound across peers. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
+2. **Review Colab runtime budgets.** Single-runtime Colab starts now use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
+3. **Do not share one state directory between versions.** Stop every `0.7.0` daemon on a shared state directory before starting `0.8.0`.
+4. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.0` with the archives or installers.
 
 ## 5. Rollback Procedure
 
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
-2. **Prepare a downgrade from 0.7.0 to 0.6.0 before reinstalling**
-   - Before stopping `0.7.0`, clear every provider's `burn_deadline_at`, and set `peer_verify_mode` and each project's `refill_mode` back to their defaults. `0.6.0` refuses settings that contain either of the first two. It ignores `refill_mode`, so a burn-only project would refill all the time.
-   - Let running backlog tasks finish, or release them.
-   - Roll back all linked computers together. With every daemon stopped, move `failover-leases.json` out of the state directory. `0.6.0` refuses the 32-second leases in it.
-   - Keep `peer_identity/host_key.json` in place. It is the `0.7.0` signing identity. `0.6.0` does not use it.
-   - A `peer-links/links.key` created by `0.6.0` still works. If `0.7.0` created the key, `0.6.0` cannot read its wrapped format, even when linking again. Restore `peer-links/links.key` and `peer-links/links.enc` together from one pre-upgrade backup, or move both aside securely and link again after restarting.
-   - **Browser login** also has a versioned key. If login was initialized or re-enabled in `0.7.0`, `0.6.0` cannot read the wrapped `auth/auth.key`. With all daemons stopped, securely preserve the `auth/` directory. Restore `auth.key`, `auth.enc` and `auth.generation` together from one trusted `0.6.0` backup, or move the directory aside and plan to initialize login again. An unrelated key or generation file will prevent sign-in.
+2. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
+   - Before stopping `0.8.0`, clear any custom Colab `per_runtime_cu_cap` override in the dashboard so `0.7.0` reads the standard settings file cleanly.
+   - Let running backlog tasks finish or release their claims, and stop any managed Colab workers via their lease controls.
+   - Roll back all linked computers together so `0.8.0` and `0.7.0` peers do not mix signed config archives or replicated backlog claims.
+   - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.0` keeps the `0.7.0` on-disk key formats).
 3. **Native binaries and desktop app**
    - Stop the daemon and desktop app. Preserve the state directory.
    - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
-   - Keep the daemon stopped while recovering browser login. If you moved `auth/` aside, use the installed `0.6.0` CLI to run `fleet-watch auth init` on the host. If restoring older login state, run `fleet-watch auth reset-password` to invalidate restored sessions. Save the new recovery codes privately and confirm `fleet-watch auth status` reports enabled before restarting.
+   - Keep the daemon stopped while recovering browser login. If you moved `auth/` aside, use the installed CLI to run `fleet-watch auth init` on the host. If restoring older login state, run `fleet-watch auth reset-password` to invalidate restored sessions. Save the new recovery codes privately and confirm `fleet-watch auth status` reports enabled before restarting.
    - Restart the daemon and check `fw-daemon --status --json` and `fleet-watch doctor --json`. Verify browser sign-in if enabled.
