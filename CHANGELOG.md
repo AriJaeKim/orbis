@@ -4,12 +4,12 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [0.8.0] - 2026-12-28
 
-**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so backlog-claim failover and signed configuration sync stay consistent across peers. See the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
+**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so peer metadata reconciliation stays consistent alongside backlog-claim failover and signed configuration sync. See the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
 
 ### Linked computers & failover
 
 - **Backlog claims follow the failover lease:** When `backlog_main = lease_leader` is set, claims replicate with the active failover lease, closed tasks on a takeover host are no longer re-offered, and claim fencing numbers never decrease when merging peer records.
-- **Signed configuration archives & clock-skew bounds:** Linked peers sync signed configuration archives and deltas, reject peer timestamps more than 5 seconds ahead, and record which peer's value won for each synced setting key.
+- **Signed configuration archives & peer metadata reconciliation:** Linked peers sync signed configuration archives and deltas; peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead and records which peer's value won for each reconciled backlog metadata record.
 - **Cross-PC handoffs & peer routing:** Handoffs survive restarts, retry cancellation after restart, reject replayed checkpoints on expired standby copies, and clear dropped mirror flags. Peers route by measured latency and fence stale schedule writes and retries.
 
 ### Web, Desktop & Mobile

@@ -93,7 +93,7 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
 
 ## 4. Upgrade to 0.8.0
 
-1. **Upgrade linked computers together.** Keep linked computers' system clocks within 5 seconds of each other (`0.8.0` rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0` replicates backlog claims alongside failover leases and validates signed configuration archives. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
+1. **Upgrade linked computers together.** Keep linked computers' system clocks within 5 seconds of each other (`0.8.0` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0` replicates backlog claims alongside failover leases and validates signed configuration archives. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
 2. **Review Colab runtime budgets.** Single-runtime Colab starts now use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
 3. **Do not share one state directory between versions.** Stop every `0.7.0` daemon on a shared state directory before starting `0.8.0`.
 4. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.0` with the archives or installers.
@@ -105,11 +105,12 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
 2. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
    - Clear any custom Colab `per_runtime_cu_cap` override in the dashboard and stop any managed Colab workers via their lease controls so `0.7.0` reads the settings file cleanly.
-   - If you use failover or `backlog_main = lease_leader`, convert the whole group in the exact order documented in [Peer Nodes — Claims that follow the failover lease](PEER_NODES.md#claims-that-follow-the-failover-lease):
-     1. Finish or release live claims first, then reconcile the current lease leader while `lease_leader` is still set, and only then switch `backlog_main` to that leader as the fixed Main (`fleet-watch backlog main local` on it, `fleet-watch backlog main COMPUTER` on each other member) and end any taken-over claims.
+   - If you selected the `material` (Material 3) interface style, switch back to `gallery`, `instrument`, or `glass` before stopping `0.8.0` (otherwise `0.7.0` rejects `ui_theme.json` until it is edited or removed).
+   - If you use failover or `backlog_main = lease_leader`, prepare the whole group in the exact order documented in [Peer Nodes — Claims that follow the failover lease](PEER_NODES.md#claims-that-follow-the-failover-lease):
+     1. **Only if `backlog_main = lease_leader` is set:** finish or release live claims first, then reconcile the current lease leader while `lease_leader` is still set, and only then switch `backlog_main` to that leader as the fixed Main (`fleet-watch backlog main local` on it, `fleet-watch backlog main COMPUTER` on each other member) and end any taken-over claims. (Groups using schedule failover with an existing fixed backlog Main keep their existing Main routing.)
      2. Stop every linked daemon and back up `failover-leases.json` and `backlog.sqlite3`. **Keep `failover-leases.json`** (it holds members, epoch, and schedule reservations); delete **only** top-level `owner_epoch`, top-level `handoff_epoch`, and `local.lease.backlog` (fields `0.7.0` rejects with `deny_unknown_fields`).
      3. If using a GitHub or R2 witness, delete only its top-level `backlog` field (do not delete the witness record).
-     4. On each member, clear replication state from `backlog.sqlite3` (`DELETE FROM replicated_claims;`).
+     4. If `backlog_main = lease_leader` was used, clear replication state from `backlog.sqlite3` on each member (`DELETE FROM replicated_claims;`).
    - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.0` keeps the `0.7.0` on-disk key formats).
 3. **Native binaries and desktop app**
    - Stop the daemon and desktop app. Preserve the state directory.
