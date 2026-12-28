@@ -175,7 +175,7 @@ impl Rpc {
             pool.check_beat();
             if pool.generation() != generation {
                 generation = pool.generation();
-                stream = dial(self.timeout)?;
+                stream = dial(self.timeout).map_err(Failure::not_written)?;
                 reused = false;
                 // ESTOP or a link revocation can land during the redial.
                 if before_send().is_none() {

@@ -237,22 +237,44 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Resu
 }
 
 fn save_rows(root: &Path, rows: &mut Vec<Record>) -> Result<()> {
+    commit_rows(root, rows, |path, bytes| {
+        storage::atomic_private(path, bytes).map_err(|_| UNAVAILABLE)
+    })
+}
+
+/// `replace` installs the checkpoint file, the last write that must succeed.
+fn commit_rows(
+    root: &Path,
+    rows: &mut Vec<Record>,
+    replace: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<()> {
     let cutoff = chrono::Utc::now().timestamp() - FINISHED_TTL_SECS;
-    rows.retain(|r| {
-        r.profile_pending
-            || r.dismissed
-            || r.undelivered()
-            || r.checkpoint.resumed_thread_id.is_none()
-            || r.checkpoint.updated_at_secs >= cutoff
-    });
+    let expired = |r: &Record| {
+        !r.profile_pending
+            && !r.dismissed
+            && !r.undelivered()
+            && r.checkpoint.resumed_thread_id.is_some()
+            && r.checkpoint.updated_at_secs < cutoff
+    };
+    // A source retires an epoch before it forgets the row that holds it.
+    let retiring = rows.iter().filter(|r| r.originated_here && expired(r));
+    if let Some(epoch) = retiring.map(|r| r.checkpoint.epoch).max() {
+        watermark::retire(root, epoch)?;
+    }
+    rows.retain(|r| !expired(r));
     validate(rows)?;
     let kept: Vec<&Record> = rows.iter().filter(|r| !r.dismissed).collect();
     let bytes = serde_json::to_vec(&kept).map_err(|_| UNAVAILABLE)?;
     if bytes.len() > MAX_BYTES {
         return Err("t3_checkpoint_capacity");
     }
-    sidecar::save(root, rows)?;
-    storage::atomic_private(&root.join(FILE), &bytes).map_err(|_| UNAVAILABLE)
+    let held = sidecar::save(root, rows)?;
+    replace(&root.join(FILE), &bytes)?;
+    if held {
+        // The change is committed. A leftover mark matches no row.
+        let _ = sidecar::prune(root, rows);
+    }
+    Ok(())
 }
 
 // Before the launch result is durably recorded its thread ID is unknown.
@@ -361,20 +383,18 @@ fn apply(
     match message {
         Message::Checkpoint(record) => {
             let c = &record.checkpoint;
+            // A forgotten receipt fences its release for as long as it is kept,
+            // however many later cancellations evict the watermark.
+            let forgotten = |r: &Record| {
+                r.dismissed
+                    && r.checkpoint.same(sender, &c.source_thread_id)
+                    && c.epoch <= r.checkpoint.epoch
+            };
             if c.source_node == sender
-                && watermark::cancelled(root, sender, &c.source_thread_id, c.epoch)?
+                && (rows.iter().any(forgotten)
+                    || watermark::cancelled(root, sender, &c.source_thread_id, c.epoch)?)
             {
                 return Err(STALE);
-            }
-            // A receipt for a mirror this source already forgot is complete.
-            if c.source_node == local
-                && c.resumed_thread_id.is_some()
-                && c.epoch <= watermark::floor(root)?
-                && !rows
-                    .iter()
-                    .any(|r| !r.dismissed && r.checkpoint.source_thread_id == c.source_thread_id)
-            {
-                return Ok(());
             }
             accept(rows, local, sender, *record)
         }
@@ -404,6 +424,17 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
     if rows
         .iter()
         .any(|r| !r.dismissed && duplicate(r, &incoming, local, sender))
+    {
+        return Ok(());
+    }
+    // A receipt for a mirror this source no longer holds is complete. The row
+    // may have been forgotten or expired, possibly before a floor was kept.
+    if c.source_node == local
+        && incoming.standby == sender
+        && c.resumed_thread_id.is_some()
+        && !rows
+            .iter()
+            .any(|r| !r.dismissed && r.checkpoint.same(local, &c.source_thread_id))
     {
         return Ok(());
     }

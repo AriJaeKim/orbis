@@ -363,6 +363,42 @@ fn a_connection_invalidated_after_checkout_is_redialed_before_writing() {
 }
 
 #[test]
+fn a_failed_redial_reports_not_written_so_dispatch_can_fail_over() {
+    let (listener, rpc) = fixture();
+    let (closed, wait) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut first = accept(&listener);
+        read_head(&mut first);
+        first.write_all(OK).unwrap();
+        first.flush().unwrap();
+        // Closing the listener makes the replacement dial fail.
+        drop(listener);
+        closed.send(()).unwrap();
+        assert!(!matches!(first.read(&mut [0]), Ok(n) if n > 0));
+    });
+    let pool = keepalive::KeepAlivePool::new(2, 4, Duration::from_secs(30));
+    let head = || b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let sent = rpc.send_on(&pool, head, &[], false, || Some(()));
+    assert_eq!(sent.unwrap().status, 200);
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    let resumed = || {
+        pool.observe_gap(Ok(Duration::from_secs(60)));
+        Some(())
+    };
+    let failure = rpc.send_on(&pool, head, &[], false, resumed).unwrap_err();
+    assert_eq!(failure, Failure::NotWritten { unreachable: true });
+    server.join().unwrap();
+    let endpoint = crate::workload_balancer::PeerEndpoint {
+        session: None,
+        name: "mac-mini.tail1234.ts.net".into(),
+        ip: "100.64.0.12".into(),
+        config: crate::workload_balancer::PeerConfig { port: 8444 },
+    };
+    let attempt = super::super::attempt(Some(Ok(())), Err(failure), &endpoint, "id", || panic!());
+    assert!(matches!(attempt, super::super::Attempt::BeforeWrite(r) if r.status == 503));
+}
+
+#[test]
 fn admission_withdrawn_during_the_redial_writes_nothing() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (listener, rpc) = fixture();

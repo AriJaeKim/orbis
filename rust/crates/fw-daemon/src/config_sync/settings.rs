@@ -188,11 +188,11 @@ impl ConfigSync {
             crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm)
         });
         match result {
-            Err(Failure::Unreachable) => {
+            Err(Failure::Unreachable | Failure::NotWritten { unreachable: true }) => {
                 locked(&self.live).peer_etags.remove(&peer.name);
                 Reply::Unreachable
             }
-            Err(Failure::Refused) => {
+            Err(Failure::Refused | Failure::NotWritten { unreachable: false }) => {
                 locked(&self.live).peer_etags.remove(&peer.name);
                 Reply::Refused
             }

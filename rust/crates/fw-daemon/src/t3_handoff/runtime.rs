@@ -124,12 +124,9 @@ pub(crate) fn action(
         };
         let record = update(root, |rows| insert_mirror(root, rows, record))?;
         let delivery = push(b, root, &record);
-        let result = confirm_mirror(root, &record, delivery);
-        if result.is_err() {
-            // Clear the queued cancel now, so the user can mirror again.
-            outbox::retry(b, root, &node, None);
-        }
-        return result;
+        return settle_mirror(root, &record, delivery, |cancel| {
+            outbox::retry(b, root, &node, Some(cancel));
+        });
     }
     let mut rows = load(root)?;
     let r = find(&mut rows, &a.source_node, id, a.epoch)?;
@@ -247,6 +244,24 @@ pub(super) fn confirm_mirror(root: &Path, record: &Record, delivery: Delivery) -
     } else {
         Ok(mirroring)
     }
+}
+
+/// Settle the first publication of a new mirror. A failed one tries its own
+/// queued cancel at once, so the user can mirror again. Cancels for other peers
+/// stay with the worker: a slow one must not hold up this request.
+pub(super) fn settle_mirror(
+    root: &Path,
+    record: &Record,
+    delivery: Delivery,
+    cancel_now: impl FnOnce(&outbox::Pending),
+) -> Result<Value> {
+    let result = confirm_mirror(root, record, delivery);
+    if result.is_err()
+        && let Some(cancel) = outbox::queued(root, record)
+    {
+        cancel_now(&cancel);
+    }
+    result
 }
 
 /// Record that the source has the receipt, or will never accept it.

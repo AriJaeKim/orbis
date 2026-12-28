@@ -153,6 +153,14 @@ pub(in crate::t3_handoff) fn enqueue(root: &Path, node: &str, r: &Record) -> Res
     })
 }
 
+/// The cancel queued for exactly this mirror, if any.
+pub(in crate::t3_handoff) fn queued(root: &Path, r: &Record) -> Option<Pending> {
+    let c = &r.checkpoint;
+    read(root).ok()?.into_iter().find(|p| {
+        p.id == c.source_thread_id && p.standby == r.standby && p.epoch == c.epoch
+    })
+}
+
 /// Queue an epoch-bound cancel of this mirror. Callers hold the checkpoint lock.
 pub(in crate::t3_handoff) fn file(root: &Path, r: &Record) -> Result<Pending> {
     let pending = Pending {
@@ -221,10 +229,13 @@ pub(in crate::t3_handoff) fn deliver(
     let mut down = BTreeSet::new();
     let mut acked = false;
     for p in &items {
+        // A targeted delivery leaves every other peer alone.
+        if only.is_some_and(|one| one != p) {
+            continue;
+        }
         let item = format!("{}#{}", p.standby, p.id);
         backoff.link(&p.standby, healthy(&p.standby));
         if p.source != node
-            || only.is_some_and(|one| one != p)
             || down.contains(&p.standby)
             || backoff.blocked(&p.standby, clock())
             || backoff.blocked(&item, clock())

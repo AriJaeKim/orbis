@@ -38,6 +38,17 @@ pub(crate) enum Failure {
     Unreachable,
     /// The peer declined or its reply is invalid. A local fault counts as this too.
     Refused,
+    /// The redial after a suspend failed, so no request byte reached the peer.
+    /// `unreachable` keeps which of the two causes above it was.
+    NotWritten { unreachable: bool },
+}
+
+impl Failure {
+    fn not_written(self) -> Self {
+        Self::NotWritten {
+            unreachable: matches!(self, Self::Unreachable | Self::NotWritten { unreachable: true }),
+        }
+    }
 }
 
 impl From<std::io::Error> for Failure {
@@ -102,14 +113,29 @@ pub(crate) fn dispatch(
     } else if schedule {
         "/v1/peers?scope=schedule"
     } else { "/v1/delegates" };
-    let result = request(store, endpoint, path, Some(input), || {
+    let result = try_request(store, endpoint, path, Some(input), || {
         admission = Some(before_send());
         admission.as_ref()?.as_ref().ok().copied()
     });
+    attempt(admission, result, endpoint, id, lookup)
+}
+
+fn attempt(
+    admission: Option<Result<(), Response>>,
+    result: Result<(u16, Vec<u8>), Failure>,
+    endpoint: &PeerEndpoint,
+    id: &str,
+    lookup: impl FnOnce() -> Response,
+) -> Attempt {
+    let not_written = || Attempt::BeforeWrite(dispatch_error(503, "peer_dispatch_unavailable", endpoint, id));
+    // Admission can pass before a redial that then fails.
+    let unwritten = matches!(result, Err(Failure::NotWritten { .. }));
+    let result = result.ok();
     match admission {
-        None if result.is_none() => Attempt::BeforeWrite(dispatch_error(503, "peer_dispatch_unavailable", endpoint, id)),
+        None if result.is_none() => not_written(),
         None => Attempt::Final(map_dispatch_response(result, endpoint, id)),
         Some(Err(response)) => Attempt::Final(response),
+        Some(Ok(())) if unwritten => not_written(),
         Some(Ok(())) => dispatch_outcome(result, endpoint, id, lookup),
     }
 }
@@ -446,7 +472,9 @@ fn config_sync_request(
     match request(&path) {
         // Older peers only accept the exact target. Re-sign the plain GET once.
         // A retry timeout must not turn an explicit refusal into failover.
-        Err(Failure::Refused) if path != plain => request(plain).map_err(|_| Failure::Refused),
+        Err(Failure::Refused | Failure::NotWritten { unreachable: false }) if path != plain => {
+            request(plain).map_err(|_| Failure::Refused)
+        }
         result => result,
     }
 }
