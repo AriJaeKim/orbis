@@ -48,8 +48,8 @@ impl PathClass {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct ConflictEntry {
-    pub(super) path: String,
+pub(crate) struct ConflictEntry {
+    pub(crate) path: String,
     pub(super) class: PathClass,
 }
 
@@ -191,11 +191,16 @@ pub(crate) fn glob_matches(pattern: &str, normalized_path: &str) -> bool {
     let Some(pat_norm) = normalize_match_path(pattern) else {
         return false;
     };
-    if normalized_path.is_empty() {
+    literal_glob_matches(&pat_norm, normalized_path)
+}
+
+/// Match Git's literal, case-sensitive path records without normalizing either side.
+pub(crate) fn literal_glob_matches(pattern: &str, path: &str) -> bool {
+    if path.is_empty() {
         return false;
     }
-    let p_segs: Vec<&str> = pat_norm.split('/').collect();
-    let s_segs: Vec<&str> = normalized_path.split('/').collect();
+    let p_segs: Vec<&str> = pattern.split('/').collect();
+    let s_segs: Vec<&str> = path.split('/').collect();
     wildcard_dp(&p_segs, &s_segs, |&s| s == "**", |&p, &s| segment_matches(p, s))
 }
 
@@ -217,40 +222,48 @@ pub(super) fn find_conflicts_with_policy(
     b: &[String],
     policy: &ConflictPolicy,
 ) -> Vec<ConflictEntry> {
-    let mut found: BTreeMap<String, PathClass> = BTreeMap::new();
-    for pa in a {
-        let class_a = policy.classify(pa);
-        if !class_a.is_blocking() {
-            continue;
-        }
-        let a_parts = fixed_parts(pa);
-        for pb in b {
-            let class_b = policy.classify(pb);
-            if !class_b.is_blocking() {
-                continue;
-            }
-            let b_parts = fixed_parts(pb);
-            if !a_parts.iter().zip(&b_parts).all(|(x, y)| x == y) {
-                continue;
-            }
-            let reported = if b_parts.len() >= a_parts.len() { pb } else { pa };
-            let class =
-                if class_a == PathClass::ImplicitHubLock || class_b == PathClass::ImplicitHubLock {
-                    PathClass::ImplicitHubLock
-                } else {
-                    PathClass::HardSource
-                };
-            found
-                .entry(reported.clone())
-                .and_modify(|existing| {
-                    if class == PathClass::ImplicitHubLock {
-                        *existing = PathClass::ImplicitHubLock;
-                    }
-                })
-                .or_insert(class);
-        }
+    let a = Reservations::new(a, policy);
+    let b = Reservations::new(b, policy);
+    a.conflicts(&b)
+}
+
+/// Classify each scope once, even when a train compares it with many other scopes.
+pub(crate) struct Reservations<'a>(Vec<(&'a str, Vec<String>, PathClass)>);
+
+impl<'a> Reservations<'a> {
+    pub(crate) fn new(paths: &'a [String], policy: &ConflictPolicy) -> Self {
+        Self(paths.iter().filter_map(|path| {
+            let class = policy.classify(path);
+            class.is_blocking().then(|| (path.as_str(), fixed_parts(path), class))
+        }).collect())
     }
-    found.into_iter().map(|(path, class)| ConflictEntry { path, class }).collect()
+
+    pub(crate) fn conflicts(&self, other: &Self) -> Vec<ConflictEntry> {
+        let mut found: BTreeMap<String, PathClass> = BTreeMap::new();
+        for &(pa, ref a_parts, class_a) in &self.0 {
+            for &(pb, ref b_parts, class_b) in &other.0 {
+                if !a_parts.iter().zip(b_parts).all(|(x, y)| x == y) {
+                    continue;
+                }
+                let reported = if b_parts.len() >= a_parts.len() { pb } else { pa };
+                let class =
+                    if class_a == PathClass::ImplicitHubLock || class_b == PathClass::ImplicitHubLock {
+                        PathClass::ImplicitHubLock
+                    } else {
+                        PathClass::HardSource
+                    };
+                found
+                    .entry(reported.to_owned())
+                    .and_modify(|existing| {
+                        if class == PathClass::ImplicitHubLock {
+                            *existing = PathClass::ImplicitHubLock;
+                        }
+                    })
+                    .or_insert(class);
+            }
+        }
+        found.into_iter().map(|(path, class)| ConflictEntry { path, class }).collect()
+    }
 }
 
 pub(super) fn parse(json: Option<String>) -> Result<Vec<String>> {

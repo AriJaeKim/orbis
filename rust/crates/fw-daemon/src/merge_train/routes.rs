@@ -12,7 +12,7 @@
 
 use super::{CheckFailure, MAX_TRAIN_SLICES, SystemGitMergeTree};
 use crate::{
-    backlog::file_scope::{ConflictPolicy, PathClass, normalize},
+    backlog::file_scope::{ConflictPolicy, Reservations, normalize},
     pr_watch::{PrWatchError, PrWatcher},
     runner::SessionService,
     worktrees::{WorktreeError, WorktreeService},
@@ -144,34 +144,6 @@ fn build(
 #[derive(Default)]
 struct FileScopes(BTreeMap<u64, Vec<String>>);
 
-struct Reservation<'a> {
-    path: &'a str,
-    prefix: Vec<String>,
-    class: PathClass,
-}
-
-impl<'a> Reservation<'a> {
-    fn blocking(path: &'a str) -> Option<Self> {
-        let class = ConflictPolicy::trusted_policy().classify(path);
-        if class == PathClass::GeneratedArtifact {
-            return None;
-        }
-        // As in backlog admission, a wildcard reserves the whole subtree up
-        // to its first wildcard component. "." reserves the repository.
-        let prefix = path
-            .split('/')
-            .take_while(|part| !part.contains(['*', '?', '[', '{']))
-            .filter(|part| *part != ".")
-            .map(str::to_lowercase)
-            .collect();
-        Some(Self {
-            path,
-            prefix,
-            class,
-        })
-    }
-}
-
 impl FileScopes {
     /// Strip only the optional field before strict deserialization of the original body.
     fn take(slices: Option<&mut Value>) -> Result<Self, Response> {
@@ -202,37 +174,19 @@ impl FileScopes {
     }
 
     fn check(&self) -> Result<(), Response> {
-        let mut prior: Vec<(u64, Vec<Reservation<'_>>)> = Vec::new();
+        let mut prior: Vec<(u64, Reservations<'_>)> = Vec::new();
         for (&pr_b, paths) in &self.0 {
-            let current: Vec<_> = paths
-                .iter()
-                .filter_map(|path| Reservation::blocking(path))
-                .collect();
+            let current = Reservations::new(paths, ConflictPolicy::trusted_policy());
             for &(pr_a, ref earlier) in &prior {
-                let mut conflicts = BTreeMap::new();
-                for a in earlier {
-                    for b in &current {
-                        let (short, long) = if a.prefix.len() <= b.prefix.len() {
-                            (a, b)
-                        } else {
-                            (b, a)
-                        };
-                        if long.prefix.starts_with(&short.prefix) {
-                            conflicts.insert(long.path, long.class);
-                        }
-                    }
-                }
+                let conflicts = earlier.conflicts(&current);
                 if !conflicts.is_empty() {
-                    let details: Vec<_> = conflicts
-                        .iter()
-                        .map(|(path, class)| json!({"path":path, "class":class}))
-                        .collect();
+                    let paths: Vec<_> = conflicts.iter().map(|entry| &entry.path).collect();
                     return Err(json_response(
                         409,
                         &sanitize(&json!({
                             "schema_version": SCHEMA_VERSION, "error": {"code":"file_scope_conflict"},
                             "pr_a": pr_a, "pr_b": pr_b, "conflict_source": "file_scope",
-                            "conflicting_paths": conflicts.keys().collect::<Vec<_>>(), "conflicts": details,
+                            "conflicting_paths": paths, "conflicts": conflicts,
                         })),
                     ));
                 }

@@ -422,6 +422,11 @@ fn overlapping_file_scope_blocks_before_git_and_rejects_invalid_declarations() {
         json!(["TOOLS/verify.py", "rust/Cargo.lock"])
     );
     assert_eq!(blocked["conflicts"][0]["class"], "implicit_hub_lock");
+    request["candidates"][0]["file_scope"] = json!(["tools/verify.py"]);
+    request["candidates"][1]["file_scope"] = json!(["tools/verify.py/child"]);
+    let (status, blocked) = server.post(path, &request);
+    assert_eq!(status, 409);
+    assert_eq!(blocked["conflicts"][0]["class"], "implicit_hub_lock");
     request["candidates"][0]["file_scope"] = json!(["."]);
     assert_eq!(server.post(path, &request).0, 409);
     for bad in [json!(["../a"]), json!([]), json!(["C:/a"]), json!(null)] {
@@ -476,19 +481,59 @@ fn real_three_way_conflicts_return_literal_paths_and_leave_dirty_checkout_intact
 }
 
 #[test]
-fn incomplete_merge_output_cannot_be_accepted_as_generated_only() {
+fn directory_rename_split_drops_only_the_affected_slice() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let first = commit_branch_change(repo, &root, "dev", "old/a", "first\n");
+    let ancestor = commit_branch_change(repo, &first, "dev", "old/b", "second\n");
+    let added = commit_branch_change(repo, &ancestor, "added", "old/c", "new\n");
+    std::fs::create_dir(repo.join("one")).unwrap();
+    std::fs::create_dir(repo.join("two")).unwrap();
+    run_git(repo, &["mv", "old/a", "one/a"]);
+    run_git(repo, &["mv", "old/b", "two/b"]);
+    run_git(repo, &["commit", "-m", "split directory evenly"]);
+    let base = run_git(repo, &["rev-parse", "HEAD"]);
+    let healthy = commit_branch_change(repo, &base, "healthy", "other.txt", "ok\n");
+    let candidates = [slice(1, added), slice(2, healthy)];
+    let report = plan_train(repo, &base, &candidates, &SystemGitMergeTree::default()).unwrap();
+    assert_eq!(numbers(&report.plan.ordered_slices), [2]);
+    assert_eq!(report.plan.dropped.len(), 1);
+    assert_eq!(report.plan.dropped[0].slice.pr_number, 1);
+    assert!(matches!(report.plan.dropped[0].reason, TrainDropReason::BaseConflict { .. }));
+    assert!(report.conflicting_paths.is_empty());
+}
+
+#[test]
+fn missing_or_truncated_conflict_paths_never_allow_regeneration() {
+    for (suffix, truncated) in [
+        (&b""[..], false),
+        (&b"docs/ARCHITECTURE_MAP.md\0"[..], true),
+        (&b"docs/ARCHITECTURE_MAP.md\0\xc3"[..], true),
+    ] {
+        let output = GitOutput {
+            code: Some(1),
+            stdout: [format!("{}\0", "a".repeat(40)).as_bytes(), suffix].concat(),
+            stderr: String::new(),
+            stdout_truncated: truncated,
+        };
+        assert!(matches!(merge_result(&output), Ok(MergeTreeOutcome::Conflict { paths, .. }) if paths.is_empty()));
+    }
+}
+
+#[test]
+fn malformed_merge_output_and_git_failures_stop_the_probe() {
     let oid = "a".repeat(40);
     for (code, suffix, truncated) in [
-        (1, "", false),
+        (128, "", false),
         (1, "one", false),
         (1, "one\0\0", false),
-        (1, "docs/ARCHITECTURE_MAP.md\0", true),
         (0, "one\0", false),
         (0, "", true),
     ] {
         let output = GitOutput {
             code: Some(code),
-            stdout: format!("{oid}\0{suffix}"),
+            stdout: format!("{oid}\0{suffix}").into_bytes(),
             stderr: String::new(),
             stdout_truncated: truncated,
         };

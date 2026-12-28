@@ -117,7 +117,7 @@ pub trait GitMergeTreeOps: Send + Sync {
 
 struct GitOutput {
     code: Option<i32>,
-    stdout: String,
+    stdout: Vec<u8>,
     stderr: String,
     stdout_truncated: bool,
 }
@@ -253,8 +253,7 @@ impl SystemGitMergeTree {
             .unwrap_or_default();
         Ok(GitOutput {
             code: status.code(),
-            stdout: String::from_utf8(out_bytes)
-                .map_err(|_| MergeTrainError::GitFailed("invalid_git_output_encoding".into()))?,
+            stdout: out_bytes,
             stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
             stdout_truncated,
         })
@@ -279,7 +278,8 @@ impl SystemGitMergeTree {
         match out.code {
             Some(0) => Ok(None),
             Some(DIFF_CHECK_FOUND_EXIT) => {
-                let marker = out.stdout.lines().find(|line| line.contains(MARKER_FOUND));
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let marker = stdout.lines().find(|line| line.contains(MARKER_FOUND));
                 if marker.is_none() && out.stdout_truncated {
                     return Err(MergeTrainError::GitFailed("diff_tree_output_truncated".into()));
                 }
@@ -321,26 +321,18 @@ impl GitMergeTreeOps for SystemGitMergeTree {
         let right = normalize_oid(right)?;
         let out = self
             .run_git(Self::merge_tree_command(repo_path, &left, &right, merge_base, None)?)?;
-        let (tree_oid, paths) = merge_result(&out)?;
-        if paths.is_empty() {
-            return Ok(MergeTreeOutcome::Clean { tree_oid });
-        }
-        if paths.iter().all(|path| generated::is_generated(path)) {
-            // Keep the left text only if every collision can be regenerated and Git
-            // resolves the entire tree. Delete/edit conflicts stay real.
+        let outcome = merge_result(&out)?;
+        if let MergeTreeOutcome::Conflict { paths, .. } = &outcome
+            && !paths.is_empty()
+            && paths.iter().all(|path| generated::is_generated(path))
+        {
+            // Keep the left text only if Git resolves every generated collision.
             let cmd = Self::merge_tree_command(repo_path, &left, &right, merge_base, Some("ours"))?;
-            let resolved = self.run_git(cmd)?;
-            if resolved.code == Some(0) {
-                let (tree_oid, _) = merge_result(&resolved)?;
-                return Ok(MergeTreeOutcome::GeneratedOnly { tree_oid, generated_paths: paths });
+            if let MergeTreeOutcome::Clean { tree_oid } = merge_result(&self.run_git(cmd)?)? {
+                return Ok(MergeTreeOutcome::GeneratedOnly { tree_oid, generated_paths: paths.clone() });
             }
         }
-        let detail = format!("Merge conflict in {}", paths.first().expect("nonempty paths"))
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_CONFLICT_DETAIL_CHARS)
-            .collect();
-        Ok(MergeTreeOutcome::Conflict { detail, paths })
+        Ok(outcome)
     }
 
     fn touched_paths(
@@ -383,7 +375,8 @@ impl GitMergeTreeOps for SystemGitMergeTree {
         if out.code != Some(0) {
             return Err(MergeTrainError::GitFailed("commit_tree_failed".into()));
         }
-        let commit_oid = out.stdout.lines().next().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let commit_oid = stdout.lines().next().unwrap_or_default();
         normalize_oid(commit_oid)
             .map_err(|_| MergeTrainError::GitFailed("invalid_commit_oid".into()))
     }
@@ -391,7 +384,7 @@ impl GitMergeTreeOps for SystemGitMergeTree {
 
 /// With --name-only --no-messages -z the entire answer is an OID followed by
 /// unquoted path records. Never infer paths or missing objects from prose in a filename.
-fn merge_result(out: &GitOutput) -> Result<(String, BTreeSet<String>), MergeTrainError> {
+fn merge_result(out: &GitOutput) -> Result<MergeTreeOutcome, MergeTrainError> {
     // Git also uses exit 1 with no tree when a head is missing.
     if out.code == Some(1) && let Some(missing) = detect_missing_object("", &out.stderr) {
         return Err(MergeTrainError::MissingObject(missing));
@@ -399,26 +392,46 @@ fn merge_result(out: &GitOutput) -> Result<(String, BTreeSet<String>), MergeTrai
     if !matches!(out.code, Some(0 | 1)) {
         return Err(unexpected_exit("merge_tree", out.code, &out.stdout, &out.stderr));
     }
-    if out.stdout_truncated {
-        return Err(MergeTrainError::GitFailed("merge_tree_output_truncated".into()));
-    }
     let invalid = || MergeTrainError::GitFailed("invalid_merge_tree_output".into());
-    let mut fields = out.stdout.strip_suffix('\0').ok_or_else(invalid)?.split('\0');
-    let tree_oid = normalize_oid(fields.next().unwrap_or_default()).map_err(|_| invalid())?;
-    let paths: BTreeSet<_> = fields.map(str::to_owned).collect();
-    if paths.contains("") || paths.is_empty() != (out.code == Some(0)) {
+    let (oid, records) = out.stdout.split_at_checked(FULL_SHA_LEN).ok_or_else(invalid)?;
+    let tree_oid = normalize_oid(std::str::from_utf8(oid).map_err(|_| invalid())?)
+        .map_err(|_| invalid())?;
+    let records = records.strip_prefix(&[0]).ok_or_else(invalid)?;
+    if out.code == Some(0) {
+        if out.stdout_truncated || !records.is_empty() {
+            return Err(invalid());
+        }
+        return Ok(MergeTreeOutcome::Clean { tree_oid });
+    }
+    // A directory rename split may have no unmerged entries. A bounded read can
+    // also end mid-path or mid-codepoint. Neither proves a generated-only conflict.
+    if out.stdout_truncated || records.is_empty() {
+        return Ok(MergeTreeOutcome::Conflict {
+            detail: "Merge conflict without a complete path list".into(),
+            paths: BTreeSet::new(),
+        });
+    }
+    let records = std::str::from_utf8(records).map_err(|_| invalid())?;
+    let paths: BTreeSet<_> = records.strip_suffix('\0').ok_or_else(invalid)?
+        .split('\0').map(str::to_owned).collect();
+    if paths.contains("") {
         return Err(invalid());
     }
-    Ok((tree_oid, paths))
+    let detail = format!("Merge conflict in {}", paths.first().expect("nonempty paths"))
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CONFLICT_DETAIL_CHARS)
+        .collect();
+    Ok(MergeTreeOutcome::Conflict { detail, paths })
 }
 
 fn unexpected_exit(
     command: &str,
     code: Option<i32>,
-    stdout: &str,
+    stdout: &[u8],
     stderr: &str,
 ) -> MergeTrainError {
-    if let Some(missing) = detect_missing_object(stdout, stderr) {
+    if let Some(missing) = detect_missing_object(&String::from_utf8_lossy(stdout), stderr) {
         return MergeTrainError::MissingObject(missing);
     }
     let code = code.map_or_else(|| "signal".to_owned(), |c| c.to_string());

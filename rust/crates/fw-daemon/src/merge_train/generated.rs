@@ -2,7 +2,7 @@
 //! Both come from the compiled `tools/conflict_policy.json`.
 #![forbid(unsafe_code)]
 
-use crate::backlog::file_scope::{ConflictPolicy, PathClass, glob_matches, normalize_match_path};
+use crate::backlog::file_scope::{ConflictPolicy, PathClass, literal_glob_matches};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -26,9 +26,8 @@ fn rebuildable(path: &str) -> Option<(&'static str, &'static str)> {
     if policy.classify(path) != PathClass::GeneratedArtifact {
         return None;
     }
-    let normalized = normalize_match_path(path)?;
     let pattern =
-        policy.generated_artifacts.iter().find(|pattern| glob_matches(pattern, &normalized))?;
+        policy.generated_artifacts.iter().find(|pattern| literal_glob_matches(pattern, path))?;
     Some((pattern, policy.regenerators.get(pattern)?))
 }
 
@@ -74,6 +73,9 @@ mod tests {
         }
         for path in [
             "docs/README.md",
+            "docs/architecture_map.md",
+            "docs/feature_catalog.md",
+            "Web/assets/generated/client.js",
             "docs/ARCHITECTURE_MAP.md.bak",
             "web/assets/generated2/x.js",
             "rust/Cargo.lock",
