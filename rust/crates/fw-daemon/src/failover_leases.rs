@@ -521,8 +521,10 @@ impl WorkloadBalancer {
         let old = state.local.lease.as_ref().ok_or(Unavailable)?;
         // Check the same snapshot used for replication, after waiting for
         // any prior outgoing vote. A stale run cannot spend a new owner's slot.
-        if epoch.is_some_and(|term| term != state.owner_epoch.unwrap_or(old.epoch)) {
-            return Err(Refused);
+        if let Some(term) = epoch && term != state.owner_epoch.unwrap_or(old.epoch) {
+            // Term 0 was prepared standalone, and pairing arrived since. Nothing
+            // was written, so the caller can retry in the adopted term.
+            return Err(if term == 0 { Unavailable } else { Refused });
         }
         // A renewal can publish between the caller's own look and this lock.
         if held && old.claims.get(&Lease::key(scope, id)) == Some(&stamp) {

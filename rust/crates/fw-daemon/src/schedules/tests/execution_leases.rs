@@ -489,6 +489,53 @@ fn pairing_before_the_launch_guard_retries_the_run_in_the_first_term() {
 }
 
 #[test]
+fn a_queued_retry_keeps_the_term_adopted_at_the_launch_guard() {
+    use crate::failover_leases::tests::{alone, join, transfer};
+    let dir = crate::storage::tests::TempDir::new("adopted-retry-transfer");
+    let a = alone();
+    let dispatcher = Arc::new(DurableToggleDispatcher::default());
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(Arc::clone(&dispatcher)))
+        .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "adopted-retry", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    let peer = std::rc::Rc::new(std::cell::OnceCell::new());
+    let (pairing, joined) = (a.clone(), peer.clone());
+    ScheduleService::before_launch_guard(move || assert!(joined.set(join(&pairing)).is_ok()));
+    assert_eq!(dev.drain_manual(now + 2).deferred_busy, 1);
+    let b = peer.get().unwrap();
+    transfer(&a, b);
+    transfer(b, &a);
+    dev.check_lease().unwrap();
+    let report = dev.drain_manual(now + 3);
+    assert_eq!(report.succeeded, 0, "{report:?}");
+    assert_eq!(report.store_error.as_deref(), Some("lease_fenced"));
+    assert!(dispatcher.runs.lock().unwrap().is_empty(), "sent under a later term");
+}
+
+#[test]
+fn pairing_before_the_reservation_retries_the_run_in_the_first_term() {
+    use crate::failover_leases::tests::{alone, join};
+    let dir = crate::storage::tests::TempDir::new("pair-before-reservation");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(DurableToggleDispatcher::default()))
+        .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "racing-pair", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    let pairing = a.clone();
+    ScheduleService::before_reservation(move || std::mem::forget(join(&pairing)));
+    let report = dev.drain_manual(now + 2);
+    assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");
+    let report = dev.drain_manual(now + 3);
+    assert_eq!((report.succeeded, report.failed), (1, 0), "{report:?}");
+}
+
+#[test]
 fn a_retried_commit_keeps_the_term_it_first_adopted() {
     use crate::failover_leases::tests::{alone, join, transfer};
     let dir = crate::storage::tests::TempDir::new("adopted-commit-transfer");

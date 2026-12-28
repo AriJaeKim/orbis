@@ -498,6 +498,10 @@ impl ScheduleService {
                 retries.boot_ms()
             };
             let writer = self.settle_writer(&mut epoch);
+            // A requeue must carry an adopted first term, or it could adopt a later one.
+            let mut settled = run.clone();
+            settled.routing.fence_epoch = epoch;
+            let run = &settled;
             if matches!(writer, Err("term_changed")) {
                 if let Some(ticket) = ticket {
                     let _ = if attempt.launched() { ticket.unknown() } else { ticket.release() };

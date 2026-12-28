@@ -305,10 +305,15 @@ fn a_spill_placeholder_does_not_spend_the_lesson() {
         "prompt": "Run cargo clippy before pushing"
     });
     let mut dedup = SessionDedup::new();
+    for i in 0..dedup::MAX_DEDUP_SESSIONS {
+        dedup.record(&format!("sess-{i}"), ["L000001".to_owned()]);
+    }
     fs::write(root.join("config.json"), br#"{"hooks":{"output_spill":{"max_chars":30}}}"#).unwrap();
     let spilled = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).unwrap();
     assert!(!spilled.to_string().contains("L000101"));
     assert!(!dedup.already_injected("sess-spill", "L000101"));
+    assert!(dedup.seen_set("sess-spill").is_none(), "no empty session");
+    assert!(dedup.already_injected("sess-0", "L000001"), "no real history evicted");
 
     fs::remove_file(root.join("config.json")).unwrap();
     let shown = evaluate_event_with_dedup(&event, &cfg, Some(&mut dedup)).unwrap();

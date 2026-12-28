@@ -174,13 +174,16 @@ fn list_page(
     let separator = if route.contains('?') { '&' } else { '?' };
     let mut limit = budget;
     for _ in 0..MAX_LIST_REPAGES {
-        let page = redacted(get(&format!("{route}{separator}max_bytes={limit}"))?);
+        let raw = get(&format!("{route}{separator}max_bytes={limit}"))?;
+        let raw_len = raw.to_string().len();
+        let page = redacted(raw);
         let sent = page.to_string().len();
         if sent <= budget {
             return Ok(page);
         }
         // Proportional, so a page that more than doubles still gets a positive limit.
-        limit = limit * budget / sent;
+        // Shrinking from the raw length asks for less than the page just returned.
+        limit = limit.min(raw_len) * budget / sent;
         if limit == 0 {
             break;
         }

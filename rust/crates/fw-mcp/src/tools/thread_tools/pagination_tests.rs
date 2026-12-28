@@ -424,6 +424,28 @@ fn a_list_page_that_redaction_lengthens_is_repaged_smaller() {
 }
 
 #[test]
+fn a_repage_asks_for_less_than_the_raw_page_so_rows_can_drop() {
+    let mut big = json!({"threads":[{"title":"/tmp/a"},{"title":""}],"next_cursor":"ef01"});
+    let room = 1016 - big.to_string().len();
+    big["threads"][1]["title"] = json!("x".repeat(room));
+    assert_eq!(big.to_string().len(), 1016);
+    assert_eq!(redacted(big.clone()).to_string().len(), 1025);
+    let args = validated("thread_list", json!({}));
+    // The daemon drops a row only when asked for less than both rows need.
+    let page = list_page(&args, 1024, |path| {
+        let limit = path.rsplit_once("max_bytes=").map(|(_, n)| n.parse::<usize>().unwrap());
+        Ok(if limit.is_none_or(|n| n >= 1016) {
+            big.clone()
+        } else {
+            json!({"threads":[{"title":"/tmp/a"}],"next_cursor":"ab02"})
+        })
+    })
+    .unwrap();
+    assert_eq!(page["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(page["next_cursor"], "ab02");
+}
+
+#[test]
 fn history_and_preview_budget_the_redacted_page() {
     let args = validated("thread_read", json!({"id":"t"}));
     let mut calls = 0;

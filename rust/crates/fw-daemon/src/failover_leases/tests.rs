@@ -68,6 +68,18 @@ pub(crate) fn join(a: &Arc<WorkloadBalancer>) -> Arc<WorkloadBalancer> {
 }
 
 #[test]
+fn a_standalone_reservation_that_meets_the_first_pairing_is_retryable() {
+    let a = alone();
+    assert_eq!(a.schedule_epoch(), Ok(None));
+    let _b = join(&a);
+    assert_eq!(a.reserve_retry("schedules", "daily", 42, 0, false), Err(ReservationError::Unavailable));
+    assert!(!has_claim(&a, "schedules", "daily"), "nothing was written");
+    let term = a.schedule_epoch().unwrap().unwrap();
+    assert_eq!(a.reserve_retry("schedules", "daily", 42, term, false), Ok(Reservation::Replicated));
+    assert_eq!(a.reserve_retry("schedules", "other", 1, term + 1, false), Err(ReservationError::Refused));
+}
+
+#[test]
 fn refill_rechecks_authority_without_waiting_for_a_vote() {
     let (a, _b) = pair();
     a.reserve_launch("backlog", "task", 17).unwrap();

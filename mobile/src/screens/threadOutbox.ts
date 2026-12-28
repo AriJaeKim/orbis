@@ -331,8 +331,11 @@ export class ThreadOutbox {
       // This row may be the only durable evidence of the pause. Once the saves land,
       // hand it to what is still queued, or a restart sends that without Resume.
       await this.saves;
-      try { return await this.durable.discard(id, { threadId: this.threadId, action: 'keep' }); }
-      catch { /* Still remove the delivered row below. */ }
+      // If the handover fails, keep this row: it may be all that holds the pause. After
+      // Resume it is sent again with the same ID and refused as a duplicate.
+      try { await this.durable.discard(id, { threadId: this.threadId, action: 'keep' }); }
+      catch { /* The pause stays where it is. */ }
+      return;
     }
     // A row that outlives its delivery is resent with the same ID and refused as a duplicate.
     try { await this.durable.discard(id); } catch { /* The daemon already has it. */ }
@@ -457,17 +460,17 @@ export class ThreadOutbox {
     } catch (error) {
       if (conflict(error, 'thread_idle') || conflict(error, 'steer_turn_mismatch')) {
         // Definitive non-admission. Keep the same ID and position, now as a turn.
-        try { await this.durable.setDelivery(item.id, 'prompt'); }
-        catch (failure) {
-          this.update({ steering: undefined });
+        try {
+          await this.durable.setDelivery(item.id, 'prompt');
+          const queue = [...this.state.queue];
+          // The original prompt may itself have just been refused as busy.
+          const afterParent = queue.findIndex(entry => entry.id === item.steerFor) + 1;
+          queue.splice(afterParent, 0, { ...item, steer: false, steerFor: undefined, probeOnBusy: false });
+          this.update({ queue });
+        } catch (failure) {
+          release = this.state.held === 'unconfirmed';
           this.failed(item, failure, true);
-          return;
         }
-        const queue = [...this.state.queue];
-        // The original prompt may itself have just been refused as busy.
-        const afterParent = queue.findIndex(entry => entry.id === item.steerFor) + 1;
-        queue.splice(afterParent, 0, { ...item, steer: false, steerFor: undefined, probeOnBusy: false });
-        this.update({ queue });
       } else if (item.steerFor && error instanceof DaemonError && error.code === 'prompt_pending') {
         // Only a turn-bound steer is safe to repeat unattended. An unbound one could
         // land in a later turn, so it waits for an explicit Retry.

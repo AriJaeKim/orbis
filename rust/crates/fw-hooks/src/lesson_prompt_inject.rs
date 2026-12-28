@@ -1249,7 +1249,11 @@ pub fn evaluate_event_with_dedup(
     );
     crate::output_spill::fit_context(&mut envelope, budget)?;
     if let (Some(sid), Some(state)) = (session_id, dedup) {
-        state.record(sid, dedup::represented(&envelope, &matches, emitted_ids));
+        let shown = dedup::represented(&envelope, &matches, emitted_ids);
+        // An empty session would take a slot from one with real history.
+        if !shown.is_empty() {
+            state.record(sid, shown);
+        }
     }
     Some(envelope)
 }
