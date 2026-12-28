@@ -770,7 +770,7 @@ fn recorded_ml_title_blocks_custom_core_claude_override_with_omitted_provider() 
 }
 
 #[test]
-fn scheduled_auto_inherited_claude_route_excludes_ml_titled_thread() {
+fn scheduled_auto_inherited_claude_route_uses_ml_model_for_ml_titled_thread() {
     let root = temp_dir("scheduled-auto-ml-title-claude");
     let store = ThreadStore::open(&root).unwrap();
     store.create_thread(NewThread {
@@ -786,6 +786,7 @@ fn scheduled_auto_inherited_claude_route_excludes_ml_titled_thread() {
     let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
     assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
     let calls = exec.recorded.lock().unwrap();
-    assert!(calls.iter().all(|req| req.provider != "claude"));
-    assert_eq!(calls.last().unwrap().provider, "antigravity");
+    // The thread's saved model is not approved for ML work, so it must never run.
+    let sent: Vec<_> = calls.iter().map(|req| (req.provider.as_str(), req.model.as_deref())).collect();
+    assert_eq!(sent, [("claude", Some("claude-opus-5-6"))]);
 }

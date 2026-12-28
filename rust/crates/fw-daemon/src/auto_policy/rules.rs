@@ -251,6 +251,21 @@ pub fn default_high_risk_rules() -> Vec<HighRiskRule> {
     ]
 }
 
+/// Outcome phrases for the prediction model. High-risk work has none: only the
+/// deterministic rules may select it.
+#[cfg(any(test, feature = "onnx-decision"))]
+fn default_classifier_label(category_id: &str) -> Option<&'static str> {
+    Some(match category_id {
+        CATEGORY_GENERAL_CHAT => "Answer a casual question or explain a concept",
+        CATEGORY_WRITING_COMMS => "Write, rewrite, summarize or edit prose",
+        CATEGORY_RESEARCH_ANALYSIS => "Investigate evidence, compare options or design a solution",
+        CATEGORY_CODING_REFACTORING => "Create or modify source code to implement a change",
+        CATEGORY_REVIEW_QA => "Inspect existing work for defects and report findings",
+        CATEGORY_TESTING_VERIFICATION => "Run checks, reproduce failures or verify regressions",
+        _ => return None,
+    })
+}
+
 /// Default 7-category Auto Mode routing matrix.
 #[must_use]
 pub fn default_task_categories() -> Vec<TaskCategory> {
@@ -258,42 +273,49 @@ pub fn default_task_categories() -> Vec<TaskCategory> {
         TaskCategory {
             id: CATEGORY_GENERAL_CHAT.into(),
             label: "General / Chat".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_WRITING_COMMS.into(),
             label: "Writing & Comms".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_RESEARCH_ANALYSIS.into(),
             label: "Research & Analysis".into(),
+            classifier_label: None,
             allowed_providers: vec!["colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_CODING_REFACTORING.into(),
             label: "Coding & Refactoring".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_REVIEW_QA.into(),
             label: "Review & QA".into(),
+            classifier_label: None,
             allowed_providers: vec!["cloud".into(), "colab".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_TESTING_VERIFICATION.into(),
             label: "Testing & Verification".into(),
+            classifier_label: None,
             allowed_providers: vec!["local".into(), "colab".into(), "cloud".into()],
             custom: false,
         },
         TaskCategory {
             id: CATEGORY_HIGH_RISK_SENSITIVE.into(),
             label: "High-Risk / Sensitive".into(),
+            classifier_label: None,
             allowed_providers: vec!["cloud".into()],
             custom: false,
         },
@@ -342,6 +364,55 @@ fn is_test_path(path_lower: &str) -> bool {
                 || file.contains(".test.")
                 || file.contains(".spec.")
         })
+}
+
+/// Whether `word` is `want`, allowing a plural `s`.
+fn same_word(word: &str, want: &str) -> bool {
+    word == want || word.strip_suffix('s') == Some(want)
+}
+
+/// `contract` in the sense of a legal agreement. An engineering contract is named by the word
+/// next to it, unless a legal term is close by ("sign the data contract").
+fn mentions_agreement(words: &[&str]) -> bool {
+    const BEFORE: [&str; 7] =
+        ["api", "type", "interface", "data", "design", "module", "schema"];
+    const AFTER: [&str; 2] = ["test", "testing"];
+    const LEGAL: [&str; 14] = [
+        "sign", "signed", "signing", "signature", "legal", "lease", "vendor", "employment",
+        "negotiate", "terminate", "renew", "renewal", "cancel", "approve",
+    ];
+    const LEGAL_WINDOW_WORDS: usize = 3;
+    let listed = |word: &str, list: &[&str]| list.iter().any(|want| same_word(word, want));
+    words.iter().enumerate().any(|(i, word)| {
+        if !word.starts_with("contract") {
+            return false;
+        }
+        let engineering = i.checked_sub(1).is_some_and(|prev| listed(words[prev], &BEFORE))
+            || words.get(i + 1).is_some_and(|next| listed(next, &AFTER));
+        let near = i.saturating_sub(LEGAL_WINDOW_WORDS)
+            ..words.len().min(i + LEGAL_WINDOW_WORDS + 1);
+        !engineering || words[near].iter().any(|w| listed(w, &LEGAL))
+    })
+}
+
+/// Match one pattern of a high-risk rule. Saved policies contain the bare words `ach`,
+/// `patient` and `contract`, so the built-in rules that ship them narrow them here. Every
+/// other pattern, and the same words in any other rule, use [`pattern_matches_text`].
+fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, haystack: &str) -> bool {
+    let words = || -> Vec<&str> {
+        haystack
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect()
+    };
+    match (rule.domain, rule.id.as_str(), pattern) {
+        (RiskDomain::NonCoder, "non_coder_financial", "ach")
+        | (RiskDomain::NonCoder, "non_coder_legal_medical_hr", "patient") => {
+            words().iter().any(|word| same_word(word, pattern))
+        }
+        (RiskDomain::NonCoder, "non_coder_financial", "contract") => mentions_agreement(&words()),
+        _ => pattern_matches_text(pattern, haystack),
+    }
 }
 
 /// Match `pattern` (already trimmed & lowercase) against `haystack` (already lowercase).

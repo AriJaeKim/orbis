@@ -204,11 +204,9 @@ impl<'a> Routes<'a> {
                 })?;
             }
         }
-        let decision = crate::web_host_routes::evaluate_worker(
-            &crate::http::Snapshot {
-                status: self.status,
-                providers: self.providers,
-            },
+        let snap = crate::http::Snapshot { status: self.status, providers: self.providers };
+        let mut decision = crate::web_host_routes::evaluate_worker(
+            &snap,
             None,
             now,
             TierSelection {
@@ -219,6 +217,7 @@ impl<'a> Routes<'a> {
             },
             false,
         );
+        super::step_down::apply(&mut decision, t, &snap, &rule, &policy, now);
         if !decision.allowed {
             return None;
         }

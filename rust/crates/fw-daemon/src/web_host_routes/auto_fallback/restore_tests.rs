@@ -21,6 +21,7 @@ fn source(
         ("antigravity", "gemini-4-carbon"),
         ("antigravity", "gemini-4-neon"),
         ("antigravity", "gemini-helium"),
+        ("bonsai", DEFAULT_BONSAI_MODEL),
     ] {
         store
             .registry
@@ -55,7 +56,7 @@ fn source(
 }
 
 #[test]
-fn auto_fallback_rebuilds_short_history_and_blocks_ml_on_claude() {
+fn auto_fallback_rebuilds_short_history_and_upgrades_legacy_claude_for_ml() {
     let dir = crate::storage::tests::TempDir::new("smaller-fallback");
     let (source, save) = source(&dir, 4096);
     let mut req = request();
@@ -85,11 +86,9 @@ fn auto_fallback_rebuilds_short_history_and_blocks_ml_on_claude() {
     save("review embeddings");
     req.provider = "claude".into();
     req.model = Some("claude-opus-5-5".into());
-    assert!(
-        matches!(source.prepare(&mut req, &mut context(true).policy),
-            Err(PromptError::Unavailable(reason)) if reason == "claude_ml_context_excluded")
-    );
-    assert!(!req.history[0].content.contains("embeddings"));
+    source.prepare(&mut req, &mut context(true).policy).unwrap();
+    assert_eq!(req.model.as_deref(), Some("claude-opus-5-6"));
+    assert!(req.history[0].content.contains("embeddings"));
 }
 
 fn protected_history(pin_bytes: usize) -> Vec<ChatMessage> {
@@ -179,7 +178,8 @@ fn profile_applies_even_on_first_attempt_and_promotes_allowed_targets() {
         )
         .unwrap();
     for (provider, expected) in [
-        ("claude", None),
+        ("bonsai", None),
+        ("claude", Some("claude-opus-5-6")),
         ("codex", Some("gpt-6.3-astra")),
         ("antigravity", Some("gemini-4-neon")),
     ] {
@@ -203,6 +203,7 @@ fn late_bookmark_promotes_model_and_rejection_keeps_original_history() {
     let (source, save) = source(&dir, 4096);
     save("review embeddings");
     for (provider, model, expected) in [
+        ("claude", "claude-opus-5-5", "claude-opus-5-6"),
         ("codex", "gpt-6-luna", "gpt-6.3-astra"),
         ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
     ] {
@@ -218,8 +219,8 @@ fn late_bookmark_promotes_model_and_rejection_keeps_original_history() {
     }
     save("ordinary summary");
     let mut req = request();
-    req.provider = "claude".into();
-    req.model = Some("claude-opus-5-5".into());
+    req.provider = "bonsai".into();
+    req.model = Some(DEFAULT_BONSAI_MODEL.into());
     req.history = protected_history(20);
     req.prompt = "review embeddings".into();
     let before = req.history.clone();
@@ -751,4 +752,29 @@ fn restore_preserves_gemini_helium_and_honors_disabled_ml_isolation() {
     source.prepare(&mut claude_req, &mut unisolated_claude).unwrap();
     assert_eq!(claude_req.model.as_deref(), Some("claude-opus-5-5"));
     assert!(claude_req.history[0].content.contains("review embeddings"));
+}
+
+#[test]
+fn ml_decline_retries_astra_helium_then_neon_without_second_claude() {
+    struct Decline(Mutex<Vec<ResolvedPromptRequest>>);
+    impl PromptExecutor for Decline {
+        fn execute(&self, req:&ResolvedPromptRequest) -> Result<PromptExecutionOutput,PromptError> {
+            self.0.lock().unwrap().push(req.clone());
+            Err(PromptError::Backend("cli_failed_exit_1".into()))
+        }
+    }
+    let mut ctx=context(true);
+    ctx.providers=json!({"claude":{"enabled":true},"codex":{"enabled":true},"antigravity":{"enabled":true}});
+    ctx.policy.set_task_context("Review Qwen embeddings",&[]);
+    let mut req=request();
+    req.provider="claude".into();
+    req.model=Some("claude-opus-5-6".into());
+    req.prompt="Review Qwen embeddings".into();
+    let exec=Decline(Mutex::default());
+    assert!(dispatch_auto(&exec,&req,None,ctx,&mut ||{}).is_err());
+    let calls=exec.0.lock().unwrap();
+    assert_eq!(calls.iter().map(|c|c.model.as_deref().unwrap()).collect::<Vec<_>>(),
+        ["claude-opus-5-6","gpt-6.3-astra","gemini-helium","gemini-4-neon"]);
+    assert_eq!(calls[2].effort.as_deref(),Some("high"));
+    assert_eq!(calls[3].effort.as_deref(),Some("medium"));
 }

@@ -226,7 +226,7 @@ fn ml_tainted_restart_uses_auto_binding_and_persists_reconcile_takeover() {
         now_secs - 40 * 60,
         json!({
             "startedAt": iso(now_secs - 40 * 60),
-            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-6"},
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"},
         }),
     );
     fix_mixed
@@ -286,7 +286,7 @@ fn ml_tainted_restart_uses_auto_binding_and_persists_reconcile_takeover() {
             fix.db()
                 .execute(
                     "UPDATE orchestration_v2_projection_threads
-                     SET payload_json = '{\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\"}}'
+                     SET payload_json = '{\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-5\"}}'
                      WHERE thread_id = ?1",
                     [THREAD_ID],
                 )

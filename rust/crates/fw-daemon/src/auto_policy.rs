@@ -322,8 +322,8 @@ impl HighRiskRule {
         self.patterns.iter().any(|pattern| {
             let pat = pattern.trim().to_ascii_lowercase();
             !pat.is_empty()
-                && (pattern_matches_text(&pat, prompt_lower)
-                    || paths_lower.iter().any(|p| pattern_matches_text(&pat, p)))
+                && (rule_pattern_matches(self, &pat, prompt_lower)
+                    || paths_lower.iter().any(|p| rule_pattern_matches(self, &pat, p)))
         })
     }
 }
@@ -334,6 +334,10 @@ impl HighRiskRule {
 pub struct TaskCategory {
     pub id: String,
     pub label: String,
+    /// Outcome phrase the prediction model sees. `None` uses the built-in phrase for a
+    /// built-in category and `label` for a custom one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_label: Option<String>,
     pub allowed_providers: Vec<String>,
     pub custom: bool,
 }
@@ -345,6 +349,9 @@ impl TaskCategory {
         }
         if !validate_label(&self.label) {
             return Err(AutoPolicyError::InvalidInput("invalid_category_label"));
+        }
+        if self.classifier_label.as_deref().is_some_and(|label| !validate_label(label)) {
+            return Err(AutoPolicyError::InvalidInput("invalid_classifier_label"));
         }
         if self.allowed_providers.is_empty() || self.allowed_providers.len() > MAX_ALLOWED_PROVIDERS
         {

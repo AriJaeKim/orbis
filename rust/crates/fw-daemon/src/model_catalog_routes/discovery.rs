@@ -120,11 +120,12 @@ pub(crate) fn discover(
             let should_refresh = refresh && selected.as_ref().is_none_or(|id| id == provider);
             match probe.discover(provider, should_refresh) {
                 Some(d) => {
-                    let allowed_models: Vec<DiscoveredModel> = d
+                    let mut allowed_models: Vec<DiscoveredModel> = d
                         .models
                         .into_iter()
                         .filter(|m| !is_denied_model(&m.id))
                         .collect();
+                    reconcile(&mut allowed_models);
                     if models.is_some() && !allowed_models.is_empty() {
                         if !crate::model_registry::valid_id(provider) {
                             invalid_provider = true;

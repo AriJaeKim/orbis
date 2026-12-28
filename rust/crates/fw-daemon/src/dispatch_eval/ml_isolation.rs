@@ -74,6 +74,11 @@ impl DispatchEvalRequest {
             || self.prompt_context.as_deref().is_some_and(marker)
     }
 
+    pub(crate) fn excludes_claude_target(&self, provider: &str, model: Option<&str>) -> bool {
+        self.excludes_claude_endpoint(provider)
+            && !crate::runner::targets::ml_target(provider, model.unwrap_or_default())
+    }
+
     pub(crate) fn excludes_claude_endpoint(&self, provider: &str) -> bool {
         is_claude_identifier(provider) && self.has_ml_context()
     }

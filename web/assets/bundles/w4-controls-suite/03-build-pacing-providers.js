@@ -139,6 +139,11 @@
       c.modeLabel.textContent = "Pace Mode" +
         (c.modeBtns[state[id].mode] ? "" : ": " + state[id].mode + " (not supported here)");
     }
+    function paintReserveHint(c) {
+      var free = parseFloat(c.reserve.value);
+      c.reserveHint.textContent = free > RESERVE_WARN_PCT && free <= 100
+        ? "Keeps " + free + "% of the 5h window free. Workers stop at " + (100 - free) + "% used." : "";
+    }
     function buildCard(id, label) {
       var st = state[id];
       var uid = "fw4-pc-" + id + "-" + hashBase36(String(Math.random()));
@@ -154,6 +159,10 @@
           props: { value: String(st[field]) }, on: { input: function () { schedule(id, field); } } });
       }
       c.reserve = percentage("-r", "reserve_5h_pct");
+      c.reserveHint = h("div", { class: "fw4-status fw4-bad", id: uid + "-rh", role: "status" });
+      c.reserve.setAttribute("aria-describedby", uid + "-rh");
+      c.reserve.addEventListener("input", function () { paintReserveHint(c); });
+      paintReserveHint(c);
       c.cap = percentage("-c", "hard_cap_pct");
       c.unlimited = h("input", { type: "checkbox", id: uid + "-u", props: { checked: st.max_streams === null }, on: { change: function () {
         if (!c.unlimited.checked && c.streams.value.trim() === "") c.streams.value = String(STREAMS_DEFAULT);
@@ -172,9 +181,10 @@
         h("strong", { text: label }),
         c.modeLabel, seg,
         h("div", { class: "fw4-row" }, [
-          h("label", { for: uid + "-r", class: "fw4-label", text: "5h Reserve %" }), c.reserve,
+          h("label", { for: uid + "-r", class: "fw4-label", text: "Keep free (5h) %" }), c.reserve,
           h("label", { for: uid + "-c", class: "fw4-label", text: "Weekly Hard Cap %" }), c.cap
         ]),
+        c.reserveHint,
         h("div", { class: "fw4-row" }, [
           h("span", { class: "fw4-label", text: "Max Parallel Streams" }),
           h("label", { class: "fw4-row", for: uid + "-u" }, [c.unlimited, "∞ Unlimited"]),
@@ -205,7 +215,7 @@
         });
         providers.forEach(function (p) {
           var id = p[0]; var st = coercePacing(next[id]); state[id] = st; base[id] = Object.assign({}, next[id]); var c = cards[id];
-          c.reserve.value = String(st.reserve_5h_pct); c.cap.value = String(st.hard_cap_pct);
+          c.reserve.value = String(st.reserve_5h_pct); paintReserveHint(c); c.cap.value = String(st.hard_cap_pct);
           c.unlimited.checked = st.max_streams === null; c.streams.disabled = st.max_streams === null;
           c.streams.value = st.max_streams === null ? "" : String(st.max_streams);
           clear(c.errors); paintMode(id);

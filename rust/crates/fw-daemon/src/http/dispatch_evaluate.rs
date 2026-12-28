@@ -284,9 +284,9 @@ pub(super) fn respond_dispatch_evaluate(
         let reuse = crate::oss_reuse::directive(&settings, task.task_kind.requires_worktree(input.text_only));
         policy.claude_ml_context_isolation = settings.safety_guardrails.claude_ml_context_isolation;
         let guard = delegate_guards::host_guard(&settings, live, telemetry);
-        let rules = settings.auto_routing_rules;
+        let rules = &settings.auto_routing_rules;
         let prefer = settings.prefer_local_colab_mesh_delegates;
-        let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
+        let rule = crate::auto_task_routing::resolve_task(rules, &input.prompt, &policy);
         let mut decision = crate::web_host_routes::evaluate_worker(
             snap,
             host_memory,
@@ -298,6 +298,9 @@ pub(super) fn respond_dispatch_evaluate(
                 is_orchestrator: false,
             },
             false,
+        );
+        crate::slot_refill_publisher::live::step_down::apply(
+            &mut decision, &settings, snap, &rule, &policy, now,
         );
         let admission = store
             .ok_or_else(|| error(503, "auto_policy_unavailable"))
@@ -487,7 +490,7 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
         r#""prompt_context":"LLM""#,
         r#""prompt":"fix RAG","touches_ml":false,"prompt_context":"unrelated""#,
     ] {
-        assert_eq!(evaluate(extra), "claude_ml_context_excluded");
+        assert_eq!(evaluate(extra), "eligible");
     }
     store
         .apply_patch(
@@ -498,6 +501,6 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
             now.timestamp_millis(),
         )
         .unwrap();
-    // Disabling safety_guardrails.claude_ml_context_isolation restores Claude eligibility.
+    // Current Claude models are also eligible without the ML allowlist.
     assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
 }

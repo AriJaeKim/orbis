@@ -21,9 +21,12 @@ const AUTO_MODEL: &str = "auto";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskTier {
+    Trivial,
     Light,
     Standard,
     Complex,
+    Deep,
+    Critical,
 }
 
 impl TaskTier {
@@ -31,6 +34,9 @@ impl TaskTier {
 
     fn id(self) -> &'static str {
         match self {
+            Self::Trivial => "trivial",
+            Self::Deep => "deep",
+            Self::Critical => "critical",
             Self::Light => "light",
             Self::Standard => "standard",
             Self::Complex => "complex",
@@ -39,46 +45,77 @@ impl TaskTier {
 
     pub(crate) fn model_tier(self) -> ModelTier {
         match self {
-            Self::Light => ModelTier::Lightweight,
+            Self::Trivial | Self::Light => ModelTier::Lightweight,
             Self::Standard => ModelTier::MidWeight,
-            Self::Complex => ModelTier::Flagship,
+            Self::Critical | Self::Deep | Self::Complex => ModelTier::Flagship,
         }
     }
 
-    fn default_effort(self) -> EffortLevel {
+    pub(crate) fn default_effort(self) -> EffortLevel {
         match self {
-            Self::Light => EffortLevel::Low,
+            Self::Trivial | Self::Light => EffortLevel::Low,
             Self::Standard => EffortLevel::Medium,
-            Self::Complex => EffortLevel::High,
+            Self::Critical => EffortLevel::Xhigh,
+            Self::Deep | Self::Complex => EffortLevel::High,
         }
     }
 
     fn models(self) -> impl Iterator<Item = (ProviderKind, &'static str)> {
-        [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity]
-            .into_iter()
-            .filter_map(move |provider| {
-                model_for(provider, self.model_tier()).map(|(model, _)| (provider, model))
-            })
-            .chain(match self {
-                Self::Standard => Some((ProviderKind::Codex, crate::dispatch_eval::TERRA_MODEL)),
-                // Preserve existing explicit Sol pins after the flagship upgrade.
-                Self::Complex => Some((ProviderKind::Codex, "gpt-6.2-sol")),
-                Self::Light => Some((ProviderKind::Antigravity, "gemini-4-hydrogen")),
-            })
-            .chain((self != Self::Light).then_some((ProviderKind::Claude, "claude-fable-5-2")))
+        [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ]
+        .into_iter()
+        .filter_map(move |provider| {
+            model_for(provider, self.model_tier()).map(|(model, _)| (provider, model))
+        })
+        .chain(
+            crate::dispatch_eval::effort_matrix::MODELS
+                .iter()
+                .copied()
+                .filter(move |&(provider, id)| {
+                    model_for(provider, self.model_tier()).is_none_or(|(m, _)| m != id)
+                        && crate::dispatch_eval::effort_matrix::target(id, self).is_some()
+                        && match self.model_tier() {
+                            ModelTier::Lightweight => matches!(
+                                id,
+                                "gemini-4-hydrogen"
+                                    | "gemini-4-carbon"
+                                    | "gemini-helium"
+                                    | "gpt-5.6-luna"
+                            ),
+                            ModelTier::MidWeight => !matches!(
+                                id,
+                                "gpt-6.3-astra"
+                                    | "claude-opus-5-6"
+                                    | "gpt-6-luna"
+                                    | "claude-haiku-5-5"
+                            ),
+                            ModelTier::Flagship => true,
+                        }
+                }),
+        )
     }
 }
 
 pub(crate) fn model_choices() -> impl Serialize {
-    TaskTier::ALL
-        .map(|tier| {
-            let models: Vec<_> = std::iter::once(AUTO_MODEL)
-                .chain(tier.models().map(|(_, model)| model))
-                .collect();
-            (tier, models)
-        })
-        .into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>()
+    [
+        TaskTier::Trivial,
+        TaskTier::Light,
+        TaskTier::Standard,
+        TaskTier::Complex,
+        TaskTier::Deep,
+        TaskTier::Critical,
+    ]
+    .map(|tier| {
+        let models: Vec<_> = std::iter::once(AUTO_MODEL)
+            .chain(tier.models().map(|(_, model)| model))
+            .collect();
+        (tier, models)
+    })
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +132,7 @@ pub struct AutoRoutingRule {
     pro: Option<ProRoutingRule>,
 }
 
-/// The dashboard's model chain and offload policy are saved verbatim. These
-/// rows must never participate in tier matching until dispatch supports them.
+/// Dashboard chains are resolved independently of legacy complexity rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ProRoutingRule {
     id: String,
@@ -160,7 +196,7 @@ impl<'de> Deserialize<'de> for AutoRoutingRule {
             WireRule::Tier(rule) => rule,
             WireRule::Pro(pro) => Self {
                 id: pro.id.clone(),
-                enabled: false,
+                enabled: pro.enabled,
                 pro: Some(pro),
                 ..default_rule(TaskTier::Standard)
             },
@@ -221,8 +257,16 @@ impl AutoRoutingRule {
             return Err("invalid_auto_routing_model_for_tier");
         }
         let ceiling = match (self.tier, self.pinned_provider()) {
-            (TaskTier::Complex, Some(ProviderKind::Codex | ProviderKind::Claude)) => EffortLevel::Max,
-            (TaskTier::Complex, Some(ProviderKind::Antigravity)) => EffortLevel::Xhigh,
+            (
+                TaskTier::Complex | TaskTier::Deep | TaskTier::Critical,
+                Some(ProviderKind::Codex | ProviderKind::Claude),
+            ) => EffortLevel::Max,
+            (
+                TaskTier::Complex | TaskTier::Deep | TaskTier::Critical,
+                Some(ProviderKind::Antigravity),
+            ) => EffortLevel::Xhigh,
+            (TaskTier::Light, _) if self.model == "gemini-helium" => EffortLevel::Medium,
+            (TaskTier::Standard, _) if self.model == "gemini-helium" => EffortLevel::High,
             _ => self.tier.default_effort(),
         };
         if effort_rank(self.effort) > effort_rank(ceiling) {
@@ -255,6 +299,9 @@ pub(crate) fn default_rules() -> Vec<AutoRoutingRule> {
 
 fn default_rule(tier: TaskTier) -> AutoRoutingRule {
     let (label, keywords): (&str, &[&str]) = match tier {
+        TaskTier::Trivial => ("Trivial", &["trivial"]),
+        TaskTier::Deep => ("Deep", &["deep"]),
+        TaskTier::Critical => ("Critical", &["critical"]),
         TaskTier::Light => (
             "Light",
             &[
@@ -337,10 +384,9 @@ pub(crate) fn validate_rules_patch(rules: &[AutoRoutingRule]) -> Result<(), &'st
     if ids.is_empty() && !pro_ids.is_empty() {
         return Ok(());
     }
-    if TaskTier::ALL
-        .into_iter()
-        .any(|tier| !ids.contains(tier.id()))
-    {
+    if TaskTier::ALL.into_iter().any(|tier| {
+        !ids.contains(tier.id()) && !(tier == TaskTier::Complex && ids.contains("deep"))
+    }) {
         return Err("missing_builtin_auto_routing_rule");
     }
     Ok(())
@@ -362,12 +408,121 @@ pub(crate) fn resolve_rule(
     paths: &[String],
     high_risk: bool,
 ) -> AutoRoutingRule {
+    let tier = resolve_tier(rules, prompt, paths, high_risk);
+    match_chain(
+        rules,
+        prompt,
+        paths,
+        "",
+        crate::runner::targets::ml_work(prompt, paths),
+        tier,
+    )
+}
+
+impl AutoRoutingRule {
+    /// Consume only a failed model on a replay-safe attempt. Quota and outage
+    /// failures are still handled at provider scope by the caller.
+    /// Returns whether the chain held the model, under its own ID or a legacy one.
+    pub(crate) fn skip_attempted_model(&mut self, id: &str) -> bool {
+        let Some(pro) = self.pro.as_mut() else {
+            return false;
+        };
+        let attempted = |stored: &str| {
+            !stored.is_empty()
+                && (stored == id || crate::dispatch_eval::effort_matrix::successor(stored) == id)
+        };
+        let before = pro.fallbacks.len();
+        pro.fallbacks.retain(|other| !attempted(other));
+        let primary = attempted(&pro.primary);
+        if primary {
+            pro.primary.clear();
+        }
+        primary || pro.fallbacks.len() < before
+    }
+
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &str> {
+        self.pro
+            .iter()
+            .flat_map(|p| std::iter::once(&p.primary).chain(&p.fallbacks))
+            .map(String::as_str)
+    }
+}
+
+fn match_chain(
+    rules: &[AutoRoutingRule],
+    prompt: &str,
+    paths: &[String],
+    category: &str,
+    ml: bool,
+    mut tier: AutoRoutingRule,
+) -> AutoRoutingRule {
+    if tier.pinned_model().is_some() {
+        return tier;
+    }
+    let texts: Vec<_> = std::iter::once(prompt)
+        .chain(paths.iter().map(String::as_str))
+        .chain([category, tier.tier.id()])
+        .map(str::to_lowercase)
+        .collect();
+    let matched = rules
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| r.pro.as_ref())
+        .filter(|p| {
+            p.task_match
+                .split('|')
+                .map(|s| s.trim().to_lowercase())
+                .any(|s| {
+                    if matches!(s.as_str(), "ml_rag" | "ml-rag") {
+                        return ml;
+                    }
+                    !s.is_empty() && texts.iter().any(|text| has_phrase(text, &s))
+                })
+                || (ml && matches!(p.id.as_str(), "ml_rag" | "ml-rag-colab"))
+        })
+        .min_by_key(|p| p.priority);
+    if let Some(p) = matched {
+        tier.id = p.id.clone();
+        tier.label = p.name.clone();
+        tier.pro = Some(p.clone());
+    }
+    tier
+}
+
+pub(crate) fn ml_retry_rule(previous: Option<&AutoRoutingRule>) -> AutoRoutingRule {
+    let mut rule = default_rule(previous.map_or(TaskTier::Standard, |r| r.tier));
+    rule.pro = Some(ProRoutingRule {
+        id: "ml-decline".into(),
+        enabled: true,
+        name: "ML fallback".into(),
+        task_match: "ml_rag".into(),
+        primary: crate::dispatch_eval::ASTRA_MODEL.into(),
+        fallbacks: vec!["gemini-helium".into(), "gemini-4-neon".into()],
+        offload: None,
+        priority: 0,
+    });
+    rule
+}
+
+fn resolve_tier(
+    rules: &[AutoRoutingRule],
+    prompt: &str,
+    paths: &[String],
+    high_risk: bool,
+) -> AutoRoutingRule {
     let texts: Vec<_> = std::iter::once(prompt)
         .chain(paths.iter().map(String::as_str))
         .map(str::to_lowercase)
         .collect();
-    for tier in [TaskTier::Complex, TaskTier::Light, TaskTier::Standard] {
-        if high_risk && tier != TaskTier::Complex {
+    for tier in [
+        TaskTier::Critical,
+        TaskTier::Deep,
+        TaskTier::Complex,
+        TaskTier::Trivial,
+        TaskTier::Light,
+        TaskTier::Standard,
+    ] {
+        if high_risk && tier.model_tier() != ModelTier::Flagship {
             break;
         }
         let matched = rules
@@ -384,7 +539,13 @@ pub(crate) fn resolve_rule(
             return rule.clone();
         }
     }
-    let tier = if high_risk {
+    let tier = if high_risk
+        && rules
+            .iter()
+            .any(|r| !r.is_pro() && r.enabled && r.id == "deep" && r.tier == TaskTier::Deep)
+    {
+        TaskTier::Deep
+    } else if high_risk {
         TaskTier::Complex
     } else {
         TaskTier::Standard
@@ -405,15 +566,41 @@ pub(crate) fn resolve_task(
 ) -> AutoRoutingRule {
     use crate::dispatch_eval::{resolve_risk, select_tier};
     let Some(task) = &policy.task else {
-        return resolve_rule(rules, prompt, &[], policy.is_high_risk);
+        let rule = resolve_tier(rules, prompt, &[], policy.is_high_risk);
+        return match_chain(
+            rules,
+            prompt,
+            &[],
+            &policy.category,
+            policy.ml_isolation() || crate::runner::targets::ml_work(prompt, &[]),
+            rule,
+        );
     };
     let tier = select_tier(task.task_kind, resolve_risk(task).0, task.effective_scope());
-    let rule = resolve_rule(rules, prompt, task.paths(), policy.is_high_risk || tier == ModelTier::Flagship);
-    if tier == ModelTier::Lightweight && rule.tier == TaskTier::Standard && rule.id == TaskTier::Standard.id() {
-        return rules.iter().find(|r| r.enabled && !r.is_pro() && r.id == TaskTier::Light.id())
-            .cloned().unwrap_or_else(|| default_rule(TaskTier::Light));
+    let mut rule = resolve_tier(
+        rules,
+        prompt,
+        task.paths(),
+        policy.is_high_risk || tier == ModelTier::Flagship,
+    );
+    if tier == ModelTier::Lightweight
+        && rule.tier == TaskTier::Standard
+        && rule.id == TaskTier::Standard.id()
+    {
+        rule = rules
+            .iter()
+            .find(|r| r.enabled && !r.is_pro() && r.id == TaskTier::Light.id())
+            .cloned()
+            .unwrap_or_else(|| default_rule(TaskTier::Light));
     }
-    rule
+    match_chain(
+        rules,
+        prompt,
+        task.paths(),
+        &policy.category,
+        policy.ml_isolation(),
+        rule,
+    )
 }
 
 #[cfg(test)]
@@ -421,9 +608,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn five_tier_rules_and_legacy_complex_both_validate() {
+        let legacy = default_rules();
+        validate_rules(&legacy).unwrap();
+        let modern = [
+            TaskTier::Trivial,
+            TaskTier::Light,
+            TaskTier::Standard,
+            TaskTier::Deep,
+            TaskTier::Critical,
+        ]
+        .map(default_rule);
+        validate_rules(&modern).unwrap();
+        assert_eq!(
+            resolve_rule(&modern, "trivial", &[], false).tier,
+            TaskTier::Trivial
+        );
+        assert_eq!(
+            resolve_rule(&modern, "trivial", &[], true).tier,
+            TaskTier::Deep
+        );
+        assert_eq!(
+            resolve_rule(&modern, "critical", &[], true).tier,
+            TaskTier::Critical
+        );
+    }
+
+    #[test]
     fn explicit_pins_keep_legacy_hydrogen_and_fable() {
         for (tier, model, provider) in [
-            (TaskTier::Light, "gemini-4-hydrogen", ProviderKind::Antigravity),
+            (
+                TaskTier::Light,
+                "gemini-4-hydrogen",
+                ProviderKind::Antigravity,
+            ),
             (TaskTier::Standard, "claude-fable-5-2", ProviderKind::Claude),
             (TaskTier::Complex, "claude-fable-5-2", ProviderKind::Claude),
         ] {
@@ -432,6 +650,25 @@ mod tests {
             rule.validate().unwrap();
             assert_eq!(rule.pinned_provider(), Some(provider));
         }
+    }
+
+    #[test]
+    fn skip_attempted_model_reports_only_a_real_removal() {
+        let mut rule = ml_retry_rule(None);
+        let pro = rule.pro.as_mut().unwrap();
+        pro.primary = "claude-opus-5-5".into();
+        pro.fallbacks = vec!["gpt-6.2-sol".into()];
+        for (id, removed) in [
+            ("gemini-helium", false),
+            ("", false),
+            ("claude-opus-5-6", true), // the successor that ran for the stored legacy ID
+            ("claude-opus-5-6", false),
+            ("gpt-6.2-sol", true),
+        ] {
+            assert_eq!(rule.skip_attempted_model(id), removed, "{id}");
+        }
+        assert!(rule.chain().all(str::is_empty));
+        assert!(!default_rule(TaskTier::Light).skip_attempted_model("gpt-6-luna"));
     }
 
     #[test]
@@ -448,8 +685,8 @@ mod tests {
         assert_eq!(serde_json::to_value(rules.last().unwrap()).unwrap(), pro);
         for high_risk in [false, true] {
             assert_eq!(
-                resolve_rule(&rules, "docs", &[], high_risk),
-                resolve_rule(&default_rules(), "docs", &[], high_risk)
+                resolve_rule(&rules, "docs", &[], high_risk).tier,
+                resolve_rule(&default_rules(), "docs", &[], high_risk).tier
             );
         }
         for (field, value) in [

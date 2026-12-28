@@ -84,6 +84,9 @@ fn validate_max_streams(streams: u64) -> bool {
     (1..=MAX_PARALLEL_STREAMS).contains(&streams)
 }
 
+/// Above this, less than half of the 5h window is usable.
+pub const RESERVE_5H_WARN_PCT: f64 = 50.0;
+
 /// Per-provider live burn, always-active, step-down, and CU-cap settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +136,17 @@ pub struct ProviderPacingSettings {
 }
 
 impl ProviderPacingSettings {
+    /// A reserve this large is valid but usually a "percent used" typed into a "keep free" field.
+    #[must_use]
+    pub fn reserve_5h_warning(&self) -> Option<String> {
+        self.reserve_5h_pct.filter(|&pct| pct > RESERVE_5H_WARN_PCT).map(|pct| {
+            format!(
+                "reserve_5h_pct {pct} keeps {pct}% of the 5h window free: workers stop at {}% used",
+                100.0 - pct
+            )
+        })
+    }
+
     /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
         if self.max_streams.is_some_and(|n| !validate_max_streams(n)) {

@@ -321,7 +321,7 @@ mod schedule_compute_tests {
         assert_eq!(d_corrupt.dispatch(&run).unwrap_err(), NO_TOOL_CAPABLE_PROVIDER);
         assert!(exec.recorded.lock().unwrap().is_empty());
 
-        // 3. Re-enabling isolation in from_stores dir with self.toggles=None fails closed again.
+        // 3. Re-enabling isolation in from_stores dir with self.toggles=None limits Claude to the approved generation.
         toggles
             .apply_patch(
                 &serde_json::from_value(json!({
@@ -331,8 +331,7 @@ mod schedule_compute_tests {
                 2,
             )
             .unwrap();
-        assert_eq!(d.dispatch(&run).unwrap_err(), NO_TOOL_CAPABLE_PROVIDER);
-        assert!(exec.recorded.lock().unwrap().is_empty());
+        assert_eq!(d.dispatch(&run).unwrap(), "[claude/claude-opus-5-6] ok");
     }
 }
 

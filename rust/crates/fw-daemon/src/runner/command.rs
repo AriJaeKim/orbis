@@ -27,7 +27,7 @@ pub enum AgentProvider {
 impl AgentProvider {
     pub fn parse(raw: &str) -> Result<Self, RunnerError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "claude" | "anthropic" | "claude code" => Ok(Self::Claude),
+            "claude" | "claudeagent" | "anthropic" | "claude code" => Ok(Self::Claude),
             "codex" | "openai" | "openai codex" => Ok(Self::Codex),
             "agy" | "antigravity" | "gemini" => Ok(Self::Agy),
             "bonsai" => Ok(Self::Bonsai),

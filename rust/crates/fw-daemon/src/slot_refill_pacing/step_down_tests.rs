@@ -1,0 +1,473 @@
+use super::*;
+use crate::{
+    dispatch_eval::ProviderConsideration, slot_refill_publisher::live::pacing_gate_with_toggles,
+};
+use Band::{CrossFamilyFailover, EffortDrop, HardHold, ModelDowngrade, Normal, Offload};
+use EffortLevel::{High, Low, Max, Medium, Xhigh};
+use ProviderKind::{Antigravity, Bonsai, Claude, Codex};
+use TaskTier::{Complex, Light, Standard, Trivial};
+use serde_json::json;
+
+const HELIUM: &str = "gemini-helium";
+const NEON: &str = "gemini-4-neon";
+const HYDROGEN: &str = "gemini-4-hydrogen";
+const OPUS: &str = "claude-opus-5-6";
+const SOL: &str = "gpt-6.2-sol";
+
+fn used(ladder: &mut Ladder, pct: f64) -> Band {
+    ladder.observe(Claude, pct, None)
+}
+
+fn work(tier: TaskTier) -> Work {
+    Work {
+        tier,
+        critical: false,
+        pinned: false,
+        ml: false,
+    }
+}
+
+/// The first route is the evaluator's pick, the rest are its fallbacks.
+fn decision(routes: &[(ProviderKind, &str, EffortLevel)]) -> DispatchDecision {
+    let route = |&(provider, model, effort): &(ProviderKind, &str, EffortLevel)| FallbackRoute {
+        provider,
+        model: model.into(),
+        effort,
+    };
+    let fallbacks: Vec<_> = routes[1..].iter().map(route).collect();
+    DispatchDecision {
+        shadow: None,
+        allowed: true,
+        provider: Some(routes[0].0),
+        model: Some(routes[0].1.into()),
+        effort: Some(routes[0].2),
+        effective_risk: RiskLevel::Low,
+        escalated_risk: false,
+        reason: "selected".into(),
+        considered_providers: routes
+            .iter()
+            .map(|&(provider, model, effort)| ProviderConsideration {
+                provider,
+                eligible: true,
+                model: Some(model.into()),
+                effort: Some(effort),
+                session_pct: None,
+                weekly_pct: None,
+                reason: "eligible".into(),
+            })
+            .collect(),
+        fallback: fallbacks.first().cloned(),
+        eligible_fallbacks: fallbacks,
+    }
+}
+
+fn stepped(
+    routes: &[(ProviderKind, &str, EffortLevel)],
+    work: Work,
+    bands: &[(ProviderKind, Band)],
+) -> DispatchDecision {
+    let mut out = decision(routes);
+    step_down(&mut out, work, &|_, _, effort| Some(effort), |kind| {
+        bands
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map_or(Normal, |(_, band)| *band)
+    });
+    out
+}
+
+fn pick(d: &DispatchDecision) -> (ProviderKind, &str, EffortLevel) {
+    (
+        d.provider.unwrap(),
+        d.model.as_deref().unwrap(),
+        d.effort.unwrap(),
+    )
+}
+
+#[test]
+fn step_down_used_bands_start_at_their_lower_bound() {
+    for (pct, band) in [
+        (0.0, Normal),
+        (59.9, Normal),
+        (60.0, Offload),
+        (69.9, Offload),
+        (70.0, EffortDrop),
+        (77.9, EffortDrop),
+        (78.0, CrossFamilyFailover),
+        (81.9, CrossFamilyFailover),
+        (82.0, ModelDowngrade),
+        (84.9, ModelDowngrade),
+        (85.0, HardHold),
+        (100.0, HardHold),
+    ] {
+        assert_eq!(used(&mut Ladder::default(), pct), band, "{pct}");
+    }
+}
+
+#[test]
+fn step_down_weekly_gap_bands_start_above_their_bound_and_never_pass_failover() {
+    for (gap, band) in [
+        (-20.0, Normal),
+        (5.0, Normal),
+        (5.1, Offload),
+        (10.0, Offload),
+        (10.1, EffortDrop),
+        (15.0, EffortDrop),
+        (15.1, CrossFamilyFailover),
+        (80.0, CrossFamilyFailover),
+    ] {
+        assert_eq!(
+            Ladder::default().observe(Claude, 10.0, Some(gap)),
+            band,
+            "{gap}"
+        );
+    }
+    let mut ladder = Ladder::default();
+    assert_eq!(
+        ladder.observe(Claude, 72.0, Some(16.0)),
+        CrossFamilyFailover
+    );
+    assert_eq!(
+        ladder.observe(Claude, 72.0, Some(12.1)),
+        CrossFamilyFailover
+    );
+    assert_eq!(ladder.observe(Claude, 72.0, Some(12.0)), EffortDrop);
+    // An operator's Burn drops the pace signal at once but keeps the used band.
+    assert_eq!(
+        ladder.observe(Claude, 72.0, Some(16.0)),
+        CrossFamilyFailover
+    );
+    assert_eq!(ladder.observe(Claude, 72.0, None), EffortDrop);
+}
+
+#[test]
+fn step_down_releases_each_band_three_points_below_its_bound() {
+    for (index, &(band, bound)) in USED_BOUNDS_PCT.iter().enumerate() {
+        let mut ladder = Ladder::default();
+        assert_eq!(used(&mut ladder, bound), band);
+        assert_eq!(
+            used(&mut ladder, bound - 2.9),
+            band,
+            "{band:?} released early"
+        );
+        let below = index
+            .checked_sub(1)
+            .map_or(Normal, |i| USED_BOUNDS_PCT[i].0);
+        assert_eq!(
+            used(&mut ladder, bound - 3.0),
+            below,
+            "{band:?} did not release"
+        );
+        // Once released, the bound itself must be reached again.
+        assert_eq!(
+            used(&mut ladder, bound - 0.1),
+            below,
+            "{band:?} re-entered early"
+        );
+    }
+    let mut ladder = Ladder::default();
+    assert_eq!(used(&mut ladder, 90.0), HardHold);
+    assert_eq!(
+        used(&mut ladder, 2.0),
+        Normal,
+        "a quota reset releases every band"
+    );
+    // Providers do not share bands.
+    assert_eq!(used(&mut ladder, 90.0), HardHold);
+    assert_eq!(ladder.observe(Codex, 83.0, None), ModelDowngrade);
+}
+
+#[test]
+fn step_down_effort_drops_one_notch_and_stops_at_each_floor() {
+    for (effort, floor, want) in [
+        (Max, Low, Xhigh),
+        (High, Low, Medium),
+        (Medium, Low, Low),
+        (Low, Low, Low),
+        (High, Medium, Medium),
+        (Medium, Medium, Medium),
+        (Low, Medium, Low),
+        (Xhigh, High, High),
+        (High, High, High),
+        (Medium, High, Medium),
+        (Max, Xhigh, Xhigh),
+        (Xhigh, Xhigh, Xhigh),
+        (High, Xhigh, High),
+    ] {
+        assert_eq!(
+            drop_effort(effort, floor),
+            want,
+            "{effort:?} floor {floor:?}"
+        );
+    }
+    assert_eq!(work(Light).effort_floor(), Low);
+    assert_eq!(work(Standard).effort_floor(), Medium);
+    assert_eq!(work(Complex).effort_floor(), High);
+    assert_eq!(
+        Work {
+            critical: true,
+            ..work(Light)
+        }
+        .effort_floor(),
+        Xhigh
+    );
+}
+
+#[test]
+fn step_down_normal_band_changes_nothing() {
+    let routes = [(Claude, OPUS, High), (Antigravity, HELIUM, High)];
+    assert_eq!(stepped(&routes, work(Light), &[]), decision(&routes));
+}
+
+#[test]
+fn step_down_offload_moves_only_light_work_to_an_unmetered_provider() {
+    let routes = [
+        (Claude, OPUS, Medium),
+        (Codex, SOL, Medium),
+        (Bonsai, "bonsai", Low),
+    ];
+    for tier in [Trivial, Light] {
+        let light = stepped(&routes, work(tier), &[(Claude, Offload)]);
+        assert_eq!(pick(&light), (Bonsai, "bonsai", Low), "{tier:?}");
+        assert_eq!(light.reason, "step_down_offload");
+        assert_eq!(light.fallback.as_ref().unwrap().provider, Claude);
+    }
+    let standard = stepped(&routes, work(Standard), &[(Claude, Offload)]);
+    assert_eq!(standard, decision(&routes));
+}
+
+#[test]
+fn step_down_effort_drop_keeps_the_model_and_never_swaps_helium_for_neon() {
+    let routes = [(Antigravity, HELIUM, High), (Claude, OPUS, High)];
+    let hot = [(Antigravity, EffortDrop)];
+    let out = stepped(&routes, work(Standard), &hot);
+    assert_eq!(pick(&out), (Antigravity, HELIUM, Medium));
+    assert_eq!(out.reason, "step_down_effort_drop");
+    assert_eq!(out.considered_providers[0].effort, Some(Medium));
+    assert_eq!(
+        out.eligible_fallbacks[0].effort, High,
+        "a cool provider keeps its effort"
+    );
+    assert_eq!(stepped(&routes, work(Complex), &hot), decision(&routes));
+    let critical = Work {
+        critical: true,
+        ..work(Standard)
+    };
+    assert_eq!(stepped(&routes, critical, &hot), decision(&routes));
+    for band in [Offload, EffortDrop, CrossFamilyFailover] {
+        let out = stepped(&routes[..1], work(Standard), &[(Antigravity, band)]);
+        assert_eq!(out.model.as_deref(), Some(HELIUM), "{band:?}");
+    }
+    let out = stepped(
+        &routes[..1],
+        work(Standard),
+        &[(Antigravity, ModelDowngrade)],
+    );
+    assert_ne!(out.model.as_deref(), Some(NEON));
+    assert_eq!(out.model.as_deref(), Some(HYDROGEN));
+}
+
+#[test]
+fn step_down_downgrade_needs_a_served_model_and_clamps_its_effort() {
+    let routes = [(Antigravity, HELIUM, High)];
+    let run = |served: ServedEffort| {
+        let mut out = decision(&routes);
+        step_down(&mut out, work(Standard), served, |_| ModelDowngrade);
+        out
+    };
+    let out = run(&|_, _, _| None);
+    assert_eq!(pick(&out), (Antigravity, HELIUM, Medium));
+    assert_eq!(out.reason, "step_down_effort_drop");
+    let out = run(&|_, model, _| (model == HYDROGEN).then_some(Low));
+    assert_eq!(pick(&out), (Antigravity, HYDROGEN, Low));
+}
+
+#[test]
+fn step_down_lists_each_provider_model_pair_once() {
+    let routes = [
+        (Antigravity, HELIUM, High),
+        (Antigravity, NEON, Medium),
+        (Claude, OPUS, High),
+    ];
+    let out = stepped(&routes, work(Standard), &[(Antigravity, ModelDowngrade)]);
+    let all: Vec<_> = std::iter::once(out.model.as_deref().unwrap())
+        .chain(out.eligible_fallbacks.iter().map(|r| r.model.as_str()))
+        .collect();
+    assert_eq!(all, [OPUS, HYDROGEN]);
+    // Different models of one provider are separate routes.
+    let out = stepped(&routes, work(Standard), &[(Antigravity, EffortDrop)]);
+    assert_eq!(out.eligible_fallbacks.len(), 2);
+}
+
+#[test]
+fn step_down_failover_prefers_cool_helium_and_never_moves_to_neon() {
+    let hot = [(Claude, CrossFamilyFailover)];
+    let routes = [
+        (Claude, OPUS, High),
+        (Codex, SOL, High),
+        (Antigravity, HELIUM, High),
+    ];
+    let out = stepped(&routes, work(Complex), &hot);
+    assert_eq!(pick(&out), (Antigravity, HELIUM, High));
+    assert_eq!(out.reason, "step_down_cross_family_failover");
+
+    let routes = [(Claude, OPUS, High), (Antigravity, NEON, High)];
+    assert_eq!(pick(&stepped(&routes, work(Complex), &hot)).0, Claude);
+
+    let routes = [
+        (Antigravity, HELIUM, High),
+        (Codex, SOL, High),
+        (Claude, OPUS, High),
+    ];
+    let hot_two = [(Antigravity, CrossFamilyFailover), (Codex, ModelDowngrade)];
+    assert_eq!(pick(&stepped(&routes, work(Complex), &hot_two)).0, Claude);
+
+    let pinned = Work {
+        pinned: true,
+        ..work(Standard)
+    };
+    assert_eq!(
+        pick(&stepped(&routes, pinned, &hot_two)),
+        (Antigravity, HELIUM, Medium)
+    );
+}
+
+#[test]
+fn step_down_model_downgrade_is_limited_to_unpinned_light_and_standard_work() {
+    let routes = [(Claude, OPUS, High)];
+    let hot = [(Claude, ModelDowngrade)];
+    let cheap = model_for(Claude, ModelTier::Lightweight).unwrap().0;
+    for tier in [Light, Standard] {
+        let out = stepped(&routes, work(tier), &hot);
+        assert_eq!(pick(&out), (Claude, cheap, Medium));
+        assert_eq!(out.reason, "step_down_model_downgrade");
+        assert_eq!(out.considered_providers[0].model.as_deref(), Some(cheap));
+    }
+    for kept in [
+        work(Complex),
+        Work {
+            critical: true,
+            ..work(Light)
+        },
+        Work {
+            pinned: true,
+            ..work(Light)
+        },
+        // Light Claude models are not approved for ML work.
+        Work {
+            ml: true,
+            ..work(Light)
+        },
+    ] {
+        assert_eq!(pick(&stepped(&routes, kept, &hot)).1, OPUS, "{kept:?}");
+    }
+}
+
+#[test]
+fn step_down_hard_hold_removes_the_provider_even_for_critical_or_pinned_work() {
+    let strict = Work {
+        critical: true,
+        pinned: true,
+        ..work(Complex)
+    };
+    let routes = [(Claude, OPUS, Xhigh), (Antigravity, NEON, High)];
+    let out = stepped(&routes, strict, &[(Claude, HardHold)]);
+    assert_eq!(pick(&out), (Antigravity, NEON, High));
+    assert!(out.eligible_fallbacks.is_empty() && out.fallback.is_none());
+    assert!(!out.considered_providers[0].eligible);
+    assert_eq!(out.considered_providers[0].reason, "step_down_hold");
+
+    let out = stepped(&routes[..1], strict, &[(Claude, HardHold)]);
+    assert!(!out.allowed && out.provider.is_none() && out.model.is_none() && out.effort.is_none());
+    assert_eq!(out.reason, "step_down_hold");
+}
+
+fn claude_status(pct: f64) -> Value {
+    let now = Utc::now();
+    json!({"provider_pacing_modes": {"claude": "normal"}, "meters": {"claude": {
+        "ok": true, "stale": false, "as_of": now,
+        "five_hour": {"pct": 5.0, "resets_at": now + chrono::Duration::hours(4)},
+        "seven_day": {"pct": pct, "resets_at": now + chrono::Duration::hours(4)}
+    }}})
+}
+
+#[test]
+fn step_down_toggle_drives_the_refill_gate_through_hysteresis() {
+    use fw_core::slot_refill::ProviderGateDecision::{Allow, Hold};
+    let mut toggles = ToggleState::default();
+    let gate = |toggles: &ToggleState, pct: f64| {
+        let status = claude_status(pct);
+        pacing_gate_with_toggles(&status, &status, Some(toggles), "claude")
+    };
+    assert_eq!((gate(&toggles, 86.0), gate(&toggles, 83.0)), (Hold, Allow));
+    // The alias an operator toggled counts too.
+    toggles
+        .providers
+        .entry("anthropic".into())
+        .or_default()
+        .step_down_enabled = true;
+    assert_eq!(gate(&toggles, 83.0), Allow);
+    assert_eq!((gate(&toggles, 86.0), gate(&toggles, 83.0)), (Hold, Hold));
+    assert_eq!(gate(&toggles, 82.0), Allow);
+    // Turning the toggle off clears the held band.
+    assert_eq!(gate(&toggles, 86.0), Hold);
+    toggles.providers.clear();
+    assert_eq!(gate(&toggles, 83.0), Allow);
+}
+
+#[test]
+fn step_down_toggle_changes_live_dispatch_evaluate_answers() {
+    use crate::{
+        http::{BearerToken, Snapshot},
+        toggles::ToggleStore,
+    };
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-http");
+    let store = ToggleStore::new(dir.path());
+    let token = "0123456789abcdef0123456789abcdef";
+    let bearer = BearerToken::new(token).unwrap();
+    let evaluate = |pct: f64| {
+        let status = claude_status(pct);
+        let body = r#"{"task_kind":"implementation","risk_level":"low","prompt":"rename a field"}"#;
+        let request = format!(
+            "POST /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let snap = Snapshot {
+            status: &status,
+            providers: &Value::Null,
+        };
+        let response = crate::http::route_with_toggles(
+            request.as_bytes(),
+            &snap,
+            Some(&store),
+            Some(&bearer),
+            Utc::now(),
+        );
+        let answer: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(response.status, 200, "{answer}");
+        answer["considered_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider"] == "claude")
+            .unwrap()
+            .clone()
+    };
+    evaluate(86.0);
+    assert_eq!(evaluate(83.0)["eligible"], true, "off by default");
+    let patch = json!({"providers": {"claude": {"step_down_enabled": true}}});
+    store
+        .apply_patch(&serde_json::from_value(patch).unwrap(), 1)
+        .unwrap();
+    let cheap = model_for(Claude, ModelTier::Lightweight).unwrap().0;
+    let before = evaluate(20.0);
+    assert_ne!(before["model"], cheap);
+    evaluate(86.0);
+    let held = evaluate(83.0);
+    assert_eq!(
+        (&held["eligible"], &held["reason"]),
+        (&json!(false), &json!("step_down_hold"))
+    );
+    evaluate(50.0);
+    assert_eq!(evaluate(83.0)["model"], cheap);
+}

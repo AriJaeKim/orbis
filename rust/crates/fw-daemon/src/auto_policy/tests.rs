@@ -385,6 +385,7 @@
         categories.push(TaskCategory {
             id: "firmware_ops".into(),
             label: "Firmware Ops".into(),
+            classifier_label: Some("Flash or update device firmware".into()),
             allowed_providers: vec!["cloud".into(), "local".into()],
             custom: true,
         });
@@ -444,6 +445,56 @@
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_ambiguous_words_match_whole_words_and_skip_engineering_contracts() {
+        let policy = AutoPolicy::default();
+        // Saved policies and defaults both still list the bare words.
+        for word in ["ach", "contract", "patient"] {
+            assert!(policy.high_risk_rules.iter().any(|r| r.patterns.iter().any(|p| p == word)));
+        }
+        let risk = |prompt: &str| policy.classify_risk_text(prompt, prompt, &[]).risk_level;
+        for prompt in [
+            "achieve the goal", "Reach each cache", "Document the API contract",
+            "contract tests for the parser", "impatient record player",
+            "design contracts between modules", "document the type contract",
+            "change the interface contract", "version the data contract",
+        ] {
+            assert_eq!(risk(prompt), RiskLevel::Normal, "{prompt}");
+        }
+        for prompt in [
+            "ACH transfer", "Send two ACH payments", "sign contract", "Sign the contract today",
+            "review our legal contracts", "patient record", "Export the patient's records",
+            "open patient_data.csv", "Set up ACH for vendor payouts", "export the patient list",
+            "review the lease contract", "legal contract", "review the contract",
+            "sign the service contract", "Renew the service contract",
+            "Approve the service contract for signature", "cancel our service contract",
+            "compare the API contract with the vendor contract",
+            // Other rules keep prefix matching.
+            "rotate the tokens", "session handling", "update the updater", "install it", "release it",
+        ] {
+            assert_eq!(risk(prompt), RiskLevel::High, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn custom_rules_keep_prefix_matching_for_ambiguous_words() {
+        let policy = AutoPolicy {
+            high_risk_rules: vec![HighRiskRule {
+                id: "custom_words".into(),
+                domain: RiskDomain::Custom,
+                label: "Custom words".into(),
+                patterns: vec!["ach".into(), "contract".into(), "patient".into()],
+                enabled: true,
+                action: RiskAction::default(),
+            }],
+            ..AutoPolicy::default()
+        };
+        for prompt in ["achieve the goal", "Document the API contract", "wait patiently"] {
+            let risk = policy.classify_risk_text(prompt, prompt, &[]).risk_level;
+            assert_eq!(risk, RiskLevel::High, "{prompt}");
+        }
     }
 
 include!("resource_guard_tests.rs");

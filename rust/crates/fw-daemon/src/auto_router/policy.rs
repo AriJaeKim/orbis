@@ -197,17 +197,15 @@ impl AutoRoutePolicy {
 
     pub(crate) fn excludes_ml_endpoint(&self, provider: &str) -> bool {
         self.claude_ml_context_isolation
+            && crate::runner::targets::ml_model(provider).is_none()
             && self.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider))
     }
 
     pub(crate) fn excludes_ml_target(&self, provider: &str, model: Option<&str>) -> bool {
-        self.excludes_ml_endpoint(provider)
-            || (self.claude_ml_context_isolation
-                && self
-                    .task
-                    .as_ref()
-                    .is_some_and(crate::dispatch_eval::DispatchEvalRequest::has_ml_context)
-                && model.is_some_and(crate::dispatch_eval::ml_isolation::is_claude_identifier))
+        use crate::dispatch_eval::ml_isolation::is_claude_identifier;
+        self.claude_ml_context_isolation && self.ml_isolation()
+            && (is_claude_identifier(provider) || model.is_some_and(is_claude_identifier))
+            && !crate::runner::targets::ml_target(provider, model.unwrap_or_default())
     }
 
     pub(crate) fn explicit_ml_exclusion(

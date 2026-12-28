@@ -124,7 +124,7 @@ fn dispatch_evaluate_http_routing_escalation_reserve_blind_review_and_fail_close
     assert_eq!(b["escalated_risk"], true);
     assert_eq!(b["effective_risk"], "high");
     assert_eq!(b["provider"], "claude");
-    assert_eq!(b["model"], "claude-opus-5-5");
+    assert_eq!(b["model"], "claude-opus-5-6");
     assert_eq!(b["effort"], "high");
 
     // 2. Mechanical small fix -> lightweight instead of flagship.
@@ -143,7 +143,7 @@ fn dispatch_evaluate_http_routing_escalation_reserve_blind_review_and_fail_close
     assert_eq!(b["allowed"], true);
     assert_eq!(b["escalated_risk"], false);
     assert_eq!(b["provider"], "antigravity");
-    assert_eq!(b["model"], "gemini-helium");
+    assert_eq!(b["model"], "gemini-4-hydrogen");
     assert_eq!(b["effort"], "low");
     assert_ne!(b["model"], "gemini-4-blocked");
 

@@ -220,7 +220,7 @@ pub(super) fn allows_saved_route(
         // Auto supplies a default model per eligible provider. Explicit pins and
         // the Complex tier still require the model admitted for that route.
         task_target(route, provider).is_some_and(|(id, _)| {
-            id == model || (rule.tier != TaskTier::Complex && rule.model == "auto")
+            id == model || (!rule.is_pro() && !matches!(rule.tier,TaskTier::Complex|TaskTier::Deep|TaskTier::Critical) && rule.model == "auto")
         })
     })
 }
@@ -339,7 +339,8 @@ pub(super) fn select_provider(
                 .expect("auto_route_policy initialized for auto");
             let inferred_opt = requested_model
                 .as_deref()
-                .and_then(infer_provider_from_model);
+                .and_then(infer_provider_from_model)
+                .filter(|provider| !policy.excludes_ml_target(provider,requested_model.as_deref()));
 
             if policy.is_high_risk {
                 let cloud_inferred = inferred_opt.filter(|p| {
@@ -478,11 +479,10 @@ pub(super) fn select_provider(
         prompt_fast_path::default_effort(req.thread_id.as_deref(), &provider, resolved_model.as_deref())
             .map(str::to_owned)
     });
-    let effort = match resolved_model.as_deref() {
-        Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>
-            fw_core::direct_cli_runner::agy_effort(model, effort.as_deref()).map(str::to_owned),
-        _ => effort,
-    };
+    let tier = configured_rule.as_ref().map(|rule| rule.tier).unwrap_or_else(|| {
+        if cloud_risk == RiskLevel::High { TaskTier::Deep } else { TaskTier::Standard }
+    });
+    let effort = crate::dispatch_eval::effort_matrix::explicit_gemini_effort(resolved_model.as_deref(), effort, tier);
     Ok(SelectedProvider {
         target: PromptTarget {
             provider,
