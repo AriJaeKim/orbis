@@ -26,6 +26,8 @@ type Reply = (u16, Value);
 const MAX_PR_URL_BYTES: usize = 256;
 /// Wait for a writer while reading unpublished records.
 const PENDING_READ_TIMEOUT_MS: u64 = 1_000;
+/// Attempts at a claim while other claims keep ending under it.
+const MAX_ENDED_RETRIES: usize = 4;
 
 fn refusal(code: &str) -> Reply {
     (503, json!({"error": {"code": code}}))
@@ -56,6 +58,8 @@ struct Leading<'a> {
     node: Option<String>,
     claim: bool,
     refused: Cell<Option<&'static str>>,
+    /// A claim ended here that the log still holds, so nothing was changed.
+    unretired: Cell<bool>,
 }
 
 impl Leading<'_> {
@@ -69,6 +73,16 @@ impl Leading<'_> {
             return self.refuse("lease_fenced");
         }
         Ok(())
+    }
+    /// Whether the log holds a claim, other than on `id`, that this ledger does not.
+    fn holds_ended(&self, tx: &Transaction, id: &str) -> Result<bool> {
+        let mut ended = tx.prepare("SELECT 1 FROM backlog_items WHERE id=? AND claim_lease_id IS NULL")?;
+        for (other, held) in &self.lead.items {
+            if other != id && held.lease_id.is_some() && ended.exists([other])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -91,6 +105,12 @@ impl Staging for Leading<'_> {
     /// Also refuses, and so rolls the change back, if its record would not fit.
     fn stage(&self, tx: &Transaction, id: &str, prior: Option<String>, now: DateTime<Utc>) -> Result<()> {
         self.still_leads()?;
+        // A claim can end after `retire`. Publishing a grant beside its held
+        // record would let a successor restore both.
+        if self.claim && self.holds_ended(tx, id)? {
+            self.unretired.set(true);
+            return Err(Error::Unavailable);
+        }
         let mut next = record(tx, id, now.timestamp_millis())?;
         // The new version commits with the change, so a crash before `flush`
         // cannot leave the change under the version of an earlier one.
@@ -149,39 +169,53 @@ pub(super) fn execute(
     if !flush(balancer, &shared, &lead, clock)? {
         return Ok(refusal("replication_unconfirmed"));
     }
-    // The flush may have added records, so read them again.
-    let Some(lead) = balancer.leadership().filter(|next| next.term == lead.term) else {
-        return Ok(refusal("lease_fenced"));
-    };
-    if !with(&shared, |tx| adopt(tx, &lead, clock))? {
-        return Ok(refusal("leader_ledger_diverged"));
-    }
-    if !retire(balancer, &shared, &lead, clock)? {
-        return Ok(refusal("replication_unconfirmed"));
-    }
-    let Some(lead) = balancer.leadership().filter(|next| next.term == lead.term) else {
-        return Ok(refusal("lease_fenced"));
-    };
-    let node = match caller {
-        Caller::Local => Some(lead.node_id.clone()),
-        Caller::Peer { host, .. } => lead.peers.get(host).cloned(),
-    };
     let claim = matches!(op, Op::Claim | Op::ClaimNext);
-    // A later leader could not tell an outsider apart from any other computer.
-    if claim && node.is_none() {
-        return Ok((409, json!({"error": "claimant_outside_group"})));
-    }
-    if let Some(node) = node.as_deref().filter(|_| claim)
-        && let Some(mut reply) = with(&shared, |tx| retried(tx, op, id, &request, &caller, node, clock))?
-    {
-        reply.1["leader_epoch"] = json!(lead.term);
-        return Ok(reply);
-    }
-    let log = Leading { balancer, lead: &lead, node, claim, refused: Cell::new(None) };
-    let done = distributed_claims::execute_staged(&*shared, op, id, request, caller, clock, &log);
-    if let Some(code) = log.refused.get() {
-        return Ok(refusal(code));
-    }
+    let mut attempts = 0..MAX_ENDED_RETRIES;
+    let (lead, done) = loop {
+        if attempts.next().is_none() {
+            return Ok(refusal("replication_unconfirmed"));
+        }
+        // The flush or an earlier attempt may have changed records, so read them again.
+        let Some(lead) = balancer.leadership().filter(|next| next.term == lead.term) else {
+            return Ok(refusal("lease_fenced"));
+        };
+        if !with(&shared, |tx| adopt(tx, &lead, clock))? {
+            return Ok(refusal("leader_ledger_diverged"));
+        }
+        if !retire(balancer, &shared, &lead, clock)? {
+            return Ok(refusal("replication_unconfirmed"));
+        }
+        let Some(lead) = balancer.leadership().filter(|next| next.term == lead.term) else {
+            return Ok(refusal("lease_fenced"));
+        };
+        let node = match caller {
+            Caller::Local => Some(lead.node_id.clone()),
+            Caller::Peer { host, .. } => lead.peers.get(host).cloned(),
+        };
+        // A later leader could not tell an outsider apart from any other computer.
+        if claim && node.is_none() {
+            return Ok((409, json!({"error": "claimant_outside_group"})));
+        }
+        if let Some(node) = node.as_deref().filter(|_| claim)
+            && let Some(mut reply) = with(&shared, |tx| retried(tx, op, id, &request, &caller, node, clock))?
+        {
+            reply.1["leader_epoch"] = json!(lead.term);
+            return Ok(reply);
+        }
+        #[cfg(test)]
+        seam::reach(seam::At::Retired);
+        let log = Leading {
+            balancer, lead: &lead, node, claim, refused: Cell::new(None), unretired: Cell::new(false),
+        };
+        let done = distributed_claims::execute_staged(&*shared, op, id, request.clone(), caller, clock, &log);
+        if log.unretired.get() {
+            continue;
+        }
+        if let Some(code) = log.refused.get() {
+            return Ok(refusal(code));
+        }
+        break (lead, done);
+    };
     let (status, mut body) = done?;
     if status != 200 {
         return Ok((status, body));
@@ -545,6 +579,8 @@ pub(crate) fn pending_records(dir: &Path, term: u64) -> Result<Vec<(String, Clai
 pub(crate) mod seam {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum At {
+        /// After ended claims were published, before the change.
+        Retired,
         /// After any git probe, before the change.
         Mutate,
         /// After the change committed, before it is replicated.

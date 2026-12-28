@@ -361,15 +361,21 @@ discards completions that no other database has applied, so keep the current
 leader as Main and reconcile it first.
 
 1. Finish or release the live claims.
-2. While the daemons still run, make the current lease leader the fixed Main. It
-   is the computer whose `local.node_id` in `failover-leases.json` equals
-   `local.lease.owner_node`. Run `fleet-watch backlog main local` on it, and
-   `fleet-watch backlog main COMPUTER` naming it on each other one. Older versions
-   do not know `lease_leader`. Then reconcile its ledger: each entry in
-   `local.lease.backlog.items` of its `failover-leases.json` that has a `receipt`
-   must be `done` or `dropped` in its backlog. Close any that is not, with that
-   receipt (`POST /v1/backlog/{id}/close`). A new leader applies the log only on a
-   claim request, so it can be behind until then.
+2. While the daemons still run and `lease_leader` is still set, make the current
+   lease leader apply its log. It is the computer whose `local.node_id` in
+   `failover-leases.json` equals `local.lease.owner_node`. A new leader applies
+   the log only on a claim request, so its backlog can be behind until then. On
+   it, run `fleet-watch backlog release ID --lease none` for any item in
+   `local.lease.backlog.items`. No lease is `none`, so HTTP 409 (`lease_mismatch`,
+   `lease_expired` or `already_terminal`) is expected: the log was applied before
+   the request was refused. HTTP 503 means that the log was not fully applied.
+   Stop and resolve it before you continue.
+
+   Then make that computer the fixed Main: run `fleet-watch backlog main local`
+   on it, and `fleet-watch backlog main COMPUTER` naming it on each other one.
+   Older versions do not know `lease_leader`. Check that each entry in
+   `local.lease.backlog.items` that has a `receipt` is `done` or `dropped` in its
+   backlog. If one is not, do not continue.
 3. Stop every member.
 4. On each, back up `failover-leases.json` and `backlog.sqlite3`.
 5. On each, delete only the `backlog` field of `local.lease` in
@@ -387,8 +393,9 @@ leader as Main and reconcile it first.
    release them with `force` on that computer.
 9. Downgrade every member, then start them.
 
-The `identity_hash` and `record` columns stay in `backlog.sqlite3`. Older
-versions ignore them.
+The `identity_hash` column, its `keep_identity` trigger and the empty
+`replicated_claims` table stay in `backlog.sqlite3`. Older versions do not use
+them.
 
 ## Check results
 

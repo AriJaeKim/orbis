@@ -279,3 +279,60 @@ fn a_reservation_leaves_room_for_the_real_size_of_an_unpublished_claim() {
     assert!(!has_claim(&a, "backlog", "launch"));
     assert_eq!(status, 200, "{body}");
 }
+
+/// The same item on every member, holding `paths` wide paths under `src/`.
+fn scoped(members: [&WorkloadBalancer; 2], title: &str, paths: usize) -> String {
+    let entry = Entry {
+        repo: "orbis".into(),
+        title: title.into(),
+        file_scope: (0..paths).map(|n| format!("src/{n:02}/{}", "p".repeat(200))).collect(),
+        ..Entry::default()
+    };
+    let [id, _] = members
+        .map(|node| Ledger::shared(node.state_dir()).unwrap().lock().unwrap().upsert(&entry).unwrap());
+    id
+}
+
+#[test]
+fn a_claim_that_ends_after_retirement_is_published_before_an_overlapping_grant() {
+    let (a, b) = pair();
+    enable(&a, 0);
+    enable(&b, 0);
+    let [first, second] = ["first", "second"].map(|title| scoped([&a, &b], title, 1));
+    let (status, body) = claim(&a, &first);
+    assert_eq!(status, 200, "{body}");
+    let (racing, ended) = (a.clone(), first.clone());
+    seam::once(At::Retired, move || {
+        database(&racing)
+            .execute("UPDATE backlog_items SET claim_expires_at=0 WHERE id=?", [ended])
+            .unwrap();
+    });
+    let (status, body) = claim(&a, &second);
+    assert_eq!(status, 200, "{body}");
+    let log = lease(&b).backlog.unwrap();
+    assert!(log.items[&first].lease_id.is_none(), "both overlapping claims are held");
+    assert!(log.items[&second].lease_id.is_some());
+}
+
+#[test]
+fn a_reservation_cannot_use_the_room_of_an_unpublished_release() {
+    let (a, b) = pair();
+    enable(&a, 0);
+    enable(&b, 0);
+    let id = scoped([&a, &b], "wide", 50);
+    let (status, first) = claim(&a, &id);
+    assert_eq!(status, 200, "{first}");
+    let racing = a.clone();
+    let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = refused.clone();
+    seam::once(At::Publish, move || {
+        // Too little for the reserves of the held claim, plenty without its paths.
+        fill(&racing, 2_000);
+        seen.set(racing.reserve_launch("backlog", "launch", 1).is_err());
+    });
+    let request = json!({"lease_id": first["lease_id"], "claim_fence_epoch": 1});
+    let (status, body) = local(&a, &format!("{id}/release"), &request);
+    assert!(refused.get());
+    assert!(!has_claim(&a, "backlog", "launch"));
+    assert_eq!(status, 200, "{body}");
+}

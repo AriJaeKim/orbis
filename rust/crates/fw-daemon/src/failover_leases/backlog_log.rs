@@ -210,14 +210,19 @@ impl Lease {
     }
 
     /// Whether a schedule reservation on this lease still lets claims settle.
-    /// `pending` are records committed but not yet published, counted at their
-    /// real size. One more claim may be staging, so keep room for it too.
+    /// `pending` are records committed but not yet published. The log must have
+    /// room both with and without them, at their real size: a successor of an
+    /// unpublished release still holds the larger claim. One more claim may be
+    /// staging, so keep room for it too.
     pub(super) fn leaves_claim_room(&self, pending: Vec<(String, ClaimRecord)>) -> bool {
+        let roomy = |lease: &Self| {
+            lease.backlog.as_ref().is_none_or(|log| lease.leaves_room(ClaimLog::live(&log.items) + 2))
+        };
         let mut next = self.clone();
-        let Some(log) = next.backlog.as_mut() else { return true };
-        log.items.extend(pending);
-        let spare = ClaimLog::live(&log.items) + 2;
-        next.leaves_room(spare)
+        if let Some(log) = next.backlog.as_mut() {
+            log.items.extend(pending);
+        }
+        roomy(self) && roomy(&next)
     }
 }
 
