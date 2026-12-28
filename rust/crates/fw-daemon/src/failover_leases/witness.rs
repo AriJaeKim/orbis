@@ -40,6 +40,8 @@ const MAX_REPLY_BYTES: usize = 2 * MAX_BYTES + MAX_HEAD_BYTES;
 const MAX_SIGNING_SKEW: TimeDelta = TimeDelta::minutes(5);
 const GITHUB_API: &str = "https://api.github.com";
 const LEASE_PATH: &str = "lease.json";
+/// Wait after a failed attempt to write the first record of a healthy group.
+const RECORD_RETRY_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WitnessError {
@@ -109,6 +111,9 @@ impl Fence {
         let failed = |e| eprintln!("fw-daemon: failover witness unavailable: {e:?}");
         let group = cluster(&next.members);
         let record = store.read(&group).map_err(failed).ok()?;
+        if record.is_none() {
+            self.forget_witness_record();
+        }
         let read_ms = self.boot_ms()?;
         let mut newest = old.epoch;
         let mut current = false;
@@ -180,7 +185,9 @@ impl Fence {
         let Ok(mut recorded) = self.witness_recorded.lock() else {
             return;
         };
-        if recorded.as_deref() == Some(group.as_str()) {
+        let now_ms = self.boot_ms().unwrap_or(0);
+        // The caller holds `outgoing`, so a store that keeps failing is not asked every time.
+        if recorded.0.as_deref() == Some(group.as_str()) || now_ms < recorded.1 {
             return;
         }
         let Ok(body) = serde_json::to_vec(next) else {
@@ -191,9 +198,19 @@ impl Fence {
             record => store.swap(&group, record.as_ref().map(|r| r.tag.as_str()), &body),
         });
         match written {
-            Ok(true) => *recorded = Some(group),
-            Ok(false) => {}
-            Err(e) => eprintln!("fw-daemon: failover witness unavailable: {e:?}"),
+            Ok(true) => *recorded = (Some(group), 0),
+            Ok(false) => recorded.1 = now_ms.saturating_add(RECORD_RETRY_MS),
+            Err(e) => {
+                recorded.1 = now_ms.saturating_add(RECORD_RETRY_MS);
+                eprintln!("fw-daemon: failover witness unavailable: {e:?}");
+            }
+        }
+    }
+
+    /// The record may be gone, so the next healthy replication looks again.
+    pub(super) fn forget_witness_record(&self) {
+        if let Ok(mut recorded) = self.witness_recorded.lock() {
+            recorded.0 = None;
         }
     }
 

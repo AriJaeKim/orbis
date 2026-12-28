@@ -109,7 +109,7 @@ impl ConflictPolicy {
 }
 
 /// Slash-separated paths without `.` parts or a trailing slash. `.` alone is the whole repository.
-pub(super) fn normalize(paths: &[String]) -> Result<Vec<String>> {
+pub(crate) fn normalize(paths: &[String]) -> Result<Vec<String>> {
     if paths.len() > MAX_PATHS {
         return Err(Error::Invalid);
     }

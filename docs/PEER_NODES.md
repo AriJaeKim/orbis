@@ -308,8 +308,15 @@ only when leadership does. Send it back to have a request from before a
 replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
 `claim_fence_epoch` is refused with 409 `stale_fencing_token`.
 
-- Every member needs the same items under the same IDs, repositories and titles.
-  Items are not copied. A difference refuses claims with `leader_ledger_diverged`.
+- Every member needs the same items under the same IDs. Items are not copied.
+  An item is matched by the repository and title it was created with, or had
+  when this version first opened the ledger, so a later retitle changes nothing.
+  A different item under the same ID refuses claims with `leader_ledger_diverged`.
+- A held claim carries its file scope. A new leader uses the holder's paths.
+- Only members of the failover group can claim. Another linked computer gets
+  HTTP 409 `claimant_outside_group`.
+- While a completion is unconfirmed, its branch and pull request number stay
+  reserved. A new item that uses either one is refused until it is settled.
 - Without a lease holder, claims are refused (`lease_fenced`). Two computers need
   a witness to replace an offline leader.
 - `replication_unconfirmed` means that a successor did not confirm. Retry after
@@ -332,7 +339,8 @@ replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
 - Only the leader's ledger is current. Lists on other computers can lag.
 - The lease and the witness store hold a SHA-256 digest of each lease ID, not
   the ID. They do hold worker names, pull request links and receipts.
-- Claims get 96 KiB of the 192 KiB lease. That is about 40 live claims at once.
+- Claims get 96 KiB of the 192 KiB lease. That is about 40 live claims at once. Long
+  file scopes on held claims lower that number.
   Entries are never removed, so over the life of a log it is a few hundred
   items, fewer if most are completed. An expired or closed claim stops counting
   as live at the next claim request. A new claim that does not fit, including
@@ -343,22 +351,32 @@ replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
 - To opt out, run `fleet-watch backlog main clear` or choose a fixed Main.
 
 A lease that has a claim log keeps it, and older versions cannot read it. To
-downgrade, convert the whole group while it is stopped. Keep
-`failover-leases.json`: it holds the members, the schedule reservations that stop
-a launch from running twice, and the lease epoch.
+downgrade, convert the whole group. Keep `failover-leases.json`: it holds the
+members, the schedule reservations that stop a launch from running twice, and
+the lease epoch.
 
-1. Finish or release the live claims, then stop every member.
-2. On each, back up `failover-leases.json` and `backlog.sqlite3`.
-3. On each, delete only the `backlog` field of `local.lease` in
+1. Finish or release the live claims.
+2. While the daemons still run, run `fleet-watch backlog main clear`, or set a
+   fixed Main, on each computer. Older versions do not know `lease_leader`.
+3. Stop every member.
+4. On each, back up `failover-leases.json` and `backlog.sqlite3`.
+5. On each, delete only the `backlog` field of `local.lease` in
    `failover-leases.json`. Leave every other field as it is.
-4. On each, remove the replication state from `backlog.sqlite3`:
+6. If you use a witness, its record holds the same lease. Delete only its
+   top-level `backlog` field and keep every other field, including `claims`.
+   The record is `lease.json` on the `orbis-lease-<group>` branch of the GitHub
+   repository, or the `orbis-lease-<group>.json` object in the R2 bucket. Do not
+   delete the record: a computer that was not the active owner does not take over
+   without it.
+7. On each, remove the replication state from `backlog.sqlite3`:
    `DELETE FROM replicated_claims;`
-5. A computer that took over a claim holds only the digest of its lease ID, so
+8. A computer that took over a claim holds only the digest of its lease ID, so
    an older version cannot renew or complete it. Let those claims expire, or
    release them with `force` on that computer.
-6. On each, run `fleet-watch backlog main clear`, or set a fixed Main. Older
-   versions do not know `lease_leader`.
-7. Downgrade every member, then start them.
+9. Downgrade every member, then start them.
+
+The `identity_hash` and `record` columns stay in `backlog.sqlite3`. Older
+versions ignore them.
 
 ## Check results
 

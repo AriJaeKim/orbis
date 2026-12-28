@@ -174,6 +174,12 @@ pub(super) fn follow_clock(tx: &Transaction) -> rusqlite::Result<()> {
             "UPDATE backlog_items SET claim_expires_at=claim_expires_at+? WHERE claim_lease_id IS NOT NULL",
             [step],
         )?;
+        // An unconfirmed change keeps the claim it may put back.
+        tx.execute(
+            "UPDATE replicated_claims SET prior=json_set(prior,'$[4]',json_extract(prior,'$[4]')+?)
+             WHERE json_extract(prior,'$[4]') IS NOT NULL",
+            [step],
+        )?;
         eprintln!("fw-daemon: clock_step_detected delta_ms={step}; moved {moved} backlog lease expiries");
     }
     if change != ClockChange::None {

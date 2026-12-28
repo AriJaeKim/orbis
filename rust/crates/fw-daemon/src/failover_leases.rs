@@ -36,6 +36,8 @@ pub(crate) mod tests;
 mod backlog_log_tests;
 #[cfg(test)]
 mod backlog_review_tests;
+#[cfg(test)]
+mod backlog_takeover_tests;
 use backlog_log::ClaimLog;
 
 /// A standby waits this long after it received a lease before it takes over.
@@ -304,8 +306,9 @@ pub(crate) struct Fence {
     seen: Mutex<Option<Seen>>,
     witness: Option<Arc<dyn witness::WitnessClient>>,
     witness_seen: Mutex<Option<WitnessSeen>>,
-    /// The group whose witness record `record_claim_history` has seen to.
-    witness_recorded: Mutex<Option<String>>,
+    /// The group whose witness record `record_claim_history` has seen to, and the
+    /// boot time before which it does not try again after a failure.
+    witness_recorded: Mutex<(Option<String>, u64)>,
 }
 
 impl Fence {
@@ -328,7 +331,7 @@ impl Fence {
             // Tests must not reach a store configured on the developer's computer.
             witness: if cfg!(test) { None } else { witness::from_env() },
             witness_seen: Mutex::new(None),
-            witness_recorded: Mutex::new(None),
+            witness_recorded: Mutex::default(),
         }
     }
 

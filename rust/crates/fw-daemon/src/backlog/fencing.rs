@@ -1,6 +1,6 @@
 //! Stale-write fencing: one high-water mark per database for lease epochs, and a
 //! token per claim of an item.
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,23 +52,67 @@ pub(super) fn migrate_claims(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS replicated_claims (
             item_id TEXT PRIMARY KEY REFERENCES backlog_items(id),
             term INTEGER NOT NULL, rev INTEGER NOT NULL, node TEXT, acked INTEGER NOT NULL,
-            prior TEXT, unreported INTEGER NOT NULL DEFAULT 0, staged TEXT
+            prior TEXT, unreported INTEGER NOT NULL DEFAULT 0, staged TEXT, record TEXT
         );",
     )?;
-    let missing = || {
-        conn.prepare("SELECT 1 FROM pragma_table_info('backlog_items') WHERE name='claim_fence_epoch'")?
-            .exists([])
+    let missing = |(table, column, _): &(&str, &str, &str)| {
+        conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")?
+            .exists([table, column])
             .map(|found| !found)
     };
-    if !missing()? {
+    let mut needed = false;
+    for column in &ADDED_COLUMNS {
+        needed |= missing(column)?;
+    }
+    if !needed {
         return Ok(());
     }
-    // Another process may have added it while this one waited for the lock.
+    // Another process may have added them while this one waited for the lock.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if missing()? {
-        tx.execute_batch("ALTER TABLE backlog_items ADD COLUMN claim_fence_epoch INTEGER NOT NULL DEFAULT 0")?;
+    for added @ (table, column, declaration) in &ADDED_COLUMNS {
+        if missing(added)? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"))?;
+            if *column == "identity_hash" {
+                backfill_identity(&tx)?;
+            }
+        }
     }
     tx.commit()
+}
+
+const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
+    ("backlog_items", "claim_fence_epoch", "INTEGER NOT NULL DEFAULT 0"),
+    ("backlog_items", "identity_hash", "TEXT"),
+    ("replicated_claims", "record", "TEXT"),
+];
+
+/// Fixes what each existing ID means from its title now, once. Then the column
+/// cannot change.
+fn backfill_identity(tx: &Transaction) -> rusqlite::Result<()> {
+    let guard: Option<String> = tx
+        .query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='keep_terminal'", [], |r| r.get(0))
+        .optional()?;
+    if guard.is_some() {
+        tx.execute_batch("DROP TRIGGER keep_terminal")?;
+    }
+    let rows = tx
+        .prepare("SELECT seq,repo,title FROM backlog_items")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (seq, repo, title) in rows {
+        tx.execute(
+            "UPDATE backlog_items SET identity_hash=?2 WHERE seq=?1",
+            rusqlite::params![seq, super::replication::digest(&repo, &title)],
+        )?;
+    }
+    if let Some(guard) = guard {
+        tx.execute_batch(&guard)?;
+    }
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS keep_identity BEFORE UPDATE OF identity_hash ON backlog_items
+         WHEN OLD.identity_hash IS NOT NULL AND NEW.identity_hash IS NOT OLD.identity_hash
+         BEGIN SELECT RAISE(ABORT,'immutable identity'); END;",
+    )
 }
 
 /// Goes up by one with every claim of an item, and never down.

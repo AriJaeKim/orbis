@@ -176,6 +176,12 @@ fn apply(tx: &Transaction, mut todos: BTreeMap<String, Entry>) -> Result<bool> {
         if normalize_repo(&entry.repo)? != row.get::<_, String>(6)? {
             return Err(Error::Conflict);
         }
+        let reserved = replication::reserved_key(
+            tx, &normalize_repo(&entry.repo)?, entry.branch.as_deref(), entry.pr_number)?;
+        if reserved.is_some() {
+            degraded = Some("queue_conflict_or_capacity");
+            continue;
+        }
         match tx.execute(
             "UPDATE backlog_items SET title=?,priority=coalesce(?,'P2'),owner=?,source=?,notes=?,
             branch=?,worktree=?,pr_number=?,head_sha=?,status='todo',updated_at=? WHERE id=?",

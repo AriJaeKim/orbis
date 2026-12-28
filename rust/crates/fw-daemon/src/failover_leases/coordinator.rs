@@ -291,6 +291,10 @@ impl WorkloadBalancer {
                 return None;
             }
         }
+        // A member that returns may find the witness record gone.
+        if missing.is_some() {
+            f.forget_witness_record();
+        }
         let state = f.observe(&group, &views)?;
         let missing = missing.and_then(|k| state.peers.get(k)).map(String::as_str);
         let unwitnessed = missing.is_some() && state.peers.len() == 1 && !state.has_handoff(missing)

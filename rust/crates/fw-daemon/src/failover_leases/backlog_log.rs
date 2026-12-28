@@ -73,6 +73,9 @@ pub(crate) struct ClaimRecord {
     pub(crate) pr_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) receipt: Option<String>,
+    /// The holder's normalized file scope, while the claim is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<Vec<String>>,
     /// Head commit of the completed work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) head_sha: Option<String>,
@@ -84,7 +87,7 @@ impl ClaimRecord {
     }
 
     /// Whether every ledger can apply this record from a log at term `newest`.
-    fn valid(&self, newest: u64) -> bool {
+    pub(crate) fn valid(&self, newest: u64) -> bool {
         let bounded = |text: &Option<String>, max: usize| {
             text.as_ref().is_none_or(|t| !t.is_empty() && t.len() <= max)
         };
@@ -100,6 +103,10 @@ impl ClaimRecord {
             && held == self.worker.is_some()
             && held == self.ttl_ms.is_some()
             && (held || self.node.is_none())
+            && self.scope.as_ref().is_none_or(|scope| {
+                held && !scope.is_empty()
+                    && crate::backlog::file_scope::normalize(scope).is_ok_and(|normal| normal == *scope)
+            })
             && !(held && closed)
             && closed == self.receipt.is_some()
             && self.ttl_ms.is_none_or(|ttl| (0..=MAX_LEASE_TTL_S * 1000).contains(&ttl))

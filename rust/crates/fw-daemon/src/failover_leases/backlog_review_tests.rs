@@ -219,7 +219,12 @@ fn a_record_never_moves_to_another_item() {
     transfer(&a, &b);
     let renew = json!({"lease_id": first["lease_id"], "claim_fence_epoch": 1});
     assert_eq!(peer(&b, "heartbeat", &ids[0], renew).0, 200);
-    database(&b).execute("UPDATE backlog_items SET title='renamed' WHERE id=?", [&ids[0]]).unwrap();
+    database(&b)
+        .execute_batch(&format!(
+            "DROP TRIGGER keep_identity; UPDATE backlog_items SET identity_hash='0000000000000000' WHERE id='{}'",
+            ids[0]
+        ))
+        .unwrap();
     let before = claims(&b);
     let (status, body): (u16, Value) = claim(&b, &ids[1]);
     assert_eq!((status, &body["error"]["code"]), (503, &json!("leader_ledger_diverged")), "{body}");

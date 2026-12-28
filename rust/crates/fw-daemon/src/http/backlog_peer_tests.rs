@@ -37,6 +37,7 @@ fn a_linked_computer_leases_backlog_tasks_under_its_own_name() {
     assert_eq!(ask(&peer).0, 409);
     // A peer session cannot use the local route.
     assert_ne!(send(&post(&format!("/v1/backlog/{id}/release"), &peer, br#"{"force":true}"#)).0, 200);
+    server.active_peer_dispatches.store(0, std::sync::atomic::Ordering::SeqCst);
     set(json!({"backlog_main": "linked.example.org"}));
     assert_eq!(ask(&peer).0, 503);
     let (status, refused) = send(&post("/v1/backlog/claim-next", &auth(&format!("Bearer {TOKEN}")), br#"{"worker_id":"w"}"#));
