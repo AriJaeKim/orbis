@@ -9,7 +9,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 ### Linked computers & failover
 
 - **Backlog claims follow the failover lease:** When `backlog_main = lease_leader` is set, claims replicate with the active failover lease, closed tasks on a takeover host are no longer re-offered, and claim fencing numbers never decrease when merging peer records.
-- **Signed configuration archives & peer metadata reconciliation:** Linked peers sync signed configuration archives and deltas; peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead and records which peer's value won for each reconciled backlog metadata record.
+- **Signed configuration sync & peer metadata reconciliation:** Linked peers sync configuration snapshots and deltas over signed peer requests, and signed config archives can be exported and previewed on the same computer; peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead and records which peer's value won for each reconciled backlog metadata record.
 - **Cross-PC handoffs & peer routing:** Handoffs survive restarts, retry cancellation after restart, reject replayed checkpoints on expired standby copies, and clear dropped mirror flags. Peers route by measured latency and fence stale schedule writes and retries.
 
 ### Web, Desktop & Mobile
@@ -30,7 +30,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [0.7.0] - 2026-12-26
 
-**Before you upgrade:** Upgrade linked computers together. `0.7.0` failover leases last 32 seconds and `0.6.0` accepts only 45, so schedules and refills stop in a mixed group. Rolling back needs a few steps first; see the [release checklist](docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
+**Before you upgrade:** Upgrade linked computers together. `0.7.0` failover leases last 32 seconds and `0.6.0` accepts only 45, so schedules and refills stop in a mixed group. Rolling back needs a few steps first; see the [v0.7.0 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.7.0/docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
 
 ### Automatic work
 

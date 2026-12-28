@@ -93,7 +93,7 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
 
 ## 4. Upgrade to 0.8.0
 
-1. **Upgrade linked computers together.** Keep linked computers' system clocks within 5 seconds of each other (`0.8.0` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0` replicates backlog claims alongside failover leases and validates signed configuration archives. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
+1. **Upgrade linked computers together.** Keep linked computers' system clocks within 5 seconds of each other (`0.8.0` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0` replicates backlog claims alongside failover leases. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
 2. **Review Colab runtime budgets.** Single-runtime Colab starts now use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
 3. **Do not share one state directory between versions.** Stop every `0.7.0` daemon on a shared state directory before starting `0.8.0`.
 4. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.0` with the archives or installers.
