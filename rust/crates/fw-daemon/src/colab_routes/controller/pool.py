@@ -159,6 +159,7 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                 require(w.load_ledger(self.root) == self.ledger and self.ledger["active"] is None)
                 if members:
                     baseline = w._strict_object(path)
+                    require("pending" not in baseline)
                     t.lock = baseline["lock"]
                     require(t.cw.admission_owned(t.lock) and all(a["lock"] == t.lock for a in members.values()))
                 else:
@@ -244,12 +245,17 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                 _, _, members = totals(w, w._today_utc_date())
                 require(members.pop(w.PROFILE_NAME) == a)
                 end = verify(t.pilot, members)
-                require(0 <= end <= baseline["balance"])
+                require("pending" not in baseline and 0 <= end <= baseline["balance"])
                 # Settle the account delta ONCE per interval, never once per overlapping job.
                 delta = baseline["balance"] - end
                 # Carry any excess into the survivors' still-reserved interval.
                 charge = min(delta, a["committed_cu"]) if members else delta
                 settled = w._settled_ledger(self.ledger, charge)
+                # Journal the exact debit before clearing active. Recovery can tell which
+                # side of the atomic ledger replacement survived a crash.
+                pending = dict(directory=self.root.name, lease_id=self.lease,
+                               spent=settled["spent"], charge=charge)
+                w._save_json(path, dict(baseline, pending=pending))
                 w.save_ledger(self.root, settled)
                 w._save_json(path, dict(lock=t.lock, balance=baseline["balance"] - charge))
                 self.ledger = settled
@@ -271,7 +277,7 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                 # to the confirmed roster and rate can keep survivors running.
                 confirmed = {k: a for k, a in members.items() if "rate_ticks" in a}
                 balance = verify(self.transport.pilot, confirmed)
-                require(balance <= baseline["balance"] and balance > 0
+                require("pending" not in baseline and balance <= baseline["balance"] and balance > 0
                         and baseline["balance"] - balance <= reserved
                         and daily + reserved <= w._configured_cap(strict=True) + 1e-8)
                 w._write_colab_balance(balance)
@@ -360,7 +366,8 @@ def check_sessions(names):
     # Use the same pilot (and its venv) as allocation. No other runtime may be billing.
     w = warm_server(Path.cwd() / "qwen4_colab_warm_server.py")
     live, ticks, balance = meter(w.Colab().pilot)
-    require(names and not live and ticks == 0)
+    # A crash after the last ledger write can leave only an unverified receipt.
+    require(not live and ticks == 0)
     return balance
 
 

@@ -144,6 +144,24 @@ class PoolTests(unittest.TestCase):
         self.assertTrue(read(self.worker.root / "budget.json")["active"])
         self.assertNotIn(self.pin.transport.pilot.NAME, self.api.stops)
 
+    def test_interrupted_meter_commit_preserves_exact_ledger_debit(self):
+        self.api.balance = 197.
+        meter = self.root / "colab-pool" / "meter.json"
+
+        def interrupt(path, doc):
+            if path == meter and "pending" not in doc:
+                raise OSError("meter write interrupted")
+            put(path, doc)
+
+        with patch.object(self.worker.module, "_save_json", interrupt), self.assertRaises(OSError):
+            self.worker.settle()
+        self.assertEqual(read(meter)["balance"], 200.)
+        self.assertEqual(read(meter)["pending"], dict(directory=self.worker.root.name,
+                         lease_id=self.worker.lease, spent=3., charge=3.))
+        self.assertIsNone(read(self.worker.root / "budget.json")["active"])
+        with self.assertRaises(ValueError):
+            self.pin.sample()
+
     def test_concurrent_limit_rechecked_under_lock(self):
         third = fake_runner(self.root, self.api, "a100-abliterated", 350)
         with self.assertRaises(ValueError):
@@ -257,10 +275,12 @@ class PoolTests(unittest.TestCase):
                 pool.check_sessions(["missing"])
             self.api.sessions.clear()
             self.api.extra_ticks = 1
-            with self.assertRaises(ValueError):
-                pool.check_sessions(["missing"])
+            for names in (["missing"], []):
+                with self.assertRaises(ValueError):
+                    pool.check_sessions(names)
             self.api.extra_ticks = 0
             self.assertEqual(pool.check_sessions(["missing"]), self.api.balance)
+            self.assertEqual(pool.check_sessions([]), self.api.balance)
 
     def test_failed_new_after_allocation_stops_and_charges_remote(self):
         self.worker.settle()

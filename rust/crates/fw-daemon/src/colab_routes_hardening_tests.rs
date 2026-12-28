@@ -266,13 +266,16 @@ fn pinned_lock_requires_dead_owner_and_confirmed_remote_absence() {
         assert_eq!(code, expected, "{body}");
         assert_eq!(lock.exists(), expected == 409);
         let ledger = serde_json::from_slice::<Value>(&fs::read(&budget).unwrap()).unwrap();
+        let balance = crate::colab_keepwarm::read_colab_balance_for_dir(toggles.parent().unwrap());
         if expected == 200 {
+            assert_eq!(balance, Some(96.5));
             assert_eq!(body["lock_held"], false);
             assert!(ledger["active"].is_null());
             assert_eq!(ledger["spent"], 9.5);
             assert_eq!(ledger["daily_spent"], 5.5);
             assert_eq!(body["daily_settled_cu"], 15.5);
         } else {
+            assert_eq!(balance, None);
             assert_eq!(ledger, original);
         }
     }

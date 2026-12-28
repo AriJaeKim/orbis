@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date
 
 
 def require(ok):
@@ -29,6 +30,47 @@ def packet(model):
     body = json.loads(data)
     require(body["model"] == model and body["max_tokens"] == 256 and body["stream"] is False)
     return body
+
+
+def idle_ledgers(warm):
+    for profile in warm.PROFILES.values():
+        root = profile["root"]
+        if root == warm.ROOT:
+            continue
+        require(warm._plain_parents(root))
+        if not warm._plain_path(root, directory=True):
+            continue
+        budget = warm._strict_object(root / "budget.json")
+        for file in ("status.json", "last-result.json"):
+            doc = warm._strict_object(root / file)
+            if doc is not None:
+                require(budget is not None)
+                warm._check_status(doc)
+        if budget is None:
+            require(not warm._plain_file(root / "api_key.txt"))
+            continue
+        require(budget["active"] is None)
+        yield budget
+
+
+def _daily_total(today, ledger, receipt, others):
+    # The installed stopped-only scan cannot validate a live pool receipt. Only
+    # this pinned lease may be ready. Count settled spend across every tier.
+    active = ledger["active"]
+    require(active["pinned"] is True and receipt["lease_id"] == active["lease_id"]
+            and receipt["status"] == "ready")
+    total = 0.
+    for budget in (ledger, *others):
+        require(set(budget) == {"spent", "active", "daily_date", "daily_spent"})
+        day = budget["daily_date"]
+        require(date.fromisoformat(day).isoformat() == day <= today)
+        spent, daily = budget["spent"], budget["daily_spent"]
+        require(type(spent) in (int, float) and type(daily) in (int, float)
+                and 0 <= daily <= spent and math.isfinite(spent))
+        if day == today:
+            total += daily
+    require(math.isfinite(total))
+    return total
 
 
 def t4():
@@ -91,15 +133,19 @@ def t4():
             config = warm._strict_object(warm.RUST_TOGGLES_PATH)["provider_pacing"]["colab"]
             require(config.get("max_concurrent_runtimes", 1) == 1)
             baseline = warm._strict_object(root.parent / "colab-pool" / "meter.json")
-            require(baseline["lock"] == active["lock"])
+            require(baseline["lock"] == active["lock"] and "pending" not in baseline)
             before = baseline["balance"]
             receipt = warm._strict_object(root / "status.json")
-            require(receipt["lease_id"] == active["lease_id"] and receipt["status"] == "ready")
+            last = warm._strict_object(root / "last-result.json")
+            if last is not None:
+                warm._check_status(last)
+            daily = _daily_total(today, ledger, receipt, idle_ledgers(warm))
         else:
             require(lock["session"] == active["session"] and lock["owner"] == prefix.rstrip("-"))
             before = active["before"]
+            daily = warm._daily_total(root, today, ledger)
         require(warm._configured_cap(strict=True) == warm.CAP)
-        return warm._daily_total(root, today, ledger), before
+        return daily, before
 
     daily, before = verify()
     require(warm.valid_number(daily) and warm.valid_number(before))

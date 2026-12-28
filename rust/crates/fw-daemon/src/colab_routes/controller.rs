@@ -609,6 +609,7 @@ impl ColabController for LocalColabController {
             crate::colab_clear_lock::clear_stale_locks(
                 self.admission_lock_path.as_deref(),
                 &self.fw_dir,
+                self.toggles_path.parent(),
                 &crate::launcher_watch::is_process_alive,
                 &|names| self.runner.idle_balance(&self.python_exe, names),
             )?;
