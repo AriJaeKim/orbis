@@ -55,6 +55,25 @@ class WindowsProcessFilter(unittest.TestCase):
         run.assert_called_once()
 
 
+class PooledDailyTotal(unittest.TestCase):
+    def test_ready_pin_counts_today_across_tiers_without_rewriting_receipt(self):
+        today = "2026-12-17"
+        active = dict(lease_id="a" * 32, pinned=True)
+        ledger = dict(spent=8, daily_spent=2, daily_date=today, active=active)
+        idle = dict(spent=10, daily_spent=3, daily_date=today, active=None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            ready = dict(status="ready", lease_id=active["lease_id"])
+            path.write_text(json.dumps(ready))
+            receipt = json.loads(path.read_text())
+            others = [idle, dict(idle, daily_date="2026-12-16")]
+            self.assertEqual(bridge._daily_total(today, ledger, receipt, others), 5)
+            self.assertEqual(receipt, ready)
+            for bad in [dict(receipt, status="unverified"), dict(receipt, lease_id="b" * 32)]:
+                with self.assertRaises(RuntimeError):
+                    bridge._daily_total(today, ledger, bad, others)
+
+
 class Bounded(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -121,6 +140,44 @@ class Bounded(unittest.TestCase):
         self.assertNotIn("lock", self.sent[0])
         self.assertNotIn("private-marker", str(calls))
         self.local.request.assert_not_called()
+
+    def use_pool(self):
+        self.lock.update(owner="orbis-pool", session=None)
+        active = self.ledger["active"]
+        del active["before"]
+        active.update(lease_id="a" * 32, pinned=True, job="", committed_cu=5, rate_ticks=100, cu_per_hour=1)
+        self.t4.RUST_TOGGLES_PATH = self.t4.ROOT / "toggles.json"
+        self.t4.PROFILES = {self.t4.PROFILE_NAME: {"root": self.t4.ROOT}}
+        self.files = {
+            "toggles.json": {"provider_pacing": {"colab": {}}},
+            "meter.json": {"lock": "fixture", "balance": 2900},
+            "status.json": {"status": "ready", "lease_id": active["lease_id"]},
+            "last-result.json": None,
+        }
+        self.t4._strict_object = lambda path: self.files[path.name]
+
+    def test_t4_accepts_pinned_single_runtime_pool(self):
+        self.use_pool()
+        bridge.t4()
+        self.assertEqual(self.sent[0]["balance_before_cu"], 2900)
+        self.assertTrue(self.sent[0]["lease_verified"])
+        self.t4._daily_total.assert_not_called()
+        self.assertEqual(self.sent[1], {"completion": True})
+
+    def test_t4_pool_rejects_unverified_or_shared_lease(self):
+        self.use_pool()
+        for obj, change in [(self.lock, {"owner": "other"}),
+                            (self.files["meter.json"], {"lock": "old"}),
+                            (self.files["meter.json"], {"pending": {}}),
+                            (self.files["status.json"], {"lease_id": "old"}),
+                            (self.files["toggles.json"]["provider_pacing"]["colab"], {"max_concurrent_runtimes": 2}),
+                            (self.ledger["active"], {"pinned": False})]:
+            with patch.dict(obj, change), self.assertRaises(RuntimeError):
+                bridge.t4()
+        self.t4.local_request.assert_not_called()
+        self.ledger["active"]["committed_cu"] = 1
+        bridge.t4()
+        self.assertEqual(self.sent, [{"ready": False}])
 
     def test_manager_daily_schema_rejects_missing_or_corrupt_budget(self):
         for key in ("daily_date", "daily_spent", "spent"):

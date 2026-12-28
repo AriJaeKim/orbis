@@ -5,7 +5,9 @@ import math
 import os
 import re
 import secrets
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -103,14 +105,20 @@ def transition(w):
         yield folder / "meter.json"
 
 
-def settings(w, cap, limit):
+def settings(w, cap, limit, runtime_cap, default_cap):
     w._require_daily_cap(cap)
     config = w._strict_object(w.RUST_TOGGLES_PATH)["provider_pacing"]["colab"]
-    require(config["daily_cu_cap"] == cap and config["max_concurrent_runtimes"] == limit
-            and 2 <= limit <= 5 and not w._plain_file(w.MARKER))
+    override = config.get("per_runtime_cu_cap")
+    if override is None:
+        require(runtime_cap == default_cap)
+    else:
+        require(type(override) in (float, int) and override == runtime_cap)
+    require(config["daily_cu_cap"] == cap and config.get("max_concurrent_runtimes", 1) == limit
+            and 1 <= limit <= 5 and 1 <= runtime_cap <= 3000
+            and not w._plain_file(w.MARKER))
 
 
-def install(w, cap, limit, job):
+def install(w, cap, limit, job, runtime_cap, default_cap):
     """Use the existing server, authenticated tunnel, setup, remote watchdog and idle timer."""
     class LeaseHandler(w.Handler):
         def do_POST(self):
@@ -137,17 +145,21 @@ def install(w, cap, limit, job):
             doc = self.status()
             doc.update(lease_id=self.lease, busy=self.busy, server_pid=os.getpid())
             w._save_json(self.root / "status.json", doc)
+            if self.phase == "ready":
+                with contextlib.suppress(OSError):
+                    (self.root / "last-error.txt").unlink(missing_ok=True)
 
         def reserve(self):
             t = self.transport
             with transition(w) as path:
-                settings(w, cap, limit)
+                settings(w, cap, limit, runtime_cap, default_cap)
                 self.budget_day = w._today_utc_date()
                 daily, reserved, members = totals(w, self.budget_day)
                 require(w.PROFILE_NAME not in members and len(members) < limit)
                 require(w.load_ledger(self.root) == self.ledger and self.ledger["active"] is None)
                 if members:
                     baseline = w._strict_object(path)
+                    require("pending" not in baseline)
                     t.lock = baseline["lock"]
                     require(t.cw.admission_owned(t.lock) and all(a["lock"] == t.lock for a in members.values()))
                 else:
@@ -158,31 +170,45 @@ def install(w, cap, limit, job):
                         w._save_json(path, dict(lock=t.lock, balance=balance))
                     else:
                         require(balance <= baseline["balance"])
-                    share = min(50., (cap - daily - reserved) / (limit - len(members)), balance - reserved)
+                    share = min(runtime_cap, (cap - daily - reserved) / (limit - len(members)), balance - reserved)
                     self.daily_total = cap - share
                     self.began, self.started_utc = self.clock(), self.wall()
                     self.deadline = self.began + self.allowance()
                     require(self.remaining() > w.ALLOC_TIMEOUT + w.METER_TIMEOUT + w.SAMPLE)
                     require(self.phase == "starting")
                     self.launch_uncertain = False
+                    self.launched = False
+                    self.rejected = False
                     self.lease = uuid.uuid4().hex
                     t.pilot.NAME = w.PROFILE["session_prefix"] + self.lease
                     a = dict(lease_id=self.lease, session=t.pilot.NAME, lock=t.lock, job=job,
                              pinned=w.PROFILE_NAME == STANDING, committed_cu=share)
-                    self.ledger = dict(self.ledger, active=a)
-                    w.save_ledger(self.root, self.ledger)
+                    pending = dict(self.ledger, active=a)
+                    w.save_ledger(self.root, pending)
+                    self.ledger = pending
                     self.publish()
-                    settings(w, cap, limit)
+                    settings(w, cap, limit, runtime_cap, default_cap)
                     require(self.budget_day == w._today_utc_date())
                     def recheck():
-                        settings(w, cap, limit)
+                        settings(w, cap, limit, runtime_cap, default_cap)
                         require(self.phase == "starting" and self.budget_day == w._today_utc_date()
                                 and self.remaining() > w.ALLOC_TIMEOUT + w.METER_TIMEOUT + w.SAMPLE)
 
                         self.launch_uncertain = True
 
-                    t.allocate(before_launch=recheck)
+                    try:
+                        result = t.allocate(before_launch=recheck)
+                        if isinstance(result, subprocess.CompletedProcess):
+                            result.check_returncode()
+                    except subprocess.CalledProcessError:
+                        # The CLI may fail after creating the remote session.
+                        self.rejected = True
+                        raise
+                    except (FileNotFoundError, PermissionError):
+                        self.launch_uncertain = False
+                        raise
                     self.launch_uncertain = False
+                    self.launched = True
                     for attempt in range(METER_TRIES):
                         names, ticks, _ = meter(t.pilot)
                         require(names == {x["session"] for x in members.values()} | {t.pilot.NAME})
@@ -191,8 +217,9 @@ def install(w, cap, limit, job):
                             break
                         time.sleep(3)
                     require(0 < rate <= w.RATE * 100)
-                    a.update(rate_ticks=rate, cu_per_hour=rate / 100)
-                    w.save_ledger(self.root, self.ledger)
+                    confirmed = dict(self.ledger, active=dict(a, rate_ticks=rate, cu_per_hour=rate / 100))
+                    w.save_ledger(self.root, confirmed)
+                    self.ledger = confirmed
                 except BaseException:
                     if not members and self.ledger["active"] is None:
                         t.release()
@@ -210,17 +237,25 @@ def install(w, cap, limit, job):
                 # A timed-out launch can still appear later. Only retire that lease
                 # after observing its unique session and proving its removal.
                 if self.launch_uncertain:
-                    require(t.pilot.NAME in meter(t.pilot)[0])
-                t.pilot.colab("stop", "--session", t.pilot.NAME, timeout=30, check=False)
+                    self.launched = t.pilot.NAME in meter(t.pilot)[0]
+                    require(self.launched or self.rejected)
+                    self.launch_uncertain = False
+                if self.launched:
+                    t.pilot.colab("stop", "--session", t.pilot.NAME, timeout=30, check=False)
                 _, _, members = totals(w, w._today_utc_date())
                 require(members.pop(w.PROFILE_NAME) == a)
                 end = verify(t.pilot, members)
-                require(0 <= end <= baseline["balance"])
+                require("pending" not in baseline and 0 <= end <= baseline["balance"])
                 # Settle the account delta ONCE per interval, never once per overlapping job.
                 delta = baseline["balance"] - end
                 # Carry any excess into the survivors' still-reserved interval.
                 charge = min(delta, a["committed_cu"]) if members else delta
                 settled = w._settled_ledger(self.ledger, charge)
+                # Journal the exact debit before clearing active. Recovery can tell which
+                # side of the atomic ledger replacement survived a crash.
+                pending = dict(directory=self.root.name, lease_id=self.lease,
+                               spent=settled["spent"], charge=charge)
+                w._save_json(path, dict(baseline, pending=pending))
                 w.save_ledger(self.root, settled)
                 w._save_json(path, dict(lock=t.lock, balance=baseline["balance"] - charge))
                 self.ledger = settled
@@ -242,7 +277,7 @@ def install(w, cap, limit, job):
                 # to the confirmed roster and rate can keep survivors running.
                 confirmed = {k: a for k, a in members.items() if "rate_ticks" in a}
                 balance = verify(self.transport.pilot, confirmed)
-                require(balance <= baseline["balance"] and balance > 0
+                require("pending" not in baseline and balance <= baseline["balance"] and balance > 0
                         and baseline["balance"] - balance <= reserved
                         and daily + reserved <= w._configured_cap(strict=True) + 1e-8)
                 w._write_colab_balance(balance)
@@ -270,13 +305,18 @@ def install(w, cap, limit, job):
     w.Colab, w.Warm, w.Handler = Transport, Warm, LeaseHandler
 
 
-def main(script, action, profile, cap, limit, label):
+def warm_server(script):
     path = Path(script)
     require(path == Path.home() / ".fleet-watch" / "tools" / "qwen4_colab_warm_server.py")
     require(Path.cwd() == path.parent)
     sys.path.insert(0, ".")
     import qwen4_colab_warm_server as w
     require(Path(w.__file__) == path)
+    return w
+
+
+def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
+    w = warm_server(script)
     w.use_profile(profile)
     w._guard_root(w.ROOT)
     receipt = w.ROOT / "status.json"
@@ -292,14 +332,51 @@ def main(script, action, profile, cap, limit, label):
                 return
             time.sleep(1)
         raise ValueError("Unverified teardown")
-    settings(w, float(cap), int(limit))
+    settings(w, float(cap), int(limit), float(runtime_cap), float(default_cap))
     require(action == "start")
-    install(w, float(cap), int(limit), label)
+    install(w, float(cap), int(limit), label, float(runtime_cap), float(default_cap))
     w.serve(w.ROOT, w.PORT)
+
+
+def report_error(exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        # Avoid echoing argv. Prefer the provider diagnostic, even for binary stderr.
+        reason = (exc.stderr or "")[:2048]
+        if isinstance(reason, bytes):
+            reason = reason.decode("utf8", errors="replace")
+        message = f"exit {exc.returncode} {reason}"
+    else:
+        message = str(exc)
+    message = " ".join(message.split())
+    message = re.sub(r"(?i)https?://\S+|(?:bearer|basic|auth(?:orization)?|password|passwd|pwd|secret|token|key|credentials?|cookie)\b.*",
+                     "[redacted]", message)
+    detail = f"{type(exc).__name__}: {message}"[:240]
+    print(detail, file=sys.stderr)
+    w = sys.modules.get("qwen4_colab_warm_server")
+    if w and len(sys.argv) > 3 and getattr(w, "PROFILE_NAME", None) == sys.argv[3]:
+        with contextlib.suppress(Exception):
+            w._guard_root(w.ROOT)
+            path = w.ROOT / "last-error.txt"
+            with tempfile.NamedTemporaryFile(mode="w", dir=w.ROOT, encoding="utf8", delete=False) as tmp:
+                tmp.write(detail)
+            os.replace(tmp.name, path)
+
+
+def check_sessions(names):
+    # Use the same pilot (and its venv) as allocation. No other runtime may be billing.
+    w = warm_server(Path.cwd() / "qwen4_colab_warm_server.py")
+    live, ticks, balance = meter(w.Colab().pilot)
+    # A crash after the last ledger write can leave only an unverified receipt.
+    require(not live and ticks == 0)
+    return balance
 
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
-    except Exception:
-        sys.exit("Colab pool transition unverified")
+        if sys.argv[1] == "check-sessions":
+            print(check_sessions(sys.argv[2:]))
+        else:
+            main(*sys.argv[1:])
+    except Exception as exc:
+        report_error(exc)
+        sys.exit(1)

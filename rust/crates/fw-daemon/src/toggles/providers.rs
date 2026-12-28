@@ -111,6 +111,8 @@ impl ProviderToggleSettings {
 #[serde(deny_unknown_fields)]
 pub struct ProviderPacingSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_runtime_cu_cap: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_runtimes: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -141,6 +143,12 @@ impl ProviderPacingSettings {
 
     // Older clients could persist larger caps. Keep them effective until explicitly edited.
     pub(super) fn validate_saved(&self) -> Result<(), ToggleError> {
+        if self
+            .per_runtime_cu_cap
+            .is_some_and(|n| !validate_daily_cu_cap(n))
+        {
+            return Err(ToggleError::InvalidInput("invalid_per_runtime_cu_cap"));
+        }
         if self.max_concurrent_runtimes.is_some_and(|n| !(1..=5).contains(&n)) {
             return Err(ToggleError::InvalidInput("invalid_max_concurrent_runtimes"));
         }
@@ -214,6 +222,12 @@ impl ProviderTogglePatch {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderPacingPatch {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub per_runtime_cu_cap: Option<Option<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_runtimes: Option<u8>,
     #[serde(
@@ -261,6 +275,13 @@ pub struct ProviderPacingPatch {
 impl ProviderPacingPatch {
     /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if self
+            .per_runtime_cu_cap
+            .flatten()
+            .is_some_and(|n| !validate_daily_cu_cap(n))
+        {
+            return Err(ToggleError::InvalidInput("invalid_per_runtime_cu_cap"));
+        }
         if self.max_concurrent_runtimes.is_some_and(|n| !(1..=5).contains(&n)) {
             return Err(ToggleError::InvalidInput("invalid_max_concurrent_runtimes"));
         }

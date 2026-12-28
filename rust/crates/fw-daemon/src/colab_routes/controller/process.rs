@@ -109,7 +109,8 @@ impl StdColabProcessRunner {
             ColabError::Unavailable("colab warm-server script unavailable or redirected".into())
         })?;
 
-        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
+        let mut cmd =
+            fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         cmd.args(&spec.args);
         match (spec.action, expected_daily_cap) {
             (ColabAction::Start, Some(cap)) if validate_local_daily_cu_cap(cap) => {
@@ -131,6 +132,44 @@ impl StdColabProcessRunner {
 }
 
 impl ColabProcessRunner for StdColabProcessRunner {
+    fn idle_balance(&self, python: &str, names: &[String]) -> Option<f64> {
+        if !is_allowed_python_program(python) {
+            return None;
+        }
+        let tools = PathBuf::from(std::env::var_os(fw_core::skill_dir::HOME_ENV)?)
+            .join(".fleet-watch/tools");
+        verify_file_no_reparse(&tools.join("qwen4_colab_warm_server.py")).ok()?;
+        let mut cmd = fw_core::child_env::command(python, fw_core::child_env::Child::ModelRuntime);
+        cmd.args([
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            include_str!("pool.py"),
+            "check-sessions",
+        ])
+        .args(names)
+        .current_dir(tools)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
     fn first_start_cap(&self, fw_dir: &Path) -> Option<f64> {
         let home = std::env::var_os(fw_core::skill_dir::HOME_ENV)?;
         status::warm_runner_cap(Path::new(&home), fw_dir)
@@ -155,6 +194,7 @@ impl ColabProcessRunner for StdColabProcessRunner {
         spec: &ColabCommandSpec,
         cap: f64,
         limit: u8,
+        runtime_cap: f64,
         label: Option<&str>,
     ) -> Result<ColabCommandOutput, ColabError> {
         let home = std::env::var_os(fw_core::skill_dir::HOME_ENV).map(PathBuf::from);
@@ -171,7 +211,8 @@ impl ColabProcessRunner for StdColabProcessRunner {
             (spec.action == ColabAction::Start).then_some(cap),
             home.as_deref(),
         )?;
-        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
+        let mut cmd =
+            fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         // Only the validated warm-server tools directory is added to isolated Python's imports.
         cmd.current_dir(
             Path::new(&spec.args[3])
@@ -191,6 +232,8 @@ impl ColabProcessRunner for StdColabProcessRunner {
             &cap.to_string(),
             &limit.to_string(),
             label.unwrap_or(""),
+            &runtime_cap.to_string(),
+            &spec.tier.runtime_cap().to_string(),
         ]);
         if spec.action == ColabAction::Stop {
             return Self::execute(spec, cmd);
@@ -212,17 +255,44 @@ impl StdColabProcessRunner {
     fn serve(mut cmd: Command, dir: &Path) -> Result<ColabCommandOutput, ColabError> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let unavailable = || ColabError::Unavailable("managed Colab startup unverified".into());
-        let mut child = cmd.spawn().map_err(|_| unavailable())?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ColabError::Unavailable(format!("Colab spawn failed: {e}")))?;
+        let mut stderr = child.stderr.take().ok_or_else(unavailable)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut tail = Vec::new();
+            let mut chunk = [0; 4096];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..n]);
+                tail.drain(..tail.len().saturating_sub(COLAB_OUTPUT_CAPTURE_LIMIT));
+            }
+            let _ = tx.send(tail);
+        });
         let deadline = Instant::now() + COLAB_PROCESS_TIMEOUT;
         while Instant::now() < deadline {
             if child.try_wait().map_err(|_| unavailable())?.is_some() {
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_secs(1))
+                    && let Some(line) = String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .rev()
+                        .find(|s| !s.trim().is_empty())
+                    && let Some(reason) = sanitize_colab_error_detail(line)
+                {
+                    return Err(ColabError::Unavailable(format!(
+                        "Colab startup failed: {reason}"
+                    )));
+                }
                 return Err(unavailable());
             }
             if let Ok(Some((doc, _))) = read_strict_json_object(&dir.join("status.json"))
@@ -383,4 +453,25 @@ pub(in crate::colab_routes) fn runner_failure_message(
             format!("colab {action} failed (exit {code}); see ~/.fleet-watch/{dir}/last-error.txt")
         }
     }
+}
+
+#[test]
+fn colab_early_exit_carries_scrubbed_stderr() {
+    let dir = crate::storage::tests::TempDir::new("colab-early-exit");
+    let mut cmd = fw_core::child_env::command(
+        if cfg!(windows) { "python" } else { "python3" },
+        fw_core::child_env::Child::ModelRuntime,
+    );
+    cmd.args([
+        "-I",
+        "-c",
+        "import sys; sys.exit('ValueError: roster failed token=SECRET')",
+    ]);
+    let Err(ColabError::Unavailable(detail)) = StdColabProcessRunner::serve(cmd, dir.path()) else {
+        panic!("expected failed startup")
+    };
+    assert!(
+        detail.contains("roster failed") && !detail.contains("SECRET"),
+        "{detail}"
+    );
 }

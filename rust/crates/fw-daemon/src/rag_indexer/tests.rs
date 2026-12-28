@@ -257,6 +257,26 @@ impl AutoFixture {
 }
 
 #[test]
+fn active_binary_sync_failure_reaches_the_index_job() {
+    use crate::modular_choices::{ModularChoicesStore, RagEngineUpdate};
+    let fixture = AutoFixture::new("rag-binary-sync-failure");
+    let dir = fixture.store.state_dir();
+    let binary = crate::rag_binary_compact::BinaryCompactStore::for_state_dir(dir);
+    std::fs::create_dir_all(binary.db_path()).unwrap();
+    assert!(fixture.sync().is_ok());
+    ModularChoicesStore::new(dir)
+        .set_rag_engine(
+            &RagEngineUpdate {
+                engine: "binary_compact_1bit".into(),
+                ..Default::default()
+            },
+            1_765_200_005_000,
+        )
+        .unwrap();
+    assert_eq!(fixture.sync().err(), Some("binary_index_sync_failed"));
+}
+
+#[test]
 fn estop_suppresses_auto_sync_for_active_and_unreadable_state() {
     let fx = AutoFixture::new("rag-estop");
     let dir = fx.store.state_dir();

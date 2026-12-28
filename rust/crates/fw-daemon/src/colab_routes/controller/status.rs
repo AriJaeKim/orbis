@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Debug)]
 struct TogglesColabSettings {
     limit: u8,
+    runtime_cap: Option<f64>,
     daily_cu_cap: Option<f64>,
     daily_cu_cap_explicit: bool,
     always_active: bool,
@@ -84,6 +85,10 @@ impl LocalColabController {
             .map(|state| {
                 let (always_active, cap) = colab_settings(&state);
                 TogglesColabSettings {
+                    runtime_cap: state
+                        .provider_pacing
+                        .get("colab")
+                        .and_then(|p| p.per_runtime_cu_cap),
                     limit: state
                         .provider_pacing
                         .get("colab")
@@ -100,12 +105,18 @@ impl LocalColabController {
         if verify_dir_no_reparse(&self.fw_dir).is_err() {
             return (ColabStatus::unknown(), None);
         }
+        let admission_held = self
+            .admission_lock_path
+            .as_deref()
+            .is_some_and(|p| regular_exists_no_follow(p).unwrap_or(false));
         match fs::symlink_metadata(&self.fw_dir) {
             Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_dir() => {}
             Ok(_) => return (ColabStatus::unknown(), None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let daily_cu_cap = toggles.as_ref().and_then(|t| t.daily_cu_cap);
                 let status = ColabStatus {
+                    per_runtime_cu_cap: toggles.as_ref().and_then(|t| t.runtime_cap),
+                    lock_held: admission_held,
                     cap_cu: daily_cu_cap,
                     daily_cu_cap,
                     always_active: toggles.as_ref().is_some_and(|t| t.always_active),
@@ -123,6 +134,7 @@ impl LocalColabController {
         let mut saw_daily_ledger = false;
         let mut missing_daily_ledger = false;
         let today_utc = chrono::Utc::now().date_naive();
+        let mut latest_error = None;
         let mut readings: Vec<ProfileReading> = Vec::new();
 
         for spec in COLAB_PROFILE_SPECS {
@@ -141,6 +153,15 @@ impl LocalColabController {
                 }
             }
 
+            let error = dir.join("last-error.txt");
+            if regular_exists_no_follow(&error).unwrap_or(false)
+                && let Ok(bytes) = storage_read(&error, COLAB_OUTPUT_CAPTURE_LIMIT)
+                && let Some(detail) = sanitize_colab_error_detail(&String::from_utf8_lossy(&bytes))
+                && let Ok(time) = fs::symlink_metadata(error).and_then(|m| m.modified())
+                && latest_error.as_ref().is_none_or(|(prev, _)| time > *prev)
+            {
+                latest_error = Some((time, detail));
+            }
             let budget = match read_strict_json_object(&dir.join("budget.json")) {
                 Ok(v) => v,
                 Err(_) => {
@@ -514,6 +535,7 @@ impl LocalColabController {
                     .all(|r| r.state != ColabRuntimeState::Unknown),
         );
         let first_start_cap = toggles
+            .as_ref()
             .filter(|t| !any_corrupt && !saw_cu_ledger && t.daily_cu_cap_explicit)
             .and_then(|t| t.daily_cu_cap);
         let status = ColabStatus {
@@ -527,7 +549,14 @@ impl LocalColabController {
             daily_cu_cap,
             idle_timeout_s: selected.and_then(|r| r.idle_timeout_s),
             always_active,
-            last_error: None,
+            per_runtime_cu_cap: toggles.as_ref().and_then(|t| t.runtime_cap),
+            lock_held: admission_held
+                || regular_exists_no_follow(&self.fw_dir.join(".colab-run-unverified"))
+                    .unwrap_or(false),
+            last_error: match status {
+                ColabRuntimeState::Running | ColabRuntimeState::Starting => None,
+                _ => latest_error.map(|(_, detail)| detail),
+            },
         };
         (status, first_start_cap)
     }

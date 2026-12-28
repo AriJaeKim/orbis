@@ -215,6 +215,15 @@ fn execute(
             crate::colab_routes::colab_settings(&state).1,
             (dispatcher.now_fn)(),
         )
+        .map(|mut report| {
+            report["per_runtime_cu_cap"] = json!(
+                state
+                    .provider_pacing
+                    .get("colab")
+                    .and_then(|p| p.per_runtime_cu_cap)
+            );
+            report
+        })
     } else {
         None
     };
@@ -299,7 +308,11 @@ fn admit(endpoint: Endpoint, ready: &Value, pacing: Option<&Value>) -> Checked<(
     };
     let committed = cu(&ready["committed_cu"])?;
     let daily_cap = cu(&p["daily_cu_cap"])?;
-    let session_cap = crate::colab_pacing::ColabPacingConfig::default().per_session_cap_cu;
+    let session_cap = if p["per_runtime_cu_cap"].is_null() {
+        crate::colab_pacing::ColabPacingConfig::default().per_session_cap_cu
+    } else {
+        cu(&p["per_runtime_cu_cap"])?
+    };
     if ready["profile"] != "t4-qwen4-abliterated"
         || ready["gpu"] != "Tesla T4"
         || ready["lease_verified"] != true

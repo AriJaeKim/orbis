@@ -41,6 +41,11 @@ struct SlowRunner {
 }
 
 impl ColabProcessRunner for SlowRunner {
+    fn idle_balance(&self, _: &str, names: &[String]) -> Option<f64> {
+        // A failed launch can leave a dead lock even when the provider is idle.
+        (names.is_empty() || (names == ["managed-test"] && self.result.is_ok())).then_some(96.5)
+    }
+
     fn run(&self, _spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match &self.gate {
@@ -220,6 +225,64 @@ fn clear_lock_route_clears_stale_lock_and_last_error() {
 }
 
 #[test]
+fn pinned_lock_requires_dead_owner_and_confirmed_remote_absence() {
+    let (root, fw, toggles) = fw_dir_with_headroom("colab-pinned-recovery");
+    let lock = root.join("admission.lock");
+    let dir = fw.join("qwen4-abliterated-colab-t4-warm");
+    fs::create_dir_all(&dir).unwrap();
+    let budget = dir.join("budget.json");
+    let pool = fw.join("colab-pool");
+    fs::create_dir_all(&pool).unwrap();
+    let meter = pool.join("meter.json");
+    let today = Utc::now().date_naive().to_string();
+    let original = json!({"spent":6,"daily_date":today,"daily_spent":2,
+        "active":{"lease_id":"test","pinned":true,"session":"managed-test",
+                  "lock":"pool-token","committed_cu":10}});
+    fs::write(&budget, original.to_string()).unwrap();
+    fs::write(dir.join("last-error.txt"), "launch failed token=SECRET").unwrap();
+    for (pid, absent, baseline, expected) in [
+        (std::process::id(), true, 100, 409),
+        (DEAD_PID, false, 100, 409),
+        (DEAD_PID, true, 95, 409),
+        (DEAD_PID, true, 100, 200),
+    ] {
+        fs::write(&lock, json!({"pid":pid,"token":"pool-token"}).to_string()).unwrap();
+        fs::write(
+            &meter,
+            json!({"balance":baseline,"lock":"pool-token"}).to_string(),
+        )
+        .unwrap();
+        let probe = absent
+            .then(ColabCommandOutput::default)
+            .ok_or(ColabError::CuBudgetUnknown);
+        let ctrl: Arc<dyn ColabController> = Arc::new(
+            LocalColabController::new(&fw, &toggles, runner(0, probe))
+                .with_admission_lock_path(Some(lock.clone())),
+        );
+        let state = ctrl.status().unwrap();
+        assert!(state.lock_held);
+        let detail = state.last_error.unwrap();
+        assert!(detail.contains("launch failed") && !detail.contains("SECRET"));
+        let (code, body) = post_clear_lock(Some(&ctrl), true, "{}");
+        assert_eq!(code, expected, "{body}");
+        assert_eq!(lock.exists(), expected == 409);
+        let ledger = serde_json::from_slice::<Value>(&fs::read(&budget).unwrap()).unwrap();
+        let balance = crate::colab_keepwarm::read_colab_balance_for_dir(toggles.parent().unwrap());
+        if expected == 200 {
+            assert_eq!(balance, Some(96.5));
+            assert_eq!(body["lock_held"], false);
+            assert!(ledger["active"].is_null());
+            assert_eq!(ledger["spent"], 9.5);
+            assert_eq!(ledger["daily_spent"], 5.5);
+            assert_eq!(body["daily_settled_cu"], 15.5);
+        } else {
+            assert_eq!(balance, None);
+            assert_eq!(ledger, original);
+        }
+    }
+}
+
+#[test]
 fn clear_lock_route_repairs_warm_ledgers_and_retry_consumes_cleared_receipts() {
     let (root, fw_dir, toggles) = fw_dir_with_headroom("fw-colab-clear-warm");
     let t4 = fw_dir.join("qwen4-abliterated-colab-t4-warm");
@@ -371,4 +434,42 @@ fn clear_lock_route_requires_auth_and_strict_object_body() {
     }
     assert_eq!(post_clear_lock(None, true, "{}").0, 503);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn admission_is_visible_before_setup_and_ready_suppresses_old_errors() {
+    let (root, fw, toggles) = fw_dir_with_headroom("colab-retry");
+    let lock = root.join("admission.lock");
+    fs::write(&lock, "{}").unwrap();
+    let controller = |path: &Path| {
+        LocalColabController::new(path, &toggles, runner(0, Ok(ColabCommandOutput::default())))
+            .with_admission_lock_path(Some(lock.clone()))
+    };
+    assert!(
+        controller(&root.join("missing"))
+            .status()
+            .unwrap()
+            .lock_held
+    );
+    let dir = fw.join("qwen4-abliterated-colab-t4-warm");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        fw.join("qwen4-abliterated-colab-l4-warm/last-error.txt"),
+        "failed worker",
+    )
+    .unwrap();
+    fs::write(dir.join("last-error.txt"), "failed first launch").unwrap();
+    fs::write(
+        dir.join("budget.json"),
+        r#"{"spent":0,"active":{"lease_id":"test"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("status.json"),
+        r#"{"status":"ready","lease_id":"test"}"#,
+    )
+    .unwrap();
+    let state = controller(&fw).status().unwrap();
+    assert_eq!(state.status, ColabRuntimeState::Running);
+    assert!(state.last_error.is_none());
 }

@@ -34,6 +34,7 @@ test("colab status refresh clears stale fleet when response omits fleet", async 
   const responses = [
     {
       status: "running",
+      lock_held: true,
       gpu_tier: "t4",
       fleet: {
         max_concurrent_runtimes: 2,
@@ -53,10 +54,42 @@ test("colab status refresh clears stale fleet when response omits fleet", async 
 
   await win.__fwRefreshColabStatus(true);
   assert.equal(win.__fwColabRuntime.fleet.runtimes.length, 1);
+  assert.doesNotMatch(win.__fwRenderColabControlsHtml(), /data-colab-action="clear-lock"/);
 
   await win.__fwRefreshColabStatus(true);
   assert.equal(win.__fwColabRuntime.status, "stopped");
   assert.equal(win.__fwColabRuntime.fleet, undefined);
+});
+
+test("persisted lock and runtime cap survive a refresh and blank restores auto", async () => {
+  const win = loadColabControls();
+  win.__fwColabRuntime = {
+    status: "stopped", lock_held: true, per_runtime_cu_cap: 12.5,
+    fleet: { max_concurrent_runtimes: 1, runtimes: [] },
+  };
+  const html = win.__fwRenderColabControlsHtml();
+  assert.match(html, /data-colab-action="clear-lock"/);
+  assert.match(html, /data-colab-runtime-cap[^>]+value="12.5"/);
+  let change;
+  const saved = [];
+  win.fwColabSettings = {
+    patch: async patch => {
+      saved.push(patch.per_runtime_cu_cap);
+      return { res: { ok: true }, data: patch };
+    },
+  };
+  const input = {
+    value: "15", valueAsNumber: 15, reportValidity: () => true,
+    addEventListener: (_, listener) => { change = listener; },
+  };
+  win.__fwBindColabControls({
+    querySelectorAll: sel => sel === "[data-colab-runtime-cap]" ? [input] : [],
+  });
+  await change({ stopPropagation() {} });
+  input.value = "";
+  await change({ stopPropagation() {} });
+  assert.deepEqual(saved, [15, null]);
+  assert.equal(win.__fwColabRuntime.per_runtime_cu_cap, null);
 });
 
 test("stop worker action resolves current worker at click time and ignores pinned/invalid", () => {

@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Default)]
-struct Record(Mutex<Vec<(ColabAction, String)>>);
+struct Record(Mutex<Vec<(ColabAction, String)>>, Mutex<Vec<f64>>);
 
 impl ColabProcessRunner for Record {
     fn run_multi(
@@ -9,8 +9,10 @@ impl ColabProcessRunner for Record {
         spec: &ColabCommandSpec,
         _cap: f64,
         _limit: u8,
+        runtime_cap: f64,
         _label: Option<&str>,
     ) -> Result<ColabCommandOutput, ColabError> {
+        self.1.lock().unwrap().push(runtime_cap);
         self.run(spec)
     }
     fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
@@ -65,6 +67,41 @@ fn settings(c: &LocalColabController, limit: u8, cap: f64) -> Result<ColabStatus
         daily_cu_cap: Some(cap),
         ..Default::default()
     })
+}
+
+#[test]
+fn runtime_cap_defaults_and_persisted_override_reach_single_and_pool_starts() {
+    use GpuTier::*;
+    assert_eq!(
+        [T4, L4, A100, G4, H100].map(GpuTier::runtime_cap),
+        [10., 25., 50., 50., 50.]
+    );
+    let (root, c, runner) = setup();
+    profile(&root, "t4", "", 0., 0.);
+    let request = ColabStartRequest {
+        tier: Some(L4),
+        project: None,
+    };
+    for bad in [0., f64::NAN, 3001.] {
+        assert!(
+            c.update_settings(&ColabSettingsRequest {
+                per_runtime_cu_cap: Some(Some(bad)),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+    for limit in [1, 2] {
+        settings(&c, limit, 100.).unwrap();
+        for value in [json!(12.5), Value::Null] {
+            let patch = serde_json::from_value(json!({"per_runtime_cu_cap":value})).unwrap();
+            c.update_settings(&patch).unwrap();
+            assert_eq!(c.status().unwrap().per_runtime_cu_cap, value.as_f64());
+            c.start(&request).unwrap();
+            wait_until(|| !c.is_in_flight());
+        }
+    }
+    assert_eq!(*runner.1.lock().unwrap(), [12.5, 25., 12.5, 25.]);
 }
 
 #[test]

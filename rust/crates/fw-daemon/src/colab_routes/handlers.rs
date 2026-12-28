@@ -85,6 +85,8 @@ fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
         "daily_settled_cu": status.daily_settled_cu,
         "cap_cu": status.cap_cu,
         "daily_cu_cap": status.daily_cu_cap,
+        "per_runtime_cu_cap": status.per_runtime_cu_cap,
+        "lock_held": status.lock_held,
         "idle_timeout_s": status.idle_timeout_s,
         "always_active": status.always_active,
     });

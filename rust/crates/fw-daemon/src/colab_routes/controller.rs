@@ -337,7 +337,7 @@ impl LocalColabController {
             }
         }
 
-        self.spawn_runner_async(spec, None, managed)?;
+        self.spawn_runner_async(spec, None, None, managed)?;
 
         let mut updated = current;
         updated.status = ColabRuntimeState::Stopping;
@@ -349,6 +349,7 @@ impl LocalColabController {
         &self,
         spec: ColabCommandSpec,
         expected_daily_cap: Option<f64>,
+        runtime_override: Option<f64>,
         managed: Option<(u8, Option<String>)>,
     ) -> Result<(), ColabError> {
         let runner = Arc::clone(&self.runner);
@@ -365,6 +366,7 @@ impl LocalColabController {
                         &spec,
                         expected_daily_cap.unwrap_or_default(),
                         limit,
+                        runtime_override.unwrap_or_else(|| spec.tier.runtime_cap()),
                         label.as_deref(),
                     ),
                     None => runner.run_with_daily_cap(&spec, expected_daily_cap),
@@ -456,6 +458,7 @@ impl ColabController for LocalColabController {
             .clone();
         match inflight.action {
             Some(ColabAction::Start) => {
+                st.last_error = None;
                 if st
                     .fleet
                     .as_ref()
@@ -475,7 +478,7 @@ impl ColabController for LocalColabController {
             Some(ColabAction::Stop) => st.status = ColabRuntimeState::Stopping,
             None => {}
         }
-        st.last_error = inflight.last_error;
+        st.last_error = inflight.last_error.or(st.last_error);
         Ok(st)
     }
 
@@ -560,7 +563,8 @@ impl ColabController for LocalColabController {
         self.spawn_runner_async(
             spec,
             Some(daily_cap),
-            (limit > 1).then(|| (limit, req.project.clone())),
+            current.per_runtime_cu_cap,
+            Some((limit, req.project.clone())),
         )?;
 
         let mut updated = current;
@@ -602,20 +606,12 @@ impl ColabController for LocalColabController {
                     "a colab start/stop runner is still running; wait for it to finish".into(),
                 ));
             }
-            if self
-                .scan_status_unlocked()
-                .0
-                .fleet
-                .is_some_and(|f| f.runtimes.iter().any(|r| r.lease_id.is_some()))
-            {
-                return Err(ColabError::Conflict(
-                    "managed runtime lease still present".into(),
-                ));
-            }
             crate::colab_clear_lock::clear_stale_locks(
                 self.admission_lock_path.as_deref(),
                 &self.fw_dir,
+                self.toggles_path.parent(),
                 &crate::launcher_watch::is_process_alive,
+                &|names| self.runner.idle_balance(&self.python_exe, names),
             )?;
             inflight.last_error = None;
         }
@@ -640,6 +636,7 @@ impl ColabController for LocalColabController {
             max_concurrent_runtimes: req.max_concurrent_runtimes,
             always_active: req.always_active,
             daily_cu_cap: req.daily_cu_cap.map(Some),
+            per_runtime_cu_cap: req.per_runtime_cu_cap,
             ..Default::default()
         };
         let patch = TogglePatch {
