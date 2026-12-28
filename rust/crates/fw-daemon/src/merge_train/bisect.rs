@@ -141,6 +141,7 @@ where
             std::slice::from_ref(suspect),
             self.git,
             &mut dropped,
+            &mut BTreeSet::new(),
         )?;
         if !dropped.is_empty() || self.run_one(&alone)?.is_err() {
             return Ok(None);
@@ -175,8 +176,9 @@ where
         let chains = par_map(&subsets[..affordable], |subset| {
             let slices: Vec<TrainSlice> = subset.iter().chain([suspect]).cloned().collect();
             let mut dropped = Vec::new();
-            let steps =
-                extend_chain(repo_path, base_sha, Vec::new(), &slices, git, &mut dropped)?;
+            let steps = extend_chain(
+                repo_path, base_sha, Vec::new(), &slices, git, &mut dropped, &mut BTreeSet::new(),
+            )?;
             Ok(dropped.is_empty().then_some(steps))
         })?;
         let merged: Vec<(usize, &[Step])> = chains
@@ -267,7 +269,7 @@ mod tests {
             _: Option<&str>,
         ) -> Result<MergeTreeOutcome, MergeTrainError> {
             Ok(if self.base_conflicts && left == BASE {
-                MergeTreeOutcome::Conflict { detail: "clash".into() }
+                MergeTreeOutcome::Conflict { detail: "clash".into(), paths: BTreeSet::new() }
             } else {
                 MergeTreeOutcome::Clean { tree_oid: right.to_owned() }
             })
@@ -304,9 +306,10 @@ mod tests {
             priority: 0,
         };
         let (repo, first) = (Path::new("."), "f".repeat(40));
-        let earlier =
-            extend_chain(repo, &first, Vec::new(), &[slice(1), slice(2)], git, &mut Vec::new())
-                .unwrap();
+        let earlier = extend_chain(
+            repo, &first, Vec::new(), &[slice(1), slice(2)], git,
+            &mut Vec::new(), &mut BTreeSet::new(),
+        ).unwrap();
         let check = |_: &str, slices: &[TrainSlice]| {
             let has = |pr| slices.iter().any(|slice| slice.pr_number == pr);
             if has(1) && has(3) { Err(CheckFailure::Failed("clash".into())) } else { Ok(()) }

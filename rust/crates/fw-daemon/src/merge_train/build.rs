@@ -35,6 +35,9 @@ impl From<&str> for CheckFailure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrainBuildReport {
     pub outcome: TrainBuildOutcome,
+    /// Unquoted paths from conflicts encountered while assembling this rollup.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub conflicting_paths: BTreeSet<String>,
     pub regenerate: Vec<RegenerationStep>,
 }
 
@@ -71,6 +74,7 @@ pub(super) fn extend_chain(
     slices: &[TrainSlice],
     git: &dyn GitMergeTreeOps,
     dropped: &mut Vec<DroppedTrainSlice>,
+    conflicting_paths: &mut BTreeSet<String>,
 ) -> Result<Vec<Step>, MergeTrainError> {
     for slice in slices {
         let parent = chain.last().map_or(base_sha, |step| &step.commit_sha);
@@ -81,7 +85,8 @@ pub(super) fn extend_chain(
                     tree_oid,
                     generated_paths,
                 } => (tree_oid, generated_paths),
-                MergeTreeOutcome::Conflict { detail } => {
+                MergeTreeOutcome::Conflict { detail, paths } => {
+                    conflicting_paths.extend(paths);
                     dropped.push(DroppedTrainSlice {
                         slice: slice.clone(),
                         reason: TrainDropReason::RollupMergeConflict { detail },
@@ -120,7 +125,10 @@ where
     let base_sha = normalize_oid(&plan.base_sha)?;
     let mut dropped = plan.dropped.clone();
     let slices = admit_slices(&plan.ordered_slices, &mut dropped);
-    let mut chain = extend_chain(repo_path, &base_sha, Vec::new(), &slices, git, &mut dropped)?;
+    let mut conflicting_paths = BTreeSet::new();
+    let mut chain = extend_chain(
+        repo_path, &base_sha, Vec::new(), &slices, git, &mut dropped, &mut conflicting_paths,
+    )?;
     let mut checker = Checker::new(repo_path, &base_sha, git, &check);
     let mut bisect_rounds: u32 = 0;
 
@@ -156,7 +164,9 @@ where
             },
         }));
         let rest: Vec<TrainSlice> = tail.collect();
-        chain = extend_chain(repo_path, &base_sha, chain, &rest, git, &mut dropped)?;
+        chain = extend_chain(
+            repo_path, &base_sha, chain, &rest, git, &mut dropped, &mut conflicting_paths,
+        )?;
     };
 
     if status != TrainBuildStatus::Passed {
@@ -168,6 +178,7 @@ where
         .collect();
     let rollup = chain.last().cloned();
     Ok(TrainBuildReport {
+        conflicting_paths,
         regenerate: regeneration_steps(&stale),
         outcome: TrainBuildOutcome {
             status,

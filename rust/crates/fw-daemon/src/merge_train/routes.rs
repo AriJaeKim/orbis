@@ -6,7 +6,7 @@
 //! Both only write loose Git objects. No branch moves and nothing is merged or pushed.
 #![forbid(unsafe_code)]
 
-use super::{CheckFailure, SystemGitMergeTree};
+use super::{CheckFailure, SystemGitMergeTree, scope::FileScopes};
 use crate::{
     pr_watch::{PrWatchError, PrWatcher},
     runner::SessionService,
@@ -70,15 +70,30 @@ pub(crate) fn respond(
             .map(|(_, repo)| repo)
             .map_err(repo_error)
     };
+    let mut raw = match parse_json_body_with_limit::<Value>(head.body, MAX_BODY_BYTES) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let slices = match route {
+        TrainRoute::Plan => "/candidates",
+        TrainRoute::Build => "/plan/ordered_slices",
+    };
+    let scopes = match FileScopes::take(raw.pointer_mut(slices)) {
+        Ok(scopes) => scopes,
+        Err(response) => return response,
+    };
+    let invalid = |_| error(400, "invalid_request");
     let result = match route {
-        TrainRoute::Plan => parse_json_body_with_limit::<PlanBody>(head.body, MAX_BODY_BYTES)
+        TrainRoute::Plan => serde_json::from_value::<PlanBody>(raw).map_err(invalid)
             .and_then(|body| {
                 let repo = repository(body.repo_path)?;
+                scopes.check()?;
                 answer(watcher.plan_merge_train(&repo, &body.base_sha, &body.candidates))
             }),
-        TrainRoute::Build => parse_json_body_with_limit::<BuildBody>(head.body, MAX_BODY_BYTES)
+        TrainRoute::Build => serde_json::from_value::<BuildBody>(raw).map_err(invalid)
             .and_then(|body| {
                 let repo = repository(body.repo_path)?;
+                scopes.check()?;
                 answer(build(watcher, &repo, &body.plan)).map(|mut value| {
                     value["check"] = json!({"id": CHECK_ID, "scope": "conflict_markers"});
                     value
@@ -87,6 +102,7 @@ pub(crate) fn respond(
     };
     match result {
         Ok(mut value) => {
+            scopes.attach(&mut value);
             value["schema_version"] = json!(SCHEMA_VERSION);
             json_response(200, &sanitize(&value))
         }

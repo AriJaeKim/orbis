@@ -172,6 +172,7 @@ fn a_conflict_outside_generated_files_still_drops_the_slice() {
         slice(pr, commit_branch_change(repo, &head, &branch, ARCHITECTURE_MAP, &map))
     };
     let mixed = plan_train(repo, &base, &[both(1), both(2)], &git).unwrap();
+    assert_eq!(mixed.conflicting_paths, [ARCHITECTURE_MAP.into(), "shared.txt".into()].into());
     assert_eq!(numbers(&mixed.plan.ordered_slices), vec![1]);
     assert_eq!((mixed.pair_probes_run, mixed.pair_probes_skipped), (1, 0));
     assert!(matches!(
@@ -284,15 +285,12 @@ impl Server {
     }
 }
 
-#[test]
-fn routes_plan_and_build_a_train_and_refuse_bad_requests() {
-    let dir = TempDir::new().unwrap();
+fn server_for(dir: &TempDir) -> (Server, std::path::PathBuf) {
     let (repo, trees, state) =
         (dir.path().join("repo"), dir.path().join("trees"), dir.path().join("state"));
     for path in [&repo, &trees, &state] {
         std::fs::create_dir_all(path).unwrap();
     }
-    let (base, candidates) = six_pr_train(&repo);
     let mut sessions =
         SessionService::new(ThreadStore::open(&state).unwrap(), Arc::new(StubAgentRunner::new()));
     let watcher = PrWatcher::new(Arc::new(FakeGh::default()), sessions.wake_inbox(), None).unwrap();
@@ -302,6 +300,14 @@ fn routes_plan_and_build_a_train_and_refuse_bad_requests() {
         worktrees: WorktreeService::new(&trees, &repo).unwrap(),
         bearer: BearerToken::new(TOKEN).unwrap(),
     };
+    (server, repo)
+}
+
+#[test]
+fn routes_plan_and_build_a_train_and_refuse_bad_requests() {
+    let dir = TempDir::new().unwrap();
+    let (server, repo) = server_for(&dir);
+    let (base, candidates) = six_pr_train(&repo);
     let (plan_path, build_path) = ("/v1/merge-train/plan", "/v1/merge-train/build");
     let request = json!({"base_sha": base, "candidates": candidates});
 
@@ -346,4 +352,148 @@ fn routes_plan_and_build_a_train_and_refuse_bad_requests() {
         refused(server.post(plan_path, &bad_base)),
         (400, "invalid_merge_train_input".into())
     );
+}
+
+#[test]
+fn disjoint_scopes_round_trip_and_shared_generated_paths_are_allowed() {
+    let dir = TempDir::new().unwrap();
+    let (server, repo) = server_for(&dir);
+    let base = init_base_repo(&repo);
+    let a = slice(
+        2,
+        commit_branch_change(&repo, &base, "a", "src/ab/a.rs", "a\n"),
+    );
+    let b = slice(
+        1,
+        commit_branch_change(&repo, &base, "b", "src/a/b.rs", "b\n"),
+    );
+    let mut request = json!({"base_sha":base, "candidates":[a,b]});
+    request["candidates"][0]["file_scope"] = json!(["src/ab/**", ARCHITECTURE_MAP]);
+    request["candidates"][1]["file_scope"] = json!(["./src\\a/", ARCHITECTURE_MAP]);
+    let (status, planned) = server.post("/v1/merge-train/plan", &request);
+    assert_eq!(status, 200, "{planned}");
+    let mut plan = planned["plan"].clone();
+    assert_eq!(plan["ordered_slices"][0]["pr_number"], 1);
+    assert_eq!(
+        plan["ordered_slices"][0]["file_scope"],
+        json!(["src/a", ARCHITECTURE_MAP])
+    );
+    let (status, built) = server.post("/v1/merge-train/build", &json!({"plan":plan}));
+    assert_eq!(status, 200, "{built}");
+    assert_eq!(
+        built["outcome"]["included_slices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A caller can submit an edited plan directly. Recheck it before building.
+    plan["ordered_slices"][1]["file_scope"] = json!(["SRC/a/b.rs"]);
+    let (status, blocked) = server.post("/v1/merge-train/build", &json!({"plan":plan}));
+    assert_eq!(status, 409, "{blocked}");
+    assert_eq!(
+        blocked["conflicts"],
+        json!([{"path":"SRC/a/b.rs","class":"hard_source"}])
+    );
+}
+
+#[test]
+fn overlapping_file_scope_blocks_before_git_and_rejects_invalid_declarations() {
+    let dir = TempDir::new().unwrap();
+    let (server, repo) = server_for(&dir);
+    let base = init_base_repo(&repo);
+    // Missing heads would fail with missing_git_object if we dispatched probes.
+    let mut request =
+        json!({"base_sha":base, "candidates":[slice(1,"a".repeat(40)),slice(2,"b".repeat(40))]});
+    let path = "/v1/merge-train/plan";
+    request["candidates"][0]["file_scope"] = json!(["tools/**", "rust/Cargo.lock"]);
+    request["candidates"][1]["file_scope"] = json!(["TOOLS\\verify.py", "rust"]);
+    let (status, blocked) = server.post(path, &request);
+    assert_eq!(status, 409, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "file_scope_conflict");
+    assert_eq!(
+        (blocked["pr_a"].as_u64(), blocked["pr_b"].as_u64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(
+        blocked["conflicting_paths"],
+        json!(["TOOLS/verify.py", "rust/Cargo.lock"])
+    );
+    assert_eq!(blocked["conflicts"][0]["class"], "implicit_hub_lock");
+    request["candidates"][0]["file_scope"] = json!(["."]);
+    assert_eq!(server.post(path, &request).0, 409);
+    for bad in [json!(["../a"]), json!([]), json!(["C:/a"]), json!(null)] {
+        request["candidates"][1]["file_scope"] = bad;
+        assert_eq!(server.post(path, &request).0, 400);
+    }
+    request["candidates"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("file_scope");
+    assert_eq!(server.post(path, &request).0, 400);
+}
+
+#[test]
+fn real_three_way_conflicts_return_literal_paths_and_leave_dirty_checkout_intact() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let path = "bad object with spaces.txt";
+    let base = commit_branch_change(repo, &root, "dev", path, "old\n");
+    let side = |pr, branch, text| {
+        let head = commit_branch_change(repo, &base, branch, path, text);
+        slice(
+            pr,
+            commit_branch_change(repo, &head, branch, "shared.txt", text),
+        )
+    };
+    let candidates = [side(1, "left", "left\n"), side(2, "right", "right\n")];
+    std::fs::write(repo.join(path), "staged\n").unwrap();
+    run_git(repo, &["add", path]);
+    std::fs::write(repo.join(path), "unstaged\n").unwrap();
+    let index = run_git(repo, &["write-tree"]);
+    let git = SystemGitMergeTree::default();
+    let mut report = plan_train(repo, &base, &candidates, &git).unwrap();
+    assert_eq!(
+        report.conflicting_paths,
+        [path.into(), "shared.txt".into()].into()
+    );
+    assert_eq!(numbers(&report.plan.ordered_slices), [1]);
+    // Even a plan that bypassed pair screening is verified against the cumulative tree.
+    report.plan.ordered_slices = candidates.to_vec();
+    report.plan.dropped.clear();
+    let built = build_rollup(repo, &report.plan, &git, |_, _| Ok(())).unwrap();
+    assert_eq!(built.conflicting_paths, report.conflicting_paths);
+    assert_eq!(numbers(&built.outcome.included_slices), [1]);
+    assert_eq!(run_git(repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(run_git(repo, &["write-tree"]), index);
+    assert_eq!(
+        std::fs::read_to_string(repo.join(path)).unwrap(),
+        "unstaged\n"
+    );
+}
+
+#[test]
+fn incomplete_merge_output_cannot_be_accepted_as_generated_only() {
+    let oid = "a".repeat(40);
+    for (code, suffix, truncated) in [
+        (1, "", false),
+        (1, "one", false),
+        (1, "one\0\0", false),
+        (1, "docs/ARCHITECTURE_MAP.md\0", true),
+        (0, "one\0", false),
+        (0, "", true),
+    ] {
+        let output = GitOutput {
+            code: Some(code),
+            stdout: format!("{oid}\0{suffix}"),
+            stderr: String::new(),
+            stdout_truncated: truncated,
+        };
+        assert!(matches!(
+            merge_result(&output),
+            Err(MergeTrainError::GitFailed(_))
+        ));
+    }
 }

@@ -14,6 +14,7 @@ mod generated;
 pub mod plan;
 mod probe;
 pub(crate) mod routes;
+mod scope;
 
 pub use build::{CheckFailure, MAX_BISECT_ROUNDS, TrainBuildReport, build_rollup};
 pub use generated::RegenerationStep;
@@ -57,7 +58,7 @@ pub enum MergeTreeOutcome {
     /// Only files a generator rebuilds collided. `tree_oid` is a complete tree without
     /// conflict markers whose `generated_paths` hold stale text until they are regenerated.
     GeneratedOnly { tree_oid: String, generated_paths: BTreeSet<String> },
-    Conflict { detail: String },
+    Conflict { detail: String, paths: BTreeSet<String> },
 }
 
 /// Errors produced by merge train planning or building.
@@ -155,6 +156,12 @@ impl SystemGitMergeTree {
             return Err(MergeTrainError::InvalidInput("invalid_repo_path"));
         }
         let mut cmd = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
+        // Inherited repository, index and config overrides must not redirect a probe.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                cmd.env_remove(key);
+            }
+        }
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -247,7 +254,8 @@ impl SystemGitMergeTree {
             .unwrap_or_default();
         Ok(GitOutput {
             code: status.code(),
-            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+            stdout: String::from_utf8(out_bytes)
+                .map_err(|_| MergeTrainError::GitFailed("invalid_git_output_encoding".into()))?,
             stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
             stdout_truncated,
         })
@@ -290,7 +298,7 @@ impl SystemGitMergeTree {
         option: Option<&str>,
     ) -> Result<Command, MergeTrainError> {
         let mut cmd = Self::base_command(repo_path)?;
-        cmd.args(["merge-tree", "--write-tree", "--name-only"]);
+        cmd.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"]);
         if let Some(option) = option {
             cmd.args(["-X", option]);
         }
@@ -314,37 +322,26 @@ impl GitMergeTreeOps for SystemGitMergeTree {
         let right = normalize_oid(right)?;
         let out = self
             .run_git(Self::merge_tree_command(repo_path, &left, &right, merge_base, None)?)?;
-        let (stdout, stderr) = (&out.stdout, &out.stderr);
-        match out.code {
-            Some(0) => Ok(MergeTreeOutcome::Clean { tree_oid: first_oid(stdout)? }),
-            Some(1) => {
-                if let Some(missing) = detect_missing_object(stdout, stderr) {
-                    return Err(MergeTrainError::MissingObject(missing));
-                }
-                let first_line = stdout.lines().next().unwrap_or_default();
-                if normalize_oid(first_line).is_err() {
-                    return Err(MergeTrainError::GitFailed(summarize_conflict(stdout, stderr)));
-                }
-                if let Some(generated_paths) = generated_only_conflict(&out) {
-                    // Keep the left text for colliding hunks: the files are rebuilt anyway.
-                    let cmd = Self::merge_tree_command(
-                        repo_path,
-                        &left,
-                        &right,
-                        merge_base,
-                        Some("ours"),
-                    )?;
-                    let resolved = self.run_git(cmd)?;
-                    // Anything else (delete against edit, a `git` without `-X`) stays real.
-                    if resolved.code == Some(0) {
-                        let tree_oid = first_oid(&resolved.stdout)?;
-                        return Ok(MergeTreeOutcome::GeneratedOnly { tree_oid, generated_paths });
-                    }
-                }
-                Ok(MergeTreeOutcome::Conflict { detail: summarize_conflict(stdout, stderr) })
-            }
-            other => Err(unexpected_exit("merge_tree", other, stdout, stderr)),
+        let (tree_oid, paths) = merge_result(&out)?;
+        if paths.is_empty() {
+            return Ok(MergeTreeOutcome::Clean { tree_oid });
         }
+        if paths.iter().all(|path| generated::is_generated(path)) {
+            // Keep the left text only if every collision can be regenerated and Git
+            // resolves the entire tree. Delete/edit conflicts stay real.
+            let cmd = Self::merge_tree_command(repo_path, &left, &right, merge_base, Some("ours"))?;
+            let resolved = self.run_git(cmd)?;
+            if resolved.code == Some(0) {
+                let (tree_oid, _) = merge_result(&resolved)?;
+                return Ok(MergeTreeOutcome::GeneratedOnly { tree_oid, generated_paths: paths });
+            }
+        }
+        let detail = format!("Merge conflict in {}", paths.first().expect("nonempty paths"))
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CONFLICT_DETAIL_CHARS)
+            .collect();
+        Ok(MergeTreeOutcome::Conflict { detail, paths })
     }
 
     fn touched_paths(
@@ -393,10 +390,23 @@ impl GitMergeTreeOps for SystemGitMergeTree {
     }
 }
 
-/// The tree object ID `git merge-tree` prints on its first line.
-fn first_oid(stdout: &str) -> Result<String, MergeTrainError> {
-    normalize_oid(stdout.lines().next().unwrap_or_default())
-        .map_err(|_| MergeTrainError::GitFailed("invalid_tree_oid".into()))
+/// With --name-only --no-messages -z the entire answer is an OID followed by
+/// unquoted path records. Never infer paths or missing objects from prose in a filename.
+fn merge_result(out: &GitOutput) -> Result<(String, BTreeSet<String>), MergeTrainError> {
+    if !matches!(out.code, Some(0 | 1)) {
+        return Err(unexpected_exit("merge_tree", out.code, &out.stdout, &out.stderr));
+    }
+    if out.stdout_truncated {
+        return Err(MergeTrainError::GitFailed("merge_tree_output_truncated".into()));
+    }
+    let invalid = || MergeTrainError::GitFailed("invalid_merge_tree_output".into());
+    let mut fields = out.stdout.strip_suffix('\0').ok_or_else(invalid)?.split('\0');
+    let tree_oid = normalize_oid(fields.next().unwrap_or_default()).map_err(|_| invalid())?;
+    let paths: BTreeSet<_> = fields.map(str::to_owned).collect();
+    if paths.contains("") || paths.is_empty() != (out.code == Some(0)) {
+        return Err(invalid());
+    }
+    Ok((tree_oid, paths))
 }
 
 fn unexpected_exit(
@@ -410,17 +420,6 @@ fn unexpected_exit(
     }
     let code = code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
     MergeTrainError::GitFailed(format!("{command}_exit_{code}"))
-}
-
-/// The conflicted paths when every one of them is a generated file, otherwise `None`.
-/// `--name-only` prints the paths between the tree ID and the first blank line.
-fn generated_only_conflict(out: &GitOutput) -> Option<BTreeSet<String>> {
-    let (listing, _) = out.stdout.split_once("\n\n")?;
-    let paths: BTreeSet<String> = listing.lines().skip(1).map(str::to_owned).collect();
-    (!out.stdout_truncated
-        && !paths.is_empty()
-        && paths.iter().all(|path| generated::is_generated(path)))
-    .then_some(paths)
 }
 
 /// Read to the end but keep at most `max_bytes`. The flag says whether bytes were discarded.
@@ -466,26 +465,6 @@ fn detect_missing_object(stdout: &str, stderr: &str) -> Option<String> {
                 .take(MAX_CONFLICT_DETAIL_CHARS)
                 .collect()
         })
-}
-
-fn summarize_conflict(stdout: &str, stderr: &str) -> String {
-    let conflict_line = stdout
-        .lines()
-        .chain(stderr.lines())
-        .map(str::trim)
-        .find(|line| line.starts_with("CONFLICT") || line.contains("CONFLICT ("))
-        .or_else(|| stdout.lines().nth(1).map(str::trim))
-        .unwrap_or("merge conflict detected");
-    let cleaned: String = conflict_line
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_CONFLICT_DETAIL_CHARS)
-        .collect();
-    if cleaned.is_empty() {
-        "merge conflict detected".to_owned()
-    } else {
-        cleaned
-    }
 }
 
 #[cfg(test)]

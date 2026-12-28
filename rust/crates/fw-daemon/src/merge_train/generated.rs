@@ -17,6 +17,11 @@ pub struct RegenerationStep {
 /// The generated pattern covering `path` and its command. `None` for hand-written files and
 /// for generated files no command rebuilds, whose conflicts stay real.
 fn rebuildable(path: &str) -> Option<(&'static str, &'static str)> {
+    // Git's -z output is literal. Do not turn a different Unix filename into a
+    // generated path by trimming it or translating a literal backslash.
+    if path != path.trim() || path.contains('\\') {
+        return None;
+    }
     let policy = ConflictPolicy::trusted_policy();
     if policy.classify(path) != PathClass::GeneratedArtifact {
         return None;
@@ -72,7 +77,8 @@ mod tests {
             "docs/ARCHITECTURE_MAP.md.bak",
             "web/assets/generated2/x.js",
             "rust/Cargo.lock",
-            // `git` quotes unusual names. A quoted name is never trusted as generated.
+            "docs/ARCHITECTURE_MAP.md ",
+            "docs\\ARCHITECTURE_MAP.md",
             "\"docs/ARCHITECTURE_MAP.md\"",
             "",
         ] {
