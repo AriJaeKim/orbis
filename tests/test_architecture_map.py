@@ -214,5 +214,78 @@ class ArchitectureMapTests(unittest.TestCase):
             _, _, count = atlas_inventory.tauri_ipc_summary(root, atlas.production)
             self.assertEqual(count, 3)
 
+    def test_fragments_exist_and_assemble_deterministically(self):
+        frags_dir = ROOT / "docs/fragments/architecture_map"
+        expected = [
+            "01-topology.md", "02-workspace.md", "03-http-api.md",
+            "04-cli-mcp.md", "05-web-ui.md", "06-desktop-mobile.md",
+            "07-rag-storage.md", "08-test-suites.md", "09-continuous-updates.md",
+        ]
+        for name in expected:
+            path = frags_dir / name
+            self.assertTrue(path.is_file(), f"Missing fragment {path}")
+            raw = path.read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"Fragment must use LF line endings: {name}")
+            self.assertEqual(list(findings(raw, f"docs/fragments/architecture_map/{name}".encode("utf-8"))), [])
+        for rel in ("static/03-typed-v1-payloads.md", "static/07-rag-notes.md"):
+            path = frags_dir / rel
+            self.assertTrue(path.is_file(), f"Missing static sub-fragment {path}")
+            self.assertNotIn(b"\r\n", path.read_bytes())
+        assembled = atlas.assemble_map(atlas.section_fragments()).encode("utf-8")
+        self.assertEqual(assembled, MAP.read_bytes())
+
+    def test_fragment_drift_and_mirror_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            frags = tmp / "frags"
+            out = tmp / "ARCHITECTURE_MAP.md"
+            res = generate("--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(out.read_bytes(), MAP.read_bytes())
+            res = generate("--check", "--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            # Drift in a single generated fragment is caught by --check.
+            target = frags / "04-cli-mcp.md"
+            target.write_bytes(b"drifted\n")
+            res = generate("--check", "--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("fragment drift", res.stderr)
+            # Missing generated fragment is caught by --check.
+            target.unlink()
+            res = generate("--check", "--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("fragment missing", res.stderr)
+            # Mirror mode (--out only) writes exact map bytes without touching fragments.
+            mirror_dir = tmp / "mirror"
+            mirror = mirror_dir / "ARCHITECTURE_MAP.md"
+            res = generate("--out", mirror)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(mirror.read_bytes(), MAP.read_bytes())
+            self.assertEqual(list(mirror_dir.iterdir()), [mirror])
+
+    def test_zero_conflict_structure_invariants(self):
+        doc = MAP.read_text(encoding="utf-8")
+        # Volatile counts removed from workspace, settings, stores, and hook-shim.
+        self.assertNotIn("| Module files |", doc)
+        self.assertNotRegex(doc, r"\*\*\d+ settings groups\*\*")
+        self.assertNotRegex(doc, r"\(\d+ active entries\)")
+        self.assertNotRegex(doc, r"`--module` \(\d+\):")
+        # One asset and one global contract per bullet line (no packed multi-item rows).
+        assets_block = doc.split("### Dashboard assets in document order\n")[1].split("\n### Named scripts")[0].strip()
+        asset_lines = [line for line in assets_block.splitlines() if line.strip()]
+        self.assertGreater(len(asset_lines), 10)
+        for line in asset_lines:
+            self.assertRegex(line, r"^- `assets/[^`]+`$")
+        contracts_block = doc.split("### Global contracts\n")[1].split("\n## Desktop")[0].strip()
+        contract_lines = [line for line in contracts_block.splitlines() if line.startswith("- ")]
+        self.assertGreater(len(contract_lines), 50)
+        for line in contract_lines:
+            self.assertRegex(line, r"^- `__fw\w+`$")
+        # Storage table rows are deterministically sorted by path.
+        rag_section = doc.split("## RAG & Storage Architecture\n")[1].split("\n## Test Suites")[0]
+        store_paths = re.findall(r"(?m)^\| `([^`]+)` \| (?:state_dir|external) \|", rag_section)
+        self.assertGreater(len(store_paths), 50)
+        self.assertEqual(store_paths, sorted(store_paths))
+
     def test_privacy(self):
         self.assertEqual(list(findings(MAP.read_bytes(), b"docs/ARCHITECTURE_MAP.md")), [])

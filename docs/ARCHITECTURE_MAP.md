@@ -1,6 +1,6 @@
 # Orbis Application Architecture Map
 
-Generated from repository source. Edit `tools/generate_architecture_map.py` and regenerate.
+Generated from repository source and `docs/fragments/architecture_map/`. Edit `tools/generate_architecture_map.py` or a static fragment and regenerate.
 See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and [Architecture](ARCHITECTURE.md) for design context.
 
 ## System Topology Diagram
@@ -31,21 +31,21 @@ The proxy is optional. Local clients can connect directly. The CLI and MCP serve
 
 ## Rust Workspace Crates & Binaries
 
-Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude main and lib roots.
+Paths are relative to each `rust/crates/<crate>/src/`.
 
-| Crate | Targets | Module files | Entry points |
-| --- | --- | --- | --- |
-| fw-auth | `lib fw_auth` | 11 | `lib.rs` |
-| fw-cli | `lib fw_cli`, `bin fleet-watch` | 30 | `lib.rs`, `main.rs` |
-| fw-contract | `lib fw_contract` | 34 | `lib.rs` |
-| fw-core | `lib fw_core` | 143 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1461 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
-| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 45 | `lib.rs`, `main.rs` |
-| fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 75 | `lib.rs`, `main.rs` |
-| fw-meters | `lib fw_meters` | 24 | `lib.rs` |
-| fw-ml-onnx | `lib fw_ml_onnx` | 4 | `lib.rs` |
-| fw-workspace-hack | `lib fw_workspace_hack` | 0 | `lib.rs` |
+| Crate | Targets | Entry points |
+| --- | --- | --- |
+| fw-auth | `lib fw_auth` | `lib.rs` |
+| fw-cli | `lib fw_cli`, `bin fleet-watch` | `lib.rs`, `main.rs` |
+| fw-contract | `lib fw_contract` | `lib.rs` |
+| fw-core | `lib fw_core` | `lib.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | `lib.rs`, `main.rs` |
+| fw-http-proto | `lib fw_http_proto` | `lib.rs` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | `lib.rs`, `main.rs` |
+| fw-meters | `lib fw_meters` | `lib.rs` |
+| fw-ml-onnx | `lib fw_ml_onnx` | `lib.rs` |
+| fw-workspace-hack | `lib fw_workspace_hack` | `lib.rs` |
 
 ## Daemon HTTP API Surface
 
@@ -398,7 +398,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `backlog`, `onboard`, `compact-output` |
 | fw-daemon | fw-daemon/src/main.rs | `--apply-slot`, `--apply-update`, `--background-run`, `--bundle`, `--config`, `--deadline-s`, `--demo`, `--doctor`, `--install-dir`, `--install-service`, `--json`, `--no-task`, `--port`, `--recover-update`, `--relaunch-after`, `--reset-update-rollbacks`, `--restart-when-idle`, `--run`, `--shared-state`, `--skill-dir`, `--staging`, `--start`, `--state-dir`, `--status`, `--stop`, `--supervise`, `--version`, `--web`, `--web-index` |
 | fw-mcp | fw-mcp/src/main.rs | `--agent`, `--collab-file`, `--compact-default`, `--defer-tools`, `--eager-tools`, `--help`, `--keep-delivery-receipts`, `--keep-empty-metadata`, `--max-line-bytes`, `--max-output-bytes`, `--max-tool-text-bytes`, `--omit-empty-metadata`, `--queue-file`, `--server-name`, `--skill-dir`, `--sources-config`, `--tool-profile`, `--version` |
-| fw-hook-shim | fw-hooks/src/main.rs → registry.rs | clients: `claude`, `codex`, `antigravity`; `--module` (14): `guard_protected_branches`, `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan`, `usage_hook`, `usage_statusline`, `dispatch_gate_hook`, `auto_refill`, `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` |
+| fw-hook-shim | fw-hooks/src/main.rs → registry.rs | clients: `claude`, `codex`, `antigravity`; `--module`: `guard_protected_branches`, `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan`, `usage_hook`, `usage_statusline`, `dispatch_gate_hook`, `auto_refill`, `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` |
 | fw-golden | fw-daemon/src/bin/fw-golden.rs | `golden::main` |
 | fw-golden-worker | fw-daemon/src/bin/fw-golden-worker.rs | `golden::worker_main` |
 
@@ -443,7 +443,124 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 
 ### Dashboard assets in document order
 
-`assets/boot_requests.js`, `assets/connect_guide.js`, `assets/state_classes.js`, `assets/peer_nodes.js`, `assets/project_pools.js`, `assets/bundles/overview-panels.js`, `assets/pace_goal.js`, `assets/generated/pacing-modes.js`, `assets/ai_routing.js`, `assets/backlog_panel.js`, `assets/oss_onboarding.js`, `assets/peer_failover.js`, `assets/connect_onboarding.js`, `assets/runtime_approvals.js`, `assets/pairing_approval.js`, `assets/onboarding_cards.js`, `assets/auth_init_card.js`, `assets/chat_execution.js`, `assets/chat_viewport.js`, `assets/thread_transcript.js`, `assets/t3_sent_badges.js`, `assets/subthreads_tray.js`, `assets/thread_pages.js`, `assets/event_stream_cursor.js`, `assets/delegate_events.js`, `assets/schedule-compute.js`, `assets/dispatch_preview.js`, `assets/schedule-run.js`, `assets/schedule-state.js`, `assets/thread_documents.js`, `assets/thread_media.js`, `assets/rich_text_markdown.js`, `assets/model_catalog_panel.js`, `assets/operator_panel.js`, `assets/bundles/fleet-threads.js`, `assets/model_drift_panel.js`, `assets/pr_watch_panel.js`, `assets/prompt_budget_panel.js`, `assets/automation_blueprints.js`, `assets/schedule_incidents.js`, `assets/memory_pressure_banner.js`, `assets/x_watch_panel.js`, `assets/restart_panel.js`, `assets/gpu_memory.js`, `assets/write_scan_panel.js`, `assets/pack_provenance.js`, `assets/turn_events_panel.js`, `assets/context_lifecycle_panel.js`, `assets/host_labels.js`, `assets/thread_main_model.js`, `assets/thread_mailbox_panel.js`, `assets/review_process_ui.js`, `assets/mcp_servers_panel.js`, `assets/bundles/dashboard.js`, `assets/bundles/w4-controls-suite.js`, `assets/bundles/token-econ-charts.js`, `assets/bundles/ux-w2.js`, `assets/bundles/ux5.js`, `assets/fleet_graph.js`, `assets/fleet_visualizer.js`, `assets/bundles/ux-w4.js`, `assets/bundles/rag-visual.js`, `assets/bundles/w5.js`, `assets/notify_bubble_prefs.js`, `assets/project_memory_panel.js`, `assets/project_orchestrator.js`, `assets/bundles/projects-overhaul.js`, `assets/bundles/ux-polish-wave.js`, `assets/bundles/thread-inspector.js`, `assets/bundles/import-export.js`, `assets/model_sheet_catalog.js`, `assets/model_sheet_gestures.js`, `assets/model_sheet.js`, `assets/bundles/viz-guide-and-pm-flow.js`, `assets/pinned_blocks.js`, `assets/bundles/main-chat-t3-drawers.js`, `assets/clarify_flow.js`, `assets/project_overview.js`, `assets/project_create.js`, `assets/default_overview.js`, `assets/orbis_ux_fixes.js`, `assets/safe_attach_menu.js`, `assets/bundles/steer-queue.js`, `assets/bundles/fleet-mesh.js`, `assets/bundles/console-polish.js`, `assets/bundles/composer-extras.js`, `assets/collapsible_bottom_nav.js`, `assets/webview_quick_wins.js`, `assets/slash_score.js`, `assets/command_palette.js`, `assets/orch_thinking_pipeline.js`, `assets/bundles/wave-de-controls.js`, `assets/bundles/wave-abc-logo.js`, `assets/bundles/custom-config.js`, `assets/bundles/auto-mode-pr4-ui.js`, `assets/bundles/pass3-orbit-timeline.js`, `assets/tools_mic_attach.js`, `assets/header_and_gestures_polish.js`, `assets/eight_item_polish.js`, `assets/settings_sections.js`, `assets/bundles/live-wallpaper.js`, `assets/t3_visuals_and_secrets.js`, `assets/monitor_visibility_gate.js`, `assets/delivery_panel.js`, `assets/ops_panels.js`, `assets/safety_hooks_panel.js`, `assets/estop_banner.js`, `assets/trace_inspector.js`, `assets/chats_delegate_recovery.js`, `assets/settings_persistence_bridge.js`, `assets/customizability_router.js`, `assets/hooks_loops_controller.js`, `assets/runtime_badges.js`, `assets/agent_rules_editor.js`, `assets/safety_guardrails_panel.js`, `assets/t3_text_threads.js`, `assets/ui_theme_sync.js`, `assets/remote_access_status.js`
+- `assets/boot_requests.js`
+- `assets/connect_guide.js`
+- `assets/state_classes.js`
+- `assets/peer_nodes.js`
+- `assets/project_pools.js`
+- `assets/bundles/overview-panels.js`
+- `assets/pace_goal.js`
+- `assets/generated/pacing-modes.js`
+- `assets/ai_routing.js`
+- `assets/backlog_panel.js`
+- `assets/oss_onboarding.js`
+- `assets/peer_failover.js`
+- `assets/connect_onboarding.js`
+- `assets/runtime_approvals.js`
+- `assets/pairing_approval.js`
+- `assets/onboarding_cards.js`
+- `assets/auth_init_card.js`
+- `assets/chat_execution.js`
+- `assets/chat_viewport.js`
+- `assets/thread_transcript.js`
+- `assets/t3_sent_badges.js`
+- `assets/subthreads_tray.js`
+- `assets/thread_pages.js`
+- `assets/event_stream_cursor.js`
+- `assets/delegate_events.js`
+- `assets/schedule-compute.js`
+- `assets/dispatch_preview.js`
+- `assets/schedule-run.js`
+- `assets/schedule-state.js`
+- `assets/thread_documents.js`
+- `assets/thread_media.js`
+- `assets/rich_text_markdown.js`
+- `assets/model_catalog_panel.js`
+- `assets/operator_panel.js`
+- `assets/bundles/fleet-threads.js`
+- `assets/model_drift_panel.js`
+- `assets/pr_watch_panel.js`
+- `assets/prompt_budget_panel.js`
+- `assets/automation_blueprints.js`
+- `assets/schedule_incidents.js`
+- `assets/memory_pressure_banner.js`
+- `assets/x_watch_panel.js`
+- `assets/restart_panel.js`
+- `assets/gpu_memory.js`
+- `assets/write_scan_panel.js`
+- `assets/pack_provenance.js`
+- `assets/turn_events_panel.js`
+- `assets/context_lifecycle_panel.js`
+- `assets/host_labels.js`
+- `assets/thread_main_model.js`
+- `assets/thread_mailbox_panel.js`
+- `assets/review_process_ui.js`
+- `assets/mcp_servers_panel.js`
+- `assets/bundles/dashboard.js`
+- `assets/bundles/w4-controls-suite.js`
+- `assets/bundles/token-econ-charts.js`
+- `assets/bundles/ux-w2.js`
+- `assets/bundles/ux5.js`
+- `assets/fleet_graph.js`
+- `assets/fleet_visualizer.js`
+- `assets/bundles/ux-w4.js`
+- `assets/bundles/rag-visual.js`
+- `assets/bundles/w5.js`
+- `assets/notify_bubble_prefs.js`
+- `assets/project_memory_panel.js`
+- `assets/project_orchestrator.js`
+- `assets/bundles/projects-overhaul.js`
+- `assets/bundles/ux-polish-wave.js`
+- `assets/bundles/thread-inspector.js`
+- `assets/bundles/import-export.js`
+- `assets/model_sheet_catalog.js`
+- `assets/model_sheet_gestures.js`
+- `assets/model_sheet.js`
+- `assets/bundles/viz-guide-and-pm-flow.js`
+- `assets/pinned_blocks.js`
+- `assets/bundles/main-chat-t3-drawers.js`
+- `assets/clarify_flow.js`
+- `assets/project_overview.js`
+- `assets/project_create.js`
+- `assets/default_overview.js`
+- `assets/orbis_ux_fixes.js`
+- `assets/safe_attach_menu.js`
+- `assets/bundles/steer-queue.js`
+- `assets/bundles/fleet-mesh.js`
+- `assets/bundles/console-polish.js`
+- `assets/bundles/composer-extras.js`
+- `assets/collapsible_bottom_nav.js`
+- `assets/webview_quick_wins.js`
+- `assets/slash_score.js`
+- `assets/command_palette.js`
+- `assets/orch_thinking_pipeline.js`
+- `assets/bundles/wave-de-controls.js`
+- `assets/bundles/wave-abc-logo.js`
+- `assets/bundles/custom-config.js`
+- `assets/bundles/auto-mode-pr4-ui.js`
+- `assets/bundles/pass3-orbit-timeline.js`
+- `assets/tools_mic_attach.js`
+- `assets/header_and_gestures_polish.js`
+- `assets/eight_item_polish.js`
+- `assets/settings_sections.js`
+- `assets/bundles/live-wallpaper.js`
+- `assets/t3_visuals_and_secrets.js`
+- `assets/monitor_visibility_gate.js`
+- `assets/delivery_panel.js`
+- `assets/ops_panels.js`
+- `assets/safety_hooks_panel.js`
+- `assets/estop_banner.js`
+- `assets/trace_inspector.js`
+- `assets/chats_delegate_recovery.js`
+- `assets/settings_persistence_bridge.js`
+- `assets/customizability_router.js`
+- `assets/hooks_loops_controller.js`
+- `assets/runtime_badges.js`
+- `assets/agent_rules_editor.js`
+- `assets/safety_guardrails_panel.js`
+- `assets/t3_text_threads.js`
+- `assets/ui_theme_sync.js`
+- `assets/remote_access_status.js`
 
 ### Named scripts
 
@@ -532,7 +649,7 @@ Dynamic ES module imports: `assets/token_efficiency.js`.
 
 ### Settings groups
 
-**76 settings groups** in document order.
+Settings groups in document order.
 
 | Label |
 | --- |
@@ -617,55 +734,203 @@ Dynamic ES module imports: `assets/token_efficiency.js`.
 
 Direct assignments across all scripts, including anonymous blocks. Prefix each with `window.`.
 
-`__fw5PulseOn`, `__fwActiveChatThreadId`, `__fwActivePromptId`, `__fwAdhocFetchEpoch`, `__fwAdoptWorkingTurn`, `__fwAiRoutingNotify`, `__fwAllAdhocThreads`, `__fwAllDelegates`
-
-`__fwAllThreads`, `__fwApplyClearedThread`, `__fwApplyDesignTheme`, `__fwApplySuggestPromptsState`, `__fwApplyTheme`, `__fwAttachmentDraft`, `__fwAttachmentsUploading`, `__fwAutoModePr4Wired`
-
-`__fwBindColabControls`, `__fwBootFailSafeTimer`, `__fwBootPrefs`, `__fwBootTab`, `__fwBuildSandboxedSrcdoc`, `__fwCancelSecretPrompt`, `__fwCapturePollUiState`, `__fwCloseLeftDrawer`
-
-`__fwCloseRightDrawer`, `__fwColabActionBusy`, `__fwColabClearLockAction`, `__fwColabControlsInit`, `__fwColabPacingAt`, `__fwColabPacingCache`, `__fwColabPacingFetching`, `__fwColabRuntime`
-
-`__fwColabSelectedTier`, `__fwColabStartAction`, `__fwColabStatusAt`, `__fwColabStatusFetching`, `__fwColabStatusGen`, `__fwColabStatusPromise`, `__fwColabStopAction`, `__fwColabTierUserPicked`
-
-`__fwColabWatchEveryMs`, `__fwColabWatchMaxMs`, `__fwColabWatchTimer`, `__fwColabWatchToken`, `__fwCompactThreadLabel`, `__fwComposerIntent`, `__fwComposerSnapshot`, `__fwConnectDelegateEventStream`
-
-`__fwCreateChatEntry`, `__fwCreatePressHold`, `__fwCreateSandboxedVisualCardEl`, `__fwCurrentT3`, `__fwDelegateEventStream`, `__fwDrawerScheduledSort`, `__fwEngCopyDelegated`, `__fwEnsureConversationThread`
-
-`__fwExplicitComposerTarget`, `__fwExtractVisualSpec`, `__fwFailedAttachmentRecoveries`, `__fwFailedAttachmentRecoveryBound`, `__fwFetchSubs`, `__fwFinishBoot`, `__fwFinishedThreads`, `__fwFlushOfflinePrompts`
-
-`__fwFormatColabErr`, `__fwGetPendingSecrets`, `__fwHandleMenuBack`, `__fwHandleNlModelRoute`, `__fwHasComposerAttachments`, `__fwHasOpenOverlay`, `__fwHooksLoopsController`, `__fwIsConnectionOffline`
-
-`__fwIsSafeMediaUrl`, `__fwIsSlowConnection`, `__fwIsSuggestPromptsOn`, `__fwIsValidThreadLinkId`, `__fwLastCoachLoop`, `__fwLastEstopEvent`, `__fwLastLiveRag`, `__fwLastOrchStatus`
-
-`__fwLastPromptText`, `__fwLastUserInteractionMs`, `__fwLayerOccluded`, `__fwLivePollEpoch`, `__fwLivePollEpochBound`, `__fwLiveSnapshot`, `__fwLoadChatThread`, `__fwLoadRightFiles`
-
-`__fwLoadRightGit`, `__fwLoadSandboxedVisual`, `__fwMainConsoleRoute`, `__fwMarkLiveHeartbeat`, `__fwMediaImageSource`, `__fwMessageBubblePoll`, `__fwOnDelegateEvents`, `__fwOpenCustomConfigModal`
-
-`__fwOpenLeftDrawer`, `__fwOpenRequestsPayload`, `__fwOpenRightDrawer`, `__fwOpenSecretModal`, `__fwOpenSidebarWorkersTab`, `__fwOpenSubagentInspector`, `__fwOrbDragging`, `__fwOrbit`
-
-`__fwOrbitLastTraceKind`, `__fwOrbitTraceTs`, `__fwOrchAddEntry`, `__fwOrchDispatchPrompt`, `__fwOrchIsPreparingHere`, `__fwOrchIsRunning`, `__fwOrchIsRunningHere`, `__fwOrchPromptActive`
-
-`__fwOrchRunningThreadId`, `__fwOrchSteer`, `__fwOrchSubagents`, `__fwParseNlModelRoute`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwPollInteractionGraceMs`, `__fwPollPendingSecrets`
-
-`__fwPromptRouting`, `__fwProviderCardHold`, `__fwPullToRefreshInstalled`, `__fwQueueOfflinePrompt`, `__fwReadT3Subs`, `__fwRecordFinishedThread`, `__fwRecordLocalThreadMessage`, `__fwRefreshAdhoc`
-
-`__fwRefreshAppointment`, `__fwRefreshChatThreadsList`, `__fwRefreshColabStatus`, `__fwRefreshFallbackCatalog`, `__fwRefreshInbox`, `__fwRefreshModelSheet`, `__fwRefreshOrchPipeline`, `__fwRefreshOrchSubagentStrip`
-
-`__fwRefreshScheduleModels`, `__fwRefreshSidebarWorkers`, `__fwRefreshSubsConsole`, `__fwRefreshVectorCatalog`, `__fwRegisterAdhocThread`, `__fwRegisterOptimisticSideChat`, `__fwReleaseAttachments`, `__fwReloadModelCatalog`
-
-`__fwRenderAdhocChips`, `__fwRenderColabControlsHtml`, `__fwRenderCustomConfigs`, `__fwRenderDrawerButton`, `__fwReplyT3`, `__fwResetDrawerWidths`, `__fwResetSection`, `__fwResetSectionKeys`
-
-`__fwRestorePollUiState`, `__fwRestoringPollUiState`, `__fwRunNativeSchedule`, `__fwSafetyHooksPanel`, `__fwSaveBacklogOn`, `__fwSavedMainConsoleHtml`, `__fwSelectRightDrawerTab`, `__fwSelectedDestination`
-
-`__fwSendT3`, `__fwSessionAutoRefreshInstalled`, `__fwSetComposerTarget`, `__fwSetDesktopSidebarCollapsed`, `__fwSetOrchThreadsMinimized`, `__fwShowComposerEffort`, `__fwShowDestination`, `__fwShowOlderEphemeralThreads`
-
-`__fwSideChat`, `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref`, `__fwStopColabWatch`, `__fwSuppressToggleUntilMs`, `__fwSwipeAxisLock`, `__fwSyncAdhocThreads`
-
-`__fwSyncCompactChatsBubble`, `__fwSyncComposerButtons`, `__fwSyncFloatingAgentPill`, `__fwSyncGuideDismissState`, `__fwSyncOrchTargetFromComposer`, `__fwSyncScrollBottomBtn`, `__fwT3Agents`, `__fwT3RunningHere`
-
-`__fwT3Threads`, `__fwTailscaleOffline`, `__fwTakeComposerAttachments`, `__fwThreadClearEpoch`, `__fwToggleLeftSidebar`, `__fwToggleRightDrawer`, `__fwUiPolishPass2Wired`, `__fwUiThemeController`
-
-`__fwUiThemeSyncStarted`, `__fwUpsertSideChatBubble`, `__fwW4`, `__fwWatchColabStart`, `__fwWorkingTurns`
+- `__fw5PulseOn`
+- `__fwActiveChatThreadId`
+- `__fwActivePromptId`
+- `__fwAdhocFetchEpoch`
+- `__fwAdoptWorkingTurn`
+- `__fwAiRoutingNotify`
+- `__fwAllAdhocThreads`
+- `__fwAllDelegates`
+- `__fwAllThreads`
+- `__fwApplyClearedThread`
+- `__fwApplyDesignTheme`
+- `__fwApplySuggestPromptsState`
+- `__fwApplyTheme`
+- `__fwAttachmentDraft`
+- `__fwAttachmentsUploading`
+- `__fwAutoModePr4Wired`
+- `__fwBindColabControls`
+- `__fwBootFailSafeTimer`
+- `__fwBootPrefs`
+- `__fwBootTab`
+- `__fwBuildSandboxedSrcdoc`
+- `__fwCancelSecretPrompt`
+- `__fwCapturePollUiState`
+- `__fwCloseLeftDrawer`
+- `__fwCloseRightDrawer`
+- `__fwColabActionBusy`
+- `__fwColabClearLockAction`
+- `__fwColabControlsInit`
+- `__fwColabPacingAt`
+- `__fwColabPacingCache`
+- `__fwColabPacingFetching`
+- `__fwColabRuntime`
+- `__fwColabSelectedTier`
+- `__fwColabStartAction`
+- `__fwColabStatusAt`
+- `__fwColabStatusFetching`
+- `__fwColabStatusGen`
+- `__fwColabStatusPromise`
+- `__fwColabStopAction`
+- `__fwColabTierUserPicked`
+- `__fwColabWatchEveryMs`
+- `__fwColabWatchMaxMs`
+- `__fwColabWatchTimer`
+- `__fwColabWatchToken`
+- `__fwCompactThreadLabel`
+- `__fwComposerIntent`
+- `__fwComposerSnapshot`
+- `__fwConnectDelegateEventStream`
+- `__fwCreateChatEntry`
+- `__fwCreatePressHold`
+- `__fwCreateSandboxedVisualCardEl`
+- `__fwCurrentT3`
+- `__fwDelegateEventStream`
+- `__fwDrawerScheduledSort`
+- `__fwEngCopyDelegated`
+- `__fwEnsureConversationThread`
+- `__fwExplicitComposerTarget`
+- `__fwExtractVisualSpec`
+- `__fwFailedAttachmentRecoveries`
+- `__fwFailedAttachmentRecoveryBound`
+- `__fwFetchSubs`
+- `__fwFinishBoot`
+- `__fwFinishedThreads`
+- `__fwFlushOfflinePrompts`
+- `__fwFormatColabErr`
+- `__fwGetPendingSecrets`
+- `__fwHandleMenuBack`
+- `__fwHandleNlModelRoute`
+- `__fwHasComposerAttachments`
+- `__fwHasOpenOverlay`
+- `__fwHooksLoopsController`
+- `__fwIsConnectionOffline`
+- `__fwIsSafeMediaUrl`
+- `__fwIsSlowConnection`
+- `__fwIsSuggestPromptsOn`
+- `__fwIsValidThreadLinkId`
+- `__fwLastCoachLoop`
+- `__fwLastEstopEvent`
+- `__fwLastLiveRag`
+- `__fwLastOrchStatus`
+- `__fwLastPromptText`
+- `__fwLastUserInteractionMs`
+- `__fwLayerOccluded`
+- `__fwLivePollEpoch`
+- `__fwLivePollEpochBound`
+- `__fwLiveSnapshot`
+- `__fwLoadChatThread`
+- `__fwLoadRightFiles`
+- `__fwLoadRightGit`
+- `__fwLoadSandboxedVisual`
+- `__fwMainConsoleRoute`
+- `__fwMarkLiveHeartbeat`
+- `__fwMediaImageSource`
+- `__fwMessageBubblePoll`
+- `__fwOnDelegateEvents`
+- `__fwOpenCustomConfigModal`
+- `__fwOpenLeftDrawer`
+- `__fwOpenRequestsPayload`
+- `__fwOpenRightDrawer`
+- `__fwOpenSecretModal`
+- `__fwOpenSidebarWorkersTab`
+- `__fwOpenSubagentInspector`
+- `__fwOrbDragging`
+- `__fwOrbit`
+- `__fwOrbitLastTraceKind`
+- `__fwOrbitTraceTs`
+- `__fwOrchAddEntry`
+- `__fwOrchDispatchPrompt`
+- `__fwOrchIsPreparingHere`
+- `__fwOrchIsRunning`
+- `__fwOrchIsRunningHere`
+- `__fwOrchPromptActive`
+- `__fwOrchRunningThreadId`
+- `__fwOrchSteer`
+- `__fwOrchSubagents`
+- `__fwParseNlModelRoute`
+- `__fwPass3OrbitTimelineWired`
+- `__fwPendingOfflinePrompts`
+- `__fwPollInteractionGraceMs`
+- `__fwPollPendingSecrets`
+- `__fwPromptRouting`
+- `__fwProviderCardHold`
+- `__fwPullToRefreshInstalled`
+- `__fwQueueOfflinePrompt`
+- `__fwReadT3Subs`
+- `__fwRecordFinishedThread`
+- `__fwRecordLocalThreadMessage`
+- `__fwRefreshAdhoc`
+- `__fwRefreshAppointment`
+- `__fwRefreshChatThreadsList`
+- `__fwRefreshColabStatus`
+- `__fwRefreshFallbackCatalog`
+- `__fwRefreshInbox`
+- `__fwRefreshModelSheet`
+- `__fwRefreshOrchPipeline`
+- `__fwRefreshOrchSubagentStrip`
+- `__fwRefreshScheduleModels`
+- `__fwRefreshSidebarWorkers`
+- `__fwRefreshSubsConsole`
+- `__fwRefreshVectorCatalog`
+- `__fwRegisterAdhocThread`
+- `__fwRegisterOptimisticSideChat`
+- `__fwReleaseAttachments`
+- `__fwReloadModelCatalog`
+- `__fwRenderAdhocChips`
+- `__fwRenderColabControlsHtml`
+- `__fwRenderCustomConfigs`
+- `__fwRenderDrawerButton`
+- `__fwReplyT3`
+- `__fwResetDrawerWidths`
+- `__fwResetSection`
+- `__fwResetSectionKeys`
+- `__fwRestorePollUiState`
+- `__fwRestoringPollUiState`
+- `__fwRunNativeSchedule`
+- `__fwSafetyHooksPanel`
+- `__fwSaveBacklogOn`
+- `__fwSavedMainConsoleHtml`
+- `__fwSelectRightDrawerTab`
+- `__fwSelectedDestination`
+- `__fwSendT3`
+- `__fwSessionAutoRefreshInstalled`
+- `__fwSetComposerTarget`
+- `__fwSetDesktopSidebarCollapsed`
+- `__fwSetOrchThreadsMinimized`
+- `__fwShowComposerEffort`
+- `__fwShowDestination`
+- `__fwShowOlderEphemeralThreads`
+- `__fwSideChat`
+- `__fwSteerQueue`
+- `__fwSteerQueueMode`
+- `__fwSteerQueuePref`
+- `__fwStopColabWatch`
+- `__fwSuppressToggleUntilMs`
+- `__fwSwipeAxisLock`
+- `__fwSyncAdhocThreads`
+- `__fwSyncCompactChatsBubble`
+- `__fwSyncComposerButtons`
+- `__fwSyncFloatingAgentPill`
+- `__fwSyncGuideDismissState`
+- `__fwSyncOrchTargetFromComposer`
+- `__fwSyncScrollBottomBtn`
+- `__fwT3Agents`
+- `__fwT3RunningHere`
+- `__fwT3Threads`
+- `__fwTailscaleOffline`
+- `__fwTakeComposerAttachments`
+- `__fwThreadClearEpoch`
+- `__fwToggleLeftSidebar`
+- `__fwToggleRightDrawer`
+- `__fwUiPolishPass2Wired`
+- `__fwUiThemeController`
+- `__fwUiThemeSyncStarted`
+- `__fwUpsertSideChatBubble`
+- `__fwW4`
+- `__fwWatchColabStart`
+- `__fwWorkingTurns`
 
 ## Desktop (Tauri) & Android/Mobile Shells
 
@@ -678,7 +943,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (123 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs`.
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -686,129 +951,129 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (123
 
 | Path (from `store_registry.rs`) | Root scope | Authority | Owner module |
 | --- | --- | --- | --- |
-| `ESTOP` | state_dir | CanonicalJson | `estop` |
-| `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
-| `<parent>/.<state_dir>.estop-latch` | external | CanonicalJson | `estop` |
+| `<fw>/<warm-profile>/budget.json` | external | ExternalJson | `colab_clear_lock` |
+| `<fw>/<warm-profile>/last-result.json` | external | ExternalJson | `colab_clear_lock` |
+| `<fw>/SHARED_AGENT_RULES.md` | external | ExternalText | `agent_rules` |
+| `<fw>/agent-rules.lock` | external | LockOrLog | `agent_rules` |
+| `<fw>/backlog-queue.json` | external | ExternalJson | `backlog::queue` |
+| `<fw>/hooks-config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
+| `<fw>/x-watch-config.json` | external | ExternalJson | `x_watch` |
+| `<fw>/x-watch-config.json.lock` | external | LockOrLog | `x_watch` |
+| `<fw>/x-watch-quarantine.json` | external | ExternalJson | `x_watch` |
+| `<home>/<provider-mcp-config>` | external | ExternalJson | `mcp_manager::config` |
 | `<parent>/.<state_dir>.estop-gen` | external | CanonicalJson | `estop` |
+| `<parent>/.<state_dir>.estop-latch` | external | CanonicalJson | `estop` |
 | `<parent>/.<state_dir>.estop-lock` | external | LockOrLog | `estop` |
-| `prompt-turns.lock` | state_dir | LockOrLog | `web_host_routes::durable_turn` |
-| `prompt-turns.sqlite3` | state_dir | CanonicalSqlite | `web_host_routes::durable_turn` |
-| `idempotency-receipts.lock` | state_dir | LockOrLog | `idempotency_receipts` |
-| `idempotency-receipts.sqlite3` | state_dir | CanonicalSqlite | `idempotency_receipts` |
-| `pairing.json` | state_dir | CanonicalJson | `pairing` |
-| `pairing.json.lock` | state_dir | LockOrLog | `pairing` |
-| `reconcile.sqlite3` | state_dir | CanonicalSqlite | `http::peer_reconciliation` |
-| `peer_identity/host_key.json` | state_dir | CanonicalJson | `peer_identity::keys` |
-| `peer_identity/host_key.json.lock` | state_dir | LockOrLog | `peer_identity::keys` |
-| `peer_identity/trust_store.json` | state_dir | CanonicalJson | `peer_identity::trust` |
-| `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
-| `peer_identity/replay_cache.json` | state_dir | CanonicalJson | `peer_identity::replay` |
-| `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
-| `onboarding/policy.json` | state_dir | CanonicalJson | `http::onboarding::policy` |
-| `onboarding.lock` | state_dir | LockOrLog | `http::onboarding::apply` |
-| `execution-unknown-*.json` | state_dir | CanonicalJson | `execution_journal` |
-| `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
-| `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |
-| `pr_watches.json` | state_dir | CanonicalJson | `pr_watch` |
-| `pr_watches.lock` | state_dir | LockOrLog | `pr_watch` |
+| `<secret-spool>/fw-secret-*.pending` | external | ExternalText | `secrets_prompt::spool` |
+| `<secret-spool>/fw-secret-*.tmp` | external | ExternalText | `secrets_prompt::spool` |
+| `<skill>/config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
+| `<spill-dir>/<session>/*.txt` | external | ExternalText | `fw_hooks::output_spill` |
+| `ESTOP` | state_dir | CanonicalJson | `estop` |
+| `account-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `active-slot.json` | state_dir | CanonicalJson | `service::slots` |
+| `analytics.sqlite3` | state_dir | CanonicalSqlite | `analytics_sqlite` |
+| `approval_inbox.json` | state_dir | CanonicalJson | `approval_inbox` |
+| `approval_inbox.lock` | state_dir | LockOrLog | `approval_inbox` |
+| `backlog.sqlite3` | state_dir | CanonicalSqlite | `backlog` |
+| `balance_input.json` | state_dir | ProjectionReadOnly | `balance_input` |
+| `blind-review-receipts.json` | state_dir | CanonicalJson | `review_process_routes::receipts` |
+| `catalog_drift_state.json` | state_dir | CanonicalJson | `model_drift::catalog_store` |
+| `catalog_drift_state.json.lock` | state_dir | LockOrLog | `model_drift::catalog_store` |
+| `child-checkpoints/*` | state_dir | CanonicalJson | `runner::service::checkpoint` |
 | `ci_heal_budget.json` | state_dir | CanonicalJson | `ci_heal::budget` |
 | `ci_heal_budget.lock` | state_dir | LockOrLog | `ci_heal::budget` |
-| `pr-wake-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
-| `pr-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
-| `account-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
-| `completion-outbox.lock` | state_dir | LockOrLog | `wake_inbox::durable` |
 | `completion-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
-| `thread-messages.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `completion-outbox.lock` | state_dir | LockOrLog | `wake_inbox::durable` |
+| `config-sync.json` | state_dir | CanonicalJson | `config_sync` |
+| `config-sync.json.lock` | state_dir | LockOrLog | `config_sync` |
+| `config.json` | state_dir | BootstrapOnly | `runtime::config` |
+| `custom-hooks.json` | state_dir | CanonicalJson | `web_host_routes::hooks_custom` |
+| `daemon.lock` | state_dir | LockOrLog | `runtime::daemon_loop` |
+| `daemon.log` | state_dir | LockOrLog | `runtime::daemon_loop` |
+| `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
+| `delivery-obligations.lock` | state_dir | LockOrLog | `delivery_ledger::schema` |
+| `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
+| `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
+| `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
+| `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |
+| `execution-unknown-*.json` | state_dir | CanonicalJson | `execution_journal` |
+| `failover-leases.json` | state_dir | CanonicalJson | `failover_leases` |
+| `failover-leases.json.lock` | state_dir | LockOrLog | `failover_leases` |
+| `hooks_toggles.json` | state_dir | CanonicalJson | `web_host_routes::hooks_toggle` |
+| `idempotency-receipts.lock` | state_dir | LockOrLog | `idempotency_receipts` |
+| `idempotency-receipts.sqlite3` | state_dir | CanonicalSqlite | `idempotency_receipts` |
+| `index/binary_compact.sqlite3` | state_dir | CanonicalSqlite | `rag_binary_compact` |
+| `index/docs.sqlite3` | state_dir | CanonicalSqlite | `project_memory` |
+| `local-api.json` | state_dir | ProjectionReadOnly | `api` |
+| `loops-config.json` | state_dir | CanonicalJson | `modular_choices::store` |
+| `media/*.png` | state_dir | StagedMedia | `storage::local_paths` |
+| `onboarding.lock` | state_dir | LockOrLog | `http::onboarding::apply` |
+| `onboarding/policy.json` | state_dir | CanonicalJson | `http::onboarding::policy` |
+| `pack-removals.json` | state_dir | CanonicalJson | `packs::removals` |
+| `pairing.json` | state_dir | CanonicalJson | `pairing` |
+| `pairing.json.lock` | state_dir | LockOrLog | `pairing` |
+| `peer_identity/host_key.json` | state_dir | CanonicalJson | `peer_identity::keys` |
+| `peer_identity/host_key.json.lock` | state_dir | LockOrLog | `peer_identity::keys` |
+| `peer_identity/replay_cache.json` | state_dir | CanonicalJson | `peer_identity::replay` |
+| `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
+| `peer_identity/trust_store.json` | state_dir | CanonicalJson | `peer_identity::trust` |
+| `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
+| `pr-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `pr-wake-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `pr_watches.json` | state_dir | CanonicalJson | `pr_watch` |
+| `pr_watches.lock` | state_dir | LockOrLog | `pr_watch` |
+| `projects.json` | state_dir | CanonicalJson | `http::projects` |
+| `projects.json.deleting` | state_dir | LockOrLog | `http::projects` |
+| `projects.json.lock` | state_dir | LockOrLog | `http::projects` |
+| `prompt-turns.lock` | state_dir | LockOrLog | `web_host_routes::durable_turn` |
+| `prompt-turns.sqlite3` | state_dir | CanonicalSqlite | `web_host_routes::durable_turn` |
+| `provider-capabilities.v1.bak` | state_dir | CanonicalJson | `provider_eval::migration` |
+| `provider-outages.sqlite3` | state_dir | CanonicalSqlite | `provider_outage::store` |
+| `rag-engine.json` | state_dir | CanonicalJson | `modular_choices::store` |
+| `reconcile.sqlite3` | state_dir | CanonicalSqlite | `http::peer_reconciliation` |
+| `restart-intent.json` | state_dir | LockOrLog | `service::relaunch` |
+| `restart-result.json` | state_dir | LockOrLog | `service::relaunch` |
+| `schedule-blueprints.json` | state_dir | CanonicalJson | `schedules::blueprints` |
+| `schedule-blueprints.lock` | state_dir | LockOrLog | `schedules::blueprints` |
+| `schedule-state.sqlite3` | state_dir | CanonicalSqlite | `schedules::state_db` |
+| `schedule-submit.lock` | state_dir | LockOrLog | `schedules::store` |
+| `schedules.json` | state_dir | CanonicalJson | `schedules::store` |
+| `sessions/bookmarks/*` | state_dir | CanonicalJson | `threads::bookmark` |
+| `sessions/clear-events/*` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/context-policy.json` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/delegates/*` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/delegates/*.structured` | state_dir | CanonicalJson | `threads::structured_output` |
+| `sessions/permission-ceilings/*` | state_dir | CanonicalJson | `threads::permission_ceiling` |
+| `sessions/profiles/*` | state_dir | CanonicalJson | `threads::profile` |
+| `sessions/restart-runs/*` | state_dir | CanonicalJson | `threads::store` |
+| `sessions/threads/*` | state_dir | CanonicalJson | `threads::store` |
+| `slots/slot-*/*` | state_dir | StagedMedia | `service::slots` |
+| `status.json` | state_dir | ProjectionReadOnly | `runtime::daemon_loop` |
+| `steer/steer-reservation-<hash>.lock` | state_dir | LockOrLog | `web_host_routes::steer_journal` |
+| `steer_queue.json` | state_dir | CanonicalJson | `web_host_routes::steer_journal` |
+| `steer_queue.lock` | state_dir | LockOrLog | `web_host_routes::steer_journal` |
+| `stuck-turn-watchdog.json` | state_dir | CanonicalJson | `t3_chat::stuck_turn_watchdog::ledger` |
+| `stuck-turn-watchdog.lock` | state_dir | LockOrLog | `t3_chat::stuck_turn_watchdog::ledger` |
+| `supervisor.lock` | state_dir | LockOrLog | `service::supervisor` |
 | `t3-appointment.pending.json` | state_dir | LockOrLog | `http::thread_ownership` |
+| `t3-cancel-delivery.lock` | state_dir | LockOrLog | `t3_handoff::runtime::outbox` |
+| `t3-handoff-cancel-watermarks.json` | state_dir | CanonicalJson | `t3_handoff::watermark` |
+| `t3-handoff-cancels.json` | state_dir | CanonicalJson | `t3_handoff::runtime::outbox` |
 | `t3-handoff-checkpoints.json` | state_dir | CanonicalJson | `t3_handoff` |
 | `t3-handoff-checkpoints.lock` | state_dir | LockOrLog | `t3_handoff` |
 | `t3-handoff-delivery.json` | state_dir | CanonicalJson | `t3_handoff::sidecar` |
-| `t3-handoff-cancels.json` | state_dir | CanonicalJson | `t3_handoff::runtime::outbox` |
-| `t3-cancel-delivery.lock` | state_dir | LockOrLog | `t3_handoff::runtime::outbox` |
-| `t3-handoff-cancel-watermarks.json` | state_dir | CanonicalJson | `t3_handoff::watermark` |
-| `stuck-turn-watchdog.json` | state_dir | CanonicalJson | `t3_chat::stuck_turn_watchdog::ledger` |
-| `stuck-turn-watchdog.lock` | state_dir | LockOrLog | `t3_chat::stuck_turn_watchdog::ledger` |
-| `t3-thread-links.json` | state_dir | CanonicalJson | `http::thread_ownership` |
 | `t3-history-*.json` | state_dir | CanonicalJson | `http::thread_ownership` |
 | `t3-images-*.bin` | state_dir | StagedMedia | `http::thread_ownership` |
-| `projects.json` | state_dir | CanonicalJson | `http::projects` |
-| `projects.json.lock` | state_dir | LockOrLog | `http::projects` |
-| `projects.json.deleting` | state_dir | LockOrLog | `http::projects` |
-| `index/docs.sqlite3` | state_dir | CanonicalSqlite | `project_memory` |
-| `provider-outages.sqlite3` | state_dir | CanonicalSqlite | `provider_outage::store` |
-| `backlog.sqlite3` | state_dir | CanonicalSqlite | `backlog` |
-| `delivery-obligations.lock` | state_dir | LockOrLog | `delivery_ledger::schema` |
-| `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
-| `blind-review-receipts.json` | state_dir | CanonicalJson | `review_process_routes::receipts` |
+| `t3-thread-links.json` | state_dir | CanonicalJson | `http::thread_ownership` |
+| `team_collab.json` | state_dir | CanonicalJson | `team_collab` |
+| `thread-messages.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `toggles.json` | state_dir | CanonicalJson | `toggles::store` |
 | `toggles.json.lock` | state_dir | LockOrLog | `toggles::store::write_guard` |
-| `schedule-submit.lock` | state_dir | LockOrLog | `schedules::store` |
-| `schedules.json` | state_dir | CanonicalJson | `schedules::store` |
-| `schedule-state.sqlite3` | state_dir | CanonicalSqlite | `schedules::state_db` |
-| `schedule-blueprints.json` | state_dir | CanonicalJson | `schedules::blueprints` |
-| `schedule-blueprints.lock` | state_dir | LockOrLog | `schedules::blueprints` |
-| `approval_inbox.lock` | state_dir | LockOrLog | `approval_inbox` |
-| `approval_inbox.json` | state_dir | CanonicalJson | `approval_inbox` |
-| `steer_queue.lock` | state_dir | LockOrLog | `web_host_routes::steer_journal` |
-| `steer/steer-reservation-<hash>.lock` | state_dir | LockOrLog | `web_host_routes::steer_journal` |
-| `steer_queue.json` | state_dir | CanonicalJson | `web_host_routes::steer_journal` |
-| `config-sync.json` | state_dir | CanonicalJson | `config_sync` |
-| `config-sync.json.lock` | state_dir | LockOrLog | `config_sync` |
-| `failover-leases.json` | state_dir | CanonicalJson | `failover_leases` |
-| `failover-leases.json.lock` | state_dir | LockOrLog | `failover_leases` |
-| `catalog_drift_state.json` | state_dir | CanonicalJson | `model_drift::catalog_store` |
-| `catalog_drift_state.json.lock` | state_dir | LockOrLog | `model_drift::catalog_store` |
-| `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
-| `restart-intent.json` | state_dir | LockOrLog | `service::relaunch` |
-| `restart-result.json` | state_dir | LockOrLog | `service::relaunch` |
-| `supervisor.lock` | state_dir | LockOrLog | `service::supervisor` |
-| `active-slot.json` | state_dir | CanonicalJson | `service::slots` |
-| `slots/slot-*/*` | state_dir | StagedMedia | `service::slots` |
-| `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
-| `provider-capabilities.v1.bak` | state_dir | CanonicalJson | `provider_eval::migration` |
-| `balance_input.json` | state_dir | ProjectionReadOnly | `balance_input` |
-| `local-api.json` | state_dir | ProjectionReadOnly | `api` |
-| `status.json` | state_dir | ProjectionReadOnly | `runtime::daemon_loop` |
-| `daemon.lock` | state_dir | LockOrLog | `runtime::daemon_loop` |
-| `daemon.log` | state_dir | LockOrLog | `runtime::daemon_loop` |
-| `sessions/delegates/*` | state_dir | CanonicalJson | `threads::store` |
-| `sessions/delegates/*.structured` | state_dir | CanonicalJson | `threads::structured_output` |
-| `child-checkpoints/*` | state_dir | CanonicalJson | `runner::service::checkpoint` |
-| `sessions/restart-runs/*` | state_dir | CanonicalJson | `threads::store` |
-| `sessions/clear-events/*` | state_dir | CanonicalJson | `threads::store` |
-| `sessions/context-policy.json` | state_dir | CanonicalJson | `threads::store` |
-| `sessions/bookmarks/*` | state_dir | CanonicalJson | `threads::bookmark` |
-| `sessions/profiles/*` | state_dir | CanonicalJson | `threads::profile` |
-| `sessions/threads/*` | state_dir | CanonicalJson | `threads::store` |
-| `sessions/permission-ceilings/*` | state_dir | CanonicalJson | `threads::permission_ceiling` |
-| `team_collab.json` | state_dir | CanonicalJson | `team_collab` |
-| `rag-engine.json` | state_dir | CanonicalJson | `modular_choices::store` |
-| `index/binary_compact.sqlite3` | state_dir | CanonicalSqlite | `rag_binary_compact` |
-| `loops-config.json` | state_dir | CanonicalJson | `modular_choices::store` |
-| `custom-hooks.json` | state_dir | CanonicalJson | `web_host_routes::hooks_custom` |
-| `pack-removals.json` | state_dir | CanonicalJson | `packs::removals` |
-| `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |
-| `hooks_toggles.json` | state_dir | CanonicalJson | `web_host_routes::hooks_toggle` |
-| `<fw>/SHARED_AGENT_RULES.md` | external | ExternalText | `agent_rules` |
-| `<fw>/agent-rules.lock` | external | LockOrLog | `agent_rules` |
-| `<fw>/x-watch-config.json` | external | ExternalJson | `x_watch` |
-| `<fw>/x-watch-quarantine.json` | external | ExternalJson | `x_watch` |
-| `<fw>/x-watch-config.json.lock` | external | LockOrLog | `x_watch` |
-| `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
-| `analytics.sqlite3` | state_dir | CanonicalSqlite | `analytics_sqlite` |
-| `media/*.png` | state_dir | StagedMedia | `storage::local_paths` |
-| `<fw>/backlog-queue.json` | external | ExternalJson | `backlog::queue` |
-| `<spill-dir>/<session>/*.txt` | external | ExternalText | `fw_hooks::output_spill` |
-| `<secret-spool>/fw-secret-*.pending` | external | ExternalText | `secrets_prompt::spool` |
-| `<secret-spool>/fw-secret-*.tmp` | external | ExternalText | `secrets_prompt::spool` |
-| `<fw>/hooks-config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
-| `<skill>/config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
-| `<fw>/<warm-profile>/budget.json` | external | ExternalJson | `colab_clear_lock` |
-| `<fw>/<warm-profile>/last-result.json` | external | ExternalJson | `colab_clear_lock` |
-| `<home>/<provider-mcp-config>` | external | ExternalJson | `mcp_manager::config` |
 | `token-cost-ledger.jsonl` | state_dir | LockOrLog | `token_economics::cost_ledger` |
 | `token-cost-ledger.lock` | state_dir | LockOrLog | `token_economics::cost_ledger` |
-| `config.json` | state_dir | BootstrapOnly | `runtime::config` |
+| `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
+| `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
+| `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |
 
 1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.
    `POST /v1/rag/rebuild` scans sources when symbols are missing or `reindex` is true. Check `GET /v1/rag/sync` for sync progress.
@@ -841,14 +1106,17 @@ See `.github/workflows/ci.yml` for the PR matrix. Focused map checks cover only 
 
 ## How Continuous Updates Work
 
-Run from the repository root after changing a mapped surface.
+Run from the repository root after changing a mapped surface or static fragment under
+`docs/fragments/architecture_map/`.
 
 ```sh
 python -I -B -X utf8 tools/generate_architecture_map.py
 python -I -B -X utf8 tools/generate_architecture_map.py --check
 ```
 
-Commit the refreshed document with the source change. The Python test suite checks drift.
+The generator writes deterministic per-domain fragments under `docs/fragments/architecture_map/`
+and assembles `docs/ARCHITECTURE_MAP.md` in sorted fragment order. Commit the refreshed
+fragments and assembled document with the source change. The Python test suite checks drift.
 Both check modes compare exact bytes because the map has no timestamp or commit ID.
 For a daily scheduler, run the generator with `--out <registered-root>/docs/ARCHITECTURE_MAP.md`
 and check that path with `--check --out`. The next enabled RAG sync picks up changed Markdown.

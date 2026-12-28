@@ -13,6 +13,15 @@ from tools import atlas_inventory, daemon_routes
 
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
+FRAGMENTS_DIR = ROOT / "docs/fragments/architecture_map"
+STATIC_FRAGMENTS = ("01-topology.md", "08-test-suites.md", "09-continuous-updates.md")
+MAP_HEADER = (
+    "# Orbis Application Architecture Map\n\n"
+    "Generated from repository source and `docs/fragments/architecture_map/`. "
+    "Edit `tools/generate_architecture_map.py` or a static fragment and regenerate.\n"
+    "See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and "
+    "[Architecture](ARCHITECTURE.md) for design context."
+)
 ROUTE_LITERAL = r'"(/(?:api|v1)/[a-z0-9_/-]+)"'
 ROUTE_CONSTANT = r'const (\w+):\s*&str\s*=\s*' + ROUTE_LITERAL
 WEBHOOK_PREFIXES = {"V1_HOOKS_PREFIX"}
@@ -58,13 +67,12 @@ def workspace_rows():
         file_set = set(files)
         entry_points = [k for k in ("lib.rs", "main.rs") if k in file_set]
         entry_points.extend(k for k in files if k.startswith("bin/"))
-        rows.append([name, codes(targets), str(len(files) - len({"lib.rs", "main.rs"} & file_set)),
-                     codes(entry_points)])
+        rows.append([name, codes(targets), codes(entry_points)])
     return rows
 
 
 def workspace():
-    return table(["Crate", "Targets", "Module files", "Entry points"], workspace_rows())
+    return table(["Crate", "Targets", "Entry points"], workspace_rows())
 
 
 def production(path):
@@ -156,7 +164,7 @@ def commands():
         rows.append([name, entry, codes(flags)])
     clients, modes = atlas_inventory.hook_shim_summary(CRATES, production)
     rows.append(["fw-hook-shim", "fw-hooks/src/main.rs → registry.rs",
-                 f"clients: {codes(clients)}; `--module` ({len(modes)}): {codes(modes)}"])
+                 f"clients: {codes(clients)}; `--module`: {codes(modes)}"])
     rows.append(["fw-golden", "fw-daemon/src/bin/fw-golden.rs", "`golden::main`"])
     rows.append(["fw-golden-worker", "fw-daemon/src/bin/fw-golden-worker.rs", "`golden::worker_main`"])
     return table(["Binary", "Under rust/crates", "Commands or options"], rows)
@@ -292,69 +300,47 @@ def web():
     return "\n\n".join([
         "Tab IDs (Settings opens from the header, Orbit from Fleet) · " + codes(tabs),
         "### Dashboard assets in document order",
-        codes(web_assets(page)),
+        "\n".join(f"- `{asset}`" for asset in web_assets(page)),
         "### Named scripts",
         table(["Script ID", "Direct window assignments"], scripts),
         "### Scripts loaded on demand",
         on_demand,
         "### Settings groups",
-        f"**{len(settings)} settings groups** in document order.",
+        "Settings groups in document order.",
         table(["Label"], [[k] for k in settings]),
         "### Global contracts",
         "Direct assignments across all scripts, including anonymous blocks. Prefix each with `window.`.",
-        *[codes(contracts[i:i+8]) for i in range(0, len(contracts), 8)]])
+        "\n".join(f"- `{name}`" for name in contracts)])
 
 
 def daemon_stores():
     return atlas_inventory.daemon_stores(CRATES, production)
 
 
-def render():
+def storage_table_sorted():
+    rows = [
+        [f"`{path}`", scope, authority, f"`{owner}`"]
+        for _, path, scope, authority, owner in sorted(
+            daemon_stores(), key=lambda row: (row[1], row[2], row[3], row[4])
+        )
+    ]
+    return table(["Path (from `store_registry.rs`)", "Root scope", "Authority", "Owner module"], rows)
+
+
+def generated_fragments():
     desktop = ROOT / "desktop/src"
     folders = sorted(p.name for p in desktop.iterdir() if p.is_dir() and re.fullmatch(r"[\w-]+", p.name) and p.name != "__pycache__")
     builds = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "android").glob("**/build*apk.py")
                     if re.fullmatch(r"android/(?:[\w-]+/)*build\w*apk\.py", p.relative_to(ROOT).as_posix()))
     tauri_total, tauri_parts, panel_route_count = atlas_inventory.tauri_ipc_summary(ROOT, production)
-    store_count = len(daemon_stores())
-    stores_md = atlas_inventory.storage_table(CRATES, production, table)
-    return f"""# Orbis Application Architecture Map
-
-Generated from repository source. Edit `tools/generate_architecture_map.py` and regenerate.
-See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and [Architecture](ARCHITECTURE.md) for design context.
-
-## System Topology Diagram
-
-```mermaid
-flowchart TD
-    Clients["Web UI / Android / iOS / Expo / Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
-    Proxy --> Daemon["fw-daemon · HTTP / IPC"]
-    CLI["fleet-watch CLI"] --> Daemon
-    MCP["fw-mcp · stdio"] --> Daemon
-    Daemon --> Host["Web Host"]
-    Daemon --> Router["Prompt Router"]
-    Daemon --> Delegates["Delegates"]
-    Daemon --> Schedules["Schedules"]
-    Daemon --> RAG["RAG Engine"]
-    Daemon --> Meters["Meters / Pacing"]
-    Daemon --> Bridge["T3 bridge · SQLite reads / CLI delivery"]
-    Schedules --> Router
-    Delegates --> Router
-    RAG --> Router
-    Meters --> Router
-    Router --> Pacing["Never hold / slow / auto - slow admits one worker on an idle host, auto follows pace and host load"]
-    Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
-    Bridge --> ClientCLI["T3 Code"]
-```
-
-The proxy is optional. Local clients can connect directly. The CLI and MCP server also read local state.
-
-## Rust Workspace Crates & Binaries
-
-Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude main and lib roots.
-
-{workspace()}
-
-## Daemon HTTP API Surface
+    stores_md = storage_table_sorted()
+    return {
+        "02-workspace.md": (
+            "## Rust Workspace Crates & Binaries\n\n"
+            "Paths are relative to each `rust/crates/<crate>/src/`.\n\n"
+            f"{workspace()}\n"
+        ),
+        "03-http-api.md": f"""## Daemon HTTP API Surface
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
 The table follows `http/resource_lookup.rs`, `http/method_policy.rs`, browser auth and the
@@ -372,28 +358,10 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 
 {routes()}
 
-### Typed v1 payloads
-
-The core request and response types live in `rust/crates/fw-contract/src/`. The OpenAPI 3.1
-generator builds component schemas and operation references together with `schemars`.
-Regenerate from the repository root in this order.
-
-```sh
-cargo run --locked --manifest-path rust/Cargo.toml -p fw-contract --example openapi
-python -I -X utf8 tools/generate_v1_clients.py
-```
-
-The second command reads `docs/openapi.v1.json` and writes the web route table and both
-clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
-`V1Responses` by operation name. Callers still validate incoming data at runtime.
-
-## CLI & MCP Surface
-
-{commands()}
-
-{tools()}
-
-## Web UI Architecture
+{read(FRAGMENTS_DIR / "static/03-typed-v1-payloads.md").replace(chr(13) + chr(10), chr(10)).strip()}
+""",
+        "04-cli-mcp.md": f"## CLI & MCP Surface\n\n{commands()}\n\n{tools()}\n",
+        "05-web-ui.md": f"""## Web UI Architecture
 
 Search `web/index.html` by script ID or setting label.
 Large scripts and styles are bundles under `web/assets/bundles/`. A bundle either holds its code or lists `#part` files.
@@ -401,8 +369,8 @@ The daemon joins the parts in list order (`web_host_routes/web_ui/bundles.rs`). 
 they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the same order.
 
 {web()}
-
-## Desktop (Tauri) & Android/Mobile Shells
+""",
+        "06-desktop-mobile.md": f"""## Desktop (Tauri) & Android/Mobile Shells
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include {codes(folders)}.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
@@ -410,10 +378,10 @@ they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the sam
 - Android APK build entrypoints include {codes(builds)}. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
+""",
+        "07-rag-storage.md": f"""## RAG & Storage Architecture
 
-## RAG & Storage Architecture
-
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` ({store_count} active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs`.
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -421,59 +389,74 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` ({st
 
 {stores_md}
 
-1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.
-   `POST /v1/rag/rebuild` scans sources when symbols are missing or `reindex` is true. Check `GET /v1/rag/sync` for sync progress.
-2. `rag_sqlite.rs` reads the SQLite indexes. Keep WAL and shared-memory sidecars with a live database.
-3. `rag_vector_provider.rs` handles vector retrieval. A local loopback embedder supplies query vectors for compact int8 shard search.
-4. `dynamic_rag.rs` combines ranked candidates with reciprocal rank fusion (RRF) in hybrid mode. `fw-core/src/rag_compact.rs` defines the compact format.
-5. The shared packet builder in context_packet.rs reserves mandatory rules first. The daemon reads excluded_paths from rag-policy.json before source access.
-6. project_memory/routine.rs saves explicit browser preferences at dispatch. Task completion archives them. The project memory API returns audit rows and accepts restore requests.
-7. http/peer_export.rs checks the original task before tailnet serialization. Only sanitized learning deltas up to 4 KiB may accompany a peer receipt.
-8. http/peers.rs binds workers to a peer session and rechecks the receiver's project allowlist on handoff.
-   workload_balancer/linked.rs filters results and limits each summary and log excerpt to 8 KiB.
-
-Tool receipts use the admitted thread's JSONL log. `harness_api/context/receipts.rs` builds a
-request-local FTS5 index from one redacted result. It stays out of the shared RAG indexes.
-Native prompts and recorded web prompts both use `assemble_thread_messages`.
-
-## Test Suites & CI Verification Gates
-
-| Scope | Discovery or command |
-| --- | --- |
-| Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | Files matching `tests/*.test.*` |
-| Android web settings | `tests/fw_android/phone_settings.test.js` (discovered separately from Web) |
-| Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
-| Desktop | Files matching `desktop/src/**/*.test.*` |
-| OSS metadata and privacy | Files matching `tests/test_oss_*.py` |
-| CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
-
-See `.github/workflows/ci.yml` for the PR matrix. Focused map checks cover only this reference.
-
-## How Continuous Updates Work
-
-Run from the repository root after changing a mapped surface.
-
-```sh
-python -I -B -X utf8 tools/generate_architecture_map.py
-python -I -B -X utf8 tools/generate_architecture_map.py --check
-```
-
-Commit the refreshed document with the source change. The Python test suite checks drift.
-Both check modes compare exact bytes because the map has no timestamp or commit ID.
-For a daily scheduler, run the generator with `--out <registered-root>/docs/ARCHITECTURE_MAP.md`
-and check that path with `--check --out`. The next enabled RAG sync picks up changed Markdown.
-"""
+{read(FRAGMENTS_DIR / "static/07-rag-notes.md").replace(chr(13) + chr(10), chr(10)).strip()}
+""",
+    }
 
 
-def generate(render, output, title, description):
+def section_fragments(fragments_dir=FRAGMENTS_DIR, generated=None):
+    source_dir = fragments_dir if all((fragments_dir / name).is_file() for name in STATIC_FRAGMENTS) else FRAGMENTS_DIR
+    parts = {
+        name: read(source_dir / name).replace("\r\n", "\n").strip() + "\n"
+        for name in STATIC_FRAGMENTS
+    }
+    for name, body in (generated if generated is not None else generated_fragments()).items():
+        parts[name] = body.replace("\r\n", "\n").strip() + "\n"
+    return sorted(parts.items())
+
+
+def assemble_map(fragments):
+    return MAP_HEADER + "\n\n" + "\n\n".join(body.strip() for _, body in fragments) + "\n"
+
+
+def render(fragments_dir=FRAGMENTS_DIR):
+    return assemble_map(section_fragments(fragments_dir))
+
+
+def _sync_fragments(target_dir, generated, check_only):
+    if check_only:
+        for name, body in sorted(generated.items()):
+            path = target_dir / name
+            expected = body.replace("\r\n", "\n").strip().encode("utf-8") + b"\n"
+            if not path.is_file():
+                print(f"Architecture map fragment missing: {path}. Run the generator.", file=sys.stderr)
+                return 1
+            old = path.read_bytes()
+            if old != expected:
+                print(f"Architecture map fragment drift in {path} ({len(old)} → {len(expected)} bytes). Regenerate.",
+                      file=sys.stderr)
+                return 1
+        return 0
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for name, body in sorted(generated.items()):
+        (target_dir / name).write_bytes(body.replace("\r\n", "\n").strip().encode("utf-8") + b"\n")
+    return 0
+
+
+def generate(render, output, title, description, *, fragments=None, fragments_dir=None):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--out", type=Path, default=output)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--strict", action="store_true", help="Exact byte check (also the default for --check)")
+    if fragments is not None:
+        parser.add_argument("--fragments-dir", type=Path, default=None,
+                            help="Directory for per-domain generated fragments (defaults to docs/fragments/architecture_map when writing the canonical map)")
     args = parser.parse_args()
-    data = render().encode("utf-8")
-    if args.check or args.strict:
+    check_only = args.check or args.strict
+    target_fragments = None
+    if fragments is not None:
+        if args.fragments_dir is not None:
+            target_fragments = args.fragments_dir
+        elif fragments_dir is not None and args.out.resolve() == output.resolve():
+            target_fragments = fragments_dir
+    if target_fragments is not None:
+        generated = fragments()
+        if _sync_fragments(target_fragments, generated, check_only) != 0:
+            return 1
+        data = assemble_map(section_fragments(target_fragments, generated=generated)).encode("utf-8")
+    else:
+        data = render().encode("utf-8")
+    if check_only:
         if not args.out.is_file():
             print(f"{title} missing. Run the generator.", file=sys.stderr)
             return 1
@@ -490,7 +473,8 @@ def generate(render, output, title, description):
 
 
 def main():
-    return generate(render, OUTPUT, "Architecture map", __doc__)
+    return generate(render, OUTPUT, "Architecture map", __doc__,
+                    fragments=generated_fragments, fragments_dir=FRAGMENTS_DIR)
 
 
 if __name__ == "__main__":
