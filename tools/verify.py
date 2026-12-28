@@ -14,7 +14,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 _sibling_imports = run_path(str(ROOT / "tools" / "checkout_imports.py"))["sibling_imports"]
-with _sibling_imports(globals(), "verify_suites", "signed_junit_receipt", "protected_path_overlay"):
+with _sibling_imports(globals(), "verify_suites", "verify_rust", "signed_junit_receipt", "protected_path_overlay"):
+    from . import verify_rust
     from . import protected_path_overlay as overlay_guard
     from . import signed_junit_receipt as junit_receipt
     from . import verify_suites as suites
@@ -369,8 +370,9 @@ def _guardrails(args, root, head_sha, env, child_env, prerequisites_ok):
 
 def _build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
+    verify_rust.add_impact_flags(parser)
     add = parser.add_argument
-    add("--suite", action="append", help="comma-separated or repeatable: "
+    add("--suite", action="append", help="comma-separated or repeatable (focused suites add to changed paths): "
         + ", ".join(suites.SUITES) + " (default: core)")
     add("--json", type=Path)
     add("--serial", action="store_true", help="stream each command sequentially")
@@ -397,7 +399,6 @@ def main(argv=None):
     selected = suites.select_suites(parser, args.suite)
     if args.guardrails_only:
         selected = []
-    names = [name for suite in selected for name in suites.SUITES[suite]]
     try:
         key_env_name = _validate_env_name(args.signed_junit_key_env)
         signing_keys = _pop_signing_keys((DEFAULT_SIGNING_KEY_ENV, key_env_name))
@@ -412,6 +413,12 @@ def main(argv=None):
     caches, files = bytecode_snapshot(ROOT)
     start = time.monotonic()
     deadline = start + args.core_timeout if args.core_timeout else None
+    extra = [n for s in selected for n in suites.SUITES[s]] if selected != ["core"] else []
+    plan = verify_rust.impact(args, ROOT, suites.CORE, extra) if not args.guardrails_only else None
+    if plan:
+        selected = suites.impact_suites(plan)
+        verify_rust.print_impact(plan)
+    names = [name for suite in selected for name in suites.SUITES[suite]]
     desktop = ROOT / "desktop"
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm") or "npm"
     commands = {
@@ -421,6 +428,10 @@ def main(argv=None):
         "docs": [*PYTHON, "tools/check_docs_links.py"],
         "python": [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
     }
+
+    if plan and not plan["full"]:
+        for package in plan["selected_crates"]:
+            commands["rust"].extend(["-p", package])
 
     def launch(name, emit, abort):
         if name == "web_node":
@@ -461,6 +472,10 @@ def main(argv=None):
     report = suites.receipt(selected, checks, head=head, initial=initial, drift=drift, added=added,
                             changed=changed, preflight=preflight, seconds=seconds,
                             guardrail_checks=guardrail_checks if guardrails is not None else None)
+    if plan:
+        report["impact"] = plan
+        if not plan["full"]:
+            report.update(changed_base=plan["base"], changed_path_count=plan["changed_path_count"])
     if guardrails is not None:
         report["safety_guardrails"] = guardrails
     destination = args.json

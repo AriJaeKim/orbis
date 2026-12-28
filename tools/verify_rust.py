@@ -1,4 +1,6 @@
 """Run the daemon dependency guard and Cargo as one supervised CORE check."""
+import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -6,7 +8,150 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def main():
+def add_impact_flags(parser):
+    parser.add_argument("--changed-only", action="store_true",
+                        help="focus on changes since origin/dev plus staged, unstaged and untracked files")
+    parser.add_argument("--base-sha", help="enable change selection against this commit or ref")
+    parser.add_argument("--full", action="store_true", help="override filtering and run the full workspace")
+
+
+def changed_paths(root, base):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE, timeout=20)
+
+    commit = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
+    # Include both sides of moves, even across suite boundaries. Keep index
+    # changes when the working tree happens to restore HEAD's contents.
+    paths = set()
+    for args in ((commit + "...HEAD",), ("--cached", "HEAD"), ()):
+        paths.update(git("diff", "--name-only", "--no-renames", "-z", *args, "--").split(b"\0"))
+    paths.update(git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
+    return {p.decode("utf-8") for p in paths if p}
+
+
+def workspace(root):
+    raw = subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                                  cwd=root / "rust", stderr=subprocess.PIPE, timeout=30)
+    data = json.loads(raw)
+    packages = data["packages"]
+    if not packages or {p["id"] for p in packages} != set(data["workspace_members"]):
+        raise ValueError("incomplete workspace")
+    owners = {Path(p["manifest_path"]).parent.relative_to(root).as_posix() + "/": p["name"]
+              for p in packages}
+    reverse = {name: set() for name in owners.values()}
+    if len(reverse) != len(packages):
+        raise ValueError("ambiguous workspace")
+    for package in packages:
+        for dep in package["dependencies"]:
+            # Cargo retains the original package name for renamed dependencies.
+            if dep.get("path") and dep["name"] in reverse:
+                reverse[dep["name"]].add(package["name"])
+    return owners, reverse
+
+
+def affected(paths, owners, reverse):
+    crates, checks = set(), set()
+    prefixes = sorted(owners, key=len, reverse=True)
+    for path in sorted(paths):
+        filename = path.rsplit("/", 1)[-1]
+        if (filename in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"}
+                or ".cargo" in path.split("/")):
+            raise ValueError(f"workspace configuration {path!r}")
+        owner = next((owners[p] for p in prefixes if path.startswith(p)), None)
+        if owner:
+            crates.add(owner)
+        elif path.startswith(("tools/", "tests/")) and path.endswith(".py"):
+            checks.add("python")
+        elif path.startswith("tests/") and path.endswith((".js", ".cjs", ".mjs")):
+            checks.add("web_node")
+        elif path.startswith("web/"):
+            # The daemon embeds assets and desktop parity tests read them directly.
+            crates.add("fw-daemon")
+            checks.add("desktop_frontend")
+        elif path.startswith("desktop/src-tauri/"):
+            # Frontend tests read Tauri configuration and native route definitions.
+            checks.update(("desktop_rust", "desktop_frontend", "python", "web_node"))
+        elif path.startswith("desktop/src/"):
+            checks.update(("desktop_frontend", "python", "web_node"))
+        elif path.startswith("docs/") and path.endswith(".md"):
+            checks.update(("docs", "python"))
+            if path == "docs/custom-core-template.md":
+                crates.add("fw-daemon")
+        else:
+            raise ValueError(f"unmapped path {path!r}")
+    pending = list(crates)
+    while pending:
+        new = reverse[pending.pop()] - crates
+        crates.update(new)
+        pending.extend(new)
+    if crates:
+        checks.update(("rust", "python"))
+        # Desktop is a separate workspace. Node contract tests also read Rust source.
+        if crates & {"fw-cli", "fw-contract"}:
+            checks.update(("desktop_rust", "desktop_frontend"))
+        if crates & {"fw-daemon", "fw-http-proto", "fw-contract"}:
+            checks.add("web_node")
+    return crates, checks
+
+
+def impact(args, root, available=("rust",), extra=()):
+    if not (args.full or args.changed_only or args.base_sha is not None):
+        return None
+    base = args.base_sha if args.base_sha is not None else "origin/dev"
+    paths = reverse = None
+    full = True
+    try:
+        owners, reverse = workspace(root)
+        if args.full:
+            reason = "--full requested"
+        else:
+            paths = changed_paths(root, base)
+            if not paths:
+                reason = "no changed paths"
+            else:
+                crates, checks = affected(paths, owners, reverse)
+                checks.update(extra)
+                if "rust" in extra and not crates:
+                    crates = set(reverse)
+                reason = f"{len(paths)} changed path(s) against {base!r} including local changes"
+                if crates:
+                    reason += " with reverse dependencies"
+                if extra:
+                    reason += " plus explicitly requested suites"
+                full = False
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError, ValueError) as error:
+        reason = f"cannot narrow verification ({error})"
+    if full:
+        crates, checks = set(reverse or ()), set(available)
+    summary = dict(full=full, reason=reason, base=None if args.full else base,
+                   changed_path_count=len(paths) if paths is not None else None,
+                   selected_crates=sorted(crates) if reverse else ["--workspace"],
+                   skipped_crates=sorted(set(reverse or ()) - crates),
+                   selected_suites=[n for n in available if n in checks],
+                   skipped_suites=[n for n in available if n not in checks])
+    return summary
+
+
+def print_impact(summary):
+    print("Impact " + json.dumps(summary, sort_keys=True), flush=True)
+    print(("Full" if summary["full"] else "Focused") + " verification: " + summary["reason"])
+    for kind in ("crates", "suites"):
+        for action in ("selected", "skipped"):
+            print(f"{action} {kind}: {', '.join(summary[action + '_' + kind]) or 'none'}", flush=True)
+
+
+def main(argv=()):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_impact_flags(parser)
+    parser.add_argument("-p", "--package", action="append", help="test a workspace package (repeatable)")
+    args = parser.parse_args(argv)
+    plan = impact(args, ROOT)
+    packages = args.package
+    if plan:
+        print_impact(plan)
+        if not plan["selected_suites"]:
+            return 0
+        packages = None if plan["full"] else plan["selected_crates"]
     check = subprocess.run(
         [sys.executable, "-I", "-B", "-X", "utf8", "tools/scc_ratchet.py", "--check"],
         cwd=ROOT, check=False,
@@ -14,10 +159,11 @@ def main():
     if check.returncode:
         return check.returncode
     # Run from rust/ so that Cargo discovers the workspace linker configuration.
+    scope = [arg for name in packages for arg in ("-p", name)] if packages else ["--workspace"]
     return subprocess.run(
-        ["cargo", "test", "--workspace", "--locked"], cwd=ROOT / "rust", check=False,
+        ["cargo", "test", *scope, "--locked"], cwd=ROOT / "rust", check=False,
     ).returncode
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

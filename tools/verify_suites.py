@@ -67,6 +67,14 @@ def select_suites(parser, flags):
     return [name for name in SUITES if name in requested]
 
 
+def impact_suites(plan):
+    """A package-filtered run can never attest full CORE, even with every check."""
+    if plan["full"]:
+        return ["core"]
+    return [suite for suite, checks in SUITES.items()
+            if len(checks) == 1 and checks[0] in plan["selected_suites"]]
+
+
 def safe_print(line):
     try:
         print(line, end="", flush=True)
