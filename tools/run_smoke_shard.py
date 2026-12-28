@@ -43,6 +43,7 @@ PURE = (
     "test_feature_reality_callers.py",
     "test_file_size_diff.py",
     "test_file_size_environment.py",
+    "test_file_size_fast.py",
     "test_file_size_inputs.py",
     "test_file_size_native.py",
     "test_file_size_release.py",
