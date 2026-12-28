@@ -1,6 +1,6 @@
 use super::daemon_client::{
     boolean, caller_requires_full_access, descriptor, id, integer, output, string, tool_error,
-    valid_id, validate, DaemonClient, PERMISSION_MODE_ENV, WEB_PROMPT_PATH,
+    redacted, valid_id, validate, DaemonClient, PERMISSION_MODE_ENV, WEB_PROMPT_PATH,
 };
 use super::{BadArguments, ToolOutput};
 use fw_contract::thread_api::{MAX_THREAD_ID_LEN, OUTPUT_ID_PATTERN};
@@ -24,6 +24,8 @@ const MAX_BATCH: usize = 20;
 const DEFAULT_PAGE_BYTES: u64 = 12 * 1024;
 const TOOL_BYTES: usize = crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES;
 const MAX_PAGE_BYTES: u64 = 768 * 1024;
+// Daemon list requests allowed while shrinking a page that redaction lengthens.
+const MAX_LIST_REPAGES: usize = 4;
 // The summary cursor is a nonzero offset followed by a snapshot digest, both hex.
 const SUMMARY_OFFSET_LEN: usize = 16;
 const SUMMARY_CURSOR_LEN: usize = SUMMARY_OFFSET_LEN + 64;
@@ -162,7 +164,7 @@ fn list_page(
     mut get: impl FnMut(&str) -> Result<Value, ToolOutput>,
 ) -> Result<Value, ToolOutput> {
     let route = list_route(args);
-    let page = get(&route)?;
+    let page = redacted(get(&route)?);
     if page.to_string().len() <= budget {
         return Ok(page);
     }
@@ -170,7 +172,20 @@ fn list_page(
         return Err(tool_error("thread_list_too_large_use_summary"));
     }
     let separator = if route.contains('?') { '&' } else { '?' };
-    get(&format!("{route}{separator}max_bytes={budget}"))
+    let mut limit = budget;
+    for _ in 0..MAX_LIST_REPAGES {
+        let page = redacted(get(&format!("{route}{separator}max_bytes={limit}"))?);
+        let sent = page.to_string().len();
+        if sent <= budget {
+            return Ok(page);
+        }
+        // Proportional, so a page that more than doubles still gets a positive limit.
+        limit = limit * budget / sent;
+        if limit == 0 {
+            break;
+        }
+    }
+    Err(tool_error("thread_list_page_too_large"))
 }
 
 fn read_page(
@@ -192,7 +207,7 @@ fn read_page(
     if args.get("include_delegates") == Some(&Value::Bool(false)) {
         path.push_str("&include_delegates=0");
     }
-    match get(&path) {
+    match get(&path).map(redacted) {
         // Preview already omits delegates and rejects the opt-out parameter.
         Err(err) if err.payload["http_status"] == 413
             && max_bytes.is_none_or(|n| n > budget as u64) => {}
@@ -204,8 +219,10 @@ fn read_page(
 }
 
 // Generic truncation would drop `older_cursor`, so shorten the message itself.
-fn fit_preview(mut page: Value, budget: usize) -> Result<Value, ToolOutput> {
+fn fit_preview(page: Value, budget: usize) -> Result<Value, ToolOutput> {
     const CONTENT: &str = "/thread/messages/0/content";
+    // Redact before cutting: half a secret no longer matches.
+    let mut page = redacted(page);
     if page.to_string().len() <= budget {
         return Ok(page);
     }
@@ -220,7 +237,8 @@ fn fit_preview(mut page: Value, budget: usize) -> Result<Value, ToolOutput> {
     let ends: Vec<usize> = content.char_indices().map(|(end, _)| end).collect();
     let fitting = ends.partition_point(|&end| {
         set(&mut page, end);
-        page.to_string().len() <= budget
+        // A cut through a redaction marker can match again and grow.
+        redacted(page.clone()).to_string().len() <= budget
     });
     let end = *fitting.checked_sub(1).and_then(|i| ends.get(i)).ok_or_else(too_large)?;
     set(&mut page, end);

@@ -211,7 +211,7 @@ impl ScheduleService {
     }
 
     pub(super) fn reply_actions(
-        &self, run: &DueScheduleRun, detail: &str,
+        &self, run: &DueScheduleRun, epoch: u64, detail: &str,
     ) -> crate::backlog::scheduled_actions::Receipt {
         let mode = self.live_actions_mode(run);
         if mode == ActionsMode::Off {
@@ -219,6 +219,7 @@ impl ScheduleService {
         }
         let mut current = run.clone();
         current.routing.actions_mode = mode;
+        current.routing.fence_epoch = epoch;
         crate::backlog::scheduled_actions::materialize_reply_actions(
             self.store.path.as_deref().and_then(Path::parent), &current, detail)
     }
@@ -226,14 +227,18 @@ impl ScheduleService {
     pub(super) fn commit_outputs(
         &self,
         outcomes: &mut [DispatchedOccurrenceOutcome],
-        outputs: &[Output],
+        outputs: &mut [Output],
     ) -> Result<Vec<(String, String, Output)>, CommitError> {
         let epoch = outputs[0].fence_epoch;
         // A vote can change mid-batch. Retry mixed results grouped by term.
         if outputs.iter().any(|o| o.fence_epoch != epoch) {
             return Err(CommitError::Store(ScheduleError::Io("mixed lease terms".into())));
         }
-        let _guard = match self.guard_writer(self.adopt_first_term(epoch)) {
+        // Keep the adopted term on the records, so a retry after another
+        // transfer cannot adopt a newer one.
+        let epoch = self.adopt_first_term(epoch);
+        outputs.iter_mut().for_each(|o| o.fence_epoch = epoch);
+        let _guard = match self.guard_writer(epoch) {
             Ok(guard) => guard,
             Err("term_changed") => {
                 for item in outcomes {
@@ -252,7 +257,7 @@ impl ScheduleService {
                 if let Err(err) = attempt.commit_baseline(&self.store) {
                     eprintln!("fw-daemon: schedule baseline write failed: {err}");
                 }
-                let receipt = self.reply_actions(&run, &detail);
+                let receipt = self.reply_actions(&run, epoch, &detail);
                 item.outcome = receipt.append_to(std::mem::take(&mut item.outcome));
             }
         }

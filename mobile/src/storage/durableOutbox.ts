@@ -17,7 +17,7 @@ export function permanentRejection(error: DaemonError) {
 /** A steer with no turn ID would land in whatever turn is running now, so never replay one unasked. */
 export const unboundSteer = (row: OutboxItem) =>
   row.state === 'pending' && row.deliveryMode === 'steer' && !row.expectedRequestId;
-export const UNBOUND_STEER = 'Not sent. The turn it was meant for may have ended. Retry sends it now.';
+export const UNBOUND_STEER = 'Delivery uncertain. Check the thread before resending. Retry sends it again.';
 
 /** `settle` still writes after the session ended. Only writes that stop a send may use it. */
 export function durableOutbox(access: Access, settle: Access, client: DaemonClient, url: string, uuid: () => string,

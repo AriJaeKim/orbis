@@ -327,6 +327,12 @@ export class ThreadOutbox {
       // Both changes commit together. An ended session keeps the pause.
       try { return await this.durable.discard(id, { threadId: this.threadId, action: 'release' }); }
       catch { /* Still remove the delivered row below. */ }
+    } else if (this.state.held === 'unconfirmed') {
+      // This row may be the only durable evidence of the pause. Once the saves land,
+      // hand it to what is still queued, or a restart sends that without Resume.
+      await this.saves;
+      try { return await this.durable.discard(id, { threadId: this.threadId, action: 'keep' }); }
+      catch { /* Still remove the delivered row below. */ }
     }
     // A row that outlives its delivery is resent with the same ID and refused as a duplicate.
     try { await this.durable.discard(id); } catch { /* The daemon already has it. */ }

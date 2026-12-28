@@ -420,3 +420,38 @@ fn reply_actions_wait_for_the_original_vote_to_return() {
     service.flush_pending_commits(&mut ScheduleTickReport::default());
     assert!(outcome_of(service, &job.id).unwrap().ends_with("actions: +1 todo, +0 approval"));
 }
+
+#[test]
+fn pairing_during_a_dispatch_materializes_actions_in_the_first_term() {
+    use crate::failover_leases::tests::{alone, join};
+    /// Pairs mid-run and moves the backlog ledger into the first term.
+    struct Pairing(Arc<crate::workload_balancer::WorkloadBalancer>, std::path::PathBuf);
+    impl ScheduleDispatcher for Pairing {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            std::mem::forget(join(&self.0));
+            // Another schedule writes the backlog in the first term.
+            let mut other = run.clone();
+            other.schedule_id = "other".into();
+            other.routing.fence_epoch = self.0.schedule_epoch().unwrap().unwrap();
+            let reply = ActionReply.dispatch(run)?;
+            let receipt = crate::backlog::scheduled_actions::materialize_reply_actions(
+                Some(&self.1), &other, &reply.replace("Inspect docs", "Inspect tests"));
+            assert!(receipt.append_to(String::new()).ends_with("+1 todo, +0 approval"));
+            Ok(reply)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("pair-actions");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(
+        dir.path(), Box::new(Pairing(a.clone(), dir.path().to_path_buf())));
+    access.bind_failover(a);
+    let service = access.service().unwrap();
+    let mut req = routed("paired", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Backlog;
+    req.backlog_repo = Some("owner/repo".into());
+    let job = service.store().create(req, 0).unwrap();
+    service.tick(job.next_run_at_ms.unwrap());
+    let outcome = outcome_of(service, &job.id).unwrap();
+    assert!(outcome.ends_with("actions: +1 todo, +0 approval"), "{outcome}");
+}

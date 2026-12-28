@@ -625,6 +625,19 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
     render_injection_block_with_ids(matches, max_chars).map(|(block, _)| block)
 }
 
+fn lesson_prefix(m: &MatchedLesson) -> String {
+    let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
+    let category = sanitize_single_line(&m.lesson.category, MAX_CATEGORY_CHARS);
+    let op = sanitize_single_line(&m.lesson.op, MAX_OP_CHARS);
+    format!("- {id} ({category}/{op}): ")
+}
+
+/// The lesson as rendered when no budget cuts it.
+fn lesson_line(m: &MatchedLesson) -> String {
+    let claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
+    format!("{}{claim}", lesson_prefix(m))
+}
+
 fn render_injection_block_with_ids(
     matches: &[MatchedLesson],
     max_chars: usize,
@@ -643,13 +656,11 @@ fn render_injection_block_with_ids(
 
     for m in matches {
         let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
-        let category = sanitize_single_line(&m.lesson.category, MAX_CATEGORY_CHARS);
-        let op = sanitize_single_line(&m.lesson.op, MAX_OP_CHARS);
         let mut claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
         if id.is_empty() || claim.is_empty() {
             continue;
         }
-        let prefix = format!("- {id} ({category}/{op}): ");
+        let prefix = lesson_prefix(m);
         let prefix_chars = prefix.chars().count();
         let line_overhead = 1usize.saturating_add(prefix_chars);
         if used.saturating_add(line_overhead) >= max_chars {
@@ -1238,7 +1249,7 @@ pub fn evaluate_event_with_dedup(
     );
     crate::output_spill::fit_context(&mut envelope, budget)?;
     if let (Some(sid), Some(state)) = (session_id, dedup) {
-        state.record(sid, dedup::represented(&envelope, emitted_ids));
+        state.record(sid, dedup::represented(&envelope, &matches, emitted_ids));
     }
     Some(envelope)
 }

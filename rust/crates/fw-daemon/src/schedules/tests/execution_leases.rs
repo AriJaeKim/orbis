@@ -487,3 +487,58 @@ fn pairing_before_the_launch_guard_retries_the_run_in_the_first_term() {
     let report = dev.drain_manual(now + 3);
     assert_eq!((report.succeeded, report.failed), (1, 0), "{report:?}");
 }
+
+#[test]
+fn a_retried_commit_keeps_the_term_it_first_adopted() {
+    use crate::failover_leases::tests::{alone, join, transfer};
+    let dir = crate::storage::tests::TempDir::new("adopted-commit-transfer");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(DurableToggleDispatcher::default()))
+        .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "adopted", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    dev.store().fail_persist.store(true, Ordering::SeqCst);
+    assert!(dev.drain_manual(now + 2).store_error.is_some());
+    let b = join(&a);
+    // Adopts the first term, then fails to persist again.
+    dev.flush_pending_commits(&mut ScheduleTickReport::default());
+    transfer(&a, &b);
+    transfer(&b, &a);
+    dev.store().fail_persist.store(false, Ordering::SeqCst);
+    dev.check_lease().unwrap();
+    let mut report = ScheduleTickReport::default();
+    dev.flush_pending_commits(&mut report);
+    assert_eq!(report.store_error.as_deref(), Some("lease_fenced"));
+    let stored = dev.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored.run_history[0].status, OccurrenceStatus::Pending);
+}
+
+#[test]
+fn pairing_keeps_an_output_file_still_waiting_to_be_written() {
+    use crate::failover_leases::tests::{alone, join};
+    let dir = crate::storage::tests::TempDir::new("pair-pending-output");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(DurableToggleDispatcher::default()))
+        .into_edit_only();
+    access.bind_failover(a.clone());
+    let dev = access.manual_run_service().unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let job = create_oneshot_schedule(dev.store(), "pending-output", ExecutionMode::Direct, now);
+    dev.request_manual_run(&job.id, now + 1).unwrap();
+    // A directory where the first output file belongs fails only the artifact write.
+    let outputs = dev.store().path.as_deref().unwrap().with_file_name("schedule-outputs");
+    let blocked = outputs.join(&job.id).join("1.txt");
+    std::fs::create_dir_all(&blocked).unwrap();
+    dev.drain_manual(now + 2);
+    assert_eq!(dev.lock_retries().pending_outputs.len(), 1);
+    let _b = join(&a);
+    std::fs::remove_dir(&blocked).unwrap();
+    let mut report = ScheduleTickReport::default();
+    dev.flush_pending_commits(&mut report);
+    assert_eq!(report.store_error, None, "{report:?}");
+    assert!(dev.lock_retries().pending_outputs.is_empty());
+    assert!(blocked.is_file());
+}

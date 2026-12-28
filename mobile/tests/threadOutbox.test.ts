@@ -572,7 +572,7 @@ function routedBox() {
   const route = { write: async () => {} };
   const durable = {
     async enqueue() { return randomUUID(); },
-    async discard() {}, async markFailed() {}, async resumeThread() {},
+    async discard(_id: string, _pause?: { action: string }) {}, async markFailed() {}, async resumeThread() {},
     async requeue(id: string) { return { id, paused: false, ahead: [] }; },
     async setDelivery() { await route.write(); },
   };
@@ -580,7 +580,7 @@ function routedBox() {
   const box = new ThreadOutbox('thread:a', { client: createDaemonClient(connection, transport), durable, now: () => clock.now });
   boxes.push(box);
   box.setOnline(true);
-  return { box, calls, route, clock };
+  return { box, calls, route, clock, durable };
 }
 
 test('a follow-up cannot pass a message that is still being turned into a steer', async () => {
@@ -645,4 +645,26 @@ test('a storage error on a message that was never admitted reads as not sent', a
   for (const { box } of [busyRoute, refused, queued]) {
     assert.equal(box.snapshot().failed[0].error, 'disk full Not sent.');
   }
+});
+
+test('delivering the row that holds a pause hands it to the queued follow-ups first', async () => {
+  const { box, calls, durable, clock } = routedBox();
+  const removed: (string | undefined)[] = [];
+  durable.discard = async (_id: string, pause?: { action: string }) => { removed.push(pause?.action); };
+  await submit(box, 'parent');
+  await submit(box, 'follow up');
+  calls[0].finish({ ok: true });
+  await flush();
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  await box.cancel(box.snapshot().failed[0].id);
+  await submit(box, 'queued behind the pause');
+  const { thread_id, requestId } = calls[1].body;
+  calls[1].finish({ schema_version: 1, ok: true, target_active: true, delivery: 'active_turn',
+    queued_count: 1, steer: { id: 'steer_abc', status: 'waiting', target_id: thread_id, requestId } });
+  await flush();
+  assert.deepEqual(removed, ['keep', 'keep']);
+  assert.equal(box.snapshot().held, 'unconfirmed');
+  clock.now = AUTO_RETRY_MS;
+  box.nudge();
+  assert.equal(calls.length, 2);
 });

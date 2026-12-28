@@ -383,3 +383,56 @@ fn oversized_preview_is_shortened_and_keeps_its_cursor() {
     let unfittable = read(json!({"older_cursor":"ef01","delegates":["x".repeat(cap)]}));
     assert_eq!(unfittable.unwrap_err().payload["reason"], "thread_preview_too_large");
 }
+
+// Every "/tmp/a" grows when redacted, so a page that fits raw can overflow.
+fn expanding(bytes: usize, cursor_field: &str) -> Value {
+    let mut page = json!({"preview":true,"thread":{"messages":[{"content":""}]}});
+    page[cursor_field] = json!("ef01");
+    let room = bytes - page.to_string().len();
+    let content: String = "/tmp/a ".chars().cycle().take(room).collect();
+    page["thread"]["messages"][0]["content"] = json!(content);
+    assert_eq!(page.to_string().len(), bytes);
+    assert!(redacted(page.clone()).to_string().len() > 1024);
+    page
+}
+
+fn assert_cursor_survives(page: Value, cursor_field: &str, cap: usize) {
+    let sent = output(Ok(page)).payload;
+    assert!(sent.to_string().len() <= cap, "{sent}");
+    let (_, structured) = crate::compact::bound_tool_answer(sent.clone(), sent.to_string(), cap);
+    assert_eq!(structured[cursor_field], "ef01");
+}
+
+#[test]
+fn a_list_page_that_redaction_lengthens_is_repaged_smaller() {
+    let args = validated("thread_list", json!({}));
+    let mut paths = Vec::new();
+    let page = list_page(&args, 1024, |path| {
+        paths.push(path.to_string());
+        Ok(match paths.len() {
+            1 | 2 => expanding(1020, "next_cursor"),
+            _ => json!({"threads":[],"next_cursor":"ef01"}),
+        })
+    })
+    .unwrap();
+    assert_eq!(paths.len(), 3);
+    let limit: usize = paths[2].rsplit('=').next().unwrap().parse().unwrap();
+    assert!(limit < 1024, "{paths:?}");
+    assert_cursor_survives(page, "next_cursor", 1024);
+    let stuck = list_page(&args, 1024, |_| Ok(expanding(1020, "next_cursor")));
+    assert_eq!(stuck.unwrap_err().payload["reason"], "thread_list_page_too_large");
+}
+
+#[test]
+fn history_and_preview_budget_the_redacted_page() {
+    let args = validated("thread_read", json!({"id":"t"}));
+    let mut calls = 0;
+    let page = read_page("/v1/threads/t", &args, 1024, |_| {
+        calls += 1;
+        Ok(expanding(1020, "older_cursor"))
+    })
+    .unwrap();
+    assert_eq!(calls, 2, "history falls back to the preview");
+    assert_eq!(page["content_truncated"], true);
+    assert_cursor_survives(page, "older_cursor", 1024);
+}

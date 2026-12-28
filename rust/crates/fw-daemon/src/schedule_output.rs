@@ -172,8 +172,8 @@ impl ScheduleService {
     pub(super) fn flush_pending_commits(&self, report: &mut ScheduleTickReport) {
         let pending = std::mem::take(&mut self.lock_retries().pending_commits);
         for pending in by_epoch(pending, |(_, output)| output.fence_epoch) {
-            let (mut outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-            match self.commit_outputs(&mut outcomes, &outputs) {
+            let (mut outcomes, mut outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+            match self.commit_outputs(&mut outcomes, &mut outputs) {
                 Ok(failed_outputs) => {
                     let mut retries = self.lock_retries();
                     for item in &outcomes {
@@ -196,8 +196,9 @@ impl ScheduleService {
         }
         let pending_out = std::mem::take(&mut self.lock_retries().pending_outputs);
         let Some(path) = self.store.path.as_deref() else { return };
-        for pending_out in by_epoch(pending_out, |(_, _, output)| output.fence_epoch) {
-            let epoch = pending_out[0].2.fence_epoch;
+        for mut pending_out in by_epoch(pending_out, |(_, _, output)| output.fence_epoch) {
+            let epoch = self.adopt_first_term(pending_out[0].2.fence_epoch);
+            pending_out.iter_mut().for_each(|(_, _, output)| output.fence_epoch = epoch);
             let _guard = match self.guard_writer(epoch) {
                 Ok(guard) => guard,
                 Err("term_changed") => {
@@ -360,7 +361,7 @@ impl ScheduleService {
                     output.fence_epoch = epoch;
                     match self.commit_outputs(
                         std::slice::from_mut(&mut outcome),
-                        std::slice::from_ref(&output),
+                        std::slice::from_mut(&mut output),
                     ) {
                         Ok(failed_outputs) => {
                             let mut retries = self.lock_retries();
@@ -547,7 +548,7 @@ impl ScheduleService {
                     report.succeeded += 1;
                     outputs.push(Output::new(&detail));
                     let receipt = if writer.is_ok() {
-                        self.reply_actions(run, &detail)
+                        self.reply_actions(run, epoch, &detail)
                     } else {
                         if attempt.monitored() || run.routing.actions_mode != ActionsMode::Off {
                             self.lock_retries().pending_effects.insert(
@@ -719,7 +720,7 @@ impl ScheduleService {
             });
         }
         if !outcomes.is_empty() {
-            match self.commit_outputs(&mut outcomes, &outputs) {
+            match self.commit_outputs(&mut outcomes, &mut outputs) {
                 Ok(failed_outputs) => {
                     let mut retries = self.lock_retries();
                     for item in &outcomes {
