@@ -558,8 +558,12 @@ impl WorkloadBalancer {
         }
         let mut next = f.propose(&state, old.excluded.as_deref()).ok_or(Unavailable)?;
         next.reserve(scope, id, stamp).ok_or(Refused)?;
-        // Claims already made must stay able to complete.
-        if !next.leaves_claim_room() {
+        // Claims already made must stay able to publish and complete.
+        let pending = match next.backlog.as_ref() {
+            Some(log) => crate::backlog::pending_records(self.state_dir(), log.term).map_err(|_| Refused)?,
+            None => Vec::new(),
+        };
+        if !next.leaves_claim_room(pending) {
             return Err(Refused);
         }
         // Replication can write locally, to the witness or to a peer before failing.

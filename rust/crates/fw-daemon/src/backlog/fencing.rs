@@ -52,7 +52,7 @@ pub(super) fn migrate_claims(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS replicated_claims (
             item_id TEXT PRIMARY KEY REFERENCES backlog_items(id),
             term INTEGER NOT NULL, rev INTEGER NOT NULL, node TEXT, acked INTEGER NOT NULL,
-            prior TEXT, unreported INTEGER NOT NULL DEFAULT 0, staged TEXT, record TEXT
+            prior TEXT, unreported INTEGER NOT NULL DEFAULT 0, staged TEXT, record TEXT, adopted_term INTEGER
         );",
     )?;
     let missing = |(table, column, _): &(&str, &str, &str)| {
@@ -80,10 +80,11 @@ pub(super) fn migrate_claims(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 4] = [
     ("backlog_items", "claim_fence_epoch", "INTEGER NOT NULL DEFAULT 0"),
     ("backlog_items", "identity_hash", "TEXT"),
     ("replicated_claims", "record", "TEXT"),
+    ("replicated_claims", "adopted_term", "INTEGER"),
 ];
 
 /// Fixes what each existing ID means from its title now, once. Then the column

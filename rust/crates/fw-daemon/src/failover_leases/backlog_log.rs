@@ -209,11 +209,15 @@ impl Lease {
             .is_ok_and(|b| b.len().saturating_add(reserve) <= MAX_BYTES - LEASE_MARGIN_BYTES)
     }
 
-    /// Whether a schedule reservation on this lease still lets claims settle. One
-    /// claim may be staged and not yet published, so keep room for it too.
-    pub(super) fn leaves_claim_room(&self) -> bool {
-        let claims = self.backlog.as_ref();
-        claims.is_none_or(|log| self.leaves_room(ClaimLog::live(&log.items) + 2))
+    /// Whether a schedule reservation on this lease still lets claims settle.
+    /// `pending` are records committed but not yet published, counted at their
+    /// real size. One more claim may be staging, so keep room for it too.
+    pub(super) fn leaves_claim_room(&self, pending: Vec<(String, ClaimRecord)>) -> bool {
+        let mut next = self.clone();
+        let Some(log) = next.backlog.as_mut() else { return true };
+        log.items.extend(pending);
+        let spare = ClaimLog::live(&log.items) + 2;
+        next.leaves_room(spare)
     }
 }
 

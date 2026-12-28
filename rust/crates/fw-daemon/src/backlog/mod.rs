@@ -13,6 +13,7 @@ pub(crate) mod replication;
 #[cfg(test)]
 pub(crate) use replication::seam;
 pub(crate) use queue::QueueSync;
+pub(crate) use replication::pending_records;
 mod routes;
 pub(crate) mod scheduled_actions;
 mod scheduled_work;

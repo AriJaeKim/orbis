@@ -5,7 +5,7 @@ use super::backlog_log_tests::{claim, claims, enable, local, peer};
 use super::coordinator::boot_clock_tests::{POLL_MS, advance, link, witnessed};
 use super::tests::{has_claim, pair, transfer};
 use super::*;
-use crate::backlog::seam::{self, At};
+use crate::backlog::{Entry, Ledger, seam::{self, At}};
 use serde_json::{Value, json};
 
 fn database(b: &WorkloadBalancer) -> rusqlite::Connection {
@@ -244,4 +244,38 @@ fn the_documented_downgrade_keeps_launch_reservations() {
     std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     assert!(lease(&a).backlog.is_none());
     assert!(has_claim(&a, "backlog", "launch"));
+}
+
+#[test]
+fn a_reservation_leaves_room_for_the_real_size_of_an_unpublished_claim() {
+    let (a, b) = pair();
+    enable(&a, 0);
+    enable(&b, 0);
+    // Far larger than the fixed reserve kept per claim.
+    let entry = Entry {
+        repo: "orbis".into(),
+        title: "wide".into(),
+        file_scope: (0..50).map(|n| format!("src/{n:02}/{}", "p".repeat(200))).collect(),
+        ..Entry::default()
+    };
+    let [id, _] = [&a, &b].map(|node| Ledger::shared(node.state_dir()).unwrap().lock().unwrap().upsert(&entry).unwrap());
+    assert!(a.leadership().is_some());
+    // Between the claim's commit and its publication the lease does not hold it.
+    let racing = a.clone();
+    let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = refused.clone();
+    seam::once(At::Publish, move || {
+        let pending: i64 = database(&racing)
+            .query_row("SELECT length(record) FROM replicated_claims WHERE acked=0", [], |r| r.get(0))
+            .unwrap();
+        assert!(pending > 8 * 1024, "{pending}");
+        // Room for the record, but not for it and the reserves as well.
+        fill(&racing, pending as usize + 2_000);
+        seen.set(racing.reserve_launch("backlog", "launch", 1).is_err());
+    });
+    let (status, body) = claim(&a, &id);
+
+    assert!(refused.get());
+    assert!(!has_claim(&a, "backlog", "launch"));
+    assert_eq!(status, 200, "{body}");
 }

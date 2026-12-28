@@ -348,16 +348,28 @@ replacement refused with HTTP 409 `stale_fence_epoch`. A superseded
   `claim_log_full` and changes nothing. Room is kept so that live claims can
   still be renewed, released and completed.
 - A completion's `pr_url` is at most 256 bytes in this mode, with no `"` or `\`.
-- To opt out, run `fleet-watch backlog main clear` or choose a fixed Main.
+- To opt out, run `fleet-watch backlog main clear` or choose a fixed Main. Before a
+  downgrade, follow the steps below.
 
 A lease that has a claim log keeps it, and older versions cannot read it. To
 downgrade, convert the whole group. Keep `failover-leases.json`: it holds the
 members, the schedule reservations that stop a launch from running twice, and
 the lease epoch.
 
+Only the leader's backlog database is current. Removing the replication state
+discards completions that no other database has applied, so keep the current
+leader as Main and reconcile it first.
+
 1. Finish or release the live claims.
-2. While the daemons still run, run `fleet-watch backlog main clear`, or set a
-   fixed Main, on each computer. Older versions do not know `lease_leader`.
+2. While the daemons still run, make the current lease leader the fixed Main. It
+   is the computer whose `local.node_id` in `failover-leases.json` equals
+   `local.lease.owner_node`. Run `fleet-watch backlog main local` on it, and
+   `fleet-watch backlog main COMPUTER` naming it on each other one. Older versions
+   do not know `lease_leader`. Then reconcile its ledger: each entry in
+   `local.lease.backlog.items` of its `failover-leases.json` that has a `receipt`
+   must be `done` or `dropped` in its backlog. Close any that is not, with that
+   receipt (`POST /v1/backlog/{id}/close`). A new leader applies the log only on a
+   claim request, so it can be behind until then.
 3. Stop every member.
 4. On each, back up `failover-leases.json` and `backlog.sqlite3`.
 5. On each, delete only the `backlog` field of `local.lease` in

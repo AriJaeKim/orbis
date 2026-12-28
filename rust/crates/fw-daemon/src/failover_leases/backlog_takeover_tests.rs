@@ -2,13 +2,15 @@
 //! the staged record and version, reserved keys and the witness record.
 use super::backlog_log_tests::{claim, claims, enable, local, peer};
 use super::coordinator::boot_clock_tests::{POLL_MS, advance, link, wait_ttl, witnessed};
-use super::tests::{pair, poll, transfer};
+use super::tests::{after_vote, pair, poll, transfer};
 use super::witness::WitnessClient;
 use super::*;
 use crate::backlog::{Entry, Ledger, receive, seam::{self, At}};
 use crate::toggles::ToggleStore;
 use crate::workload_balancer::linked::SharedProject;
 use serde_json::{Value, json};
+
+const PEER: &str = "linked.example.org";
 
 fn database(b: &WorkloadBalancer) -> rusqlite::Connection {
     rusqlite::Connection::open(b.state_dir().join("backlog.sqlite3")).unwrap()
@@ -260,4 +262,133 @@ fn a_failing_witness_is_not_asked_on_every_replication() {
         assert_eq!(status, 200, "{body}");
     }
     assert_eq!(wa.calls() - before, 1);
+}
+
+#[test]
+fn an_ended_scoped_claim_does_not_wedge_later_claims() {
+    for closed in [false, true] {
+        let (a, b) = pair();
+        enable(&a, 0);
+        enable(&b, 0);
+        let mut ids = Vec::new();
+        for node in [&a, &b] {
+            ids = ["first", "second"]
+                .map(|title| upsert(node, &task(title, None, &["src/a"])).unwrap())
+                .to_vec();
+        }
+        let (status, body) = claim(&a, &ids[0]);
+        assert_eq!(status, 200, "{body}");
+        if closed {
+            close(&a, &ids[0], "merged");
+        } else {
+            database(&a)
+                .execute("UPDATE backlog_items SET claim_expires_at=0 WHERE id=?", [&ids[0]])
+                .unwrap();
+        }
+        let (status, body) = claim(&a, &ids[1]);
+        assert_eq!(status, 200, "closed={closed}: {body}");
+        let log = b.fence.read().unwrap().local.lease.unwrap().backlog.unwrap();
+        let ended = &log.items[&ids[0]];
+        assert_eq!((&ended.lease_id, &ended.scope), (&None, &None), "closed={closed}");
+    }
+}
+
+#[test]
+fn only_the_computer_that_claimed_recovers_an_unconfirmed_claim() {
+    // An outsider, then a group member, both naming themselves as the host.
+    for (host, code) in [("stranger.example.org", "claimant_outside_group"), (PEER, "already_claimed")] {
+        let (a, b) = pair();
+        let ids = enable(&a, 1);
+        enable(&b, 1);
+        assert!(a.leadership().is_some());
+        let own = json!({"host_id": host, "worker_id": "w"});
+        let path = format!("{}/claim", ids[0]);
+        after_vote(&a, || false);
+        assert_eq!(local(&a, &path, &own).0, 503);
+        poll(&a).unwrap();
+
+        let projects = [SharedProject { id: "orbis".into(), name: "Orbis".into(), repo_tag: "orbis".into() }];
+        let body = json!({"op": "claim", "id": ids[0], "request": own}).to_string();
+        let store = ToggleStore::new(a.state_dir());
+        let reply = receive(&store, &a, host, &projects, body.as_bytes());
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.status, 409, "{body}");
+        assert_eq!(body["error"], json!(code), "{body}");
+        assert!(body.get("lease_id").is_none(), "{body}");
+
+        let (status, body) = local(&a, &path, &own);
+        assert_eq!(status, 200, "{body}");
+    }
+}
+
+#[test]
+fn undoing_an_unconfirmed_release_restores_the_held_file_scope() {
+    let (a, b) = pair();
+    enable(&a, 0);
+    enable(&b, 0);
+    let mut ids = Vec::new();
+    for node in [&a, &b] {
+        ids = vec![
+            upsert(node, &task("first", Some("feat/first"), &["src/a"])).unwrap(),
+            upsert(node, &task("second", Some("feat/second"), &["src/a/deep"])).unwrap(),
+        ];
+    }
+    let (status, first) = claim(&a, &ids[0]);
+    assert_eq!(status, 200, "{first}");
+    let (old, new) = (a.clone(), b.clone());
+    seam::once(At::Publish, move || transfer(&old, &new));
+    let (status, body) = local(&a, &format!("{}/release", ids[0]), &token(&first));
+    assert_eq!((status, &body["error"]["code"]), (503, &json!("replication_unconfirmed")), "{body}");
+
+    // Nothing holds the item here, so an edit may move its paths.
+    assert_eq!(upsert(&a, &task("first", Some("feat/first"), &["docs"])).unwrap(), ids[0]);
+    assert!(text(&a, "file_scope", &ids[0]).unwrap().contains("docs"));
+
+    transfer(&b, &a);
+    let (status, body) = claim(&a, &ids[1]);
+    assert_eq!((status, &body["error"]), (409, &json!("file_scope_conflict")), "{body}");
+    assert_eq!(text(&a, "file_scope", &ids[0]).unwrap(), r#"["src/a"]"#);
+    assert!(text(&a, "claim_lease_id", &ids[0]).is_some());
+}
+
+#[test]
+fn a_leader_that_takes_over_again_restarts_the_held_time_once() {
+    const ELAPSED_MS: i64 = 600_000;
+    for ran_out in [false, true] {
+        let (a, b) = pair();
+        let ids = enable(&a, 2);
+        enable(&b, 2);
+        let (status, first) = claim(&a, &ids[0]);
+        assert_eq!(status, 200, "{first}");
+        let expiry = || -> i64 {
+            database(&a)
+                .query_row("SELECT claim_expires_at FROM backlog_items WHERE id=?", [&ids[0]], |r| r.get(0))
+                .unwrap()
+        };
+        let age = |by: i64| {
+            database(&a)
+                .execute(
+                    "UPDATE backlog_items SET claim_expires_at=claim_expires_at-?2 WHERE id=?1",
+                    rusqlite::params![ids[0], by],
+                )
+                .unwrap();
+        };
+        let granted = expiry();
+        transfer(&a, &b);
+        // The successor applies the log. It does not change the first claim.
+        let (status, body) = claim(&b, &ids[1]);
+        assert_eq!(status, 200, "{body}");
+        age(if ran_out { granted } else { ELAPSED_MS });
+        transfer(&b, &a);
+
+        assert_eq!(claim(&a, &ids[0]).0, 409);
+        let restarted = expiry();
+        assert!(restarted > granted - ELAPSED_MS / 2, "ran_out={ran_out}: {restarted} {granted}");
+        // Only once in this term.
+        age(ELAPSED_MS / 2);
+        assert_eq!(claim(&a, &ids[0]).0, 409);
+        assert_eq!(expiry(), restarted - ELAPSED_MS / 2, "ran_out={ran_out}");
+        let (status, body) = local(&a, &format!("{}/heartbeat", ids[0]), &token(&first));
+        assert_eq!(status, 200, "ran_out={ran_out}: {body}");
+    }
 }

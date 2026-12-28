@@ -24,6 +24,8 @@ type Reply = (u16, Value);
 
 /// Keeps room in the claim log for every live claim to complete.
 const MAX_PR_URL_BYTES: usize = 256;
+/// Wait for a writer while reading unpublished records.
+const PENDING_READ_TIMEOUT_MS: u64 = 1_000;
 
 fn refusal(code: &str) -> Reply {
     (503, json!({"error": {"code": code}}))
@@ -33,7 +35,8 @@ fn refusal(code: &str) -> Reply {
 pub(super) trait Staging {
     /// The item before the change, to undo it with.
     fn image(&self, tx: &Transaction, id: &str) -> Result<Option<String>>;
-    fn stage(&self, tx: &Transaction, id: &str, prior: Option<String>) -> Result<()>;
+    /// `now` is what the transaction's sweep returned before `image`.
+    fn stage(&self, tx: &Transaction, id: &str, prior: Option<String>, now: DateTime<Utc>) -> Result<()>;
 }
 
 /// Without a lease leader there is nothing to replicate.
@@ -41,7 +44,7 @@ impl Staging for () {
     fn image(&self, _: &Transaction, _: &str) -> Result<Option<String>> {
         Ok(None)
     }
-    fn stage(&self, _: &Transaction, _: &str, _: Option<String>) -> Result<()> {
+    fn stage(&self, _: &Transaction, _: &str, _: Option<String>, _: DateTime<Utc>) -> Result<()> {
         Ok(())
     }
 }
@@ -52,7 +55,6 @@ struct Leading<'a> {
     lead: &'a Leadership,
     node: Option<String>,
     claim: bool,
-    clock: &'a dyn Fn() -> DateTime<Utc>,
     refused: Cell<Option<&'static str>>,
 }
 
@@ -78,7 +80,7 @@ impl Staging for Leading<'_> {
         Ok(tx.query_row(
             "SELECT json_array(q.status,q.claim_owner_host,q.claim_worker_id,q.claim_lease_id,
              q.claim_expires_at,q.claim_pr_url,q.terminal_receipt_json,q.head_sha,q.updated_at,
-             r.term,r.rev,r.node) FROM backlog_items AS q
+             r.term,r.rev,r.node,q.file_scope) FROM backlog_items AS q
              LEFT JOIN replicated_claims AS r ON r.item_id=q.id WHERE q.id=?",
             [id],
             |r| r.get(0),
@@ -87,10 +89,9 @@ impl Staging for Leading<'_> {
     }
 
     /// Also refuses, and so rolls the change back, if its record would not fit.
-    fn stage(&self, tx: &Transaction, id: &str, prior: Option<String>) -> Result<()> {
+    fn stage(&self, tx: &Transaction, id: &str, prior: Option<String>, now: DateTime<Utc>) -> Result<()> {
         self.still_leads()?;
-        let now = distributed_claims::sweep(tx, (self.clock)())?.timestamp_millis();
-        let mut next = record(tx, id, now)?;
+        let mut next = record(tx, id, now.timestamp_millis())?;
         // The new version commits with the change, so a crash before `flush`
         // cannot leave the change under the version of an earlier one.
         let held: Option<(i64, Option<String>)> = tx
@@ -117,11 +118,11 @@ impl Staging for Leading<'_> {
         }
         let term = i64::try_from(self.lead.term).map_err(|_| Error::Unavailable)?;
         tx.execute(
-            "INSERT INTO replicated_claims(item_id,term,rev,node,acked,prior,unreported,record,staged)
+            "INSERT INTO replicated_claims(item_id,term,rev,node,acked,prior,unreported,record,staged,adopted_term)
              VALUES(?1,?2,?3,?4,0,?5,?6,?7,
-              (SELECT json_array(terminal_receipt_json,status,head_sha) FROM backlog_items WHERE id=?1))
+              (SELECT json_array(terminal_receipt_json,status,head_sha) FROM backlog_items WHERE id=?1),?2)
              ON CONFLICT(item_id) DO UPDATE SET term=?2,rev=?3,node=?4,acked=0,prior=?5,
-             unreported=?6,record=?7,staged=excluded.staged",
+             unreported=?6,record=?7,staged=excluded.staged,adopted_term=?2",
             params![id, term, rev, node, prior, self.claim, stored],
         )?;
         Ok(())
@@ -161,10 +162,6 @@ pub(super) fn execute(
     let Some(lead) = balancer.leadership().filter(|next| next.term == lead.term) else {
         return Ok(refusal("lease_fenced"));
     };
-    if let Some(mut reply) = with(&shared, |tx| retried(tx, op, id, &request, &caller, clock))? {
-        reply.1["leader_epoch"] = json!(lead.term);
-        return Ok(reply);
-    }
     let node = match caller {
         Caller::Local => Some(lead.node_id.clone()),
         Caller::Peer { host, .. } => lead.peers.get(host).cloned(),
@@ -174,7 +171,13 @@ pub(super) fn execute(
     if claim && node.is_none() {
         return Ok((409, json!({"error": "claimant_outside_group"})));
     }
-    let log = Leading { balancer, lead: &lead, node, claim, clock, refused: Cell::new(None) };
+    if let Some(node) = node.as_deref().filter(|_| claim)
+        && let Some(mut reply) = with(&shared, |tx| retried(tx, op, id, &request, &caller, node, clock))?
+    {
+        reply.1["leader_epoch"] = json!(lead.term);
+        return Ok(reply);
+    }
+    let log = Leading { balancer, lead: &lead, node, claim, refused: Cell::new(None) };
     let done = distributed_claims::execute_staged(&*shared, op, id, request, caller, clock, &log);
     if let Some(code) = log.refused.get() {
         return Ok(refusal(code));
@@ -208,7 +211,7 @@ fn reported(tx: &Transaction, id: &str) -> Result<()> {
 /// A claimant that was told `replication_unconfirmed` and asks again gets the
 /// claim made for it, instead of waiting for that claim to expire.
 fn retried(
-    tx: &Transaction, op: Op, id: Option<&str>, request: &Value, caller: &Caller,
+    tx: &Transaction, op: Op, id: Option<&str>, request: &Value, caller: &Caller, node: &str,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<Option<Reply>> {
     fn body<T: serde::de::DeserializeOwned>(request: &Value) -> Result<T> {
@@ -232,9 +235,10 @@ fn retried(
             "SELECT q.id,q.repo FROM replicated_claims AS r JOIN backlog_items AS q ON q.id=r.item_id
              WHERE r.unreported=1 AND r.acked=1 AND q.claim_owner_host=?1 AND q.claim_worker_id=?2
              AND (?3 IS NULL OR q.id=?3) AND (?4 IS NULL OR q.repo=?4) AND (?5 IS NULL OR q.slice_id=?5)
+             AND r.node=?6
              ORDER BY q.seq",
         )?
-        .query_map(params![worker.host, worker.id, id, repo, slice], |r| {
+        .query_map(params![worker.host, worker.id, id, repo, slice, node], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -331,6 +335,7 @@ fn retire(
             let mut next = held.clone();
             (next.term, next.rev, next.fence) = (lead.term, held.rev.saturating_add(1), held.fence.max(fence));
             (next.node, next.worker, next.lease_id, next.ttl_ms) = (None, None, None, None);
+            next.scope = None;
             if next.status == "in_progress" {
                 next.status = "todo".into();
             }
@@ -426,11 +431,13 @@ fn flush(
     })
 }
 
-/// Applies records newer than what this ledger holds. `false`, changing nothing
-/// from the log, if an ID names a different item here or none at all.
+/// Applies records newer than what this ledger holds, and once per term restarts
+/// the time of each held claim. `false`, changing nothing from the log, if an ID
+/// names a different item here or none at all.
 fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>) -> Result<bool> {
     let now = distributed_claims::sweep(tx, clock())?;
     let mut newer = Vec::new();
+    let mut retaken = Vec::new();
     for (id, next) in &lead.items {
         if identity(tx, id)?.as_deref() != Some(next.item.as_str()) {
             eprintln!("fw-daemon: backlog item {id} differs from the lease leader's log");
@@ -439,15 +446,41 @@ fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>)
         let terminal: bool = tx.query_row(
             "SELECT terminal_receipt_json IS NOT NULL FROM backlog_items WHERE id=?", [id], |r| r.get(0))?;
         let applied = tx
-            .query_row("SELECT term,rev FROM replicated_claims WHERE item_id=?", [id], |r| {
-                Ok((r.get::<_, i64>(0)?.unsigned_abs(), r.get::<_, i64>(1)?.unsigned_abs()))
+            .query_row("SELECT term,rev,adopted_term FROM replicated_claims WHERE item_id=?", [id], |r| {
+                let version = (r.get::<_, i64>(0)?.unsigned_abs(), r.get::<_, i64>(1)?.unsigned_abs());
+                Ok((version, r.get::<_, Option<i64>>(2)?.map(i64::unsigned_abs)))
             })
             .optional()?;
-        if applied.is_none_or(|applied| applied < next.version()) {
+        if applied.is_none_or(|(version, _)| version < next.version()) {
             newer.push((id, next, terminal));
+        } else if !terminal
+            && next.lease_id.is_some()
+            && applied.is_some_and(|(version, term)| version == next.version() && term != Some(lead.term))
+        {
+            retaken.push((id, next));
         }
     }
     let stamp = now.to_rfc3339();
+    let adopted = i64::try_from(lead.term).map_err(|_| Error::Unavailable)?;
+    // Another computer led since, and gave these claims their full time again.
+    for (id, next) in retaken {
+        let lease: Option<String> = tx.query_row(
+            "SELECT claim_lease_id FROM backlog_items WHERE id=?", [id], |r| r.get(0))?;
+        let held = lease.is_some_and(|l| {
+            next.lease_id.as_deref() == Some(&if is_lease_digest(&l) { l } else { lease_digest(&l) })
+        });
+        // It ran out here in the meantime, so restore all of it.
+        if !held {
+            newer.push((id, next, false));
+            continue;
+        }
+        tx.execute(
+            "UPDATE backlog_items SET claim_expires_at=?2,updated_at=?3 WHERE id=?1",
+            params![id, next.ttl_ms.map(|ttl| now.timestamp_millis().saturating_add(ttl)), stamp],
+        )?;
+        tx.execute("UPDATE replicated_claims SET adopted_term=?2 WHERE item_id=?1", params![id, adopted])?;
+        event(tx, id, &stamp, "lease_adopted")?;
+    }
     for (id, next, terminal) in newer {
         // A closed item never reopens.
         if !terminal {
@@ -481,12 +514,30 @@ fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>)
         }
         let version = |n: u64| i64::try_from(n).map_err(|_| Error::Unavailable);
         tx.execute(
-            "INSERT INTO replicated_claims(item_id,term,rev,node,acked) VALUES(?1,?2,?3,?4,1)
-             ON CONFLICT(item_id) DO UPDATE SET term=?2,rev=?3,node=?4,acked=1,prior=NULL,unreported=0",
-            params![id, version(next.term)?, version(next.rev)?, next.node],
+            "INSERT INTO replicated_claims(item_id,term,rev,node,acked,adopted_term) VALUES(?1,?2,?3,?4,1,?5)
+             ON CONFLICT(item_id) DO UPDATE SET term=?2,rev=?3,node=?4,acked=1,prior=NULL,unreported=0,
+             adopted_term=?5",
+            params![id, version(next.term)?, version(next.rev)?, next.node, adopted],
         )?;
     }
     Ok(true)
+}
+
+/// Records of `term` that are committed here but not yet on every successor. A
+/// separate reader, so no caller has to hold the ledger while asking.
+pub(crate) fn pending_records(dir: &Path, term: u64) -> Result<Vec<(String, ClaimRecord)>> {
+    if !dir.join("backlog.sqlite3").exists() {
+        return Ok(Vec::new());
+    }
+    let db = Ledger::open_readonly(dir, PENDING_READ_TIMEOUT_MS)?;
+    let term = i64::try_from(term).map_err(|_| Error::Unavailable)?;
+    let rows = db
+        .prepare("SELECT item_id,record FROM replicated_claims WHERE acked=0 AND term=? AND record IS NOT NULL")?
+        .query_map([term], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(id, json)| Ok((id, serde_json::from_str(&json).map_err(|_| Error::Unavailable)?)))
+        .collect()
 }
 
 /// A test acts here as a concurrent takeover would.

@@ -280,7 +280,7 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     )?;
     if changed == 0 { return Ok(None); }
     event(tx, id, &stamp, "lease_claimed")?;
-    by.log.stage(tx, id, prior)?;
+    by.log.stage(tx, id, prior, now)?;
     granted(tx, id, caller).map(Some)
 }
 
@@ -521,7 +521,7 @@ pub(super) fn execute_staged<A: LedgerAccess>(
                     Op::Complete => complete(tx, req_id()?, body(request)?, now, &caller),
                     Op::Claim | Op::ClaimNext => unreachable!(),
                 }?;
-                if reply.0 == 200 && let Some(id) = id { log.stage(tx, id, prior)?; }
+                if reply.0 == 200 && let Some(id) = id { log.stage(tx, id, prior, now)?; }
                 Ok(reply)
             })
         }),

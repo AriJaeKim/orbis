@@ -90,6 +90,8 @@ fn restore(
          (claim_owner_host,claim_worker_id,claim_lease_id,claim_expires_at,claim_pr_url,terminal_receipt_json)=
          (json_extract(?1,'$[1]'),json_extract(?1,'$[2]'),json_extract(?1,'$[3]'),
           json_extract(?1,'$[4]'),json_extract(?1,'$[5]'),json_extract(?1,'$[6]')),
+         -- A held claim returns with the paths it was granted on.
+         file_scope=CASE WHEN json_extract(?1,'$[3]') IS NULL THEN file_scope ELSE json_extract(?1,'$[12]') END,
          status=CASE WHEN status IS json_extract(?3,'$[1]') THEN json_extract(?1,'$[0]') ELSE status END,
          head_sha=CASE WHEN head_sha IS json_extract(?3,'$[2]') THEN json_extract(?1,'$[7]') ELSE head_sha END,
          updated_at=CASE WHEN status IS json_extract(?3,'$[1]') AND head_sha IS json_extract(?3,'$[2]')
