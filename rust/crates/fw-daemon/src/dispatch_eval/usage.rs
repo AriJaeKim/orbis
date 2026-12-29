@@ -16,6 +16,9 @@ pub(crate) mod catch_up_burn_tests;
 pub(crate) const CATCH_UP_EXIT_GAP_PTS: f64 = 0.0;
 pub(crate) const CATCH_UP_REENTRY_GAP_PTS: f64 = -2.0;
 
+/// Reset times of one weekly window drift slightly between polls. A larger move is a new window.
+const WEEKLY_RESET_JITTER_S: f64 = 3_600.0;
+
 #[derive(Default)]
 enum CatchUpState {
     #[default]
@@ -24,19 +27,31 @@ enum CatchUpState {
     Settled,
 }
 
+#[derive(Clone, Copy)]
+struct WeeklyGap {
+    gap_pts: f64,
+    reset_at_epoch_s: f64,
+}
+
+/// State per provider, with the reset time of the weekly window it was observed in.
 #[derive(Default)]
-struct CatchUpLatch(BTreeMap<&'static str, CatchUpState>);
+struct CatchUpLatch(BTreeMap<&'static str, (CatchUpState, f64)>);
 
 impl CatchUpLatch {
-    fn observe(&mut self, key: &'static str, gap: Option<f64>) -> bool {
-        let Some(gap) = gap else {
+    fn observe(&mut self, key: &'static str, observed: Option<WeeklyGap>) -> bool {
+        let Some(WeeklyGap { gap_pts, reset_at_epoch_s }) = observed else {
             self.0.remove(key);
             return false;
         };
-        let state = self.0.entry(key).or_default();
+        let (state, window_reset_s) =
+            self.0.entry(key).or_insert((CatchUpState::Fresh, reset_at_epoch_s));
+        if (reset_at_epoch_s - *window_reset_s).abs() > WEEKLY_RESET_JITTER_S {
+            *state = CatchUpState::Fresh;
+        }
+        *window_reset_s = reset_at_epoch_s;
         let active = match state {
-            CatchUpState::Settled => gap <= CATCH_UP_REENTRY_GAP_PTS,
-            CatchUpState::Fresh | CatchUpState::Active => gap < CATCH_UP_EXIT_GAP_PTS,
+            CatchUpState::Settled => gap_pts <= CATCH_UP_REENTRY_GAP_PTS,
+            CatchUpState::Fresh | CatchUpState::Active => gap_pts < CATCH_UP_EXIT_GAP_PTS,
         };
         *state = if active {
             CatchUpState::Active
@@ -82,7 +97,49 @@ pub(crate) fn overlay_pacing_caps(obj: &mut serde_json::Map<String, Value>, t: &
     }
 }
 
-/// Only the state transition is locked. A missing observation resets the next entry to Fresh.
+/// Apply the saved modes and caps to a snapshot that dispatch reads without the toggle store.
+pub(crate) fn overlay_saved_pacing(status: &mut Value, config: &Value, t: &ToggleState) {
+    crate::runtime::overlay_persisted_pacing_modes(status, config, Some(t));
+    if let Some(obj) = status.as_object_mut() {
+        overlay_pacing_caps(obj, t);
+    }
+}
+
+/// Saved 5h and weekly worker caps. Invalid settings give zero caps, which admit nothing.
+pub(super) fn saved_worker_caps(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: ProviderKind,
+) -> (f64, f64) {
+    let key = provider.as_str();
+    match (toggles, status["provider_worker_caps"].get(key)) {
+        (None, Some(v)) => v[0].as_f64().zip(v[1].as_f64()),
+        _ => pacing_caps(toggles, key),
+    }
+    .unwrap_or((0.0, 0.0))
+}
+
+/// Weekly pace from the meter alone, so quota caps and request filters cannot hide it.
+fn weekly_gap(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> Option<WeeklyGap> {
+    if !meters_are_usable(status) {
+        return None;
+    }
+    let MeterReading::Known { weekly, .. } = read_cloud_meter(status, provider, now) else {
+        return None;
+    };
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    let observed_at = meter_observation_s(status, provider, now_s)?;
+    let window = window_telemetry(weekly?, WEEKLY_WINDOW_MINS, observed_at, now_s);
+    let reset_at_epoch_s = window.reset_at?;
+    let (_, gap_pts, _) = glide_path(provider.as_str().into(), Some(window), now_s)?;
+    gap_pts.is_finite().then_some(WeeklyGap { gap_pts, reset_at_epoch_s })
+}
+
+/// True when Catch Up gives this provider priority for this request.
+///
+/// The latch is shared by every request, so it follows only the provider: its mode, holds,
+/// operator disable, telemetry and weekly window. Caps and request filters gate the result
+/// without changing the latch. Unavailable settings give no priority and leave it unchanged.
 pub(crate) fn catch_up_burn_active(
     status: &Value,
     modes: &Value,
@@ -98,34 +155,41 @@ pub(crate) fn catch_up_burn_active(
     else {
         return false;
     };
-    let key = kind.as_str();
-    let gap = (|| {
-        if !pacing_modes_in_effect(modes, toggles, provider).contains(&ProviderPacingMode::CatchUp)
-            || held_with_modes(status, providers, toggles, provider, modes)
-            || provider_is_disabled(providers, kind)
-        {
-            return None;
-        }
-        let pace = provider_pace(status, providers, toggles, provider, now);
-        let gap = pace.weekly_gap_pct.filter(|v| v.is_finite())?;
-        pace.weekly_used_pct.filter(|v| v.is_finite())?;
-        let MeterReading::Known {
-            session,
-            weekly: Some(weekly),
-            limit_reached: false,
-        } = read_cloud_meter(status, kind, now)
-        else {
-            return None;
-        };
-        let (five_h_cap, cap) = match (toggles, status["provider_worker_caps"].get(key)) {
-            (None, Some(v)) => (
-                v[0].as_f64()?.min(WORKER_CAP_PCT),
-                v[1].as_f64()?.min(WORKER_CAP_PCT),
-            ),
-            _ => pacing_caps(toggles, provider)?,
-        };
-        (weekly.pct < cap && session.is_none_or(|s| s.pct < five_h_cap)).then_some(gap)
-    })();
+    if toggles.is_none() && status["pre_reset_burn_settings_unavailable"] == true {
+        return false;
+    }
+    let in_catch_up = pacing_modes_in_effect(modes, toggles, provider)
+        .contains(&ProviderPacingMode::CatchUp)
+        && !held_with_modes(status, providers, toggles, provider, modes)
+        && !provider_is_disabled_by_operator(providers, kind);
+    let observed = in_catch_up.then(|| weekly_gap(status, kind, now)).flatten();
+    observe_catch_up(kind.as_str(), observed)
+        && !provider_is_disabled(providers, kind)
+        && within_worker_caps(status, providers, toggles, kind, now)
+}
+
+fn within_worker_caps(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> bool {
+    let MeterReading::Known {
+        session,
+        weekly: Some(weekly),
+        limit_reached: false,
+    } = read_cloud_meter(status, provider, now)
+    else {
+        return false;
+    };
+    let (five_h_cap, weekly_cap) =
+        worker_caps(providers, provider, saved_worker_caps(status, toggles, provider));
+    weekly.pct < weekly_cap && session.is_none_or(|s| s.pct < five_h_cap)
+}
+
+/// Only the state transition is locked. A missing observation resets the next entry to Fresh.
+fn observe_catch_up(key: &'static str, observed: Option<WeeklyGap>) -> bool {
     #[cfg(not(test))]
     {
         static LATCH: std::sync::Mutex<CatchUpLatch> =
@@ -133,12 +197,12 @@ pub(crate) fn catch_up_burn_active(
         LATCH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observe(key, gap)
+            .observe(key, observed)
     }
     #[cfg(test)]
     {
         thread_local!(static LATCH: std::cell::RefCell<CatchUpLatch> = std::cell::RefCell::default());
-        LATCH.with_borrow_mut(|latch| latch.observe(key, gap))
+        LATCH.with_borrow_mut(|latch| latch.observe(key, observed))
     }
 }
 
@@ -254,10 +318,18 @@ fn weekly_glide(
 ) -> Option<(GlidePathPosture, f64, f64)> {
     let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
     let pace = telemetry(status, providers, provider, now, now_s);
+    glide_path(pace.provider_id, pace.weekly, now_s)
+}
+
+fn glide_path(
+    provider_id: String,
+    weekly: Option<WindowTelemetry>,
+    now_s: f64,
+) -> Option<(GlidePathPosture, f64, f64)> {
     let snapshot = MaximizeSnapshot {
         now_epoch_s: now_s,
-        primary_provider: pace.provider_id,
-        weekly: pace.weekly,
+        primary_provider: provider_id,
+        weekly,
         ..Default::default()
     };
     let mut config = MaximizeUsageConfig::all_disabled();
@@ -276,6 +348,25 @@ fn weekly_glide(
         })
 }
 
+fn meters_are_usable(status: &Value) -> bool {
+    !is_demo_object(status) && status.as_object().is_some_and(fw_core::pacing::poll_has_usable_meters)
+}
+
+fn window_telemetry(
+    quota: QuotaWindow,
+    window_mins: u64,
+    observed_at_epoch_s: f64,
+    now_s: f64,
+) -> WindowTelemetry {
+    WindowTelemetry {
+        used_pct: Some(quota.pct),
+        observed_at: Some(observed_at_epoch_s),
+        reset_at: quota.reset_in_s.map(|s| now_s + s),
+        window_minutes: Some(window_mins as f64),
+        elapsed_pct: None,
+    }
+}
+
 fn telemetry(
     status: &Value,
     providers: &Value,
@@ -292,7 +383,7 @@ fn telemetry(
         five_hour: None,
         weekly: None,
     };
-    if is_demo_object(status) || !status.as_object().is_some_and(fw_core::pacing::poll_has_usable_meters) {
+    if !meters_are_usable(status) {
         return out;
     }
     if out.is_local_bonsai {
@@ -318,13 +409,7 @@ fn telemetry(
         out.available = Some(false);
         return out;
     }
-    let window = |quota: QuotaWindow, minutes: u64| WindowTelemetry {
-        used_pct: Some(quota.pct),
-        observed_at: Some(observed_at),
-        reset_at: quota.reset_in_s.map(|s| now_s + s),
-        window_minutes: Some(minutes as f64),
-        elapsed_pct: None,
-    };
+    let window = |quota, window_mins| window_telemetry(quota, window_mins, observed_at, now_s);
     out.available = Some(true);
     out.weekly_only = session.is_none()
         && cloud_meter(status, provider).is_some_and(is_confirmed_weekly_only_codex);

@@ -145,3 +145,149 @@ fn unknown_stale_or_missing_buckets_clear_the_latch() {
         assert!(active(&snapshot(now, 49.0), None, now), "{key}");
     }
 }
+
+fn pick(s: &Value, policy: Option<&crate::auto_router::AutoRoutePolicy>, now: DateTime<Utc>) -> String {
+    crate::web_host_routes::select_cloud_candidate(
+        s,
+        &json!({}),
+        RiskLevel::Medium,
+        policy,
+        None,
+        true,
+        now,
+    )
+    .unwrap()
+    .0
+}
+
+/// Claude at `claude_used` and Codex 5 points behind pace, both in Catch Up.
+fn two_contenders(now: DateTime<Utc>, claude_used: f64) -> Value {
+    let mut s = snapshot(now, claude_used);
+    s["provider_pacing_modes"]["codex"] = json!("catch_up");
+    s["meters"]["codex"]["weekly"] = json!({"pct":45.0, "window_min":10080,
+        "resets_at":now + chrono::Duration::hours(84)});
+    s
+}
+
+#[test]
+fn request_filters_and_fallback_do_not_reset_a_settled_contender() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let codex_blocked = crate::auto_router::AutoRoutePolicy {
+        allowed_providers: vec!["claude".into(), "gemini".into()],
+        ..Default::default()
+    };
+    for policy in [None, Some(&codex_blocked)] {
+        assert!(!active(&two_contenders(now, 50.0), None, now));
+        let s = two_contenders(now, 49.0);
+        for _ in 0..3 {
+            let expected = if policy.is_some() { "claude" } else { "codex" };
+            assert_eq!(pick(&s, policy, now), expected);
+            assert!(!active(&s, None, now), "Settled at -1 must stay settled");
+        }
+    }
+    let settled = two_contenders(now, 49.0);
+    let mut excluded = json!({});
+    crate::web_host_routes::disable_provider_in_map(&mut excluded, "claude");
+    assert!(!catch_up_burn_active(&settled, &settled, &excluded, None, "claude", now));
+    assert!(!active(&settled, None, now));
+    // Filtering a provider the operator already disabled is still an operator disable.
+    let mut operator = json!({"anthropic":{"enabled":false}});
+    crate::web_host_routes::disable_provider_in_map(&mut operator, "claude");
+    assert!(!catch_up_burn_active(&settled, &settled, &operator, None, "claude", now));
+    assert!(active(&settled, None, now));
+}
+
+#[test]
+fn caps_and_limits_block_priority_without_resetting_the_latch() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    assert!(!active(&snapshot(now, 50.0), None, now));
+    let mut limited = snapshot(now, 49.0);
+    limited["meters"]["claude"]["limit_reached"] = json!(true);
+    let mut capped = snapshot(now, 49.0);
+    capped["meters"]["claude"]["five_hour"]["pct"] = json!(99.0);
+    for s in [limited, capped] {
+        assert!(!active(&s, None, now));
+        assert!(!active(&snapshot(now, 49.0), None, now));
+    }
+}
+
+#[test]
+fn unavailable_settings_give_no_priority() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let mut s = snapshot(now, 40.0);
+    assert!(active(&s, None, now));
+    s["pre_reset_burn_settings_unavailable"] = json!(true);
+    assert!(!active(&s, None, now));
+    let mut t = ToggleState::default();
+    t.provider_pacing.entry("claude".into()).or_default().mode = Some("catch_up".into());
+    assert!(active(&s, Some(&t), now), "loaded settings are authoritative");
+}
+
+#[test]
+fn a_new_weekly_window_starts_fresh_without_an_invalid_poll() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let hours = chrono::Duration::hours;
+    assert!(!active(&snapshot(now, 50.0), None, now));
+    let mut jitter = snapshot(now, 49.0);
+    jitter["meters"]["claude"]["seven_day"]["resets_at"] = json!(now + hours(84) + chrono::Duration::seconds(90));
+    assert!(!active(&jitter, None, now), "poll jitter is the same window");
+    // 84 hours into the next window: again 50% elapsed, now one point behind pace.
+    let next = now + hours(168);
+    assert!(active(&snapshot(next, 49.0), None, next));
+}
+
+#[test]
+fn ordinary_dispatch_skips_providers_over_a_saved_cap_or_reserve() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let base = |claude_5h: f64| {
+        let mut s = snapshot(now, 35.0);
+        s["provider_pacing_modes"]["claude"] = json!("normal");
+        s["meters"]["claude"]["five_hour"]["pct"] = json!(claude_5h);
+        s["meters"]["codex"]["five_hour"]["pct"] = json!(70.0);
+        s
+    };
+    let capped = |s: &Value| worker_capped(s, &json!({}), "claude", now);
+    assert_routes(&base(30.0), now, ProviderKind::Claude);
+    for (cap, reserve) in [(Some(30.0), None), (None, Some(70.0))] {
+        let mut t = ToggleState::default();
+        let saved = t.provider_pacing.entry("anthropic".into()).or_default();
+        saved.hard_cap_pct = cap;
+        saved.reserve_5h_pct = reserve;
+        let mut s = base(30.0);
+        assert!(!capped(&s));
+        overlay_pre_reset_burn_windows(&mut s, &t);
+        assert!(capped(&s));
+        assert_routes(&s, now, ProviderKind::Codex);
+        let request = req(TaskKind::Implementation, RiskLevel::Medium);
+        let decide = |is_orchestrator| {
+            evaluate_for_tier(&request, &s, &json!({}), None, now,
+                TierSelection { is_orchestrator, tier: None, rule: None, policy: None }, |_| true)
+        };
+        let row = |d: DispatchDecision| {
+            d.considered_providers.into_iter().find(|p| p.provider == ProviderKind::Claude).unwrap()
+        };
+        assert_eq!(row(decide(false)).reason, "hard_cap");
+        assert!(row(decide(true)).eligible, "orchestrators bypass saved pacing");
+    }
+    let mut invalid = base(1.0);
+    invalid["provider_worker_caps"] = json!({"claude":null});
+    assert!(capped(&invalid));
+}
+
+#[test]
+fn a_slower_alias_beats_catch_up_streams() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let mut s = snapshot(now, 40.0);
+    s["provider_pacing_modes"]["anthropic"] = json!("never_hold_slow");
+    let mut t = ToggleState::default();
+    t.provider_pacing.entry("claude".into()).or_default().mode = Some("catch_up".into());
+    t.provider_pacing.entry("anthropic".into()).or_default().mode = Some("never_hold_slow".into());
+    for toggles in [None, Some(&t)] {
+        for name in ["claude", "anthropic"] {
+            assert_eq!(
+                stream_concurrency(&s, &s, &Value::Null, toggles, name, false, now),
+                StreamConcurrency::Serial
+            );
+        }
+    }
+}

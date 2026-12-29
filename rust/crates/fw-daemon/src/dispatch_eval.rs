@@ -443,6 +443,27 @@ pub(crate) fn provider_is_disabled(providers: &Value, provider: ProviderKind) ->
         .is_some_and(|v| v == &Value::Bool(false))
 }
 
+/// Marks a disable that applies to one request, such as a policy filter or a failed attempt.
+const REQUEST_DISABLED_KEY: &str = "disabled_for_request";
+
+/// False for request filters, which say nothing about the provider itself.
+pub(crate) fn provider_is_disabled_by_operator(providers: &Value, provider: ProviderKind) -> bool {
+    provider_is_disabled(providers, provider)
+        && provider_entry(providers, provider)
+            .is_some_and(|entry| entry.get(REQUEST_DISABLED_KEY) != Some(&Value::Bool(true)))
+}
+
+/// Set `enabled:false` on one entry. `for_request` keeps it apart from an operator disable.
+pub(crate) fn disable_provider_entry(entry: &mut Value, for_request: bool) {
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    entry["enabled"] = Value::Bool(false);
+    if for_request {
+        entry[REQUEST_DISABLED_KEY] = Value::Bool(true);
+    }
+}
+
 pub(crate) fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Option<f64>) {
     let Some(caps) = provider_entry(providers, provider).and_then(|e| e.get("caps")) else {
         return (None, None);
@@ -707,10 +728,11 @@ pub(crate) fn read_cloud_meter(status: &Value, provider: ProviderKind, now: Date
     }
 }
 
-fn worker_caps(providers: &Value, provider: ProviderKind) -> (f64, f64) {
+/// The lowest of the worker cap, the registry caps and the `saved` 5h and weekly caps.
+fn worker_caps(providers: &Value, provider: ProviderKind, saved: (f64, f64)) -> (f64, f64) {
     let (session, weekly) = provider_caps(providers, provider);
-    let effective = |cap: Option<f64>| cap.unwrap_or(WORKER_CAP_PCT).min(WORKER_CAP_PCT);
-    (effective(session), effective(weekly))
+    let effective = |cap: Option<f64>, saved: f64| cap.unwrap_or(WORKER_CAP_PCT).min(WORKER_CAP_PCT).min(saved);
+    (effective(session, saved.0), effective(weekly, saved.1))
 }
 
 pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: DateTime<Utc>) -> bool {
@@ -719,7 +741,8 @@ pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: 
         .is_some_and(|kind| is_demo_object(status) || match read_cloud_meter(status, kind, now) {
             MeterReading::Unusable(_) => true,
             MeterReading::Known { session, weekly, limit_reached } => {
-                let (five_cap, week_cap) = worker_caps(providers, kind);
+                let (five_cap, week_cap) =
+                    worker_caps(providers, kind, usage::saved_worker_caps(status, None, kind));
                 limit_reached || session.is_some_and(|w| w.pct >= five_cap)
                     || weekly.is_some_and(|w| w.pct >= week_cap)
             }
@@ -1116,7 +1139,13 @@ pub(crate) fn evaluate_for_tier(
                 } => {
                     session_pct = session.map(|w| w.pct);
                     weekly_pct = weekly.map(|w| w.pct);
-                    let (hard_session, hard_week) = worker_caps(providers, provider);
+                    // Saved caps and reserves are worker pacing, which orchestrators bypass.
+                    let saved = if selection.is_orchestrator {
+                        (WORKER_CAP_PCT, WORKER_CAP_PCT)
+                    } else {
+                        usage::saved_worker_caps(status, None, provider)
+                    };
+                    let (hard_session, hard_week) = worker_caps(providers, provider, saved);
 
                     if provider.has_weekly_quota() && weekly_pct.is_none() {
                         login_valid = false;

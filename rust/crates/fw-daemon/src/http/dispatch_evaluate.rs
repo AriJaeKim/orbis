@@ -278,7 +278,7 @@ pub(super) fn respond_dispatch_evaluate(
         let settings = toggles.map(ToggleStore::load).transpose()
             .map_err(|_| error(503, "auto_routing_unavailable"))?.unwrap_or_default();
         if toggles.is_some() {
-            crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(&settings));
+            crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, &Value::Null, &settings);
         }
         let snap = &Snapshot { status: &status, providers: snap.providers };
         let reuse = crate::oss_reuse::directive(&settings, task.task_kind.requires_worktree(input.text_only));

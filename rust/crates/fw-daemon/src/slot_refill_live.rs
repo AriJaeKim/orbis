@@ -484,7 +484,7 @@ pub(crate) fn tick(
         None => Some(count),
     });
     let automatic = automatic_refill(&t);
-    let mut routes = Routes::with_store(runtime.store.clone(), &t, status, &runtime.providers, sessions);
+    let mut routes = Routes::with_store(runtime.store.clone(), &t, &config, status, &runtime.providers, sessions);
     routes.sample_heavy = runtime.sample_heavy;
     routes.resting = runtime.resting.clone();
     if automatic {

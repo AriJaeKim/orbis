@@ -63,9 +63,7 @@ pub(crate) fn select_auto_provider_for_policy(
     now: DateTime<Utc>,
 ) -> Result<(String, Option<String>), &'static str> {
     let mut overlay = providers_with_hold_overlay(status, providers);
-    if let Some(p) = policy
-        && let Some(map) = overlay.as_object_mut()
-    {
+    if let Some(p) = policy {
         for provider in [
             ProviderKind::Claude,
             ProviderKind::Codex,
@@ -76,18 +74,7 @@ pub(crate) fn select_auto_provider_for_policy(
                 .iter()
                 .any(|alias| p.allows_endpoint(alias));
             if !allowed {
-                for &alias in provider_aliases(provider) {
-                    let entry = map
-                        .entry(alias.to_owned())
-                        .or_insert_with(|| Value::Object(Map::new()));
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                    } else {
-                        let mut obj = Map::new();
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                        *entry = Value::Object(obj);
-                    }
-                }
+                disable_provider_in_map(&mut overlay, provider.as_str());
             }
         }
     }
@@ -141,10 +128,7 @@ pub(crate) fn select_cloud_candidate(
     let mut effective;
     let status = if let Some(t) = toggles.filter(|t| !t.provider_pacing.is_empty()) {
         effective = status.clone();
-        crate::runtime::overlay_persisted_pacing_modes(&mut effective, &Value::Null, Some(t));
-        if let Some(obj) = effective.as_object_mut() {
-            crate::dispatch_eval::usage::overlay_pacing_caps(obj, t);
-        }
+        crate::dispatch_eval::usage::overlay_saved_pacing(&mut effective, &Value::Null, t);
         &effective
     } else {
         status

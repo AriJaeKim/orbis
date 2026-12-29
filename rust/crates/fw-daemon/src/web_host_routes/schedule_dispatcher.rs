@@ -273,11 +273,16 @@ pub(crate) fn schedule_can_fail_over(err: &PromptError) -> bool {
     }
 }
 
-/// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
+/// Marks `provider` (and its aliases) disabled for this request so re-selection skips it.
+/// An operator disable stays an operator disable.
 pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     if !providers.is_object() {
         *providers = Value::Object(Map::new());
     }
+    let for_request = !ProviderKind::ALL.into_iter().any(|kind| {
+        provider_aliases(kind).contains(&provider)
+            && crate::dispatch_eval::provider_is_disabled_by_operator(providers, kind)
+    });
     let Some(map) = providers.as_object_mut() else {
         return;
     };
@@ -293,15 +298,7 @@ pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
         }
     }
     for name in names {
-        let entry = map
-            .entry(name.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-        } else {
-            let mut obj = Map::new();
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-            *entry = Value::Object(obj);
-        }
+        let entry = map.entry(name.to_owned()).or_insert(Value::Null);
+        crate::dispatch_eval::disable_provider_entry(entry, for_request);
     }
 }
