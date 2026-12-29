@@ -8,7 +8,7 @@ const MAX_USAGE_PCT: u128 = 100;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ContextPolicy {
-    #[serde(default = "current_schema", deserialize_with = "read_schema")]
+    #[serde(default = "legacy_schema", deserialize_with = "read_schema")]
     pub schema_version: u8,
     pub auto_compact_enabled: bool,
     pub auto_compact_threshold_pct: u8,
@@ -18,6 +18,14 @@ pub struct ContextPolicy {
     pub auto_bookmark_enabled: bool,
     #[serde(default)]
     pub auto_restore_enabled: bool,
+    // Runtime-only constraints follow the policy into every thread resolver.
+    // Clients and persisted JSON can neither supply nor remove them.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub managed_auto_clear: Option<bool>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub managed_auto_restore: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_bookmark_md_path: Option<String>,
     /// None selects the model's maximum.
@@ -144,8 +152,12 @@ pub enum ContextAction {
     ClearWithHandoff,
 }
 
-// Before v2, false flags were omitted. Keep those omissions off on read.
-// New settings always write both flags, including explicit opt-outs.
+// The pre-v2 serializer skipped false values. Treat an absent version as
+// v1 so that upgrading never turns a saved opt-out into permission to restore.
+fn legacy_schema() -> u8 {
+    1
+}
+
 impl Serialize for ContextPolicy {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         ContextPolicy::serialize(self, serializer)
@@ -155,24 +167,15 @@ impl Serialize for ContextPolicy {
 impl<'de> Deserialize<'de> for ContextPolicy {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
-        let raw_version = fields
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64);
-        if matches!(raw_version, Some(2) | Some(3)) {
+        if fields.get("schema_version").and_then(serde_json::Value::as_u64).is_some_and(|v| v >= 2) {
             for flag in ["auto_bookmark_enabled", "auto_restore_enabled"] {
                 fields.entry(flag).or_insert(serde_json::Value::Bool(true));
             }
-        }
-        if raw_version.is_none() {
-            fields.insert("schema_version".into(), serde_json::Value::from(1u8));
         }
         Self::deserialize(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
     }
 }
 
-fn current_schema() -> u8 {
-    POLICY_SCHEMA
-}
 fn read_schema<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     match u8::deserialize(d)? {
         v @ (1 | 2 | POLICY_SCHEMA) => Ok(v),
@@ -192,6 +195,8 @@ impl Default for ContextPolicy {
             auto_clear_trigger: AutoClearTrigger::AfterTaskHandoff,
             auto_bookmark_enabled: true,
             auto_restore_enabled: true,
+            managed_auto_clear: None,
+            managed_auto_restore: None,
             custom_bookmark_md_path: None,
             context_window_k_tokens: None,
             compact_rearm_pct: Some(60),

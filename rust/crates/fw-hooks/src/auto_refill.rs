@@ -124,7 +124,16 @@ fn effective_policy(
     Some(policy)
 }
 
-/// This module is registered only for PreToolUse. It needs no tool input.
+/// The refill calculation is independent of tool input. Only the reply
+/// format depends on the host, after applying any output size limit.
+pub fn host_reply(output: Value, stdin: impl std::io::Read) -> Value {
+    let Ok(bytes) = crate::guards::bounded(stdin, crate::dispatch_gate_hook::STDIN_MAX) else {
+        return output;
+    };
+    crate::event::prefix(&bytes).0.reply(output)
+}
+
+/// This module is registered only for PreToolUse.
 pub fn advisory(skill_dir: &Path) -> Option<Value> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     advisory_at(skill_dir, now)

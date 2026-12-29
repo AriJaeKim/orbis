@@ -348,11 +348,15 @@ impl SessionService {
         self
     }
 
-    pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, ServiceError> {
-        let (host_home, explicit_home) = match &self.policy_host_home {
+    pub(crate) fn policy_write_home(&self) -> (Option<PathBuf>, bool) {
+        match &self.policy_host_home {
             Some(home) => (Some(home.clone()), true),
             None => crate::context_policy::resolve_policy_write_host_home(),
-        };
+        }
+    }
+
+    pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, ServiceError> {
+        let (host_home, explicit_home) = self.policy_write_home();
         let store = self
             .store
             .lock()

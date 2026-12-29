@@ -168,6 +168,6 @@ impl ToggleStore {
         if *ids == before {
             return Ok(());
         }
-        self.commit(&guard, next, policy.as_ref(), now_ms, |_| Ok(())).map(drop)
+        self.commit(&guard, next, policy.as_ref(), now_ms, |_| Ok(None)).map(drop)
     }
 }

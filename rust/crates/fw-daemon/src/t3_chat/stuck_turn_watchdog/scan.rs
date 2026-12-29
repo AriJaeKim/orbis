@@ -15,8 +15,16 @@ const MAX_CHECKPOINT_ID_BYTES: usize = 256;
 /// never misread as milliseconds.
 const MIN_EPOCH_MS: i64 = 100_000_000_000;
 
-pub(super) fn collect_candidates(db: &Connection, daemon_dir: &Path) -> Vec<CandidateTurn> {
-    let sql = "SELECT r.thread_id, r.run_id, r.requested_at, r.payload_json \
+// Keep the full sort key between ticks. An offset would skip restores when
+// earlier rows finish, and a timestamp alone would skip ties.
+pub(super) type Cursor = Option<(SqlValue, i64, String)>;
+
+pub(super) fn collect_candidates(
+    db: &Connection,
+    daemon_dir: &Path,
+    cursor: &mut Cursor,
+) -> Vec<CandidateTurn> {
+    let sql = "SELECT r.thread_id, r.run_id, r.requested_at, r.payload_json, r.ordinal \
          FROM orchestration_v2_projection_runs r \
          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
          JOIN projection_projects p ON p.project_id = t.project_id \
@@ -25,27 +33,41 @@ pub(super) fn collect_candidates(db: &Connection, daemon_dir: &Path) -> Vec<Cand
            AND json_extract(r.payload_json, '$.freshContext') = 1 \
            AND t.archived_at IS NULL AND t.deleted_at IS NULL \
            AND p.archived_at IS NULL AND p.deleted_at IS NULL \
-         ORDER BY r.requested_at ASC, r.ordinal ASC \
-         LIMIT ?1";
+           AND (NOT ?1 OR r.requested_at > ?2 OR (?2 IS NULL AND r.requested_at IS NOT NULL) \
+                OR (r.requested_at IS ?2 AND (r.ordinal, r.run_id) > (?3, ?4))) \
+         ORDER BY r.requested_at, r.ordinal, r.run_id \
+         LIMIT ?5";
     let Ok(mut stmt) = db.prepare(sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([MAX_QUEUED_ROWS_PER_SCAN], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(3)?,
-        ))
-    }) else {
+    let has_cursor = cursor.is_some();
+    let (at, ordinal, id) = cursor.take().unwrap_or((SqlValue::Null, 0, String::new()));
+    let args = rusqlite::params![has_cursor, at, ordinal, id, MAX_QUEUED_ROWS_PER_SCAN + 1];
+    let Ok(mut rows) = stmt.query(args) else {
         return Vec::new();
     };
     let mut seen_threads = HashSet::new();
     let mut candidates = Vec::new();
-    for row in rows.flatten() {
-        let (thread_id, queued_run_id, payload_raw) = row;
-        if candidates.len() >= MAX_CANDIDATE_THREADS_PER_TICK {
+    let mut last = None;
+    let mut scanned = 0;
+    while let Ok(Some(row)) = rows.next() {
+        // The lookahead row belongs to the next page. On exhaustion wrap
+        // to the oldest queued restore, including previously busy threads.
+        if scanned == MAX_QUEUED_ROWS_PER_SCAN || candidates.len() == MAX_CANDIDATE_THREADS_PER_TICK {
+            *cursor = last;
             break;
         }
+        scanned += 1;
+        let (Ok(at), Ok(ordinal), Ok(queued_run_id)) =
+            (row.get(2), row.get(4), row.get::<_, String>(1))
+        else {
+            continue;
+        };
+        last = Some((at, ordinal, queued_run_id.clone()));
+        let (Ok(thread_id), Ok(payload_raw)) = (row.get::<_, String>(0), row.get::<_, String>(3))
+        else {
+            continue;
+        };
         let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
             continue;
         };
@@ -395,6 +417,54 @@ mod tests {
         tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt},
     };
     use serde_json::json;
+
+    #[test]
+    fn queued_restores_progress_past_both_caps_and_wrap_on_tied_timestamps() {
+        let fix = Fixture::new("paged-restores");
+        let db = fix.db();
+        let dir = fix._daemon_dir.path();
+        // The first page has no active runs. The next page fills the candidate
+        // budget. All requests start with the same timestamp and ordinal.
+        let count = MAX_QUEUED_ROWS_PER_SCAN + MAX_CANDIDATE_THREADS_PER_TICK as i64 + 1;
+        db.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?1)
+             INSERT INTO orchestration_v2_projection_threads
+             SELECT printf('mcp:launch:page-%03d', n), 'proj-1', 'Page', NULL, NULL, '{}' FROM seq",
+            [count],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs
+             SELECT 'queued-' || thread_id, thread_id, 2, 'codex', 'codex', 'queued', ?1, NULL, ?2
+             FROM orchestration_v2_projection_threads WHERE thread_id LIKE 'mcp:launch:page-%'",
+            [iso(BASE_NOW_SECS - 1200), json!({"freshContext": true}).to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs
+             SELECT 'active-' || thread_id, thread_id, 1, 'codex', 'codex', 'running', ?1, NULL, ?2
+             FROM orchestration_v2_projection_threads
+             WHERE thread_id LIKE 'mcp:launch:page-%' AND thread_id > ?3",
+            [iso(BASE_NOW_SECS - 2400), json!({"startedAt": iso(BASE_NOW_SECS - 2400)}).to_string(),
+             format!("mcp:launch:page-{MAX_QUEUED_ROWS_PER_SCAN:03}")],
+        ).unwrap();
+        // SQLite puts NULL timestamps first. Both page boundaries fall
+        // within that tie, with one non-null timestamp on the last page.
+        db.execute(
+            "UPDATE orchestration_v2_projection_runs SET requested_at = NULL
+             WHERE status = 'queued' AND thread_id < ?1",
+            [format!("mcp:launch:page-{count:03}")],
+        ).unwrap();
+        let mut cursor = None;
+        assert!(collect_candidates(&db, dir, &mut cursor).is_empty());
+        assert!(matches!(cursor, Some((SqlValue::Null, _, _))));
+        assert_eq!(collect_candidates(&db, dir, &mut cursor).len(), MAX_CANDIDATE_THREADS_PER_TICK);
+        // Removing the preceding row must not skip the last request.
+        db.execute("UPDATE orchestration_v2_projection_runs SET status = 'cancelled' WHERE run_id = ?1",
+                   [&cursor.as_ref().unwrap().2]).unwrap();
+        let last = collect_candidates(&db, dir, &mut cursor);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].thread_id, format!("mcp:launch:page-{count:03}"));
+        assert!(cursor.is_none());
+    }
 
     fn setup_completed_and_active_runs(fix: &Fixture, now_secs: i64) {
         let codex_sel = json!({"instanceId": "codex", "model": "gpt-6.3-astra"});

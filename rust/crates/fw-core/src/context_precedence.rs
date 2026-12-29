@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 mod claude_codex;
+pub mod hook_command;
 mod providers;
 mod runtime;
 #[cfg(test)]
