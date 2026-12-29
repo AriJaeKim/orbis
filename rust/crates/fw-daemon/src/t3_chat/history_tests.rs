@@ -276,3 +276,93 @@ fn bounded_prefix_sweep_detects_interior_changes_without_relying_on_event_timest
         .unwrap();
     assert_eq!(check(22), None);
 }
+
+#[test]
+fn detail_metadata_exposes_allowlisted_runtime_mode() {
+    let db = fixture();
+    for mode in [
+        json!("approval-required"),
+        json!("auto-accept-edits"),
+        json!("auto"),
+        json!("full-access"),
+        json!("unknown"),
+        json!(42),
+        json!({}),
+        Value::Null,
+    ] {
+        let expected = match mode.as_str() {
+            Some("unknown") | None => Value::Null,
+            _ => mode.clone(),
+        };
+        let payload = if mode.is_null() {
+            json!({})
+        } else {
+            json!({"runtimeMode":mode})
+        };
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+            [payload.to_string()],
+        )
+        .unwrap();
+        let data = detail_metadata(&db, THREAD, &Page::default()).unwrap();
+        assert_eq!(data.get("runtime_mode"), Some(&expected));
+    }
+}
+
+mod image_ref_tests {
+    use super::*;
+
+    #[test]
+    fn only_omitted_managed_images_are_promoted() {
+        let route = fw_contract::ROUTE_MEDIA_LOCAL;
+        let attached = attachment_path("already-attached");
+        let visible = "![visible](media/here.png)";
+        let text = format!(
+            "{visible}\n![duplicate]({route}?path=media%2Fhere.png)\n\
+             [attached]({attached})\n![bad]({attached}?key=value)\n\
+             ![external](https://example.com/media/photo.png)\n![private](/private/unmanaged/x.png)\n\
+             ![private]({route}?path=C%3A%2FUsers%2Fname%2Fa.png)\n\
+             ![escape]({route}?path=media%2F..%2Fx.png)\n![bad](media/x.svg)\n\
+             ![bad]({route}?path=media%2F%73k-123456789012345678901234.png)\n\
+             ~~~\n![sample](media/code.png)\n~~~\n\
+             ![private label](/v1/uploads/att-1.webp)\n\
+             [same]({route}?path=%2Fv1%2Fuploads%2Fatt-1.webp)"
+        );
+        let mut item = json!({"attachments":[{"url":attached}]});
+        add_image_refs(&mut item, &redact_secrets_only(&text), visible);
+        assert_eq!(
+            item["image_refs"],
+            json!([format!("{route}?path=%2Fv1%2Fuploads%2Fatt-1.webp")])
+        );
+        let mut full = json!({});
+        add_image_refs(&mut full, &text, &text);
+        assert!(full.get("image_refs").is_none());
+    }
+
+    #[test]
+    fn byte_clipping_keeps_bounded_refs_without_changing_revision_or_text() {
+        let db = Connection::open_in_memory().unwrap();
+        let links = (0..20)
+            .map(|n| format!("![image]({})\n", attachment_path(&format!("a{n}"))))
+            .collect::<String>();
+        let text = format!("界界{links}");
+        let read = |budget| {
+            db.query_row("SELECT 't','m','assistant',1,?1,0,NULL", [&text], |row| {
+                message(row, None, budget)
+            })
+            .unwrap()
+        };
+        let (small, charged) = read(5);
+        let (full, _) = read(MAX_MESSAGE_BYTES);
+        assert_eq!(charged, 5);
+        assert_eq!(small["content"], "界");
+        assert_eq!(small["truncated"], true);
+        assert_eq!(
+            small["image_refs"].as_array().unwrap().len(),
+            MAX_MESSAGE_ATTACHMENTS
+        );
+        assert_eq!(small["content_revision"], full["content_revision"]);
+        assert_eq!(full["content"], text);
+        assert!(full.get("image_refs").is_none());
+    }
+}

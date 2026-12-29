@@ -233,15 +233,17 @@
     const effective = effectiveMode();
     const preparing = window.__fwOrchIsPreparingHere?.();
     const t3Here = isT3RunHere();
+    const fullAccess = t3Here && isFullAccessT3();
+    const fallback = activeT3Fallback() && mounted === bar;
     const sig = [
-      key, t3Here, running, runHere, preparing, hasText, hasAttach, uploading, sendMode, effective,
+      key, t3Here, fullAccess, fallback, running, runHere, preparing, hasText, hasAttach, uploading, sendMode, effective,
       t.paused, t.pauseReason || "",
       t.items.map((i) => i.id + ":" + (delivering.has(i.id) ? 1 : 0) + ":" + (hasMissingAttachments(i) ? 1 : 0)).join(",")
     ].join("|");
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
 
-    bar.hidden = !running && !t3Here && !t.items.length;
+    bar.hidden = !fallback && !running && !t3Here && !t.items.length;
     row.hidden = !running && !t3Here;
     modeButtons.forEach((btn) => {
       const on = btn.dataset.fwSendMode === sendMode;
@@ -253,7 +255,11 @@
       : sendMode === "queue"
         ? "Queue · Enter queues the message after the turn"
         : AUTO_HINT;
-    if (t3Here && sendMode === "auto") {
+    if (fullAccess) {
+      hint.textContent = sendMode === "steer" ? "Full-access T3 · Steer unavailable (Queue works)"
+        : sendMode === "auto" ? "Auto · T3 queues on full-access" : "Enter queues after this turn";
+      settingsHint.textContent = hint.textContent;
+    } else if (t3Here && sendMode === "auto") {
       hint.textContent = "Auto · T3 steers or queues";
     } else if (!runHere && !t3Here) {
       hint.textContent = hasAttach
@@ -273,7 +279,12 @@
         : "Enter queues after this turn";
     }
     const canSteerFn = typeof window.__fwOrchSteer === "function" && !preparing;
-    if (t3Here) {
+    if (fullAccess) {
+      altBtn.hidden = fallback || sendMode === "queue";
+      altBtn.textContent = "Send as Queue";
+      altBtn.title = "Queue this message for after the current turn";
+      altBtn.disabled = uploading || (!hasText && !hasAttach);
+    } else if (t3Here) {
       const altSteers = sendMode !== "steer";
       altBtn.hidden = false;
       altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
