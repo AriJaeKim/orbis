@@ -2,6 +2,8 @@
 
 import { api } from "./api";
 import type { LoadState } from "./App";
+import type { DaemonClientError } from "./daemonErrors";
+import { PACING_UNCONFIRMED } from "./pacingPersistence";
 import { PACING_MODE_CATALOG } from "./generated/pacing-modes";
 import { BURN_LABEL, UNKNOWN, pct, saveErrorText } from "./format";
 import { PACING_MODES } from "./registry";
@@ -86,7 +88,7 @@ export function applyPacingLocal(view: ProvidersPacingView, providerId: string, 
 
 export interface PacingChange {
   state: LoadState<ProvidersPacingView> | null;
-  /// Why the change was refused; the loaded view is kept as it was.
+  /// A rejection or an unconfirmed change keeps the last known view.
   actionError: string | null;
 }
 
@@ -105,7 +107,16 @@ export async function changePacing(
     const data = await api.setPacingMode(providerId, mode);
     return { state: { data, offline: null, error: null, errorCode: null }, actionError: null };
   } catch (e) {
-    return { state: prev, actionError: saveErrorText(e) };
+    // Losing the reply (including a timeout) can follow a successful commit.
+    const error = e as Partial<DaemonClientError> | null;
+    const code = error?.daemon_code ?? error?.code;
+    // A 500 config_unavailable can follow a failed rollback. Only 503 rules out the write.
+    const refused = code === "unknown_provider" || code === "invalid_pacing_mode" || code === "config_write_failed"
+      || code === "invalid_input" || code === "unauthorized" || code === "daemon_rejected"
+      || code === "absent" || code === "http_disabled" || code === "invalid_endpoint"
+      || (error?.http_status === 503 && (code === "config_unavailable" || code === "endpoint_unavailable"));
+    const actionError = refused ? `Pacing not changed. ${saveErrorText(e)}` : PACING_UNCONFIRMED.message;
+    return { state: prev, actionError };
   }
 }
 

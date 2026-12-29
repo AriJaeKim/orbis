@@ -45,7 +45,7 @@ export function ProvidersPacing(props: ProvidersPacingProps) {
       {!loaded && <p className="muted">Loading…</p>}
       <OfflineBanner reason={offline} />
       <ErrorBanner error={loaded?.error ?? null} hasLiveData={hasLiveData} subject="provider registry" />
-      {actionError && <div className="banner error" role="alert" aria-live="polite"><strong>Pacing not changed.</strong> {actionError}</div>}
+      {actionError && <div className="banner error" role="alert" aria-live="polite">{actionError}</div>}
       {registry && !registry.ok && (
         <div className="banner error" role="alert" aria-live="polite">
           <strong>Provider registry blocked.</strong> config.json has {registry.errors.length} provider error
