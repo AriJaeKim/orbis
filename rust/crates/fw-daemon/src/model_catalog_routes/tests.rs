@@ -567,6 +567,45 @@ fn refresh_reaps_on_success_failure_and_timeout() {
 }
 
 #[test]
+fn codex_admission_combines_reasoning_levels_in_either_cache_order() {
+    use crate::dispatch_eval::{ASTRA_MODEL, ProviderKind, effort_matrix};
+    let tmp = crate::storage::tests::TempDir::new("codex-combined-offers");
+    let caches = tmp.path().join("t3/caches");
+    let codex = tmp.path().join("codex");
+    fs::create_dir_all(&caches).unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    let probe = LocalProbe::new(tmp.path().join("t3"), codex.clone());
+    let early = "2026-12-07T10:00:00Z";
+    let late = "2026-12-07T12:00:00Z";
+    for (t3_at, codex_at) in [(early, late), (late, early)] {
+        for (t3_level, codex_level) in [("persistent", "high"), ("high", "persistent")] {
+            let t3 = json!({
+                "enabled":true, "installed":true, "status":"ready", "checkedAt":t3_at,
+                "models":[{"slug":ASTRA_MODEL,"capabilities":{"optionDescriptors":[{
+                    "id":"reasoningEffort","options":[{"id":"medium"},{"id":t3_level}]
+                }]}}]
+            });
+            let native = json!({"fetched_at":codex_at, "models":[{
+                "slug":ASTRA_MODEL, "visibility":"list",
+                "supported_reasoning_levels":[{"effort":"medium"},{"effort":codex_level}]
+            }]});
+            fs::write(caches.join("codex.json"), t3.to_string()).unwrap();
+            fs::write(codex.join("models_cache.json"), native.to_string()).unwrap();
+            let found = probe.discover("codex", false).unwrap();
+            assert_eq!(found.fetched_at, late.parse::<DateTime<Utc>>().unwrap());
+            assert_eq!(found.models[0].supported_effort_levels.len(), 3);
+            effort_matrix::with_catalog(ProviderKind::Codex, found, || {
+                let admits = |level| effort_matrix::offers_level(
+                    &Value::Null, ProviderKind::Codex, ASTRA_MODEL, Some(level),
+                );
+                assert!(admits("persistent") && admits("high") && admits("medium"));
+                assert!(!admits("low"));
+            });
+        }
+    }
+}
+
+#[test]
 fn codex_catalog_survives_a_missing_t3_record_only() {
     let tmp = crate::storage::tests::TempDir::new("codex-only-catalog");
     let (caches, codex) = (tmp.path().join("t3/caches"), tmp.path().join("codex"));

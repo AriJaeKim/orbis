@@ -73,7 +73,7 @@ impl ModelCatalogProbe for LocalProbe {
             return cached;
         }
         let path = self.codex_home.join("models_cache.json");
-        let previous = codex_catalog(&path);
+        let mut previous = codex_catalog(&path);
         if refresh
             && let Some(mut updated) = refresh_codex(&self.t3_quota, &path)
             && previous
@@ -81,10 +81,32 @@ impl ModelCatalogProbe for LocalProbe {
                 .is_none_or(|old| old.fetched_at < updated.fetched_at)
         {
             updated.live = true;
-            return Some(updated);
+            previous = Some(updated);
         }
         match (previous, cached) {
-            (Some(codex), Some(t3)) if codex.fetched_at <= t3.fetched_at => Some(t3),
+            (Some(codex), Some(t3)) => {
+                let (mut current, other) = if codex.live || codex.fetched_at > t3.fetched_at {
+                    (codex, t3)
+                } else {
+                    (t3, codex)
+                };
+                // Keep current membership and metadata. The two clients can
+                // advertise complementary reasoning levels for the same model.
+                // Drift still tracks the raw observation from the current source.
+                let offers: std::collections::BTreeMap<_, _> = other.models.into_iter()
+                    .map(|m| (m.id.to_ascii_lowercase(), m.supported_effort_levels))
+                    .collect();
+                for model in &mut current.models {
+                    if let Some(levels) = offers.get(&model.id.to_ascii_lowercase()) {
+                        for level in levels {
+                            if !model.supported_effort_levels.contains(level) {
+                                model.supported_effort_levels.push(level.clone());
+                            }
+                        }
+                    }
+                }
+                Some(current)
+            }
             (codex, t3) => codex.or(t3),
         }
     }

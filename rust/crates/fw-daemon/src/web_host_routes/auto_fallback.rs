@@ -85,6 +85,7 @@ pub(crate) fn dispatch_auto(
         only_local_attempts &= current_req.provider == "auto" || is_local_provider(&current_req.provider);
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
+        let selected_model = current_req.model.clone();
         if ctx.policy.claude_ml_context_isolation
             && ctx.policy.ml_isolation()
             && is_cloud_candidate
@@ -102,6 +103,15 @@ pub(crate) fn dispatch_auto(
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
         } else if let Err(err) = restore {
             Err(err)
+        } else if current_req.model != selected_model
+            && current_req.effort.is_some()
+            && supported_thread_effort(
+                current_req.effort.as_deref(), current_req.model.as_deref(),
+                &current_req.provider, &remaining_providers,
+            ).is_none()
+        {
+            // ML isolation can replace the model either here or during history restoration.
+            Err(PromptError::InvalidInput("invalid_effort".into()))
         } else if ctx.policy.excludes_ml_target(&current_req.provider, current_req.model.as_deref()) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
         } else if ctx.policy.claude_ml_context_isolation

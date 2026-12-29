@@ -284,12 +284,19 @@ impl<'a> Selector<'a> {
                     .iter()
                     .find(|m| m.id.eq_ignore_ascii_case(id))
                     .map_or(id, |m| m.id);
+                let score_id = if id != canonical
+                    && self.policy.is_some_and(|p| p.capability_score(name, canonical).is_none())
+                {
+                    id
+                } else {
+                    canonical
+                };
                 if forced.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(id))
                     || pin.is_some_and(|p| !p.eq_ignore_ascii_case(id))
                     || self.ml && !crate::runner::targets::ml_target(name, canonical)
                     || self
                         .policy
-                        .is_some_and(|p| !p.is_candidate_capable(name, id))
+                        .is_some_and(|p| !p.is_candidate_capable(name, score_id))
                 {
                     return None;
                 }
@@ -330,7 +337,7 @@ impl<'a> Selector<'a> {
                 };
                 let capability = self
                     .policy
-                    .and_then(|p| p.capability_score(name, id))
+                    .and_then(|p| p.capability_score(name, score_id))
                     .unwrap_or(crate::provider_eval::BASELINE_OUTCOME_SCORE);
                 let rank = Rank {
                     tier_fit: (
@@ -416,6 +423,29 @@ pub(crate) fn schedule_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_case_helium_uses_canonical_capability_for_admission_and_ranking() {
+        let providers = serde_json::json!({"antigravity":{"models":["Gemini-Helium"]}});
+        let mut policy = crate::auto_router::AutoRoutePolicy::default();
+        let select = |policy: &crate::auto_router::AutoRoutePolicy| Selector {
+            task: TaskKind::Implementation,
+            tier: ModelTier::MidWeight,
+            pin: None,
+            effort: EffortLevel::Medium,
+            policy: Some(policy),
+            ml: false,
+            providers: &providers,
+            status: &Value::Null,
+        }.best(ProviderKind::Antigravity, None).map(|c| c.rank.capability_fit);
+        let key = |id: &str| ("antigravity".to_owned(), id.to_owned());
+        policy.capability_scores.insert(key("Gemini-Helium"), 0.8);
+        assert_eq!(select(&policy), Some(Reverse(8000)));
+        policy.capability_scores.insert(key("gemini-helium"), 0.1);
+        assert_eq!(select(&policy), None);
+        policy.capability_scores.insert(key("gemini-helium"), 0.9);
+        assert_eq!(select(&policy), Some(Reverse(9000)));
+    }
 
     fn worker_model(
         provider: ProviderKind,

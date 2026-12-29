@@ -5,6 +5,38 @@ const LIGHT: usize = 0;
 const COMPLEX: usize = 2;
 
 #[test]
+fn auto_fallback_rechecks_sol_effort_after_ml_switch_to_astra() {
+    let exec = Runner {
+        tool: false,
+        failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
+        calls: Mutex::default(),
+    };
+    let mut req = request();
+    req.provider = "codex".into();
+    req.model = Some("gpt-6.2-sol".into());
+    req.effort = Some("high".into());
+    let setup = || {
+        let mut ctx = context(true);
+        ctx.policy.claude_ml_context_isolation = true;
+        ctx.policy.matched_rules.push("ml_isolation".into());
+        ctx.requested_model = Some("gpt-6.2-sol".into());
+        ctx.providers["codex"]["models"] = json!([
+            {"id":"gpt-6.2-sol", "supported_effort_levels":["high","medium"]},
+            {"id":"gpt-6.3-astra", "supported_effort_levels":["medium"]}
+        ]);
+        ctx
+    };
+    let failure = dispatch_auto(&exec, &req, None, setup(), &mut || {}).err().unwrap();
+    assert!(matches!(failure.error, PromptError::InvalidInput(code) if code == "invalid_effort"));
+    assert!(exec.calls.lock().unwrap().is_empty());
+    req.effort = Some("medium".into());
+    assert!(dispatch_auto(&exec, &req, None, setup(), &mut || {}).is_ok());
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(calls[0].model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(calls[0].effort.as_deref(), Some("medium"));
+}
+
+#[test]
 fn auto_fallback_light_retry_never_reclassifies_an_exhausted_rule_as_standard() {
     for has_luna in [false, true] {
         let exec = Runner {

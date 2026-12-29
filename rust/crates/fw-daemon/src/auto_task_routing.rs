@@ -124,6 +124,8 @@ struct ProRoutingRule {
     task_match: String,
     primary: String,
     fallbacks: Vec<String>,
+    #[serde(skip)]
+    retrying: bool,
     offload: Option<String>,
     priority: u16,
 }
@@ -435,7 +437,13 @@ impl AutoRoutingRule {
         if primary {
             pro.primary.clear();
         }
-        primary || pro.fallbacks.len() < before
+        let removed = primary || pro.fallbacks.len() < before;
+        pro.retrying |= removed;
+        removed
+    }
+
+    pub(crate) fn retrying_chain(&self) -> bool {
+        self.pro.as_ref().is_some_and(|p| p.retrying)
     }
 
     pub(crate) fn chain(&self) -> impl Iterator<Item = &str> {
@@ -496,6 +504,7 @@ pub(crate) fn ml_retry_rule(previous: Option<&AutoRoutingRule>) -> AutoRoutingRu
         task_match: "ml_rag".into(),
         primary: crate::dispatch_eval::ASTRA_MODEL.into(),
         fallbacks: vec!["gemini-helium".into(), "gemini-4-neon".into()],
+        retrying: false,
         offload: None,
         priority: 0,
     });

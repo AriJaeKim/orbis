@@ -217,14 +217,21 @@ mod schedule_admission_tests {
         use crate::dispatch_eval::{ASTRA_MODEL, effort_matrix::with_low_only_offer};
         let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
         providers["codex"]["models"] = json!([ASTRA_MODEL]);
+        providers["antigravity"] = json!({"enabled":true});
+        let admit = |provider, model, level| schedule_runner::admission::admit_pin(
+            &Snapshot { status: &status, providers: &providers },
+            provider, Some(model), level, &AutoRoutePolicy::default(), None, false,
+            ComputeContext::default(), false, None, fixed_now(),
+        );
         with_low_only_offer(ProviderKind::Codex, ASTRA_MODEL, || {
-            let admit = |level| schedule_runner::admission::admit_pin(
-                &Snapshot { status: &status, providers: &providers },
-                "codex", Some(ASTRA_MODEL), Some(level), &AutoRoutePolicy::default(), None, false,
-                ComputeContext::default(), false, None, fixed_now(),
-            );
-            assert_eq!(admit("high").unwrap_err(), "scheduled_model_unavailable");
-            assert_eq!(admit("low").unwrap().as_deref(), Some(ASTRA_MODEL));
+            assert_eq!(admit("codex", ASTRA_MODEL, Some("high")).unwrap_err(), "scheduled_model_unavailable");
+            assert_eq!(admit("codex", ASTRA_MODEL, Some("low")).unwrap().as_deref(), Some(ASTRA_MODEL));
+        });
+        with_low_only_offer(ProviderKind::Antigravity, "gemini-4-neon", || {
+            let pin = "gemini-4-neon-xhigh";
+            assert_eq!(admit("agy", pin, None).unwrap_err(), "scheduled_model_unavailable");
+            assert!(admit("agy", pin, Some("low")).is_ok());
+            assert!(admit("agy", "gemini-4-neon-LOW", None).is_ok());
         });
     }
 

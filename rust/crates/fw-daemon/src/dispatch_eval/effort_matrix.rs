@@ -101,16 +101,21 @@ thread_local! {
 /// Exercise the real admission paths without reading the host's discovery cache.
 #[cfg(test)]
 pub(crate) fn with_low_only_offer(provider: P, id: &str, run: impl FnOnce()) {
+    let mut catalog = fixture_catalog(provider).unwrap();
+    catalog.models.retain(|m| m.id == id);
+    assert_eq!(catalog.models.len(), 1);
+    catalog.models[0].supported_effort_levels = vec!["low".into()];
+    with_catalog(provider, catalog, run);
+}
+
+#[cfg(test)]
+pub(crate) fn with_catalog(provider: P, catalog: ProviderDiscovery, run: impl FnOnce()) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_CATALOG.take();
         }
     }
-    let mut catalog = fixture_catalog(provider).unwrap();
-    catalog.models.retain(|m| m.id == id);
-    assert_eq!(catalog.models.len(), 1);
-    catalog.models[0].supported_effort_levels = vec!["low".into()];
     TEST_CATALOG.set(Some((provider, catalog)));
     let _reset = Reset;
     run();
@@ -134,8 +139,13 @@ pub(super) fn discovery() -> impl Fn(P) -> Option<ProviderDiscovery> {
     }
 }
 
-/// Explicit request levels must be served verbatim, including provider-specific levels.
+/// Validate the model and effort sent to the CLI, including provider-specific levels.
 pub(crate) fn offers_level(providers: &Value, provider: P, id: &str, level: Option<&str>) -> bool {
+    let (id, level) = if provider == P::Antigravity {
+        crate::web_host_routes::agy_cli_target(id, level)
+    } else {
+        (id, level)
+    };
     // Prefer exact metadata in each source so a CLI alias cannot bypass its own restrictions.
     let base = match provider {
         P::Claude if id.eq_ignore_ascii_case("opus") => "claude-opus-5-6",
@@ -260,8 +270,9 @@ impl<'a> Plan<'a> {
                 named = true;
                 add(&mut choices, successor(&id.to_ascii_lowercase()));
             }
-            // An exhausted chain must not restart. A wholly unserved chain uses defaults.
-            if !named || !choices.is_empty() {
+            // Only a wholly unserved initial chain can use tier defaults. A retry
+            // may still name unavailable models after consuming the last viable one.
+            if !named || rule.retrying_chain() || !choices.is_empty() {
                 return Self {
                     choices,
                     ordered: true,
@@ -632,6 +643,21 @@ mod tests {
         assert!(defaults.contains(&"gemini-helium"), "{defaults:?}");
         assert!(rule.skip_attempted_model("claude-haiku-5-5"));
         assert!(pro_plan(&rule, fixture_catalog).is_empty());
+    }
+
+    #[test]
+    fn failed_standard_pro_primary_cannot_return_when_astra_is_unavailable() {
+        let sol = "gpt-6.2-sol";
+        let mut rule = pro_rule(sol, &[ASTRA_MODEL]);
+        let only_sol = |p| {
+            let mut catalog = fixture_catalog(p)?;
+            catalog.models.retain(|m| m.id == sol);
+            Some(catalog)
+        };
+        assert_eq!(ids(&pro_plan(&rule, only_sol)), [sol]);
+        assert!(rule.skip_attempted_model(sol));
+        assert!(pro_plan(&rule, only_sol).is_empty());
+        assert_eq!(ids(&pro_plan(&rule, fixture_catalog)), [ASTRA_MODEL]);
     }
 
     #[test]
