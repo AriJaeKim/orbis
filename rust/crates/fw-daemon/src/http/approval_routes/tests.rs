@@ -202,7 +202,7 @@ fn owner_routes(card: &Value) -> Vec<(&'static str, String, String)> {
         ("POST", check_path(card), check_body(card).to_string()),
         ("GET", "/v1/secrets/pending".into(), String::new()),
         ("POST", "/v1/secrets/sec_0123456789abcdef0123456789abcdef/submit".into(), json!({"value":"x"}).to_string()),
-        ("POST", "/v1/secrets/sec_0123456789abcdef0123456789abcdef/cancel".into(), String::new()),
+        ("POST", "/v1/secrets/sec_0123456789abcdef0123456789abcdef/cancel".into(), "{}".into()),
     ]
 }
 
@@ -525,9 +525,58 @@ fn an_agent_asks_for_a_secret_and_only_the_owner_answers() {
         assert_eq!(site.send(via, "POST", &submit, &bearer(), &value).status, 403, "{via:?}: the agent answers itself");
         assert_eq!(site.send(via, "POST", &submit, &site.owner(), &value).status, 200, "{via:?}");
         let consume = format!("/v1/secrets/{id}/consume");
-        assert_eq!(site.send(via, "POST", &consume, &site.owner(), "").status, 403, "{via:?}: a browser collects it");
-        assert_eq!(site.send(via, "POST", &consume, &bearer(), "").status, 200, "{via:?}");
+        let claim = json!({"claim":asked.body["claim"]}).to_string();
+        assert_eq!(site.send(via, "POST", &consume, &site.owner(), &claim).status, 403, "{via:?}: a browser collects it");
+        for wrong in ["{}".to_owned(), json!({"claim":"0".repeat(64)}).to_string()] {
+            let refused = site.send(via, "POST", &consume, &bearer(), &wrong);
+            assert!(matches!(refused.status, 400 | 403), "{via:?}: {} {}", refused.status, refused.body);
+        }
+        let collected = site.send(via, "POST", &consume, &bearer(), &claim);
+        assert_eq!((collected.status, &collected.body["value"]), (200, &json!("made-up")), "{via:?}");
+        assert_eq!(site.send(via, "POST", &consume, &bearer(), &claim).status, 404, "{via:?}: collected twice");
     }
+}
+
+#[test]
+fn a_stop_blocks_a_secret_but_not_cancelling_it() {
+    for via in BOTH {
+        let site = Site::new();
+        let ask = json!({"label":"Fixture value", "delivery":"token", "timeout_secs":30, "wait":false}).to_string();
+        let new = || {
+            let asked = site.send(via, "POST", "/v1/secrets/request", &bearer(), &ask).body;
+            (format!("/v1/secrets/{}", asked["request_id"].as_str().unwrap()), json!({"claim":asked["claim"]}).to_string())
+        };
+        let ((waiting, _), (answered, claim)) = (new(), new());
+        let value = json!({"value":"made-up"}).to_string();
+        assert_eq!(site.send(via, "POST", &format!("{answered}/submit"), &site.owner(), &value).status, 200, "{via:?}");
+
+        crate::estop::engage(site.root.path(), None, Utc::now()).unwrap();
+        let blocked = (503, crate::estop::BLOCKED);
+        assert_eq!(site.send(via, "POST", "/v1/secrets/request", &bearer(), &ask).got(), blocked, "{via:?}");
+        assert_eq!(site.send(via, "POST", &format!("{waiting}/submit"), &site.owner(), &value).got(), blocked, "{via:?}");
+        assert_eq!(site.send(via, "POST", &format!("{answered}/consume"), &bearer(), &claim).got(), blocked, "{via:?}");
+        assert_eq!(site.send(via, "GET", "/v1/secrets/pending", &site.cookie(), "").body["count"], 1, "{via:?}");
+        assert_eq!(site.send(via, "POST", &format!("{waiting}/cancel"), &site.owner(), "{}").status, 200, "{via:?}");
+    }
+}
+
+/// The handlers check again under the store's lock, after every earlier gate has passed.
+#[test]
+fn a_secret_answer_stops_if_the_login_or_the_daemon_stops_first() {
+    let site = Site::new();
+    let store = &site.server.secrets_prompt;
+    let ask = json!({"label":"Fixture value", "delivery":"token", "timeout_secs":30, "wait":false}).to_string();
+    let id = site.send(Via::Socket, "POST", "/v1/secrets/request", &bearer(), &ask).body["request_id"].as_str().unwrap().to_owned();
+    let answer = |res: Resource<'_>, body: &str, owner: bool, stopped: bool| {
+        let raw = request("POST", "/", &site.host(), "", body);
+        let head = parse_head(&raw).unwrap();
+        Reply::from(respond_secrets_prompt(res, &head, Some(store), None, Utc::now(), &|| owner, &|| stopped)).status
+    };
+    let value = r#"{"value":"made-up"}"#;
+    assert_eq!(answer(Resource::SecretsSubmit(&id), value, false, false), 403, "logged out");
+    assert_eq!(answer(Resource::SecretsSubmit(&id), value, true, true), 403, "stopped");
+    assert_eq!(answer(Resource::SecretsCancel(&id), "{}", false, false), 403, "logged out");
+    assert_eq!(answer(Resource::SecretsCancel(&id), "{}", true, true), 200, "a stop never blocks cancelling");
 }
 
 #[test]

@@ -59,7 +59,7 @@ impl Caller<'_> {
             }
             Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
             | Resource::SecretsPending | Resource::SecretsSubmit(_) | Resource::SecretsCancel(_) => {
-                self.shape(res).and_then(|()| self.owner()).map(drop)
+                self.shape().and_then(|()| self.owner()).map(drop)
             }
             Resource::SecretsRequest | Resource::SecretsConsume(_) => self.local_requester(),
             _ => Ok(()),
@@ -73,22 +73,20 @@ impl Caller<'_> {
     }
 
     /// Rules for the request itself, whoever sent it.
-    fn shape(&self, res: Resource<'_>) -> Result<(), Response> {
+    fn shape(&self) -> Result<(), Response> {
         if self.head.query.is_some() {
             return Err(error(400, "unexpected_query"));
         }
         if self.head.method != "POST" {
             return Ok(());
         }
-        let Some(length) = self.head.content_length else {
+        if self.head.content_length.is_none() {
             return Err(error(411, "missing_content_length"));
-        };
+        }
         let json = self.head.content_type.is_some_and(|value| {
             value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json")
         });
-        // Cancelling a secret prompt needs no body, so it needs no type either.
-        let empty_cancel = matches!(res, Resource::SecretsCancel(_)) && length == 0;
-        if json || empty_cancel { Ok(()) } else { Err(error(415, "expected_json")) }
+        if json { Ok(()) } else { Err(error(415, "expected_json")) }
     }
 
     /// Whether the socket proves where this request came from. A proxy's word is not proof.
@@ -127,19 +125,15 @@ impl Caller<'_> {
         Ok((owner, human))
     }
 
+    pub(super) fn is_owner(&self) -> bool {
+        self.owner().is_ok()
+    }
+
     /// An agent on this computer that asks for a secret, or collects one. It never acts for a
     /// person, so a browser is refused.
     fn local_requester(&self) -> Result<(), Response> {
-        let agent = self.token.is_some_and(|token| {
-            !matches!(token.browser, auth::Browser::Paired(_) | auth::Browser::Peer(..))
-                // Preflight has already checked the scopes of a scoped credential.
-                && (token.authorizes(self.head.authorization) || scoped_credential(self.head).is_some())
-        });
-        let local = agent
-            && self.head.cookie.is_none()
-            && self.head.origin.is_none()
-            && self.transport.is_direct_loopback(self.head, self.head_bytes);
-        if local { Ok(()) } else { Err(error(403, "local_requester_required")) }
+        let elsewhere = !self.transport.is_direct_loopback(self.head, self.head_bytes);
+        authorize_requester(self.head, self.token, elsewhere, true)
     }
 
     /// The T3 part of the approval list, or `None` for a caller who gets only native approvals.
@@ -242,6 +236,11 @@ pub(super) fn dispatch(res: Resource<'_>, caller: &Caller<'_>, services: &Servic
     }
 }
 
+/// Whether ESTOP is on. A stop state that cannot be read counts as on.
+pub(super) fn stopped(store: resource::EstopStore<'_>) -> bool {
+    !matches!(store.dir(), Ok(Some(dir)) if !crate::estop::active(&dir))
+}
+
 fn clock() -> u64 {
     Utc::now().timestamp().max(0) as u64
 }
@@ -276,7 +275,7 @@ impl LoopbackServer {
 
     /// Send a reply on its own thread, because T3 can take seconds to confirm it.
     pub(super) fn serve_owner_reply(
-        &self, mut stream: crate::tls::HttpStream, held: impl Send + 'static, raw: Vec<u8>, token: Option<&BearerToken>,
+        &self, mut stream: crate::tls::HttpStream, held: impl Send + 'static, raw: Zeroizing<Vec<u8>>, token: Option<&BearerToken>,
         auth_root: Option<&Path>, transport: VerifiedTransport,
     ) {
         let (token, auth_root) = (token.cloned(), auth_root.map(Path::to_owned));

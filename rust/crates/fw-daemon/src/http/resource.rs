@@ -342,7 +342,7 @@ impl<'a> RouteServices<'a> {
 }
 
 impl EstopStore<'_> {
-    fn dir(&self) -> Result<Option<std::borrow::Cow<'_, std::path::Path>>, Response> {
+    pub(super) fn dir(&self) -> Result<Option<std::borrow::Cow<'_, std::path::Path>>, Response> {
         if let Some(dir) = self.dir {
             return Ok(Some(dir.into()));
         }
@@ -395,6 +395,7 @@ impl Resource<'_> {
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify
                 | Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot
                 | Self::PreviewSnapshot | Self::PreviewFetch
+                | Self::SecretsRequest | Self::SecretsSubmit(_) | Self::SecretsConsume(_)
                 | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)

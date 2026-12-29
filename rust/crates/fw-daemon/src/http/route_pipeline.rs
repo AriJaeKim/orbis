@@ -100,14 +100,14 @@ pub(super) fn route_full(
                     .map(|peer| verified = peer)
             {
                 response
-            } else if let Some(response) = res.estop_response(
+            } else if let (false, Some(response)) = (ungated, res.estop_response(
                 &head,
                 estop_store,
                 None,
                 now,
                 || peer_verify::estop_signer(verified.as_ref(), token, services.workload_balancer,
                     services.toggles, services.live_services),
-            ) {
+            )) {
                 response
             } else if matches!(
                 res,
@@ -119,7 +119,10 @@ pub(super) fn route_full(
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, services.hook_timers, now)
             } else if is_secrets_prompt_resource(res) {
-                respond_secrets_prompt(res, &head, services.secrets_prompt, None, now)
+                respond_secrets_prompt(
+                    res, &head, services.secrets_prompt, None, now,
+                    &|| ungated || caller.is_owner(), &|| !ungated && approval_routes::stopped(estop_store),
+                )
             } else if let Some(answered) = approval_routes::dispatch(res, &caller, &owner_services) {
                 answered
             } else {

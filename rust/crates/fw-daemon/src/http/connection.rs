@@ -17,7 +17,7 @@ impl LoopbackServer {
         let serving = serving.into();
         let snap = &serving.snap;
         let dispatch_pool::Request {
-            mut stream, peer, secure, mut raw, mut conn_slot,
+            mut stream, peer, secure, raw, mut conn_slot,
         } = request;
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
@@ -25,6 +25,8 @@ impl LoopbackServer {
         let peer_ip = source.clone();
         let transport = transport::VerifiedTransport::socket(peer, self.listener.local_addr().ok(), secure);
         use fw_core::trace_context::{Hop, Span, TraceContext};
+        // Any request may carry a password or a secret, so its bytes are wiped when it ends.
+        let mut raw = Zeroizing::new(raw);
         let _trace = Span::start(Hop::Daemon, TraceContext::from_headers(&raw));
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
@@ -502,14 +504,13 @@ impl LoopbackServer {
                 let store_owned = Arc::clone(&self.secrets_prompt);
                 let shutdown_owned = Arc::clone(&self.shutdown);
                 let raw_owned = raw;
+                // `conn_slot` is released here: a request that waits for a person has its own limit.
                 if spawn_response_worker("fw-secret-request", move || {
                     let _slot = slot;
                     let response = match parse_head(&raw_owned) {
-                        Ok(parsed_head) => respond_secret_request(
-                            &parsed_head,
-                            &store_owned,
-                            Some(&shutdown_owned),
-                            Utc::now(),
+                        Ok(parsed_head) => respond_secrets_prompt(
+                            Resource::SecretsRequest, &parsed_head, Some(&store_owned), Some(&shutdown_owned),
+                            Utc::now(), &|| false, &|| false,
                         ),
                         Err(err_resp) => err_resp,
                     };
@@ -628,13 +629,13 @@ impl LoopbackServer {
             }
             if res == Resource::Peers && peers::backlog_claim::forwarded(&head) {
                 let token = request_token.cloned();
-                self.serve_backlog_claim(&mut stream, conn_slot, raw, token, verified);
+                self.serve_backlog_claim(&mut stream, conn_slot, std::mem::take(&mut *raw), token, verified);
                 return;
             }
             if (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))
                 || (res == Resource::BacklogLease && self.toggles.as_ref().is_some_and(crate::backlog::forwards))
                 || matches!(res, Resource::Delegate(id) if id.contains(':') && self.token.is_some() && sessions.is_some()) {
-                self.serve_peer_change(&mut stream, conn_slot, raw);
+                self.serve_peer_change(&mut stream, conn_slot, std::mem::take(&mut *raw));
                 return;
             }
             if res == Resource::Onboarding(crate::http::onboarding::OnboardingRoute::Verify) {
@@ -727,6 +728,8 @@ impl LoopbackServer {
                     Some(self.secrets_prompt.as_ref()),
                     Some(&self.shutdown),
                     Utc::now(),
+                    &|| self.owner_caller(&head, &raw, request_token, root, &transport).is_owner(),
+                    &|| approval_routes::stopped(estop_store),
                 )
             } else {
                 let host_memory = matches!(res, Resource::DispatchEvaluate | Resource::DispatchT3)

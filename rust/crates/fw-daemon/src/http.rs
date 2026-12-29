@@ -222,9 +222,10 @@ use crate::{
         MAX_CONCURRENT_SECRET_WAITS, MAX_SECRET_ACTION_BODY_BYTES, MAX_SECRET_REQUEST_BODY_BYTES,
         MAX_SECRET_SUBMIT_BODY_BYTES, SECRETS_CANCEL_SUFFIX, SECRETS_CONSUME_SUFFIX,
         SECRETS_ITEM_PREFIX, SECRETS_PENDING_PATH, SECRETS_REQUEST_PATH, SECRETS_SUBMIT_SUFFIX,
-        SecretPromptStore, respond_cancel as respond_secret_cancel,
+        SecretPromptStore, RequestContext as SecretRequestContext, authorize_requester,
+        respond_cancel_guarded as respond_secret_cancel,
         respond_consume as respond_secret_consume, respond_pending as respond_secret_pending,
-        respond_request as respond_secret_request, respond_submit as respond_secret_submit,
+        respond_request_guarded as respond_secret_request, respond_submit_guarded as respond_secret_submit,
     },
     t3_quota::{T3QuotaConfig, project_quota},
     threads::{
@@ -260,6 +261,7 @@ use fw_core::license::MAX_LICENSE_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener},
