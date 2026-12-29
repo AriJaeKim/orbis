@@ -668,7 +668,7 @@ mod auto_replay {
             let calls = exec.calls.lock().unwrap();
             // The limit survives a fallback in case a later attempt is Claude.
             assert_eq!(calls[1].permission_mode, Some(ClaudePermissionMode::AcceptEdits));
-            assert_eq!(calls[1].effort, None);
+            assert_eq!(calls[1].effort.as_deref(), Some("medium"));
         }
     }
 

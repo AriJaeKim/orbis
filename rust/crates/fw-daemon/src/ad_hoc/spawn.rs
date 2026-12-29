@@ -206,7 +206,7 @@ impl AdHocStore {
         } else {
             (None, None)
         };
-        let effort = effort.or_else(|| {
+        let mut effort = effort.or_else(|| {
             configured_route
                 .as_ref()
                 .map(|route| route.effort.as_str().to_owned())
@@ -238,7 +238,12 @@ impl AdHocStore {
                     true,
                     now,
                 ) {
-                    Ok((p, m)) => (p, requested_model.clone().or(m)),
+                    Ok(route) => {
+                        if requested_model.is_none() && effort.is_none() {
+                            effort = Some(route.effort.as_str().to_owned());
+                        }
+                        (route.provider.as_str().to_owned(), requested_model.clone().or(Some(route.model)))
+                    }
                     Err("forbidden_model") => return Err(AdHocError::ForbiddenModel),
                     Err(_) => return Err(AdHocError::NoEligibleProvider),
                 }
@@ -257,7 +262,12 @@ impl AdHocStore {
                     false,
                     now,
                 ) {
-                    Ok((p, m)) => (p, requested_model.clone().or(m)),
+                    Ok(route) => {
+                        if requested_model.is_none() && effort.is_none() {
+                            effort = Some(route.effort.as_str().to_owned());
+                        }
+                        (route.provider.as_str().to_owned(), requested_model.clone().or(Some(route.model)))
+                    }
                     Err("forbidden_model") => return Err(AdHocError::ForbiddenModel),
                     Err(_) => return Err(AdHocError::NoEligibleProvider),
                 }

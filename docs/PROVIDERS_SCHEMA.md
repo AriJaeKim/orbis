@@ -36,9 +36,9 @@ Each entry under `"providers": { "<id>": { ... } }` also accepts an optional `"s
 
 ### Automatic worker routing
 
-The daemon checks each configured model against task tier, capability, ML isolation, burn mode, remaining quota and supported effort. Equal candidates sort by model ID, then provider ID. The provider's best eligible model represents it in the fallback list. The settings menu lists models by tier and includes compatible saved pins.
+The daemon checks each configured model against task tier, capability, ML isolation, burn mode, remaining quota and supported effort. Equal candidates sort by model ID, then provider ID. Ordinary routing keeps the best eligible model per provider. Ordered Pro and ML chains retain admitted siblings in order. Discovery can restrict the active models and lower their effort. Superseded IDs remain available as explicit pins when served.
 
-Built-in models retain their tier and provider for automatic selection. An explicit provider and model pin can also use a model from another family when the provider offers it. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. IDs such as `vendor/model@v2` are valid. The pin menu compares IDs case-insensitively and preserves the provider's spelling. It omits IDs shared by multiple providers in a tier because a saved rule identifies only the model.
+Built-in models retain their tier and provider for automatic selection. An explicit provider and model pin can also use a model from another family when the provider offers it. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. IDs such as `vendor/model@v2` are valid. The pin menu compares IDs case-insensitively and preserves the provider's spelling. It omits ambiguous IDs and only lists tool-capable providers for prompt rules. Local models remain available for checked text delegates.
 
 Retries keep the resolved task tier. If no eligible model remains in that tier, the task stops. Burn mode cannot promote a Light task to Sol, bypass a quota hold or override ML isolation. A saved Complex Sol pin remains valid when the provider offers Sol.
 

@@ -607,8 +607,10 @@ fn ordinary_auto_skips_undersized_cloud_peer_and_returns_413_if_neither_fits() {
         let dir = crate::storage::tests::TempDir::new("cloud-capacity");
         let mut ctx = context(true);
         ctx.providers["antigravity"]["enabled"] = json!(true);
-        let (first, model) = select_cloud_candidate(&ctx.status, &ctx.providers, ctx.cloud_risk,
+        let route = select_cloud_candidate(&ctx.status, &ctx.providers, ctx.cloud_risk,
             Some(&ctx.policy), None, true, ctx.now).unwrap();
+        let first = route.provider.as_str().to_owned();
+        let model = Some(route.model);
         let (mut source, _) = source(&dir, if fits { 32768 } else { 4096 });
         source.provider = "bonsai".into();
         register(&source.store.lock().unwrap(), crate::model_registry::catalog_provider(&first), &model.unwrap(), 4096);
@@ -661,14 +663,17 @@ fn sticky_cloud_capacity_never_reopens_loopback_after_mixed_cloud_failures() {
             "antigravity": {"enabled": true},
             "claude": {"enabled": has_third}
         });
-        let (first, first_model) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &ctx.status, &ctx.providers, ctx.cloud_risk, Some(&ctx.policy), None, true, ctx.now,
         ).unwrap();
+        let first = route.provider.as_str().to_owned();
+        let first_model = Some(route.model);
         let mut after_first = ctx.providers.clone();
         disable_provider_in_map(&mut after_first, &first);
-        let (second, _) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &ctx.status, &after_first, ctx.cloud_risk, Some(&ctx.policy), None, true, ctx.now,
         ).unwrap();
+        let second = route.provider.as_str().to_owned();
         let (mut src, _) = source(&dir, 32768);
         src.provider = first.clone();
         register(
@@ -733,14 +738,18 @@ fn auto_and_scheduled_auto_undersized_cloud_primary_fail_over_to_larger_peer() {
         let status = quota_status_with_meters(5., 5., 20., 20., 30., 30., json!({}));
         let policy = AutoRoutePolicy { is_high_risk: !scheduled, ..Default::default() };
         let risk = if scheduled { RiskLevel::Medium } else { RiskLevel::High };
-        let (first, first_model) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &status, &providers, risk, Some(&policy), None, true, fixed_now(),
         ).unwrap();
+        let first = route.provider.as_str().to_owned();
+        let first_model = Some(route.model);
         let mut rest = providers.clone();
         disable_provider_in_map(&mut rest, &first);
-        let (second, second_model) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &status, &rest, risk, Some(&policy), None, true, fixed_now(),
         ).unwrap();
+        let second = route.provider.as_str().to_owned();
+        let second_model = Some(route.model);
         register(&store, crate::model_registry::catalog_provider(&first), first_model.as_deref().unwrap(), 4096);
         register(&store, crate::model_registry::catalog_provider(&second), second_model.as_deref().unwrap(), 32768);
         if scheduled {

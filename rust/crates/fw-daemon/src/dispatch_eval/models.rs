@@ -1,5 +1,5 @@
 use super::*;
-use crate::ports::models::{CATALOG, Model, TERRA_MODEL};
+use crate::ports::models::{CATALOG, Model};
 use std::cmp::Reverse;
 
 impl ModelTier {
@@ -49,7 +49,10 @@ pub(crate) fn valid_catalog_id(id: &str) -> bool {
 // eligible for automatic selection on that transport.
 fn offered(row: &Value) -> Option<(&str, Option<&[Value]>)> {
     let id = row.as_str().or_else(|| row["id"].as_str())?;
-    if row.get("enabled").is_some_and(|v| v != true) || !valid_catalog_id(id) {
+    if row.get("enabled").is_some_and(|v| v != true)
+        || !valid_catalog_id(id)
+        || crate::model_catalog_routes::is_denied_model(id)
+    {
         return None;
     }
     let efforts = match row.get("supported_effort_levels") {
@@ -66,7 +69,7 @@ fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
         if known.provider != provider {
             return None;
         }
-        *known
+        Model { id, ..*known }
     } else {
         use ModelTier::*;
         let tiers: &'static [_] = match row.get("tier").filter(|v| !v.is_null()) {
@@ -165,6 +168,7 @@ pub(super) struct Rank {
     effort_support: u8,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct RankedChoice<'a> {
     pub provider: ProviderKind,
     pub model: &'a str,
@@ -197,10 +201,26 @@ impl<'a> Selector<'a> {
         provider: ProviderKind,
         meter: Option<(&MeterReading, DateTime<Utc>)>,
     ) -> Option<RankedChoice<'a>> {
+        let catalog = provider
+            .has_weekly_quota()
+            .then(|| effort_matrix::discovery()(provider))
+            .flatten();
+        self.select(provider, meter, catalog.as_ref(), None, None)
+    }
+
+    pub(super) fn select(
+        &self,
+        provider: ProviderKind,
+        meter: Option<(&MeterReading, DateTime<Utc>)>,
+        catalog: Option<&crate::model_catalog_routes::ProviderDiscovery>,
+        forced: Option<&str>,
+        matrix: Option<(crate::auto_task_routing::TaskTier, bool)>,
+    ) -> Option<RankedChoice<'a>> {
         let name = provider.as_str();
-        let effort = self.effort;
+
         let pin = self
             .pin
+            .filter(|_| forced.is_none())
             .filter(|(kind, _)| *kind == provider)
             .map(|(_, id)| id);
         let target = match (self.ml, provider, self.task, self.tier) {
@@ -239,19 +259,41 @@ impl<'a> Selector<'a> {
             .filter_map(|candidate| {
                 let model = candidate.model;
                 let id = model.id;
-                if pin.is_some_and(|p| !p.eq_ignore_ascii_case(id))
-                    || self.ml && !crate::runner::targets::ml_target(name, id)
+                let canonical = CATALOG
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(id))
+                    .map_or(id, |m| m.id);
+                if forced.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(id))
+                    || pin.is_some_and(|p| !p.eq_ignore_ascii_case(id))
+                    || self.ml && !crate::runner::targets::ml_target(name, canonical)
                     || self
                         .policy
                         .is_some_and(|p| !p.is_candidate_capable(name, id))
                 {
                     return None;
                 }
-                if !model.tiers.contains(&self.tier)
+                if forced.is_none()
+                    && !model.tiers.contains(&self.tier)
                     && pin.is_none()
-                    && target != Some(id)
-                    && ml_default != Some(id)
+                    && target != Some(canonical)
+                    && ml_default != Some(canonical)
                 {
+                    return None;
+                }
+                let wanted = if let Some((t, custom)) = matrix {
+                    let target = effort_matrix::target(canonical, t)?;
+                    if self.ml && forced.is_some() && canonical == "gemini-helium" {
+                        EffortLevel::High
+                    } else if pin.is_some() || (custom && forced.is_none()) {
+                        self.effort
+                    } else {
+                        target
+                    }
+                } else {
+                    self.effort
+                };
+                let effort = effort_matrix::served(catalog, canonical, wanted, pin.is_some())?;
+                if matrix.is_none() && effort != wanted {
                     return None;
                 }
                 let effort_support = match candidate.efforts {
@@ -262,7 +304,7 @@ impl<'a> Selector<'a> {
                         0
                     }
                     Some(_) => return None,
-                    None if model.preferred || target == Some(id) => 1,
+                    None if model.preferred || target == Some(canonical) => 1,
                     None => 2,
                 };
                 let capability = self
@@ -272,10 +314,10 @@ impl<'a> Selector<'a> {
                 let rank = Rank {
                     tier_fit: (
                         self.pin.is_some() && pin.is_none(),
-                        target.is_some_and(|preferred| preferred != id),
+                        target.is_some_and(|preferred| preferred != canonical),
                     ),
                     capability_fit: Reverse(bps(capability * 100.0)),
-                    ml_secondary: ml_default.is_some_and(|preferred| preferred != id),
+                    ml_secondary: ml_default.is_some_and(|preferred| preferred != canonical),
                     burn: Reverse(self.burn(id, pre_reset, provider_burn)),
                     headroom,
                     effort_support,

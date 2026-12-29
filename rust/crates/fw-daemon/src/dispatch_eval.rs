@@ -30,7 +30,7 @@ mod ml_isolation_tests;
 #[cfg(test)]
 mod quota_tests;
 mod request;
-pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier};
+pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier, TERRA_MODEL};
 pub(crate) use models::{catalog_allows, schedule_default, select_tier, tier_models, valid_catalog_id};
 use models::{RankedChoice, Selector};
 
@@ -1052,21 +1052,12 @@ pub(crate) fn evaluate_for_tier(
         req.task_kind == TaskKind::BlindReview && req.author_provider.is_none();
 
     let ml = req.has_ml_context() || selection.policy.is_some_and(|p| p.ml_isolation());
-    let plan = effort_matrix::Plan::new(req, tier, &selection, ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation));
+    let ml = ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation);
+    let plan = effort_matrix::Plan::new(req, tier, &selection, ml, status, providers, now);
     let mut considerations = Vec::with_capacity(ProviderKind::ALL.len());
     let mut route_candidates = Vec::with_capacity(ProviderKind::ALL.len());
     let mut ranked = Vec::new();
 
-    let selector = Selector {
-        task: req.task_kind,
-        tier,
-        pin: selection.rule.and_then(|rule| rule.pin(providers)),
-        effort: selection.rule.map_or(tier.default_effort(), |rule| rule.effort),
-        policy: selection.policy,
-        ml: exclude_claude,
-        status,
-        providers,
-    };
     for provider in ProviderKind::ALL {
         // Track host-menu eligibility gates for fw_core::routing_receipt reuse.
         let mut installed = true;
@@ -1078,7 +1069,7 @@ pub(crate) fn evaluate_for_tier(
         let mut weekly_pct = None;
         let mut reject_reason: Option<&'static str> = None;
         let reading = provider.has_weekly_quota().then(|| read_cloud_meter(status, provider, now));
-        let choice = selector.best(provider, reading.as_ref().map(|r| (r, now)));
+        let choice = plan.first(provider);
 
         if snapshot_demo {
             login_valid = false;

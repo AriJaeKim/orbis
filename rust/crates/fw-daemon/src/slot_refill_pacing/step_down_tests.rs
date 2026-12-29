@@ -336,7 +336,7 @@ fn step_down_failover_prefers_cool_helium_and_never_moves_to_neon() {
 fn step_down_model_downgrade_is_limited_to_unpinned_light_and_standard_work() {
     let routes = [(Claude, OPUS, High)];
     let hot = [(Claude, ModelDowngrade)];
-    let cheap = model_for(Claude, ModelTier::Lightweight).unwrap().0;
+    let cheap = light_model(Claude).unwrap();
     for tier in [Light, Standard] {
         let out = stepped(&routes, work(tier), &hot);
         assert_eq!(pick(&out), (Claude, cheap, Medium));
@@ -459,7 +459,7 @@ fn step_down_toggle_changes_live_dispatch_evaluate_answers() {
     store
         .apply_patch(&serde_json::from_value(patch).unwrap(), 1)
         .unwrap();
-    let cheap = model_for(Claude, ModelTier::Lightweight).unwrap().0;
+    let cheap = light_model(Claude).unwrap();
     let before = evaluate(20.0);
     assert_ne!(before["model"], cheap);
     evaluate(86.0);

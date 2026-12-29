@@ -10,7 +10,7 @@ use crate::{
     auto_task_routing::{AutoRoutingRule, TaskTier},
     dispatch_eval::{
         DispatchDecision, EffortLevel, FallbackRoute, MeterReading, ModelTier, ProviderKind,
-        RiskLevel, TaskKind, effort_matrix::served_effort, model_for, read_cloud_meter,
+        RiskLevel, TaskKind, effort_matrix::served_effort, read_cloud_meter,
         usage::provider_pace,
     },
     slot_refill_concurrency::burn_requests_parallel,
@@ -212,9 +212,16 @@ fn drop_effort(effort: EffortLevel, floor: EffortLevel) -> EffortLevel {
     }
 }
 
+fn light_model(provider: ProviderKind) -> Option<&'static str> {
+    crate::ports::models::CATALOG.iter()
+        .filter(|m| m.provider == provider && m.tiers.contains(&ModelTier::Lightweight))
+        .min_by_key(|m| (!m.preferred, m.id))
+        .map(|m| m.id)
+}
+
 /// Keeps the route when its provider does not serve the lighter model at a usable effort.
 fn downgrade_model(route: &mut FallbackRoute, work: Work, served: ServedEffort) {
-    if let Some((model, _)) = model_for(route.provider, ModelTier::Lightweight)
+    if let Some(model) = light_model(route.provider)
         && (!work.ml || crate::runner::targets::ml_target(route.provider.as_str(), model))
         && let Some(effort) = served(route.provider, model, route.effort)
     {
@@ -359,10 +366,15 @@ pub(crate) fn apply(
     let work = Work {
         tier: rule.tier,
         critical: review || decision.effective_risk == RiskLevel::High,
-        pinned: rule.pinned_provider().is_some(),
+        pinned: rule.is_pinned(),
         ml: policy.ml_isolation(),
     };
-    step_down(decision, work, &served_effort, |kind| {
+    let served = |provider, model: &str, wanted| {
+        let effort = served_effort(provider, model, wanted)?;
+        crate::dispatch_eval::catalog_allows(snap.providers, provider, model, Some(effort.as_str()))
+            .then_some(effort)
+    };
+    step_down(decision, work, &served, |kind| {
         bands.get(kind.as_str()).copied().unwrap_or_default()
     });
 }

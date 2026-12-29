@@ -312,3 +312,37 @@ fn a_recorded_scheduled_turn_without_a_provider_ignores_the_saved_effort() {
         assert_eq!(req.effort.as_deref(), expected, "{case}");
     }
 }
+
+#[test]
+fn prompt_provider_selection_light_menu_executes_cloud_pin_and_rejects_unsupported_effort() {
+    let root = temp_dir("light-prompt-menu");
+    let toggles = ToggleStore::new(&root);
+    let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+    providers["claude"]["models"] = json!([{"id":"claude-haiku-5-5","supported_effort_levels":["low"]}]);
+    providers["qwen4"] = json!({"models":["local-only"]});
+    let menu = json!(crate::auto_task_routing::model_choices(&providers));
+    let light = menu["light"].as_array().unwrap();
+    assert!(!light.contains(&json!("local-only")));
+    assert!(light.contains(&json!("claude-haiku-5-5")));
+    let mut rules = crate::auto_task_routing::default_rules();
+    rules[0].model = "claude-haiku-5-5".into();
+    rules[0].match_keywords.push("palette".into());
+    toggles.apply_patch(&crate::toggles::TogglePatch {
+        auto_routing_rules: Some(rules), ..Default::default()
+    }, fixed_now().timestamp_millis()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
+    cfg.task_routing_toggles = Some(toggles);
+    let post = |level| route_with_web_host(
+        &http_post("/v1/prompt", json!({"provider":"auto","effort":level,"prompt":"Adjust the palette"}).to_string().as_bytes(),""),
+        &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
+    let bad = post("high");
+    assert_eq!(bad.status, 400, "{}", parse_json_body(&bad));
+    assert_eq!(parse_json_body(&bad)["error"]["code"], "invalid_effort");
+    assert!(exec.recorded.lock().unwrap().is_empty());
+    let good = post("low");
+    assert_eq!(good.status, 200, "{}", parse_json_body(&good));
+    let request = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(request.model.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(request.effort.as_deref(), Some("low"));
+}

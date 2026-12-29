@@ -271,7 +271,7 @@ fn thread_prompt_guard_releases_on_early_return_timeout_and_unwind() {
 }
 
 #[test]
-fn explicit_loopback_delegates_check_and_bind_the_actual_catalog_endpoint() {
+fn dispatch_eval_explicit_loopback_delegates_check_and_bind_the_actual_catalog_endpoint() {
     use crate::runner::{ChannelSink, SessionService, StubAgentRunner};
     let root = temp_dir("explicit-delegate-catalog");
     let mut svc = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
@@ -283,7 +283,8 @@ fn explicit_loopback_delegates_check_and_bind_the_actual_catalog_endpoint() {
     svc.subscribe(Arc::new(ChannelSink::new(tx)));
     let (exec, transport) = captured_text_executor(true, true, false);
     let mut endpoints = default_loopback_prompt_endpoints();
-    endpoints.push(LoopbackPromptEndpoint::new("qwen4", DEFAULT_QWEN4_ABLITERATED_BASE_URL, "alternate"));
+    // Both URLs are healthy. The explicit pin must skip the first Qwen endpoint.
+    endpoints.push(LoopbackPromptEndpoint::new("qwen4", DEFAULT_BONSAI_BASE_URL, "alternate"));
     svc.loopback_executor = Some(Arc::new((*exec).clone().with_loopback_endpoints(endpoints)));
     let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
     let post = |provider: &str, models: Value, model: Option<&str>| {
@@ -305,12 +306,14 @@ fn explicit_loopback_delegates_check_and_bind_the_actual_catalog_endpoint() {
     }
     assert!(svc.list_delegates(10).unwrap().is_empty());
     assert!(transport.captured_bodies.lock().unwrap().is_empty());
-    let response = post("qwen4", json!(["alternate"]), None);
+    assert_eq!(post("qwen4", json!(["absent"]), Some("absent")).status, 503);
+    let response = post("qwen4", json!(["alternate"]), Some("alternate"));
     assert_eq!(response.status, 201, "{}", parse_json_body(&response));
     assert_eq!(parse_json_body(&response)["routing"]["model"], "alternate");
     let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(svc.get_delegate(&event.run_id).unwrap().model, "alternate");
     assert!(transport.captured_bodies.lock().unwrap()[0].contains("alternate"));
+    assert!(transport.captured_urls.lock().unwrap()[0].starts_with(DEFAULT_BONSAI_BASE_URL));
 }
 
 #[test]

@@ -46,7 +46,7 @@ fn provider_ids_preserve_offered_spelling_and_reject_ambiguous_pins() {
 }
 
 #[test]
-fn every_catalog_entry_is_selectable_and_every_tier_choice_round_trips() {
+fn catalog_respects_sundowns_and_every_prompt_tier_choice_round_trips() {
     let mut ids = BTreeSet::new();
     let mut status = healthy_meters(50., 50., 50.);
     status["ram_used_pct"] = json!(40);
@@ -65,7 +65,9 @@ fn every_catalog_entry_is_selectable_and_every_tier_choice_round_trips() {
         let expected: BTreeSet<_> = CATALOG
             .iter()
             .filter(|m| {
-                m.tiers.contains(&tier.model_tier()) || m.legacy_pin == Some(tier.model_tier())
+                m.provider.has_weekly_quota()
+                    && (m.tiers.contains(&tier.model_tier())
+                        || m.legacy_pin == Some(tier.model_tier()))
             })
             .map(|m| m.id)
             .collect();
@@ -108,8 +110,17 @@ fn every_catalog_entry_is_selectable_and_every_tier_choice_round_trips() {
                 },
                 |kind| kind == model.provider,
             );
+            if effort_matrix::successor(model.id) != model.id {
+                assert!(!decision.allowed, "{decision:?}");
+                continue;
+            }
             assert_eq!(decision.model.as_deref(), Some(model.id), "{decision:?}");
-            assert_eq!(decision.effort, Some(tier.default_effort()));
+            let task = match tier {
+                ModelTier::Lightweight => TaskTier::Light,
+                ModelTier::MidWeight => TaskTier::Standard,
+                ModelTier::Flagship => TaskTier::Deep,
+            };
+            assert_eq!(decision.effort, effort_matrix::target(model.id, task));
         }
     }
     for id in [
@@ -147,9 +158,11 @@ fn every_tier_burn_and_isolation_combination_is_order_independent() {
     let catalogs: Vec<_> = (0..32).map(shuffled_catalog).collect();
     for rule in default_rules() {
         let (ordinary, burned) = match rule.tier {
-            TaskTier::Light => ("claude-haiku-5-5", "gemini-4-hydrogen"),
-            TaskTier::Standard => ("claude-sonnet-5-5", "gemini-4-carbon"),
-            TaskTier::Complex => ("claude-opus-5-5", "gpt-6.2-astra"),
+            TaskTier::Trivial | TaskTier::Light => ("claude-haiku-5-5", "gemini-4-hydrogen"),
+            TaskTier::Standard => ("claude-sonnet-5-6", "gemini-4-carbon"),
+            TaskTier::Complex | TaskTier::Deep | TaskTier::Critical => {
+                ("claude-opus-5-6", ASTRA_MODEL)
+            }
         };
         for burn in [false, true] {
             let mut status = healthy_meters(10., 50., 70.);
@@ -174,8 +187,7 @@ fn every_tier_burn_and_isolation_combination_is_order_independent() {
                 };
                 let baseline = evaluate(&catalogs[0]);
                 let expected = match (ml, burn) {
-                    (true, true) => "gemini-4-neon",
-                    (true, false) => ASTRA_MODEL,
+                    (true, _) => ASTRA_MODEL,
                     (false, true) => burned,
                     (false, false) => ordinary,
                 };
@@ -299,4 +311,45 @@ fn light_never_promotes_sol_even_under_burn_or_missing_siblings() {
     );
     providers["codex"]["models"] = json!(["gpt-6.2-sol", {"id":"gpt-6-luna","enabled":false}]);
     assert!(!evaluate_at(&task, &status, &providers, None, now()).allowed);
+}
+
+#[test]
+fn mixed_case_builtin_keeps_offered_id_and_canonical_ownership_and_tier() {
+    let providers = json!({
+        "codex":{"models":[{"id":"GpT-6-LuNa","tier":"flagship"}]},
+        "claude":{"models":["GPT-6-LUNA"]},
+    });
+    let menu = json!(model_choices(&providers));
+    assert!(
+        menu["light"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("GpT-6-LuNa"))
+    );
+    assert!(
+        !menu["complex"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("GpT-6-LuNa"))
+    );
+    let mut rule = default_rules().remove(0);
+    rule.model = "gpt-6-luna".into();
+    assert_eq!(
+        rule.pin(&providers),
+        Some((ProviderKind::Codex, "GpT-6-LuNa"))
+    );
+    let d = evaluate_for_tier(
+        &req(TaskKind::Mechanical, RiskLevel::Low),
+        &healthy_meters(5., 20., 30.),
+        &providers,
+        None,
+        now(),
+        TierSelection {
+            rule: Some(&rule),
+            tier: Some(ModelTier::Lightweight),
+            ..Default::default()
+        },
+        |_| true,
+    );
+    assert_eq!(d.model.as_deref(), Some("GpT-6-LuNa"));
 }

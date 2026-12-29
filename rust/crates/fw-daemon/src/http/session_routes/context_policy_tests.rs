@@ -244,7 +244,7 @@ fn toggles_context_policy_and_pacing_mirrors_commit_together() {
         body.len()
     );
     let head = crate::http::parse_head(raw.as_bytes()).unwrap();
-    let patch = || respond_toggles(&head, Some(&store), Some(&svc), Utc::now(), Some(dir.path()));
+    let patch = || respond_toggles(&head, Some(&store), Some(&svc), Utc::now(), Some(dir.path()), &serde_json::Value::Null);
     assert_eq!(patch().status, 503);
     assert!(svc.context_policy().unwrap().auto_restore_enabled);
     assert!(!store.path().exists());

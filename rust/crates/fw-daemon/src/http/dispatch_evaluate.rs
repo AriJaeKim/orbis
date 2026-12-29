@@ -142,17 +142,16 @@ pub(super) fn explicit_loopback(
     };
     let requested = requested.filter(|id| !id.eq_ignore_ascii_case("auto"));
     let allowed = |model: &str| kind.is_none_or(|kind| {
-        crate::dispatch_eval::catalog_allows(snap.providers, kind, requested.unwrap_or(model), None)
+        crate::dispatch_eval::catalog_allows(snap.providers, kind, model, None)
     });
-    if let Some(exec) = scheduled {
-        let id = requested.ok_or_else(|| error(400, "invalid_request"))?;
-        return allowed(id).then(|| (exec, id.to_owned())).ok_or_else(|| error(503, unavailable));
+    if scheduled.is_some() && requested.is_none() {
+        return Err(error(400, "invalid_request"));
     }
     // Bind the checked endpoint so execution cannot select a different default.
-    let (exec, model) = svc.loopback_executor.as_ref()
-        .and_then(|exec| exec.delegate_endpoint(provider, allowed))
+    let (exec, model) = scheduled.as_ref().or(svc.loopback_executor.as_deref())
+        .and_then(|exec| exec.delegate_endpoint(provider, requested, allowed))
         .ok_or_else(|| error(503, unavailable))?;
-    Ok((exec, requested.map_or(model, str::to_owned)))
+    Ok((exec, model))
 }
 
 /// A meter alone is insufficient. Both paths must be able to pin a healthy endpoint.

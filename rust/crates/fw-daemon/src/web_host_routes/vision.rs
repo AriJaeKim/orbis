@@ -70,7 +70,7 @@ pub(crate) fn select_vision_candidate_from_map(
         })
         .map(str::to_owned)
         .collect();
-    let (mut selected, model) = select_cloud_candidate(
+    let route = select_cloud_candidate(
         status,
         providers,
         risk,
@@ -83,6 +83,7 @@ pub(crate) fn select_vision_candidate_from_map(
         "forbidden_model" => PromptError::ForbiddenModel(code.into()),
         _ => vision_unavailable(),
     })?;
+    let mut selected = route.provider.as_str().to_owned();
     if selected == "antigravity"
         && executor.is_some_and(|exec| {
             !exec.vision_provider_available("antigravity")
@@ -91,5 +92,5 @@ pub(crate) fn select_vision_candidate_from_map(
     {
         selected = "gemini".to_owned();
     }
-    Ok((selected, model))
+    Ok((selected, Some(route.model)))
 }

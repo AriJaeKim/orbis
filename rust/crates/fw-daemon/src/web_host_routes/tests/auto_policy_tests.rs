@@ -141,7 +141,7 @@ fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
     // With equal headroom, Sonnet sorts before Sol by canonical model ID.
     assert_eq!(choose(&policy, &rule, 20.0, json!({})), "claude");
     policy.drift.insert(
-        ("claude".into(), "claude-sonnet-5-5".into()),
+        ("claude".into(), "claude-sonnet-5-6".into()),
         LiveSnapshot {
             state: LoadState::Throttled,
             health: None,
@@ -684,7 +684,7 @@ fn select_auto_provider_for_policy_respects_single_cloud_provider_category() {
         allowed_providers: vec!["gemini".into()],
         ..AutoRoutePolicy::default()
     };
-    let (picked, _) = select_auto_provider_for_policy(
+    let picked = select_auto_provider_for_policy(
         &status,
         &providers,
         RiskLevel::Medium,
@@ -692,7 +692,7 @@ fn select_auto_provider_for_policy_respects_single_cloud_provider_category() {
         now,
     )
     .expect("gemini-only category should select antigravity");
-    assert_eq!(picked, "antigravity");
+    assert_eq!(picked.provider.as_str(), "antigravity");
 
     // When only claude is enabled, a gemini-only category must fail closed with no_eligible_provider.
     let claude_only_providers = json!({

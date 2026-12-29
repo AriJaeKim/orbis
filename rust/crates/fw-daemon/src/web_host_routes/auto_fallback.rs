@@ -290,7 +290,6 @@ pub(crate) fn dispatch_auto(
                         // A declined Claude attempt invalidates the whole family for this replay.
                         disable_provider_in_map(&mut remaining_providers, "claude");
                         ctx.task_rule = Some(crate::auto_task_routing::ml_retry_rule(ctx.task_rule.as_ref()));
-                        task_fallback_exhausted = false;
                         attempt_limit = attempt_num + 3;
                     } else if matches!(err, PromptError::QuotaExhausted(_) | PromptError::ProviderOutage(_))
                         || !ctx.task_rule.as_mut().is_some_and(|rule| {
@@ -370,7 +369,7 @@ pub(crate) fn dispatch_auto(
                         // A resolved rule owns the tier for the whole retry chain.
                         // Reclassifying after exhaustion can promote a Light task to Sol.
                         if let Some(ref rule) = ctx.task_rule {
-                            if !task_fallback_exhausted && let Ok(route) = select_task_route_from_providers(
+                            if let Ok(route) = select_task_route_from_providers(
                                 &Snapshot { status: &ctx.status, providers: &remaining_providers },
                                 rule,
                                 Some(&ctx.policy),
@@ -396,13 +395,21 @@ pub(crate) fn dispatch_auto(
                                 tried_loopback || cloud_capacity,
                                 ctx.now,
                             ) {
-                                Ok((p, m)) => {
+                                Ok(route) => {
+                                    let provider = route.provider.as_str();
+                                    let effort = route.effort.as_str();
+                                    // Preserve an explicit same-provider model only if it
+                                    // can execute at the effort admitted for this retry.
                                     let model = model_for_fallback_provider(
-                                        &p,
-                                        m,
+                                        provider,
+                                        Some(route.model.clone()),
                                         ctx.requested_model.as_deref(),
-                                    );
-                                    picked = Some((p, model, current_req.effort.clone(), false));
+                                    ).filter(|id| {
+                                        id == &route.model || supported_thread_effort(
+                                            Some(effort), Some(id), provider, &remaining_providers,
+                                        ).is_some()
+                                    }).unwrap_or(route.model);
+                                    picked = Some((provider.into(), Some(model), Some(effort.into()), false));
                                 }
                                 Err("forbidden_model") => {
                                     last_err = Some(PromptError::ForbiddenModel(

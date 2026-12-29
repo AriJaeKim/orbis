@@ -1,6 +1,7 @@
 //! Auto provider selection for prompt requests.
 
 use super::*;
+use crate::dispatch_eval::FallbackRoute;
 
 /// Trims a requested project id once, before assignment lookup, backlog, ad-hoc and execution,
 /// so a whitespace-padded id cannot miss the project's provider assignment and then be trimmed
@@ -61,7 +62,7 @@ pub(crate) fn select_auto_provider_for_policy(
     risk_level: RiskLevel,
     policy: Option<&AutoRoutePolicy>,
     now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
+) -> Result<FallbackRoute, &'static str> {
     let mut overlay = providers_with_hold_overlay(status, providers);
     if let Some(p) = policy {
         for provider in [
@@ -109,7 +110,11 @@ pub(crate) fn select_auto_provider_for_policy(
     {
         return Err("forbidden_model");
     }
-    Ok((provider.as_str().to_owned(), decision.model))
+    Ok(FallbackRoute {
+        provider,
+        model: decision.model.ok_or("no_eligible_provider")?,
+        effort: decision.effort.ok_or("no_eligible_provider")?,
+    })
 }
 
 /// Select an eligible cloud/auto candidate while honoring hold gates, `AutoRoutePolicy`,
@@ -122,7 +127,7 @@ pub(crate) fn select_cloud_candidate(
     toggles: Option<&ToggleState>,
     exclude_bonsai: bool,
     now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
+) -> Result<FallbackRoute, &'static str> {
     // Rank each model and apply holds against the same saved modes and caps.
     let effective = toggles.map(|t| crate::dispatch_eval::usage::routing_status(status, t));
     let status = effective.as_ref().unwrap_or(status);
@@ -225,7 +230,6 @@ pub(crate) fn select_task_route_from_providers(
 
 pub(crate) fn allows_text_delegate(rule: &AutoRoutingRule, policy: &AutoRoutePolicy) -> bool {
     (!policy.claude_ml_context_isolation || !policy.ml_isolation())
-        && !rule.is_pinned()
         && rule.tier.model_tier() != crate::dispatch_eval::ModelTier::Flagship
         && policy.task.as_ref().is_some_and(|task| {
             (!policy.claude_ml_context_isolation || !task.has_ml_context())

@@ -23,7 +23,7 @@ fn call(store: &ToggleStore, sessions: &SessionService, body: &str) -> Response 
         body.as_bytes(),
     );
     let head = crate::http::parse_head(&raw).unwrap();
-    respond_toggles(&head, Some(store), Some(sessions), at_now(), None)
+    respond_toggles(&head, Some(store), Some(sessions), at_now(), None, &serde_json::Value::Null)
 }
 
 fn fail_canary(hub: &ConfigHub) -> bool {

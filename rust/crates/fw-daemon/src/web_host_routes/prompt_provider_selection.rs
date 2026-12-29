@@ -246,7 +246,8 @@ pub(super) fn supported_thread_effort(
     saved
         .filter(|level| {
             if let (Some(model), Some(kind)) = (model, schedule_runner::admission::cloud_kind(provider))
-                && !crate::dispatch_eval::catalog_allows(providers, kind, model, Some(level))
+                && (!crate::dispatch_eval::catalog_allows(providers, kind, model, Some(level))
+                    || !crate::dispatch_eval::effort_matrix::offers_level(kind, model, level))
             {
                 return false;
             }
@@ -325,6 +326,7 @@ pub(super) fn select_provider(
     } else {
         (None, None)
     };
+    let mut admitted_effort = None;
     let (provider, resolved_model) = match raw_provider {
         None | Some("auto") if has_image => {
             match select_vision_candidate_from_map(
@@ -370,8 +372,9 @@ pub(super) fn select_provider(
                         true,
                         now,
                     ) {
-                        Ok((selected_provider, selected_model)) => {
-                            (selected_provider, selected_model)
+                        Ok(route) => {
+                            admitted_effort = Some(route.effort);
+                            (route.provider.as_str().to_owned(), Some(route.model))
                         }
                         Err("forbidden_model") => return Err(error(400, "forbidden_model")),
                         Err(_) => return Err(error(503, "no_eligible_provider")),
@@ -410,13 +413,11 @@ pub(super) fn select_provider(
                         false,
                         now,
                     ) {
-                        Ok((selected_provider, selected_model)) => {
-                            let fallback_model = if inferred_opt.is_some() {
-                                selected_model
-                            } else {
-                                requested_model.clone().or(selected_model)
-                            };
-                            (selected_provider, fallback_model)
+                        Ok(route) => {
+                            let model = requested_model.clone().filter(|_| inferred_opt.is_none())
+                                .unwrap_or_else(|| route.model.clone());
+                            if model == route.model { admitted_effort = Some(route.effort); }
+                            (route.provider.as_str().to_owned(), Some(model))
                         }
                         Err("forbidden_model") => return Err(error(400, "forbidden_model")),
                         Err(_) => return Err(error(503, "no_eligible_provider")),
@@ -475,11 +476,18 @@ pub(super) fn select_provider(
         return Err(error(403, "runtime_mode_ceiling"));
     }
 
+    if let Some(level) = effort.as_deref()
+        && resolved_model.is_some()
+        && supported_thread_effort(Some(level), resolved_model.as_deref(), &provider, snap.providers).is_none()
+    {
+        return Err(error(400, "invalid_effort"));
+    }
     // A saved level is a preference, so a model that lacks it uses its own default.
     let effort = effort
         .or_else(|| supported_thread_effort(thread_effort, resolved_model.as_deref(), &provider, snap.providers))
         .or_else(|| task_effort.map(|level| level.as_str().to_owned()))
-        .or_else(|| configured_route.as_ref().map(|route| route.effort.as_str().to_owned()));
+        .or_else(|| configured_route.as_ref().map(|route| route.effort.as_str().to_owned()))
+        .or_else(|| admitted_effort.map(|level| level.as_str().to_owned()));
     // Auto routing may select Helium after the initial request validation.
     if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)
         && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))

@@ -169,7 +169,8 @@ pub(crate) fn respond_toggles(
         Err(resp) => return resp,
     };
     if patch.auto_routing_rules.iter().flatten().any(|rule| {
-        rule.is_pinned() && rule.pinned_provider(providers).is_none()
+        rule.is_pinned() && rule.pinned_provider(providers).is_none_or(|p|
+            !crate::web_host_routes::SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&p))
     }) {
         return error(400, "invalid_auto_routing_model_for_tier");
     }

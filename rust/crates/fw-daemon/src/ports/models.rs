@@ -53,6 +53,10 @@ pub(crate) const CATALOG: &[Model<'static>] = &[
     model(Claude, "claude-opus-5-6", &[Flagship], true),
     model(Claude, "claude-fable-5-2", &[MidWeight, Flagship], false),
     model(Codex, "gpt-6-luna", &[Lightweight], true),
+    model(Codex, "gpt-5.6-luna", &[Lightweight], false),
+    model(Codex, "gpt-6-sol", &[MidWeight], false),
+    model(Codex, "gpt-6.1-sol", &[MidWeight], false),
+    model(Codex, "gpt-6-astra", &[Flagship], false),
     Model {
         legacy_pin: Some(Flagship),
         ..model(Codex, "gpt-6.2-sol", &[MidWeight], true)
@@ -60,10 +64,10 @@ pub(crate) const CATALOG: &[Model<'static>] = &[
     model(Codex, TERRA_MODEL, &[MidWeight], false),
     model(Codex, "gpt-6.2-astra", &[Flagship], false),
     model(Codex, ASTRA_MODEL, &[Flagship], true),
-    model(Antigravity, "gemini-helium", &[Lightweight], true),
-    model(Antigravity, "gemini-4-hydrogen", &[Lightweight], false),
+    model(Antigravity, "gemini-helium", &[Lightweight, MidWeight, Flagship], true),
+    model(Antigravity, "gemini-4-hydrogen", &[Lightweight], true),
     model(Antigravity, "gemini-4-carbon", &[MidWeight], false),
-    model(Antigravity, "gemini-4-neon", &[MidWeight, Flagship], true),
+    model(Antigravity, "gemini-4-neon", &[MidWeight, Flagship], false),
     model(Bonsai, "bonsai-2.5-27b", &[Lightweight], true),
     model(Qwen4, DEFAULT_QWEN4_LOCAL_MODEL, &[Lightweight], true),
     model(

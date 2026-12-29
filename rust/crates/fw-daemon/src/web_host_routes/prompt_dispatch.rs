@@ -616,7 +616,7 @@ pub(super) fn dispatch(
             } else {
                 cloud_risk
             };
-            if let Ok((next_provider, next_model)) = select_cloud_candidate(
+            if let Ok(route) = select_cloud_candidate(
                 snap.status,
                 &fallback_providers,
                 effective_risk,
@@ -626,8 +626,11 @@ pub(super) fn dispatch(
                 now,
             ) {
                 fell_back = true;
-                resolved.provider = next_provider;
-                resolved.model = next_model;
+                resolved.provider = route.provider.as_str().to_owned();
+                resolved.model = Some(route.model);
+                resolved.effort = super::prompt_provider_selection::supported_thread_effort(
+                    thread_effort, resolved.model.as_deref(), &resolved.provider, &fallback_providers,
+                ).or_else(|| Some(route.effort.as_str().to_owned()));
                 let fallback_ctx = AutoFallbackContext {
                     restore: restore.clone(),
                     status: snap.status.clone(),
