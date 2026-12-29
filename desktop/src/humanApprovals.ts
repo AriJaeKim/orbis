@@ -53,9 +53,9 @@ function errorCode(value: unknown): string {
   return typeof value === "string" && SAFE_CODE.test(value) ? value : "refused";
 }
 
-async function native(command: string, args?: Record<string, unknown>): Promise<unknown> {
+async function native(call: () => Promise<unknown>): Promise<unknown> {
   try {
-    return await invoke<unknown>(command, args);
+    return await call();
   } catch (raw) {
     if (!isObj(raw) || typeof raw.code !== "string") throw new OwnerApiError("no_reply", null, true);
     throw new OwnerApiError(errorCode(raw.code), typeof raw.status === "number" ? raw.status : null, raw.sent !== false);
@@ -184,39 +184,39 @@ function requireSecret(id: string) {
   if (!isSecretRequestId(id)) throw invalidInput();
 }
 
-const send = (command: string, args: Record<string, unknown>, path: string, body: object) =>
-  isLiveTauri() ? native(command, args) : hosted("POST", path, body);
+const send = (call: () => Promise<unknown>, path: string, body: object) =>
+  isLiveTauri() ? native(call) : hosted("POST", path, body);
 
 export const ownerApi: OwnerApi = {
   async signIn(username, password) {
-    const raw = await send("owner_login", { username, password }, V1_ROUTES.postAuthLogin,
+    const raw = await send(() => invoke("owner_login", { username, password }), V1_ROUTES.postAuthLogin,
       { username, password, stay_logged_in: false });
     if (!isObj(raw) || raw.authenticated !== true) throw badReply();
   },
   async signOut() {
-    await send("owner_logout", {}, V1_ROUTES.postAuthLogout, {});
+    await send(() => invoke("owner_logout", {}), V1_ROUTES.postAuthLogout, {});
   },
   async t3Requests() {
-    return parseT3Section(isLiveTauri() ? await native("owner_list_approvals") : await hosted("GET", V1_ROUTES.getApprovals));
+    return parseT3Section(isLiveTauri() ? await native(() => invoke("owner_list_approvals")) : await hosted("GET", V1_ROUTES.getApprovals));
   },
   async respond(id, input) {
     requirePin(id, input);
-    return receipt(await send("owner_respond_approval", { id, input }, route(V1_ROUTES.postApprovalsIdRespond, id), input), id, input);
+    return receipt(await send(() => invoke("owner_respond_approval", { id, input }), route(V1_ROUTES.postApprovalsIdRespond, id), input), id, input);
   },
   async check(id, input) {
     requirePin(id, input);
-    return receipt(await send("owner_check_approval", { id, input }, route(V1_ROUTES.postApprovalsIdCheck, id), input), id, input);
+    return receipt(await send(() => invoke("owner_check_approval", { id, input }), route(V1_ROUTES.postApprovalsIdCheck, id), input), id, input);
   },
   async secrets() {
-    return parseSecrets(isLiveTauri() ? await native("owner_list_secrets") : await hosted("GET", V1_ROUTES.getSecretsPending));
+    return parseSecrets(isLiveTauri() ? await native(() => invoke("owner_list_secrets")) : await hosted("GET", V1_ROUTES.getSecretsPending));
   },
   async submitSecret(id, value) {
     requireSecret(id);
-    return secretReceipt(await send("owner_submit_secret", { id, value }, route(V1_ROUTES.postSecretsIdSubmit, id), { value }),
+    return secretReceipt(await send(() => invoke("owner_submit_secret", { id, value }), route(V1_ROUTES.postSecretsIdSubmit, id), { value }),
       id, "submitted");
   },
   async cancelSecret(id) {
     requireSecret(id);
-    return secretReceipt(await send("owner_cancel_secret", { id }, route(V1_ROUTES.postSecretsIdCancel, id), {}), id, "cancelled");
+    return secretReceipt(await send(() => invoke("owner_cancel_secret", { id }), route(V1_ROUTES.postSecretsIdCancel, id), {}), id, "cancelled");
   },
 };

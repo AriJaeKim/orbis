@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ApprovalCard, ApprovalCheckInput, ApprovalOutcome, ApprovalQuestion, ApprovalSecretMetadata, ApprovalSection } from "../../generated/v1-approvals";
 import { OwnerApiError, ownerApi, parseT3Section, type OwnerApi } from "../../humanApprovals";
@@ -287,4 +288,29 @@ it("uses the browser session without a bearer and never retries", async () => {
   expect(path).toBe(`/v1/approvals/${T3_ID}/respond`);
   expect(init).toMatchObject({ method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store" });
   expect(Object.keys(init.headers as object)).toEqual(["Accept", "Content-Type"]);
+});
+
+it("uses the typed native commands in the desktop app", async () => {
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubGlobal("isTauri", true);
+  const calls: [string, unknown][] = [];
+  mockIPC((command, args) => {
+    calls.push([command, args]);
+    if (command === "owner_login") return { authenticated: true };
+    throw { code: "owner_session_required", status: null, sent: false };
+  });
+  try {
+    await ownerApi.signIn("owner", "pass");
+    await expect(ownerApi.t3Requests()).rejects.toMatchObject({ code: "owner_session_required", sent: false });
+    await expect(ownerApi.submitSecret(SECRET_ID, "v")).rejects.toMatchObject({ sent: false });
+    expect(calls).toEqual([
+      ["owner_login", { username: "owner", password: "pass" }],
+      ["owner_list_approvals", {}],
+      ["owner_submit_secret", { id: SECRET_ID, value: "v" }],
+    ]);
+    expect(fetcher).not.toHaveBeenCalled();
+  } finally {
+    clearMocks();
+  }
 });
