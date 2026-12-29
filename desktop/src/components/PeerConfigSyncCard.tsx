@@ -36,7 +36,7 @@ const ERROR_TEXT: Record<string, string> = {
   another_main: "Another computer is also set as Main. Keep only one.",
 };
 
-function statusLabel(status: string): string {
+export function statusLabel(status: string): string {
   return STATUS_LABELS[status] ?? "Unknown";
 }
 

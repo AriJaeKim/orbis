@@ -416,6 +416,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components/orbis-flowchart | `OrbisFlowchartView` |
 | components/orbit | `LiveOrbitMap`, `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
 | components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `PromptInput`, `SideChatsStrip`, `ThreadRouteFields` |
+| components/peer-onboarding | `AccessStep`, `PeerReadinessList`, `ProviderChoices`, `QuickConnectHandoff`, `ReviewStep`, `RoleHealthStep`, `SetUpComputerCard`, `SetupWizard`, `VerifyHandoff`, `setupParts` |
 | components/pretool-settings | `PreToolSettingsPanel` |
 | components/pro-power | `AirGapAndRollbackCard`, `DaemonUpdaterCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
 | components/pro-routing | `ModelPickers`, `ProRoutingPanel` |

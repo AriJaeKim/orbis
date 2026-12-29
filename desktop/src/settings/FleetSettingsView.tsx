@@ -10,6 +10,7 @@ import { FleetThreads } from "../components/FleetThreads";
 import { FleetMeshSharingCard } from "../components/FleetMeshSharingCard";
 import { InterfaceStylePicker } from "../components/glass-theme/InterfaceStylePicker";
 import { PEER_CONFIG_SYNC_CARD_ID, PeerConfigSyncCard } from "../components/PeerConfigSyncCard";
+import { PEER_SETUP_CARD_ID, PeerSetupSettingsCard } from "../components/peer-onboarding/SetUpComputerCard";
 import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "../components/tailscale-qr";
 import type { ThemeStudioState } from "../components/theme-studio/themeStudioState";
 import { ThemeStudioPanel, UpdatesPanel } from "../lazyPanels";
@@ -139,6 +140,10 @@ export function FleetSettingsView(props: FleetSettingsViewProps) {
           <TailscalePairingCard
             configuredHosts={envelope.tailscaleHosts}
             minimized={Boolean(minimized[TAILSCALE_PAIRING_CARD_ID])}
+            onToggleMinimize={onToggleMinimize}
+          />
+          <PeerSetupSettingsCard
+            minimized={Boolean(minimized[PEER_SETUP_CARD_ID])}
             onToggleMinimize={onToggleMinimize}
           />
           <FleetMeshSharingCard

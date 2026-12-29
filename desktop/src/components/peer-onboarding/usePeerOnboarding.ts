@@ -1,0 +1,137 @@
+// Loads this computer's setup and runs plan, apply and verify. Everything is held in memory.
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  OnboardingApply, OnboardingDesired, OnboardingDiscovery, OnboardingPlan, OnboardingReceipt, PeerReadinessView,
+} from "../../generated/v1-contract";
+import { applyFailure, codeText, type ApplyFailure } from "./onboardingText";
+import { toOnboardingError, type PeerOnboardingClient } from "./peerOnboardingClient";
+
+export type Busy = "load" | "plan" | "apply" | "models" | null;
+
+const newRequestId = () => `setup-${crypto.randomUUID()}`;
+const errorText = (error: unknown) => {
+  const { code, blockers } = toOnboardingError(error);
+  return [codeText(code), ...blockers.map(codeText)].join(". ");
+};
+
+export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean) {
+  const [discovery, setDiscovery] = useState<OnboardingDiscovery | null>(null);
+  const [readiness, setReadiness] = useState<PeerReadinessView | null>(null);
+  const [sync, setSync] = useState<string | null>(null);
+  const [busy, setBusy] = useState<Busy>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [plan, setPlan] = useState<OnboardingPlan | null>(null);
+  const [failure, setFailure] = useState<ApplyFailure | null>(null);
+  const [receipt, setReceipt] = useState<OnboardingReceipt | null>(null);
+  // Repeating the same request is what lets the daemon resume it, so a retry must not get a new ID.
+  const attempt = useRef<OnboardingApply | null>(null);
+  // Each read or plan replaces the one before it. Unmounting invalidates all of them.
+  const latest = useRef(0);
+  const applying = useRef(false);
+
+  const load = useCallback(async (): Promise<OnboardingDiscovery | null> => {
+    const turn = ++latest.current;
+    const current = () => turn === latest.current;
+    setBusy("load");
+    setError(null);
+    // Peer health and settings sync are extra detail. Their failure must not hide the setup.
+    void client.readiness().then((view) => { if (current()) setReadiness(view); }, () => { if (current()) setReadiness(null); });
+    void client.syncStatus().then((status) => { if (current()) setSync(status); }, () => { if (current()) setSync(null); });
+    try {
+      const found = await client.discover();
+      if (!current()) return null;
+      setDiscovery(found);
+      return found;
+    } catch (cause) {
+      if (current()) setError(errorText(cause));
+      return null;
+    } finally {
+      if (current()) setBusy(null);
+    }
+  }, [client]);
+
+  // eslint-disable-next-line no-restricted-syntax -- external sync: read the daemon's setup while the card is shown.
+  useEffect(() => {
+    if (enabled) void load();
+    return () => { latest.current += 1; };
+  }, [enabled, load]);
+
+  const discardPlan = useCallback(() => {
+    latest.current += 1;
+    attempt.current = null;
+    setPlan(null);
+    setFailure(null);
+    setError(null);
+    setBusy(null);
+  }, []);
+
+  const review = useCallback(async (desired: OnboardingDesired): Promise<boolean> => {
+    const turn = ++latest.current;
+    attempt.current = null;
+    setBusy("plan");
+    setPlan(null);
+    setFailure(null);
+    setReceipt(null);
+    setError(null);
+    try {
+      const next = await client.plan(desired);
+      if (turn !== latest.current) return false;
+      setPlan(next);
+      return true;
+    } catch (cause) {
+      if (turn === latest.current) setError(errorText(cause));
+      return false;
+    } finally {
+      if (turn === latest.current) setBusy(null);
+    }
+  }, [client]);
+
+  /** Sends the reviewed plan. Call it only after every consent is ticked. */
+  const apply = useCallback(async (): Promise<boolean> => {
+    if (!plan || applying.current) return false;
+    applying.current = true;
+    const turn = ++latest.current;
+    const request = attempt.current ?? {
+      client_request_id: newRequestId(), desired: plan.desired, plan_hash: plan.plan_hash,
+    };
+    attempt.current = request;
+    setBusy("apply");
+    setFailure(null);
+    try {
+      const done = await client.apply(request);
+      if (turn !== latest.current) return false;
+      attempt.current = null;
+      setReceipt(done);
+      setPlan(null);
+      void load();
+      return true;
+    } catch (cause) {
+      if (turn !== latest.current) return false;
+      const next = applyFailure(toOnboardingError(cause));
+      if (next.replan) attempt.current = null;
+      setFailure(next);
+      setBusy(null);
+      return false;
+    } finally {
+      applying.current = false;
+    }
+  }, [client, load, plan]);
+
+  /** A failed refresh still re-reads the lists, so the table shows what the daemon has now. */
+  const refreshModels = useCallback(async (provider: string, model?: string): Promise<void> => {
+    const turn = ++latest.current;
+    setBusy("models");
+    let problem: string | null = null;
+    try {
+      await client.probe(provider, model);
+    } catch (cause) {
+      problem = `Models were not refreshed. ${errorText(cause)}.`;
+    }
+    if (turn !== latest.current) return;
+    if (await load() && problem) setError(problem);
+  }, [client, load]);
+
+  return { discovery, readiness, sync, busy, error, plan, failure, receipt, load, review, apply, discardPlan, refreshModels };
+}
+
+export type PeerOnboarding = ReturnType<typeof usePeerOnboarding>;
