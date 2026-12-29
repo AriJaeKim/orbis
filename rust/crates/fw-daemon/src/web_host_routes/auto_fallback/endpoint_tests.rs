@@ -610,10 +610,9 @@ fn ordinary_auto_skips_undersized_cloud_peer_and_returns_413_if_neither_fits() {
         let route = select_cloud_candidate(&ctx.status, &ctx.providers, ctx.cloud_risk,
             Some(&ctx.policy), None, true, ctx.now).unwrap();
         let first = route.provider.as_str().to_owned();
-        let model = Some(route.model);
         let (mut source, _) = source(&dir, if fits { 32768 } else { 4096 });
         source.provider = "bonsai".into();
-        register(&source.store.lock().unwrap(), crate::model_registry::catalog_provider(&first), &model.unwrap(), 4096);
+        register(&source.store.lock().unwrap(), crate::model_registry::catalog_provider(&first), &route.model, 4096);
         ctx.restore = Some(source);
         let mut req = request();
         req.provider = "bonsai".into();
@@ -667,7 +666,7 @@ fn sticky_cloud_capacity_never_reopens_loopback_after_mixed_cloud_failures() {
             &ctx.status, &ctx.providers, ctx.cloud_risk, Some(&ctx.policy), None, true, ctx.now,
         ).unwrap();
         let first = route.provider.as_str().to_owned();
-        let first_model = Some(route.model);
+        let first_model = route.model;
         let mut after_first = ctx.providers.clone();
         disable_provider_in_map(&mut after_first, &first);
         let route = select_cloud_candidate(
@@ -679,13 +678,13 @@ fn sticky_cloud_capacity_never_reopens_loopback_after_mixed_cloud_failures() {
         register(
             &src.store.lock().unwrap(),
             crate::model_registry::catalog_provider(&first),
-            first_model.as_deref().unwrap(),
+            &first_model,
             4096,
         );
         ctx.restore = Some(src);
         let mut req = request();
         req.provider = first.clone();
-        req.model = first_model;
+        req.model = Some(first_model);
         req.history.push(ChatMessage { pinned: true, ..ChatMessage::user("p".repeat(3000)) });
 
         struct MixedCloud { second: String, err: PromptError }
@@ -742,16 +741,16 @@ fn auto_and_scheduled_auto_undersized_cloud_primary_fail_over_to_larger_peer() {
             &status, &providers, risk, Some(&policy), None, true, fixed_now(),
         ).unwrap();
         let first = route.provider.as_str().to_owned();
-        let first_model = Some(route.model);
+        let first_model = route.model;
         let mut rest = providers.clone();
         disable_provider_in_map(&mut rest, &first);
         let route = select_cloud_candidate(
             &status, &rest, risk, Some(&policy), None, true, fixed_now(),
         ).unwrap();
         let second = route.provider.as_str().to_owned();
-        let second_model = Some(route.model);
-        register(&store, crate::model_registry::catalog_provider(&first), first_model.as_deref().unwrap(), 4096);
-        register(&store, crate::model_registry::catalog_provider(&second), second_model.as_deref().unwrap(), 32768);
+        let second_model = route.model;
+        register(&store, crate::model_registry::catalog_provider(&first), &first_model, 4096);
+        register(&store, crate::model_registry::catalog_provider(&second), &second_model, 32768);
         if scheduled {
             cfg.scheduled_turn = true;
             cfg.schedule_auto = true;

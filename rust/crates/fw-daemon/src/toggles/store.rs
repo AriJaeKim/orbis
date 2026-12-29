@@ -487,7 +487,7 @@ use managed::managed_settings;
 pub(super) mod config_sync;
 
 #[cfg(test)]
-mod legacy_pins;
+mod legacy_pins_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
