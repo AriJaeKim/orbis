@@ -93,7 +93,7 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
 
 ## 4. Upgrade to 0.8.1
 
-1. **Upgrading from `0.8.0`:** `0.8.1` is a drop-in patch release over `0.8.0` with compatible state, peer-wire, and key formats. Stop the `0.8.0` daemon before replacing binaries on each host, and verify `/v1/live` and peer `in_sync` status after restart.
+1. **Upgrading from `0.8.0`:** Upgrading from `0.8.0` to `0.8.1` keeps existing state, peer-wire, and key formats intact. Review any previously saved Pro Routing Rules before restarting (they now execute in Auto dispatch when enabled) and note that Burn mode now enforces the 85% hard cap. Stop the `0.8.0` daemon before replacing binaries on each host, and verify `/v1/live` and peer `in_sync` status after restart.
 2. **Upgrading from `0.7.0`:** Upgrade linked computers together and keep system clocks within 5 seconds of each other (`0.8.0+` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0+` replicates backlog claims alongside failover leases. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
 3. **Review Colab runtime budgets.** Single-runtime Colab starts use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
 4. **Do not share one state directory between versions.** Stop every older daemon on a shared state directory before starting `0.8.1`.
@@ -104,7 +104,11 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
-2. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
+2. **Prepare a downgrade from 0.8.1 to 0.8.0 before reinstalling**
+   - If you saved any `0.8.1` routing tiers (`trivial`, `deep`, or `critical`) in toggles, switch them back to `light`, `standard`, or `complex` (or remove those rules) before stopping `0.8.1` — `0.8.0`'s toggle loader returns `StoreUnavailable` on unknown `TaskTier` variants.
+   - If you saved custom `classifier_label` fields in auto-policy categories, remove `classifier_label` from the policy file before starting `0.8.0` — `0.8.0`'s `TaskCategory` uses `deny_unknown_fields` and returns `StoreUnavailable`.
+   - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.1` keeps the `0.8.0` on-disk key formats).
+3. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
    - Clear any custom Colab `per_runtime_cu_cap` override in the dashboard and stop any managed Colab workers via their lease controls so `0.7.0` reads the settings file cleanly.
    - If you selected the `material` (Material 3) interface style, switch back to `gallery`, `instrument`, or `glass` before stopping `0.8.0` (otherwise `0.7.0` rejects `ui_theme.json` until it is edited or removed).
    - If you use failover or `backlog_main = lease_leader`, prepare the whole group in the exact order documented in [Peer Nodes — Claims that follow the failover lease](PEER_NODES.md#claims-that-follow-the-failover-lease):
@@ -113,7 +117,7 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
      3. If using a GitHub or R2 witness, delete only its top-level `backlog` field (do not delete the witness record).
      4. If `backlog_main = lease_leader` was used, clear replication state from `backlog.sqlite3` on each member (`DELETE FROM replicated_claims;`).
    - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.0` keeps the `0.7.0` on-disk key formats).
-3. **Native binaries and desktop app**
+4. **Native binaries and desktop app**
    - Stop the daemon and desktop app. Preserve the state directory.
    - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
    - Only if you are restoring an older pre-upgrade `auth/` backup or resetting browser login: keep the daemon stopped, run `fleet-watch auth init` (if `auth/` was moved aside) or `fleet-watch auth reset-password` (if restoring an older backup) to invalidate restored sessions, save the new recovery codes privately, and confirm `fleet-watch auth status` reports enabled before restarting.

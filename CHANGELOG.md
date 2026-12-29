@@ -4,13 +4,13 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [0.8.1] - 2026-12-29
 
-**Before you upgrade:** `0.8.1` is a drop-in patch release over `0.8.0` with no on-disk schema or peer-wire breaking changes. See the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-081) for upgrade and rollback steps.
+**Before you upgrade:** Upgrading from `0.8.0` to `0.8.1` preserves existing state and peer-wire compatibility, with two behavioral changes that take effect immediately: previously saved Pro Routing Rules now execute in Auto dispatch when enabled, and Burn mode now enforces the 85% hard cap across all worker paths. Downgrading from `0.8.1` back to `0.8.0` requires clearing any newly saved `trivial`/`deep`/`critical` routing tiers or `classifier_label` policy fields first; see the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-081).
 
 ### Routing, model catalog & pacing
 
-- **Sundowned stale model IDs & updated routing chains:** Removed deprecated model IDs from the default catalog and fallback chains, refreshed default provider/model catalogs, and aligned effort-tier selections across Auto dispatch and Settings.
-- **Explicit 5-hour reserve & pre-reset burn pacing:** Clarified `reserve_5h_pct` (`Keep free (5h) %`) semantics alongside the 85% hard cap and `pre_reset_burn_window_mins`, updated `burn_mode_models` defaults, and tightened `auto_routing_rules` keyword matching.
-- **Local ONNX GLiClass decision guards:** Hardened `/v1/auto/classify` confidence thresholds, ambiguous-prompt `low_confidence` fallback, and high-risk category routing guards (`review_qa` and `testing_verification` restricted to cloud providers).
+- **Live Pro Routing Rules & sundowned model resolution:** Saved `auto_routing_rules` now load with `enabled: pro.enabled` and steer Auto dispatch in order (trying primary and fallback models before tier defaults), resolving `sundowned`/`superseded_by` model IDs while keeping legacy IDs available as explicit pins and carrying saved legacy `burn_mode_models` choices over to their successors. Effort levels are clamped to discovered model capabilities when available, and `ml_target` allows eligible Claude targets under ML isolation.
+- **85% burn cap & live step-down ladder:** Worker pacing now enforces the 85% hard cap even in Burn mode, `step_down_enabled` drives a live ladder that lowers effort before switching models or holding work, the dashboard warns when `reserve_5h_pct` (`Keep free (5h) %`) exceeds 50%, and `doctor` flags a missing RAG index in an explicitly selected state directory.
+- **GLiClass labels & high-risk policy narrowing:** Local ONNX `/v1/auto/classify` sends descriptive `classifier_label` prompts to GLiClass, stops offering `high_risk_sensitive` as a classifier choice, and narrows `ach`, `patient`, and `contract` matching in the deterministic high-risk policy rules.
 
 ## [0.8.0] - 2026-12-28
 
