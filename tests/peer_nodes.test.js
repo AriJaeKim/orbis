@@ -58,7 +58,8 @@ function mount(hasBackdrop = true) {
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
       toggles:{fleet_sharing:{shared_project_ids:["one"]}},
       delegate:{id:"office.test:worker",state:"completed",summary:"<img>",peer_receipt:{summary:"verified"},transcript:"done"},
-      peers, t3, config_sync, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
+      peers: url.endsWith("?view=readiness") ? peers : peers.map(({runs, agents, ...peer}) => ({...peer, agents:runs})),
+      t3, config_sync, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, AbortController, MutationObserver}, {
@@ -109,12 +110,12 @@ test("peer login stays on the local API and clears the password immediately", as
 test("live peer data is text only, and offline nodes drop stale workers", async () => {
   const {window,list,set,calls,status} = mount();
   const peer = {node_id:"office",port:8444,status:"online",capacity:{ram_pct:22,active_heavy_jobs:1,capabilities:["provider:codex"]},
-    agents:[{id:"<unsafe>",state:"working",model:"model-a"}]};
+    runs:[{id:"<unsafe>",state:"working",model:"model-a"}]};
   set([peer]);
   await window.poll();
   const row = list.children[0];
-  assert.equal(row.children[3].textContent, "<unsafe> · model-a · working");
-  assert.equal(row.children[3].innerHTML, undefined);
+  assert.equal(row.children[4].textContent, "<unsafe> · model-a · working");
+  assert.equal(row.children[4].innerHTML, undefined);
   set([{node_id:"office", status:"login_required"}]);
   await window.poll();
   assert.match(list.children[0].children[0].textContent,/Sign in again/);
@@ -200,9 +201,12 @@ test("read-only handoff and results stay on the local daemon", async () => {
   const {set, window, list, output, calls} = mount();
   set([{node_id:"office.test", status:"online", results:true, models:{codex:["model-a"]},
     capacity:{capabilities:["provider:codex"]},projects:[{id:"one",name:"Library",repoTag:"books"}],
-    agents:[{id:"worker",model:"model-a",state:"completed"}]}]);
+    agents:[{provider:"codex",models:["model-a"]}], runs:[{id:"worker",model:"model-a",state:"completed"}]}]);
   await window.poll();
   const nodes = list.children[0].children;
+  assert.equal(calls.at(-1).url, "/v1/peers?view=readiness");
+  assert.deepEqual(nodes.filter(el => el.className === "lane-title").slice(1, 3).map(el => el.textContent), ["Available runners", "Recent workers"]);
+  assert.equal(nodes.filter(el => el.textContent === "View result").length, 1);
   assert.ok(nodes.some(el => el.textContent === "Library · books"));
   await nodes.find(el => el.textContent === "View result").onclick();
   assert.equal(calls.at(-1).url, "/v1/delegates/office.test:worker");
@@ -418,7 +422,7 @@ test("resuming with a project ID clears only the submitted value and refreshes t
   checkpoint.resumed_thread_id = "new-thread";
   await resume.onclick();
   assert.equal(project.value, "");
-  assert.equal(calls.at(-1).url, "/v1/peers");
+  assert.equal(calls.at(-1).url, "/v1/peers?view=readiness");
   assert.ok(flat(list).includes("Transferred to " + standby + " · new-thread"));
   document.activeElement = null;
   await window.poll();
