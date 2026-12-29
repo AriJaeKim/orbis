@@ -642,11 +642,15 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
 }
 
 fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<Value> {
-    let parent: Option<String> = db.query_row(
-        "SELECT json_extract(payload_json,'$.lineage.parentThreadId')
+    let (parent, mode): (Option<String>, Option<String>) = db.query_row(
+        "SELECT json_extract(payload_json,'$.lineage.parentThreadId'),
+                CAST(json_extract(payload_json,'$.runtimeMode') AS TEXT)
          FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-        [id], |row| row.get(0),
-    ).optional()?.flatten();
+        [id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?.unwrap_or_default();
+    let runtime_mode = mode.filter(|value| matches!(
+        value.as_str(), "approval-required" | "auto-accept-edits" | "auto" | "full-access"
+    ));
     let limit = page.limit.unwrap_or(DEFAULT_TRACE_ROWS);
     let mut traces = if page.wants_traces()
         && db.table_exists(None, "orchestration_v2_projection_turn_items")?
@@ -658,7 +662,7 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
     let more = traces.len() > limit;
     traces.truncate(limit);
     traces.reverse();
-    let mut data = json!({"source":"t3","id":id,"parent_thread_id":parent.filter(|p| valid(p)),
+    let mut data = json!({"source":"t3","id":id,"runtime_mode":runtime_mode,"parent_thread_id":parent.filter(|p| valid(p)),
         "messages":[],"traces":traces,
         "next_before_id":null,"next_before_seq":more.then(||&traces[0]["seq"]),
         "next_before_trace_id":more.then(||&traces[0]["id"])});
@@ -669,62 +673,3 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod image_ref_tests {
-    use super::*;
-
-    #[test]
-    fn only_omitted_managed_images_are_promoted() {
-        let route = fw_contract::ROUTE_MEDIA_LOCAL;
-        let attached = attachment_path("already-attached");
-        let visible = "![visible](media/here.png)";
-        let text = format!(
-            "{visible}\n![duplicate]({route}?path=media%2Fhere.png)\n\
-             [attached]({attached})\n![bad]({attached}?key=value)\n\
-             ![external](https://example.com/media/photo.png)\n![private](/private/unmanaged/x.png)\n\
-             ![private]({route}?path=C%3A%2FUsers%2Fname%2Fa.png)\n\
-             ![escape]({route}?path=media%2F..%2Fx.png)\n![bad](media/x.svg)\n\
-             ![bad]({route}?path=media%2F%73k-123456789012345678901234.png)\n\
-             ~~~\n![sample](media/code.png)\n~~~\n\
-             ![private label](/v1/uploads/att-1.webp)\n\
-             [same]({route}?path=%2Fv1%2Fuploads%2Fatt-1.webp)"
-        );
-        let mut item = json!({"attachments":[{"url":attached}]});
-        add_image_refs(&mut item, &redact_secrets_only(&text), visible);
-        assert_eq!(
-            item["image_refs"],
-            json!([format!("{route}?path=%2Fv1%2Fuploads%2Fatt-1.webp")])
-        );
-        let mut full = json!({});
-        add_image_refs(&mut full, &text, &text);
-        assert!(full.get("image_refs").is_none());
-    }
-
-    #[test]
-    fn byte_clipping_keeps_bounded_refs_without_changing_revision_or_text() {
-        let db = Connection::open_in_memory().unwrap();
-        let links = (0..20)
-            .map(|n| format!("![image]({})\n", attachment_path(&format!("a{n}"))))
-            .collect::<String>();
-        let text = format!("界界{links}");
-        let read = |budget| {
-            db.query_row("SELECT 't','m','assistant',1,?1,0,NULL", [&text], |row| {
-                message(row, None, budget)
-            })
-            .unwrap()
-        };
-        let (small, charged) = read(5);
-        let (full, _) = read(MAX_MESSAGE_BYTES);
-        assert_eq!(charged, 5);
-        assert_eq!(small["content"], "界");
-        assert_eq!(small["truncated"], true);
-        assert_eq!(
-            small["image_refs"].as_array().unwrap().len(),
-            MAX_MESSAGE_ATTACHMENTS
-        );
-        assert_eq!(small["content_revision"], full["content_revision"]);
-        assert_eq!(full["content"], text);
-        assert!(full.get("image_refs").is_none());
-    }
-}

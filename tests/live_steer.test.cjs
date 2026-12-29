@@ -222,3 +222,105 @@ test("T3 running state follows the open thread's work", () => {
     assert.equal(h.window.__fwT3RunningHere(), running);
   }
 });
+
+function t3Composer(savedMode = "steer", runtime_mode = "full-access") {
+  const m = mountComposer({ running: false, savedMode });
+  const chat = { id: "one", tail: { runtime_mode } };
+  const posts = [];
+  m.win.__fwCurrentT3 = () => chat;
+  m.win.__fwT3RunningHere = () => true;
+  m.win.__fwReplyT3 = async (_, message, files, mode) => {
+    posts.push({ message, files, mode });
+    return true;
+  };
+  vm.runInContext(section("async function sendT3Draft(", "window.__fwAttachmentsUploading ="), m.ctx);
+  m.setDraft("Keep the draft");
+  const banner = () => m.bar.children.find(el => "fwT3SteerFallback" in el.dataset);
+  return { ...m, chat, posts, banner };
+}
+
+test("full-access hints and alternate action follow the selected mode and arriving history", async () => {
+  for (const [mode, hint] of [
+    ["steer", "Full-access T3 \u00b7 Steer unavailable (Queue works)"],
+    ["auto", "Auto \u00b7 T3 queues on full-access"],
+    ["queue", "Enter queues after this turn"]
+  ]) {
+    const m = t3Composer(mode, null);
+    m.chat.tail.runtime_mode = "full-access";
+    m.win.__fwSteerQueue.render();
+    assert.equal(m.hint.textContent, hint);
+    assert.equal(m.altBtn.hidden, mode === "queue");
+    if (mode !== "queue") {
+      assert.equal(m.altBtn.textContent, "Send as Queue");
+      m.altBtn.click();
+      await settle();
+      assert.equal(m.posts[0].mode, "queue");
+    }
+  }
+});
+
+test("explicit Steer keeps text and attachments until Queue is confirmed", async () => {
+  const m = t3Composer();
+  const file = { upload_id: "upload" };
+  m.setAttachments([file]);
+  m.submit();
+  await settle();
+  assert.deepEqual(m.posts, []);
+  const banner = m.banner();
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.getAttribute("role"), "status");
+  const [, queue, dismiss] = banner.children;
+  dismiss.click();
+  assert.equal(banner.hidden, true);
+  assert.equal(press(m).stopped, true);
+  assert.equal(banner.hidden, false);
+  assert.deepEqual(m.posts, []);
+  let confirm;
+  m.win.__fwReplyT3 = (_, text, files, mode) => {
+    m.posts.push({ text, files, mode });
+    return new Promise(resolve => { confirm = resolve; });
+  };
+  queue.click();
+  queue.click();
+  assert.equal(queue.disabled, true);
+  assert.equal(m.posts.length, 1);
+  assert.equal(m.posts[0].mode, "queue");
+  assert.equal(m.posts[0].files[0], file);
+  confirm(false);
+  await settle();
+  assert.equal(queue.disabled, false);
+  assert.equal(banner.hidden, false);
+  assert.equal(m.draft.value, "Keep the draft");
+  assert.equal(m.state.attachments[0], file);
+  queue.click();
+  confirm(true);
+  await settle();
+  assert.equal(banner.hidden, true);
+  assert.equal(m.draft.value, "");
+  assert.equal(m.state.attachments.length, 0);
+});
+
+test("a stale Queue action cannot send to a different thread", () => {
+  for (const event of [true, false]) {
+    const m = t3Composer("auto");
+    press(m, { ctrlKey: false, metaKey: true });
+    const banner = m.banner();
+    m.win.__fwCurrentT3 = () => ({ id: "two" });
+    if (event) m.win.dispatchEvent({ type: "fw:active-thread-changed" });
+    banner.children[1].click();
+    assert.equal(banner.hidden, true);
+    assert.deepEqual(m.posts, []);
+    assert.equal(m.draft.value, "Keep the draft");
+  }
+});
+
+test("ordinary and legacy T3 threads still steer with Ctrl+Enter", async () => {
+  for (const mode of ["auto", "approval-required", "auto-accept-edits", null]) {
+    const m = t3Composer("queue", mode);
+    assert.match(m.altBtn.textContent, /Steer now/);
+    press(m);
+    await settle();
+    assert.equal(m.posts[0].mode, "steer");
+    assert.equal(m.banner(), undefined);
+  }
+});

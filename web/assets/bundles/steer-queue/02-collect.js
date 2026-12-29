@@ -260,7 +260,8 @@
   altBtn.addEventListener("click", () => {
     if (attachmentsUploadingNow()) return;
     if (isT3RunHere()) {
-      window.__fwSendT3?.(sendMode === "steer" ? "queue" : "steer");
+      if (isFullAccessT3()) sendFallbackQueue();
+      else window.__fwSendT3?.(sendMode === "steer" ? "queue" : "steer");
       return;
     }
     const text = draft.value.trim();
@@ -315,7 +316,8 @@
     ev.stopImmediatePropagation();
     if (ev.repeat) return;
     const text = draft.value.trim();
-    if (t3Here) window.__fwSendT3?.("steer");
+    if (t3Here && isFullAccessT3()) showT3QueueFallback(window.__fwCurrentT3());
+    else if (t3Here) window.__fwSendT3?.("steer");
     else if (text) window.__fwOrchSteer(text);
   }, true);
 
@@ -390,11 +392,8 @@
   window.__fwSteerQueueMode = () => effectiveMode();
   window.__fwSteerQueuePref = () => sendMode;
   window.__fwSteerQueue = {
+    isFullAccessT3, showT3QueueFallback, clearT3QueueFallback,
     addFollowUp, addLateSteer, rememberSteer, matchesReceipt, trackSteer, sweep, currentKey, isRunHere,
     render: () => { render(); if (needsActivePoll()) scheduleRunPoll(); else stopRunPoll(); },
     tryDrain, onStateChange, isPolling: () => runPollTimer !== null
   };
-
-  // Event-driven when idle; polls at RUN_STATE_POLL_MS only while a run or queued work is active.
-  onStateChange();
-})();

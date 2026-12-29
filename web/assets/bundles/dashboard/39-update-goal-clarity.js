@@ -361,6 +361,11 @@
     const sent = (attachments ?? owner.attachments).slice();
     const pref = requestedMode || window.__fwSteerQueuePref?.();
     const mode = pref === "queue" || pref === "steer" ? pref : "auto";
+    const controls = window.__fwSteerQueue;
+    if (mode === "steer" && controls?.isFullAccessT3?.(chat)) {
+      controls.showT3QueueFallback(chat);
+      return false;
+    }
     const submitted = inputs.map(input => input.value);
     // A user can retype the same text before the receipt arrives.
     let edited = false;
@@ -372,6 +377,7 @@
     finally {
       for (const input of inputs) input.removeEventListener?.("input", markEdited);
     }
+    controls?.clearT3QueueFallback?.(chat);
     if (sent.length) removeAttachments(sent, owner);
     if (!edited && submitted[0]?.trim() === message && window.__fwCurrentT3()?.id === chat.id
         && inputs.every((input, i) => input.value === submitted[i])) {
