@@ -5,6 +5,12 @@ from .receipt_input import (SHA, SUITES, COUNT_KEYS, FIXED_MODULES, FULL_CORE, F
     FAST_CORE_COMMANDS, CORE_LANE_FIELDS, GUI_MODULE, MODULE_STATUS, TEST_ID, RUNNER_LINE, FULL_SHA,
     InputError, clean_text, safe_path, _strict_loads, _positive)
 
+# The reader must independently establish the scope promised by verify_suites.receipt.
+CORE_CHECKS = {"rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node"}
+GUARDRAILS = {"sabotage_diff_gate", "protected_path_gate", "mutation_spot_check", "signed_junit_receipt"}
+_BAD_TOOL_STATUSES = frozenset({"INVALID", "BLOCKED", "FAIL", "FAILED", "ERROR", "NO_CHANGE",
+                                "MUTANT_SURVIVED", "BEFORE_DID_NOT_FAIL", "AFTER_FAILED"})
+
 
 def _receipt_row(data):
     try:
@@ -105,6 +111,81 @@ def _valid_seconds(record):
                                        and (record["seconds"] == 0 or _positive(record["seconds"])))
 
 
+def _successful_exit(check):
+    # The runner omits executed on normal completion. A JSON false is not exit code zero.
+    return (isinstance(check, dict) and check.get("executed", True) is True
+            and type(check.get("returncode")) is int and check["returncode"] == 0)
+
+
+def guardrail_report_contradicts_pass(name, parsed, *, expect_enabled=True, expected_status=None):
+    """Check the tool's own evidence both when producing and when reading a receipt."""
+    if (not isinstance(parsed, dict) or parsed.get("ok") is not True
+            or (expect_enabled and parsed.get("enabled") is not True)):
+        return True
+    raw_status = parsed.get("status")
+    norm_status = raw_status.strip().upper() if isinstance(raw_status, str) else None
+    want_status = "MUTANT_KILLED" if expected_status is None and name == "mutation_spot_check" else expected_status
+    bad_status = (want_status is not None and norm_status != want_status) or (raw_status is not None and (
+        norm_status is None or norm_status in _BAD_TOOL_STATUSES or (expect_enabled and norm_status == "DISABLED")))
+    bad_exit = "exit_code" in parsed and (type(parsed["exit_code"]) is not int or parsed["exit_code"] != 0)
+    bad_diff = parsed.get("violations", []) != []
+    if name == "protected_path_gate":
+        bad_diff = parsed.get("violations") != []
+    if name == "sabotage_diff_gate":
+        commits = (parsed.get("base_sha"), parsed.get("head_sha"))
+        bad_diff = parsed.get("violations") != [] or not all(
+            isinstance(s, str) and FULL_SHA.fullmatch(s) for s in commits)
+    is_mut = (want_status == "MUTANT_KILLED" or norm_status == "MUTANT_KILLED"
+              or any(k in parsed for k in ("mutant_exit_code", "baseline_exit_code", "mutation")))
+    exits = {"exit_code": 0, "mutant_exit_code": 1, "baseline_exit_code": 0}
+    bad_mut = is_mut and (norm_status != "MUTANT_KILLED" or any(
+        type(parsed.get(k)) is not int or parsed[k] != v for k, v in exits.items()))
+    return (bad_status or bad_exit or bad_diff or bad_mut or bool(parsed.get("error"))
+            or parsed.get("blocked") is True or parsed.get("no_change") is True)
+
+
+def _validate_core_pass(row, totals):
+    """Reconcile the individual commands with the single CORE discovery module."""
+    checks = row.get("checks")
+    if not isinstance(checks, list):
+        raise InputError("invalid_receipt_scope")
+    names = set()
+    actual = dict.fromkeys(COUNT_KEYS, 0)
+    guard_ran = False
+    for check in checks:
+        if not _successful_exit(check):
+            raise InputError("invalid_receipt_scope")
+        name = check.get("name")
+        if not isinstance(name, str) or name in names or (name not in CORE_CHECKS and name not in GUARDRAILS):
+            raise InputError("invalid_receipt_scope")
+        names.add(name)
+        # verify._disabled_check records a skipped supplemental command, not a test.
+        if name in GUARDRAILS and check.get("status") == "disabled":
+            if ("report" in check or "receipt" in check
+                    or any(type(check.get(k)) is not int or check[k] != int(k == "skipped") for k in COUNT_KEYS)):
+                raise InputError("invalid_receipt_scope")
+            actual["skipped"] += 1
+            continue
+        counts = _counts(check)
+        if (check.get("status", "passed") != "passed" or counts["failed"]
+                or name != "docs" and executed(counts) <= 0):
+            raise InputError("invalid_receipt_scope")
+        if name in GUARDRAILS:
+            report = check.get("report")
+            if name == "signed_junit_receipt":
+                if "report" in check or not safe_path(check.get("receipt")):
+                    raise InputError("invalid_receipt_scope")
+            elif (guardrail_report_contradicts_pass(name, report)
+                  or (name == "sabotage_diff_gate" and report["head_sha"] != row["head"])):
+                raise InputError("invalid_receipt_scope")
+            guard_ran = True
+        for key in COUNT_KEYS:
+            actual[key] += counts[key]
+    guards_required = "safety_guardrails" in row or bool(names & GUARDRAILS)
+    if not CORE_CHECKS <= names or (guards_required and not guard_ran) or actual != totals:
+        raise InputError("invalid_receipt_scope")
+
+
 def _suite_scope(row):
     selected = row.get("selected_suites")
     suites, modules = row.get("suites"), row.get("modules")
@@ -120,6 +201,14 @@ def _suite_scope(row):
     if not isinstance(lane, str) or lane not in (FULL_CORE, *FAST_CORE_COMMANDS):
         raise InputError("invalid_receipt_scope")
     fast_commands = {name: (cwd, argv) for name, cwd, argv in FAST_CORE_COMMANDS.get(lane, ())}
+    # Only full CORE can reconcile guardrail evidence with the suite totals.
+    if row["status"] == "passed" and (fast_commands or "core" not in selected):
+        checks = row.get("checks", [])
+        if ("safety_guardrails" in row or not isinstance(checks, list)
+                or any(not isinstance(check, dict) or not isinstance(check.get("name"), str)
+                       or check["name"] in GUARDRAILS for check in checks)):
+            raise InputError("invalid_receipt_scope")
+
     if fast_commands:
         count = row.get("changed_path_count")
         if (selected != ["core"] or type(count) is not int or count <= 0
@@ -147,6 +236,13 @@ def _suite_scope(row):
         if row["status"] == "passed" and module_counts[suite] and totals[suite]["ran"] == 0:
             raise InputError("invalid_receipt_scope")
 
+    # Setup is recorded separately and never contributes to test totals.
+    if "core" in selected and row["status"] == "passed" and "preflight" in row:
+        setup = row["preflight"]
+        if (not _successful_exit(setup) or setup.get("name") != "desktop_npm_ci"
+                or setup.get("status", "passed") != "passed" or _counts(setup)["failed"]):
+            raise InputError("invalid_receipt_scope")
+
     if fast_commands:
         actual = [module["name"] for module in modules]
         expected = list(fast_commands)
@@ -156,6 +252,12 @@ def _suite_scope(row):
             raise InputError("invalid_receipt_scope")
         return {"kind": "fast_core", "selected_suites": ordered, "module_counts": module_counts,
                 "changed_gui": False, **{key: row[key] for key in CORE_LANE_FIELDS}}, totals
+
+    # Legacy aggregate-only reports did not declare a lane. Failed runs may be
+    # incomplete (for example, a failed preflight) and remain readable as failures.
+    if ("core" in selected and row["status"] == "passed"
+            and ("checks" in row or "core_lane" in row or "safety_guardrails" in row)):
+        _validate_core_pass(row, totals["core"])
 
     changed_gui = changed is not None
     scope = {"kind": "full" if ordered == list(SUITES) and not changed_gui else "partial",

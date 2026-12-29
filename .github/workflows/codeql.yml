@@ -3,8 +3,27 @@ name: CodeQL
 on:
   push:
     branches: [dev, main]
+    paths:
+      - '**/*.rs'
+      - '**/*.py'
+      - '**/*.js'
+      - '**/*.cjs'
+      - '**/*.mjs'
+      - '**/*.ts'
+      - '**/*.tsx'
+      - '**/*.html'
+      - '.github/workflows/**'
   pull_request:
     branches: [dev, main]
+    paths:
+      - '**/*.py'
+      - '**/*.js'
+      - '**/*.cjs'
+      - '**/*.mjs'
+      - '**/*.ts'
+      - '**/*.tsx'
+      - '**/*.html'
+      - '.github/workflows/**'
   schedule:
     - cron: '47 6 * * 1'
   workflow_dispatch:
@@ -30,7 +49,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [javascript-typescript, python, rust]
+        # Rust takes about 18 minutes, so it runs after merge and weekly instead.
+        language: ${{ fromJSON(github.event_name == 'pull_request' && '["actions", "javascript-typescript", "python"]' || '["actions", "javascript-typescript", "python", "rust"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

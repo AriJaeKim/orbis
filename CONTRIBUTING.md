@@ -33,7 +33,9 @@ The doctor's `--json` report replaces home directory prefixes with `~`. Use `--s
 
 ## Security scanning
 
-CI runs OSV-Scanner and CodeQL on every pull request and push to `dev` and `main`. CodeQL analyzes JavaScript, TypeScript, Python and Rust. OSV-Scanner checks the committed Cargo and npm lockfiles. On pull requests, only new advisories fail the dependency check. Pushes record all advisories as code scanning alerts, and weekly and manual runs fail while any remain. Add each new lockfile to every scan step in [the OSV-Scanner workflow](.github/workflows/osv-scanner.yml).
+[OSV-Scanner](.github/workflows/osv-scanner.yml) discovers tracked `Cargo.lock` and `package-lock.json` files on every pull request and push to `dev` and `main`. Pull requests fail on new advisories. Pushes record alerts, and weekly and manual runs fail on any advisory. Scanner errors fail the check.
+
+[CodeQL](.github/workflows/codeql.yml) checks GitHub Actions, JavaScript, TypeScript and Python on matching changes. Push, weekly and manual scans also analyze Rust.
 
 ## Auditable release builds
 

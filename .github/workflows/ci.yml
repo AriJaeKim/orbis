@@ -22,6 +22,7 @@ jobs:
       web: ${{ steps.paths.outputs.web }}
       python: ${{ steps.paths.outputs.python }}
       ci: ${{ steps.paths.outputs.ci }}
+      macos: ${{ steps.paths.outputs.macos }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
         if: github.event_name == 'pull_request' && github.base_ref != 'main'
@@ -34,7 +35,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          rust=false desktop_frontend=false desktop_tauri=false web=false python=false ci=false
+          rust=false desktop_frontend=false desktop_tauri=false web=false python=false ci=false macos=false
           # Compare the tested merge tree to its first parent. Treat renames as
           # delete + add, and run everything for unknown paths or uncertain bases.
           paths="$RUNNER_TEMP/changed-paths"
@@ -56,9 +57,18 @@ jobs:
                 .github/*) ci=true ;;
                 *) ci=true ;;
               esac
+              # Mac runners are scarce. Rust (Linux) already compiles the web, docs and
+              # tools files embedded in the daemon. Unlisted paths still run the Mac job.
+              case "$path" in
+                rust/*|desktop/src-tauri/*|.github/workflows/*) macos=true ;;
+                install.sh|tests/test_macos_install.py) macos=true ;;
+                web/*|docs/*|desktop/*|android/*|ios/*|mobile/*|examples/*|tests/*|tools/*|.github/*) ;;
+                *.md|*.cmd|*.ps1|LICENSE|NOTICE|VERSION|llms.txt|.gitignore) ;;
+                *) macos=true ;;
+              esac
             done < "$paths"
           else
-            ci=true
+            ci=true macos=true
           fi
           {
             echo "rust=$rust"
@@ -67,6 +77,7 @@ jobs:
             echo "web=$web"
             echo "python=$python"
             echo "ci=$ci"
+            echo "macos=$macos"
           } >> "$GITHUB_OUTPUT"
 
   smoke:
@@ -270,8 +281,8 @@ jobs:
   # execute deterministic Mac-specific checks on the native runner.
   macos-compat:
     needs: changes
-    # fw-daemon embeds web assets in the native binary.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.python == 'true') }}
+    # A skipped job still reports this check name, and GitHub counts it as passing.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.macos == 'true') }}
     name: macOS compatibility
     runs-on: macos-latest
     timeout-minutes: 30

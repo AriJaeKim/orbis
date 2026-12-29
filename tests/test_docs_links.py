@@ -27,6 +27,7 @@ class SlugTests(unittest.TestCase):
         self.assertEqual(cdl.slugify("`code` and [link](x.md)"), "code-and-link")
         self.assertEqual(cdl.slugify("A & B -- C"), "a--b----c")
         self.assertEqual(cdl.slugify("snake_case **bold**"), "snake_case-bold")
+        self.assertEqual(cdl.slugify("See [guide](docs/example(v2).md) here"), "see-guide-here")
 
 
 class CheckerTests(unittest.TestCase):
@@ -71,6 +72,73 @@ class CheckerTests(unittest.TestCase):
             "tools/x.py": "pass\n",
         })
         self.assertEqual(r["broken"], [])
+
+    def test_inline_code_cannot_define_an_html_anchor(self):
+        r = self.run_check({
+            "README.md": "[example](docs/A.md#example) [real](docs/A.md#real)\n",
+            "docs/A.md": 'Use `<a id="example"></a>`. <a name="real"></a>\n',
+        })
+        self.assertEqual([b["target"] for b in r["broken"]], ["docs/A.md#example"])
+
+    def test_balanced_parentheses_in_link_destinations(self):
+        r = self.run_check({
+            "README.md": '[a](docs/example(v2).md) [b](docs/example(v2).md#ok "Title") '
+                         '[c](docs/missing(a(b)).md) [d](<docs/file (v2).md>)\n',
+            "docs/example(v2).md": "# Ok\n",
+            "docs/file (v2).md": "# Also ok\n",
+            "docs/missing(a(b": "A truncated destination must not count.\n",
+        })
+        self.assertEqual(r["links"], 4)
+        self.assertEqual([b["target"] for b in r["broken"]], ["docs/missing(a(b)).md"])
+
+    def test_escaped_parentheses_are_part_of_the_destination(self):
+        r = self.run_check({
+            "README.md": r"[a](docs/missing\(.md) [b](docs/end\).md) [c](docs/v(2\)).md)"
+                         "\n" r"[ref]: docs/ref\(v2\).md" "\n",
+            "docs/end).md": "# End\n",
+            "docs/v(2)).md": "# Nested\n",
+            "docs/ref(v2).md": "# Reference\n",
+        })
+        self.assertEqual(r["links"], 4)
+        self.assertEqual([b["target"] for b in r["broken"]], ["docs/missing(.md"])
+
+    def test_multiline_code_spans_hide_examples_but_preserve_real_anchors(self):
+        r = self.run_check({
+            "README.md": '[fake](#example) [real](#real)\n'
+                         'Show ``code with ` inside\n'
+                         '<a id="example"></a> [ignored](missing.md)\n'
+                         'end`` <a id="real"></a> [missing](other.md)\n',
+        })
+        self.assertEqual(r["links"], 3)
+        self.assertEqual([(b["line"], b["target"]) for b in r["broken"]], [(1, "#example"), (4, "other.md")])
+
+    def test_unmatched_ticks_do_not_mask_links_in_other_paragraphs(self):
+        r = self.run_check({"README.md": "unclosed `span\n\n[real](missing.md) `end\n"})
+        self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
+
+    def test_escaped_backticks_do_not_open_code_spans(self):
+        r = self.run_check({
+            "README.md": r"Escaped \` [real](missing.md) \`" "\n"
+                         r"Two slashes \\`[example](ignored.md)`" "\n",
+        })
+        self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
+        self.assertEqual(r["links"], 1)
+
+    def test_code_spans_do_not_cross_markdown_blocks(self):
+        for start, boundary in (("- ", "- "), ("1. ", "2. "), ("  + ", "  * "),
+                                ("", "> "), ("", "---\n"), ("> - ", "> - ")):
+            with self.subTest(start=start, boundary=boundary):
+                r = self.run_check({"README.md": f"{start}open `span\n{boundary}[real](missing.md) `end\n"})
+                self.assertEqual([b["target"] for b in r["broken"]], ["missing.md"])
+
+    def test_code_spans_cannot_hide_a_link_in_another_table_row(self):
+        for edge in ("|", ""):
+            with self.subTest(edge=edge):
+                rows = ["Name | Link", ":--- | ---:", "one | `open",
+                        "two | [real](missing.md) `end", "three | `[example](ignored.md)`"]
+                r = self.run_check({"README.md": "\n".join(f"{edge}{row}{edge}" for row in rows)})
+                self.assertEqual(r["links"], 1)
+                self.assertEqual([(b["line"], b["target"]) for b in r["broken"]], [(4, "missing.md")])
 
     def test_json_cli_and_exit_code(self):
         tmp, root = make_repo({"README.md": "[x](gone.md)\n"})

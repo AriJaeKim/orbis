@@ -1,8 +1,13 @@
 """Static and structural checks for the dependency and code scanning workflows."""
 
+import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import subprocess
+import tempfile
+import textwrap
 import unittest
 
 try:
@@ -16,10 +21,8 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 OSV = WORKFLOWS / "osv-scanner.yml"
 CODEQL = WORKFLOWS / "codeql.yml"
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+@[0-9a-f]{40}$")
-LOCKFILE_LOOP_RE = re.compile(r"for lockfile in \\\n(.*?)\n\s*do\n", re.DOTALL)
 IMAGE_RE = re.compile(
-    r"(?m)^  OSV_IMAGE: ghcr\.io/google/osv-scanner-action@sha256:[0-9a-f]{64}(?:\s+#.*)?$")
-STATUS_GUARD = "if (( status != 0 && status != 1 )); then"
+    r"(?m)^ +OSV_IMAGE: ghcr\.io/google/osv-scanner-action@sha256:[0-9a-f]{64}(?:\s+#.*)?$")
 SCAN_PERMISSIONS = {"actions": "read", "contents": "read", "security-events": "write"}
 
 
@@ -27,14 +30,9 @@ def text_of(path):
     return path.read_text(encoding="utf-8")
 
 
-def steps_of(path):
-    """Map each named step to its text, without needing a YAML parser."""
-    steps = {}
-    for block in re.split(r"(?m)^(?=      - |  [\w-]+:$|  # )", text_of(path)):
-        name = re.match(r"      - name: (.+)\n", block)
-        if name:
-            steps.setdefault(name.group(1), []).append(block)
-    return steps
+def scan_script():
+    block = text_of(OSV).split("        run: |\n", 1)[1]
+    return textwrap.dedent(re.split(r"(?m)^ {0,9}\S", block, maxsplit=1)[0])
 
 
 def tracked_lockfiles():
@@ -85,60 +83,94 @@ class SecurityWorkflowTextTests(unittest.TestCase):
     def test_osv_does_not_filter_by_changed_paths(self):
         self.assertNotRegex(text_of(OSV), r"(?m)^\s*paths(?:-ignore)?:")
 
-    def test_every_scan_covers_every_committed_lockfile(self):
+    def test_discovery_covers_every_committed_lockfile(self):
         expected = tracked_lockfiles()
         self.assertTrue(expected)
-        loops = LOCKFILE_LOOP_RE.findall(text_of(OSV))
-        self.assertEqual(len(loops), 3, "base, pull request and full scans")
-        for loop in loops:
-            found = loop.replace("\\", " ").split()
-            self.assertEqual(set(found), expected)
-            for lockfile in found:
-                self.assertTrue((ROOT / lockfile).is_file(), lockfile)
+        command = next(line.strip() for line in scan_script().splitlines()
+                       if line.strip().startswith("git ls-files "))
+        args = shlex.split(command.split(" > ", 1)[0])
+        self.assertEqual(args[:4], ["git", "ls-files", "-z", "--"])
+        paths = subprocess.check_output(args, cwd=ROOT).decode("utf-8").split("\0")
+        self.assertEqual(set(filter(None, paths)), expected)
+        for path in expected:
+            self.assertTrue((ROOT / path).is_file(), path)
 
-    def test_osv_runs_the_digest_pinned_image(self):
+    def test_osv_permissions_image_and_upload(self):
         text = text_of(OSV)
         self.assertRegex(text, IMAGE_RE)
-        self.assertEqual(text.count("docker run "), 5)
-        self.assertEqual(text.count('"$OSV_IMAGE"'), 5)
-        self.assertNotIn("google/osv-scanner-action/", text)
-        self.assertNotRegex(text, r"--output=|--gh-annotations")
-
-    def test_only_exit_codes_0_and_1_are_accepted(self):
-        text = text_of(OSV)
+        self.assertIn('"$OSV_IMAGE"', text)
+        self.assertIn('"$GITHUB_WORKSPACE:/src:ro"', text)
         self.assertNotIn("continue-on-error", text)
-        self.assertEqual(text.count("|| status=$?"), 5)
-        self.assertEqual(text.count(STATUS_GUARD), 5)
-        steps = steps_of(OSV)
-        for name in ("Scan the base", "Scan the pull request", "Scan lockfiles",
-                     "Report new advisories", "Report advisories"):
-            (step,) = steps[name]
-            guard = step[step.index(STATUS_GUARD):]
-            self.assertRegex(guard, r'^[^\n]+\n\s+echo "::error::[^\n]+\n\s+exit 1\n\s+fi\n')
-        for name in ("Report new advisories", "Report advisories"):
-            self.assertIn('exit "$status"', steps[name][0])
-        uploads = steps["Upload to code scanning"]
-        self.assertEqual(len(uploads), 2)
-        for upload in uploads:
-            self.assertIn("steps.report.outputs.completed == 'true'", upload)
-            self.assertIn("category: osv-scanner\n", upload)
+        self.assertIn("steps.scan.outputs.completed == 'true'", text)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
+        self.assertIn("FAIL_ON_VULN: ${{ github.event_name != 'push' }}", text)
+        for path in (OSV, CODEQL):
+            self.assertIn("    permissions:\n      actions: read\n      contents: read\n"
+                          "      security-events: write\n", text_of(path))
 
-    def test_base_scan_skips_lockfiles_the_base_lacks(self):
-        (step,) = steps_of(OSV)["Scan the base"]
-        self.assertIn('if [[ -f "$lockfile" ]]; then lockfiles+=', step)
-        self.assertRegex(step, r"if \(\( \$\{#lockfiles\[@\]\} == 0 \)\); then\n"
-                               r"\s+echo '\{\"results\":\[\]\}' > [^\n]+old-results\.json\"\n"
-                               r"\s+exit 0\n")
 
-    def test_fork_uploads_are_skipped_and_job_permissions_are_minimal(self):
-        pull_request_upload, full_upload = steps_of(OSV)["Upload to code scanning"]
-        guard = "github.event.pull_request.head.repo.full_name == github.repository"
-        self.assertIn(guard, pull_request_upload)
-        self.assertNotIn(guard, full_upload)
-        block = ("    permissions:\n      actions: read\n      contents: read\n"
-                 "      security-events: write\n")
-        self.assertEqual(text_of(OSV).count(block), 2)
-        self.assertEqual(text_of(CODEQL).count(block), 1)
+BASH = (Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe" if os.name == "nt"
+        else shutil.which("bash"))
+
+
+@unittest.skipUnless(BASH and Path(BASH).is_file(), "Bash is required for the OSV step")
+class OsvScanTests(unittest.TestCase):
+    def run_scan(self, **overrides):
+        # Run the actual step in an empty directory with offline Git and Docker fixtures.
+        fixture = r"""
+git() {
+  if [[ $1 == checkout ]]; then revision=${!#}; return; fi
+  [[ $1 == ls-files ]] || exit 90
+  if [[ $DISCOVERY != 0 ]]; then return "$DISCOVERY"; fi
+  if [[ $revision == 'HEAD^1' ]]; then return 0; fi
+  printf '%s\0' Cargo.lock 'nested dir/package-lock.json'
+}
+docker() {
+  printf '<%s>' "$@"
+  echo
+  if [[ $* == *'/root/osv-scanner'* ]]; then return "$SCANNER"; fi
+  return "$REPORTER"
+}
+revision=merge
+"""
+        env = dict(os.environ, RUNNER_TEMP=".", GITHUB_WORKSPACE=".", GITHUB_OUTPUT="outputs",
+                   GITHUB_EVENT_NAME="pull_request", GITHUB_SHA="merge", OSV_IMAGE="fixture",
+                   FAIL_ON_VULN="true", DISCOVERY="0", SCANNER="0", REPORTER="0")
+        env.update(overrides)
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([BASH, "-s"], input=fixture + scan_script(), cwd=directory,
+                                    env=env, text=True, capture_output=True, timeout=30)
+            outputs = Path(directory, "outputs")
+            completed = outputs.is_file() and outputs.read_text().strip() == "completed=true"
+            old = Path(directory, "osv/old.json")
+            return result, completed, old.read_text().strip() if old.exists() else None
+
+    def test_pull_request_compares_empty_base_and_new_lockfiles(self):
+        result, completed, old = self.run_scan(SCANNER="1", REPORTER="1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(completed)
+        self.assertEqual(old, '{"results":[]}')
+        self.assertIn("<--lockfile=Cargo.lock><--lockfile=nested dir/package-lock.json>", result.stdout)
+        self.assertIn("<--old=/out/old.json>", result.stdout)
+        self.assertIn("<--new=/out/new.json>", result.stdout)
+        self.assertIn("<--fail-on-vuln=true>", result.stdout)
+
+    def test_push_reports_without_comparing(self):
+        result, completed, old = self.run_scan(GITHUB_EVENT_NAME="push", FAIL_ON_VULN="false")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(completed)
+        self.assertIsNone(old)
+        self.assertNotIn("--old=", result.stdout)
+        self.assertIn("<--fail-on-vuln=false>", result.stdout)
+
+    def test_discovery_scanner_and_reporter_errors_stop_upload(self):
+        for stage in ("DISCOVERY", "SCANNER", "REPORTER"):
+            with self.subTest(stage=stage):
+                result, completed, _ = self.run_scan(**{stage: "127"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(completed)
+                if stage == "DISCOVERY":
+                    self.assertNotIn("/root/osv-", result.stdout)
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
@@ -154,17 +186,10 @@ class SecurityWorkflowStructureTests(unittest.TestCase):
         self.assertEqual(set(triggers), {"push", "pull_request", "schedule", "workflow_dispatch"})
         for event in ("push", "pull_request"):
             self.assertEqual(triggers[event], {"branches": ["dev", "main"]})
-        self.assertEqual(set(document["jobs"]), {"pull-request", "full"})
-        for job in document["jobs"].values():
-            self.assertEqual(job["permissions"], SCAN_PERMISSIONS)
-
-    def test_osv_pull_requests_compare_with_the_base(self):
-        document, _ = self.load(OSV)
-        steps = {step.get("name"): step for step in document["jobs"]["pull-request"]["steps"]}
-        report = steps["Report new advisories"]["run"]
-        self.assertIn("--old=/out/old-results.json", report)
-        self.assertIn("--new=/out/new-results.json", report)
-        self.assertIn("--fail-on-vuln=true", report)
+        job = document["jobs"]["scan"]
+        self.assertEqual(job["permissions"], SCAN_PERMISSIONS)
+        self.assertEqual(job["steps"][0]["with"]["fetch-depth"], 2)
+        self.assertEqual(job["steps"][1]["run"].strip(), scan_script().strip())
 
     def test_codeql(self):
         document, triggers = self.load(CODEQL)
@@ -172,8 +197,10 @@ class SecurityWorkflowStructureTests(unittest.TestCase):
         self.assertEqual(set(triggers), {"push", "pull_request", "schedule", "workflow_dispatch"})
         job = document["jobs"]["analyze"]
         self.assertEqual(job["permissions"], SCAN_PERMISSIONS)
-        self.assertEqual(job["strategy"]["matrix"]["language"],
-                         ["javascript-typescript", "python", "rust"])
+        languages = job["strategy"]["matrix"]["language"]
+        self.assertIn("github.event_name == 'pull_request'", languages)
+        self.assertIn('["actions", "javascript-typescript", "python"]', languages)
+        self.assertIn('["actions", "javascript-typescript", "python", "rust"]', languages)
 
 
 if __name__ == "__main__":

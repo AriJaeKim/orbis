@@ -17,157 +17,75 @@ concurrency:
   group: osv-scanner-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Results go to RUNNER_TEMP so that no committed file can replace them.
-env:
-  OSV_IMAGE: ghcr.io/google/osv-scanner-action@sha256:126ac5c936e5bb0180f012faec3e6916e57fcf505dc333c6b5024fa9f7c19de9  # v2.8.1
-
-# Add each new lockfile to all three scan steps.
 jobs:
-  # Fails only on advisories the pull request adds, so existing ones do not block it.
-  pull-request:
-    if: github.event_name == 'pull_request'
-    name: New dependency advisories
+  scan:
+    name: Dependency advisories
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read
       contents: read
       security-events: write
+    env:
+      OSV_IMAGE: ghcr.io/google/osv-scanner-action@sha256:126ac5c936e5bb0180f012faec3e6916e57fcf505dc333c6b5024fa9f7c19de9  # v2.8.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Check out the base of the merge
-        run: git checkout --force HEAD^1
-      - name: Scan the base
+      # Pull requests fail only on advisories they add. Pushes record alerts without
+      # failing. Weekly and manual runs fail while any advisory remains.
+      - name: Scan committed lockfiles
+        id: scan
+        shell: bash
+        env:
+          FAIL_ON_VULN: ${{ github.event_name != 'push' }}
         run: |
-          mkdir -p "$RUNNER_TEMP/osv"
-          lockfiles=()
-          for lockfile in \
-            rust/Cargo.lock \
-            desktop/src-tauri/Cargo.lock \
-            desktop/package-lock.json \
-            mobile/package-lock.json
-          do
-            # A pull request can add or move a lockfile that the base does not have.
-            if [[ -f "$lockfile" ]]; then lockfiles+=("--lockfile=$lockfile"); fi
-          done
-          if (( ${#lockfiles[@]} == 0 )); then
-            echo '{"results":[]}' > "$RUNNER_TEMP/osv/old-results.json"
-            exit 0
+          set -euo pipefail
+          # Results stay outside the checkout so that no committed file can replace them.
+          out="$RUNNER_TEMP/osv"
+          mkdir -p "$out"
+          osv() {
+            local entrypoint=$1 status=0
+            shift
+            docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$out:/out" -w /src \
+              --entrypoint "/root/$entrypoint" "$OSV_IMAGE" "$@" || status=$?
+            # 0 is clean and 1 is advisories found. Anything else means the tool failed.
+            if (( status > 1 )); then
+              echo "::error::$entrypoint failed with exit code $status."
+              exit 1
+            fi
+            return "$status"
+          }
+          scan() {
+            local path args=()
+            # Keep discovery under errexit so a Git error cannot look like an empty tree.
+            git ls-files -z -- Cargo.lock '*/Cargo.lock' package-lock.json '*/package-lock.json' > "$out/lockfiles"
+            while IFS= read -r -d '' path; do
+              args+=("--lockfile=$path")
+            done < "$out/lockfiles"
+            if (( ${#args[@]} == 0 )); then
+              echo '{"results":[]}' > "$out/$1"
+              return
+            fi
+            osv osv-scanner scan source --format=json --output-file="/out/$1" "${args[@]}" || true
+          }
+          report=(--new=/out/new.json)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git checkout --quiet --force HEAD^1
+            scan old.json
+            git checkout --quiet --force "$GITHUB_SHA"
+            report+=(--old=/out/old.json --output-files='gh-annotations:#stderr')
           fi
-          status=0
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/osv:/out" -w /src \
-            --entrypoint /root/osv-scanner "$OSV_IMAGE" \
-            scan source --format=json --output-file=/out/old-results.json "${lockfiles[@]}" || status=$?
-          # 0 is clean and 1 is advisories found. Anything else means the scan failed.
-          if (( status != 0 && status != 1 )); then
-            echo "::error::OSV-Scanner failed with exit code $status."
-            exit 1
-          fi
-      - name: Check out the pull request merge
-        run: git checkout --force "$GITHUB_SHA"
-      - name: Scan the pull request
-        run: |
-          mkdir -p "$RUNNER_TEMP/osv"
-          lockfiles=()
-          for lockfile in \
-            rust/Cargo.lock \
-            desktop/src-tauri/Cargo.lock \
-            desktop/package-lock.json \
-            mobile/package-lock.json
-          do
-            lockfiles+=("--lockfile=$lockfile")
-          done
-          status=0
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/osv:/out" -w /src \
-            --entrypoint /root/osv-scanner "$OSV_IMAGE" \
-            scan source --format=json --output-file=/out/new-results.json "${lockfiles[@]}" || status=$?
-          # 0 is clean and 1 is advisories found. Anything else means the scan failed.
-          if (( status != 0 && status != 1 )); then
-            echo "::error::OSV-Scanner failed with exit code $status."
-            exit 1
-          fi
-      - name: Report new advisories
-        id: report
-        run: |
-          status=0
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/osv:/out" -w /src \
-            --entrypoint /root/osv-reporter "$OSV_IMAGE" \
-            --old=/out/old-results.json \
-            --new=/out/new-results.json \
-            --output-files=sarif:/out/results.sarif \
-            --output-files='gh-annotations:#stderr' \
-            --output-files='table:#stdout' \
-            --fail-on-vuln=true || status=$?
-          if (( status != 0 && status != 1 )); then
-            echo "::error::OSV reporter failed with exit code $status."
-            exit 1
-          fi
+          scan new.json
+          found=0
+          osv osv-reporter "${report[@]}" --output-files=sarif:/out/results.sarif \
+            --output-files='table:#stdout' --fail-on-vuln="$FAIL_ON_VULN" || found=$?
           echo "completed=true" >> "$GITHUB_OUTPUT"
-          exit "$status"
+          exit "$found"
       # Fork pull requests get a read-only token. Annotations still show there.
       - name: Upload to code scanning
-        if: ${{ !cancelled() && steps.report.outputs.completed == 'true' && github.event.pull_request.head.repo.full_name == github.repository }}
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
-        with:
-          sarif_file: ${{ runner.temp }}/osv/results.sarif
-          category: osv-scanner
-
-  # Pushes record alerts. Weekly and manual runs also fail on any advisory.
-  full:
-    if: github.event_name != 'pull_request'
-    name: All dependency advisories
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Scan lockfiles
-        run: |
-          mkdir -p "$RUNNER_TEMP/osv"
-          lockfiles=()
-          for lockfile in \
-            rust/Cargo.lock \
-            desktop/src-tauri/Cargo.lock \
-            desktop/package-lock.json \
-            mobile/package-lock.json
-          do
-            lockfiles+=("--lockfile=$lockfile")
-          done
-          status=0
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/osv:/out" -w /src \
-            --entrypoint /root/osv-scanner "$OSV_IMAGE" \
-            scan source --format=json --output-file=/out/results.json "${lockfiles[@]}" || status=$?
-          # 0 is clean and 1 is advisories found. Anything else means the scan failed.
-          if (( status != 0 && status != 1 )); then
-            echo "::error::OSV-Scanner failed with exit code $status."
-            exit 1
-          fi
-      - name: Report advisories
-        id: report
-        run: |
-          status=0
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/osv:/out" -w /src \
-            --entrypoint /root/osv-reporter "$OSV_IMAGE" \
-            --new=/out/results.json \
-            --output-files=sarif:/out/results.sarif \
-            --output-files='table:#stdout' \
-            --fail-on-vuln=${{ github.event_name != 'push' }} || status=$?
-          if (( status != 0 && status != 1 )); then
-            echo "::error::OSV reporter failed with exit code $status."
-            exit 1
-          fi
-          echo "completed=true" >> "$GITHUB_OUTPUT"
-          exit "$status"
-      - name: Upload to code scanning
-        if: ${{ !cancelled() && steps.report.outputs.completed == 'true' }}
+        if: ${{ !cancelled() && steps.scan.outputs.completed == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
         with:
           sarif_file: ${{ runner.temp }}/osv/results.sarif

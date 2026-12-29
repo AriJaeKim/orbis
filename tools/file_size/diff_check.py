@@ -65,7 +65,7 @@ def unpaired(old, new):
 
 def hunks(base, tree, old, new):
     diff = git("--literal-pathspecs", "diff", "-M", "--text", "--no-ext-diff", "--no-textconv",
-               "--no-color", "-U0", base.oid, tree.oid, "--", *sorted({old, new}))
+               "--no-color", "-U0", base.oid, tree.oid, "--", *sorted({old, new}), env=tree.env)
     removed, added = [], []
     expected = None
     for line in diff.split(b"\n"):

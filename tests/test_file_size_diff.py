@@ -218,6 +218,37 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             verify(old, new, NOW)
 
+    def test_classic_worker_imports_use_the_production_cap(self):
+        helper = "web/tests/lib/live.js"
+        old = self.tree({helper: "x\n" * 500, "web/tests/first.js": ""})
+        new = self.tree({"web/index.js": 'new Worker("tests/worker.js")',
+                         "web/tests/worker.js": 'importScripts("first.js", "lib/live.js?v=1")'})
+        self.assertEqual(new.caps["web/tests/first.js"], 500)
+        verify(old, new, NOW)
+        with self.assertRaisesRegex(ValueError, "live.js: 501 exceeds 500"):
+            verify(new, self.tree({helper: "x\n" * 501}), NOW)
+
+    def test_worker_in_imported_script_uses_the_parent_worker_url(self):
+        old = self.tree({"tests/live.js": "x\n" * 501})
+        new = self.tree({"app.js": 'new Worker("tests/parent.js")',
+                         "tests/parent.js": 'importScripts("../shared/loader.js")',
+                         "shared/loader.js": 'new Worker("child.js")',
+                         "shared/child.js": "",
+                         "tests/child.js": 'importScripts("live.js")'})
+        with self.assertRaisesRegex(ValueError, "live.js: 501 exceeds 500"):
+            verify(old, new, NOW)
+
+    def test_module_worker_imports_keep_nested_worker_base_despite_sibling(self):
+        old = self.tree({"tests/child.js": "x\n" * 501})
+        for load in ('import "../shared/loader.js"', 'import("../shared/loader.js")'):
+            with self.subTest(load=load):
+                new = self.tree({"app.js": 'new Worker("tests/parent.js", {type: "module"})',
+                                 "tests/parent.js": load,
+                                 "shared/loader.js": 'new Worker("child.js")',
+                                 "shared/child.js": ""})
+                with self.assertRaisesRegex(ValueError, "child.js: 501 exceeds 500"):
+                    verify(old, new, NOW)
+
     def run_gate(self, candidate, *mode):
         command = [
             sys.executable, "-I", "-B", "-X", "utf8", "-c",

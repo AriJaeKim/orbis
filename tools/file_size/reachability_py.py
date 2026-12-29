@@ -37,7 +37,7 @@ def module(g, dotted, roots, run=False, relative=False, inherited=None):
     found = False
     for root in roots:
         folder = path(root, parts[0])
-        local |= any(p.startswith(folder + "/") for p in g.blobs)
+        local |= folder in g.directories
         for end in range(1, len(parts)):
             init = path(root, *parts[:end], "__init__.py")
             if init in g.blobs:
@@ -50,7 +50,7 @@ def module(g, dotted, roots, run=False, relative=False, inherited=None):
             if candidate in g.blobs:
                 found = True
                 g.promote(candidate, python_roots=inherited)
-        if not run and any(p.startswith(leaf + "/") for p in g.blobs):
+        if not run and leaf in g.directories:
             found = True
     if local and not found:
         g.dynamic(f"unresolved module {dotted}")
@@ -118,9 +118,16 @@ def value(node, env):
     return None
 
 
-def scan(g, name, source, cwd="."):
+def optional_import(g, target, inherited):
+    for p in (target + ".py", path(target, "__init__.py")):
+        if p in g.blobs:
+            g.promote(p, python_roots=inherited)
+
+
+def scan(g, name, source, cwd=".", *, inherited=None):
     tree = ast.parse(source, filename=name)
-    inherited = g.python_roots.get(name, set()).copy()
+    if inherited is None:
+        inherited = g.python_roots.get(name, set()).copy()
     aliases = defaultdict(set)
     aliases["__import__"].add("__import__")
     owners = {}
@@ -291,25 +298,23 @@ def scan(g, name, source, cwd="."):
                 inherited.add(directory)
             else:
                 g.dynamic("sys.path")
-    roots = {".", dirname(name), cwd or "."} | inherited
+    roots = sorted({".", dirname(name), cwd or "."} | inherited)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for item in node.names:
-                module(g, item.name, roots, inherited=inherited)
+                g.visit(module, item.name, roots, inherited=inherited)
         if isinstance(node, ast.ImportFrom):
             search = roots
             if node.level:
                 search = {path(dirname(name), *([".."] * (node.level - 1)))}
-            module(g, node.module, search, relative=bool(node.level), inherited=inherited)
+            g.visit(module, node.module, search, relative=bool(node.level), inherited=inherited)
             for item in node.names:
                 if item.name == "*":
                     continue
                 leaf = (node.module or "").replace(".", "/")
                 for root in search:
                     target = path(root, leaf, item.name)
-                    for p in (target + ".py", path(target, "__init__.py")):
-                        if p in g.blobs:
-                            g.promote(p, python_roots=inherited)
+                    g.visit(optional_import, target, inherited)
 
     def shell_command(script, directory):
         from .reachability_shell import scan as scan_shell
@@ -388,13 +393,13 @@ def scan(g, name, source, cwd="."):
                     g.dynamic("subprocess executable")
                 else:
                     # POSIX shell=True supplies the command as a single -c operand.
-                    command(g, name, [executable, "-c", argv], directory)
+                    g.visit(command, name, [executable, "-c", argv], directory)
                 return
             if isinstance(argv, str):
                 argv = shlex.split(argv)
             if executable is not None and isinstance(argv, (tuple, list)) and argv:
                 argv = [executable, *argv[1:]]
-            command(g, name, argv if isinstance(argv, (list, tuple)) else [], directory)
+            g.visit(command, name, argv if isinstance(argv, (list, tuple)) else [], directory)
         elif target.startswith("subprocess."):
             g.dynamic("subprocess call")
         elif method in LOAD:
@@ -414,7 +419,7 @@ def scan(g, name, source, cwd="."):
                     arg = package + arg
                 if method in {"__import__", "import_module"} and arg in SENSITIVE_MODULES:
                     g.dynamic(f"{arg} import")
-                module(g, arg, roots, run=method == "run_module", inherited=inherited)
+                g.visit(module, arg, roots, run=method == "run_module", inherited=inherited)
             else:
                 g.resolve([path(root, arg) for root in roots], python_roots=inherited)
 
