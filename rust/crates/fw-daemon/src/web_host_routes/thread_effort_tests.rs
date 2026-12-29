@@ -117,6 +117,12 @@ fn thread_effort_support_follows_each_models_own_levels() {
         assert_eq!(supported_thread_effort(Some(level), model, "auto", &Value::Null), expected, "{level} on {model:?}");
     }
     assert_eq!(supported_thread_effort(None, Some("gpt-6.3-astra"), "codex", &Value::Null), None);
+    let providers = json!({"antigravity": {"models": [
+        "gemini-helium", {"id":"google/gemini-helium","supported_effort_levels":["low"]}
+    ]}});
+    let allowed = |id| supported_thread_effort(Some("high"), Some(id), "agy", &providers);
+    assert_eq!(allowed("gemini-helium:high").as_deref(), Some("high"));
+    assert_eq!(allowed("google/gemini-helium"), None);
 }
 
 /// A task rule moves the prompt to another model, so the level is checked against that model.
@@ -291,8 +297,8 @@ fn a_recorded_scheduled_turn_without_a_provider_ignores_the_saved_effort() {
         (false, false, true, "claude", Some("high")),
         (true, false, true, "claude", None),
         (true, true, true, "claude", None),
-        // The thread's provider is unavailable, so the schedule picks another one.
-        (true, true, false, "codex", None),
+        // The new provider uses the admitted route level, not the thread's saved high.
+        (true, true, false, "codex", Some("medium")),
     ] {
         cfg.scheduled_turn = scheduled;
         cfg.schedule_auto = auto;

@@ -44,11 +44,15 @@ pub(crate) fn valid_catalog_id(id: &str) -> bool {
         && !id.eq_ignore_ascii_case("unknown")
 }
 
+fn row_id(row: &Value) -> Option<&str> {
+    row.as_str().or_else(|| row["id"].as_str())
+}
+
 // Validate the provider's actual offer separately from automatic tier ownership.
 // An explicit transport can expose another family's model without making it
 // eligible for automatic selection on that transport.
 fn offered(row: &Value) -> Option<(&str, Option<&[Value]>)> {
-    let id = row.as_str().or_else(|| row["id"].as_str())?;
+    let id = row_id(row)?;
     if row.get("enabled").is_some_and(|v| v != true)
         || !valid_catalog_id(id)
         || crate::model_catalog_routes::is_denied_model(id)
@@ -98,6 +102,23 @@ fn configured_models(provider: ProviderKind, providers: &Value) -> Option<&Value
     provider_entry(providers, provider)
         .and_then(|p| p.get("models"))
         .filter(|rows| !rows.as_array().is_some_and(Vec::is_empty))
+}
+
+pub(super) fn configured_id<'a>(
+    providers: &Value,
+    provider: ProviderKind,
+    id: &'a str,
+    base: &'a str,
+) -> &'a str {
+    if id != base
+        && configured_models(provider, providers)
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.iter().filter_map(row_id).any(|v| v.eq_ignore_ascii_case(id)))
+    {
+        id
+    } else {
+        base
+    }
 }
 
 fn candidates(provider: ProviderKind, providers: &Value) -> impl Iterator<Item = Candidate<'_>> {

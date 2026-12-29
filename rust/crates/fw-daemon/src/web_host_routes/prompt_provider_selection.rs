@@ -246,8 +246,7 @@ pub(super) fn supported_thread_effort(
     saved
         .filter(|level| {
             if let (Some(model), Some(kind)) = (model, schedule_runner::admission::cloud_kind(provider))
-                && (!crate::dispatch_eval::catalog_allows(providers, kind, model, Some(level))
-                    || !crate::dispatch_eval::effort_matrix::offers_level(kind, model, level))
+                && !crate::dispatch_eval::effort_matrix::offers_level(providers, kind, model, level)
             {
                 return false;
             }

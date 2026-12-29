@@ -104,17 +104,23 @@ pub(super) fn discovery() -> impl Fn(P) -> Option<ProviderDiscovery> {
 }
 
 /// Explicit request levels must be served verbatim, including provider-specific levels.
-pub(crate) fn offers_level(provider: P, id: &str, level: &str) -> bool {
-    discovery()(provider).is_none_or(|catalog| {
-        catalog
-            .models
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(id))
-            .is_some_and(|m| {
+pub(crate) fn offers_level(providers: &Value, provider: P, id: &str, level: &str) -> bool {
+    // The CLI accepts qualified Gemini names and effort suffixes. Prefer exact
+    // metadata in each source so an alias cannot bypass its own restrictions.
+    let base = match provider {
+        P::Antigravity if fw_core::direct_cli_runner::is_helium(id) => "gemini-helium",
+        P::Antigravity if fw_core::direct_cli_runner::is_carbon(id) => "gemini-4-carbon",
+        _ => id,
+    };
+    let configured = models::configured_id(providers, provider, id, base);
+    models::catalog_allows(providers, provider, configured, Some(level))
+        && discovery()(provider).is_none_or(|catalog| {
+            let lookup = |key: &str| catalog.models.iter().find(|m| m.id.eq_ignore_ascii_case(key));
+            lookup(id).or_else(|| lookup(base)).is_some_and(|m| {
                 m.supported_effort_levels.is_empty()
                     || m.supported_effort_levels.iter().any(|v| v == level)
             })
-    })
+        })
 }
 
 /// [`served`] against the provider's current discovery cache.
