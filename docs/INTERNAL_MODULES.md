@@ -19,7 +19,6 @@ When you wire a module, remove it from that file and from this page.
 | `connectors` | Connector configuration rules and outbound notification boundaries | A sink or work tracker implementation and consent to send data out |
 | `curated_memory` | Per-session memory snapshots and staged updates | A decision on how it relates to the daemon's project memory store |
 | `diagnostics` | Redacted support bundle export | Nothing new. `fleet-watch diagnostics` ships its own exporter, so one of the two should be retired |
-| `diff_helpers` | Diff excerpts and Git patch path parsing | A review surface that renders excerpts |
 | `jira_adf` | Jira rich text to and from Markdown | A Jira client |
 | `pulse_spectrum` | A telemetry snapshot for visual display | A route and a view |
 | `rag_directory` | A display-safe tree of indexed folders | A route and a view |

@@ -13,7 +13,6 @@
       "connectors",
       "curated_memory",
       "diagnostics",
-      "diff_helpers",
       "jira_adf",
       "pulse_spectrum",
       "rag_directory",
