@@ -1,5 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Image, View } from 'react-native';
+import { boundCards, type ApprovalController } from './approvalController';
+import { InteractionCard } from './InteractionCard';
+import { messages as approvalMessages } from '../api/humanApprovals';
 import type { ThreadPage, ThreadSummary } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { scoped, type DestinationReads } from '../routeRegistry';
@@ -23,7 +26,8 @@ function formatCount(value: number | null | undefined): string {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : UNKNOWN;
 }
 
-export function ConsoleScreen({ view, controller, active, refreshing }: {
+export function ConsoleScreen({ view, controller, active, refreshing, approvals }: {
+  approvals?: ApprovalController;
   view: HostView; controller: HostController; active: boolean; refreshing: boolean;
 }) {
   const { client, snapshot, connection, threadId, boxes } = view;
@@ -50,6 +54,7 @@ export function ConsoleScreen({ view, controller, active, refreshing }: {
 
   const refreshAll = () => {
     void controller.refresh();
+    void approvals?.refresh();
     if (connection === 'offline') void listing.refresh();
     refreshThread.current?.();
   };
@@ -64,7 +69,7 @@ export function ConsoleScreen({ view, controller, active, refreshing }: {
         onPress={() => void controller.select(thread.id)} />)}
     </Card>}
     {activeThread && outbox && <Conversation key={activeThread.id} client={client} thread={activeThread} active={active}
-      live={live} tail={view.tail} shiftScroll={delta => shiftScroll.current?.(delta)}
+      approvals={approvals} live={live} tail={view.tail} shiftScroll={delta => shiftScroll.current?.(delta)}
       previews={previews} refreshThread={refreshThread} outbox={outbox} />}
     {boxes.filter(box => !threads.some(thread => thread.id === box.threadId))
       .map(box => <UnlistedDeliveries key={box.threadId} outbox={box} live={live} />)}
@@ -86,7 +91,20 @@ function ImageGroup({ previews, id, count }: { previews: ThreadPreviews; id: str
   </View>;
 }
 
-function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox }: {
+function ThreadApprovals({ controller, thread }: { controller: ApprovalController; thread: string }) {
+  const state = useSyncExternalStore(controller.subscribe, controller.snapshot);
+  const cards = boundCards(state.cards, thread);
+  if (!cards.length && !['stale_request', 'approval_not_found', 't3_refused', 'owner_session_required']
+    .includes(state.issue ?? '')) return null;
+  return <>
+    {state.stopped && <Copy tone="error">{approvalMessages.replies_stopped}</Copy>}
+    {state.issue && state.issue !== 'replies_stopped' && <Copy tone="error">{approvalMessages[state.issue]}</Copy>}
+    {cards.map(card => <InteractionCard key={controller.key(card)} {...{ controller, card }} />)}
+  </>;
+}
+
+function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox, approvals }: {
+  approvals?: ApprovalController;
   shiftScroll: (delta: number) => void;
   active: boolean; live: boolean; tail: ThreadPage | null;
   previews: ThreadPreviews;
@@ -158,6 +176,7 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
       {item.error && <Button label="Copy text to draft" disabled={!!draft} onPress={() => outbox.copyToDraft(item.id)} />}
       <Button label="Dismiss" onPress={() => outbox.dismiss(item.id)} />
     </View>)}
+    {active && approvals && thread.id.startsWith('t3:') && <ThreadApprovals controller={approvals} thread={thread.id} />}
     <Field label="Prompt" multiline value={draft} onChangeText={outbox.edit} />
     <Button label={!live ? 'Queue prompt' : prompt || steering || queue.length ? 'Send follow-up' : 'Send prompt'} selected
       disabled={!draft.trim()} onPress={() => outbox.submit(revision, data?.at(-1)?.id)} />

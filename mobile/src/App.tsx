@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { fetch } from 'expo/fetch';
+import { randomUUID } from 'expo-crypto';
+import { requireOptionalNativeModule } from 'expo';
+import { humanApprovals, type OwnerTransport } from './api/humanApprovals';
+import { ApprovalController } from './screens/approvalController';
+import { ApprovalsScreen } from './screens/ApprovalsScreen';
 import * as SecureStore from 'expo-secure-store';
 import { AppState, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -23,6 +28,7 @@ const KEYCHAIN_OPTIONS: SecureStore.SecureStoreOptions = {
 // The active host's saved token, for testing it without typing it again.
 const store = createConnectionStore(SecureStore, KEYCHAIN_OPTIONS);
 const controller = new HostController(() => openMobileStorage(SecureStore, KEYCHAIN_OPTIONS));
+const owner = requireOptionalNativeModule<OwnerTransport>('orbis-owner');
 const THEME_KEY = 'orbis.theme';
 const ROUTE_KEY = 'orbis.destination';
 const testConnection = async (connection: Connection) => {
@@ -45,6 +51,22 @@ export default function App() {
   const hosts = useSyncExternalStore(controller.subscribe, controller.snapshot);
   const colors = paletteFor(theme);
   const { active, foreground, status } = hosts;
+  const approvals = useMemo(() => active && new ApprovalController(active.key,
+    humanApprovals(active.profile.url, owner), randomUUID), [active?.key, active?.profile.url]);
+  useEffect(() => {
+    if (!approvals) return;
+    const sync = () => {
+      const host = controller.snapshot();
+      const current = host.foreground && !host.switchingTo && host.active?.key === approvals.hostKey;
+      approvals.activate(current && host.active?.connection === 'live', current && host.active?.connection === 'offline');
+    };
+    const unsubscribe = controller.subscribe(sync);
+    sync();
+    return () => { unsubscribe(); approvals.activate(false); };
+  }, [approvals]);
+  useEffect(() => {
+    if (tab === 'Approvals' || tab === 'Chats') void approvals?.refresh();
+  }, [tab, approvals]);
   const reads = useMemo(() => {
     if (!active) return;
     const { key, profile } = active;
@@ -99,9 +121,10 @@ export default function App() {
           {active && <HeldPrompts key={'held:' + active.key} view={active} controller={controller} />}
           <View style={styles.fill}>
             {active && <View key={'chats:' + active.key} style={tab === 'Chats' ? styles.fill : styles.hidden}>
-              <ConsoleScreen view={active} controller={controller} refreshing={hosts.refreshing}
+              <ConsoleScreen view={active} controller={controller} refreshing={hosts.refreshing} approvals={approvals}
                 active={tab === 'Chats' && foreground} />
             </View>}
+            {approvals && tab === 'Approvals' && <ApprovalsScreen key={approvals.hostKey} controller={approvals} />}
             {tab === 'Settings' && <SettingsScreen {...{ hosts, controller, theme }} test={testConnection}
               loadSaved={store.load} setTheme={changeTheme} />}
             {!active && tab !== 'Settings' && <Page title={tab}><Copy>{NOT_CONNECTED}</Copy>

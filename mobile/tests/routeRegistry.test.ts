@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { destinationReads, projectsFrom, restoreDestination, scoped, tabs, workFrom } from '../src/routeRegistry';
 
 test('five destinations, Settings and safe restoration', () => {
-  assert.deepEqual(tabs, ['Home', 'Chats', 'Work', 'Fleet', 'Usage']);
+  assert.deepEqual(tabs, ['Home', 'Chats', 'Approvals', 'Work', 'Fleet', 'Usage']);
   for (const tab of [...tabs, 'Settings']) assert.equal(restoreDestination(tab), tab);
   assert.equal(restoreDestination('Console'), 'Chats');
   assert.equal(restoreDestination('Monitor'), 'Usage');

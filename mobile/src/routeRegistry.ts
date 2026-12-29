@@ -3,7 +3,7 @@ import { InvalidDaemonResponse, parseBacklog } from './api/contracts';
 import { DAEMON_REQUEST_TIMEOUT_MS, type DaemonFetch } from './api/daemonClient';
 import { V1_CLIENT, V1_ROUTES } from './generated/v1-client';
 
-export const tabs = ['Home', 'Chats', 'Work', 'Fleet', 'Usage'] as const;
+export const tabs = ['Home', 'Chats', 'Approvals', 'Work', 'Fleet', 'Usage'] as const;
 export type Destination = typeof tabs[number] | 'Settings';
 export function restoreDestination(name: string | null): Destination {
   if (name === 'Console') return 'Chats';

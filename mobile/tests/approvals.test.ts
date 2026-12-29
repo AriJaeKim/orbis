@@ -1,0 +1,292 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { humanApprovals, OwnerError, type OwnerTransport } from '../src/api/humanApprovals';
+import type { ApprovalCard, ApprovalSecretMetadata } from '../src/generated/v1-approvals';
+import { ApprovalController, boundCards, validReply } from '../src/screens/approvalController';
+
+const origin = 'https://daemon.example:7443';
+const id = 't3r-' + 'a'.repeat(48);
+const tuple = { revision: 'd'.repeat(64), action_sha256: 'b'.repeat(64),
+  attemptId: '12345678-1234-4123-8123-123456789012' };
+const card: ApprovalCard = {
+  id, action_sha256: tuple.action_sha256, revision: tuple.revision, thread_id: 'abc', project_id: 'project',
+  run_id: 'run', requested_at: 'now', requested_by: 'agent', state: 'pending',
+  body: { kind: 'approval', title: 'Test', action: 'Run', scope: 'once', target: 'file', effect: 'read',
+    allowed: ['decline'] },
+};
+const secret: ApprovalSecretMetadata = { request_id: 'sec_' + 'a'.repeat(32), label: 'Test', hint: 'Hint',
+  created_at: 'now', expires_at: 'later', delivery: 'file' };
+const reply = { kind: 'approval', decision: 'decline' } as const;
+const input = { ...tuple, reply };
+const signal = new AbortController().signal;
+const receipt = { ...tuple, ok: true, id, status: 'recorded' };
+const ok = (data: unknown) => ({ status: 200, data });
+const error = (status: number, code: string) => ({ status, data: { error: { code } } });
+const list = { ok: true, pending: [{ id: 'apr-1', title: 'Test', summary: 'Summary', risk: 'low' }],
+  t3: { items: [card], status: 'ok', truncated: true } };
+type Request = Parameters<OwnerTransport['request']>;
+function fixture() {
+  const calls: Request[] = [];
+  const cancelled: string[] = [];
+  const f = {
+    calls, cancelled, stopped: false, list,
+    post: async (): ReturnType<OwnerTransport['request']> => ok(receipt),
+    transport: {
+      async request(...args: Request) {
+        calls.push(args);
+        const [, url, options] = args;
+        if (options.method === 'POST') return f.post();
+        if (url.endsWith('/estop')) return ok({ active: f.stopped });
+        if (url.endsWith('/secrets/pending')) return ok({ ok: true, pending: [secret] });
+        return ok(f.list);
+      },
+      cancel(key: string) { cancelled.push(key); },
+    },
+  };
+  const api = humanApprovals(origin, f.transport);
+  const controller = new ApprovalController('host', api, () => tuple.attemptId);
+  async function activate() {
+    controller.activate(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  return { f, api, controller, activate };
+}
+
+test('missing native session and private HTTP never start a request', async () => {
+  const { f } = fixture();
+  const absent = humanApprovals(origin);
+  assert.equal(absent.unavailable, 'owner_session_unavailable');
+  await assert.rejects(absent.list(signal), { code: 'owner_session_unavailable' });
+  for (const url of ['http://192.168.1.1', 'http://evil.example', 'https://example.org/path', 'https://a@localhost']) {
+    await assert.rejects(humanApprovals(url, f.transport).list(signal), { code: 'untrusted_connection' });
+  }
+  assert.equal(f.calls.length, 0);
+  await humanApprovals('http://127.0.0.1:7777', f.transport).list(signal);
+  assert.equal(f.calls[0][1], 'http://127.0.0.1:7777/v1/approvals');
+});
+
+test('owner requests bind generated routes, exact bodies, origin and native session options', async () => {
+  const { f, api } = fixture();
+  await api.list(signal);
+  await api.secrets(signal);
+  await api.respond(id, input, signal);
+  await api.check(id, input, signal);
+  f.post = async () => ok({ ok: true, request_id: secret.request_id, status: 'submitted' });
+  await api.secret(secret.request_id, { value: 'fixture' }, signal);
+  f.post = async () => ok({ ok: true, request_id: secret.request_id, status: 'cancelled' });
+  await api.secret(secret.request_id, undefined, signal);
+  assert.deepEqual(f.calls.map(([, url, o]) => [url.slice(origin.length), o.body && JSON.parse(o.body)]), [
+    ['/v1/approvals', undefined], ['/v1/secrets/pending', undefined],
+    ['/v1/approvals/' + id + '/respond', input], ['/v1/approvals/' + id + '/check', tuple],
+    ['/v1/secrets/' + secret.request_id + '/submit', { value: 'fixture' }],
+    ['/v1/secrets/' + secret.request_id + '/cancel', {}],
+  ]);
+  for (const [, url, opts] of f.calls) {
+    assert.equal(new URL(url).origin, origin);
+    assert.deepEqual(opts.headers, { Origin: origin, 'Content-Type': 'application/json' });
+    assert.equal(opts.credentials, 'same-origin');
+    assert.equal(opts.redirect, 'error');
+    assert.equal(opts.cache, 'no-store');
+    assert.equal(opts.timeoutMs, 25000);
+  }
+});
+
+test('rejects wrong domains, malformed identifiers and oversized Unicode bodies before transport', async () => {
+  const { f, api } = fixture();
+  for (const bad of ['apr-1', secret.request_id, id.toUpperCase(), id.slice(1), id + '/', id + '?']) {
+    await assert.rejects(api.respond(bad, input, signal), OwnerError);
+    await assert.rejects(api.check(bad, tuple, signal), OwnerError);
+  }
+  for (const bad of [id, 'sec_X', secret.request_id + 'f', 'apr-1']) {
+    await assert.rejects(api.secret(bad, undefined, signal), OwnerError);
+  }
+  await assert.rejects(api.secret(secret.request_id, { value: '猫'.repeat(22000) }, signal), OwnerError);
+  await assert.rejects(api.respond(id, { ...input, reply: { ...reply, feedback: 'x'.repeat(32768) } }, signal));
+  await assert.rejects(api.check(id, { ...tuple, attemptId: 'a'.repeat(1024) }, signal));
+  assert.equal(f.calls.length, 0);
+});
+
+test('only matching T3 thread sees card, both views share synchronous lock and exact attempt', async () => {
+  const { f, controller: c, activate } = fixture();
+  await activate();
+  assert.equal(c.snapshot().truncated, true);
+  assert.equal(c.snapshot().pending?.[0].id, 'apr-1');
+  for (const thread of ['main-console', 'abc', 't3:abcd']) assert.deepEqual(boundCards([card], thread), []);
+  const [same] = boundCards(c.snapshot().cards, 't3:abc');
+  assert.equal(c.respond(same, { kind: 'approval', decision: 'accept' }), undefined);
+  const first = c.respond(same, reply);
+  assert.equal(c.attempt(card)?.state, 'sending');
+  assert.equal(c.respond(card, reply), undefined);
+  assert.equal(c.canReply(card), false);
+  await first;
+  assert.equal(c.attempt(card)?.state, 'recorded');
+  assert.equal(f.calls.filter(([, url]) => url.endsWith('/respond')).length, 1);
+  assert.notEqual(c.key(card), c.key({ ...card, revision: 'c'.repeat(64) }));
+  assert.notEqual(c.key(card), c.key({ ...card, action_sha256: 'e'.repeat(64) }));
+  assert.notEqual(c.key(card), new ApprovalController('other', fixture().api, () => '').key(card));
+});
+
+for (const scenario of ['202', 'network', '503', 'receipt mismatch', 'busy', 'conflict']) {
+  test(scenario + ' permits only check, including after refresh', async () => {
+    const { f, controller: c, activate } = fixture();
+    await activate();
+    f.post = async () => {
+      if (scenario === 'network') throw new Error('private detail');
+      if (scenario === '503') return error(503, 't3_rpc_unavailable');
+      if (scenario === 'busy') return error(429, 'reply_busy');
+      if (scenario === 'conflict') return error(409, 'attempt_conflict');
+      if (scenario === 'receipt mismatch') return ok({ ...receipt, attemptId: 'other' });
+      return { status: 202, data: { ...receipt, status: 'sending' } };
+    };
+    await c.respond(card, reply);
+    assert.deepEqual(c.attempt(card), { id, ...tuple, state: 'unconfirmed' });
+    await c.refresh();
+    assert.equal(c.respond(card, reply), undefined);
+    f.post = async () => ok(receipt);
+    const check = c.check(c.key(card));
+    assert.equal(c.check(c.key(card)), undefined);
+    await check;
+    assert.equal(c.attempt(card)?.state, 'recorded');
+    assert.deepEqual(f.calls.filter(([, , o]) => o.method === 'POST').map(([, url, o]) =>
+      [url.split('/').pop(), JSON.parse(o.body!)]), [['respond', input], ['check', tuple]]);
+  });
+}
+
+test('background, disconnect or switch aborts, wipes, ignores late confirmation and never queues', async () => {
+  const { f, controller: c, activate } = fixture();
+  await activate();
+  let draft = 'private';
+  c.onWipe(() => { draft = ''; });
+  let finish!: (r: ReturnType<typeof ok>) => void;
+  f.post = () => new Promise(resolve => { finish = resolve; });
+  const pending = c.respond(card, reply);
+  c.activate(false, true);
+  assert.equal(draft, '');
+  assert.equal(c.snapshot().issue, 'offline');
+  assert.equal(c.snapshot().cards.length, 0);
+  assert.equal(c.respond(card, reply), undefined);
+  assert.deepEqual(f.cancelled, [f.calls.at(-1)![0]]);
+  finish(ok(receipt));
+  await pending;
+  await activate();
+  assert.equal(c.attempt(card)?.state, 'unconfirmed');
+  assert.equal(f.calls.filter(([, , o]) => o.method === 'POST').length, 1);
+  assert.equal(JSON.stringify(c.snapshot()).includes('private'), false);
+});
+
+test('ESTOP disables reply and secret entry, leaving cancel enabled and locked while pending', async () => {
+  const { f, controller: c, activate } = fixture();
+  f.stopped = true;
+  await activate();
+  assert.equal(c.snapshot().stopped, true);
+  assert.equal(c.canReply(card), false);
+  await c.secret(secret, 'never send');
+  f.post = async () => ok({ ok: true, status: 'cancelled', request_id: secret.request_id });
+  const pending = c.secret(secret);
+  assert.equal(c.canSecret(secret, true), false);
+  await pending;
+  assert.deepEqual(c.snapshot().secrets, []);
+  assert.deepEqual(f.calls.filter(([, , o]) => o.method === 'POST').map(([, , o]) => o.body), ['{}']);
+});
+
+test('T3 secrets and missing enrollment never offer replies, native summary survives', async () => {
+  const { f, controller: c, activate } = fixture();
+  const external: ApprovalCard = { ...card, body: { kind: 'secret', delivery: 't3_only', label: 'Test', hint: '' } };
+  f.list = { ...list, t3: { ...list.t3, items: [external] } };
+  await activate();
+  assert.equal(c.canReply(external), false);
+  f.list.t3.status = 'needs_enrollment';
+  await c.refresh();
+  assert.equal(c.snapshot().section, 'needs_enrollment');
+  assert.deepEqual(c.snapshot().cards, []);
+  assert.deepEqual(c.snapshot().pending, list.pending);
+});
+
+test('question validation binds modes, required answers and option ids', () => {
+  const q = { text: 'Pick', options: [{ id: 'a', label: 'A', description: '' }], required: true, allow_text: false };
+  const question: ApprovalCard = { ...card, body: { kind: 'question', questions: [
+    { ...q, id: 'one', mode: 'single' }, { ...q, id: 'many', mode: 'multiple' },
+    { ...q, id: 'free', mode: 'text', allow_text: true },
+  ] } };
+  const one = { kind: 'single', question_id: 'one', option_id: 'a' } as const;
+  const many = { kind: 'multiple' as const, question_id: 'many', option_ids: ['a'] };
+  const free = { kind: 'text', question_id: 'free', text: 'answer' } as const;
+  assert.ok(validReply(question, { kind: 'question', answers: [one, many, free] }));
+  for (const answers of [[one], [one, many, free, one], [one, many, { ...free, text: ' ' }],
+    [one, { ...many, option_ids: ['a', 'a'] }, free], [{ ...one, option_id: 'other' }, many, free]]) {
+    assert.equal(validReply(question, { kind: 'question', answers }), false);
+  }
+});
+
+test('session loss clears drafts and changed cards lose stale controls', async () => {
+  const { f, controller: c, activate } = fixture();
+  await activate();
+  f.post = async () => error(409, 't3_thread_transferred');
+  await c.respond(card, reply);
+  assert.equal(c.snapshot().issue, 'stale_request');
+  assert.equal(c.canReply(card), false);
+  await c.refresh();
+  let wiped = false;
+  c.onWipe(() => { wiped = true; });
+  f.post = async () => error(403, 'owner_session_ended');
+  await c.respond(card, reply);
+  assert.equal(c.snapshot().issue, 'owner_session_required');
+  assert.equal(wiped, true);
+  assert.equal(c.snapshot().secrets, undefined);
+});
+
+test('25 second deadline cancels a hung native request and retains check-only recovery', async t => {
+  const { f, controller: c, activate } = fixture();
+  await activate();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.post = () => new Promise(() => {});
+  const pending = c.respond(card, reply);
+  t.mock.timers.tick(24999);
+  assert.equal(f.cancelled.length, 0);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.deepEqual(f.cancelled, [f.calls.at(-1)![0]]);
+  assert.equal(c.attempt(card)?.state, 'unconfirmed');
+  assert.equal(c.snapshot().issue, 'offline');
+  assert.equal(c.canReply(card), false);
+});
+
+test('malformed T3 section leaves the native summary intact', async () => {
+  const { f, controller: c, activate } = fixture();
+  f.list = { ...list, t3: { ...list.t3, items: [{ ...card, id: 'apr-1' }] } };
+  await activate();
+  assert.deepEqual(c.snapshot().cards, []);
+  assert.deepEqual(c.snapshot().pending, list.pending);
+  assert.equal(c.snapshot().section, 't3_unavailable');
+});
+
+test('known owner failures map to safe messages without echoing server details', async () => {
+  const { f, api } = fixture();
+  for (const [status, code, mapped = code] of [
+    [401, 'expired', 'owner_session_required'], [403, 'owner_session_ended', 'owner_session_required'],
+    [403, 'owner_enrollment_required', 'needs_enrollment'], [403, 'untrusted_connection'],
+    [403, 't3_refused'], [404, 'approval_not_found'], [409, 'stale_request'],
+    [409, 'review_in_t3', 'stale_request'], [409, 't3_thread_transferred', 'stale_request'],
+    [409, 'attempt_conflict'], [429, 'reply_busy'], [503, 'replies_stopped'], [503, 't3_rpc_unavailable'],
+    [503, 't3_unavailable'], [503, 't3_writer_elsewhere'], [503, 'state_unavailable'], [503, 'auth_unavailable'],
+  ] as const) {
+    f.post = async () => ({ status, data: { error: { code, message: 'sensitive' } } });
+    await assert.rejects(api.respond(id, input, signal), e =>
+      e instanceof OwnerError && e.code === mapped && !e.message.includes('sensitive'));
+  }
+});
+
+test('secret submission cannot be queued or survive background in controller state', async () => {
+  const { f, controller: c, activate } = fixture();
+  await activate();
+  f.post = () => new Promise(() => {});
+  const sending = c.secret(secret, 'memory-only');
+  assert.equal(c.canSecret(secret, false), false);
+  assert.equal(JSON.stringify(c.snapshot()).includes('memory-only'), false);
+  c.activate(false);
+  await sending;
+  assert.equal(c.snapshot().secrets, undefined);
+  assert.deepEqual(f.cancelled, [f.calls.at(-1)![0]]);
+  await activate();
+  assert.equal(f.calls.filter(([, , opts]) => opts.method === 'POST').length, 1);
+});
