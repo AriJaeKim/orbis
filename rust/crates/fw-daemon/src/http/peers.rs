@@ -36,8 +36,12 @@ fn result_id(query: &str) -> Option<&str> {
 }
 
 pub(super) fn local_transfer(head: &Head<'_>) -> bool {
-    head.method == "POST" && matches!(head.query,
-        Some("scope=thread_proxy" | "scope=t3_mirror" | "scope=t3_resume" | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget"))
+    match (head.method, head.query) {
+        ("GET", Some(q)) => matches!(q.split(['=', '&']).next(), Some("compact" | "summary" | "fields")),
+        ("POST", Some("scope=thread_proxy" | "scope=t3_mirror" | "scope=t3_resume"
+            | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget")) => true,
+        _ => false,
+    }
 }
 
 pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&LiveServices>) -> Response {
@@ -534,14 +538,15 @@ pub(super) fn respond(
         return error(503, "balance_unavailable");
     };
     // The dashboard polls this. Answer from memory, before any settings read.
-    if head.method == "GET" && head.query.is_none() {
+    if head.method == "GET" && (head.query.is_none() || local_transfer(head)) {
+        let snapshot = || live.and_then(|l| crate::t3_handoff::view(l, b.linked()));
+        let t3 = crate::t3_handoff::ViewCache::selected(head.query, snapshot);
         let mut peers = b.views();
         let config_sync = b.config_sync_view(&mut peers);
         let peer_identity = toggles
             .and_then(|store| crate::peer_identity::keys::HostKeyStore::load_public_view_cached(store.state_dir()));
         return json_response(200, &json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,
-            "peer_identity":peer_identity,
-            "t3":live.and_then(|l| crate::t3_handoff::view(l, b.linked()))}));
+            "peer_identity":peer_identity, "t3":match t3 { Ok(view) => view, Err(response) => return response }}));
     }
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
     if local_transfer(head) {

@@ -140,6 +140,7 @@ mod rag_rebuild;
 pub mod rag_sqlite;
 pub mod rag_telemetry;
 pub mod rag_vector_provider;
+mod read_view;
 pub mod regression;
 pub mod repo_updater;
 mod resource_telemetry;

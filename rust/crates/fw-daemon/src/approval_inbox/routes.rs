@@ -1,5 +1,6 @@
 //! `/v1/approvals` HTTP handlers over [`ApprovalInboxStore`], ready for route hookup.
 use super::*;
+use crate::read_view::ReadView;
 use fw_http_proto::{Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 
 pub(super) fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
@@ -61,9 +62,15 @@ pub fn respond_approval_list(
     query: Option<&str>,
     store: Option<&ApprovalInboxStore>,
 ) -> Response {
-    if let Some(resp) = preflight(matches!(method, "GET" | "HEAD"), LIST_METHODS, query) {
+    if let Some(resp) = preflight(matches!(method, "GET" | "HEAD"), LIST_METHODS, None) {
         return resp;
     }
+    let view = match ReadView::parse(query, &[
+        "id", "revision", "category", "risk", "title", "summary", "requested_by", "requested_at", "state",
+    ]) {
+        Ok(view) => view,
+        Err(response) => return response,
+    };
     let Some(store) = store else {
         return error(HTTP_UNAVAILABLE, "endpoint_unavailable");
     };
@@ -72,10 +79,42 @@ pub fn respond_approval_list(
             HTTP_OK,
             &json!({
                 "schema_version": SCHEMA_VERSION, "ok": true, "count": pending.len(),
-                "pending": pending.iter().map(ApprovalRecord::to_wire).collect::<Vec<_>>(),
+                "pending": pending.iter().map(|record| {
+                    let mut row = record.to_wire();
+                    view.project(&mut row, &["id", "revision", "risk", "title", "state"], &["id", "risk", "title"]);
+                    row
+                }).collect::<Vec<_>>(),
             }),
         ),
         Err(err) => map_error(&err, ""),
+    }
+}
+
+#[test]
+fn inbox_views_preserve_full_and_reject_invalid_queries() {
+    let dir = crate::storage::tests::TempDir::new("inbox-views");
+    let store = ApprovalInboxStore::new(dir.path().to_owned());
+    let record = store.enqueue_approval(NewApproval {
+        category: ApprovalCategory::ProdDeploy, risk: ApprovalRisk::High,
+        title: "Deploy".into(), summary: "Review this deployment".into(), requested_by: "CI".into(),
+    }, 1000).unwrap();
+    let get = |q| respond_approval_list("GET", q, Some(&store));
+    let full = get(None);
+    assert_eq!(full.body, json_response(200, &json!({
+        "schema_version":SCHEMA_VERSION, "ok":true, "count":1, "pending":[record.to_wire()]
+    })).body);
+    for q in ["compact=1", "summary=1", "fields=id"] {
+        let res = get(Some(q));
+        assert_eq!(res.status, 200);
+        assert!(res.body.len() < full.body.len());
+        let body: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(body["pending"][0]["id"], record.id);
+        if q == "fields=id" {
+            assert_eq!(body["pending"][0], json!({"id":record.id}));
+        }
+    }
+    for q in ["fields=", "fields=id,id", "fields=unknown", "summary=no", "compact=1&compact=1"] {
+        assert_eq!(get(Some(q)).status, 400);
     }
 }
 

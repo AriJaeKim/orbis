@@ -49,6 +49,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl ViewCache {
+    /// Select only within the local dashboard's t3 section. Never change the cached snapshot.
+    pub(crate) fn selected(
+        query: Option<&str>,
+        snapshot: impl FnOnce() -> Option<Value>,
+    ) -> std::result::Result<Option<Value>, fw_http_proto::Response> {
+        use crate::read_view::ReadView;
+        let mode = ReadView::parse(query, &["local_node", "checkpoints", "threads"])?;
+        Ok(snapshot().map(|mut value| {
+            if matches!(mode, ReadView::Summary) {
+                return json!({
+                    "local_node":value["local_node"],
+                    "checkpoint_count":value["checkpoints"].as_array().map(Vec::len),
+                    "thread_count":value["threads"].as_array().map(Vec::len),
+                });
+            }
+            mode.project(&mut value, &["local_node", "checkpoints"], &[]);
+            value
+        }))
+    }
+
     /// Takeovers must not be submitted once this is set.
     pub(crate) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
@@ -187,6 +207,32 @@ pub(crate) fn receive(
     let result = runtime::receive(live, b, sender, message);
     reload_rows(live);
     result
+}
+
+#[test]
+fn handoff_views_preserve_full_and_reject_invalid_queries() {
+    let live = LiveServices::new();
+    {
+        let mut state = lock(&live.t3_view.state);
+        state.node = Some("local".into());
+        state.rows = Some(Vec::new());
+        state.threads = Some(json!([{"title":"long thread title ".repeat(50)}]));
+    }
+    let get = |query| ViewCache::selected(query, || view(&live, true));
+    let full = get(None).unwrap().unwrap();
+    assert_eq!(full, json!({"local_node":"local","checkpoints":[],
+        "threads":[{"title":"long thread title ".repeat(50)}]}));
+    for query in ["compact=1", "summary=1", "fields=local_node"] {
+        let selected = get(Some(query)).unwrap().unwrap();
+        assert!(selected.to_string().len() < full.to_string().len());
+        assert_eq!(selected["local_node"], "local");
+        assert!(selected.get("threads").is_none());
+    }
+    assert_eq!(get(Some("summary=1")).unwrap().unwrap()["thread_count"], 1);
+    assert_eq!(get(None).unwrap().unwrap(), full);
+    for query in ["compact=yes", "summary=2", "fields=private", "fields=threads&scope=local"] {
+        assert_eq!(get(Some(query)).unwrap_err().status, 400);
+    }
 }
 
 #[cfg(test)]
