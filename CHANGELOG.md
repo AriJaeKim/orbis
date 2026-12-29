@@ -2,9 +2,19 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [0.8.1] - 2026-12-29
+
+**Before you upgrade:** `0.8.1` is a drop-in patch release over `0.8.0` with no on-disk schema or peer-wire breaking changes. See the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-081) for upgrade and rollback steps.
+
+### Routing, model catalog & pacing
+
+- **Sundowned stale model IDs & updated routing chains:** Removed deprecated model IDs from the default catalog and fallback chains, refreshed default provider/model catalogs, and aligned effort-tier selections across Auto dispatch and Settings.
+- **Explicit 5-hour reserve & pre-reset burn pacing:** Clarified `reserve_5h_pct` (`Keep free (5h) %`) semantics alongside the 85% hard cap and `pre_reset_burn_window_mins`, updated `burn_mode_models` defaults, and tightened `auto_routing_rules` keyword matching.
+- **Local ONNX GLiClass decision guards:** Hardened `/v1/auto/classify` confidence thresholds, ambiguous-prompt `low_confidence` fallback, and high-risk category routing guards (`review_qa` and `testing_verification` restricted to cloud providers).
+
 ## [0.8.0] - 2026-12-28
 
-**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so peer metadata reconciliation stays consistent alongside backlog-claim failover and signed configuration sync. See the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
+**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so peer metadata reconciliation stays consistent alongside backlog-claim failover and signed configuration sync. See the [v0.8.0 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.8.0/docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
 
 ### Linked computers & failover
 
