@@ -93,7 +93,6 @@ fn pool() -> &'static pool::Pool {
 fn send_once(pool: &'static pool::Pool, dir: &Path, port: u16) -> Result<Value, Failure> {
     let options = Delivery {
         port, mode: DeliveryMode::Queue, request_id: None, retry_only: false, recheck: None,
-        waiting: false,
     };
     send_with(pool, dir, THREAD, "hello", options, || {
         Some(client::LocalClient::fixture("fixture-only"))
@@ -148,7 +147,7 @@ fn an_emergency_stop_during_preparation_sends_nothing() {
     let pool = pool();
     let options = Delivery {
         port: server.port, mode: DeliveryMode::Queue, request_id: None, retry_only: false,
-        recheck: None, waiting: false,
+        recheck: None,
     };
     let sent = send_with(pool, dir.path(), THREAD, "hello", options, || {
         pool.close();
@@ -172,7 +171,7 @@ fn the_caller_is_asked_before_an_emergency_stop_is_reported() {
     };
     let options = Delivery {
         port: server.port, mode: DeliveryMode::Queue, request_id: None, retry_only: false,
-        recheck: Some(&recheck), waiting: false,
+        recheck: Some(&recheck),
     };
     let sent = send_with(pool, dir.path(), THREAD, "hello", options, || panic!("the session is warm"));
     assert_eq!((sent, asked.get()), (Err(Failure::NotSendable), 1));

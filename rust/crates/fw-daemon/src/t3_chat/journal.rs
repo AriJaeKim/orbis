@@ -147,7 +147,6 @@ mod tests {
             request_id: Some("draft-example-key"),
             retry_only: false,
             recheck: None,
-            waiting: false,
         }
     }
     fn sent(_: Vec<u8>) -> Result<Value, DeliveryError> {

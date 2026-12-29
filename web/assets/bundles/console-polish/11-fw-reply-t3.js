@@ -75,6 +75,7 @@
       const refusal = {
         t3_runtime_restricted: "T3 declined this thread’s access level. Send from the thread in T3.",
         t3_thread_not_sendable: "T3 cannot accept this send mode right now. Check for a pending question, or choose Auto or Queue.",
+        t3_interaction_required: "T3 is waiting for an answer in this thread. Answer it in T3 first. Not sent.",
         t3_send_unavailable: "T3 could not start the send. Check the local T3 connection and try again.",
         t3_local_runtime_unavailable: "The local T3 connection changed. Reconnect and try again.",
         t3_state_unavailable: "Orbis could not check for an open T3 question. Reconnect and try again.",

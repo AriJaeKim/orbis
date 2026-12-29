@@ -1,8 +1,9 @@
 //! Mailbox delivery into a T3 thread, reported as a closed set of outcomes.
 use super::{
-    Delivery, DeliveryError, DeliveryMode, LiveServices, Path, Value, active_question, bridge,
+    Delivery, DeliveryError, DeliveryMode, LiveServices, Path, Value, bridge,
     cache, deliver, journal, local_runtime, open, sendable, valid,
 };
+use crate::t3_pending::{Interaction, interaction};
 use fw_contract::delivery::DeliveryCode;
 use rusqlite::OptionalExtension;
 use std::cell::Cell;
@@ -126,9 +127,9 @@ fn blocked(dir: &Path, root: &Path, id: &str) -> Option<SendOutcome> {
         Ok(TargetState::Unknown) => return Some(SendOutcome::NotSendable),
         Err(_) => return Some(SendOutcome::Offline),
     }
-    match active_question(&db, id) {
-        Ok(false) => {}
-        Ok(true) => return Some(SendOutcome::WaitingForAnswer),
+    match interaction(&db, id) {
+        Ok(Interaction::None) => {}
+        Ok(_) => return Some(SendOutcome::WaitingForAnswer),
         Err(_) => return Some(SendOutcome::Offline),
     }
     (!sendable(root, id)).then_some(SendOutcome::NotAuthorized)
@@ -176,7 +177,6 @@ pub(super) fn mailbox_send_with<'a>(
         mode,
         request_id: Some(request.key),
         retry_only: request.retry_only,
-        waiting: false,
         recheck: Some(&recheck),
     };
     let response = journal::once(Some(root), id, input, options, |bytes| {

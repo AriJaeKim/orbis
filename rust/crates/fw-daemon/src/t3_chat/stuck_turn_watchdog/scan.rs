@@ -1,6 +1,7 @@
 //! Read-only SQLite scanner for T3 threads with queued `freshContext=true` restores.
 use super::{CandidateTurn, WatchdogConfig, elapsed_secs};
-use crate::t3_chat::{active_question, sendable, valid};
+use crate::t3_chat::{sendable, valid};
+use crate::t3_pending::{Interaction, interaction};
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::Value;
@@ -57,7 +58,7 @@ pub(super) fn collect_candidates(db: &Connection, daemon_dir: &Path) -> Vec<Cand
         if !sendable(daemon_dir, &thread_id) {
             continue;
         }
-        if !matches!(active_question(db, &thread_id), Ok(false)) {
+        if !matches!(interaction(db, &thread_id), Ok(Interaction::None)) {
             continue;
         }
         let Some((active_run_id, active_started_at_ms)) = find_active_run(db, &thread_id) else {
@@ -106,7 +107,7 @@ pub(super) fn verify_candidate_still_stuck(
             |row| row.get::<_, bool>(0),
         )
         .unwrap_or(false);
-    if !thread_active || !matches!(active_question(db, thread_id), Ok(false)) {
+    if !thread_active || !matches!(interaction(db, thread_id), Ok(Interaction::None)) {
         return false;
     }
     let queued_still_waiting = db
@@ -490,7 +491,7 @@ mod tests {
         setup_completed_and_active_runs(&fix, now_secs);
         fix.db()
             .execute_batch(
-                "CREATE TABLE orchestration_v2_projection_nodes(
+                r#"CREATE TABLE orchestration_v2_projection_nodes(
                     node_id TEXT PRIMARY KEY,
                     thread_id TEXT NOT NULL,
                     run_id TEXT
@@ -500,14 +501,16 @@ mod tests {
                     thread_id TEXT NOT NULL,
                     node_id TEXT NOT NULL,
                     status TEXT NOT NULL,
-                    resolved_at TEXT
+                    resolved_at TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{"responseCapability":{"type":"live"}}'
                  );
                  INSERT INTO orchestration_v2_projection_nodes VALUES
                     ('node-old', 'mcp:launch:watchdog-1', 'run-old'),
                     ('node-active', 'mcp:launch:watchdog-1', 'run-active');
-                 INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+                 INSERT INTO orchestration_v2_projection_runtime_requests
+                    (runtime_request_id, thread_id, node_id, status, resolved_at) VALUES
                     ('req-old', 'mcp:launch:watchdog-1', 'node-old', 'pending', NULL),
-                    ('req-active', 'mcp:launch:watchdog-1', 'node-active', 'pending', NULL);",
+                    ('req-active', 'mcp:launch:watchdog-1', 'node-active', 'pending', NULL);"#,
             )
             .unwrap();
 

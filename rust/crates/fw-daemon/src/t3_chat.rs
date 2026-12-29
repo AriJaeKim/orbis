@@ -1,5 +1,6 @@
 //! Read T3's v2 projections. Writes go through the installed T3 client or its local MCP API.
 use crate::harness_api::redact_secrets_only;
+use crate::t3_pending::{Interaction, interaction};
 use crate::{
     http::{Head, Response, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -280,7 +281,6 @@ pub(crate) struct Delivery<'a> {
     mode: DeliveryMode,
     request_id: Option<&'a str>,
     retry_only: bool,
-    waiting: bool,
     recheck: Option<&'a dyn Fn(bool) -> bool>,
 }
 
@@ -357,17 +357,6 @@ pub(crate) fn respond(
     {
         return error(400, "invalid_request_id");
     }
-    // Preserve the installed CLI's question-answer behavior. A plain
-    // t3_thread_send must not be mistaken for an answer to a pending question.
-    // A newer queued turn does not supersede an active question. Never guess
-    // whether the user's reply should answer a question after a failed read.
-    let waiting = match id {
-        Some(thread) => match active_question(&db, thread) {
-            Ok(waiting) => waiting,
-            Err(_) => return error(503, "t3_state_unavailable"),
-        },
-        None => false,
-    };
     let mode = push.mode.unwrap_or_default();
     let address = id.map(|v| format!("t3:{v}")).or_else(|| push.thread_id.clone());
     if push.upload_ids.len() > crate::web_host_routes::MAX_PROMPT_ATTACHMENTS {
@@ -436,18 +425,24 @@ pub(crate) fn respond(
     if !allowed(false) {
         return error(409, "claude_ml_context_excluded");
     }
-    let eligible = || {
-        !(waiting && mode == DeliveryMode::Steer) && id.is_none_or(|thread| {
-            (waiting || connection::open(dir)
-                .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
-                && state.is_none_or(|root| sendable(root, thread))
-        })
-    };
+    // Only a confirmed owner may answer a T3 question. T3 holds a queued message until the
+    // waiting turn ends. Any other message could be taken as the answer.
+    let refused = std::cell::Cell::new(None);
+    let eligible = || id.is_none_or(|thread| {
+        refused.set(match connection::open(dir).and_then(|db| interaction(&db, thread)) {
+            Ok(Interaction::None) => None,
+            Ok(Interaction::Live) if mode == DeliveryMode::Queue => None,
+            Ok(_) => Some((409, "t3_interaction_required")),
+            Err(_) => Some((503, "t3_state_unavailable")),
+        });
+        refused.get().is_none() && state.is_none_or(|root| sendable(root, thread))
+    });
     let recheck = |persist| {
+        refused.set(None);
         !state.is_some_and(crate::estop::active) && eligible() && allowed(persist)
     };
     let options = Delivery {
-        port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
+        port: service.port, mode, request_id, retry_only: push.retry_only,
         recheck: Some(&recheck),
     };
     if !local_runtime(dir, service.port) {
@@ -470,7 +465,11 @@ pub(crate) fn respond(
     });
     // T3's own commit already invalidates later reads. Also cover a lost reply.
     cache::forget(dir);
-    response
+    match refused.get() {
+        // The claim was released before anything was sent, so name the specific reason.
+        Some((status, code)) if response.status == 409 => error(status, code),
+        _ => response,
+    }
 }
 
 fn active_db(db: rusqlite::Result<Connection>, id: Option<&str>) -> Result<Connection, Response> {
@@ -488,12 +487,12 @@ fn active_db(db: rusqlite::Result<Connection>, id: Option<&str>) -> Result<Conne
 }
 
 // Re-read local ownership and drain state at each transport boundary.
-fn sendable(root: &Path, id: &str) -> bool {
+pub(crate) fn sendable(root: &Path, id: &str) -> bool {
     crate::http::t3_thread_available(root, id)
         && matches!(crate::t3_handoff::send_allowed(root, id), Ok(true))
 }
 
-fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
+pub(crate) fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
          WHERE thread_id=?1 AND completed_at IS NULL AND status='waiting')",
@@ -507,7 +506,7 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
 }
 
 /// Identifies one run of the local T3 server on this port. A restart rewrites the file.
-fn runtime_digest(dir: &Path, port: u16) -> Option<blake3::Hash> {
+pub(crate) fn runtime_digest(dir: &Path, port: u16) -> Option<blake3::Hash> {
     let bytes = VerifiedDir::strict(dir).ok()?.bounded_read("server-runtime.json", RUNTIME_BYTES).ok()?;
     let runtime: Value = serde_json::from_slice(&bytes).ok()?;
     (runtime["port"] == port && runtime["origin"] == format!("http://127.0.0.1:{port}"))
@@ -531,29 +530,14 @@ fn deliver_with<C>(
     prepare: impl FnOnce() -> Result<C, DeliveryError>,
     cli: impl FnOnce(C, Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
 ) -> Result<Value, DeliveryError> {
-    if options.waiting && options.mode == DeliveryMode::Steer {
-        return Err(DeliveryError::NotSendable);
-    }
-    if verb == "send" && !(options.waiting && options.mode == DeliveryMode::Auto) {
-        let message = std::str::from_utf8(&input).map_err(std::io::Error::other)?;
-        match send(message) {
-            Ok(receipt) => return Ok(receipt),
-            // A structured runtime refusal precedes submission. Never downgrade
-            // steer, answer a pending question for Queue, or retry an ambiguous call.
-            Err(DeliveryError::Runtime) if options.mode != DeliveryMode::Steer && !options.waiting => {}
-            // A legacy sender has no retry identity. Use the previous queue-only
-            // path only if no tool call could have been sent. Never retry a send.
-            Err(DeliveryError::Unavailable)
-                if options.mode == DeliveryMode::Auto && options.request_id.is_none() => {}
-            Err(failure) => return Err(failure),
-        }
+    if verb == "send" {
+        // Never fall back to `t3 thread send`. It answers a question that opens after our last
+        // check, and it has no queue-only option.
+        return send(std::str::from_utf8(&input).map_err(std::io::Error::other)?);
     }
     if options.recheck.is_some_and(|check| !check(false)) { return Err(DeliveryError::NotSendable); }
     let cmd = prepare()?;
     let stdout = cli(cmd, input)?;
-    if verb == "send" {
-        return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
-    }
     let data: Value = fw_core::json::parse_strict(&stdout, fw_core::json::Limits { max_bytes: MAX_BODY, max_depth: 16 }).map_err(|_| DeliveryError::Unconfirmed)?;
     let created = started_thread(&data, target)?;
     Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted", "threadId":created}))

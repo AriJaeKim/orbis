@@ -94,11 +94,14 @@ fn open_subagent_and_unresolved_runtime_request_skip_candidate() {
                 completed_at TEXT,
                 updated_at TEXT NOT NULL
              );
+             CREATE TABLE orchestration_v2_projection_nodes(node_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT);
              CREATE TABLE orchestration_v2_projection_runtime_requests(
                 runtime_request_id TEXT PRIMARY KEY,
                 thread_id TEXT NOT NULL,
+                node_id TEXT,
                 status TEXT NOT NULL,
-                resolved_at TEXT
+                resolved_at TEXT,
+                payload_json TEXT
              );
              INSERT INTO orchestration_v2_projection_subagents
              VALUES ('sub-1', 'mcp:launch:watchdog-1', 'run-active', 'running', NULL, '2026-12-23T00:00:00Z');",
@@ -124,7 +127,7 @@ fn open_subagent_and_unresolved_runtime_request_skip_candidate() {
         .unwrap();
     fix.db()
         .execute(
-            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req-1', ?1, 'pending', NULL)",
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req-1', ?1, 'node-1', 'pending', NULL, '{}')",
             [THREAD_ID],
         )
         .unwrap();

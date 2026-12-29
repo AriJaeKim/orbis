@@ -188,7 +188,7 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
             mode,
             request_id: Some("draft-7"),
             retry_only: false,
-            recheck: Some(&|_| allowed.load(Ordering::Acquire)), waiting: false,
+            recheck: Some(&|_| allowed.load(Ordering::Acquire)),
         },
         || Some(client::LocalClient::fixture("fixture-only")),
     );

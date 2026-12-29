@@ -222,7 +222,7 @@ fn mailbox_obeys_local_deletion_while_projection_is_active() {
     });
 }
 
-fn direct_send_with_change(change: impl FnOnce(&Path, &Connection)) {
+fn direct_send_with_change(code: &str, change: impl FnOnce(&Path, &Connection)) {
     with_bridge(|dir, live, db, _, profiles| {
         let head = crate::http::parse_head(
             b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 19\r\n\r\n{\"message\":\"reply\"}",
@@ -235,8 +235,8 @@ fn direct_send_with_change(change: impl FnOnce(&Path, &Connection)) {
                 deliver_with(verb, id, input, options, |_| {
                     change(dir, db);
                     assert!(!check(true), "MCP must stop before tools/call");
-                    Err(DeliveryError::Runtime)
-                }, || Ok(()), |(), _| panic!("CLI must recheck before sending"))
+                    Err(DeliveryError::NotSendable)
+                }, || Ok(()), |(), _| panic!("no CLI fallback"))
             },
             &head,
             Target::Thread("one"),
@@ -245,20 +245,20 @@ fn direct_send_with_change(change: impl FnOnce(&Path, &Connection)) {
             Some(profiles),
             |_| panic!(),
         );
-        assert_eq!(response.status, 409);
-        assert!(String::from_utf8_lossy(&response.body).contains("t3_thread_not_sendable"));
+        assert_eq!(response.status, if code == "t3_state_unavailable" { 503 } else { 409 });
+        assert!(String::from_utf8_lossy(&response.body).contains(code));
         let _ = crate::estop::clear(dir);
     });
 }
 
 #[test]
 fn direct_send_stops_when_drain_begins_during_initialization() {
-    direct_send_with_change(|dir, _| crate::t3_handoff::tests::start_drain(dir, "one"));
+    direct_send_with_change("t3_thread_not_sendable", |dir, _| crate::t3_handoff::tests::start_drain(dir, "one"));
 }
 
 #[test]
 fn direct_send_stops_when_estop_begins_during_initialization() {
-    direct_send_with_change(|dir, _| crate::estop::engage(dir, None, chrono::Utc::now()).unwrap());
+    direct_send_with_change("t3_thread_not_sendable", |dir, _| crate::estop::engage(dir, None, chrono::Utc::now()).unwrap());
 }
 
 #[test]
@@ -278,10 +278,58 @@ fn a_mailbox_send_ended_by_estop_is_reported_as_estopped() {
     });
 }
 
+const REQUESTS: &str = "CREATE TABLE orchestration_v2_projection_nodes(node_id,thread_id,run_id);
+    CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id,node_id,status,resolved_at,payload_json);";
+const MESSAGE: &str = r#"{"responseCapability":{"type":"message"}}"#;
+const LIVE: &str = r#"{"responseCapability":{"type":"live"}}"#;
+
 #[test]
-fn auto_fallback_never_answers_a_new_question() {
-    direct_send_with_change(|_, db| {
-        db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='waiting'").unwrap();
+fn a_send_never_answers_a_question_that_opens_during_initialization() {
+    for (code, sql) in [
+        ("t3_interaction_required", "UPDATE orchestration_v2_projection_runs SET status='waiting'".to_owned()),
+        // The turn ended, but its question stayed open.
+        ("t3_interaction_required", format!("{REQUESTS}
+            INSERT INTO orchestration_v2_projection_runtime_requests VALUES('one','n','pending',NULL,'{MESSAGE}');")),
+        ("t3_state_unavailable", "DROP TABLE orchestration_v2_projection_runs".to_owned()),
+    ] {
+        direct_send_with_change(code, |_, db| db.execute_batch(&sql).unwrap());
+    }
+}
+
+#[test]
+fn only_a_queued_message_may_reach_a_waiting_thread() {
+    with_bridge(|_, live, db, _, profiles| {
+        let send = |live: &LiveServices, mode: &str| {
+            let body = json!({"message":"reply","mode":mode}).to_string();
+            let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let reached = std::cell::Cell::new(false);
+            let response = respond(|_, _, _, _, _| { reached.set(true); Ok(json!({"accepted":true})) },
+                &crate::http::parse_head(raw.as_bytes()).unwrap(), Target::Thread("one"), Some(live), None, Some(profiles), |_| panic!());
+            assert_eq!(reached.get(), response.status == 200);
+            (response.status, String::from_utf8(response.body).unwrap())
+        };
+        let refused = |live: &LiveServices, mode: &str| {
+            let (status, body) = send(live, mode);
+            assert_eq!(status, 409, "{mode}");
+            assert!(body.contains("t3_interaction_required"), "{mode}: {body}");
+        };
+        db.execute_batch(&format!("UPDATE orchestration_v2_projection_runs SET status='waiting';
+            {REQUESTS}
+            INSERT INTO orchestration_v2_projection_nodes SELECT 'n',thread_id,run_id FROM orchestration_v2_projection_runs;
+            INSERT INTO orchestration_v2_projection_runtime_requests VALUES('one','n','pending',NULL,'{MESSAGE}');")).unwrap();
+        ["auto", "steer"].iter().for_each(|mode| refused(live, mode));
+        assert_eq!(send(live, "queue").0, 200);
+        // With no waiting turn to hold it back, even a queued message would start one.
+        db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=1").unwrap();
+        ["auto", "steer", "queue"].iter().for_each(|mode| refused(live, mode));
+        // Only the finished turn could have taken this answer, so the leftover blocks nothing.
+        db.execute("UPDATE orchestration_v2_projection_runtime_requests SET payload_json=?1", [LIVE]).unwrap();
+        assert_eq!(send(live, "auto").0, 200);
+        // A request that cannot be tied to a finished turn still blocks.
+        db.execute_batch("DELETE FROM orchestration_v2_projection_nodes").unwrap();
+        refused(live, "queue");
+        db.execute_batch("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved',resolved_at=1").unwrap();
+        assert_eq!(send(live, "auto").0, 200);
     });
 }
 
@@ -314,12 +362,7 @@ fn restricted_direct_send_requires_writable_profile_before_transport() {
             let response = respond(
                 |_, verb, id, input, options| {
                     assert!(!options.recheck.unwrap()(true), "unpersisted exclusion must fail recheck");
-                    deliver_with(
-                        verb, id, input, options,
-                        |_| Err(DeliveryError::Runtime),
-                        || Ok(std::process::Command::new("git")),
-                        |mut cmd, input| run(cmd.arg("stripspace"), input, options.recheck),
-                    )
+                    deliver_with(verb, id, input, options, |_| Err(DeliveryError::NotSendable), || Ok(()), |(), _| panic!())
                 },
                 &head, Target::Thread("one"), Some(live), Some(dir), store, |_| panic!(),
             );
@@ -545,7 +588,7 @@ fn blocked_recheck_and_delivery_never_persist_ml_claude_excluded() {
             |_| panic!(),
         );
         assert_eq!(steer_blocked.status, 409);
-        assert!(String::from_utf8_lossy(&steer_blocked.body).contains("t3_thread_not_sendable"));
+        assert!(String::from_utf8_lossy(&steer_blocked.body).contains("t3_interaction_required"));
         assert_ne!(
             profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
             Some(true),

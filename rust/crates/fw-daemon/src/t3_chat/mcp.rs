@@ -169,16 +169,6 @@ fn refusal(tool: &Value) -> Failure {
     }
 }
 
-pub(super) fn cli_receipt(bytes: &[u8], thread: &str, waiting: bool) -> Option<Value> {
-    let data = wire::parse(bytes)?;
-    if waiting && data["delivery"] == "answered" && data["threadId"] == thread
-        && id_field(data["requestId"].as_str()?) {
-        return Some(json!({"accepted":true,"source":"t3","delivery":"answered",
-            "thread_id":thread,"request_id":data["requestId"]}));
-    }
-    receipt(&json!({"structuredContent":data}), thread, DeliveryMode::Queue)
-}
-
 fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
     parse_send_receipt(tool, thread, |delivery| {
         matches!(
