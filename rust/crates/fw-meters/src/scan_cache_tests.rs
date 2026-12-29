@@ -78,6 +78,7 @@ fn fresh(path: &Path, format: LedgerFormat) -> IncrementalScan {
     ScanCache::new().scan_file(path, format).unwrap()
 }
 
+/// The incremental byte count excludes reads that validate the cache.
 #[test]
 fn append_only_resume_reads_only_appended_bytes_and_matches_full_rescan() {
     let dir = TempDir::new();
@@ -245,6 +246,34 @@ fn truncation_triggers_a_full_rescan() {
 }
 
 #[test]
+fn truncate_and_regrow_with_identical_guard_windows_discards_stale_usage() {
+    let dir = TempDir::new();
+    let path = dir.path("rollout.jsonl");
+    let padding = format!("{}\n", " ".repeat(GUARD_BYTES as usize));
+    let transcript = |tokens| {
+        let row = codex_response("middle", tokens);
+        format!("{padding}{row}\n{padding}")
+    };
+    std::fs::write(&path, transcript(100)).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&path, LedgerFormat::Codex).unwrap();
+    cache.save_dir(&dir.0).unwrap();
+
+    // Reuse the same file and preserve the bytes at both ends of the old offset.
+    std::fs::write(&path, transcript(900)).unwrap();
+    append(&path, &lines(&[codex_response("new", 20)]));
+    let mut cache = ScanCache::load_dir(&dir.0);
+    assert_eq!(cache.load_status(), CacheLoad::Loaded { dropped: 0 });
+    let scan = cache.scan_file(&path, LedgerFormat::Codex).unwrap();
+    assert_eq!(scan.ledger.tokens().total(), Some(920));
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Codex));
+    assert_eq!(scan.resumed_from, 0);
+    let idle = cache.scan_file(&path, LedgerFormat::Codex).unwrap();
+    assert_eq!(idle.bytes_read, 0);
+    assert_eq!(idle.ledger, scan.ledger);
+}
+
+#[test]
 fn same_length_rewrite_of_the_prefix_triggers_a_full_rescan() {
     let dir = TempDir::new();
     let path = dir.path("t.jsonl");
@@ -358,12 +387,13 @@ fn tampered_entries_are_dropped_individually_and_rescanned() {
     cache.save(&cache_path).unwrap();
     let saved: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
 
-    let tamper: [fn(&mut Value); 6] = [
+    let tamper: [fn(&mut Value); 7] = [
         |entry| {
             entry["state"].as_object_mut().unwrap().remove("evidence");
         },
         |entry| entry["state"]["evidence"]["samples"] = json!([]),
         |entry| entry["prefix_sha256"] = json!("zz"),
+        |entry| entry["consumed_sha256"] = json!(""),
         |entry| entry["state"]["entries"][0]["model"] = json!("bad model!"),
         |entry| entry["state"]["identities"][0][2] = json!(42),
         |entry| entry["state"]["entries"][0]["tokens"]["input"] = json!(u64::MAX),
@@ -502,6 +532,7 @@ fn assert_tail_guard_matches_disk(cache: &ScanCache, path: &Path) {
     let bytes = std::fs::read(path).unwrap();
     let end = entry.offset as usize;
     let window = &bytes[end.saturating_sub(TAIL_HASH_WINDOW_BYTES)..end];
+    assert_eq!(entry.consumed_sha256, sha256_hex(&bytes[..end]));
     assert_eq!(entry.tail_sha256, sha256_hex(window));
     assert_eq!(
         entry.prefix_sha256,

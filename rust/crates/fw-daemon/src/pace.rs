@@ -768,8 +768,9 @@ pub(crate) fn project_status_scoped(
         let per_pct = total(spend, from, reading.at)? / reading.weekly?;
         (per_pct.is_finite() && per_pct > 0.0 && (100.0 * per_pct).is_finite()).then_some(per_pct)
     };
+    let prior_start = previous_week(cfg, start, resets);
     let previous = if current.is_none_or(|r| r.weekly.is_some_and(|p| p < CAL_MIN_PCT)) {
-        previous_week(cfg, start, resets).and_then(|previous| {
+        prior_start.and_then(|previous| {
             let reading = history.readings.iter().rev().find(|r| {
                 previous <= r.at && r.at < start && r.weekly.is_some_and(|p| p >= CAL_MIN_PCT)
             })?;
@@ -803,18 +804,17 @@ pub(crate) fn project_status_scoped(
         .zip(spent_week)
         .map(|((_, per_pct, _), spent)| 100.0 * per_pct - spent);
 
-    let meter_end = resets.five_hour.filter(|_| cfg.auto_reset);
-    let ends = history.ends(start, meter_end);
-    let week_events = spend.unwrap_or_default();
-    let times = |until: f64| {
-        week_events
-            .iter()
-            .map(|(at, _)| *at)
-            .skip_while(move |at| *at < start)
-            .take_while(move |at| *at < until)
+    // Reconstruct sessions across the weekly boundary. Starting at the first
+    // message of the new week would move an already open window forward.
+    let since = prior_start.unwrap_or(start - WINDOW_S);
+    let ends = history.ends(since, resets.five_hour.filter(|_| cfg.auto_reset));
+    let resets = &history.resets[history.resets.partition_point(|at| *at < since)..];
+    let events = spend.unwrap_or_default();
+    let events = &events[events.partition_point(|(at, _)| *at < since)..];
+    let window_at = |at| {
+        let times = events.iter().map(|&(t, _)| t).take_while(|t| *t < at);
+        ledger::window_start(times, resets, &ends, at)
     };
-    let resets = &history.resets[history.resets.partition_point(|at| *at < start)..];
-    let window_at = |at| ledger::window_start(times(at), resets, &ends, at);
     let session = match window_at(now).filter(|win| now < win + WINDOW_S) {
         Some(start) => {
             let end = start + WINDOW_S;
@@ -827,11 +827,15 @@ pub(crate) fn project_status_scoped(
         None if spend.is_some() => Session::Closed,
         None => Session::Unknown,
     };
+    let readings_since = match session {
+        Session::Open { start: opened, .. } => start.min(opened),
+        _ => start,
+    };
     let session_readings = || {
         history
             .readings
             .iter()
-            .filter(|r| r.at >= start)
+            .filter(|r| r.at >= readings_since)
             .filter_map(|r| r.session.map(|pct| (r.at, pct)))
     };
     let newest = |a: &(f64, f64), b: &(f64, f64)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1));
@@ -879,16 +883,20 @@ pub(crate) fn project_status_scoped(
             budget = cfg.window_budget;
             budget_src = CONFIG_BUDGET_SRC.to_owned();
         }
-        sized = session_spent.is_some() && (here.is_some() || cfg.budget_set);
-        if sized {
+        session_read = session_readings()
+            .chain(direct_session())
+            .filter(|(at, _)| since <= *at)
+            .max_by(newest);
+        if here.is_some() || cfg.budget_set {
             session_pct = session_spent
                 .map(|spent| spent / budget * 100.0)
                 .filter(|p| p.is_finite());
-        } else {
-            session_read = session_readings()
-                .filter(|(at, _)| since <= *at)
-                .chain(direct_session().filter(|(at, _)| since <= *at))
-                .max_by(newest);
+        }
+        // A configured budget or rounding can underestimate a measured stop.
+        // In that case report the reading without promising projected headroom.
+        let measured_stop = session_read.is_some_and(|(_, pct)| pct >= STOP_AT);
+        sized = session_pct.is_some_and(|p| !measured_stop || p >= STOP_AT);
+        if !sized {
             session_pct = session_read.map(|(_, pct)| pct);
         }
     } else if session == Session::Unknown {
@@ -1480,6 +1488,64 @@ mod tests {
         assert_eq!(s["reset_src"], "config");
         assert_eq!(s["weekly_elapsed_pct"], 69.0);
         assert!(s["level"].is_null());
+    }
+
+    #[test]
+    fn weekly_rollover_preserves_a_session_stop_until_its_own_end() {
+        let cfg = Config::default();
+        let now = FRI_14 + 60.0;
+        let reading = Reading {
+            seen: now,
+            five_hour: Window::default(),
+            seven_day: window(1.0, FRI_14 + WEEK_S),
+        };
+        let resets = ResetTimes::from_reading(Some(&reading), now);
+        let history = |ends| History::parse("2026-12-04T13:30,60,99\n", ends, &cfg.zone, now);
+        let recorded = history("2026-12-04T17:00\n");
+        let status = |at| {
+            project_status(
+                &cfg,
+                Some(&reading),
+                resets,
+                at,
+                Some((FRI_14, &[])),
+                &recorded,
+            )
+        };
+        let active = status(now);
+        assert_eq!(active["weekly_pct"], 1.0);
+        assert_eq!(active["session_window"], "12:00-17:00");
+        assert_eq!(active["level"], "STOP");
+        assert_eq!(active["session_pct"], 99.0);
+        let configured = Config::from_value(&json!({"window_budget_m": 100}));
+        let undercount = project_status(
+            &configured,
+            Some(&reading),
+            resets,
+            now,
+            Some((FRI_14 - WEEK_S, &[])),
+            &recorded,
+        );
+        assert_eq!(undercount["level"], "STOP");
+        assert_eq!(undercount["session_pct"], 99.0);
+        assert!(undercount["session_left_m"].is_null());
+        let ended = status(FRI_14 + 3.0 * HOUR);
+        assert_eq!(ended["level"], "OK");
+        assert!(ended["session_pct"].is_null());
+
+        // Without a recorded end the session starts at the first message.
+        let spend = [(FRI_14 - HOUR, 99e6)];
+        let inferred = project_status(
+            &cfg,
+            Some(&reading),
+            resets,
+            now,
+            Some((FRI_14 - WEEK_S, &spend)),
+            &history(""),
+        );
+        assert_eq!(inferred["session_window"], "13:00-18:00");
+        assert_eq!(inferred["session_pct"], 99.0);
+        assert_eq!(inferred["level"], "STOP");
     }
 
     #[test]

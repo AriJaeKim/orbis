@@ -8,7 +8,6 @@ use fw_core::json::{Limits, parse_strict};
 use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
-use std::collections::HashSet;
 use std::path::Path;
 
 /// Request payload for `POST /v1/coach/lessons/propose`.
@@ -196,15 +195,19 @@ pub fn propose_lesson_in_path(
             return Err(CoachWriteError::StoreLimitReached);
         }
         let dedup_claim = normalize_dedup_key(&claim);
-        let dedup_cat = category.to_ascii_lowercase();
-        let is_dup = store.records.iter().any(|existing| {
-            !matches!(
-                existing.state.as_str(),
-                "rejected" | "retired" | "rolled_back"
-            ) && existing.category.to_ascii_lowercase() == dedup_cat
-                && normalize_dedup_key(&existing.claim) == dedup_claim
-        });
-        if is_dup {
+        let matches_claim = |cat: &str, text: &str| {
+            cat.eq_ignore_ascii_case(&category) && normalize_dedup_key(text) == dedup_claim
+        };
+        // A pending owner decision may appear only in pending_l2. It reserves
+        // both the normalized claim and the ID under the same writer lock.
+        if store.records.iter().any(|r| {
+            !matches!(r.state.as_str(), "rejected" | "retired" | "rolled_back")
+                && matches_claim(&r.category, &r.claim)
+        }) || store
+            .pending_l2
+            .iter()
+            .any(|r| matches_claim(&r.category, &r.claim))
+        {
             return Err(CoachWriteError::DuplicateLesson);
         }
 
@@ -212,7 +215,7 @@ pub fn propose_lesson_in_path(
             .seq
             .checked_add(1)
             .ok_or(CoachWriteError::StoreLimitReached)?;
-        let id = next_lesson_id(&store.records, &store.pending_l2_ids);
+        let id = next_lesson_id(&store.records, &store.pending_l2)?;
         let record = StoredLessonRecord {
             id,
             title,
@@ -344,25 +347,18 @@ fn normalize_dedup_key(claim: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn next_lesson_id(records: &[StoredLessonRecord], pending_l2_ids: &HashSet<String>) -> String {
-    let mut max_num: u64 = 0;
-    let mut existing: HashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
-    for id in pending_l2_ids {
-        existing.insert(id.as_str());
-    }
-    for id in &existing {
-        if let Some(num_str) = id.strip_prefix('L')
-            && let Ok(n) = num_str.parse::<u64>()
-        {
-            max_num = max_num.max(n);
-        }
-    }
-    let mut candidate = max_num.saturating_add(1);
-    loop {
-        let id = format!("L{candidate:06}");
-        if !existing.contains(id.as_str()) {
-            return id;
-        }
-        candidate = candidate.saturating_add(1);
-    }
+fn next_lesson_id(
+    records: &[StoredLessonRecord],
+    pending_l2: &[CoachLessonView],
+) -> Result<String, CoachWriteError> {
+    let next = records
+        .iter()
+        .map(|r| &r.id)
+        .chain(pending_l2.iter().map(|r| &r.id))
+        .filter_map(|id| id.strip_prefix('L')?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or(CoachWriteError::StoreLimitReached)?;
+    Ok(format!("L{next:06}"))
 }
