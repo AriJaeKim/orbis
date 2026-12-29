@@ -48,13 +48,12 @@ shasum() {
 
 @unittest.skipUnless(SH, "POSIX shell required")
 class MacInstallTests(unittest.TestCase):
-    def install(self, root, arch, *args, inject="", truncate=False):
+    def install(self, root, arch, *args, inject="", script=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("ORBIS_")}
         env.update(ARCH=arch, HOME=".", TMPDIR="./temp files", ORBIS_INSTALL_DIR="./Orbis' bin")
         (root / "temp files").mkdir()
-        script = (ROOT / "install.sh").read_text(encoding="utf8")
-        if truncate:
-            script = script[:script.index("cli_ver=")]
+        if script is None:
+            script = (ROOT / "install.sh").read_text(encoding="utf8")
         return subprocess.run([SH, "-s", "--", *args], cwd=root, env=env,
                               input=FIXTURES + inject + "\n" + script,
                               text=True, capture_output=True, timeout=30)
@@ -255,14 +254,22 @@ mv() {
                 self.assertEqual((recovery / "old/fw-daemon").read_bytes(), b"original")
                 self.assertFalse((root / "fw-daemon.called").exists())
 
-    def test_truncated_stream_after_promotion_loop_does_not_start_install(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.release(root, "arm64")
-            result = self.install(root, "arm64", truncate=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn("Downloading", result.stdout)
-            self.assertFalse((root / "Orbis' bin").exists())
+    def test_truncated_stream_does_not_start_install(self):
+        script = (ROOT / "install.sh").read_text(encoding="utf8")
+        call = script.rindex('main "$@"')
+        for boundary, end, args in (
+            ("mid-main", script.index("cli_ver="), ()),
+            ("before invocation", call, ()),
+            ("bare main", call + len("main"), ("--dry-run",)),
+        ):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.release(root, "arm64")
+                result = self.install(root, "arm64", *args, script=script[:end])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn("Downloading", result.stdout)
+                self.assertFalse((root / "Orbis' bin").exists())
+                self.assertFalse((root / "shasum.called").exists())
 
     def test_early_zero_exit_during_promotion_is_failure(self):
         result = self.check_rollback(inject='mv() { unset -f mv; command mv "$@"; exit 0; }')

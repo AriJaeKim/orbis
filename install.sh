@@ -1,4 +1,6 @@
 #!/bin/sh
+{
+# Parse the whole block before running anything so a broken pipe cannot drop "$@".
 # Orbis installer for macOS and Linux (POSIX sh, LF line endings).
 # Downloads the matching GitHub Release archive, verifies SHA-256 (fail-closed),
 # and installs the native Rust binaries into a user-controlled directory.
@@ -473,3 +475,4 @@ main() {
 }
 
 main "$@"
+}
