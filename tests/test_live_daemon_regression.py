@@ -9,7 +9,7 @@ Colab status, or a route that stopped answering structured JSON.
 
 Binary lookup order: ``FW_DAEMON_BIN``, then ``rust/target/{debug,release}``.
 Build it with ``cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --locked``.
-When no binary exists the suite skips locally but fails under ``CI``.
+A missing override is an error. Without an override or a build the suite skips locally but fails under ``CI``.
 """
 
 import http.client
@@ -24,6 +24,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB_INDEX = ROOT / "web" / "index.html"
@@ -62,11 +63,16 @@ class _StubChatHandler(http.server.BaseHTTPRequestHandler):
 
 def find_daemon():
     explicit = os.environ.get("FW_DAEMON_BIN")
-    candidates = [Path(explicit)] if explicit else []
-    candidates += [ROOT / "rust" / "target" / profile / ("fw-daemon" + EXE) for profile in ("debug", "release")]
-    existing = [p for p in candidates if p.is_file()]
-    # Prefer the most recently built binary so a stale release build never shadows debug.
-    return max(existing, key=lambda p: p.stat().st_mtime) if existing else None
+    if explicit is not None:
+        binary = Path(explicit).resolve()
+        if not binary.is_file():
+            raise FileNotFoundError(f"FW_DAEMON_BIN does not point to a file: {binary}")
+        return binary
+    for profile in ("debug", "release"):
+        binary = ROOT / "rust" / "target" / profile / ("fw-daemon" + EXE)
+        if binary.is_file():
+            return binary
+    return None
 
 
 def node_syntax_errors(scripts):
@@ -94,6 +100,37 @@ def inline_classic_scripts(html):
             continue
         out.append(source)
     return out
+
+
+class DaemonLookupTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch(__name__ + ".ROOT", root))
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("FW_DAEMON_BIN", None)
+        self.explicit = root / ("selected" + EXE)
+        self.debug = root / "rust" / "target" / "debug" / ("fw-daemon" + EXE)
+        self.release = root / "rust" / "target" / "release" / ("fw-daemon" + EXE)
+        self.release.parent.mkdir(parents=True)
+        self.release.touch()
+
+    def test_override_wins_over_newer_release(self):
+        self.explicit.touch()
+        os.utime(self.explicit, (1000000000, 1000000000))
+        os.environ["FW_DAEMON_BIN"] = str(self.explicit)
+        self.assertEqual(find_daemon(), self.explicit)
+
+    def test_missing_override_is_an_error_even_with_release(self):
+        os.environ["FW_DAEMON_BIN"] = str(self.explicit)
+        with self.assertRaisesRegex(FileNotFoundError, "FW_DAEMON_BIN.*selected"):
+            find_daemon()
+
+    def test_fallback_prefers_debug_regardless_of_timestamp(self):
+        self.assertEqual(find_daemon(), self.release)
+        self.debug.parent.mkdir()
+        self.debug.touch()
+        os.utime(self.debug, (1000000000, 1000000000))
+        self.assertEqual(find_daemon(), self.debug)
 
 
 class LiveDaemonTest(unittest.TestCase):

@@ -42,6 +42,8 @@ class Graph:
         self.aliases = {}
         self.importmaps = {}
         self.document_bases = {}
+        self.worker_bases = {}
+        self.deferred_worker_imports = set()
         self.unresolved_workers = set()
         self.python_roots = {}
         self.source = "manifest"
@@ -139,7 +141,7 @@ class Graph:
                 self.scan(name, shell.workflow, source)
         # Modules may be visited before their importing documents are known.
         if self.unresolved_workers:
-            name, _, spec = min(self.unresolved_workers)
+            name, _, spec, *_ = min(self.unresolved_workers)
             raise ValueError(f"{name}: unresolved worker {spec}")
         self.lines = {p: self.fact(p, "lines", lambda: count(decode(self.blobs[p]))) for p in self.caps}
         return self

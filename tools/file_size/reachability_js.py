@@ -39,7 +39,15 @@ def candidates_for(g, target, glob=False):
     return candidates
 
 
-def resolve(g, target, data=(), glob=False, *, optional=False, doc_bases=()):
+def inherit_bases(g, registry, script, bases):
+    if bases:
+        known = registry.setdefault(script, set())
+        if not known.issuperset(bases):
+            known.update(bases)
+            g.pending.add(script)
+
+
+def resolve(g, target, data=(), glob=False, *, optional=False, bases=()):
     candidates = candidates_for(g, target, glob)
     # A different page may import the same file without the remap.
     if not optional or any(p in g.blobs for p in candidates):
@@ -79,6 +87,7 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
     if spec.startswith(("https:", "http:", "//", "data:", "blob:")):
         return
     doc_bases = {folder} if folder is not None else g.document_bases.get(name, ())
+    bases = ((g.document_bases, doc_bases), (g.worker_bases, g.worker_bases.get(name)))
     folder = dirname(name) if folder is None else folder
     mapped_import = False
     if not direct:
@@ -96,13 +105,12 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
                     mapped_import = True
                     if not target.startswith(("http:", "https:", "//", "data:", "blob:")):
                         mapped = url_path(g, base, target + request[len(match):])
-                        resolve(g, file_path(mapped).lstrip("/"), data, doc_bases=doc_bases)
+                        resolve(g, file_path(mapped).lstrip("/"), data, bases=bases)
     spec = file_path(spec)
     if spec.startswith("/"):
-        resolve(g, url_path(g, folder, spec).lstrip("/"), data, optional=mapped_import,
-                doc_bases=doc_bases)
+        resolve(g, url_path(g, folder, spec).lstrip("/"), data, optional=mapped_import, bases=bases)
     elif direct or spec.startswith("."):
-        resolve(g, path(folder, spec), data, optional=mapped_import, doc_bases=doc_bases)
+        resolve(g, path(folder, spec), data, optional=mapped_import, bases=bases)
     else:
         for base in ancestors(folder):
             aliases = sorted(g.aliases.get(base, []),
@@ -118,7 +126,7 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
                 for target in targets:
                     mapped = target.replace("*", sub) if star else target + sub
                     if not mapped.startswith(("http:", "https:", "//")):
-                        resolve(g, path(base, mapped), data, doc_bases=doc_bases)
+                        resolve(g, path(base, mapped), data, bases=bases)
                 return
             if spec.startswith("#") and path(base, "package.json") in g.blobs:
                 break
@@ -296,6 +304,7 @@ def javascript(g, name, source, cwd=None):
         if word in {"Worker", "SharedWorker"} and following[:1] == ["("]:
             args, _ = group(ts, i + 1)
             expr = args[0]
+            module_url = False
             if expr[:3] == ["new", "URL", "("]:
                 expr = group(expr, 2)[0][0]
             spec = literal(expr)
