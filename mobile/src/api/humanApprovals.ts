@@ -49,7 +49,11 @@ function failure(status: number, data: unknown) {
   else if (typeof value === 'string' && Object.hasOwn(messages, value)) code = value as Issue;
   else if (status === 403) code = 'owner_session_required';
   else if (status === 400 || status === 413) code = 'invalid_reply';
-  return new OwnerError(code, status >= 500 || status === 408 || status === 429 || code === 'attempt_conflict');
+  const refused = (status === 429 && value === 'reply_busy') ||
+    (status === 503 && value !== null && ['replies_stopped', 't3_rpc_unavailable', 't3_writer_elsewhere',
+      't3_unavailable', 'state_unavailable', 'auth_unavailable'].includes(value));
+  return new OwnerError(code, !refused && (status >= 500 || status === 408 || status === 429 ||
+    (status === 404 && value !== 'approval_not_found') || code === 'attempt_conflict'));
 }
 
 const t3 = /^t3r-[0-9a-f]{48}$/;
@@ -86,10 +90,11 @@ export function humanApprovals(url: string, transport?: OwnerTransport | null) {
     : !transport ? 'owner_session_unavailable' : undefined;
 
   function request<T>(signal: AbortSignal, input?: object, limit = 1024) {
+    let body: string | undefined = JSON.stringify(input);
+    input = undefined;
     return async (method: 'POST' | 'GET', path: string) => {
       if (!transport || unavailable) throw new OwnerError(unavailable ?? 'owner_session_unavailable');
       if (signal.aborted) throw new OwnerError('offline', true);
-      const body = JSON.stringify(input);
       if (body && new TextEncoder().encode(body).length > limit) throw new OwnerError('invalid_reply');
       const id = 'owner-' + ++serial;
       let abort!: () => void;
@@ -102,11 +107,13 @@ export function humanApprovals(url: string, transport?: OwnerTransport | null) {
       const timer = setTimeout(abort, 25000);
       signal.addEventListener('abort', abort);
       try {
-        const { status, data } = await Promise.race([stopped, transport.request(id, origin + path, {
+        const pending = transport.request(id, origin + path, {
           method, headers: { Origin: origin, 'Content-Type': 'application/json' },
           credentials: 'same-origin', cache: 'no-store', redirect: 'error', timeoutMs: 25000,
           ...(body && { body }),
-        })]);
+        });
+        body = undefined;
+        const { status, data } = await Promise.race([stopped, pending]);
         if (status !== 200 && !(status === 202 && path.endsWith('/respond'))) {
           if (status < 400 || !Number.isInteger(status)) throw new OwnerError('state_unavailable', true);
           throw failure(status, data);
@@ -160,9 +167,11 @@ export function humanApprovals(url: string, transport?: OwnerTransport | null) {
     async secret(id: string, input: ApprovalSecretSubmit | undefined, signal: AbortSignal) {
       if (!secret.test(id)) throw new OwnerError('approval_not_found');
       const send = request<ApprovalSecretReceipt>(signal, input ?? {}, input ? 65536 : 1024);
-      const { data } = input ? await V1_CLIENT.postSecretsIdSubmit(send, id)
+      const expected = input ? 'submitted' : 'cancelled';
+      input = undefined;
+      const { data } = expected === 'submitted' ? await V1_CLIENT.postSecretsIdSubmit(send, id)
         : await V1_CLIENT.postSecretsIdCancel(send, id);
-      requireValid(data.ok === true && data.request_id === id && data.status === (input ? 'submitted' : 'cancelled'));
+      requireValid(data.ok === true && data.request_id === id && data.status === expected);
       return data.status;
     },
   };

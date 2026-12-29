@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { humanApprovals, OwnerError, type OwnerTransport } from '../src/api/humanApprovals';
 import type { ApprovalCard, ApprovalSecretMetadata } from '../src/generated/v1-approvals';
-import { ApprovalController, boundCards, validReply } from '../src/screens/approvalController';
+import { ApprovalController, createApprovalSessions, boundCards, validReply } from '../src/screens/approvalController';
 
 const origin = 'https://daemon.example:7443';
 const id = 't3r-' + 'a'.repeat(48);
@@ -52,12 +52,16 @@ function fixture() {
   return { f, api, controller, activate };
 }
 
-test('missing native session and private HTTP never start a request', async () => {
+test('missing native session and untrusted URLs never start a request', async () => {
   const { f } = fixture();
   const absent = humanApprovals(origin);
   assert.equal(absent.unavailable, 'owner_session_unavailable');
+  const paused = new ApprovalController('host', absent, () => '');
+  paused.activate(false);
+  assert.equal(paused.snapshot().issue, absent.unavailable);
+  assert.equal(paused.snapshot().readOnly, true);
   await assert.rejects(absent.list(signal), { code: 'owner_session_unavailable' });
-  for (const url of ['http://192.168.1.1', 'http://evil.example', 'https://example.org/path', 'https://a@localhost']) {
+  for (const url of ['http://orbis.example.test', 'http://evil.example', 'https://example.org/path', 'https://a@localhost']) {
     await assert.rejects(humanApprovals(url, f.transport).list(signal), { code: 'untrusted_connection' });
   }
   assert.equal(f.calls.length, 0);
@@ -126,14 +130,14 @@ test('only matching T3 thread sees card, both views share synchronous lock and e
   assert.notEqual(c.key(card), new ApprovalController('other', fixture().api, () => '').key(card));
 });
 
-for (const scenario of ['202', 'network', '503', 'receipt mismatch', 'busy', 'conflict']) {
+for (const scenario of ['202', 'network', '503', 'receipt mismatch', 'invalid receipt', 'conflict']) {
   test(scenario + ' permits only check, including after refresh', async () => {
     const { f, controller: c, activate } = fixture();
     await activate();
     f.post = async () => {
       if (scenario === 'network') throw new Error('private detail');
-      if (scenario === '503') return error(503, 't3_rpc_unavailable');
-      if (scenario === 'busy') return error(429, 'reply_busy');
+      if (scenario === '503') return error(503, 'unknown_failure');
+      if (scenario === 'invalid receipt') return ok({});
       if (scenario === 'conflict') return error(409, 'attempt_conflict');
       if (scenario === 'receipt mismatch') return ok({ ...receipt, attemptId: 'other' });
       return { status: 202, data: { ...receipt, status: 'sending' } };
@@ -151,6 +155,67 @@ for (const scenario of ['202', 'network', '503', 'receipt mismatch', 'busy', 'co
       [url.split('/').pop(), JSON.parse(o.body!)]), [['respond', input], ['check', tuple]]);
   });
 }
+
+test('A to B to A restores only the original profile and origin attempt', async () => {
+  const { f, api } = fixture();
+  const session = createApprovalSessions();
+  async function enter(uuid: string, url = origin) {
+    const c = session({ uuid, url }, api, () => tuple.attemptId);
+    c.activate(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return c;
+  }
+  const first = await enter('A');
+  f.post = async () => { throw new Error(); };
+  await first.respond(card, reply);
+  first.activate(false);
+  const other = await enter('B');
+  assert.equal(other.canReply(card), true);
+  assert.deepEqual(other.missing(), []);
+  other.activate(false);
+  assert.equal(session({ uuid: 'A', url: 'https://other.example' }, api, () => '').attempt(card), undefined);
+  const back = await enter('A');
+  assert.equal(back.canReply(card), false);
+  assert.equal(back.attempt(card)?.state, 'unconfirmed');
+  f.post = async () => ok(receipt);
+  await back.check(back.key(card));
+  assert.deepEqual(JSON.parse(f.calls.at(-1)![2].body!), tuple);
+  assert.equal(back.attempt(card)?.state, 'recorded');
+});
+
+for (const [status, code] of [
+  [429, 'reply_busy'], [503, 'replies_stopped'], [503, 't3_rpc_unavailable'], [503, 't3_writer_elsewhere'],
+  [503, 't3_unavailable'], [503, 'state_unavailable'], [503, 'auth_unavailable'], [404, 'approval_not_found'],
+] as const) {
+  test(code + ' releases the attempt for manual retry after refresh', async () => {
+    const { f, controller: c, activate } = fixture();
+    await activate();
+    f.post = async () => error(status, code);
+    await c.respond(card, reply);
+    assert.equal(c.attempt(card), undefined);
+    assert.equal(c.snapshot().issue, code);
+    if (code === 'replies_stopped' || status === 404) assert.equal(c.canReply(card), false);
+    await c.refresh();
+    assert.equal(c.canReply(card), true);
+    assert.equal(f.calls.filter(([, , o]) => o.method === 'POST').length, 1);
+  });
+}
+
+test('a failed check preserves the original attempt until approval_not_found', async () => {
+  const { f, controller: c, activate } = fixture();
+  await activate();
+  f.post = async () => error(409, 'attempt_conflict');
+  await c.respond(card, reply);
+  f.list = { ...list, t3: { ...list.t3, items: [] } };
+  await c.refresh();
+  f.post = async () => error(503, 'state_unavailable');
+  await c.check(c.key(card));
+  assert.equal(c.missing().length, 1);
+  f.post = async () => error(404, 'approval_not_found');
+  await c.check(c.key(card));
+  assert.deepEqual(c.missing(), []);
+  assert.equal(c.attempt(card), undefined);
+});
 
 test('background, disconnect or switch aborts, wipes, ignores late confirmation and never queues', async () => {
   const { f, controller: c, activate } = fixture();

@@ -34,15 +34,31 @@ export function validReply(card: ApprovalCard, reply: ApprovalReply) {
     });
 }
 
+export function createApprovalSessions() {
+  const hosts = new Map<string, Map<string, Attempt>>();
+  return (profile: { uuid: string; url: string }, client: OwnerClient, uuid: () => string) => {
+    // Host profiles store normalized origins. A reconnect changes only the session key.
+    const key = profile.uuid + ':' + profile.url;
+    let attempts = hosts.get(key);
+    if (!attempts) hosts.set(key, attempts = new Map());
+    return new ApprovalController(key, client, uuid, attempts);
+  };
+}
+
 export class ApprovalController {
   private listeners = new Set<() => void>();
   private wipes = new Set<() => void>();
-  private attempts = new Map<string, Attempt>();
   private busy = new Set<string>();
   private session = new AbortController();
   private enabled = false;
-  private state: Inbox = { cards: [], epoch: 0 };
-  constructor(readonly hostKey: string, private client: OwnerClient, private uuid: () => string) {}
+  private state: Inbox;
+  constructor(readonly hostKey: string, private client: OwnerClient, private uuid: () => string,
+    private attempts = new Map<string, Attempt>()) {
+    this.state = this.emptyInbox(0);
+  }
+  private emptyInbox(epoch: number): Inbox {
+    return { cards: [], epoch, issue: this.client.unavailable, readOnly: !!this.client.unavailable };
+  }
   snapshot = () => this.state;
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
@@ -58,7 +74,7 @@ export class ApprovalController {
   }
   private wipe() {
     this.wipes.forEach(fn => fn());
-    this.state = { cards: [], epoch: this.state.epoch + 1 };
+    this.state = this.emptyInbox(this.state.epoch + 1);
     this.session.abort();
     this.session = new AbortController();
     this.busy.clear();
@@ -154,8 +170,9 @@ export class ApprovalController {
       a.state = status === 'recorded' || status === 'resolved_elsewhere' ? status : 'unconfirmed';
     } catch (error) {
       if (epoch !== this.state.epoch) return;
-      if (reply && error instanceof OwnerError && !error.uncertain) this.attempts.delete(key);
-      else a.state = 'unconfirmed';
+      if (error instanceof OwnerError && !error.uncertain && (reply || error.code === 'approval_not_found')) {
+        this.attempts.delete(key);
+      } else a.state = 'unconfirmed';
       this.failed(error, a.id);
     } finally {
       if (epoch === this.state.epoch) {

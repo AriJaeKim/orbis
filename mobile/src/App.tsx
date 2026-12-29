@@ -3,7 +3,7 @@ import { fetch } from 'expo/fetch';
 import { randomUUID } from 'expo-crypto';
 import { requireOptionalNativeModule } from 'expo';
 import { humanApprovals, type OwnerTransport } from './api/humanApprovals';
-import { ApprovalController } from './screens/approvalController';
+import { createApprovalSessions } from './screens/approvalController';
 import { ApprovalsScreen } from './screens/ApprovalsScreen';
 import * as SecureStore from 'expo-secure-store';
 import { AppState, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
@@ -28,6 +28,7 @@ const KEYCHAIN_OPTIONS: SecureStore.SecureStoreOptions = {
 // The active host's saved token, for testing it without typing it again.
 const store = createConnectionStore(SecureStore, KEYCHAIN_OPTIONS);
 const controller = new HostController(() => openMobileStorage(SecureStore, KEYCHAIN_OPTIONS));
+const approvalSession = createApprovalSessions();
 const owner = requireOptionalNativeModule<OwnerTransport>('orbis-owner');
 const THEME_KEY = 'orbis.theme';
 const ROUTE_KEY = 'orbis.destination';
@@ -51,19 +52,19 @@ export default function App() {
   const hosts = useSyncExternalStore(controller.subscribe, controller.snapshot);
   const colors = paletteFor(theme);
   const { active, foreground, status } = hosts;
-  const approvals = useMemo(() => active && new ApprovalController(active.key,
+  const approvals = useMemo(() => active && approvalSession(active.profile,
     humanApprovals(active.profile.url, owner), randomUUID), [active?.key, active?.profile.url]);
   useEffect(() => {
     if (!approvals) return;
     const sync = () => {
       const host = controller.snapshot();
-      const current = host.foreground && !host.switchingTo && host.active?.key === approvals.hostKey;
+      const current = host.foreground && !host.switchingTo && host.active?.key === active?.key;
       approvals.activate(current && host.active?.connection === 'live', current && host.active?.connection === 'offline');
     };
     const unsubscribe = controller.subscribe(sync);
     sync();
     return () => { unsubscribe(); approvals.activate(false); };
-  }, [approvals]);
+  }, [approvals, active?.key]);
   useEffect(() => {
     if (tab === 'Approvals' || tab === 'Chats') void approvals?.refresh();
   }, [tab, approvals]);
@@ -124,7 +125,7 @@ export default function App() {
               <ConsoleScreen view={active} controller={controller} refreshing={hosts.refreshing} approvals={approvals}
                 active={tab === 'Chats' && foreground} />
             </View>}
-            {approvals && tab === 'Approvals' && <ApprovalsScreen key={approvals.hostKey} controller={approvals} />}
+            {approvals && tab === 'Approvals' && <ApprovalsScreen key={active?.key} controller={approvals} />}
             {tab === 'Settings' && <SettingsScreen {...{ hosts, controller, theme }} test={testConnection}
               loadSaved={store.load} setTheme={changeTheme} />}
             {!active && tab !== 'Settings' && <Page title={tab}><Copy>{NOT_CONNECTED}</Copy>
