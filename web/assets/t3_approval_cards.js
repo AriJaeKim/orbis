@@ -72,34 +72,42 @@ export function parseApprovalSection(raw) {
   return { status: raw.status, truncated: Boolean(raw.truncated), items: raw.items.map(parseApprovalCard).filter(Boolean) };
 }
 
-const err = (message, kind, opts = {}) => ({ message, kind, clearDrafts: false, unconfirmed: false, stale: false, ...opts });
+const err = (message, kind, opts = {}) => ({
+  message, kind, clearDrafts: false, clearAttempt: false, unconfirmed: false, stale: false, busy429: false, ...opts,
+});
 
 export function mapT3Error(status, code) {
   if (code === "needs_enrollment" || (status === 403 && code === "owner_enrollment_required"))
-    return err("Confirm ownership on this computer to answer T3 requests.", "enrollment");
+    return err("Confirm ownership on this computer to answer T3 requests.", "enrollment", { clearAttempt: true });
   if (status === 401 || code === "owner_session_required" || code === "owner_session_ended")
-    return err("Owner sign-in required. Sign in with your browser session.", "auth", { clearDrafts: true });
+    return err("Owner sign-in required. Sign in with your browser session.", "auth", { clearDrafts: true, clearAttempt: true });
   if (status === 403 && code === "untrusted_connection")
-    return err("Direct loopback or HTTPS connection required for owner actions.", "untrusted");
+    return err("Direct loopback or HTTPS connection required for owner actions.", "untrusted", { clearAttempt: true });
   if (status === 403 && code === "t3_refused")
-    return err("T3 refused this reply. Review the request in T3.", "refused");
-  if (status === 404 && code === "approval_not_found")
-    return err("Request no longer open.", "not_found", { stale: true });
+    return err("T3 refused this reply. Review the request in T3.", "refused", { clearAttempt: true });
+  if (status === 403)
+    return err("Reply forbidden by daemon.", "forbidden", { clearAttempt: true });
+  if (status === 404)
+    return err("Request no longer open.", "not_found", { stale: true, clearAttempt: true });
   if (status === 409 && (code === "stale_request" || code === "review_in_t3" || code === "t3_thread_transferred"))
-    return err("Request changed or moved. Review the updated card before replying.", "stale", { stale: true });
+    return err("Request changed or moved. Review the updated card before replying.", "stale", { stale: true, clearAttempt: true });
   if (status === 409 && code === "attempt_conflict")
-    return err("Another reply attempt is already recorded for this request.", "conflict");
+    return err("Another reply attempt is already recorded for this request.", "conflict", { unconfirmed: true });
   if (status === 429 && code === "reply_busy")
-    return err("Another reply is in flight. Wait and check status.", "busy", { unconfirmed: true });
+    return err("Another reply is in flight. Wait and check status.", "busy", { unconfirmed: true, busy429: true });
   if (status === 503 && code === "replies_stopped")
-    return err("Replies paused by Emergency Stop. Clear ESTOP to resume.", "estop");
+    return err("Replies paused by Emergency Stop. Clear ESTOP to resume.", "estop", { clearAttempt: true });
   if (status === 503 && code === "t3_rpc_unavailable")
-    return err("T3 reply channel unavailable. Complete in T3 or retry when T3 reconnects.", "rpc_unavailable");
+    return err("T3 reply channel unavailable. Complete in T3 or retry when T3 reconnects.", "rpc_unavailable", { clearAttempt: true });
   if (status === 503 && ["t3_unavailable", "t3_writer_elsewhere", "state_unavailable", "auth_unavailable"].includes(code))
-    return err("T3 approvals temporarily unavailable. Native approvals remain active.", "unavailable");
+    return err("T3 approvals temporarily unavailable. Check status before retrying.", "unavailable", { unconfirmed: true });
   if (status === 202 || status === 0 || status >= 500)
     return err("Reply unconfirmed in T3. Check status before retrying.", "unconfirmed", { unconfirmed: true });
-  return err(code === "payload_too_large" ? "Reply is too large for T3. Shorten your response." : "Reply rejected by daemon.", "error");
+  return err(
+    code === "payload_too_large" ? "Reply is too large for T3. Shorten your response." : "Reply rejected by daemon.",
+    "error",
+    { clearAttempt: status === 400 },
+  );
 }
 
 export function sectionBanner(section) {
@@ -141,19 +149,35 @@ function el(doc, tag, text = "", className = "") {
 
 export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc = globalThis.document, window: win = globalThis.window } = {}) {
   let section = null, pollTimer = null, pollFnRef = null, pollDelay = VISIBLE_POLL_MS, visHandler = null;
-  const states = new Map(), inFlight = new Set(), listeners = new Set();
+  const states = new Map(), inFlight = new Set(), listeners = new Set(), containers = new Set();
   const getFetch = () => fetchImpl || globalThis.fetch;
   const notify = () => { for (const fn of listeners) fn(section); };
   const getState = (key) => {
-    if (!states.has(key)) states.set(key, { status: "idle", message: "", attemptId: null, stale: false, feedback: "", answers: {} });
+    if (!states.has(key)) states.set(key, { status: "idle", message: "", attemptId: null, stale: false, busy429: false, feedback: "", answers: {} });
     return states.get(key);
   };
   const clearAllDrafts = () => { for (const st of states.values()) { st.feedback = ""; st.answers = {}; } };
 
+  function syncDraftControls(syncKey, source, applyFn) {
+    for (const box of containers) {
+      for (const tag of ["input", "textarea"]) {
+        for (const node of box.querySelectorAll?.(tag) || []) {
+          if (node !== source && node.dataset?.t3SyncKey === syncKey) applyFn(node);
+        }
+      }
+    }
+  }
+
   function setSection(rawSection) {
     section = parseApprovalSection(rawSection);
-    const activeKeys = new Set((section?.items || []).map(cardKey));
-    for (const key of states.keys()) if (!activeKeys.has(key) && !inFlight.has(key)) states.delete(key);
+    if (section?.status === "ok") {
+      const activeKeys = new Set(section.items.map(cardKey));
+      for (const [key, st] of states.entries()) {
+        if (activeKeys.has(key) || inFlight.has(key)) continue;
+        if (section.truncated && (st.status === "unconfirmed" || st.attemptId)) continue;
+        states.delete(key);
+      }
+    }
     if (section?.status === "needs_enrollment") clearAllDrafts();
     notify();
     return section;
@@ -161,11 +185,12 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
 
   async function submitReply(card, reply) {
     const key = cardKey(card);
-    if (inFlight.has(key)) return { ok: false, locked: true };
+    if (inFlight.has(key) || (card.state && card.state !== "pending")) return { ok: false, locked: true };
     const st = getState(key);
-    if (st.status === "unconfirmed" || st.stale) return { ok: false, locked: true };
+    if (st.status === "unconfirmed" || st.status === "recorded" || st.stale) return { ok: false, locked: true };
     inFlight.add(key);
     st.status = "sending";
+    st.busy429 = false;
     st.message = "Sending reply to T3…";
     st.attemptId ||= crypto.randomUUID();
     notify();
@@ -173,7 +198,7 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       const resp = await respondToApproval(card, reply, st.attemptId, getFetch());
       const data = await resp.json().catch(() => null);
       if (resp.status === 200 && data?.ok === true && data?.status === "recorded") {
-        st.status = "recorded"; st.message = "Reply recorded in T3."; st.attemptId = null;
+        st.status = "recorded"; st.message = "Reply recorded in T3."; st.attemptId = null; st.busy429 = false;
         notify(); await onRefresh?.();
         return { ok: true, status: "recorded", receipt: data };
       }
@@ -184,13 +209,14 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       const mapped = mapT3Error(resp.status, data?.error?.code);
       if (mapped.clearDrafts) clearAllDrafts();
       st.stale = mapped.stale;
+      st.busy429 = Boolean(mapped.busy429);
       st.status = mapped.unconfirmed ? "unconfirmed" : (mapped.stale ? "stale" : "error");
       st.message = mapped.message;
-      if (!mapped.unconfirmed) st.attemptId = null;
+      if (mapped.clearAttempt) st.attemptId = null;
       notify();
       return { ok: false, status: st.status, code: data?.error?.code, message: mapped.message };
     } catch (_) {
-      st.status = "unconfirmed"; st.message = mapT3Error(0, null).message; notify();
+      st.status = "unconfirmed"; st.busy429 = false; st.message = mapT3Error(0, null).message; notify();
       return { ok: false, status: "unconfirmed", message: st.message };
     } finally {
       inFlight.delete(key); notify();
@@ -208,17 +234,27 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       const data = await resp.json().catch(() => null);
       if (resp.status === 200 && data?.ok === true) {
         if (data.status === "recorded" || data.status === "resolved_elsewhere") {
-          st.status = "recorded"; st.attemptId = null;
+          st.status = "recorded"; st.attemptId = null; st.busy429 = false;
           st.message = data.status === "recorded" ? "Reply recorded in T3." : "Request already resolved in T3.";
           notify(); await onRefresh?.();
           return { ok: true, status: data.status, receipt: data };
+        }
+        if (data.status === "unknown" && st.busy429) {
+          st.status = "idle"; st.attemptId = null; st.busy429 = false;
+          st.message = "Previous busy state cleared. Review and retry or refresh.";
+          notify(); await onRefresh?.();
+          return { ok: false, status: "unknown", recovered: true, receipt: data };
         }
         st.status = "unconfirmed"; st.message = "Reply still unconfirmed in T3. Check status again or review in T3."; notify();
         return { ok: false, status: data.status || "unconfirmed", receipt: data };
       }
       const mapped = mapT3Error(resp.status, data?.error?.code);
       if (mapped.clearDrafts) clearAllDrafts();
-      st.stale = mapped.stale; st.status = mapped.stale ? "stale" : "unconfirmed"; st.message = mapped.message; notify();
+      st.stale = mapped.stale;
+      if (mapped.stale) { st.attemptId = null; st.busy429 = false; }
+      st.status = mapped.stale ? "stale" : "unconfirmed";
+      st.message = mapped.message;
+      notify();
       return { ok: false, status: st.status, code: data?.error?.code, message: mapped.message };
     } catch (_) {
       st.status = "unconfirmed"; st.message = "Could not reach daemon to check status. Retry Check status."; notify();
@@ -228,7 +264,8 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
     }
   }
 
-  function renderQuestionForm(card, st, locked, targetDoc) {
+  function renderQuestionForm(card, st, locked, targetDoc, surface) {
+    const key = cardKey(card);
     const form = el(targetDoc, "div");
     for (const q of card.body.questions) {
       const box = el(targetDoc, "div");
@@ -237,15 +274,20 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
         for (const opt of q.options) {
           const lbl = el(targetDoc, "label"), inp = el(targetDoc, "input");
           inp.type = q.mode === "single" ? "radio" : "checkbox";
-          inp.name = "t3q-" + card.id + "-" + q.id; inp.value = opt.id; inp.disabled = locked;
+          inp.name = "t3q-" + surface + "-" + card.id + "-" + q.id; inp.value = opt.id; inp.disabled = locked;
+          const syncKey = key + ":q:" + q.id;
+          if (inp.dataset) inp.dataset.t3SyncKey = syncKey;
           const cur = st.answers[q.id];
           inp.checked = q.mode === "single" ? cur === opt.id : Array.isArray(cur) && cur.includes(opt.id);
           inp.addEventListener("change", () => {
-            if (q.mode === "single") st.answers[q.id] = opt.id;
-            else {
+            if (q.mode === "single") {
+              st.answers[q.id] = opt.id;
+              syncDraftControls(syncKey, inp, (n) => { n.checked = n.value === opt.id; });
+            } else {
               const set = new Set(Array.isArray(st.answers[q.id]) ? st.answers[q.id] : []);
               if (inp.checked) set.add(opt.id); else set.delete(opt.id);
               st.answers[q.id] = [...set];
+              syncDraftControls(syncKey, inp, (n) => { n.checked = set.has(n.value); });
             }
           });
           lbl.appendChild(inp);
@@ -255,9 +297,14 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       }
       if (q.mode === "text" || q.allow_text) {
         const txt = el(targetDoc, "textarea", "", "settings-input");
+        const syncKey = key + ":qt:" + q.id;
+        if (txt.dataset) txt.dataset.t3SyncKey = syncKey;
         txt.maxLength = 2000; txt.disabled = locked;
         txt.value = typeof st.answers[q.id + ":text"] === "string" ? st.answers[q.id + ":text"] : "";
-        txt.addEventListener("input", () => { st.answers[q.id + ":text"] = txt.value; });
+        txt.addEventListener("input", () => {
+          st.answers[q.id + ":text"] = txt.value;
+          syncDraftControls(syncKey, txt, (n) => { n.value = txt.value; });
+        });
         box.appendChild(txt);
       }
       form.appendChild(box);
@@ -286,8 +333,10 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
     return form;
   }
 
-  function renderCard(card, targetDoc = doc) {
+  function renderCard(card, targetDoc = doc, surface = "inbox") {
     const key = cardKey(card), st = getState(key), locked = inFlight.has(key);
+    const serverState = card.state || "pending";
+    const effectiveStatus = st.status !== "idle" ? st.status : serverState;
     const article = el(targetDoc, "article", "", "fw-t3-approval-card");
     if (article.dataset) article.dataset.t3ApprovalId = card.id;
     article.style.cssText = "padding:12px 0;border-top:1px solid var(--line)";
@@ -301,7 +350,8 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       article.appendChild(el(targetDoc, "div", "Waiting in T3 · Complete in T3", "tag mono"));
       return article;
     }
-    const editable = !st.stale && st.status !== "unconfirmed" && st.status !== "recorded";
+    const editable = serverState === "pending" && !st.stale
+      && st.status !== "unconfirmed" && st.status !== "recorded" && st.status !== "sending";
     if (card.body.kind === "approval") {
       article.appendChild(el(targetDoc, "strong", card.body.title || card.body.action));
       for (const [k, v] of [["Action", card.body.action], ["Target", card.body.target], ["Scope", card.body.scope], ["Effect", card.body.effect]]) {
@@ -309,8 +359,13 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       }
       if (editable) {
         const fbLabel = el(targetDoc, "label", "Feedback (optional)"), fb = el(targetDoc, "textarea", "", "settings-input");
+        const syncKey = key + ":fb";
+        if (fb.dataset) fb.dataset.t3SyncKey = syncKey;
         fb.maxLength = 1000; fb.value = st.feedback; fb.disabled = locked;
-        fb.addEventListener("input", () => { st.feedback = fb.value; });
+        fb.addEventListener("input", () => {
+          st.feedback = fb.value;
+          syncDraftControls(syncKey, fb, (n) => { n.value = fb.value; });
+        });
         fbLabel.appendChild(fb); article.appendChild(fbLabel);
         const actions = el(targetDoc, "div");
         actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;margin-top:8px";
@@ -327,23 +382,31 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       }
     } else if (card.body.kind === "question") {
       article.appendChild(el(targetDoc, "strong", "T3 Question"));
-      if (editable) article.appendChild(renderQuestionForm(card, st, locked, targetDoc));
+      if (editable) article.appendChild(renderQuestionForm(card, st, locked, targetDoc, surface));
     }
-    if (st.status === "unconfirmed") {
+    if (effectiveStatus === "unconfirmed") {
       const checkBtn = el(targetDoc, "button", "Check status", "keycap-btn");
       checkBtn.type = "button"; checkBtn.disabled = locked || !st.attemptId;
       checkBtn.addEventListener("click", () => checkStatus(card));
       article.appendChild(checkBtn);
     }
-    if (st.message) {
-      const msg = el(targetDoc, "div", st.message, "fw-wave-status");
+    const statusText = st.message || (
+      serverState === "sending" ? "Reply sending in T3…"
+      : serverState === "recorded" ? "Reply recorded in T3."
+      : serverState === "unconfirmed" ? "Reply unconfirmed in T3. Check status before retrying."
+      : serverState === "unavailable" ? "T3 approval temporarily unavailable. Review in T3."
+      : ""
+    );
+    if (statusText) {
+      const msg = el(targetDoc, "div", statusText, "fw-wave-status");
       msg.setAttribute?.("role", "status"); article.appendChild(msg);
     }
     return article;
   }
 
-  function renderInto(container, { threadId = null, targetDoc = doc } = {}) {
+  function renderInto(container, { threadId = null, targetDoc = doc, surface = threadId ? "inline" : "inbox" } = {}) {
     if (!container) return;
+    containers.add(container);
     if (!section) { container.replaceChildren(); return; }
     const nodes = [];
     if (!threadId) {
@@ -352,7 +415,7 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
     }
     const want = threadId ? normalizeThreadId(threadId) : "";
     const cards = section.status === "ok" ? section.items.filter((c) => !want || normalizeThreadId(c.thread_id) === want) : [];
-    for (const card of cards) nodes.push(renderCard(card, targetDoc));
+    for (const card of cards) nodes.push(renderCard(card, targetDoc, surface));
     container.replaceChildren(...nodes);
   }
 
@@ -368,6 +431,7 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
       try { pollDelay = (await pollFnRef()) === false ? BACKOFF_POLL_MS : VISIBLE_POLL_MS; } catch (_) { pollDelay = BACKOFF_POLL_MS; }
       schedulePoll();
     }, pollDelay);
+    pollTimer?.unref?.();
   }
   function startPolling(pollFn) {
     stopPolling(); pollFnRef = pollFn; pollDelay = VISIBLE_POLL_MS;

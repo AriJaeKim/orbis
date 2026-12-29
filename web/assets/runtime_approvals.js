@@ -61,8 +61,29 @@ function renderRow(list, item, submit, draft) {
 }
 
 const refKey = item => JSON.stringify([item.id, item.revision]);
+const T3_UNAVAILABLE_BANNER = "T3 approvals temporarily unavailable. Native approvals remain active.";
+
+function renderSecretRow(req, onCancel) {
+  const row = document.createElement("article");
+  row.className = "fw-secret-approval-row";
+  row.style.cssText = "padding:12px 0;border-top:1px solid var(--line)";
+  const delivery = req.delivery === "token" ? "One-shot token" : "Private 0600 file";
+  append(row, "div", "secret · " + delivery, "setting-desc");
+  append(row, "strong", String(req.label || "Secret Required"));
+  if (req.hint) append(row, "div", String(req.hint));
+  const actions = append(row, "div", "");
+  actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;margin-top:8px";
+  const enterBtn = append(actions, "button", "Enter secret", "keycap-btn");
+  enterBtn.type = "button";
+  enterBtn.addEventListener("click", () => globalThis.__fwOpenSecretModal?.(req.request_id));
+  const cancelBtn = append(actions, "button", "Cancel", "keycap-btn");
+  cancelBtn.type = "button";
+  cancelBtn.addEventListener("click", () => onCancel(req));
+  return row;
+}
 
 async function fetchT3Section(V1_ROUTES, t3Mod) {
+  if (!t3Mod) return { status: "unavailable", truncated: false, items: [] };
   try {
     const resp = await t3Mod.ownerFetch(V1_ROUTES.getApprovals, { method: "GET" });
     const data = await resp.json().catch(() => null);
@@ -73,47 +94,53 @@ async function fetchT3Section(V1_ROUTES, t3Mod) {
     if (resp.status === 403 && code === "owner_enrollment_required") {
       return { status: "needs_enrollment", truncated: false, items: [] };
     }
-    if (resp.status >= 500) {
-      return { status: "unavailable", truncated: false, items: [] };
-    }
-    return null;
+    return { status: "unavailable", truncated: false, items: [] };
   } catch (_) {
-    return null;
+    return { status: "unavailable", truncated: false, items: [] };
   }
 }
 
-function bindInbox(panel, refresh, status, list, count) {
+function bindInbox(panel, refresh, status, list, count, { t3Import = () => import("./t3_approval_cards.js") } = {}) {
   // Newest references from the event stream, and the ones the last read covered.
   let latest = null, covered = null;
   let shown = new Set();
   let busy = false;
   let current = false;
   let answers = new Map();
+  let lastNativeTotal = 0;
+  let lastNativeTruncated = false;
   let t3Mod = null;
+  let t3LoadPromise = null;
   let t3Controller = null;
   let t3Container = null;
+  let secretsContainer = null;
   let t3Section = null;
   let inlineMounted = false;
   // One attempt ID per distinct decision, kept until the daemon confirms it, so
   // retrying an unconfirmed send is recognized as the same attempt.
   const attempts = new Map();
 
+  const getPendingSecrets = () => (typeof globalThis.__fwGetPendingSecrets === "function"
+    ? globalThis.__fwGetPendingSecrets() : []);
+
   function lock(value) {
     busy = value;
     refresh.disabled = value;
     for (const row of list.children) {
-      if (row === t3Container) continue;
+      if (row === t3Container || row === secretsContainer) continue;
       for (const button of row.querySelectorAll("button")) button.disabled = value || !current;
       for (const field of row.querySelectorAll("textarea")) field.disabled = value;
     }
   }
 
   function showCount(nativeTotal, nativeTruncated, t3 = t3Section) {
+    lastNativeTotal = nativeTotal;
+    lastNativeTruncated = Boolean(nativeTruncated);
     if (!count) return;
     const t3Unknown = Boolean(t3 && t3.status !== "ok");
     const t3Count = t3?.status === "ok" ? t3.items.length : 0;
     const t3Truncated = Boolean(t3?.status === "ok" && t3.truncated);
-    const total = nativeTotal + t3Count;
+    const total = nativeTotal + getPendingSecrets().length + t3Count;
     if (t3Unknown) {
       count.textContent = total > 0 ? total + "+?" : "?";
       count.hidden = false;
@@ -123,20 +150,66 @@ function bindInbox(panel, refresh, status, list, count) {
     count.hidden = !total;
   }
 
-  async function ensureT3() {
-    if (t3Mod) return t3Mod;
-    t3Mod = await import("./t3_approval_cards.js");
-    t3Controller = t3Mod.createT3ApprovalController({ onRefresh: () => update() });
-    if (!inlineMounted && globalThis.document) {
-      inlineMounted = true;
-      t3Mod.mountInlineApprovalBar(t3Controller);
-    }
-    return t3Mod;
-  }
-
   function syncT3Dom() {
     if (!t3Controller || !t3Container) return;
-    t3Controller.renderInto(t3Container);
+    t3Controller.renderInto(t3Container, { surface: "inbox" });
+  }
+
+  async function cancelNativeSecret(req) {
+    if (typeof globalThis.__fwCancelSecretPrompt !== "function") return;
+    const res = await globalThis.__fwCancelSecretPrompt(req.request_id);
+    if (!res?.ok && res?.message) status.textContent = res.message;
+  }
+
+  function syncSecretsDom() {
+    const secrets = getPendingSecrets();
+    if (!secrets.length) {
+      if (secretsContainer) { secretsContainer.replaceChildren(); }
+      showCount(lastNativeTotal, lastNativeTruncated, t3Section);
+      return;
+    }
+    if (!secretsContainer) {
+      secretsContainer = document.createElement("div");
+      secretsContainer.className = "fw-native-secrets-section";
+      if (!list.contains(secretsContainer)) list.appendChild(secretsContainer);
+    }
+    secretsContainer.replaceChildren(...secrets.map((req) => renderSecretRow(req, cancelNativeSecret)));
+    showCount(lastNativeTotal, lastNativeTruncated, t3Section);
+  }
+
+  async function pollT3Only() {
+    if (busy) return true;
+    const mod = await ensureT3();
+    const { V1_ROUTES } = await import("./generated/v1-routes.js");
+    const nextT3 = await fetchT3Section(V1_ROUTES, mod);
+    if (busy) return true;
+    t3Section = nextT3;
+    if (t3Controller) t3Controller.setSection(t3Section);
+    showCount(lastNativeTotal, lastNativeTruncated, t3Section);
+    return nextT3 === null || nextT3.status === "ok";
+  }
+
+  async function ensureT3() {
+    if (t3Mod) return t3Mod;
+    if (!t3LoadPromise) {
+      t3LoadPromise = Promise.resolve().then(() => t3Import()).then((mod) => {
+        t3Mod = mod;
+        t3Controller = mod.createT3ApprovalController({ onRefresh: () => update() });
+        t3Controller.subscribe(syncT3Dom);
+        if (!inlineMounted && globalThis.document) {
+          inlineMounted = true;
+          mod.mountInlineApprovalBar(t3Controller);
+        }
+        t3Controller.startPolling(() => pollT3Only());
+        return mod;
+      }).catch(() => {
+        t3LoadPromise = null;
+        t3Mod = null;
+        t3Controller = null;
+        return null;
+      });
+    }
+    return t3LoadPromise;
   }
 
   // Reload the open panel when the stream reports other requests than it shows.
@@ -207,19 +280,28 @@ function bindInbox(panel, refresh, status, list, count) {
         if (answer) next.set(key, answer);
         return row;
       });
+      const pendingSecrets = getPendingSecrets();
+      if (pendingSecrets.length) {
+        secretsContainer = document.createElement("div");
+        secretsContainer.className = "fw-native-secrets-section";
+        secretsContainer.replaceChildren(...pendingSecrets.map((req) => renderSecretRow(req, cancelNativeSecret)));
+        rows.push(secretsContainer);
+      } else {
+        secretsContainer = null;
+      }
       t3Section = nextT3;
       if (t3Section !== null) {
         t3Container = document.createElement("div");
         t3Container.className = "fw-t3-approvals-section";
-        t3Controller.setSection(t3Section);
-        t3Controller.renderInto(t3Container);
-        if (!t3Controller._boundSub) {
-          t3Controller._boundSub = t3Controller.subscribe(syncT3Dom);
+        if (t3Controller) {
+          t3Controller.setSection(t3Section);
+        } else {
+          append(t3Container, "div", T3_UNAVAILABLE_BANNER, "setting-desc");
         }
         rows.push(t3Container);
       } else {
         t3Container = null;
-        t3Controller.setSection(null);
+        t3Controller?.setSection(null);
       }
       list.replaceChildren(...rows);
       answers = next;
@@ -227,10 +309,10 @@ function bindInbox(panel, refresh, status, list, count) {
       showCount(pending.length, false, t3Section);
       current = true;
       const t3Count = t3Section?.status === "ok" ? t3Section.items.length : 0;
-      const total = pending.length + t3Count;
+      const total = pending.length + pendingSecrets.length + t3Count;
       const t3Unknown = Boolean(t3Section && t3Section.status !== "ok");
       status.textContent = message + (total ? total + " pending"
-        : (t3Unknown ? mod.sectionBanner(t3Section) : "No pending requests."));
+        : (t3Unknown ? (mod ? mod.sectionBanner(t3Section) : T3_UNAVAILABLE_BANNER) : "No pending requests."));
     } catch {
       // Keep drafts editable, but require a fresh list before any further action.
       current = false;
@@ -242,7 +324,12 @@ function bindInbox(panel, refresh, status, list, count) {
   }
   refresh.addEventListener("click", () => update());
   panel.addEventListener("toggle", () => { if (panel.open) update(); });
-  if (panel.open) update();
+  globalThis.window?.addEventListener?.("fw:pending-secrets-changed", syncSecretsDom);
+  if (panel.open) {
+    update();
+  } else {
+    ensureT3().then((mod) => { if (mod && !panel.open && !globalThis.document?.hidden) return pollT3Only(); });
+  }
   return {
     // An unreadable inbox says nothing about the requests, so the last list stays.
     sync(approvals) {
@@ -252,6 +339,7 @@ function bindInbox(panel, refresh, status, list, count) {
       return reconcile();
     },
     getT3Controller: () => t3Controller,
+    stopPolling: () => t3Controller?.stopPolling?.(),
   };
 }
 

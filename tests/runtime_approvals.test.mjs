@@ -337,3 +337,67 @@ test("needs_enrollment with zero native rows shows ? badge instead of fake 0", a
   assert.equal(count.hidden, false);
   assert.match(status.textContent, /Confirm ownership/);
 });
+
+test("T3 module import failure does not break native approvals and shows unavailable status", async t => {
+  const panel = new Element(), refresh = new Element(), list = new Element(), status = {};
+  globalThis.document = { createElement: tag => new Element(tag), getElementById: () => null, querySelector: () => null };
+  t.after(() => { delete globalThis.document; });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push([url, init]);
+    return Response.json({ ok: true, requests: calls.length === 1 ? [item] : [] });
+  });
+  const count = { hidden: true };
+  bindInbox(panel, refresh, status, list, count, { t3Import: () => Promise.reject(new Error("404")) });
+  await refresh.click();
+  assert.equal(count.textContent, "1+?");
+  assert.equal(count.hidden, false);
+  const approveBtn = list.children[0].querySelectorAll("button").find(b => b.textContent === "Approve");
+  await approveBtn.click();
+  assert.equal(calls[1][0], "/v1/approvals/apr-1/decide");
+});
+
+test("T3 fetch network error and 401 show ? unavailable instead of fake 0", async t => {
+  for (const responder of [
+    () => Promise.reject(new Error("network down")),
+    () => Response.json({ ok: false, error: { code: "owner_session_required" } }, { status: 401 }),
+  ]) {
+    const { refresh, count } = setup(t, () => Response.json({ ok: true, requests: [] }), responder);
+    await refresh.click();
+    assert.equal(count.textContent, "?");
+    assert.equal(count.hidden, false);
+  }
+});
+
+test("T3 polling and badge update on boot even while inbox panel is closed", async t => {
+  const { count, bound } = setup(
+    t,
+    () => Response.json({ ok: true, requests: [] }),
+    () => Response.json({ ok: true, pending: [], t3: { status: "ok", truncated: true, items: [t3Card] } }),
+  );
+  await new Promise(resolve => setTimeout(resolve, 25));
+  bound.stopPolling();
+  assert.equal(count.textContent, "1+");
+  assert.equal(count.hidden, false);
+  assert.ok(bound.getT3Controller());
+});
+
+test("pending native secrets render with Enter secret and Cancel buttons calling __fwOpenSecretModal", async t => {
+  const opened = [], cancelled = [];
+  globalThis.__fwGetPendingSecrets = () => [{ request_id: "sec-7", label: "Deploy Key", hint: "Paste PEM", delivery: "file" }];
+  globalThis.__fwOpenSecretModal = (id) => { opened.push(id); return true; };
+  globalThis.__fwCancelSecretPrompt = async (id) => { cancelled.push(id); return { ok: true }; };
+  t.after(() => {
+    delete globalThis.__fwGetPendingSecrets;
+    delete globalThis.__fwOpenSecretModal;
+    delete globalThis.__fwCancelSecretPrompt;
+  });
+  const { refresh, list, count } = setup(t, () => Response.json({ ok: true, requests: [] }));
+  await refresh.click();
+  assert.equal(count.textContent, "1");
+  const btns = list.querySelectorAll("button");
+  btns.find(b => b.textContent === "Enter secret").click();
+  await btns.find(b => b.textContent === "Cancel").click();
+  assert.deepEqual(opened, ["sec-7"]);
+  assert.deepEqual(cancelled, ["sec-7"]);
+});

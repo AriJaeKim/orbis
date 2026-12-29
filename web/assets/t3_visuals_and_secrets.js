@@ -113,7 +113,7 @@
     for (const evt of ["pointerup", "pointerleave", "pointercancel", "mouseup", "blur"]) revealBtn.addEventListener(evt, hideSecret);
     revealBtn.addEventListener("keydown", (ev) => { if (ev.key === " " || ev.key === "Enter") showSecret(); });
     revealBtn.addEventListener("keyup", (ev) => { if (ev.key === " " || ev.key === "Enter") hideSecret(); });
-    input.addEventListener("blur", (ev) => { if (activeRequest && (!ev.relatedTarget || !modal.contains(ev.relatedTarget))) wipeInput(); });
+    input.addEventListener("blur", (ev) => { if (activeRequest && ev.relatedTarget && !modal.contains(ev.relatedTarget)) wipeInput(); });
     window.addEventListener("blur", () => { if (activeRequest) wipeInput(); });
     document.addEventListener("visibilitychange", () => { if (document.hidden && activeRequest) wipeInput(); });
     inputRow.append(input, revealBtn);
@@ -179,6 +179,7 @@
         }
         pendingById.delete(reqId);
         clearAndClose();
+        notifyPendingSecrets();
       } catch (_) {
         errEl.textContent = "Cancellation unconfirmed. Retry Cancel.";
         setSubmitting(false);
@@ -231,6 +232,7 @@
         }
         pendingById.delete(reqId);
         clearAndClose();
+        notifyPendingSecrets();
       } catch (_) {
         errEl.textContent = "Network error submitting secret.";
         setSubmitting(false);
@@ -259,6 +261,14 @@
     refs.input.focus();
   }
 
+  function notifyPendingSecrets() {
+    try {
+      window.dispatchEvent?.(new CustomEvent("fw:pending-secrets-changed", {
+        detail: { pending: [...pendingById.values()] },
+      }));
+    } catch (_) {}
+  }
+
   async function readPendingSecrets() {
     const myEpoch = ++pollEpoch;
     const requestAtStart = activeRequest;
@@ -267,7 +277,10 @@
       const resp = await fetch(V1_ROUTES.getSecretsPending, ownerFetchInit("GET")).catch(() => null);
       if (myEpoch !== pollEpoch) return;
       if (!resp || !resp.ok) {
-        if (resp && (resp.status === 401 || resp.status === 403 || resp.status === 503)) pendingById.clear();
+        if (resp && (resp.status === 401 || resp.status === 403 || resp.status === 503)) {
+          pendingById.clear();
+          notifyPendingSecrets();
+        }
         return;
       }
       const data = await resp.json().catch(() => null);
@@ -278,6 +291,7 @@
       if (activeRequest && !pendingById.has(activeRequest.request_id) && !submitting && modalRefs) {
         modalRefs.clearAndClose();
       }
+      notifyPendingSecrets();
     } catch (_) {}
   }
 
@@ -320,10 +334,37 @@
     return true;
   }
 
+  async function cancelSecretPrompt(requestId) {
+    if (typeof requestId !== "string" || !requestId.trim()) return { ok: false, message: "Invalid secret request id." };
+    const id = requestId.trim();
+    try {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const resp = await fetch(
+        V1_ROUTES.postSecretsIdCancel.replace("{id}", encodeURIComponent(id)),
+        ownerFetchInit("POST", "{}"),
+      );
+      const receipt = await resp.json().catch(() => null);
+      const code = receipt?.error?.code;
+      const closed = (resp.status === 404 && code === "secret_request_not_found") ||
+        (resp.status === 409 && code === "secret_request_not_pending");
+      if (!closed && (!resp.ok || receipt?.ok !== true)) {
+        return { ok: false, message: mapSecretError(resp.status, code, "Cancellation unconfirmed. Retry Cancel.") };
+      }
+      pendingById.delete(id);
+      if (activeRequest?.request_id === id && modalRefs) modalRefs.clearAndClose();
+      notifyPendingSecrets();
+      return { ok: true };
+    } catch (_) {
+      return { ok: false, message: "Cancellation unconfirmed. Retry Cancel." };
+    }
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (forcedPollWaiting && !document.hidden) pollPendingSecrets({ force: true });
   });
 
   window.__fwPollPendingSecrets = pollPendingSecrets;
   window.__fwOpenSecretModal = openSecretModal;
+  window.__fwGetPendingSecrets = () => [...pendingById.values()];
+  window.__fwCancelSecretPrompt = cancelSecretPrompt;
 })();

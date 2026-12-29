@@ -765,6 +765,7 @@ for (const [status, code, closed] of [[404, "secret_request_not_found", true],
     w.eval(read("assets/t3_visuals_and_secrets.js").replaceAll('await import("./generated/v1-routes.js")',
       '({ V1_ROUTES: { getSecretsPending: "/pending", postSecretsIdCancel: "/cancel/{id}" } })'));
     await w.__fwPollPendingSecrets();
+    assert.equal(await w.__fwOpenSecretModal("example"), true);
     const modal = w.fwSecretPromptBackdrop;
     [...modal.querySelectorAll("button")].find(b => b.textContent === "Cancel").click();
     await tick();

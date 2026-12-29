@@ -304,3 +304,114 @@ test("inline approval bar mounts before composer and tracks fw:active-thread-cha
   assert.equal(mounted.bar.children.length, 0);
   mounted.destroy();
 });
+
+test("server-projected non-pending card.state blocks fresh reply buttons", () => {
+  const doc = makeDoc();
+  const ctrl = createT3ApprovalController({ document: doc });
+  for (const [state, expectCheck] of [
+    ["sending", false],
+    ["recorded", false],
+    ["unconfirmed", true],
+    ["unavailable", false],
+  ]) {
+    const card = makeCard({ state });
+    ctrl.setSection({ status: "ok", truncated: false, items: [card] });
+    const box = doc.createElement("div");
+    ctrl.renderInto(box, { targetDoc: doc });
+    const btnLabels = box.querySelectorAll("button").map((b) => b.textContent);
+    assert.equal(btnLabels.includes("Accept"), false, `${state} must not render Accept`);
+    assert.equal(btnLabels.includes("Decline"), false, `${state} must not render Decline`);
+    assert.equal(btnLabels.includes("Check status"), expectCheck, `${state} Check status button`);
+  }
+});
+
+test("setSection preserves unconfirmed attemptId across offline, unavailable, and null sections", async () => {
+  const doc = makeDoc();
+  const card = makeCard();
+  const ctrl = createT3ApprovalController({
+    document: doc,
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true, status: "unconfirmed" }), { status: 202 }),
+  });
+  ctrl.setSection({ status: "ok", truncated: false, items: [card] });
+  await ctrl.submitReply(card, { kind: "approval", decision: "accept" });
+  const attemptBefore = ctrl.getState(card).attemptId;
+  assert.ok(attemptBefore);
+
+  ctrl.setSection({ status: "offline", truncated: false, items: [] });
+  ctrl.setSection({ status: "unavailable", truncated: false, items: [] });
+  ctrl.setSection(null);
+  ctrl.setSection({ status: "ok", truncated: true, items: [] });
+  assert.equal(ctrl.getState(card).status, "unconfirmed");
+  assert.equal(ctrl.getState(card).attemptId, attemptBefore);
+});
+
+test("503 t3_unavailable keeps unconfirmed attemptId while 429 reply_busy recovers when check returns unknown", async () => {
+  const doc = makeDoc();
+  const card = makeCard();
+  const ctrl503 = createT3ApprovalController({
+    document: doc,
+    fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: { code: "t3_unavailable" } }), { status: 503 }),
+  });
+  ctrl503.setSection({ status: "ok", truncated: false, items: [card] });
+  const r503 = await ctrl503.submitReply(card, { kind: "approval", decision: "accept" });
+  assert.equal(r503.status, "unconfirmed");
+  assert.ok(ctrl503.getState(card).attemptId);
+
+  let mode = "busy";
+  const ctrl429 = createT3ApprovalController({
+    document: doc,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/respond") && mode === "busy") {
+        return new Response(JSON.stringify({ ok: false, error: { code: "reply_busy" } }), { status: 429 });
+      }
+      if (url.endsWith("/check")) {
+        return new Response(JSON.stringify({ ok: true, status: "unknown" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, status: "recorded" }), { status: 200 });
+    },
+  });
+  ctrl429.setSection({ status: "ok", truncated: false, items: [card] });
+  const r429 = await ctrl429.submitReply(card, { kind: "approval", decision: "accept" });
+  assert.equal(r429.status, "unconfirmed");
+  const checkRes = await ctrl429.checkStatus(card);
+  assert.equal(checkRes.recovered, true);
+  assert.equal(ctrl429.getState(card).status, "idle");
+  assert.equal(ctrl429.getState(card).attemptId, null);
+
+  mode = "ok";
+  const retryRes = await ctrl429.submitReply(card, { kind: "approval", decision: "accept" });
+  assert.equal(retryRes.ok, true);
+});
+
+test("radio names are namespaced per surface and drafts sync between inbox and inline bar", () => {
+  const doc = makeDoc();
+  const ctrl = createT3ApprovalController({ document: doc });
+  const qCard = makeCard({
+    body: {
+      kind: "question",
+      questions: [{
+        id: "q1", text: "Pick", mode: "single", allow_text: false, required: true,
+        options: [
+          { id: "o1", label: "One", description: "" },
+          { id: "o2", label: "Two", description: "" },
+        ],
+      }],
+    },
+  });
+  ctrl.setSection({ status: "ok", truncated: false, items: [qCard] });
+  const inboxBox = doc.createElement("div");
+  const inlineBox = doc.createElement("div");
+  ctrl.renderInto(inboxBox, { targetDoc: doc, surface: "inbox" });
+  ctrl.renderInto(inlineBox, { threadId: "thr-1", targetDoc: doc, surface: "inline" });
+
+  const inboxRadios = inboxBox.querySelectorAll("input");
+  const inlineRadios = inlineBox.querySelectorAll("input");
+  assert.notEqual(inboxRadios[0].name, inlineRadios[0].name);
+  assert.match(inboxRadios[0].name, /^t3q-inbox-/);
+  assert.match(inlineRadios[0].name, /^t3q-inline-/);
+
+  inboxRadios[1].checked = true;
+  inboxRadios[1].dispatch("change");
+  assert.equal(inlineRadios[1].checked, true);
+  assert.equal(inlineRadios[0].checked, false);
+});

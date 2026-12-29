@@ -174,6 +174,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/runtime_approvals.js"),
     ),
     (
+        "t3_approval_cards.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_approval_cards.js"),
+    ),
+    (
         "onboarding_cards.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/onboarding_cards.js"),
@@ -782,5 +787,15 @@ mod tests {
             assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
             assert!(!entry.2.is_empty());
         }
+    }
+
+    #[test]
+    fn embedded_assets_include_t3_approval_cards_js() {
+        let entry = EMBEDDED_WEB_UI_ASSETS
+            .iter()
+            .find(|(path, _, _)| *path == "t3_approval_cards.js")
+            .expect("t3_approval_cards.js must be registered in EMBEDDED_WEB_UI_ASSETS");
+        assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
+        assert!(!entry.2.is_empty());
     }
 }

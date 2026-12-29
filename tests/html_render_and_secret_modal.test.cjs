@@ -62,6 +62,8 @@ test("buildSandboxedSrcdoc injects strict CSP and strips smuggled CSP metas", (t
   const builtFull = w.__fwBuildSandboxedSrcdoc(fullDoc);
   assert.match(builtFull, /default-src 'none'/);
   assert.match(builtFull, /connect-src 'none'/);
+  assert.match(builtFull, /frame-src 'none'/);
+  assert.match(builtFull, /object-src 'none'/);
   assert.doesNotMatch(builtFull, /default-src \*/);
   assert.doesNotMatch(builtFull, /orbis_html_preview/);
 
@@ -180,7 +182,16 @@ test("request_secret modal restores password on reveal release, wipes before fet
   revealBtn.dispatchEvent(new w.Event("pointerup"));
   assert.equal(input.type, "password");
 
-  // Blur leaving modal wipes value
+  // Blur with relatedTarget === null (WebKit/Safari click on Submit/Reveal) must NOT wipe
+  input.value = "keep-safari-click";
+  input.dispatchEvent(new w.FocusEvent("blur", { relatedTarget: null }));
+  assert.equal(input.value, "keep-safari-click");
+
+  // Window blur wipes value
+  w.dispatchEvent(new w.Event("blur"));
+  assert.equal(input.value, "");
+
+  // Blur leaving modal to outside element wipes value
   input.value = "temp-secret";
   input.dispatchEvent(new w.FocusEvent("blur", { relatedTarget: w.document.getElementById("outside") }));
   assert.equal(input.value, "");
@@ -275,3 +286,99 @@ test("concurrent polls coalesce onto one in-flight request", async (t) => {
   assert.equal(fetches, 1);
   assert.equal(await w.__fwOpenSecretModal("req-9"), true);
 });
+
+for (const first of ["script preview", "secret prompt"]) {
+  test(`Escape closes only the secret prompt when the ${first} listener registered first`, async (t) => {
+    let pending = [{ request_id: "earlier" }];
+    const { w } = secretPage(t, async (url) => (url === "/pending" ? reply({ pending }) : reply({ ok: true })));
+    if (first === "secret prompt") {
+      await w.__fwPollPendingSecrets({ force: true });
+      assert.equal(await w.__fwOpenSecretModal("earlier"), true);
+      const earlier = w.document.querySelector("#fwSecretPromptBackdrop.is-open");
+      assert.ok(earlier);
+      pending = [];
+      await w.__fwPollPendingSecrets({ force: true });
+      assert.equal(earlier.classList.contains("is-open"), false);
+    }
+
+    w.ORBIS_PACING_MODES = require("./pacing_modes_fixture.cjs").ORBIS_PACING_MODES;
+    w.eval(require("./support/web_page.cjs").bundle("w4-controls-suite.js"));
+    const controls = w.FW_WAVE4_CONTROLS.createInstallScriptControl("codex");
+    w.document.body.append(controls);
+    const view = [...controls.querySelectorAll("button")].find((b) => b.textContent === "View Update / Install Script");
+    view.click();
+    const preview = w.document.querySelector(".fw4-modal");
+    const close = w.document.activeElement;
+    assert.ok(preview.contains(close));
+
+    pending = [{ request_id: "current" }];
+    await w.__fwPollPendingSecrets({ force: true });
+    assert.equal(await w.__fwOpenSecretModal("current"), true);
+    const prompt = w.document.getElementById("fwSecretPromptBackdrop");
+    const input = prompt.querySelector(".fw-secret-input");
+    assert.equal(w.document.activeElement, input);
+    const otherKeys = [];
+    w.addEventListener("keydown", (ev) => otherKeys.push(ev.key), true);
+    for (const guard of ["isComposing", "defaultPrevented"]) {
+      for (const key of ["Escape", "Tab"]) {
+        const event = new w.KeyboardEvent("keydown", {
+          key, bubbles: true, cancelable: true, shiftKey: key === "Tab", isComposing: guard === "isComposing",
+        });
+        if (guard === "defaultPrevented") event.preventDefault();
+        input.dispatchEvent(event);
+        await tick();
+        assert.ok(preview.isConnected, `${guard} ${key} must leave the preview open`);
+        assert.ok(prompt.classList.contains("is-open"));
+        assert.equal(w.document.activeElement, input);
+        assert.equal(event.defaultPrevented, guard === "defaultPrevented");
+        assert.deepEqual(otherKeys, [], `${guard} ${key} must not reach later listeners`);
+      }
+    }
+
+    // Occluded prompt ignores Escape so later listeners see it and prompt stays open
+    w.__fwLayerOccluded = (el) => el === prompt;
+    const occludedKeys = [];
+    const onOccluded = (ev) => { occludedKeys.push(ev.key); ev.stopImmediatePropagation(); };
+    w.addEventListener("keydown", onOccluded, true);
+    assert.equal(press(w, "Escape"), false);
+    w.removeEventListener("keydown", onOccluded, true);
+    assert.ok(prompt.classList.contains("is-open"));
+    assert.deepEqual(occludedKeys, ["Escape"]);
+    otherKeys.length = 0;
+    w.__fwLayerOccluded = () => false;
+
+    assert.equal(press(w, "Escape"), true);
+    await tick();
+    assert.equal(prompt.classList.contains("is-open"), false);
+    assert.ok(preview.isConnected, "the underlying preview stays open");
+    assert.equal(w.document.activeElement, close);
+    assert.deepEqual(otherKeys, [], "later window listeners do not handle the same Escape");
+
+    assert.equal(press(w, "Escape"), true);
+    assert.equal(preview.isConnected, false);
+    assert.equal(w.document.activeElement, view);
+    assert.deepEqual(otherKeys, ["Escape"]);
+  });
+}
+
+for (const action of ["cancel", "submit"]) {
+  test(`a stale in-flight GET /pending cannot reopen or repopulate a secret prompt after ${action}`, async (t) => {
+    const pending = [{ request_id: "req-42" }];
+    let finishRead;
+    const { w, opener, backdrop, input } = await openSecretPrompt(t, async () => reply({ pending }));
+    w.fetch = async (url) => (url === "/pending"
+      ? { ok: true, json: () => new Promise((resolve) => { finishRead = resolve; }) }
+      : reply({ ok: true }));
+    const poll = w.__fwPollPendingSecrets({ force: true });
+    await tick();
+    input.value = "example";
+    backdrop.querySelector(action === "cancel" ? ".fw-secret-actions button" : '[type="submit"]').click();
+    await tick();
+    assert.equal(backdrop.classList.contains("is-open"), false);
+    finishRead({ pending });
+    await poll;
+    assert.equal(backdrop.classList.contains("is-open"), false);
+    assert.equal(w.document.activeElement, opener);
+    assert.equal(w.__fwGetPendingSecrets().length, 0);
+  });
+}
