@@ -777,7 +777,7 @@ mod tests {
 
     #[test]
     fn embedded_assets_include_lifecycle_and_mailbox_panels() {
-        for asset in ["context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js"] {
+        for asset in ["context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js", "t3_approval_cards.js"] {
             let entry = EMBEDDED_WEB_UI_ASSETS
                 .iter()
                 .find(|(path, _, _)| *path == asset)
@@ -787,15 +787,5 @@ mod tests {
             assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
             assert!(!entry.2.is_empty());
         }
-    }
-
-    #[test]
-    fn embedded_assets_include_t3_approval_cards_js() {
-        let entry = EMBEDDED_WEB_UI_ASSETS
-            .iter()
-            .find(|(path, _, _)| *path == "t3_approval_cards.js")
-            .expect("t3_approval_cards.js must be registered in EMBEDDED_WEB_UI_ASSETS");
-        assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
-        assert!(!entry.2.is_empty());
     }
 }

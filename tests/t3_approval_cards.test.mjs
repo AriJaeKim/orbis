@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   T3_ID_RE,
+  MAX_FEEDBACK_CHARS,
   isValidT3Id,
+  sanitizeFeedback,
   parseApprovalCard,
   parseApprovalSection,
   mapT3Error,
@@ -345,17 +347,41 @@ test("setSection preserves unconfirmed attemptId across offline, unavailable, an
   assert.equal(ctrl.getState(card).attemptId, attemptBefore);
 });
 
-test("503 t3_unavailable keeps unconfirmed attemptId while 429 reply_busy recovers when check returns unknown", async () => {
+test("named 503 refusals (incl. t3_writer_elsewhere) are no-send rejections; unnamed 5xx stays unconfirmed; 429 reply_busy recovers", async () => {
   const doc = makeDoc();
   const card = makeCard();
-  const ctrl503 = createT3ApprovalController({
+  for (const code of [
+    "t3_unavailable",
+    "t3_writer_elsewhere",
+    "state_unavailable",
+    "auth_unavailable",
+    "replies_stopped",
+    "t3_rpc_unavailable",
+  ]) {
+    const ctrl503 = createT3ApprovalController({
+      document: doc,
+      fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: { code } }), { status: 503 }),
+    });
+    ctrl503.setSection({ status: "ok", truncated: false, items: [card] });
+    const r503 = await ctrl503.submitReply(card, { kind: "approval", decision: "accept" });
+    assert.equal(r503.status, "error", `${code} must not lock check-only`);
+    assert.equal(ctrl503.getState(card).attemptId, null, `${code} must clear attemptId`);
+    const box = doc.createElement("div");
+    ctrl503.renderInto(box, { targetDoc: doc });
+    const labels = box.querySelectorAll("button").map((b) => b.textContent);
+    assert.ok(labels.includes("Accept"), `${code} keeps reply buttons retryable`);
+    assert.equal(labels.includes("Check status"), false, `${code} must not lock to Check status`);
+  }
+
+  // Unnamed 5xx remains unconfirmed with attemptId preserved
+  const ctrl500 = createT3ApprovalController({
     document: doc,
-    fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: { code: "t3_unavailable" } }), { status: 503 }),
+    fetchImpl: async () => new Response(JSON.stringify({ ok: false }), { status: 503 }),
   });
-  ctrl503.setSection({ status: "ok", truncated: false, items: [card] });
-  const r503 = await ctrl503.submitReply(card, { kind: "approval", decision: "accept" });
-  assert.equal(r503.status, "unconfirmed");
-  assert.ok(ctrl503.getState(card).attemptId);
+  ctrl500.setSection({ status: "ok", truncated: false, items: [card] });
+  const r500 = await ctrl500.submitReply(card, { kind: "approval", decision: "accept" });
+  assert.equal(r500.status, "unconfirmed");
+  assert.ok(ctrl500.getState(card).attemptId);
 
   let mode = "busy";
   const ctrl429 = createT3ApprovalController({
@@ -381,6 +407,86 @@ test("503 t3_unavailable keeps unconfirmed attemptId while 429 reply_busy recove
   mode = "ok";
   const retryRes = await ctrl429.submitReply(card, { kind: "approval", decision: "accept" });
   assert.equal(retryRes.ok, true);
+});
+
+test("unchanged poll setSection preserves DOM nodes so typing in feedback does not lose focus", () => {
+  const doc = makeDoc();
+  const ctrl = createT3ApprovalController({ document: doc });
+  const box = doc.createElement("div");
+  ctrl.subscribe(() => ctrl.renderInto(box, { targetDoc: doc }));
+
+  ctrl.setSection({ status: "ok", truncated: false, items: [makeCard()] });
+  const articleBefore = box.children[0];
+  const fbBefore = box.querySelectorAll("textarea")[0];
+  assert.ok(fbBefore);
+  fbBefore.value = "typing draft";
+  fbBefore.dispatch("input");
+
+  // Identical 5s poll payload must not replace DOM nodes
+  ctrl.setSection({ status: "ok", truncated: false, items: [makeCard()] });
+  assert.equal(box.children[0], articleBefore);
+  assert.equal(box.querySelectorAll("textarea")[0], fbBefore);
+  assert.equal(fbBefore.value, "typing draft");
+
+  // Server state change must re-render
+  ctrl.setSection({ status: "ok", truncated: false, items: [makeCard({ state: "recorded" })] });
+  assert.notEqual(box.children[0], articleBefore);
+  assert.equal(box.querySelectorAll("textarea").length, 0);
+});
+
+test("feedback is capped to 500 chars and strips control chars including newlines before sending", async () => {
+  const doc = makeDoc();
+  const sent = [];
+  const ctrl = createT3ApprovalController({
+    document: doc,
+    fetchImpl: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, status: "recorded" }), { status: 200 });
+    },
+  });
+  ctrl.setSection({ status: "ok", truncated: false, items: [makeCard()] });
+  const box = doc.createElement("div");
+  ctrl.renderInto(box, { targetDoc: doc });
+  const fb = box.querySelectorAll("textarea")[0];
+  assert.equal(fb.maxLength, MAX_FEEDBACK_CHARS);
+  assert.equal(MAX_FEEDBACK_CHARS, 500);
+
+  fb.value = "line1\r\nline2\t\x00\x07" + "x".repeat(600);
+  fb.dispatch("input");
+  box.querySelectorAll("button").find((b) => b.textContent === "Accept").click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sent.length, 1);
+  const sentFb = sent[0].reply.feedback;
+  assert.equal(Array.from(sentFb).length, 500);
+  assert.doesNotMatch(sentFb, /[\u0000-\u001F\u007F-\u009F]/);
+  assert.ok(sentFb.startsWith("line1 line2 "));
+  assert.equal(sanitizeFeedback("\r\n\t\x00  "), "");
+});
+
+test("disconnected containers are pruned during render and draft sync", () => {
+  const doc = makeDoc();
+  const ctrl = createT3ApprovalController({ document: doc });
+  ctrl.setSection({ status: "ok", truncated: false, items: [makeCard()] });
+
+  const liveBox = doc.createElement("div");
+  liveBox.isConnected = true;
+  const detachedBox = doc.createElement("div");
+  detachedBox.isConnected = true;
+  ctrl.renderInto(liveBox, { targetDoc: doc, surface: "inbox" });
+  ctrl.renderInto(detachedBox, { targetDoc: doc, surface: "inline" });
+
+  const liveFb = liveBox.querySelectorAll("textarea")[0];
+  const detachedFb = detachedBox.querySelectorAll("textarea")[0];
+  liveFb.value = "synced";
+  liveFb.dispatch("input");
+  assert.equal(detachedFb.value, "synced");
+
+  // Detach detachedBox; subsequent sync must prune it and stop updating it
+  detachedBox.isConnected = false;
+  liveFb.value = "after-detach";
+  liveFb.dispatch("input");
+  assert.equal(detachedFb.value, "synced");
 });
 
 test("radio names are namespaced per surface and drafts sync between inbox and inline bar", () => {

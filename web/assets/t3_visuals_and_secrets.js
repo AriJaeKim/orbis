@@ -177,6 +177,7 @@
           setSubmitting(false);
           return;
         }
+        pollEpoch++;
         pendingById.delete(reqId);
         clearAndClose();
         notifyPendingSecrets();
@@ -220,8 +221,10 @@
         const code = receipt?.error?.code;
         if (resp && ((resp.status === 404 && code === "secret_request_not_found") ||
           (resp.status === 409 && code === "secret_request_not_pending"))) {
+          pollEpoch++;
           pendingById.delete(reqId);
           clearAndClose();
+          notifyPendingSecrets();
           return;
         }
         if (!resp || !resp.ok) {
@@ -230,6 +233,7 @@
           input.focus();
           return;
         }
+        pollEpoch++;
         pendingById.delete(reqId);
         clearAndClose();
         notifyPendingSecrets();
@@ -350,6 +354,7 @@
       if (!closed && (!resp.ok || receipt?.ok !== true)) {
         return { ok: false, message: mapSecretError(resp.status, code, "Cancellation unconfirmed. Retry Cancel.") };
       }
+      pollEpoch++;
       pendingById.delete(id);
       if (activeRequest?.request_id === id && modalRefs) modalRefs.clearAndClose();
       notifyPendingSecrets();

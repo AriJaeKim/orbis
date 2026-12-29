@@ -382,3 +382,50 @@ for (const action of ["cancel", "submit"]) {
     assert.equal(w.__fwGetPendingSecrets().length, 0);
   });
 }
+
+test("cancelling via __fwCancelSecretPrompt invalidates in-flight GET /pending so cancelled secret cannot resurrect", async (t) => {
+  const pending = [{ request_id: "req-inbox-1", label: "Deploy Token", delivery: "file" }];
+  let finishStaleGet;
+  let getCount = 0;
+  const { w } = secretPage(t, async (url) => {
+    if (url === "/pending") {
+      getCount++;
+      if (getCount === 1) return reply({ ok: true, pending });
+      return { ok: true, status: 200, json: () => new Promise((resolve) => { finishStaleGet = resolve; }) };
+    }
+    if (url === "/cancel/req-inbox-1") return reply({ ok: true }, 200);
+    return reply({ ok: true }, 200);
+  });
+  await w.__fwPollPendingSecrets({ force: true });
+  assert.equal(w.__fwGetPendingSecrets().length, 1);
+
+  const stalePoll = w.__fwPollPendingSecrets({ force: true });
+  await tick();
+  const res = await w.__fwCancelSecretPrompt("req-inbox-1");
+  assert.equal(res.ok, true);
+  assert.equal(w.__fwGetPendingSecrets().length, 0);
+
+  finishStaleGet({ ok: true, pending });
+  await stalePoll;
+  assert.equal(w.__fwGetPendingSecrets().length, 0);
+});
+
+test("404/409 already-closed submit notifies pending-secrets listeners immediately", async (t) => {
+  for (const [status, code] of [
+    [404, "secret_request_not_found"],
+    [409, "secret_request_not_pending"],
+  ]) {
+    const events = [];
+    const { w, backdrop, input } = await openSecretPrompt(t, async (url) => {
+      if (url === "/pending") return reply({ ok: true, pending: [{ request_id: "req-42" }] });
+      return reply({ ok: false, error: { code } }, status);
+    });
+    w.addEventListener("fw:pending-secrets-changed", (ev) => events.push([...ev.detail.pending]));
+    input.value = "already-closed-secret";
+    backdrop.querySelector("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    await tick();
+    assert.equal(backdrop.classList.contains("is-open"), false);
+    assert.equal(w.__fwGetPendingSecrets().length, 0);
+    assert.deepEqual(events, [[]]);
+  }
+});
