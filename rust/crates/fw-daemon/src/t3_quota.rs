@@ -80,11 +80,13 @@ impl T3QuotaConfig {
         })
     }
 
-    /// Load from `<skill_dir>/config.json`. A missing or unreadable file falls back to
-    /// the built-in defaults; a readable file with malformed `t3_provider_instance_ids`
-    /// fails closed.
+    /// Load from `<skill_dir>/config.json`. Missing, unreadable or malformed files
+    /// use defaults. Invalid explicit `t3_provider_instance_ids` still fail closed.
     pub fn load(skill_dir: &Path) -> io::Result<Self> {
-        Self::from_config(&crate::storage::load_skill_config(skill_dir))
+        match crate::storage::load_skill_config(skill_dir) {
+            Value::Null => Ok(Self::default()),
+            config => Self::from_config(&config),
+        }
     }
 
     // A subscription instance must never opt a prompt into API billing.
