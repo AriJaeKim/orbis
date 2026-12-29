@@ -63,9 +63,7 @@ pub(crate) fn select_auto_provider_for_policy(
     now: DateTime<Utc>,
 ) -> Result<(String, Option<String>), &'static str> {
     let mut overlay = providers_with_hold_overlay(status, providers);
-    if let Some(p) = policy
-        && let Some(map) = overlay.as_object_mut()
-    {
+    if let Some(p) = policy {
         for provider in [
             ProviderKind::Claude,
             ProviderKind::Codex,
@@ -76,18 +74,7 @@ pub(crate) fn select_auto_provider_for_policy(
                 .iter()
                 .any(|alias| p.allows_endpoint(alias));
             if !allowed {
-                for &alias in provider_aliases(provider) {
-                    let entry = map
-                        .entry(alias.to_owned())
-                        .or_insert_with(|| Value::Object(Map::new()));
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                    } else {
-                        let mut obj = Map::new();
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                        *entry = Value::Object(obj);
-                    }
-                }
+                disable_provider_in_map(&mut overlay, provider.as_str());
             }
         }
     }
@@ -136,6 +123,16 @@ pub(crate) fn select_cloud_candidate(
     exclude_bonsai: bool,
     now: DateTime<Utc>,
 ) -> Result<(String, Option<String>), &'static str> {
+    // The inner dispatch evaluation only sees the snapshot. Keep its modes and
+    // limits consistent with the live candidate filter, including on fallback.
+    let mut effective;
+    let status = if let Some(t) = toggles.filter(|t| !t.provider_pacing.is_empty()) {
+        effective = status.clone();
+        crate::dispatch_eval::usage::overlay_saved_pacing(&mut effective, &Value::Null, t);
+        &effective
+    } else {
+        status
+    };
     let mut base_providers = providers_with_effective_holds(status, providers, toggles);
     if exclude_bonsai {
         disable_provider_in_map(&mut base_providers, "bonsai");
@@ -164,7 +161,7 @@ pub(crate) fn select_cloud_candidate(
         {
             return state.is_model_burn_enabled(kind.as_str(), model);
         }
-        provider_is_burn_mode(status, &base_providers, toggles, kind)
+        provider_is_burn_or_catch_up_active(status, &base_providers, toggles, kind, now)
     })
     .collect();
     if !burn_candidates.is_empty() {
@@ -324,6 +321,7 @@ pub(crate) fn evaluate_worker(
 
 pub(crate) fn configured_task_route_with_rule(
     config: Option<&WebHostConfig>,
+    toggles: Option<&ToggleState>,
     policy: &AutoRoutePolicy,
     prompt: &str,
     touched_paths: &[String],
@@ -342,11 +340,12 @@ pub(crate) fn configured_task_route_with_rule(
     {
         return Err("auto_policy_unavailable");
     }
-    let toggles = store
-        .map(|store| store.load().map_err(|_| "auto_routing_unavailable"))
-        .transpose()?;
+    // Use the same settings revision as the pacing overlay and any fallback.
+    if store.is_some() && toggles.is_none() {
+        return Err("auto_routing_unavailable");
+    }
     let default_rules;
-    let rules = match &toggles {
+    let rules = match toggles {
         Some(state) => &state.auto_routing_rules,
         None => {
             default_rules = crate::auto_task_routing::default_rules();
@@ -362,7 +361,7 @@ pub(crate) fn configured_task_route_with_rule(
         snap,
         &rule,
         Some(policy),
-        toggles.as_ref(),
+        toggles,
         orchestrator,
         now,
     )

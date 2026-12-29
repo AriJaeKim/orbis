@@ -20,7 +20,8 @@ pub(super) struct Routes<'a> {
     pub cursor: Option<(String, i64)>,
     policy: Option<AutoPolicy>,
     toggles: &'a ToggleState,
-    status: &'a Value,
+    /// Live status with the saved pacing modes and caps applied.
+    status: Value,
     pub providers: &'a Value,
     pub sample_heavy: fn() -> Option<usize>,
     pub rows_left: usize,
@@ -62,18 +63,21 @@ impl<'a> Routes<'a> {
         Self {
             sample_heavy: || Some(0),
             checks: crate::worktrees::RefillChecks::unverified(),
-            ..Self::with_store(AutoPolicyStore::new(dir), toggles, status, &status["providers"], sessions)
+            ..Self::with_store(AutoPolicyStore::new(dir), toggles, &Value::Null, status, &status["providers"], sessions)
         }
     }
 
     pub fn with_store(
         store: AutoPolicyStore,
         toggles: &'a ToggleState,
-        status: &'a Value,
+        config: &Value,
+        status: &Value,
         providers: &'a Value,
         sessions: Option<&'a SessionService>,
     ) -> Self {
         let policy = store.load().ok();
+        let mut status = status.clone();
+        crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, config, toggles);
         Self {
             store,
             cursor: None,
@@ -204,7 +208,7 @@ impl<'a> Routes<'a> {
                 })?;
             }
         }
-        let snap = crate::http::Snapshot { status: self.status, providers: self.providers };
+        let snap = crate::http::Snapshot { status: &self.status, providers: self.providers };
         let mut decision = crate::web_host_routes::evaluate_worker(
             &snap,
             None,
@@ -318,5 +322,48 @@ impl<'a> Routes<'a> {
             },
         );
         Some(provider.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod catch_up_burn_tests {
+    use super::*;
+
+    #[test]
+    fn refill_routing_honors_saved_catch_up_and_keeps_the_latch() {
+        let root = crate::storage::tests::TempDir::new("refill-catch-up");
+        let now = chrono::Utc::now();
+        let mut t = ToggleState::default();
+        t.provider_pacing.entry("claude".into()).or_default().mode = Some("catch_up".into());
+        let raw = |used| {
+            let mut s = crate::dispatch_eval::usage::catch_up_burn_tests::snapshot(now, used);
+            s.as_object_mut().unwrap().remove("provider_pacing_modes");
+            s
+        };
+        let snapshot: SlotSnapshot = serde_json::from_value(json!({
+            "active_slots_per_pool":{"local":0}, "active_slots_per_host":{"local":0},
+            "active_heavy_local":0, "current_ram_pct":40, "active_conflict_keys":[],
+            "provider_gates":{"claude":"allow", "codex":"allow"}, "burn_mode_providers":[]
+        })).unwrap();
+        let refill = |t: &ToggleState, used| {
+            let status = raw(used);
+            Routes::new(root.path(), t, &status, None).select(
+                "docs-1", "Improve documentation", String::new(), Default::default(), &snapshot,
+                fw_core::elastic_pools::RefillMode::Always,
+            )
+        };
+        let auto = |used| {
+            crate::web_host_routes::select_cloud_candidate(
+                &raw(used), &json!({}), crate::dispatch_eval::RiskLevel::Medium, None, Some(&t), true, now,
+            ).unwrap().0
+        };
+        assert_eq!(refill(&t, 47.0).as_deref(), Some("claude"));
+        assert_eq!(auto(50.0), "codex");
+        assert_eq!(refill(&t, 49.0).as_deref(), Some("codex"));
+        assert_eq!(auto(49.0), "codex", "refill must not reset the settled latch");
+        assert_eq!(refill(&t, 47.0).as_deref(), Some("claude"));
+        let mut capped = t.clone();
+        capped.provider_pacing.get_mut("claude").unwrap().hard_cap_pct = Some(45.0);
+        assert_eq!(refill(&capped, 47.0).as_deref(), Some("codex"));
     }
 }

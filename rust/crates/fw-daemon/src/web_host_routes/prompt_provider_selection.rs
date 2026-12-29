@@ -298,6 +298,7 @@ pub(super) fn select_provider(
     {
         match configured_task_route_with_rule(
             config,
+            toggle_state,
             policy,
             &req.prompt,
             &req.touched_paths,

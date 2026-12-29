@@ -135,7 +135,20 @@ impl AdHocStore {
         let local_auto_fallback = executor.supports_local_auto_fallback();
         let toggle_state = config
             .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-            .and_then(|store| store.load().ok());
+            .map(|store| store.load())
+            .transpose();
+        if is_auto && toggle_state.is_err() {
+            return Err(AdHocError::NoEligibleProvider);
+        }
+        let toggle_state = toggle_state.ok().flatten();
+        let pacing_status = match &toggle_state {
+            Some(state) if is_auto => std::borrow::Cow::Owned(
+                crate::dispatch_eval::usage::routing_status(snap.status, state),
+            ),
+            _ => std::borrow::Cow::Borrowed(snap.status),
+        };
+        let providers = snap.providers;
+        let snap = &Snapshot { status: &pacing_status, providers };
         let managed = crate::managed::load(config)
             .map_err(|_| AdHocError::ManagedPolicy(503, crate::managed::UNAVAILABLE))?;
         let mut auto_route_policy = if is_auto {
@@ -176,6 +189,7 @@ impl AdHocStore {
         {
             match configured_task_route_with_rule(
                 config,
+                toggle_state.as_ref(),
                 policy,
                 &prompt,
                 &req.touched_paths,
@@ -280,8 +294,8 @@ impl AdHocStore {
             DetachedRoute::Auto(Box::new(AutoFallbackContext {
                 restore: None,
                 scheduled_auto: false,
-                status: snap.status.clone(),
-                providers: snap.providers.clone(),
+                status: pacing_status.into_owned(),
+                providers: providers.clone(),
                 policy,
                 cloud_risk,
                 has_image,

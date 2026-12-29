@@ -348,6 +348,57 @@ impl PromptExecutor for FallbackAdHocExecutor {
     }
 }
 
+fn auto_with_saved_pacing(
+    now: DateTime<Utc>,
+    pacing: Value,
+    five_hour: f64,
+) -> Result<AdHocThreadRecord, AdHocError> {
+    let dir = crate::storage::tests::TempDir::new("adhoc-saved-pacing");
+    let store = AdHocStore::new(dir.path());
+    let toggles = crate::toggles::ToggleStore::new(dir.path());
+    toggles.apply_patch(&serde_json::from_value(json!({
+        "provider_pacing": {"claude": pacing}
+    })).unwrap(), 1).unwrap();
+    let mut cfg = WebHostConfig::new().with_prompt_executor(Arc::new(FallbackAdHocExecutor {
+        fail_provider: "",
+        calls: Mutex::new(Vec::new()),
+    }));
+    cfg.task_routing_toggles = Some(toggles);
+    let mut status = crate::dispatch_eval::usage::catch_up_burn_tests::raw_snapshot(now, 49.0);
+    status["meters"]["claude"]["five_hour"]["pct"] = json!(five_hour);
+    let providers = json!({"codex":{"enabled":false}, "bonsai":{"enabled":false}});
+    let req = serde_json::from_value(json!({"prompt":"Adjust the palette","provider":"auto"})).unwrap();
+    let rec = store.spawn_detached(
+        req, &Snapshot { status: &status, providers: &providers }, Some(&cfg), None, None, now,
+    )?;
+    for _ in 0..100 {
+        if store.active_workers() == 0 {
+            return store.get(&rec.id);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("Ad Hoc worker did not finish");
+}
+
+#[test]
+fn ad_hoc_auto_keeps_catch_up_settled_one_point_behind() {
+    use crate::dispatch_eval::usage::catch_up_burn_tests::{active, snapshot};
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    assert!(!active(&snapshot(now, 50.0), None, now));
+    let rec = auto_with_saved_pacing(now, json!({"mode":"catch_up"}), 60.0).unwrap();
+    assert_eq!(rec.provider, "claude");
+    assert_eq!(rec.status, AdHocStatus::Completed);
+    assert!(!active(&snapshot(now, 49.0), None, now));
+}
+
+#[test]
+fn ad_hoc_auto_denies_seventy_percent_at_saved_sixty_percent_cap() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let run = |used| auto_with_saved_pacing(now, json!({"hard_cap_pct":60}), used);
+    assert_eq!(run(59.0).unwrap().provider, "claude");
+    assert!(matches!(run(70.0), Err(AdHocError::NoEligibleProvider)));
+}
+
 #[test]
 fn auto_detached_falls_back_to_next_provider_and_records_trace() {
     let dir = crate::storage::tests::temp_root("fw-adhoc-auto-fallback");

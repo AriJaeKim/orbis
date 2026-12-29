@@ -107,7 +107,12 @@ pub(crate) fn stream_concurrency(
     host_constrained: bool,
     now: DateTime<Utc>,
 ) -> StreamConcurrency {
-    if !host_constrained && burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now)
+    let catch_up = crate::dispatch_eval::usage::catch_up_burn_active(
+        status, modes, providers, toggles, provider, now,
+    );
+    // An operator's burn deadline outranks the saved modes. Catch Up is only a mode.
+    if !host_constrained
+        && burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now)
     {
         return StreamConcurrency::Parallel;
     }
@@ -115,6 +120,9 @@ pub(crate) fn stream_concurrency(
     let any = |wanted| in_effect.iter().any(|mode| mode.concurrency() == wanted);
     if any(PacingConcurrency::Serial) {
         return StreamConcurrency::Serial;
+    }
+    if catch_up && !host_constrained {
+        return StreamConcurrency::Parallel;
     }
     let burn = burn_requests_parallel(modes, toggles, provider);
     if any(PacingConcurrency::Auto) && never_hold(modes, toggles, provider) {
