@@ -43,8 +43,6 @@ const STALE_CODES: ReadonlySet<string> = new Set([
   "stale_request", "review_in_t3", "t3_thread_transferred", "approval_not_found",
   "secret_request_not_found", "secret_request_not_pending",
 ]);
-/** A reply may exist, so only a status check is safe. */
-const CHECK_CODES: ReadonlySet<string> = new Set(["attempt_conflict", "reply_busy"]);
 
 const SIGN_IN = "Owner sign-in required. Sign in with your browser session.";
 const CHANGED = "Request changed or moved. Review the updated card before replying.";
@@ -63,7 +61,7 @@ const NOTICES: Record<string, string> = {
   review_in_t3: CHANGED,
   t3_thread_transferred: CHANGED,
   attempt_conflict: "Another reply attempt is already recorded for this request.",
-  reply_busy: "Another reply is in flight. Wait and check status.",
+  reply_busy: "Another reply is in flight. Wait, then try again.",
   replies_stopped: "Replies paused by Emergency Stop. Clear ESTOP to resume.",
   t3_rpc_unavailable: "T3 reply channel unavailable. Complete in T3 or retry when T3 reconnects.",
   t3_unavailable: "T3 unavailable.",
@@ -113,7 +111,9 @@ export function afterReceipt(receipt: ApprovalReceipt, attempt: Attempt): Intera
 export function afterRespondError(error: OwnerApiError, attempt: Attempt): InteractionState {
   if (outcomeUnknown(error)) return { phase: "unconfirmed", attempt, notice: "unconfirmed" };
   if (STALE_CODES.has(error.code)) return { phase: "stale", attempt, notice: error.code };
-  if (CHECK_CODES.has(error.code)) return { phase: "unconfirmed", attempt, notice: error.code };
+  // Another attempt holds this request and this one was never recorded, so there is nothing to check.
+  // The card stays locked until the next list says what state the request is in.
+  if (error.code === "attempt_conflict") return { phase: "stale", notice: error.code };
   return { phase: "ready", notice: error.code };
 }
 

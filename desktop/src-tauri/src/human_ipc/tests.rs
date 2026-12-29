@@ -26,6 +26,11 @@ fn signed_in(api: &LocalApi) -> OwnerJar {
     jar
 }
 
+fn sign_in(jar: &OwnerJar, api: &LocalApi, username: &str, password: &str) -> Result<SessionResponse, OwnerError> {
+    let (epoch, _) = jar.take();
+    login(jar, api, epoch, username.into(), password.into())
+}
+
 fn http(status: &str, headers: &str, body: &str) -> &'static str {
     let reply = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len());
     Box::leak(reply.into_boxed_str())
@@ -98,7 +103,7 @@ fn invalid_input_never_opens_a_connection() {
     assert_eq!(error(finish_secret(&jar, &api, SECRET_ID, Some(String::new()))).code, "empty_secret");
     let huge = "x".repeat(MAX_SECRET_BYTES);
     assert_eq!(error(finish_secret(&jar, &api, SECRET_ID, Some(huge))), OwnerError::unsent(INVALID_INPUT));
-    assert_eq!(error(login(&jar, &api, " ".into(), "p".into())), OwnerError::unsent(INVALID_INPUT));
+    assert_eq!(error(sign_in(&jar, &api, " ", "p")), OwnerError::unsent(INVALID_INPUT));
 }
 
 #[test]
@@ -112,7 +117,7 @@ fn login_keeps_the_cookie_in_memory_and_sends_no_bearer() {
     let set = "Set-Cookie: fw_session=abc123; Path=/; HttpOnly; SameSite=Strict\r\n";
     let (port, server) = serve_once(http("200 OK", set, r#"{"authenticated":true}"#));
     let (api, jar) = (api(port), OwnerJar::default());
-    let session = login(&jar, &api, "owner".into(), "hunter2".into()).ok().unwrap();
+    let session = sign_in(&jar, &api, "owner", "hunter2").ok().unwrap();
     assert_eq!(serde_json::to_string(&session).unwrap(), r#"{"authenticated":true}"#);
     assert_eq!(jar.cookie_for(&api).as_deref(), Some(COOKIE));
     let request = server.join().unwrap();
@@ -134,7 +139,7 @@ fn login_needs_a_known_cookie_and_a_signed_in_reply() {
     ] {
         let (port, server) = serve_once(http("200 OK", header, body));
         let (api, jar) = (api(port), OwnerJar::default());
-        assert_eq!(error(login(&jar, &api, "owner".into(), "pw".into())), OwnerError::lost(BAD_REPLY));
+        assert_eq!(error(sign_in(&jar, &api, "owner", "pw")), OwnerError::lost(BAD_REPLY));
         assert!(jar.cookie_for(&api).is_none());
         server.join().unwrap();
     }
@@ -238,6 +243,18 @@ fn a_sign_in_that_finishes_after_a_clear_is_not_kept() {
     let (epoch, _) = jar.take();
     jar.take();
     assert!(jar.store(epoch, Session { api: api.clone(), cookie: COOKIE.into() }).is_err());
+    assert!(jar.cookie_for(&api).is_none());
+}
+
+#[test]
+fn a_queued_sign_in_is_not_sent_after_a_clear() {
+    // Nothing listens here, so an attempt to send would report `daemon_offline` instead.
+    let api = api(unused_port());
+    let jar = OwnerJar::default();
+    let (epoch, _) = jar.take();
+    // The window closes before the worker starts.
+    jar.take();
+    assert_eq!(error(login(&jar, &api, epoch, "owner".into(), "pw".into())), OwnerError::unsent(SIGN_IN));
     assert!(jar.cookie_for(&api).is_none());
 }
 

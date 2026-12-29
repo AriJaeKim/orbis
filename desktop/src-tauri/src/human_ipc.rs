@@ -102,6 +102,10 @@ impl OwnerJar {
         (jar.epoch, jar.session.take())
     }
 
+    fn is_current(&self, epoch: u64) -> bool {
+        self.lock().epoch == epoch
+    }
+
     fn store(&self, epoch: u64, session: Session) -> Result<(), Session> {
         let mut jar = self.lock();
         if jar.epoch != epoch { return Err(session) }
@@ -267,8 +271,13 @@ fn owner_request<T: DeserializeOwned>(
     Err(error)
 }
 
-fn login(jar: &OwnerJar, api: &LocalApi, username: String, password: String) -> Result<SessionResponse, OwnerError> {
-    let (epoch, _) = jar.take();
+/// `epoch` is from when the owner asked to sign in, not from when this worker starts.
+fn login(jar: &OwnerJar, api: &LocalApi, epoch: u64, username: String, password: String) -> Result<SessionResponse, OwnerError> {
+    if !jar.is_current(epoch) {
+        // Signed out or closed while this waited for a worker.
+        wipe(password.into_bytes());
+        return Err(OwnerError::unsent(SIGN_IN));
+    }
     let valid = !username.trim().is_empty() && username.len() <= MAX_USERNAME_BYTES
         && !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES;
     let request = LoginRequest { username, password, stay_logged_in: false };
@@ -373,7 +382,10 @@ async fn run<T: Send + 'static>(
 
 #[tauri::command]
 pub async fn owner_login(window: WebviewWindow, jar: State<'_, OwnerJar>, username: String, password: String) -> Result<SessionResponse, OwnerError> {
-    run(window, jar, move |jar, api| login(jar, api, username, password)).await
+    main_only(window.label())?;
+    // Taken before the work is queued, so a close or sign-out in between cancels this sign-in.
+    let (epoch, _) = jar.take();
+    run(window, jar, move |jar, api| login(jar, api, epoch, username, password)).await
 }
 
 #[tauri::command]

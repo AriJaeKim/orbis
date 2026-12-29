@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
 import type { ApprovalBody, ApprovalCard, ApprovalChoice, ApprovalQuestion, ApprovalReply, ApprovalSecretMetadata } from "../../generated/v1-approvals";
 import {
   CHOICE_LABELS, EMPTY_ANSWER, MAX_ANSWER_CHARS, buildAnswers, isBusy, noticeFor, t3Interaction, toggleOption,
@@ -100,12 +100,18 @@ function QuestionForm({ body, disabled, send }: { body: BodyOf<"question">; disa
   );
 }
 
-/** Empties the field when it leaves the page, so the value does not outlive the form. */
+/** Empties the field when it leaves the page or the window is hidden, so the value does not outlive the form. */
 function useClearedInput(): [RefObject<HTMLInputElement | null>, (node: HTMLInputElement | null) => void] {
   const input = useRef<HTMLInputElement | null>(null);
   const attach = useCallback((node: HTMLInputElement | null) => {
     if (input.current && input.current !== node) input.current.value = "";
     input.current = node;
+  }, []);
+  // eslint-disable-next-line no-restricted-syntax -- hiding the window is a document event that React does not deliver
+  useEffect(() => {
+    const onHide = () => { if (document.hidden && input.current) input.current.value = ""; };
+    document.addEventListener("visibilitychange", onHide);
+    return () => document.removeEventListener("visibilitychange", onHide);
   }, []);
   return [input, attach];
 }
@@ -167,6 +173,8 @@ function SecretForm({ secret, state, stopped, store }: {
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const ready = state.phase === "ready";
+  // Emergency Stop still allows a cancel. A failed list does not, because the prompt may be gone.
+  const listFailed = store.getSnapshot().secretsProblem !== null;
   const close = () => { setOpen(false); opener.current?.focus(); };
   return (
     <>
@@ -174,7 +182,7 @@ function SecretForm({ secret, state, stopped, store }: {
       <div className="ai-actions">
         <button ref={opener} type="button" className="ai-action" disabled={!ready || stopped}
           aria-label={`Enter secret: ${secret.label}`} onClick={() => setOpen(true)}>Enter secret</button>
-        <button type="button" className="ai-action" data-choice="cancel" disabled={!ready}
+        <button type="button" className="ai-action" data-choice="cancel" disabled={!ready || listFailed}
           aria-label={`Cancel request: ${secret.label}`} onClick={() => void store.cancelSecret(secret.request_id)}>
           Cancel request
         </button>

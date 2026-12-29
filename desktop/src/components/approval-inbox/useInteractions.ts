@@ -43,7 +43,7 @@ export class InteractionStore {
   private readonly listeners = new Set<() => void>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private reading: Promise<void> | null = null;
-  /** Changes on sign-in and sign-out, so an older read cannot publish. */
+  /** Changes on sign-in, sign-out and a refusal that hides the cards, so an older read cannot publish. */
   private session = 0;
 
   constructor(private readonly api: OwnerApi = ownerApi) {}
@@ -142,10 +142,11 @@ export class InteractionStore {
     this.publish({ ...patch, states });
   }
 
-  /** Applies what a refused action says about the whole session. */
-  private noteRefusal(code: string) {
+  /** Applies what a refused action says about the session it was sent in. A newer session is unaffected. */
+  private noteRefusal(code: string, session: number) {
     if (code === "replies_stopped") this.publish({ stopped: true });
-    if (HIDE_CODES.has(code)) {
+    if (HIDE_CODES.has(code) && session === this.session) {
+      this.session += 1;
       this.publish({ cards: null, secrets: null, t3Problem: code, secretsProblem: code, signInNeeded: SIGN_IN_CODES.has(code) });
     }
   }
@@ -155,6 +156,7 @@ export class InteractionStore {
     if (this.stateOf(card.id).phase !== "ready" || this.view.stopped || this.view.t3Problem !== null) return;
     if (current?.state !== "pending" || current.revision !== card.revision || current.action_sha256 !== card.action_sha256) return;
     const attempt: Attempt = { revision: card.revision, action_sha256: card.action_sha256, attemptId: crypto.randomUUID() };
+    const session = this.session;
     // Lock every mounted copy before the first await.
     this.setState(card.id, { phase: "sending", attempt });
     try {
@@ -162,7 +164,7 @@ export class InteractionStore {
     } catch (raw) {
       const error = toOwnerError(raw);
       this.setState(card.id, afterRespondError(error, attempt));
-      this.noteRefusal(error.code);
+      this.noteRefusal(error.code, session);
     }
   }
 
@@ -170,13 +172,14 @@ export class InteractionStore {
   async check(id: string) {
     const { phase, attempt } = this.stateOf(id);
     if (phase !== "unconfirmed" || !attempt) return;
+    const session = this.session;
     this.setState(id, { phase: "checking", attempt });
     try {
       this.setState(id, afterReceipt(await this.api.check(id, attempt), attempt));
     } catch (raw) {
       const error = toOwnerError(raw);
       this.setState(id, afterCheckError(error, attempt));
-      this.noteRefusal(error.code);
+      this.noteRefusal(error.code, session);
     }
   }
 
@@ -191,7 +194,10 @@ export class InteractionStore {
   }
 
   private async finishSecret(id: string, action: () => Promise<unknown>) {
-    if (this.stateOf(id).phase !== "ready") return;
+    // A failed or outdated list cannot show that the prompt is still open.
+    const listed = this.view.secretsProblem === null && this.view.secrets?.some(row => row.request_id === id);
+    if (!listed || this.stateOf(id).phase !== "ready") return;
+    const session = this.session;
     this.setState(id, { phase: "sending" });
     try {
       await action();
@@ -199,7 +205,7 @@ export class InteractionStore {
     } catch (raw) {
       const error = toOwnerError(raw);
       this.setState(id, afterSecretError(error));
-      this.noteRefusal(error.code);
+      this.noteRefusal(error.code, session);
     }
   }
 
@@ -209,7 +215,9 @@ export class InteractionStore {
     try {
       await this.api.signIn(username, password);
     } catch (raw) {
-      return toOwnerError(raw).code;
+      const { code } = toOwnerError(raw);
+      // Here a plain 401 means the password was wrong, not that a session is missing.
+      return code === "unauthorized" ? "invalid_login" : code;
     }
     this.session += 1;
     await this.refresh();
@@ -217,8 +225,7 @@ export class InteractionStore {
   }
 
   async signOut() {
-    this.session += 1;
-    this.noteRefusal("owner_session_required");
+    this.noteRefusal("owner_session_required", this.session);
     try {
       await this.api.signOut();
     } catch { /* The app has already dropped its session. */ }

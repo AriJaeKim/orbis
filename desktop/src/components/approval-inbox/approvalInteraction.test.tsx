@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ApprovalCard, ApprovalCheckInput, ApprovalOutcome, ApprovalQuestion, ApprovalSecretMetadata, ApprovalSection } from "../../generated/v1-approvals";
+import { V1_ROUTES } from "../../generated/v1-client";
 import { OwnerApiError, ownerApi, parseT3Section, type OwnerApi } from "../../humanApprovals";
 import { T3ThreadReader } from "../../t3ThreadReader";
 import { T3ThreadTranscript } from "../T3ThreadTranscript";
@@ -60,12 +61,19 @@ const button = (name: string | RegExp) => screen.getByRole("button", { name }) a
 const click = (name: string | RegExp) => act(async () => { fireEvent.click(button(name)); });
 const approve = async () => { await click("Approve once"); await click("Confirm: Approve once"); };
 
+const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const setHidden = (hidden: boolean) => act(async () => {
+  Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+  document.dispatchEvent(new Event("visibilitychange"));
+});
+
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(document, "hidden");
 });
 
 it("sends one approval after an explicit confirmation", async () => {
@@ -179,6 +187,63 @@ it("reports t3_rpc_unavailable without sending again", async () => {
   expect(api.check).not.toHaveBeenCalled();
 });
 
+it("lets the owner try again after reply_busy, with a new attempt", async () => {
+  const api = fakeApi([card()]);
+  api.respond.mockRejectedValueOnce(new OwnerApiError("reply_busy", 429, true));
+  await open(api);
+  await approve();
+  expect(screen.getByRole("alert").textContent).toBe("Another reply is in flight. Wait, then try again.");
+  expect(screen.queryByRole("button", { name: "Check status" })).toBeNull();
+  expect(button("Approve once").disabled).toBe(false);
+  await approve();
+  const [first, second] = api.respond.mock.calls.map(call => call[1].attemptId);
+  expect(second).not.toBe(first);
+  expect(api.check).not.toHaveBeenCalled();
+  expect(screen.getByRole("status").textContent).toBe("Recorded.");
+});
+
+it.each([
+  ["unconfirmed", true, "An earlier reply is not confirmed. Review the request in T3."],
+  ["pending", false, null],
+] as const)("drops a conflicting attempt and follows the listed state: %s", async (state, locked, text) => {
+  const api = fakeApi([card()]);
+  api.respond.mockRejectedValue(new OwnerApiError("attempt_conflict", 409, true));
+  await open(api);
+  await approve();
+  expect(button("Approve once").disabled).toBe(true);
+  expect(screen.queryByRole("button", { name: "Check status" })).toBeNull();
+  api.t3Requests.mockResolvedValue(section([card({ state })]));
+  await tick(POLL_MS);
+  expect(button("Approve once").disabled).toBe(locked);
+  expect(screen.queryByRole("status")?.textContent ?? null).toBe(text);
+  expect(screen.queryByRole("button", { name: "Check status" })).toBeNull();
+  expect(api.check).not.toHaveBeenCalled();
+});
+
+it("does not cancel a secret from a list that failed", async () => {
+  const api = fakeApi([], [secret]);
+  const store = await open(api);
+  api.secrets.mockRejectedValue(new OwnerApiError("no_reply", null, true));
+  await tick(POLL_MS);
+  expect(button("Enter secret: Test key").disabled).toBe(true);
+  expect(button("Cancel request: Test key").disabled).toBe(true);
+  await act(async () => { await store.cancelSecret(SECRET_ID); });
+  expect(api.cancelSecret).not.toHaveBeenCalled();
+});
+
+it("clears a typed secret when the window is hidden", async () => {
+  const api = fakeApi([], [secret]);
+  await open(api);
+  await click("Enter secret: Test key");
+  const field = screen.getByLabelText("Secret value") as HTMLInputElement;
+  fireEvent.change(field, { target: { value: "s3cret" } });
+  await setHidden(true);
+  expect(field.value).toBe("");
+  await setHidden(false);
+  expect((screen.getByLabelText("Secret value") as HTMLInputElement).value).toBe("");
+  expect(api.submitSecret).not.toHaveBeenCalled();
+});
+
 it("stops replies on replies_stopped but still lets a secret be cancelled", async () => {
   const api = fakeApi([card()], [secret]);
   api.respond.mockRejectedValue(new OwnerApiError("replies_stopped", 503, true));
@@ -219,6 +284,45 @@ it("hides requests when the session ends and does not replay after sign-in", asy
   expect(password.value).toBe("");
   expect(screen.getByText("npm test")).toBeTruthy();
   expect(api.respond).toHaveBeenCalledTimes(1);
+});
+
+it("does not show the cards again from a read that began before the session ended", async () => {
+  const api = fakeApi([card()], [secret]);
+  await open(api);
+  let finish = () => {};
+  api.t3Requests.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(section([card()])); }));
+  await tick(POLL_MS);
+  api.respond.mockRejectedValue(new OwnerApiError("unauthorized", 401, true));
+  await approve();
+  expect(screen.queryByText("npm test")).toBeNull();
+  await act(async () => finish());
+  expect(screen.queryByText("npm test")).toBeNull();
+  expect(screen.queryByText("Test key")).toBeNull();
+  expect(screen.getByRole("form", { name: "Owner sign-in" })).toBeTruthy();
+});
+
+it("keeps a new session when a reply from the old one is refused late", async () => {
+  const api = fakeApi([card()]);
+  let refuse = () => {};
+  api.respond.mockImplementation(() =>
+    new Promise((_resolve, reject) => { refuse = () => reject(new OwnerApiError("owner_session_ended", 401, true)); }));
+  const store = await open(api);
+  await approve();
+  await act(async () => { await store.signIn("owner", "pass"); });
+  await act(async () => refuse());
+  expect(screen.getByText("npm test")).toBeTruthy();
+  expect(store.getSnapshot().signInNeeded).toBe(false);
+});
+
+it("says the password was wrong when sign-in returns 401", async () => {
+  const api = fakeApi([]);
+  api.t3Requests.mockResolvedValue(null);
+  api.signIn.mockRejectedValue(new OwnerApiError("unauthorized", 401, true));
+  await open(api);
+  fireEvent.change(screen.getByLabelText("Username"), { target: { value: "owner" } });
+  fireEvent.change(screen.getByLabelText("Password"), { target: { value: "bad" } });
+  await click("Sign in");
+  expect(screen.getByText("Wrong username or password.")).toBeTruthy();
 });
 
 it("treats a new revision as a new request and keeps the last cards read-only offline", async () => {
@@ -267,6 +371,7 @@ it("locks the inbox and the open thread together", async () => {
 it("drops cards it cannot read and says the list is incomplete", () => {
   const parse = (items: unknown[]) => parseT3Section({ schema_version: 1, ok: true, t3: { status: "ok", truncated: false, items } });
   expect(parse([card()])).toEqual(section([card()]));
+  expect(parse([card(), card({ revision: "3".repeat(64) })])).toEqual(section([card()], { truncated: true }));
   expect(parse([card(), card({ id: "apr-1" })])).toEqual(section([card()], { truncated: true }));
   expect(parse([{ ...card(), body: { kind: "approval", allowed: ["always"] } }])).toEqual(section([], { truncated: true }));
   expect(parseT3Section({ schema_version: 1, ok: true })).toBeNull();
@@ -275,17 +380,17 @@ it("drops cards it cannot read and says the list is incomplete", () => {
 it("uses the browser session without a bearer and never retries", async () => {
   const fetcher = vi.fn(async (_path: string, _init: RequestInit) => new Response(JSON.stringify({
     schema_version: 1, ok: false, error: { code: "reply_busy" },
-  }), { status: 409 }));
+  }), { status: 429 }));
   vi.stubGlobal("fetch", fetcher);
   const input = {
     revision: "1".repeat(64), action_sha256: "2".repeat(64), attemptId: "11111111-1111-4111-8111-111111111111",
     reply: { kind: "approval", decision: "accept" } as const,
   };
-  await expect(ownerApi.respond(T3_ID, input)).rejects.toMatchObject({ code: "reply_busy", status: 409, sent: true });
+  await expect(ownerApi.respond(T3_ID, input)).rejects.toMatchObject({ code: "reply_busy", status: 429, sent: true });
   await expect(ownerApi.respond("apr-1", input)).rejects.toMatchObject({ code: "invalid_input", sent: false });
   expect(fetcher).toHaveBeenCalledTimes(1);
   const [path, init] = fetcher.mock.calls[0];
-  expect(path).toBe(`/v1/approvals/${T3_ID}/respond`);
+  expect(path).toBe(V1_ROUTES.postApprovalsIdRespond.replace("{id}", T3_ID));
   expect(init).toMatchObject({ method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store" });
   expect(Object.keys(init.headers as object)).toEqual(["Accept", "Content-Type"]);
 });

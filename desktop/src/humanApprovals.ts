@@ -136,14 +136,15 @@ export function isApprovalCard(raw: unknown): raw is ApprovalCard {
     oneOf(raw.state, ["pending", "sending", "recorded", "unconfirmed", "unavailable"]) && isBody(raw.body);
 }
 
-/** Cards this app cannot read count as truncated, so the list is never shown as complete. */
+/** Unreadable and repeated cards are dropped and count as truncated, so the list is never shown as complete. */
 export function parseT3Section(raw: unknown): ApprovalSection | null {
   const { t3 } = envelope(raw);
   if (t3 === undefined || t3 === null) return null;
   if (!isObj(t3) || !Array.isArray(t3.items) || typeof t3.truncated !== "boolean" ||
       !oneOf(t3.status, ["ok", "offline", "unsupported", "unavailable", "needs_enrollment"])) throw badReply();
-  const items = t3.items.filter(isApprovalCard);
-  const complete = items.length === t3.items.length && unique(items.map(card => card.id));
+  const seen = new Set<string>();
+  const items = t3.items.filter(isApprovalCard).filter(({ id }) => !seen.has(id) && seen.add(id));
+  const complete = items.length === t3.items.length;
   return { status: t3.status as ApprovalSection["status"], truncated: t3.truncated || !complete, items };
 }
 
@@ -152,7 +153,7 @@ function parseSecrets(raw: unknown): ApprovalSecretMetadata[] {
   const valid = (row: unknown): row is ApprovalSecretMetadata => isObj(row) && isSecretRequestId(row.request_id) &&
     strings(row, ["label", "hint", "created_at", "expires_at"]) && oneOf(row.delivery, ["file", "token"]) &&
     optional(row.thread_id) && optional(row.run_id);
-  if (!Array.isArray(pending) || !pending.every(valid)) throw badReply();
+  if (!Array.isArray(pending) || !pending.every(valid) || !unique(pending.map(row => row.request_id))) throw badReply();
   return pending;
 }
 
