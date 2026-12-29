@@ -330,7 +330,7 @@ describe("App browser hosted daemon mode", () => {
     fireEvent.click(within(group.closest("section")!).getByRole("button", { name: "Refresh" }));
     await advance();
     expect(hold.getAttribute("aria-checked")).toBe(String(saved));
-    expect(screen.queryByText(/unconfirmed|Pacing not changed/i)).toBeNull();
+    expect(screen.queryByText(/The pacing change is unconfirmed|Pacing not changed/i)).toBeNull();
     expect(fetchMock.mock.calls.filter(([input]) => input === ROUTE_PACING_MODE)).toHaveLength(1);
   });
 

@@ -121,6 +121,24 @@ describe("thread context actions", () => {
     expect(toggle).toHaveBeenCalledOnce();
   });
 
+  it("ignores stale close events and releases app shortcuts before native close is delivered", () => {
+    const { back, toggle, dialog } = setupWithShortcuts();
+    const sheet = dialog as HTMLDialogElement;
+    expect(sheet.open).toBe(true);
+    fireEvent(sheet, new Event("close"));
+    expect(sheet.isConnected).toBe(true);
+
+    // The browser clears open before dispatching the queued close event.
+    sheet.open = false;
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(document.body, { key: "K", metaKey: true });
+    expect(back).toHaveBeenCalledOnce();
+    expect(toggle).toHaveBeenCalledTimes(2);
+    fireEvent(sheet, new Event("close"));
+    expect(sheet.isConnected).toBe(false);
+  });
+
   it("returns focus to Rename on cancel and keeps shortcuts inside the actions dialog", () => {
     const { back, toggle, dialog } = setupWithShortcuts();
     fireEvent.click(within(dialog).getByText("Rename"));
