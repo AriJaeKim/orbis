@@ -323,7 +323,7 @@ describe("App browser hosted daemon mode", () => {
       expect(screen.getByText(/config_write_failed/).closest('[role="alert"]')?.textContent).toContain("Pacing not changed.");
     } else {
       expect(screen.queryByText(/Pacing not changed/)).toBeNull();
-      expect(screen.getByText(/unconfirmed/i).closest('[role="alert"]')?.textContent)
+      expect(screen.getByText(/The pacing change is unconfirmed/i).closest('[role="alert"]')?.textContent)
         .toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
     }
     failRead = false;

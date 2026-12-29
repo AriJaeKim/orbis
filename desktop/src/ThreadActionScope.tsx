@@ -82,6 +82,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
     sheet.showModal();
     // A disabled or removed control can send keys to the body. Keep native Escape cancellation.
     const guardShortcuts = (event: KeyboardEvent) => {
+      if (!sheet.open) return;
       if (event.key === "Escape") event.stopPropagation();
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
         event.stopPropagation();
@@ -193,6 +194,9 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
           ref={dialog}
           className="thread-actions-dialog"
           aria-label="Thread actions"
+          onClose={(event) => {
+            if (!event.currentTarget.open) setTarget(null);
+          }}
           onCancel={(event) => {
             event.preventDefault();
             if (!busy) setTarget(null);
