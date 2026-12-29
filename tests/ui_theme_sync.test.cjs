@@ -281,6 +281,46 @@ describe("ui_theme_sync live web bridge", () => {
     assert.equal(ctrl.getLastRevision(), 3);
   });
 
+  it("tracks revision from a superseded PATCH after theme restore so later polls apply if the latest PATCH fails", async () => {
+    const { document, storage, attrs } = makeFakeDom();
+    const firstPatch = Promise.withResolvers();
+    const secondPatch = Promise.withResolvers();
+    const patches = [firstPatch, secondPatch];
+    const getReplies = [
+      { revision: 40, theme_preset: "obsidian" },
+      { revision: 3, theme_preset: "alabaster" },
+    ];
+    const ctrl = syncMod.createUiThemeController({
+      document, storage, endpoint: "/theme",
+      fetch: async (_, init) => {
+        if (init.method === "PATCH") return patches.shift().promise;
+        return { ok: true, json: async () => getReplies.shift() };
+      },
+    });
+    await ctrl.syncFromDaemon();
+    assert.equal(ctrl.getLastRevision(), 40);
+    assert.equal(attrs.get("data-theme-id"), "obsidian");
+
+    const prior = ctrl.patchDaemon({ theme_preset: "forest-calm" });
+    const latest = ctrl.patchDaemon({ theme_preset: "amber-terminal" });
+    firstPatch.resolve({ ok: true, json: async () => ({ revision: 2, theme_preset: "forest-calm" }) });
+    const priorResult = await prior;
+    assert.equal(priorResult.ok, true);
+    assert.equal(priorResult.applied, false);
+    assert.equal(attrs.get("data-theme-id"), "obsidian", "superseded choice must not be applied");
+    assert.equal(ctrl.getLastRevision(), 2, "superseded successful write must update lastRevision");
+
+    secondPatch.resolve({ ok: false, status: 503 });
+    assert.equal((await latest).ok, false);
+    assert.equal(ctrl.getLastRevision(), 2);
+
+    const poll = await ctrl.syncFromDaemon();
+    assert.equal(poll.ok, true);
+    assert.equal(poll.applied, true);
+    assert.equal(ctrl.getLastRevision(), 3);
+    assert.equal(attrs.get("data-theme-id"), "alabaster");
+  });
+
   it("patches /v1/ui/theme when user clicks theme or interface style controls", async () => {
     const { document, storage } = makeFakeDom();
     const calls = [];

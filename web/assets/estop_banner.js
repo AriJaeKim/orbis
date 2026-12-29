@@ -212,10 +212,14 @@
           needRefresh = true;
           // A GET issued before this failure settled describes pre-mutation state.
           stateSeq += 1;
-          if (res.status === 0) state.unconfirmed = true;
+          const estopChanged = res.status === 409 && (res.data?.error?.code || res.data?.error) === "estop_changed";
+          if (res.status === 0 || estopChanged || res.status >= 500 || (res.status >= 200 && res.status < 300)) {
+            state.unconfirmed = true;
+          }
           if (res.status === 401 || res.status === 403) state.canControl = false;
-          state.error = mutationError = res.status === 409 && (res.data?.error?.code || res.data?.error) === "estop_changed"
-            ? "Stop changed. Review the latest stop before resuming." : res.error;
+          state.error = mutationError = estopChanged
+            ? "Stop changed. Review the latest stop before resuming."
+            : (res.error || "invalid_status_response");
         }
       } finally {
         state.busy = false;

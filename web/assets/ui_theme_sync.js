@@ -278,11 +278,12 @@
         }), deadline]);
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
         const data = await Promise.race([res.json(), deadline]);
+        const normalized = normalizeThemeState(data);
+        // Serialized writes settle in order; record the server's new baseline even when superseded.
+        lastRevision = normalized.revision;
         if (generation !== writeGeneration) return { ok: true, applied: false };
         const state = applyThemeState(data, { window: win, document: doc, storage });
         initialized = true;
-        // A successful save establishes the new baseline even after a theme file restore.
-        lastRevision = state.revision;
         lastSig = stateSignature(state);
         return { ok: true, state };
       } catch (_) {
