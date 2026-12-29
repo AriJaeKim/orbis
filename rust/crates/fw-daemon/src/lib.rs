@@ -206,6 +206,7 @@ mod worker;
 mod workload_balancer;
 pub mod workspace_lease;
 pub mod workspace_routes;
+mod worktree_activity;
 pub mod worktrees;
 mod x_watch;
 pub use api::{Conditional, live_status, live_status_conditional};

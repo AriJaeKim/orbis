@@ -70,9 +70,8 @@ fn clean(
     let id = original.dir_id()?;
     let _pin = dir.pin_subdir(name, &original)?;
     let inventory = inspect(target, age, true)?;
-    // A previous removal can have already unlinked the Cargo markers.
-    let retry = retired(name);
-    if !retry && !inventory.cargo {
+    // A retirement name alone cannot establish ownership after an interruption.
+    if !inventory.cargo {
         return Err(reject("unrecognized Cargo output"));
     }
     worktrees::untracked_target(path, target)?;
@@ -80,6 +79,7 @@ fn clean(
         report.record(target, inventory.bytes, true);
         return Ok(());
     }
+    let retry = retired(name);
     let destination = if retry {
         target.to_owned()
     } else {

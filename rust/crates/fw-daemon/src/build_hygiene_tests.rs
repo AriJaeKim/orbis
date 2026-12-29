@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    estop,
     http::{BearerToken, Snapshot, route_with_live_services},
     live_routes::LiveServices,
     storage::tests::TempDir,
@@ -144,7 +145,7 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
     }
     let check_target = |paths: &Value| {
         let paths: Vec<std::path::PathBuf> = serde_json::from_value(paths.clone()).unwrap();
-        assert_eq!(paths, [target.clone()]);
+        assert_eq!(paths, std::slice::from_ref(&target));
     };
     check_target(&run(true, 200)["candidates"]);
     assert!(target.exists());
@@ -154,7 +155,7 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
     estop::engage(dir, None, Utc::now()).unwrap();
     run(false, 409);
     run(true, 409);
-    tick(dir, &Arc::default(), &mut false, || false);
+    tick(dir, &Arc::default(), &mut false, || estop::active(dir));
     assert_eq!(status()["last_report"]["reason"], "test");
     let other = tmp.path().join("available");
     fs::create_dir(&other).unwrap();

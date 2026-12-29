@@ -681,14 +681,20 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (123 active entries).
-`state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
-`<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (128 active entries).
+`state_dir` paths are relative to the daemon state directory. External paths use roots such as
+`<parent>`, `<fw>`, `<skill>`, `<spill-dir>`, `<home>` or a configured cleanup `<pool>`.
+Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
 `rust/store-policy/legacy.json`.
 
 | Path (from `store_registry.rs`) | Root scope | Authority | Owner module |
 | --- | --- | --- | --- |
+| `build_hygiene.json` | state_dir | CanonicalJson | `build_hygiene` |
+| `build_hygiene_report.json` | state_dir | CanonicalJson | `build_hygiene` |
+| `build_hygiene.lock` | state_dir | LockOrLog | `build_hygiene` |
+| `<pool>/<checkout>/<cargo-root>/.orbis-retiring-*` | external | ExternalDirectory | `fw_core::build_hygiene::rust_targets` |
+| `<pool>/.orbis-probe-*` | external | ExternalDirectory | `fw_core::build_hygiene::worktrees` |
 | `ESTOP` | state_dir | CanonicalJson | `estop` |
 | `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
 | `<parent>/.<state_dir>.estop-latch` | external | CanonicalJson | `estop` |

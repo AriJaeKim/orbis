@@ -134,10 +134,14 @@ fn age_then_preview_then_unregister_clean_checkout() {
     );
     f.cfg.worktree_min_age_minutes = 0;
     let preview = f.sweep(Scope::Worktrees, true);
-    assert_eq!(preview.candidates, [p.clone()], "{preview:?}");
+    assert_eq!(preview.candidates, std::slice::from_ref(&p), "{preview:?}");
     assert!(p.exists() && preview.removed_worktrees.is_empty());
     let applied = f.sweep(Scope::Worktrees, false);
-    assert_eq!(applied.removed_worktrees, [p.clone()], "{applied:?}");
+    assert_eq!(
+        applied.removed_worktrees,
+        std::slice::from_ref(&p),
+        "{applied:?}"
+    );
     assert!(!p.exists());
 }
 
@@ -162,10 +166,10 @@ fn active_lock_blocks_pressure_then_preview_and_apply() {
         )
         .unwrap()
     };
-    assert_eq!(pressure(true).candidates, [path.clone()]);
+    assert_eq!(pressure(true).candidates, std::slice::from_ref(&path));
     assert!(path.exists());
     let r = pressure(false);
-    assert_eq!(r.removed_targets, [path.clone()], "{r:?}");
+    assert_eq!(r.removed_targets, std::slice::from_ref(&path), "{r:?}");
     assert_eq!(r.reclaimed_bytes, 8);
     assert!(!path.exists());
 }
@@ -266,19 +270,45 @@ fn missing_owner_nested_and_tracked_outputs_survive() {
 }
 
 #[test]
-fn retry_interrupted_target_even_after_markers_disappear() {
+fn retry_interrupted_target_with_cargo_markers() {
     let f = Fixture::new();
     let target = f.target();
     let abandoned = sibling(&target, "retiring").unwrap();
     fs::rename(&target, &abandoned).unwrap();
-    fs::remove_file(abandoned.join("debug/.cargo-lock")).unwrap();
     let unrelated = target.with_file_name(".orbis-retiring-1234");
     fs::create_dir(&unrelated).unwrap();
     let preview = f.sweep(Scope::Targets, true);
-    assert_eq!(preview.candidates, [abandoned.clone()], "{preview:?}");
+    assert_eq!(
+        preview.candidates,
+        std::slice::from_ref(&abandoned),
+        "{preview:?}"
+    );
     let result = f.sweep(Scope::Targets, false);
-    assert_eq!(result.removed_targets, [abandoned.clone()], "{result:?}");
+    assert_eq!(
+        result.removed_targets,
+        std::slice::from_ref(&abandoned),
+        "{result:?}"
+    );
     assert!(unrelated.exists() && !abandoned.exists());
+}
+
+#[test]
+fn retirement_name_without_cargo_markers_never_authorizes_cleanup() {
+    let f = Fixture::new();
+    let target = f.target();
+    let unrelated = sibling(&target, "retiring").unwrap();
+    fs::rename(target, &unrelated).unwrap();
+    fs::remove_file(unrelated.join("debug/.cargo-lock")).unwrap();
+    for dry_run in [true, false] {
+        let report = f.sweep(Scope::Targets, dry_run);
+        assert!(report.candidates.is_empty() && report.removed_targets.is_empty());
+        assert_eq!(report.skipped[0].path, unrelated);
+        assert_eq!(report.skipped[0].reason, "unrecognized Cargo output");
+        assert_eq!(
+            fs::read(unrelated.join("debug/output")).unwrap(),
+            b"artifact"
+        );
+    }
 }
 
 #[test]
@@ -386,14 +416,16 @@ fn running_image_prevents_retirement() {
 #[test]
 fn failed_removal_is_partial_and_retried_after_release() {
     use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     let f = Fixture::new();
     let target = f.target();
     let abandoned = sibling(&target, "retiring").unwrap();
     fs::rename(&target, &abandoned).unwrap();
     let busy = fs::OpenOptions::new()
         .read(true)
-        .share_mode(0)
-        .open(abandoned.join("debug/output"))
+        // Allow Cargo lock checks but prevent the marker itself being deleted.
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(abandoned.join("debug/.cargo-lock"))
         .unwrap();
     let report = f.sweep(Scope::Targets, false);
     assert_eq!(report.partially_removed.len(), 1, "{report:?}");
@@ -435,7 +467,7 @@ fn fresh_branch_resets_idle_period_even_on_unchanged_files() {
     }
     f.cfg.worktree_min_age_minutes = 10;
     let before = f.sweep(Scope::Worktrees, true);
-    assert_eq!(before.candidates, [p.clone()], "{before:?}");
+    assert_eq!(before.candidates, std::slice::from_ref(&p), "{before:?}");
     run(&p, &["switch", "-c", "fresh"]);
     let after = f.sweep(Scope::Worktrees, false);
     assert!(

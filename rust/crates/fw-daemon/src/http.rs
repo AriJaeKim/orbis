@@ -35,9 +35,8 @@ pub(crate) mod projects;
 mod thread_ownership;
 mod token_efficiency;
 pub(crate) use thread_ownership::{delete_native, t3_thread_available, visit_saved_uploads};
-pub(crate) mod worktree_activity;
 
-use crate::bearer;
+use crate::{bearer, worktree_activity};
 mod bodies;
 mod connection;
 mod doctor_route;

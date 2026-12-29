@@ -1,6 +1,9 @@
 //! Reserve worktrees atomically, without holding a mutex across Git or socket I/O.
-use super::{Arc, Mutex, Response, error};
-use std::collections::HashSet;
+use fw_http_proto::{Response, error};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Default)]
 pub(crate) struct Activity(Mutex<State>);
@@ -64,4 +67,17 @@ impl Drop for Permit {
             }
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn reservations_cover_case_variants_until_released() {
+    let activity = Arc::<Activity>::default();
+    let verify = activity.verify("Topic").unwrap();
+    assert!(activity.remove("topic").is_err());
+    drop(verify);
+    let remove = activity.remove("TOPIC").unwrap();
+    assert!(activity.verify("topic").is_err());
+    drop(remove);
+    assert!(activity.verify("Topic").is_ok());
 }

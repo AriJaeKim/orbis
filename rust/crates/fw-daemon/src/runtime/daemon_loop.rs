@@ -651,7 +651,7 @@ where
     let mut restarting = false;
     let _hygiene = (!options.shared_state).then(|| {
         let activity = http.as_ref().map(|server| server.worktree_activity.clone()).unwrap_or_default();
-        crate::build_hygiene::Worker::start(dir, activity)
+        crate::build_hygiene::Worker::start(dir, activity, crate::runtime::HYGIENE_SIGNALS)
     }).transpose()?;
     heartbeat.ready();
     while !stop.load(Ordering::Relaxed) {

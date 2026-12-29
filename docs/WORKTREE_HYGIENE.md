@@ -76,7 +76,8 @@ Git retains the branch, so a removed checkout can be recreated with `git worktre
   cleanup. Windows also checks for busy executable files and DLLs. The daemon verifies
   directory identity and reacquires locks after renaming. Reserve sibling names of the
   form `.orbis-retiring-` followed by 32 hexadecimal digits for interrupted cleanup.
-  Later target sweeps retry those directories even if Cargo markers are already gone.
+  Later sweeps retry them only while Cargo markers remain. If a partial cleanup
+  removed the markers, the daemon skips the directory for manual inspection.
 
 ### Post-build hook
 

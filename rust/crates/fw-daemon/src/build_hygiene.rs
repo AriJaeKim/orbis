@@ -1,5 +1,5 @@
 //! One serialized sweep path for scheduled runs, post-build events and operator previews.
-use crate::{estop, host, http::worktree_activity::Activity, storage};
+use crate::{host, storage, worktree_activity::Activity};
 use chrono::Utc;
 use fw_core::{
     build_hygiene::{self, Config, GIB, Scope},
@@ -19,6 +19,11 @@ pub(crate) const LIMIT: usize = 64 * 1024;
 const CONFIG: &str = "build_hygiene.json";
 const REPORT: &str = "build_hygiene_report.json";
 const POLL: Duration = Duration::from_secs(15);
+
+pub(crate) struct StopSignals {
+    pub(crate) estop: fn(&Path) -> bool,
+    pub(crate) shutdown: fn() -> bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,16 +81,15 @@ fn execute(
     cfg: &Config,
     req: Request,
     activity: &Arc<Activity>,
-    stopping: impl Fn() -> bool,
+    stopped: impl Fn() -> bool,
 ) -> Result<Value, Response> {
-    let stopped = || stopping() || estop::active(dir);
     if stopped() {
         return Err(error(409, "estop_active"));
     }
     if !cfg.enabled && !req.dry_run {
         return Err(error(409, "hygiene_disabled"));
     }
-    let report = build_hygiene::sweep(cfg, req.scope, req.dry_run, available, stopped, |path| {
+    let report = build_hygiene::sweep(cfg, req.scope, req.dry_run, available, &stopped, |path| {
         activity.remove(path.file_name()?.to_str()?).ok()
     })
     .map_err(|_| error(503, "hygiene_unavailable"))?;
@@ -111,7 +115,12 @@ fn save(dir: &Path, name: &str, value: &Value) -> Result<(), Response> {
         .map_err(|_| error(503, "hygiene_store_unavailable"))
 }
 
-fn handle(dir: &Path, head: &Head, activity: Option<&Arc<Activity>>) -> Result<Value, Response> {
+fn handle(
+    dir: &Path,
+    head: &Head,
+    activity: Option<&Arc<Activity>>,
+    signals: StopSignals,
+) -> Result<Value, Response> {
     let unavailable = || error(503, "hygiene_unavailable");
     if matches!(head.method, "GET" | "HEAD") {
         let cfg = load(dir).map_err(|_| unavailable())?;
@@ -129,7 +138,7 @@ fn handle(dir: &Path, head: &Head, activity: Option<&Arc<Activity>>) -> Result<V
         return Ok(json!({"config":cfg,"last_report":last,
             "root_errors":errors,"disk_free_gb":free.map(|n| n as f64/GIB as f64),
             "next_scheduled_sweep":due(&cfg,&last,Utc::now().timestamp()),
-            "estop":estop::active(dir)}));
+            "estop":(signals.estop)(dir)}));
     }
     let bad = || error(400, "invalid_hygiene_request");
     let body = parse_strict(
@@ -158,13 +167,9 @@ fn handle(dir: &Path, head: &Head, activity: Option<&Arc<Activity>>) -> Result<V
         if req.reason.trim().is_empty() || req.reason.len() > 128 {
             return Err(bad());
         }
-        execute(
-            dir,
-            &cfg,
-            req,
-            activity.ok_or_else(unavailable)?,
-            crate::runtime::shutdown_requested,
-        )
+        execute(dir, &cfg, req, activity.ok_or_else(unavailable)?, || {
+            (signals.shutdown)() || (signals.estop)(dir)
+        })
     }
 }
 
@@ -172,11 +177,12 @@ pub(crate) fn respond(
     dir: Option<&Path>,
     head: &Head,
     activity: Option<&Arc<Activity>>,
+    signals: StopSignals,
 ) -> Response {
     let Some(dir) = dir else {
         return error(503, "hygiene_unavailable");
     };
-    match handle(dir, head, activity) {
+    match handle(dir, head, activity, signals) {
         Ok(value) => json_response(200, &value),
         Err(response) => response,
     }
@@ -188,7 +194,7 @@ fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl
         *was_low = false;
         return;
     }
-    if estop::active(dir) || cfg.validate().is_err() {
+    if stopping() || cfg.validate().is_err() {
         return;
     }
     let low = cfg.under_pressure(minimum(dir, &cfg));
@@ -225,7 +231,11 @@ fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl
 pub(crate) struct Worker(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
 
 impl Worker {
-    pub(crate) fn start(dir: &Path, activity: Arc<Activity>) -> io::Result<Self> {
+    pub(crate) fn start(
+        dir: &Path,
+        activity: Arc<Activity>,
+        signals: StopSignals,
+    ) -> io::Result<Self> {
         let dir = dir.to_owned();
         let (tx, rx) = mpsc::channel();
         let stop = std::cell::Cell::new(false);
@@ -238,9 +248,11 @@ impl Worker {
                         if rx.try_recv().is_ok() {
                             stop.set(true);
                         }
-                        stop.get() || crate::runtime::shutdown_requested()
+                        stop.get() || (signals.shutdown)()
                     };
-                    tick(&dir, &activity, &mut low, stopping);
+                    tick(&dir, &activity, &mut low, || {
+                        stopping() || (signals.estop)(&dir)
+                    });
                     if stopping()
                         || !matches!(rx.recv_timeout(POLL), Err(mpsc::RecvTimeoutError::Timeout))
                     {
