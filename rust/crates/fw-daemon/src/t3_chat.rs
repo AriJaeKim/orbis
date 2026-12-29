@@ -282,6 +282,8 @@ pub(crate) struct Delivery<'a> {
     request_id: Option<&'a str>,
     retry_only: bool,
     recheck: Option<&'a dyn Fn(bool) -> bool>,
+    /// Set before a send falls back to `t3 thread send`, so `recheck` applies that path's rule.
+    via_cli: Option<&'a std::cell::Cell<bool>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -426,12 +428,14 @@ pub(crate) fn respond(
         return error(409, "claude_ml_context_excluded");
     }
     // Only a confirmed owner may answer a T3 question. T3 holds a queued message until the
-    // waiting turn ends. Any other message could be taken as the answer.
+    // waiting turn ends. Any other message could be taken as the answer. `t3 thread send` has no
+    // queue-only option and answers an open question, so it never runs while one is open.
     let refused = std::cell::Cell::new(None);
+    let via_cli = std::cell::Cell::new(false);
     let eligible = || id.is_none_or(|thread| {
         refused.set(match connection::open(dir).and_then(|db| interaction(&db, thread)) {
             Ok(Interaction::None) => None,
-            Ok(Interaction::Live) if mode == DeliveryMode::Queue => None,
+            Ok(Interaction::Live) if mode == DeliveryMode::Queue && !via_cli.get() => None,
             Ok(_) => Some((409, "t3_interaction_required")),
             Err(_) => Some((503, "t3_state_unavailable")),
         });
@@ -443,7 +447,7 @@ pub(crate) fn respond(
     };
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only,
-        recheck: Some(&recheck),
+        recheck: Some(&recheck), via_cli: Some(&via_cli),
     };
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
@@ -531,13 +535,21 @@ fn deliver_with<C>(
     cli: impl FnOnce(C, Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
 ) -> Result<Value, DeliveryError> {
     if verb == "send" {
-        // Never fall back to `t3 thread send`. It answers a question that opens after our last
-        // check, and it has no queue-only option.
-        return send(std::str::from_utf8(&input).map_err(std::io::Error::other)?);
+        match send(std::str::from_utf8(&input).map_err(std::io::Error::other)?) {
+            // T3's MCP tool refuses full-access threads before it submits anything, but its
+            // command line can queue for them. Never downgrade a steer or retry an unclear send.
+            Err(DeliveryError::Runtime) if options.mode != DeliveryMode::Steer => {}
+            // A sender with no request ID cannot retry later. No tool call was sent.
+            Err(DeliveryError::Unavailable)
+                if options.mode == DeliveryMode::Auto && options.request_id.is_none() => {}
+            result => return result,
+        }
+        if let Some(flag) = options.via_cli { flag.set(true); }
     }
     if options.recheck.is_some_and(|check| !check(false)) { return Err(DeliveryError::NotSendable); }
     let cmd = prepare()?;
     let stdout = cli(cmd, input)?;
+    if verb == "send" { return mcp::cli_receipt(&stdout, target).ok_or(DeliveryError::Unconfirmed); }
     let data: Value = fw_core::json::parse_strict(&stdout, fw_core::json::Limits { max_bytes: MAX_BODY, max_depth: 16 }).map_err(|_| DeliveryError::Unconfirmed)?;
     let created = started_thread(&data, target)?;
     Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted", "threadId":created}))

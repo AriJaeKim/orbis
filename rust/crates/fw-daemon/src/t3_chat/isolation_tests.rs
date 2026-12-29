@@ -235,8 +235,8 @@ fn direct_send_with_change(code: &str, change: impl FnOnce(&Path, &Connection)) 
                 deliver_with(verb, id, input, options, |_| {
                     change(dir, db);
                     assert!(!check(true), "MCP must stop before tools/call");
-                    Err(DeliveryError::NotSendable)
-                }, || Ok(()), |(), _| panic!("no CLI fallback"))
+                    Err(DeliveryError::Runtime)
+                }, || Ok(()), |(), _| panic!("CLI must recheck before sending"))
             },
             &head,
             Target::Thread("one"),
@@ -293,6 +293,39 @@ fn a_send_never_answers_a_question_that_opens_during_initialization() {
         ("t3_state_unavailable", "DROP TABLE orchestration_v2_projection_runs".to_owned()),
     ] {
         direct_send_with_change(code, |_, db| db.execute_batch(&sql).unwrap());
+    }
+}
+
+#[test]
+fn a_full_access_thread_gets_messages_through_the_t3_command_line_but_never_an_answer() {
+    const WAIT: &str = "UPDATE orchestration_v2_projection_runs SET status='waiting'";
+    for mode in ["auto", "queue"] {
+        for question in ["none", "before", "while refused", "while starting"] {
+            with_bridge(|_, live, db, _, profiles| {
+                if question == "before" { db.execute_batch(WAIT).unwrap(); }
+                let body = json!({"message":"reply","mode":mode}).to_string();
+                let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let response = respond(
+                    |_, verb, id, input, options| deliver_with(verb, id, input, options, |_| {
+                        if question == "while refused" { db.execute_batch(WAIT).unwrap(); }
+                        Err(DeliveryError::Runtime)
+                    }, || {
+                        if question == "while starting" { db.execute_batch(WAIT).unwrap(); }
+                        Ok(std::process::Command::new("git"))
+                    }, |mut cmd, input| {
+                        assert_eq!(run(cmd.arg("stripspace"), input, options.recheck)?, b"reply\n");
+                        Ok(json!({"threadId":"one","runId":"r","messageId":"m","delivery":"queued","status":"queued"})
+                            .to_string().into_bytes())
+                    }),
+                    &crate::http::parse_head(raw.as_bytes()).unwrap(),
+                    Target::Thread("one"), Some(live), None, Some(profiles), |_| panic!(),
+                );
+                let body = String::from_utf8(response.body).unwrap();
+                let (status, text) = if question == "none" { (200, "queued") } else { (409, "t3_interaction_required") };
+                assert_eq!(response.status, status, "{mode}, {question}: {body}");
+                assert!(body.contains(text), "{mode}, {question}: {body}");
+            });
+        }
     }
 }
 
@@ -362,7 +395,12 @@ fn restricted_direct_send_requires_writable_profile_before_transport() {
             let response = respond(
                 |_, verb, id, input, options| {
                     assert!(!options.recheck.unwrap()(true), "unpersisted exclusion must fail recheck");
-                    deliver_with(verb, id, input, options, |_| Err(DeliveryError::NotSendable), || Ok(()), |(), _| panic!())
+                    deliver_with(
+                        verb, id, input, options,
+                        |_| Err(DeliveryError::Runtime),
+                        || Ok(std::process::Command::new("git")),
+                        |mut cmd, input| run(cmd.arg("stripspace"), input, options.recheck),
+                    )
                 },
                 &head, Target::Thread("one"), Some(live), Some(dir), store, |_| panic!(),
             );

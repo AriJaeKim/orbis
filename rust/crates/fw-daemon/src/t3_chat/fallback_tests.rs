@@ -4,7 +4,7 @@ use crate::threads::{ThreadKey, ThreadStore};
 #[test]
 fn duplicate_start_receipt_is_unconfirmed() {
     let opts = Delivery { port: 123, mode: DeliveryMode::Queue, request_id: None,
-        recheck: None, retry_only: false };
+        recheck: None, retry_only: false, via_cli: None };
     assert!(matches!(deliver_with("start", "p", vec![], opts, |_| unreachable!(),
         || Ok(()), |(), _| Ok(br#"{"threadId":"a","threadId":"b"}"#.to_vec())),
         Err(DeliveryError::Unconfirmed)));
@@ -20,43 +20,127 @@ fn ambiguous_start_receipts_are_unconfirmed() {
 }
 
 #[test]
-fn refused_sends_never_reach_the_t3_command_line() {
+fn refused_runtime_and_missing_cli_release_the_same_mailbox_id_for_retry() {
+    let dir = crate::storage::tests::TempDir::new("cli-spawn-retry");
+    let opts = Delivery {
+        port: 123, mode: DeliveryMode::Queue, request_id: Some("mailbox-1"),
+        recheck: None, via_cli: None, retry_only: false,
+    };
+    let attempt = |available: bool| journal::once(
+        Some(dir.path()), "target", b"text".to_vec(), opts, |input| {
+            deliver_with("send", "target", input, opts, |_| Err(DeliveryError::Runtime), || Ok(()), |(), bytes| {
+                if !available {
+                    return run(&mut std::process::Command::new(dir.path().join("missing-cli")), bytes, opts.recheck);
+                }
+                Ok(json!({"threadId":"target","runId":"run","messageId":"message",
+                    "delivery":"queued","status":"queued"}).to_string().into_bytes())
+            })
+        },
+    );
+    let first = attempt(false);
+    assert_eq!(first.status, 503);
+    assert!(String::from_utf8_lossy(&first.body).contains("t3_send_unavailable"));
+    assert_eq!(attempt(true).status, 200);
+    assert!(String::from_utf8_lossy(&attempt(false).body).contains("replayed"));
+}
+
+#[test]
+fn only_explicit_runtime_refusal_can_switch_to_queue() {
     for mode in [DeliveryMode::Auto, DeliveryMode::Queue, DeliveryMode::Steer] {
-        for (failure, code) in [
-            (DeliveryError::Runtime, "t3_runtime_restricted"),
-            (DeliveryError::Interaction, "t3_runtime_restricted"),
-            (DeliveryError::Unavailable, "t3_send_unavailable"),
-            (DeliveryError::RuntimeChanged, "t3_local_runtime_unavailable"),
-            (DeliveryError::Unconfirmed, "t3_delivery_unconfirmed"),
+        let dir = crate::storage::tests::TempDir::new("cli-fallback");
+        let opts = Delivery {
+            port: 123,
+            mode,
+            request_id: Some("request"),
+            recheck: None,
+            via_cli: None,
+            retry_only: false,
+        };
+        let response = journal::once(
+            Some(dir.path()),
+            "target",
+            b"text".to_vec(),
+            opts,
+            |input| {
+                deliver_with(
+                    "send",
+                    "target",
+                    input,
+                    opts,
+                    |_| Err(DeliveryError::Runtime),
+                    || Ok(()),
+                    |(), bytes| {
+                        assert_ne!(mode, DeliveryMode::Steer);
+                        assert_eq!(bytes, b"text");
+                        Ok(
+                            json!({"threadId":"target","runId":"run","messageId":"message",
+                    "delivery":"queued","status":"queued"})
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    },
+                )
+            },
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        if mode == DeliveryMode::Steer {
+            assert_eq!(response.status, 403);
+            assert_eq!(body["error"]["code"], "t3_runtime_restricted");
+        } else {
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                body,
+                json!({"accepted":true,"source":"t3","thread_id":"target",
+                "message_id":"message","run_id":"run","delivery":"queued","delivered_mode":"queued",
+                "status":"queued"})
+            );
+        }
+        for err in [
+            DeliveryError::Unconfirmed,
+            DeliveryError::Interaction,
+            DeliveryError::RuntimeChanged,
         ] {
-            let opts = Delivery { port: 123, mode, request_id: None, recheck: None, retry_only: false };
-            let response = journal::once(None, "target", b"text".to_vec(), opts, |input| {
-                deliver_with("send", "target", input, opts, |message| {
-                    assert_eq!(message, "text");
-                    Err(failure)
-                }, || -> Result<(), _> { panic!("a send must not prepare the command line") }, |(), _| panic!())
-            });
-            let body: Value = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(body["error"]["code"], code);
+            assert!(
+                deliver_with("send", "target", vec![], opts, |_| Err(err), || Ok(()), |(), _| panic!()).is_err()
+            );
         }
     }
 }
 
 #[test]
-fn a_refused_send_releases_its_id_for_retry() {
-    let dir = crate::storage::tests::TempDir::new("send-retry");
-    let opts = Delivery {
-        port: 123, mode: DeliveryMode::Queue, request_id: Some("mailbox-1"), recheck: None, retry_only: false,
-    };
-    let attempt = |sent: Result<Value, DeliveryError>| journal::once(
-        Some(dir.path()), "target", b"text".to_vec(), opts, |input| {
-            deliver_with("send", "target", input, opts, |_| sent, || Ok(()), |(), _| panic!())
-        },
-    );
-    assert_eq!(attempt(Err(DeliveryError::Runtime)).status, 403);
-    assert_eq!(attempt(Err(DeliveryError::Unavailable)).status, 503);
-    assert_eq!(attempt(Ok(json!({"accepted":true}))).status, 200);
-    assert!(String::from_utf8_lossy(&attempt(Err(DeliveryError::Runtime)).body).contains("replayed"));
+fn a_steer_or_an_unclear_send_never_reaches_the_t3_command_line() {
+    use DeliveryMode::{Auto, Queue, Steer};
+    for (mode, request_id, failure, code) in [
+        (Steer, None, DeliveryError::Runtime, "t3_runtime_restricted"),
+        (Steer, None, DeliveryError::Unavailable, "t3_send_unavailable"),
+        (Queue, None, DeliveryError::Unavailable, "t3_send_unavailable"),
+        (Auto, Some("request"), DeliveryError::Unavailable, "t3_send_unavailable"),
+        (Auto, None, DeliveryError::Interaction, "t3_runtime_restricted"),
+        (Queue, None, DeliveryError::RuntimeChanged, "t3_local_runtime_unavailable"),
+        (Auto, None, DeliveryError::Unconfirmed, "t3_delivery_unconfirmed"),
+    ] {
+        let dir = crate::storage::tests::TempDir::new("no-cli-fallback");
+        let opts = Delivery { port: 123, mode, request_id, recheck: None, retry_only: false, via_cli: None };
+        let response = journal::once(Some(dir.path()), "target", b"text".to_vec(), opts, |input| {
+            deliver_with("send", "target", input, opts, |message| {
+                assert_eq!(message, "text");
+                Err(failure)
+            }, || -> Result<(), _> { panic!("a send must not prepare the command line") }, |(), _| panic!())
+        });
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["code"], code, "{mode:?}");
+    }
+}
+
+#[test]
+fn cli_rejects_malformed_wrong_target_and_unexpected_answer() {
+    for data in [
+        json!({}),
+        json!({"threadId":"other","runId":"r","messageId":"m","status":"running","delivery":"started"}),
+        json!({"threadId":"target","requestId":"r","delivery":"answered"}),
+    ] {
+        assert!(mcp::cli_receipt(data.to_string().as_bytes(), "target").is_none());
+    }
 }
 
 #[test]
@@ -139,7 +223,7 @@ fn spawn_mcp_loopback(
 }
 
 #[test]
-fn wire_boundary_persistence_only_commits_immediately_before_an_mcp_send() {
+fn wire_boundary_persistence_only_commits_immediately_before_mcp_or_cli_send() {
     struct PortProbe(u16);
     impl crate::live_routes::ServiceProbeBackend for PortProbe {
         fn probe_services(&self) -> std::collections::BTreeMap<String, crate::live_routes::LocalServiceStatus> {
@@ -246,17 +330,44 @@ fn wire_boundary_persistence_only_commits_immediately_before_an_mcp_send() {
             assert_ne!(excluded(&profiles), Some(true));
         }
     }
-    // (c) A send T3 cannot take has no second path, and does not persist.
+    // (c) CLI pre-spawn local_runtime and client(dir) failures do not persist; (d2) CLI send does persist.
     let (dir, live, profiles) = make_env(3773);
-    let raw = post(json!({"message":"review embeddings"}));
-    for (failure, code) in [
-        (DeliveryError::Unavailable, "t3_send_unavailable"),
-        (DeliveryError::Runtime, "t3_runtime_restricted"),
+    for (failure, expected_code) in [
+        ("runtime", "t3_local_runtime_unavailable"),
+        ("client", "t3_send_unavailable"),
+        ("spawn", "t3_send_unavailable"),
     ] {
-        let res = respond(|_, verb, id, input, options| {
-            deliver_with(verb, id, input, options, |_| Err(failure), || panic!("no CLI fallback"), |(), _| panic!())
+        std::fs::write(dir.path().join("server-runtime.json"), r#"{"port":3773,"origin":"http://127.0.0.1:3773"}"#).unwrap();
+        let raw = post(json!({"message":"review embeddings"}));
+        let res = respond(|d, verb, id, input, options| {
+            deliver_with(verb, id, input, options, |_| Err(DeliveryError::Unavailable), || {
+                if failure == "runtime" {
+                    std::fs::write(d.join("server-runtime.json"), r#"{"port":9999,"origin":"http://127.0.0.1:9999"}"#).unwrap();
+                }
+                if !local_runtime(d, options.port) { return Err(DeliveryError::RuntimeChanged); }
+                if failure == "spawn" {
+                    return Ok(std::process::Command::new(d.join("missing-cli")));
+                }
+                client(Path::new("")).map_err(|_| DeliveryError::Unavailable)
+            }, |mut cmd, input| run(&mut cmd, input, options.recheck))
         }, &crate::http::parse_head(&raw).unwrap(), Target::Thread("one"), Some(&live), Some(dir.path()), Some(&profiles), |_| panic!());
-        assert!(String::from_utf8_lossy(&res.body).contains(code));
+        assert_eq!(res.status, 503);
+        assert!(String::from_utf8_lossy(&res.body).contains(expected_code));
         assert_ne!(excluded(&profiles), Some(true));
     }
+    std::fs::write(dir.path().join("server-runtime.json"), r#"{"port":3773,"origin":"http://127.0.0.1:3773"}"#).unwrap();
+    let raw = post(json!({"message":"review embeddings"}));
+    let res = respond(|d, verb, id, input, options| {
+        deliver_with(verb, id, input, options, |_| Err(DeliveryError::Unavailable), || {
+            if !local_runtime(d, options.port) { return Err(DeliveryError::RuntimeChanged); }
+            Ok(())
+        }, |(), bytes| {
+            let mut cmd = std::process::Command::new("git");
+            let echoed = run(cmd.arg("stripspace"), bytes, options.recheck)?;
+            assert_eq!(String::from_utf8(echoed).unwrap().trim(), "review embeddings");
+            Ok(json!({"threadId":"one","runId":"r1","messageId":"m1","delivery":"queued","status":"queued"}).to_string().into_bytes())
+        })
+    }, &crate::http::parse_head(&raw).unwrap(), Target::Thread("one"), Some(&live), Some(dir.path()), Some(&profiles), |_| panic!());
+    assert_eq!(res.status, 200);
+    assert_eq!(excluded(&profiles), Some(true));
 }

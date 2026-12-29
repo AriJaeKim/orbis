@@ -178,6 +178,8 @@ pub(super) fn mailbox_send_with<'a>(
         request_id: Some(request.key),
         retry_only: request.retry_only,
         recheck: Some(&recheck),
+        // `blocked` already refuses every open question.
+        via_cli: None,
     };
     let response = journal::once(Some(root), id, input, options, |bytes| {
         if !local_runtime(dir, service.port) {

@@ -169,6 +169,11 @@ fn refusal(tool: &Value) -> Failure {
     }
 }
 
+/// An `answered` receipt is not a delivery: the message became the reply to a T3 question.
+pub(super) fn cli_receipt(bytes: &[u8], thread: &str) -> Option<Value> {
+    receipt(&json!({"structuredContent":wire::parse(bytes)?}), thread, DeliveryMode::Queue)
+}
+
 fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
     parse_send_receipt(tool, thread, |delivery| {
         matches!(
