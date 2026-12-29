@@ -237,7 +237,7 @@ pub fn build_request(api: &LocalApi, method: &str, path: &str, body: Option<&[u8
     request
 }
 
-fn connect_loopback(addr: SocketAddr) -> Result<TcpStream, DaemonFallbackReason> {
+pub(crate) fn connect_loopback(addr: SocketAddr) -> Result<TcpStream, DaemonFallbackReason> {
     if !addr.ip().is_loopback() {
         return Err(DaemonFallbackReason::InvalidEndpoint);
     }

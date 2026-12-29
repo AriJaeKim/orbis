@@ -119,6 +119,7 @@
 
 .ai-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -157,12 +158,114 @@
 }
 
 .ai-filter:focus-visible,
-.ai-action:focus-visible {
+.ai-action:focus-visible,
+.ai-input:focus-visible {
   outline: 2px solid var(--accent, #5b8cff);
   outline-offset: 2px;
 }
 
+/* T3 requests and secret prompts. */
+.ai-item[data-source] { border-left-color: var(--accent, #5b8cff); }
+.ai-action[data-choice="accept"] { border-color: #4cc38a; }
+.ai-action[data-choice="decline"] { border-color: #ff5d6c; }
+
+.ai-facts {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.ai-facts > div {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.ai-facts dt {
+  color: var(--muted, #8b97b3);
+}
+
+.ai-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.ai-form,
+.ai-question {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ai-question {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  font-size: 13px;
+}
+
+.ai-question legend {
+  padding: 0 0 4px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ai-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.ai-option small {
+  display: block;
+  color: var(--muted, #8b97b3);
+}
+
+.ai-input {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.ai-thread {
+  margin-top: 12px;
+}
+
+.ai-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.ai-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-sizing: border-box;
+  width: min(420px, 100%);
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+  padding: 16px;
+}
+
 @media (forced-colors: active) {
+  .ai-input,
+  .ai-dialog,
   .ai-panel,
   .ai-item,
   .ai-filter,

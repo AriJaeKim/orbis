@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import { isObj } from "../daemonValues";
@@ -8,6 +8,8 @@ import { T3ThreadReader, type FetchT3Page, type T3Message, type T3ThreadPage, ty
 import { redactLogStream } from "./SubagentInspectorDrawer";
 
 const PAGE_MESSAGES = 20;
+const ThreadInteractions = lazy(() =>
+  import("./approval-inbox/InteractionCard").then(module => ({ default: module.ThreadInteractions })));
 
 export function parseT3Page(raw: unknown): T3ThreadPage {
   if (!isObj(raw) || !Array.isArray(raw.messages)) throw new Error("Missing T3 messages.");
@@ -60,6 +62,7 @@ export function T3ThreadTranscript({ threadId, reader = sharedReader }: { thread
       {current?.failed ? <p className="fw-subagent-prose" role="status">T3 messages are unavailable.</p>
         : !page ? <p className="fw-subagent-prose" role="status">Loading messages…</p>
         : page.messages.length === 0 ? <p className="fw-subagent-prose">No messages yet.</p> : null}
+      <Suspense fallback={null}><ThreadInteractions threadId={id} /></Suspense>
     </div>
   );
 }
