@@ -1,6 +1,9 @@
 #[path = "../child_checkpoint.rs"]
 mod child_checkpoint;
 
+#[path = "../command_guards_h03.rs"]
+mod command_guards_h03;
+
 #[path = "../compact_inject.rs"]
 mod compact_inject;
 
