@@ -140,14 +140,14 @@ impl ToggleStore {
         patch: &TogglePatch,
         now_ms: i64,
     ) -> Result<ToggleState, ToggleError> {
-        self.apply_patch_with_mirror(patch, now_ms, |_| Ok(()))
+        self.apply_patch_with_mirror(patch, now_ms, |_| Ok(None))
     }
 
-    pub(crate) fn apply_patch_with_mirror(
+    pub(crate) fn apply_patch_with_mirror<'a>(
         &self,
         patch: &TogglePatch,
         now_ms: i64,
-        mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
+        mirror: impl FnOnce(&ToggleState) -> Result<Option<ContextWrite<'a>>, ToggleError>,
     ) -> Result<ToggleState, ToggleError> {
         patch.validate()?;
         let guard = self.write_guard()?;
@@ -444,13 +444,13 @@ impl ToggleStore {
     }
 
     /// Finish a change that was read under `guard`.
-    pub(super) fn commit(
+    pub(super) fn commit<'a>(
         &self,
         _guard: &WriteGuard,
         mut next: ToggleState,
         policy: Option<&fw_core::managed_policy::ManagedPolicy>,
         now_ms: i64,
-        mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
+        mirror: impl FnOnce(&ToggleState) -> Result<Option<ContextWrite<'a>>, ToggleError>,
     ) -> Result<ToggleState, ToggleError> {
         next.schema_version = TOGGLES_SCHEMA_VERSION;
         let base = next.persisted_revision;
@@ -466,17 +466,17 @@ impl ToggleStore {
         if bytes.len() > MAX_TOGGLES_FILE_BYTES {
             return Err(ToggleError::StoreUnavailable);
         }
-        mirror(&next)?;
+        let pending = mirror(&next)?;
         // An older version writes without the sidecar lock. Never replace its newer revision.
         let unchanged = || match self.load_with_policy(policy) {
             Ok(disk) if disk.persisted_revision == base => Ok(()),
             _ => Err(std::io::Error::other("toggle store changed")),
         };
-        std::path::absolute(&self.state_dir)
+        let saved = std::path::absolute(&self.state_dir)
             .and_then(|dir| fw_core::storage::VerifiedDir::strict(&dir))
-            .and_then(|dir| dir.atomic_replace_checked(TOGGLES_FILE_NAME, &bytes, unchanged))
-            .map_err(|_| ToggleError::StoreUnavailable)?;
-        super::config_hub::committed(self, &next);
+            .and_then(|dir| dir.atomic_replace_checked(TOGGLES_FILE_NAME, &bytes, unchanged));
+        let undo = ContextWrite::finish(pending, saved)?;
+        super::config_hub::committed(self, &next, undo);
         Ok(next)
     }
 }

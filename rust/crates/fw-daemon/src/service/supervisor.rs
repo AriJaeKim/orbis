@@ -45,7 +45,7 @@ const MAX_RAPID_RESTARTS: u32 = 5;
 const POLL: Duration = Duration::from_millis(100);
 /// Time for the child to shut down after `SIGTERM`. Below launchd's `ExitTimeOut`.
 const STOP_GRACE: Duration = Duration::from_secs(20);
-/// The previous supervisor may still be releasing its lock.
+/// A previous supervisor may be releasing its lock, or a probe checking the drain lock.
 const LOCK_ATTEMPTS: u32 = 5;
 
 /// Why supervision ended.
@@ -70,7 +70,7 @@ enum Probe {
 enum Ended {
     /// The exit code is `None` after a kill by signal, or when the child never started.
     Exited(Option<i32>),
-    Signalled,
+    StopRequested,
 }
 
 /// Everything the supervisor does to the outside world. Tests replace it.
@@ -80,15 +80,17 @@ trait Host {
     fn pause(&mut self, duration: Duration);
     /// This process received a termination signal.
     fn signalled(&mut self) -> bool;
-    /// A signal arrived or `--stop` was requested.
-    fn stop_requested(&mut self) -> bool;
+    /// The child can see `--stop` itself or has announced its own shutdown.
+    fn stop_marker(&mut self) -> bool;
+    fn stop_requested(&mut self) -> bool {
+        self.signalled() || self.stop_marker()
+    }
     fn spawn(&mut self, exe: &Path) -> io::Result<()>;
     /// `Some(code)` once the child ended.
     fn exited(&mut self) -> io::Result<Option<Option<i32>>>;
     /// Ends the child's whole process tree and waits for it.
     fn kill(&mut self);
-    /// Asks the child to exit and kills it after a grace period.
-    fn shut_down(&mut self);
+    fn request_stop(&mut self) -> StopRequest;
     fn probe(&mut self, version: &str) -> Probe;
     /// Uniform random duration in `[low, high]`.
     fn jitter(&mut self, low: Duration, high: Duration) -> Duration;
@@ -110,8 +112,8 @@ fn supervise(host: &mut dyn Host, dir: &Path, base: &Path) -> io::Result<Outcome
         };
         let uptime = host.now().saturating_sub(started);
         let code = match ended {
-            Ended::Signalled => {
-                host.shut_down();
+            Ended::StopRequested => {
+                shut_down(host);
                 return Ok(Outcome::Stopped);
             }
             Ended::Exited(code) => code,
@@ -156,7 +158,14 @@ fn run_once(host: &mut dyn Host, dir: &Path, base: &Path) -> io::Result<Option<E
         };
     };
     let verdict = match spawned {
-        Ok(()) => trial::run(host, version)?,
+        Ok(()) => {
+            let verdict = trial::run(host, version)?;
+            // A stop can race the last probe. Leave the atomically counted trial pending.
+            if host.stop_requested() {
+                return Ok(Some(Ended::StopRequested));
+            }
+            verdict
+        }
         Err(error) => {
             eprintln!("supervisor: cannot start daemon {version}: {error}");
             trial::Verdict::Failed("spawn_failed")
@@ -190,10 +199,21 @@ fn watch(host: &mut dyn Host) -> io::Result<Ended> {
             return Ok(Ended::Exited(code));
         }
         if host.signalled() {
-            return Ok(Ended::Signalled);
+            return Ok(Ended::StopRequested);
         }
         host.pause(POLL);
     }
+}
+
+/// A marker already asks the child to drain, even on hosts that cannot send SIGTERM.
+fn shut_down(host: &mut dyn Host) {
+    if host.stop_marker() || host.request_stop() == StopRequest::Signalled {
+        let deadline = host.now() + STOP_GRACE;
+        while host.now() < deadline && matches!(host.exited(), Ok(None)) {
+            host.pause(POLL);
+        }
+    }
+    host.kill();
 }
 
 /// False when a stop was requested during the pause.
@@ -215,7 +235,21 @@ struct Process {
     staging: bool,
     origin: Instant,
     child: Option<ChildGuard>,
+    trial_drain: Option<PathBuf>,
     next_keep_alive: Duration,
+}
+
+impl Process {
+    fn new(dir: &Path, staging: bool) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            staging,
+            origin: Instant::now(),
+            child: None,
+            trial_drain: None,
+            next_keep_alive: Duration::ZERO,
+        }
+    }
 }
 
 /// The daemon itself, so it keeps the full environment.
@@ -247,16 +281,17 @@ impl Host for Process {
         shutdown_requested()
     }
 
-    fn stop_requested(&mut self) -> bool {
+    fn stop_marker(&mut self) -> bool {
         // An unreadable marker does not stop the daemon; the child checks it as well.
-        self.signalled()
-            || regular_exists_no_follow(&self.dir.join(STOP_MARKER_FILE)).unwrap_or(false)
+        regular_exists_no_follow(&self.dir.join(STOP_MARKER_FILE)).unwrap_or(false)
+            || self.trial_drain.as_ref().is_some_and(|path| is_locked(path).unwrap_or(false))
     }
 
     fn spawn(&mut self, exe: &Path) -> io::Result<()> {
         // Dropping the previous guard ends what is left of the old process tree.
         self.child = None;
         verify_file_no_reparse(exe)?;
+        self.trial_drain = slots::trial_drain_path(&self.dir);
         self.child = Some(ChildGuard::spawn_in_tree(&mut child_command(exe, &self.dir, self.staging))?);
         Ok(())
     }
@@ -274,16 +309,8 @@ impl Host for Process {
         }
     }
 
-    fn shut_down(&mut self) {
-        if let Some(child) = &mut self.child
-            && child.request_stop() == StopRequest::Signalled
-        {
-            let deadline = Instant::now() + STOP_GRACE;
-            while Instant::now() < deadline && matches!(child.try_wait_exited(), Ok(None)) {
-                thread::sleep(POLL);
-            }
-        }
-        self.kill();
+    fn request_stop(&mut self) -> StopRequest {
+        self.child.as_mut().map_or(StopRequest::AlreadyExited, ChildGuard::request_stop)
     }
 
     fn probe(&mut self, version: &str) -> Probe {
@@ -313,16 +340,10 @@ impl Host for Process {
 pub fn run(dir: &Path, base: &Path, staging: bool) -> io::Result<Outcome> {
     ensure_dir_no_reparse(dir)?;
     let dir = std::path::absolute(dir)?;
-    let Some(_lock) = own(&dir)? else {
+    let Some(_lock) = lock_with_retry(&dir.join(LOCK_FILE))? else {
         return Ok(Outcome::AlreadyRunning);
     };
-    let mut host = Process {
-        dir: dir.clone(),
-        staging,
-        origin: Instant::now(),
-        child: None,
-        next_keep_alive: Duration::ZERO,
-    };
+    let mut host = Process::new(&dir, staging);
     let outcome = supervise(&mut host, &dir, base);
     // systemd reports a `Type=notify` unit that ends without READY as a protocol failure.
     notify::send(notify::READY);
@@ -330,9 +351,19 @@ pub fn run(dir: &Path, base: &Path, staging: bool) -> io::Result<Outcome> {
     outcome
 }
 
-fn own(dir: &Path) -> io::Result<Option<crate::storage::FileLock>> {
+/// A signal can reach only the daemon. Tell its supervisor before HTTP dispatch stops
+/// without leaving the persistent `--stop` marker that would block a future start.
+pub(crate) fn announce_trial_stop(dir: &Path) -> Option<crate::storage::FileLock> {
+    if !is_parent(dir) {
+        return None;
+    }
+    let path = slots::trial_drain_path(dir)?;
+    lock_with_retry(&path).ok().flatten()
+}
+
+fn lock_with_retry(path: &Path) -> io::Result<Option<crate::storage::FileLock>> {
     for _ in 0..LOCK_ATTEMPTS {
-        if let Some(held) = lock(&dir.join(LOCK_FILE))? {
+        if let Some(held) = lock(path)? {
             return Ok(Some(held));
         }
         thread::sleep(POLL);

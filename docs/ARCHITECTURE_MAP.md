@@ -38,9 +38,9 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 | fw-auth | `lib fw_auth` | 11 | `lib.rs` |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 29 | `lib.rs`, `main.rs` |
 | fw-contract | `lib fw_contract` | 34 | `lib.rs` |
-| fw-core | `lib fw_core` | 134 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1448 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
-| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
+| fw-core | `lib fw_core` | 142 | `lib.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1459 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 45 | `lib.rs`, `main.rs` |
 | fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 75 | `lib.rs`, `main.rs` |
 | fw-meters | `lib fw_meters` | 24 | `lib.rs` |
@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**72 API families / 306 paths / 393 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**72 API families / 308 paths / 395 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -233,6 +233,8 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/messages | `/v1/messages/{id}/ack` | POST |
 | /v1/models | `/v1/models/catalog` | GET |
 | /v1/models | `/v1/models/drift` | GET |
+| /v1/models | `/v1/models/drift/catalog` | GET |
+| /v1/models | `/v1/models/drift/catalog/ack` | POST |
 | /v1/models | `/v1/models/drift/config` | PATCH |
 | /v1/models | `/v1/models/drift/outcome` | POST |
 | /v1/models | `/v1/models/probe` | POST |
@@ -513,7 +515,7 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 | studioWallpaperControls | — |
 | fwLiveWallpaper20261210Script | — |
 | fwAutoReloadWatcher | — |
-| fwT3VisualsAndSecretsScript | `__fwPollPendingSecrets` |
+| fwT3VisualsAndSecretsScript | `__fwCancelSecretPrompt`, `__fwGetPendingSecrets`, `__fwOpenSecretModal`, `__fwPollPendingSecrets` |
 | orchReplyDisclosure | — |
 | userCoreEditor | — |
 | environmentProfiles | — |
@@ -619,64 +621,64 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 `__fwAllThreads`, `__fwApplyClearedThread`, `__fwApplyDesignTheme`, `__fwApplySuggestPromptsState`, `__fwApplyTheme`, `__fwAttachmentDraft`, `__fwAttachmentsUploading`, `__fwAutoModePr4Wired`
 
-`__fwBindColabControls`, `__fwBootFailSafeTimer`, `__fwBootPrefs`, `__fwBootTab`, `__fwBuildSandboxedSrcdoc`, `__fwCapturePollUiState`, `__fwCloseLeftDrawer`, `__fwCloseRightDrawer`
+`__fwBindColabControls`, `__fwBootFailSafeTimer`, `__fwBootPrefs`, `__fwBootTab`, `__fwBuildSandboxedSrcdoc`, `__fwCancelSecretPrompt`, `__fwCapturePollUiState`, `__fwCloseLeftDrawer`
 
-`__fwColabActionBusy`, `__fwColabClearLockAction`, `__fwColabControlsInit`, `__fwColabPacingAt`, `__fwColabPacingCache`, `__fwColabPacingFetching`, `__fwColabRuntime`, `__fwColabSelectedTier`
+`__fwCloseRightDrawer`, `__fwColabActionBusy`, `__fwColabClearLockAction`, `__fwColabControlsInit`, `__fwColabPacingAt`, `__fwColabPacingCache`, `__fwColabPacingFetching`, `__fwColabRuntime`
 
-`__fwColabStartAction`, `__fwColabStatusAt`, `__fwColabStatusFetching`, `__fwColabStatusGen`, `__fwColabStatusPromise`, `__fwColabStopAction`, `__fwColabTierUserPicked`, `__fwColabWatchEveryMs`
+`__fwColabSelectedTier`, `__fwColabStartAction`, `__fwColabStatusAt`, `__fwColabStatusFetching`, `__fwColabStatusGen`, `__fwColabStatusPromise`, `__fwColabStopAction`, `__fwColabTierUserPicked`
 
-`__fwColabWatchMaxMs`, `__fwColabWatchTimer`, `__fwColabWatchToken`, `__fwCompactThreadLabel`, `__fwComposerIntent`, `__fwComposerSnapshot`, `__fwConnectDelegateEventStream`, `__fwCreateChatEntry`
+`__fwColabWatchEveryMs`, `__fwColabWatchMaxMs`, `__fwColabWatchTimer`, `__fwColabWatchToken`, `__fwCompactThreadLabel`, `__fwComposerIntent`, `__fwComposerSnapshot`, `__fwConnectDelegateEventStream`
 
-`__fwCreatePressHold`, `__fwCreateSandboxedVisualCardEl`, `__fwCurrentT3`, `__fwDelegateEventStream`, `__fwDrawerScheduledSort`, `__fwEngCopyDelegated`, `__fwEnsureConversationThread`, `__fwExplicitComposerTarget`
+`__fwCreateChatEntry`, `__fwCreatePressHold`, `__fwCreateSandboxedVisualCardEl`, `__fwCurrentT3`, `__fwDelegateEventStream`, `__fwDrawerScheduledSort`, `__fwEngCopyDelegated`, `__fwEnsureConversationThread`
 
-`__fwExtractVisualSpec`, `__fwFailedAttachmentRecoveries`, `__fwFailedAttachmentRecoveryBound`, `__fwFetchSubs`, `__fwFinishBoot`, `__fwFinishedThreads`, `__fwFlushOfflinePrompts`, `__fwFormatColabErr`
+`__fwExplicitComposerTarget`, `__fwExtractVisualSpec`, `__fwFailedAttachmentRecoveries`, `__fwFailedAttachmentRecoveryBound`, `__fwFetchSubs`, `__fwFinishBoot`, `__fwFinishedThreads`, `__fwFlushOfflinePrompts`
 
-`__fwHandleMenuBack`, `__fwHandleNlModelRoute`, `__fwHasComposerAttachments`, `__fwHasOpenOverlay`, `__fwHooksLoopsController`, `__fwIsConnectionOffline`, `__fwIsSafeMediaUrl`, `__fwIsSlowConnection`
+`__fwFormatColabErr`, `__fwGetPendingSecrets`, `__fwHandleMenuBack`, `__fwHandleNlModelRoute`, `__fwHasComposerAttachments`, `__fwHasOpenOverlay`, `__fwHooksLoopsController`, `__fwIsConnectionOffline`
 
-`__fwIsSuggestPromptsOn`, `__fwIsValidThreadLinkId`, `__fwLastCoachLoop`, `__fwLastEstopEvent`, `__fwLastLiveRag`, `__fwLastOrchStatus`, `__fwLastPromptText`, `__fwLastUserInteractionMs`
+`__fwIsSafeMediaUrl`, `__fwIsSlowConnection`, `__fwIsSuggestPromptsOn`, `__fwIsValidThreadLinkId`, `__fwLastCoachLoop`, `__fwLastEstopEvent`, `__fwLastLiveRag`, `__fwLastOrchStatus`
 
-`__fwLayerOccluded`, `__fwLivePollEpoch`, `__fwLivePollEpochBound`, `__fwLiveSnapshot`, `__fwLoadChatThread`, `__fwLoadRightFiles`, `__fwLoadRightGit`, `__fwLoadSandboxedVisual`
+`__fwLastPromptText`, `__fwLastUserInteractionMs`, `__fwLayerOccluded`, `__fwLivePollEpoch`, `__fwLivePollEpochBound`, `__fwLiveSnapshot`, `__fwLoadChatThread`, `__fwLoadRightFiles`
 
-`__fwMainConsoleRoute`, `__fwMarkLiveHeartbeat`, `__fwMediaImageSource`, `__fwMessageBubblePoll`, `__fwOnDelegateEvents`, `__fwOpenCustomConfigModal`, `__fwOpenLeftDrawer`, `__fwOpenRequestsPayload`
+`__fwLoadRightGit`, `__fwLoadSandboxedVisual`, `__fwMainConsoleRoute`, `__fwMarkLiveHeartbeat`, `__fwMediaImageSource`, `__fwMessageBubblePoll`, `__fwOnDelegateEvents`, `__fwOpenCustomConfigModal`
 
-`__fwOpenRightDrawer`, `__fwOpenSidebarWorkersTab`, `__fwOpenSubagentInspector`, `__fwOrbDragging`, `__fwOrbit`, `__fwOrbitLastTraceKind`, `__fwOrbitTraceTs`, `__fwOrchAddEntry`
+`__fwOpenLeftDrawer`, `__fwOpenRequestsPayload`, `__fwOpenRightDrawer`, `__fwOpenSecretModal`, `__fwOpenSidebarWorkersTab`, `__fwOpenSubagentInspector`, `__fwOrbDragging`, `__fwOrbit`
 
-`__fwOrchDispatchPrompt`, `__fwOrchIsPreparingHere`, `__fwOrchIsRunning`, `__fwOrchIsRunningHere`, `__fwOrchPromptActive`, `__fwOrchRunningThreadId`, `__fwOrchSteer`, `__fwOrchSubagents`
+`__fwOrbitLastTraceKind`, `__fwOrbitTraceTs`, `__fwOrchAddEntry`, `__fwOrchDispatchPrompt`, `__fwOrchIsPreparingHere`, `__fwOrchIsRunning`, `__fwOrchIsRunningHere`, `__fwOrchPromptActive`
 
-`__fwParseNlModelRoute`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwPollInteractionGraceMs`, `__fwPollPendingSecrets`, `__fwPromptRouting`, `__fwProviderCardHold`, `__fwPullToRefreshInstalled`
+`__fwOrchRunningThreadId`, `__fwOrchSteer`, `__fwOrchSubagents`, `__fwParseNlModelRoute`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwPollInteractionGraceMs`, `__fwPollPendingSecrets`
 
-`__fwQueueOfflinePrompt`, `__fwReadT3Subs`, `__fwRecordFinishedThread`, `__fwRecordLocalThreadMessage`, `__fwRefreshAdhoc`, `__fwRefreshAppointment`, `__fwRefreshChatThreadsList`, `__fwRefreshColabStatus`
+`__fwPromptRouting`, `__fwProviderCardHold`, `__fwPullToRefreshInstalled`, `__fwQueueOfflinePrompt`, `__fwReadT3Subs`, `__fwRecordFinishedThread`, `__fwRecordLocalThreadMessage`, `__fwRefreshAdhoc`
 
-`__fwRefreshFallbackCatalog`, `__fwRefreshInbox`, `__fwRefreshModelSheet`, `__fwRefreshOrchPipeline`, `__fwRefreshOrchSubagentStrip`, `__fwRefreshScheduleModels`, `__fwRefreshSidebarWorkers`, `__fwRefreshSubsConsole`
+`__fwRefreshAppointment`, `__fwRefreshChatThreadsList`, `__fwRefreshColabStatus`, `__fwRefreshFallbackCatalog`, `__fwRefreshInbox`, `__fwRefreshModelSheet`, `__fwRefreshOrchPipeline`, `__fwRefreshOrchSubagentStrip`
 
-`__fwRefreshVectorCatalog`, `__fwRegisterAdhocThread`, `__fwRegisterOptimisticSideChat`, `__fwReleaseAttachments`, `__fwReloadModelCatalog`, `__fwRenderAdhocChips`, `__fwRenderColabControlsHtml`, `__fwRenderCustomConfigs`
+`__fwRefreshScheduleModels`, `__fwRefreshSidebarWorkers`, `__fwRefreshSubsConsole`, `__fwRefreshVectorCatalog`, `__fwRegisterAdhocThread`, `__fwRegisterOptimisticSideChat`, `__fwReleaseAttachments`, `__fwReloadModelCatalog`
 
-`__fwRenderDrawerButton`, `__fwReplyT3`, `__fwResetDrawerWidths`, `__fwResetSection`, `__fwResetSectionKeys`, `__fwRestorePollUiState`, `__fwRestoringPollUiState`, `__fwRunNativeSchedule`
+`__fwRenderAdhocChips`, `__fwRenderColabControlsHtml`, `__fwRenderCustomConfigs`, `__fwRenderDrawerButton`, `__fwReplyT3`, `__fwResetDrawerWidths`, `__fwResetSection`, `__fwResetSectionKeys`
 
-`__fwSafetyHooksPanel`, `__fwSaveBacklogOn`, `__fwSavedMainConsoleHtml`, `__fwSelectRightDrawerTab`, `__fwSelectedDestination`, `__fwSendT3`, `__fwSessionAutoRefreshInstalled`, `__fwSetComposerTarget`
+`__fwRestorePollUiState`, `__fwRestoringPollUiState`, `__fwRunNativeSchedule`, `__fwSafetyHooksPanel`, `__fwSaveBacklogOn`, `__fwSavedMainConsoleHtml`, `__fwSelectRightDrawerTab`, `__fwSelectedDestination`
 
-`__fwSetDesktopSidebarCollapsed`, `__fwSetOrchThreadsMinimized`, `__fwShowComposerEffort`, `__fwShowDestination`, `__fwShowOlderEphemeralThreads`, `__fwSideChat`, `__fwSteerQueue`, `__fwSteerQueueMode`
+`__fwSendT3`, `__fwSessionAutoRefreshInstalled`, `__fwSetComposerTarget`, `__fwSetDesktopSidebarCollapsed`, `__fwSetOrchThreadsMinimized`, `__fwShowComposerEffort`, `__fwShowDestination`, `__fwShowOlderEphemeralThreads`
 
-`__fwSteerQueuePref`, `__fwStopColabWatch`, `__fwSuppressToggleUntilMs`, `__fwSwipeAxisLock`, `__fwSyncAdhocThreads`, `__fwSyncCompactChatsBubble`, `__fwSyncComposerButtons`, `__fwSyncFloatingAgentPill`
+`__fwSideChat`, `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref`, `__fwStopColabWatch`, `__fwSuppressToggleUntilMs`, `__fwSwipeAxisLock`, `__fwSyncAdhocThreads`
 
-`__fwSyncGuideDismissState`, `__fwSyncOrchTargetFromComposer`, `__fwSyncScrollBottomBtn`, `__fwT3Agents`, `__fwT3RunningHere`, `__fwT3Threads`, `__fwTailscaleOffline`, `__fwTakeComposerAttachments`
+`__fwSyncCompactChatsBubble`, `__fwSyncComposerButtons`, `__fwSyncFloatingAgentPill`, `__fwSyncGuideDismissState`, `__fwSyncOrchTargetFromComposer`, `__fwSyncScrollBottomBtn`, `__fwT3Agents`, `__fwT3RunningHere`
 
-`__fwThreadClearEpoch`, `__fwToggleLeftSidebar`, `__fwToggleRightDrawer`, `__fwUiPolishPass2Wired`, `__fwUiThemeController`, `__fwUiThemeSyncStarted`, `__fwUpsertSideChatBubble`, `__fwW4`
+`__fwT3Threads`, `__fwTailscaleOffline`, `__fwTakeComposerAttachments`, `__fwThreadClearEpoch`, `__fwToggleLeftSidebar`, `__fwToggleRightDrawer`, `__fwUiPolishPass2Wired`, `__fwUiThemeController`
 
-`__fwWatchColabStart`, `__fwWorkingTurns`
+`__fwUiThemeSyncStarted`, `__fwUpsertSideChatBubble`, `__fwW4`, `__fwWatchColabStart`, `__fwWorkingTurns`
 
 ## Desktop (Tauri) & Android/Mobile Shells
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include `__tests__`, `components`, `generated`, `panelWorkbench`, `settings`, `styles`, `timeline`.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
-- Tauri IPC registers 64 `#[tauri::command]` handlers across `daemon_start.rs` (1), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 82 allowlisted `PANEL_ROUTES`).
+- Tauri IPC registers 72 `#[tauri::command]` handlers across `daemon_start.rs` (1), `human_ipc.rs` (8), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 82 allowlisted `PANEL_ROUTES`).
 - Android APK build entrypoints include `android/build_apk.py`, `android/fw-app/build_fw_apk.py`. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (121 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (123 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -754,6 +756,8 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (121
 | `config-sync.json.lock` | state_dir | LockOrLog | `config_sync` |
 | `failover-leases.json` | state_dir | CanonicalJson | `failover_leases` |
 | `failover-leases.json.lock` | state_dir | LockOrLog | `failover_leases` |
+| `catalog_drift_state.json` | state_dir | CanonicalJson | `model_drift::catalog_store` |
+| `catalog_drift_state.json.lock` | state_dir | LockOrLog | `model_drift::catalog_store` |
 | `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
 | `restart-intent.json` | state_dir | LockOrLog | `service::relaunch` |
 | `restart-result.json` | state_dir | LockOrLog | `service::relaunch` |

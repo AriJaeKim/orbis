@@ -1269,9 +1269,7 @@
     "f69198000af8dddea1fc",
     "e82a21213fa4eab0a280",
     "87b5b3488aeff8281d30",
-    "215232881c394797b65a",
-    "44d2a6a4fc338e219365",
-    "44d2a6a4fc338e219365"
+    "215232881c394797b65a"
   ],
   "crates/fw-hooks/tests/rag_inject_tests.rs": [
     "3fa59e1ebb9914f88869"

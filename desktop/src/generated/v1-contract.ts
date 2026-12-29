@@ -286,8 +286,8 @@ export type ToggleSettings = {
   ad_hoc_mode: boolean;
   agy_warm_sessions_enabled: boolean;
   air_gap_mode: boolean;
-  auto_clear: boolean;
-  auto_restore: boolean;
+  auto_clear?: boolean | null;
+  auto_restore?: boolean | null;
   engine_settings?: EngineSettings | null;
   gate_queue_enabled: boolean;
   oss_reuse_check?: boolean;

@@ -1,6 +1,7 @@
 //! Span-preserving parsing for the simple command forms used by hook installers.
 use crate::core_compat::storage::{check_leaf_regular, path_eq_for_root as same_path};
 use crate::registry::{self, SHIM_BINARY};
+use fw_core::context_precedence::hook_command::for_cmd;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,17 @@ pub(crate) struct Token {
     pub path: PathBuf,
     quote: Option<char>,
     managed: bool,
+    /// Written for cmd.exe, with the drive and file name outside the quotes.
+    split: bool,
+}
+
+/// The path in a word like `C:"\Orbis bin"\fw-hook-shim.exe`.
+fn split_path(word: &str) -> Option<String> {
+    let (root, rest) = word.split_once('"')?;
+    let (dirs, file) = rest.split_once('"')?;
+    (!root.is_empty() && !root.contains('=') && dirs.starts_with(['/', '\\'])
+        && file.starts_with(['/', '\\']) && !file.contains('"'))
+    .then(|| [root, dirs, file].concat())
 }
 
 fn words(command: &str) -> Vec<Range<usize>> {
@@ -143,7 +155,11 @@ pub(crate) fn tokens(command: &str, home: Option<&Path>) -> Vec<Token> {
             let mut value = args[i];
             let raw = &command[span.clone()];
             let mut quote = None;
-            if raw.len() != value.len() {
+            let joined = split_path(raw);
+            if let Some(path) = &joined {
+                value = path;
+                quote = Some('"');
+            } else if raw.len() != value.len() {
                 quote = raw.chars().next();
                 span.start += 1;
                 span.end -= 1;
@@ -186,6 +202,7 @@ pub(crate) fn tokens(command: &str, home: Option<&Path>) -> Vec<Token> {
                 path,
                 quote,
                 managed,
+                split: joined.is_some(),
             })
         })
         .collect()
@@ -248,6 +265,9 @@ impl Token {
             })
         {
             return Err("unsafe_canonical_path");
+        }
+        if self.split {
+            return Ok(for_cmd(&format!("\"{text}\"")));
         }
         Ok(text)
     }

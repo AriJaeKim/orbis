@@ -29,6 +29,10 @@ import {
   type ReconcileDecisionHandler,
   type SubmitDecisionHandler,
 } from "./approvalInboxModel";
+import { isLiveTauri } from "../../api";
+import { noticeFor, secretInteraction, t3Interaction } from "./approvalInteractionModel";
+import { InteractionCard, SignInForm } from "./InteractionCard";
+import { interactionStore, ownerPendingLabel, useInteractions, type InteractionStore } from "./useInteractions";
 import "./approvalInbox.css";
 
 export type { CancelState } from "./approvalInboxModel";
@@ -252,6 +256,55 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
   );
 }
 
+/// T3 requests and native secret prompts. Both need the owner's session, unlike the approvals above.
+export function OwnerRequests({ store = interactionStore }: { store?: InteractionStore }) {
+  const view = useInteractions(store);
+  const { cards, secrets, t3Problem, secretsProblem } = view;
+  const problems = new Set([view.stopped ? "replies_stopped" : null, t3Problem, secretsProblem].filter(code => code !== null));
+  const signedIn = cards !== null || secrets !== null;
+  return (
+    <section className="ai-panel" aria-label="Owner requests" data-state={signedIn ? "ready" : "unavailable"}>
+      <header className="ai-head">
+        <h2 className="ai-title">T3 Approvals &amp; Questions</h2>
+        <span className="ai-count" data-count="t3">
+          {ownerPendingLabel(view)} pending{view.truncated && cards ? " · More requests in T3" : ""}
+        </span>
+      </header>
+      {[...problems].map(code => (
+        <p key={code} className="ai-notice ai-notice-stale" role="alert" data-code={code}>{noticeFor(code)}</p>
+      ))}
+      {t3Problem === "owner_enrollment_required" && <p className="ai-sub">Settings → Enable Login</p>}
+      {view.signInNeeded && <SignInForm store={store} />}
+      {cards && cards.length > 0 && (
+        <ul className="ai-list" aria-label="T3 requests">
+          {cards.map(card => (
+            <InteractionCard key={card.id} item={t3Interaction(card)} store={store}
+              readOnly={view.stopped || t3Problem !== null} />
+          ))}
+        </ul>
+      )}
+      {cards?.length === 0 && t3Problem === null && !view.truncated && <p className="ai-empty">No open T3 requests.</p>}
+      <h2 className="ai-title">Owner Secrets</h2>
+      {secrets === null ? <p className="ai-empty">Unknown</p> : secrets.length === 0 ? (
+        <p className="ai-empty">No secrets requested.</p>
+      ) : (
+        <ul className="ai-list" aria-label="Secret requests">
+          {secrets.map(secret => (
+            <InteractionCard key={secret.request_id} item={secretInteraction(secret)} store={store}
+              readOnly={view.stopped || secretsProblem !== null} />
+          ))}
+        </ul>
+      )}
+      <div className="ai-actions">
+        <button type="button" className="ai-action" disabled={view.loading} onClick={() => void store.refresh()}>Refresh</button>
+        {isLiveTauri() && signedIn && !view.signInNeeded && (
+          <button type="button" className="ai-action" onClick={() => void store.signOut()}>Sign out</button>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export interface ApprovalInboxPanelProps {
   /// Raw host payload. Anything that is not an array renders the unavailable state.
   requests: unknown;
@@ -347,18 +400,21 @@ export function ApprovalInboxPanel({
   }, []);
 
   return (
-    <ApprovalInboxPanelView
-      items={items}
-      filter={filter}
-      pendingIds={snapshot.pendingIds}
-      itemStates={snapshot.states}
-      canDecide={onDecision !== undefined}
-      canReconcile={reconcileDecision !== undefined}
-      onFilterChange={(value) => setFilter(isApprovalFilter(value) ? value : "all")}
-      onDecide={handleDecide}
-      onReconcile={handleReconcile}
-      onCancel={onCancel ? id => void activeControllerRef.current.cancel(id, onCancel) : undefined}
-      cancelStates={snapshot.cancelStates}
-    />
+    <>
+      <ApprovalInboxPanelView
+        items={items}
+        filter={filter}
+        pendingIds={snapshot.pendingIds}
+        itemStates={snapshot.states}
+        canDecide={onDecision !== undefined}
+        canReconcile={reconcileDecision !== undefined}
+        onFilterChange={(value) => setFilter(isApprovalFilter(value) ? value : "all")}
+        onDecide={handleDecide}
+        onReconcile={handleReconcile}
+        onCancel={onCancel ? id => void activeControllerRef.current.cancel(id, onCancel) : undefined}
+        cancelStates={snapshot.cancelStates}
+      />
+      <OwnerRequests />
+    </>
   );
 }

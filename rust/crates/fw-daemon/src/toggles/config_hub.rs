@@ -5,7 +5,8 @@
 //! clone one `Arc` and never touch the disk. [`ConfigHub::refresh`] picks up edits made
 //! outside this process. The HTTP dispatcher calls it once per heartbeat.
 use arc_swap::ArcSwap;
-use super::{ToggleError, ToggleState, ToggleStore, store::{WRITE_LOCK, WriteGuard}};
+use super::{ToggleError, ToggleState, ToggleStore, context_mirror::ContextUndo,
+    store::{WRITE_LOCK, WriteGuard}};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
@@ -44,6 +45,7 @@ enum Canary {
 struct Lifecycle {
     last_known_good: VecDeque<Arc<ConfigSnapshot>>,
     canary: Canary,
+    context: Option<ContextUndo>,
     listeners: Vec<Weak<ConfigListener>>,
 }
 
@@ -58,6 +60,7 @@ pub(crate) struct ConfigHub {
 type HubKey = (PathBuf, PathBuf);
 // Routes, workers and settings handles build their own `ToggleStore` for one directory.
 // Sharing the hub lets a write through any of them reach every reader.
+// Lock order: session thread store, toggle write guard, hub lifecycle.
 // Only cold registration copies the map. WRITE_LOCK serializes insertions.
 type Registry = BTreeMap<HubKey, Arc<ConfigHub>>;
 static HUBS: LazyLock<ArcSwap<Registry>> = LazyLock::new(ArcSwap::default);
@@ -75,11 +78,11 @@ fn existing(key: &HubKey) -> Option<Arc<ConfigHub>> {
 }
 
 /// Called by the store after each successful write, with a [`WriteGuard`] held.
-pub(super) fn committed(store: &ToggleStore, state: &ToggleState) {
+pub(super) fn committed(store: &ToggleStore, state: &ToggleState, context: Option<ContextUndo>) {
     // Without a hub nobody has read a snapshot yet. The first reader loads this write.
     if let Some(hub) = existing(&key(store)) {
         hub.degraded.store(false, Ordering::Release);
-        hub.swap(state.clone(), Instant::now());
+        hub.swap(state.clone(), Instant::now(), context);
     }
 }
 
@@ -118,6 +121,7 @@ impl ConfigHub {
             lifecycle: Mutex::new(Lifecycle {
                 last_known_good: VecDeque::new(),
                 canary: Canary::Settled,
+                context: None,
                 listeners: Vec::new(),
             }),
         });
@@ -148,7 +152,7 @@ impl ConfigHub {
         self.degraded.store(loaded.is_err(), Ordering::Release);
         let state = loaded?;
         if state != self.snapshot().toggles {
-            self.swap(state, Instant::now());
+            self.swap(state, Instant::now(), None);
         }
         Ok(self.snapshot())
     }
@@ -165,7 +169,7 @@ impl ConfigHub {
     }
 
     /// Publish `toggles` and start its canary. The caller holds [`WRITE_LOCK`].
-    fn swap(&self, toggles: ToggleState, now: Instant) {
+    fn swap(&self, toggles: ToggleState, now: Instant, context: Option<ContextUndo>) {
         let previous = self.snapshot();
         let next = Arc::new(ConfigSnapshot {
             generation: previous.generation + 1,
@@ -184,6 +188,13 @@ impl ConfigHub {
                     life.last_known_good.pop_front();
                 }
                 life.last_known_good.push_back(previous);
+                life.context = None;
+            }
+            if let Some(mut change) = context {
+                if let Some(earlier) = life.context.take() {
+                    change.chain(earlier);
+                }
+                life.context = Some(change);
             }
             life.canary = Canary::Watching {
                 since: now,
@@ -209,6 +220,7 @@ impl ConfigHub {
             };
             if now.duration_since(since) >= CANARY_WINDOW {
                 life.canary = Canary::Settled;
+                life.context = None;
                 return Ok(false);
             }
             let faults = faults + 1;
@@ -226,6 +238,14 @@ impl ConfigHub {
     /// that still validate.
     /// A change made after the `suspect` generation wins over the rollback.
     fn roll_back(&self, suspect: u64, now_ms: i64) -> Result<bool, ToggleError> {
+        // Release lifecycle before acquiring the same locks, in the same
+        // order, as a PATCH. The generation check below rejects intervening edits.
+        let context = self.lifecycle().context.clone();
+        let threads = context.as_ref()
+            .map(|c| c.threads.upgrade().ok_or(ToggleError::StoreUnavailable))
+            .transpose()?;
+        let session = threads.as_ref().map(|t| t.lock()).transpose()
+            .map_err(|_| ToggleError::StoreUnavailable)?;
         let guard: WriteGuard = self.store.write_guard()?;
         let active = self.snapshot();
         if active.generation != suspect {
@@ -234,7 +254,7 @@ impl ConfigHub {
         let policy = self.store.policy()?;
         let current = self.store.load_with_policy(policy.as_ref())?;
         if current != active.toggles {
-            self.swap(current, Instant::now());
+            self.swap(current, Instant::now(), None);
             return Ok(false);
         }
         let targets: Vec<_> = self
@@ -245,14 +265,22 @@ impl ConfigHub {
             .cloned()
             .collect();
         for target in targets {
-            let next = revertible_from(&current, &target.toggles);
-            if next == current {
+            let mut next = revertible_from(&current, &target.toggles);
+            let rollback = match context.as_ref().zip(session.as_deref()) {
+                Some((undo, store)) if undo.prepare_rollback(store, &mut next)? => Some((undo, store)),
+                _ => None,
+            };
+            if next == current && rollback.is_none() {
                 // The suspect change touched only protected settings, so there is nothing to undo.
                 return Ok(false);
             }
-            let saved = self.store.commit(&guard, next, policy.as_ref(), now_ms, |_| Ok(()));
+            let saved = self.store.commit(&guard, next, policy.as_ref(), now_ms, |_| {
+                rollback.map(|(undo, store)| undo.roll_back(store)).transpose()
+            });
             if saved.is_ok() {
-                self.lifecycle().canary = Canary::Settled;
+                let mut life = self.lifecycle();
+                life.canary = Canary::Settled;
+                life.context = None;
                 return Ok(true);
             }
         }
@@ -494,13 +522,13 @@ mod tests {
             life.last_known_good.iter().map(|s| s.generation).collect()
         };
         for step in 0..4 {
-            hub.swap(ToggleState::default(), start + CANARY_WINDOW * step);
+            hub.swap(ToggleState::default(), start + CANARY_WINDOW * step, None);
         }
         assert_eq!(good(), [3, 4]);
         // Generation 6 is replaced one second into its window.
         let fifth = start + CANARY_WINDOW * 4;
-        hub.swap(ToggleState::default(), fifth);
-        hub.swap(ToggleState::default(), fifth + Duration::from_secs(1));
+        hub.swap(ToggleState::default(), fifth, None);
+        hub.swap(ToggleState::default(), fifth + Duration::from_secs(1), None);
         assert_eq!(good(), [4, 5]);
     }
 }

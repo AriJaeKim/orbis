@@ -333,8 +333,10 @@ pub struct SafetyGuardrailsPatch {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ToggleSettings {
     pub schema_version: u8,
-    pub auto_clear: bool,
-    pub auto_restore: bool,
+    /// Null when the saved context policy cannot be read.
+    pub auto_clear: Option<bool>,
+    /// Null when the saved context policy cannot be read.
+    pub auto_restore: Option<bool>,
     pub ad_hoc_mode: bool,
     pub air_gap_mode: bool,
     pub gate_queue_enabled: bool,

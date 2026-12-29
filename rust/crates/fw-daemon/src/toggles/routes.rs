@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::SessionService;
 
 pub(crate) fn pace_models(toggles: &ToggleState) -> Vec<serde_json::Value> {
     use crate::dispatch_eval::{ModelTier, ProviderKind, model_for};
@@ -113,6 +114,7 @@ pub(crate) fn map_toggle_error(err: ToggleError) -> Response {
 pub(crate) fn respond_toggles(
     head: &Head<'_>,
     store: Option<&ToggleStore>,
+    sessions: Option<&SessionService>,
     now: DateTime<Utc>,
     skill_dir: Option<&Path>,
 ) -> Response {
@@ -125,14 +127,44 @@ pub(crate) fn respond_toggles(
     let Some(store) = store else {
         return error(503, "endpoint_unavailable");
     };
+    // Read before any write, and serialize changes with PUT /v1/context-policy.
+    // Standalone toggle stores have no session runtime to project.
+    let threads = sessions.map(SessionService::thread_store);
+    let Ok(guard) = threads.as_ref().map(|store| store.lock()).transpose() else {
+        return error(503, "context_policy_unavailable");
+    };
+    // An unreadable policy only blocks changes to its own two flags.
+    let (previous, unavailable) = match guard.as_deref().map(|s| s.context_policy()).transpose() {
+        Ok(policy) => (policy, false),
+        Err(_) => (None, true),
+    };
+    let flags = previous.as_ref().map(|p| (p.auto_clear_enabled, p.auto_restore_enabled));
+    let project = |mut state: ToggleState| {
+        if let Some((clear, restore)) = flags {
+            state.auto_clear = clear;
+            state.auto_restore = restore;
+        }
+        state
+    };
+    // Report unknown flags as null, never as the stale copy in toggles.json.
+    let shown = |state: &ToggleState| {
+        let mut value = json!(state);
+        if unavailable {
+            value["auto_clear"] = serde_json::Value::Null;
+            value["auto_restore"] = serde_json::Value::Null;
+        }
+        value
+    };
     if matches!(head.method, "GET" | "HEAD") {
-        return match store.load() {
+        let snapshot = store.load().map(project);
+        drop(guard);
+        return match snapshot {
             Ok(toggles) => json_response(
                 200,
                 &json!({
                     "schema_version": SCHEMA_VERSION,
                     "tls_group": head.tls_group,
-                    "toggles": toggles,
+                    "toggles": shown(&toggles),
                     "pace_models": pace_models(&toggles),
                     "provider_pacing": toggles.provider_pacing,
                     "auto_routing_models": model_choices(),
@@ -141,19 +173,41 @@ pub(crate) fn respond_toggles(
             Err(err) => map_toggle_error(err),
         };
     }
-    let patch = match parse_toggle_patch(head.body) {
+    let mut patch = match parse_toggle_patch(head.body) {
         Ok(patch) => patch,
         Err(resp) => return resp,
     };
     let changes_mode = patch.provider_pacing.as_ref().is_some_and(|entries| {
         entries.values().any(|entry| entry.as_ref().is_none_or(|p| p.mode.is_some()))
     });
+    let chosen = (patch.auto_clear.is_some(), patch.auto_restore.is_some());
+    let changes_context = chosen.0 || chosen.1;
+    if changes_context && unavailable {
+        return error(503, "context_policy_unavailable");
+    }
+
+    // Never import the sibling flag from stale toggles.json.
+    if changes_context && let Some((clear, restore)) = flags {
+        patch.auto_clear.get_or_insert(clear);
+        patch.auto_restore.get_or_insert(restore);
+    }
+    // The store calls the mirror only after validation and managed-policy checks.
+    let mirror = |state: &ToggleState| {
+        match (guard.as_deref(), sessions, previous) {
+            (Some(store), Some(service), Some(old)) if changes_context => {
+                ContextWrite::apply(store, service, old, state, chosen).map(Some)
+            }
+            _ => Ok(None),
+        }
+    };
     let result = if let Some(dir) = skill_dir.filter(|_| changes_mode) {
-        crate::http::save_pacing_patch(dir, store, &patch, now.timestamp_millis(), None)
+        crate::http::save_pacing_patch(dir, store, &patch, now.timestamp_millis(), None, mirror)
             .map(|(state, _)| state)
     } else {
-        store.apply_patch(&patch, now.timestamp_millis()).map_err(map_toggle_error)
+        store.apply_patch_with_mirror(&patch, now.timestamp_millis(), mirror).map_err(map_toggle_error)
     };
+    drop(guard);
+    let result = if changes_context { result } else { result.map(project) };
     match result {
         Ok(toggles) => json_response(
             200,
@@ -161,7 +215,7 @@ pub(crate) fn respond_toggles(
                 "schema_version": SCHEMA_VERSION,
                 "ok": true,
                 "tls_group": head.tls_group,
-                "toggles": toggles,
+                "toggles": shown(&toggles),
                 "provider_pacing": toggles.provider_pacing,
                 "auto_routing_models": model_choices(),
             }),

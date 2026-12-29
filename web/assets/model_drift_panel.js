@@ -15,14 +15,15 @@
     throttled_enter_error_rate: "Enter throttled at error rate",
     throttled_exit_error_rate: "Exit throttled at error rate",
     recovery_confirm_samples: "Healthy samples for recovery",
-    min_state_dwell_secs: "Minimum time in state (seconds)"
+    min_state_dwell_secs: "Minimum time in state (seconds)",
+    catalog_drift_webhook_url: "Catalog drift webhook URL (optional)"
   };
   function field(form, label, name, type = "text") {
     const row = el("label", label);
     const input = el("input", null, "tool-select");
     input.name = name;
     input.type = type;
-    input.required = type !== "checkbox";
+    input.required = type !== "checkbox" && name !== "catalog_drift_webhook_url";
     row.append(input);
     form.append(row);
     return input;
@@ -31,7 +32,8 @@
     const form = el("form");
     const controls = new Map();
     for (const [key, label] of Object.entries(CONFIG_FIELDS)) {
-      const input = field(form, label, key, key.endsWith("enabled") ? "checkbox" : "number");
+      const type = key.endsWith("enabled") ? "checkbox" : key.endsWith("_url") ? "text" : "number";
+      const input = field(form, label, key, type);
       if (input.type === "number") input.step = "any";
       controls.set(key, input);
     }
@@ -44,7 +46,8 @@
       const patch = {};
       for (const key of dirty) {
         const input = controls.get(key);
-        patch[key] = input.type === "checkbox" ? input.checked : input.valueAsNumber;
+        patch[key] = input.type === "checkbox" ? input.checked
+          : input.type === "text" ? input.value.trim() : input.valueAsNumber;
       }
       if (dirty.size) save(patch, () => dirty.clear());
     });
@@ -104,7 +107,7 @@
   }
   mount("modelDriftPanel", async (content, run) => {
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
-    const summary = el("p"), rows = el("div"), probeResult = el("pre");
+    const summary = el("p"), catalogSection = el("div"), rows = el("div"), probeResult = el("pre");
     probeResult.hidden = true;
     const config = configuration((patch, committed) => run(async () => {
       const saved = await request(V1_ROUTES.patchModelsDriftConfig, "PATCH", patch);
@@ -120,8 +123,29 @@
       await refresh();
       return "Turn recorded";
     }));
-    content.append(summary, config.details, outcome, probeResult, rows);
-    let previous;
+    content.append(summary, catalogSection, config.details, outcome, probeResult, rows);
+    let previous, previousCatalog, lastCatalog = null;
+    function catalogCard(item) {
+      const card = el("article");
+      const title = item.provider + " / " + item.model_id + " · " + item.kind;
+      const details = [];
+      if (Array.isArray(item.missing_efforts) && item.missing_efforts.length) {
+        details.push("Efforts: " + item.missing_efforts.join(", "));
+      }
+      if (Array.isArray(item.new_options) && item.new_options.length) {
+        details.push("Options: " + item.new_options.join(", "));
+      }
+      card.append(
+        el("strong", title),
+        el("p", (details.length ? details.join(" · ") + " · " : "") + "Detected " + item.detected_at),
+        button("Acknowledge", () => run(async () => {
+          await request(V1_ROUTES.postModelsDriftCatalogAck, "POST", {id: item.id});
+          await refresh();
+          return "Catalog drift acknowledged";
+        }))
+      );
+      return card;
+    }
     function modelCard(m) {
       const card = el("article");
       const name = m.provider + " / " + m.model;
@@ -145,13 +169,89 @@
       })), inspect);
       return card;
     }
+    function renderCatalog(catalogResult, outageError) {
+      if (catalogResult.ok) lastCatalog = catalogResult.unacknowledged;
+      const unack = Array.isArray(lastCatalog) ? lastCatalog : [];
+      const unavailable = !catalogResult.ok || Boolean(outageError);
+      const reason = !catalogResult.ok ? catalogResult.error : outageError;
+      const catalogSummary = !unavailable
+        ? String(unack.length)
+        : unack.length
+          ? unack.length + " (stale, refresh unavailable)"
+          : "unavailable";
+      const catalogSig = JSON.stringify({
+        ok: !unavailable,
+        error: unavailable ? reason : null,
+        unack
+      });
+      if (catalogSig !== previousCatalog) {
+        const nodes = [];
+        if (unavailable) {
+          nodes.push(el(
+            "p",
+            unack.length
+              ? "Catalog drift refresh unavailable (" + reason + "); showing last known alerts."
+              : "Catalog drift alerts unavailable (" + reason + ")."
+          ));
+        }
+        if (unack.length) {
+          const visibleIds = unack.map(item => item.id).filter(Boolean);
+          const header = el("div");
+          header.append(
+            el("strong", "New model / catalog schema alerts (" + unack.length + ") "),
+            button("Acknowledge all", () => run(async () => {
+              const result = await request(V1_ROUTES.postModelsDriftCatalogAck, "POST", {ids: visibleIds});
+              await refresh();
+              return result && result.unacknowledged_count > 0
+                ? "Displayed catalog drift alerts acknowledged (" + result.unacknowledged_count + " newer remaining)"
+                : "All catalog drift alerts acknowledged";
+            }))
+          );
+          nodes.push(header, ...unack.map(catalogCard));
+        }
+        catalogSection.replaceChildren(...nodes);
+        previousCatalog = catalogSig;
+      }
+      return catalogSummary;
+    }
     async function refresh() {
-      const data = await request(V1_ROUTES.getModelsDrift);
-      if (!Array.isArray(data.models) || !data.config) throw new Error("Invalid drift report");
+      const [driftOutcome, catalogOutcome] = await Promise.allSettled([
+        request(V1_ROUTES.getModelsDrift).then(res => {
+          if (!res || !Array.isArray(res.models) || !res.config) {
+            throw new Error("Invalid drift report");
+          }
+          return res;
+        }),
+        request(V1_ROUTES.getModelsDriftCatalog).then(res => {
+          if (!res || !Array.isArray(res.unacknowledged)) {
+            throw new Error("Invalid catalog drift report");
+          }
+          return res.unacknowledged;
+        })
+      ]);
+      const catalogResult = catalogOutcome.status === "fulfilled"
+        ? {ok: true, unacknowledged: catalogOutcome.value}
+        : {
+            ok: false,
+            error: catalogOutcome.reason && catalogOutcome.reason.message
+              ? String(catalogOutcome.reason.message)
+              : "unavailable"
+          };
+      if (driftOutcome.status !== "fulfilled") {
+        const mainErr = driftOutcome.reason instanceof Error
+          ? driftOutcome.reason
+          : new Error(driftOutcome.reason ? String(driftOutcome.reason) : "Drift refresh unavailable");
+        const catalogSummary = renderCatalog(catalogResult, mainErr.message);
+        summary.textContent = "Drift status unavailable · Unacknowledged catalog drift " + catalogSummary;
+        throw mainErr;
+      }
+      const data = driftOutcome.value;
       config.update(data.config);
       outcome.hidden = !data.enabled;
+      const catalogSummary = renderCatalog(catalogResult, null);
       summary.textContent = (data.enabled ? "Monitoring" : "Monitoring off") +
-        " · Advisory only · Canary tokens spent " + (data.canary_tokens_spent_total ?? "unknown");
+        " · Advisory only · Canary tokens spent " + (data.canary_tokens_spent_total ?? "unknown") +
+        " · Unacknowledged catalog drift " + catalogSummary;
       const signature = JSON.stringify(data.models);
       if (signature !== previous) {
         rows.replaceChildren(...data.models.map(modelCard));

@@ -9,13 +9,17 @@
 //!   advisory capability score that shifts Auto traffic smoothly. It never
 //!   overrides a user pin, a project provider restriction or a deterministic
 //!   safety/RAM/quota guard.
-//! - Layer 4 ([`store`], [`routes`]): atomic locked persistence in
-//!   `<state_dir>/model_drift_state.json` and the HTTP surface:
-//!   `GET /v1/models/drift`, `POST /v1/models/drift/outcome`,
-//!   `PATCH /v1/models/drift/config`.
+//! - Layer 4 ([`store`], [`catalog_store`], [`routes`], [`catalog`]): atomic
+//!   locked persistence in `<state_dir>/model_drift_state.json` and
+//!   `<state_dir>/catalog_drift_state.json`, automated live-catalog drift
+//!   detection, and the HTTP surface: `GET /v1/models/drift`,
+//!   `POST /v1/models/drift/outcome`, `PATCH /v1/models/drift/config`,
+//!   `GET /v1/models/drift/catalog`, and `POST /v1/models/drift/catalog/ack`.
 #![forbid(unsafe_code)]
 
 pub mod canary;
+pub mod catalog;
+pub mod catalog_store;
 pub mod config;
 pub mod routes;
 pub mod routing;
@@ -23,6 +27,12 @@ pub mod state;
 pub mod store;
 pub mod telemetry;
 
+#[cfg(test)]
+mod catalog_compat_tests;
+#[cfg(test)]
+mod catalog_retention_tests;
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod tests_engine;
 #[cfg(test)]
@@ -34,7 +44,14 @@ mod tests_routing;
 
 use std::fmt;
 
-pub use routes::{MODEL_DRIFT_CONFIG_PATH, MODEL_DRIFT_OUTCOME_PATH, MODEL_DRIFT_PATH};
+pub use catalog::{
+    CatalogDriftAckRequest, CatalogDriftAckResult, CatalogDriftEntry, CatalogDriftHook,
+    CatalogDriftKind, CatalogObservation,
+};
+pub use routes::{
+    MODEL_DRIFT_CATALOG_ACK_PATH, MODEL_DRIFT_CATALOG_PATH, MODEL_DRIFT_CONFIG_PATH,
+    MODEL_DRIFT_OUTCOME_PATH, MODEL_DRIFT_PATH,
+};
 pub use store::ModelDriftStore;
 
 /// Errors produced by the drift engine.

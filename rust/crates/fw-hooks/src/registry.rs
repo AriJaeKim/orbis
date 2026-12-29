@@ -175,7 +175,6 @@ impl Client {
             Client::Antigravity => &[
                 SESSION_START,
                 PRE_INVOCATION,
-                USER_PROMPT_SUBMIT,
                 PRE_TOOL_USE,
                 STOP,
             ],
@@ -423,6 +422,10 @@ impl HookMode {
         self.events
             .iter()
             .copied()
+            .map(|event| match (client, event) {
+                (Client::Antigravity, USER_PROMPT_SUBMIT) => PRE_INVOCATION,
+                _ => event,
+            })
             .filter(|e| client.events().contains(e))
             .collect()
     }
@@ -472,7 +475,7 @@ mod tests {
         // Antigravity dispatches neither PreCompact nor PostToolUse.
         assert_eq!(
             find("handoff_snapshot").unwrap().supported_events(Client::Antigravity),
-            [STOP, USER_PROMPT_SUBMIT, SESSION_START]
+            [STOP, PRE_INVOCATION, SESSION_START]
         );
         assert_eq!(
             events("prompt_cache_guard"),
@@ -489,7 +492,7 @@ mod tests {
             find("usage_hook")
                 .unwrap()
                 .supported_events(Client::Antigravity),
-            [USER_PROMPT_SUBMIT, SESSION_START]
+            [PRE_INVOCATION, SESSION_START]
         );
         let child = find("child_checkpoint").unwrap();
         assert_eq!(child.events, [SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_USE]);

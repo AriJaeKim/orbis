@@ -8,6 +8,7 @@ pub mod daemon_client;
 pub mod daemon_start;
 pub mod daemon_state;
 pub mod deep_link;
+pub mod human_ipc;
 pub mod license_diag;
 pub mod lifecycle_ipc;
 pub mod mailbox_ipc;
@@ -739,12 +740,16 @@ pub fn run() {
     };
     tauri::Builder::default()
         .manage(daemon_client::EventStream::default())
+        .manage(human_ipc::OwnerJar::default())
         .manage(window_shell::ShellState::new(startup_view))
         .setup(move |app| {
             window_shell::setup(app, instance);
             Ok(())
         })
-        .on_window_event(window_shell::on_window_event)
+        .on_window_event(|window, event| {
+            human_ipc::on_window_event(window, event);
+            window_shell::on_window_event(window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
             get_daemon_live_view,
@@ -785,28 +790,23 @@ pub fn run() {
             daemon_put_balance_policy,
             get_license_status,
             export_diagnostics_bundle,
-            license_diag::get_license_details,
-            license_diag::verify_license_token,
-            license_diag::activate_license_token,
-            license_diag::export_diagnostics_report,
-            release_ipc::get_daemon_license_status,
-            release_ipc::import_license_json,
-            release_ipc::get_token_economics,
-            release_ipc::get_orbis_snapshot,
-            updates::get_update_status,
-            updates::check_update_manifest,
+            license_diag::get_license_details, license_diag::verify_license_token,
+            license_diag::activate_license_token, license_diag::export_diagnostics_report,
+            release_ipc::get_daemon_license_status, release_ipc::import_license_json,
+            release_ipc::get_token_economics, release_ipc::get_orbis_snapshot,
+            updates::get_update_status, updates::check_update_manifest,
             lifecycle_ipc::daemon_get_thread_profile,
             lifecycle_ipc::daemon_patch_thread_profile,
-            lifecycle_ipc::daemon_get_thread_health,
-            lifecycle_ipc::daemon_get_thread_bookmark,
+            lifecycle_ipc::daemon_get_thread_health, lifecycle_ipc::daemon_get_thread_bookmark,
             lifecycle_ipc::daemon_save_thread_bookmark,
             lifecycle_ipc::daemon_clear_thread,
             lifecycle_ipc::daemon_restore_thread_bookmark,
             lifecycle_ipc::daemon_evaluate_thread_lifecycle,
-            mailbox_ipc::daemon_list_messages,
-            mailbox_ipc::daemon_send_message,
-            mailbox_ipc::daemon_ack_message,
+            mailbox_ipc::daemon_list_messages, mailbox_ipc::daemon_send_message, mailbox_ipc::daemon_ack_message,
             mailbox_ipc::daemon_list_t3_threads, mailbox_ipc::daemon_get_t3_thread,
+            human_ipc::owner_login, human_ipc::owner_logout, human_ipc::owner_list_approvals,
+            human_ipc::owner_respond_approval, human_ipc::owner_check_approval,
+            human_ipc::owner_list_secrets, human_ipc::owner_submit_secret, human_ipc::owner_cancel_secret,
             daemon_start::start_local_daemon,
             window_shell::take_deep_link
         ])

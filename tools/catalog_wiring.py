@@ -272,13 +272,37 @@ def registrations(cli, registry, aliases):
                     result[key] = ({event}, guard == "true")
         return result
     apply = fn(cli, "apply")
-    if not (has(fn(cli, "parse"), "registry::find(module.", "m.supports(client)")
+    supported_events = fn(registry, "supported_events")
+    shim = has(
+        fn(cli, "shim_command"),
+        'format!("{SHIM_BINARY}{}"', "quoted_path(&shim)", "Ok(SHIM_BINARY.into())",
+    ) and has(
+        fn(cli, "quoted_path"),
+        "std::path::absolute(target)?", "UNSAFE_PATH_CHARS.contains(c)",
+    )
+    antigravity = has(
+        supported_events,
+        "(Client::Antigravity, USER_PROMPT_SUBMIT) => PRE_INVOCATION",
+    ) and has(
+        apply, "req.client == Client::Antigravity",
+        "register_antigravity(doc, req.mode.name, &events, entry, managed)",
+    ) and has(
+        fn(cli, "register_antigravity"),
+        'format!("fleet-watch:{module}")', 'json!({"enabled": true})',
+        "for event in events", "pack.entry(*event)", "handlers(entry)",
+        'json!([command])', 'json!([{"matcher":"*", "hooks":[command]}])',
+    )
+    if not (shim and antigravity
+            and has(fn(cli, "parse"), "registry::find(module.", "m.supports(client)")
             and "write_private(&temp, &bytes)" in fn(cli, "commit")
-            and has(install, "parse(args)?", "req.mode.shim_target(&req.skill)", "quoted_command(req.mode.name, flag,",
-                    "apply(&mut doc, &req, &entry, &managed)", "commit(&root, &path, exists, &original, &doc, &plan)")
-            and "{SHIM_BINARY} --module {module} {flag}" in fn(cli, "quoted_command")
-            and has(registry, 'SHIM_BINARY: &str = "fw-hook-shim"', 'HOOK_MODES.iter().find(|m| m.name == name)')
-            and "client.events().contains(e)" in fn(registry, "supported_events")
+            and has(install, "parse(args)?", "req.mode.shim_target(&req.skill)",
+                    '"--module {} {flag} {}", req.mode.name, quoted_path(&target)?',
+                    '"{} {args}", shim_command(&req.skill)?', '"command":command',
+                    "apply(&mut doc, &req, &entry, &managed)",
+                    "commit(&root, &path, exists, &original, &doc, &plan)")
+            and has(registry, 'SHIM_BINARY: &str = "fw-hook-shim"',
+                    'HOOK_MODES.iter().find(|m| m.name == name)')
+            and "client.events().contains(e)" in supported_events
             and "req.mode.supported_events(req.client)" in apply):
         return result
     values = dict(re.findall(r'const (\w+): &str = "(\w+)"', registry))
@@ -307,7 +331,8 @@ def registrations(cli, registry, aliases):
         if key == "usage_statusline":
             ok = "claude_only: true" in entry and "doc[STATUS_LINE] = entry.clone()" in apply
         else:
-            ok = (has(apply, "for event in &events", ".entry(*event)", "register_event(list, &entry, managed, req.mode.name)")
+            ok = (has(apply, "for event in &events", ".entry(*event)",
+                      "register_event(list, entry, managed, req.mode.name)")
                   and 'list.push(json!({"hooks":[entry]}))' in fn(cli, "register_event"))
         if ok:
             allowed = re.findall(r'\w+', supported[1])
@@ -410,10 +435,12 @@ def config_handler(name, daemon):
             and has(handler, "match req.hook.as_str()", "atomic(&path, &encoded, None)"))
 
 
-def hooks(hook, cli, daemon, page, scripts, cli_connected):
+def hooks(hook, cli, daemon, page, scripts, cli_connected, flag_source):
     main, guards, registry = hook("main"), hook("guards"), hook("registry")
     parse, run = fn(hook("cli"), "parse_cli"), fn(main, "main")
-    parses_mode = ("pub mod cli;" in hook("lib") and "use fw_hooks::cli::{Mode, parse_cli};" in main
+    flags = fn(flag_source, "parse_flags")
+    parses_mode = ("fw_core::context_precedence::hook_command::parse_flags(args)?" in parse
+                   and "pub mod cli;" in hook("lib") and "use fw_hooks::cli::{Mode, parse_cli};" in main
                    and "Some((module, mode))" in parse and "match parse_cli(args).map(|(_, mode)| mode)" in run)
     aliases = dict(re.findall(r'const (\w+): &str = "(\w+)"', guards))
     aliases.update({"guards::" + k: v for k, v in aliases.items()})
@@ -457,7 +484,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
         if name in OPTIONAL_CONFIG_MODES:
             expected_arg = "config.as_deref(), skill_dir.as_deref()"
         checks = {
-            "shim parse and dispatch": (mode and has(parse, '"--module"', '"--config"' if guard else '"--skill-dir"')
+            "shim parse and dispatch": (mode and has(flags, '"--module"', '"--config"' if guard else '"--skill-dir"')
                                         and parses_mode and f"{module}::{method}({expected_arg}" in arm
                                         and fn(hook(module), method)),
             "compatible CLI event registration": (cli_connected and name in EVENTS and events == set(EVENTS[name].split())

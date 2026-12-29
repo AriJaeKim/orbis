@@ -8,19 +8,19 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | --- | --- |
 | Workspace crates | 11 |
 | API route families | 72 |
-| API paths | 306 |
-| API operations (excluding HEAD) | 393 |
+| API paths | 308 |
+| API operations (excluding HEAD) | 395 |
 | MCP tools | 74 |
 | CLI commands | 18 |
 | Web tabs | 5 |
 | Settings groups | 76 |
-| Tauri commands | 64 |
+| Tauri commands | 72 |
 | Desktop views | 8 |
 | Desktop panels | 35 |
 | Hook modes | 14 |
 | Curated loops | 16 |
-| Mobile shells and screens | 7 |
-| Daemon stores (registered) | 121 |
+| Mobile shells and screens | 8 |
+| Daemon stores (registered) | 123 |
 
 Workspace · `fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`
 
@@ -30,7 +30,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **259 of 263** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **381** entries. Manifest overrides determine **8** entries.
+Found client requests for **261 of 265** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **390** entries. Manifest overrides determine **8** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -39,13 +39,13 @@ Found client requests for **259 of 263** distinct literals or dynamic prefixes a
 | CLI commands | 18 | 0 | 0 | 0 | 18 |
 | Web tabs | 5 | 0 | 0 | 0 | 5 |
 | Settings groups | 74 | 0 | 2 | 0 | 76 |
-| Tauri commands | 64 | 0 | 0 | 0 | 64 |
+| Tauri commands | 72 | 0 | 0 | 0 | 72 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 34 | 0 | 1 | 0 | 35 |
 | Hook modes | 14 | 0 | 0 | 0 | 14 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
-| Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 379 | 3 | 7 | 0 | 389 |
+| Mobile shells and screens | 7 | 1 | 0 | 0 | 8 |
+| **Total** | 388 | 3 | 7 | 0 | 398 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -59,14 +59,14 @@ Found client requests for **259 of 263** distinct literals or dynamic prefixes a
 | Web tabs | Live & Wired | `chats`, `fleet`, `home`, `usage`, `work` |
 | Settings groups | Live & Wired | `Account Watch`, `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Automation Blueprints`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Check this computer`, `Connect a page to Orbis`, `Connected browsers`, `Context Lifecycle & Clear/Restore`, `Custom Color Pickers`, `Custom Harnesses`, `Customizability Prompt`, `Diagnostics & Reset`, `Drawer Swipes`, `Engine Limits & Refill`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Hook Timers & Custom Scripts`, `Import & Export`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `Interface Style`, `License & Build`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Local Engine Core (Bundled or Custom Daemon)`, `Login & Remote Access`, `MCP Servers`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Model Drift`, `Model catalog & runtime checks`, `Multi-Project Elastic Pools`, `OSS reuse`, `Opt-In Companion Widget`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Overview Compute & Provider Cards`, `PR Watch & CI Logs`, `Peer Nodes`, `Per-Provider Granularity`, `Phone Settings`, `Pick a project folder & start`, `Polymath Packs`, `Pro Operator Envelope`, `Prompt Budget`, `Provider & Compute Blocks`, `Providers & Models`, `Quick Jump & Live Commands`, `RAG Engine Type`, `Reply defaults`, `Reset Layout (Per Page)`, `Restart Daemon`, `Safety & Hooks`, `Saved Model Preference`, `Saved Themes`, `Schedule Incidents`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme Studio`, `Thread Mailbox`, `Turn Events`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme`, `Write Scan Waivers` |
 | Settings groups | Partially Wired / Drifted | `Pro Routing Rules`, `Quick Connect` |
-| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_ack_message`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_peer_config`, `daemon_change_thread`, `daemon_clear_thread`, `daemon_close_events`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_evaluate_thread_lifecycle`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_peers`, `daemon_get_t3_thread`, `daemon_get_thread`, `daemon_get_thread_bookmark`, `daemon_get_thread_health`, `daemon_get_thread_page`, `daemon_get_thread_profile`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegate_directory`, `daemon_list_delegates`, `daemon_list_messages`, `daemon_list_projects`, `daemon_list_t3_threads`, `daemon_list_thread_summaries`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_thread_profile`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_read_image`, `daemon_restore_thread_bookmark`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_save_thread_bookmark`, `daemon_schedule`, `daemon_send_message`, `daemon_steer_thread`, `daemon_upload_attachment`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `start_local_daemon`, `take_deep_link`, `verify_license_token` |
+| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_ack_message`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_peer_config`, `daemon_change_thread`, `daemon_clear_thread`, `daemon_close_events`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_evaluate_thread_lifecycle`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_peers`, `daemon_get_t3_thread`, `daemon_get_thread`, `daemon_get_thread_bookmark`, `daemon_get_thread_health`, `daemon_get_thread_page`, `daemon_get_thread_profile`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegate_directory`, `daemon_list_delegates`, `daemon_list_messages`, `daemon_list_projects`, `daemon_list_t3_threads`, `daemon_list_thread_summaries`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_thread_profile`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_read_image`, `daemon_restore_thread_bookmark`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_save_thread_bookmark`, `daemon_schedule`, `daemon_send_message`, `daemon_steer_thread`, `daemon_upload_attachment`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `owner_cancel_secret`, `owner_check_approval`, `owner_list_approvals`, `owner_list_secrets`, `owner_login`, `owner_logout`, `owner_respond_approval`, `owner_submit_secret`, `set_provider_pacing_mode`, `start_local_daemon`, `take_deep_link`, `verify_license_token` |
 | Desktop views | Live & Wired | `Fleet`, `Flowchart`, `Orbit`, `Overview`, `Panels`, `Safety`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AccountWatch`, `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextLifecyclePanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `ThreadMailboxPanel`, `TimelinePanel`, `TurnEvents`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
 | Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
-| Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
+| Mobile shells and screens | Live & Wired | `ApprovalsScreen`, `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
 
 </details>
@@ -177,7 +177,7 @@ Source · [tailscale](../rust/crates/fw-daemon/src/tailscale.rs), [secrets_promp
 | Experiments | `/v1/experiments`, `/v1/experiments/settings`, `/v1/experiments/{id}`, `/v1/experiments/{id}/record-epoch` |
 | Global emergency stop | `/v1/estop` |
 | MCP servers | `/v1/mcp`, `/v1/mcp/servers`, `/v1/mcp/servers/{id}` |
-| Model drift | `/v1/models/drift`, `/v1/models/drift/config`, `/v1/models/drift/outcome` |
+| Model drift | `/v1/models/drift`, `/v1/models/drift/catalog`, `/v1/models/drift/catalog/ack`, `/v1/models/drift/config`, `/v1/models/drift/outcome` |
 | Multi-provider adapters & models | `/v1/local-llm/config`, `/v1/local-llm/start`, `/v1/local-llm/status`, `/v1/local-llm/stop`, `/v1/models`, `/v1/models/catalog`, `/v1/models/probe`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/probe`, `/v1/models/registry/{id}`, `/v1/providers`, `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/{id}`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/script`, `/v1/providers/test` |
 | Polymath Packs | `/v1/pack-removals`, `/v1/pack-removals/{id}`, `/v1/packs`, `/v1/packs/{id}`, `/v1/packs/{id}/export`, `/v1/packs/{id}/waivers` |
 | Prompt router, steering & queue | `/v1/adhoc`, `/v1/adhoc/{id}`, `/v1/clarify`, `/v1/prompt`, `/v1/prompt/budget`, `/v1/prompt/history`, `/v1/prompt/steer` |
@@ -387,7 +387,7 @@ Navigation · `Home`, `Chats`, `Work`, `Fleet`, `Usage`, `Settings`
 
 The desktop view inventory counts legacy views separately from navigation destinations.
 
-Tauri IPC · 64 registered `#[tauri::command]` handlers (see [Architecture Map](ARCHITECTURE_MAP.md)).
+Tauri IPC · 72 registered `#[tauri::command]` handlers (see [Architecture Map](ARCHITECTURE_MAP.md)).
 
 Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEvents`, `AccountWatch`). Paths are relative to `desktop/src`.
 
@@ -397,7 +397,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `DaemonRecoveryCard`, `FleetMeshSharingCard`, `FleetThreads`, `MasterDetailPane`, `MemoryPressureBanner`, `PanelErrorBoundary`, `PeerConfigSyncCard`, `PeerSecurityCard`, `PeerThreads`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `T3ThreadTranscript`, `TraceInspectorCard`, `TranscriptImages`, `TufteMicroCharts`, `streamSettings` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
-| components/approval-inbox | `ApprovalInboxPanel` |
+| components/approval-inbox | `ApprovalInboxPanel`, `InteractionCard` |
 | components/auto-task-routing | `AutoTaskRoutingSettings` |
 | components/burn-mode-models | `BurnModeModelsCard` |
 | components/cloud-hud | `TeamCloudCollaborationPanel`, `XrealGlassesHudPanel` |
@@ -450,7 +450,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | Android APK | `cuw.companion` | `android/build_apk.py` |
 | Android APK | `com.fleetwatch.app` | `android/fw-app/build_fw_apk.py` |
 | iOS WebView shell | SwiftUI with WKWebView | `ios/FleetWatchApp/Sources/FleetWatchApp.swift` |
-| Mobile Expo | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen` | `mobile/src/App.tsx` |
+| Mobile Expo | `ApprovalsScreen`, `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen` | `mobile/src/App.tsx` |
 
 ### `fleet-watch` commands
 

@@ -462,7 +462,7 @@
                     "uniqueItems": true,
                     "items": {
                       "type": "string",
-                      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_]{0,99}|[Mm][Cc][Pp]_[A-Za-z0-9_.-]{0,96})$"
                     },
                     "default": [
                       "Bash",
@@ -523,7 +523,7 @@
               "uniqueItems": true,
               "items": {
                 "type": "string",
-                "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                "pattern": "^(?:[A-Za-z][A-Za-z0-9_]{0,99}|[Mm][Cc][Pp]_[A-Za-z0-9_.-]{0,96})$"
               },
               "default": [
                 "Bash",
@@ -628,7 +628,7 @@
                     "uniqueItems": true,
                     "items": {
                       "type": "string",
-                      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_]{0,99}|[Mm][Cc][Pp]_[A-Za-z0-9_.-]{0,96})$"
                     },
                     "default": [
                       "Write",

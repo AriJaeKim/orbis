@@ -1,5 +1,5 @@
 use super::{
-    tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt},
+    tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt, setup_stuck_pair},
     *,
 };
 use chrono::{TimeZone, Utc};
@@ -8,31 +8,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-
-fn setup_stuck_pair(fix: &Fixture, now_secs: i64, started_offset_secs: i64) {
-    let codex_sel = json!({"instanceId": "codex", "model": "gpt-6.3-astra"});
-    fix.insert_run(
-        "run-active",
-        1,
-        "running",
-        now_secs - started_offset_secs,
-        json!({
-            "startedAt": iso(now_secs - started_offset_secs),
-            "modelSelection": codex_sel,
-        }),
-    );
-    fix.insert_run(
-        "run-queued",
-        2,
-        "queued",
-        now_secs - started_offset_secs + 60,
-        json!({
-            "freshContext": true,
-            "checkpointId": "ckpt-reg-1",
-            "modelSelection": codex_sel,
-        }),
-    );
-}
 
 #[test]
 fn in_flight_turn_items_skip_except_todo_list_and_notification() {
@@ -162,7 +137,10 @@ fn open_subagent_and_unresolved_runtime_request_skip_candidate() {
 
 #[test]
 fn recheck_rejects_toctou_state_changes() {
-    for case in ["active-completed", "new-inflight-tool", "recent-activity", "queued-cancelled"] {
+    for case in [
+        "active-completed", "new-inflight-tool", "recent-activity", "queued-cancelled",
+        "bookmark-restored", "bookmark-replaced",
+    ] {
         let fix = Fixture::new(&format!("toctou-{case}"));
         let now_secs = BASE_NOW_SECS;
         setup_stuck_pair(&fix, now_secs, 40 * 60);
@@ -198,6 +176,15 @@ fn recheck_rejects_toctou_state_changes() {
                     "recent-activity" => {
                         fix.insert_turn_item("item-fresh", "run-active", 5, now_secs - 10);
                     }
+                    "bookmark-restored" => {
+                        let key = ThreadKey::parse(&format!("t3:{THREAD_ID}")).unwrap();
+                        fix.threads.lock().unwrap()
+                            .restore_bookmark(&key, None, Utc.timestamp_opt(now_secs, 0).unwrap())
+                            .unwrap();
+                    }
+                    "bookmark-replaced" => {
+                        fix.save_bookmark("Newer checkpoint", now_secs - 10);
+                    }
                     "queued-cancelled" => {
                         fix.db()
                             .execute(
@@ -209,6 +196,7 @@ fn recheck_rejects_toctou_state_changes() {
                     _ => unreachable!(),
                 }
                 assert!(!recheck(false), "{case}: recheck must reject after TOCTOU mutation");
+                assert!(!recheck(true), "{case}: final send must also be blocked");
                 Err(DeliveryError::NotSendable)
             },
         );
@@ -726,4 +714,87 @@ fn concurrent_ml_claude_excluded_flip_before_recheck_blocks_clean_restart() {
     assert_eq!(report.scanned, 1);
     assert_eq!(report.restarted, 0);
     assert_eq!(report.failed, 1);
+}
+
+#[test]
+fn delivery_rechecks_bookmark_age_at_send_time() {
+    let fix = Fixture::new("bookmark-expired");
+    let now = BASE_NOW_SECS;
+    let config = WatchdogConfig::default();
+    setup_stuck_pair(&fix, now, 40 * 60);
+    fix.save_bookmark("Expires during delivery", now - config.bookmark_freshness_secs + 1);
+    let time = std::cell::Cell::new(now * MS_PER_SEC);
+    let report = run_page_with(
+        &fix.live, &fix.threads, config, || time.get(), &Mutex::default(),
+        |_, _, plan, recheck| {
+            assert_eq!(plan.action, EscalationAction::RestartFresh);
+            assert!(recheck(false));
+            time.set((now + 2) * MS_PER_SEC);
+            assert!(!recheck(true));
+            Err(DeliveryError::NotSendable)
+        },
+    );
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.restarted, 0);
+    assert_eq!(report.failed, 1);
+}
+
+#[test]
+fn bookmark_expiring_while_waiting_for_the_store_cannot_be_sent() {
+    let fix = Fixture::new("bookmark-read-expiry");
+    let now = BASE_NOW_SECS;
+    let config = WatchdogConfig::default();
+    setup_stuck_pair(&fix, now, 40 * 60);
+    fix.save_bookmark("Expires during read", now - config.bookmark_freshness_secs + 1);
+    let sending = std::cell::Cell::new(false);
+    // Simulate time passing only once the recheck has acquired the mutex.
+    // An early sample would still classify this bookmark as fresh.
+    let clock = || {
+        if sending.get() && fix.threads.try_lock().is_err() {
+            (now + 2) * MS_PER_SEC
+        } else {
+            now * MS_PER_SEC
+        }
+    };
+    let report = run_page_with(
+        &fix.live, &fix.threads, config, clock, &Mutex::default(),
+        |_, _, plan, recheck| {
+            assert_eq!(plan.action, EscalationAction::RestartFresh);
+            assert!(recheck(false));
+            sending.set(true);
+            assert!(!recheck(true));
+            Err(DeliveryError::NotSendable)
+        },
+    );
+    assert_eq!((report.scanned, report.failed, report.restarted), (1, 1, 0));
+}
+
+#[test]
+fn runs_settling_while_a_recheck_waits_cannot_be_sent() {
+    let runs = [("run-queued", "cancelled"), ("run-queued", "completed"), ("run-active", "completed")];
+    for (bookmark, (run, status)) in runs.into_iter().flat_map(|run| [(true, run), (false, run)]) {
+        let fix = Fixture::new("settled-in-recheck");
+        setup_stuck_pair(&fix, BASE_NOW_SECS, 40 * 60);
+        if bookmark { fix.save_bookmark("Fresh checkpoint", BASE_NOW_SECS - 120); }
+        // The first sample belongs to the early check. Settle the run at the next one.
+        let samples = std::cell::Cell::new(None);
+        let clock = || {
+            samples.set(samples.get().map(|count| count + 1));
+            if samples.get() == Some(2) {
+                let sql = "UPDATE orchestration_v2_projection_runs SET status=?1, completed_at=?2 WHERE run_id=?3";
+                fix.db().execute(sql, [status, &iso(BASE_NOW_SECS), run]).unwrap();
+            }
+            BASE_NOW_SECS * MS_PER_SEC
+        };
+        let report = run_page_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), clock, &Mutex::default(),
+            |_, _, plan, recheck| {
+                assert_eq!(plan.action == EscalationAction::RestartFresh, bookmark);
+                samples.set(Some(0));
+                assert!(!recheck(true), "{run} {status} bookmark={bookmark}");
+                Err(DeliveryError::NotSendable)
+            },
+        );
+        assert_eq!((report.failed, report.restarted, report.steered), (1, 0, 0));
+    }
 }

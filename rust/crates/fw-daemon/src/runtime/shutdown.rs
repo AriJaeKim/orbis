@@ -12,7 +12,7 @@ use crate::{
     colab_keepwarm::ColabKeepWarmWorker, feature_requests::FeatureRequestDispatcherWorker,
     hook_timers::HookTimerWorker, http::LoopbackServer, rag_indexer::AutoSyncWorker,
     runner::SessionService, schedules::SchedulerWorker,
-    service::{STOP_MARKER_FILE, relaunch},
+    service::{STOP_MARKER_FILE, relaunch, supervisor},
     storage::regular_exists_no_follow,
     web_host_routes::{AgySessions, durable_turn::Journal},
 };
@@ -135,6 +135,11 @@ pub(super) fn finish<T: Send + 'static>(
     serving: T,
     workers: Workers,
 ) -> RunOutcome {
+    let _trial_stop = if !exit.restarting && exit.stop.load(Ordering::Acquire) {
+        supervisor::announce_trial_stop(exit.dir)
+    } else {
+        None
+    };
     if !exit.restarting {
         relaunch::withdraw(exit.dir);
     }

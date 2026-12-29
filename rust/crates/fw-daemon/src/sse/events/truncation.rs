@@ -62,6 +62,21 @@ pub(super) fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> Li
             completion_tokens,
             total_tokens,
         },
+        LiveEvent::ModelCatalogDrift {
+            provider,
+            model_id,
+            kind,
+            missing_efforts,
+            new_options,
+            detected_at,
+        } => LiveEvent::ModelCatalogDrift {
+            provider: truncate_utf8(&provider, TRUNCATED_SHORT_FIELD_MAX_BYTES),
+            model_id: truncate_utf8(&model_id, TRUNCATED_FIELD_MAX_BYTES),
+            kind: truncate_utf8(&kind, TRUNCATED_SHORT_FIELD_MAX_BYTES),
+            missing_efforts: missing_efforts.into_iter().take(8).map(|s| truncate_utf8(&s, 32)).collect(),
+            new_options: new_options.into_iter().take(8).map(|s| truncate_utf8(&s, 32)).collect(),
+            detected_at: truncate_utf8(&detected_at, TRUNCATED_SHORT_FIELD_MAX_BYTES),
+        },
     };
     #[cfg(debug_assertions)]
     debug_assert!(!exceeds_payload_limit(&bounded, max_bytes));

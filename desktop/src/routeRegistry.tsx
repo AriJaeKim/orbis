@@ -1,4 +1,4 @@
-import { lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson } from "./browserDaemonTransport";
@@ -63,6 +63,12 @@ const WorkPanel = lazy(async () => {
   } };
 });
 
+/** Requests that wait for the owner in T3. Loaded late to keep the first bundle small. */
+const T3Pending = lazy(async () => {
+  const { ownerPendingLabel, useInteractions } = await import("./components/approval-inbox/useInteractions");
+  return { default: () => <>{ownerPendingLabel(useInteractions())}</> };
+});
+
 export function SectionLinks({ section, select }: { section: Section; select: (route: Route) => void }) {
   const destination = destinationOf(section);
   const links: { id: Section; label: string }[] = LEGACY_VIEWS.filter(view => view.destination === destination);
@@ -124,6 +130,8 @@ export function HomeActivity({ live, running, onProject, now }: {
   }, [live, now]);
   return <div className="summary">
     <div className="stat">Pending decisions <strong>{live ? pending ?? "Unknown" : "Unknown"}</strong></div>
+    <div className="stat">T3 requests <strong>{live
+      ? <Suspense fallback="Unknown"><T3Pending /></Suspense> : "Unknown"}</strong></div>
     <div className="stat">Running jobs <strong>{live ? running ?? "Unknown" : "Unknown"}</strong></div>
     <div className="stat">Pinned projects {live && pins ? pins.length ? pins.map(project =>
       <button type="button" className="btn" key={project.id} onClick={() => onProject(project.id)}>{project.name}</button>

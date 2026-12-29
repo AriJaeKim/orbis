@@ -779,6 +779,7 @@ impl LoopbackServer {
                     host_memory,
                     self.resource_telemetry.as_deref(),
                     self.workload_balancer.as_deref(), verified.as_ref(),
+                    Some(&self.events),
                 )
             };
             drop(removal);

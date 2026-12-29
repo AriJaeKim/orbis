@@ -121,15 +121,6 @@ def modules(filename, text, roots):
         yield test, candidates
 
 
-def test_modules(blobs, roots):
-    return {
-        candidate
-        for name in blobs if name.endswith(".rs")
-        for test, names in modules(name, clean(decode(blobs[name])), roots) if test
-        for candidate in names if candidate in blobs
-    }
-
-
 ENV_CALL = re.compile(
     RUST_TEXT.pattern + r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))"
     r"|->\s*!|(?P<macro>#\s*!?\s*\[|(?:macro_rules!\s*\w+|!)\s*[(\[{])|(?P<boundary>[;()[\]={},])"
@@ -278,12 +269,21 @@ def environment_digest(text):
         return sha256("\n".join(sorted(sites)).encode("utf-8")).hexdigest()
 
 
-def scan(g, name, source):
-    text = clean(source)
+def resolve_uses(g, folder, uses):
+    for use in uses:
+        parts = use.split("::")
+        for end in range(1, len(parts) + 1):
+            local = path(folder, *parts[:end])
+            for candidate in (local + ".rs", local + "/mod.rs"):
+                if candidate in g.code:
+                    g.promote(candidate)
+
+
+def scan(g, name, text, declarations, build):
     if digest := environment_digest(text):
         g.dynamic("environment preload", environment_digest=digest)
     folder = dirname(name)
-    for test, candidates in modules(name, text, g.roots):
+    for test, candidates in declarations:
         if not test:
             g.resolve(candidates)
     for match in INCLUDE.finditer(text):
@@ -296,14 +296,7 @@ def scan(g, name, source):
             g.promote(path(folder, literal_path(literal)), data=data)
         else:
             g.dynamic("Rust include")
-    for use in re.findall(r"\buse\s+(?:self::|crate::)?([\w:]+)", text):
-        parts = use.split("::")
-        for end in range(1, len(parts) + 1):
-            local = path(folder, *parts[:end])
-            for candidate in (local + ".rs", local + "/mod.rs"):
-                if candidate in g.code:
-                    g.promote(candidate)
-    build = name in g.builds or name == "build.rs"
+    g.visit(resolve_uses, folder, re.findall(r"\buse\s+(?:self::|crate::)?([\w:]+)", text))
     commands = {"Command"}
     for group in re.findall(r"\buse\s+(?:::)?(?:\w+\s*::\s*)+\{([^;{}]*)\}", text):
         commands.update(re.findall(r"(?:^|,)\s*Command\s+as\s+(\w+)\s*(?=,|$)", group))
@@ -326,7 +319,7 @@ def scan(g, name, source):
                 args.extend(literal_arg(x) for x in value.strip("&[] ").split(",") if x.strip())
             else:
                 args.append(literal_arg(value))
-        command(g, name, args, cwd, strict=build)
+        g.visit(command, name, args, cwd, strict=build)
 
 
 def literal_arg(value):

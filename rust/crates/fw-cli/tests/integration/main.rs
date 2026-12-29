@@ -39,3 +39,7 @@ mod update;
 
 #[path = "../watch.rs"]
 mod watch;
+
+#[cfg(windows)]
+#[path = "../windows_hook_command.rs"]
+mod windows_hook_command;

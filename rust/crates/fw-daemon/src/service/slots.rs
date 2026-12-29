@@ -126,6 +126,18 @@ fn file_name(program: &str) -> String {
     format!("{program}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// The lock belongs to the trial slot. Its file may survive, but the OS releases the
+/// lock when the child exits, so it cannot suppress probes on a subsequent launch.
+pub(super) fn trial_drain_path(dir: &Path) -> Option<PathBuf> {
+    let pointer = Pointer::load(dir).ok()?;
+    if pointer.trial_starts? == 0 {
+        return None; // Still waiting for the first launch.
+    }
+    let root = pointer.active?.id.dir(dir);
+    verify_dir_no_reparse(&root).ok()?;
+    Some(root.join("draining.lock"))
+}
+
 /// The pointer for `--status`; null before the first slot was applied.
 pub fn report(dir: &Path) -> Value {
     match Pointer::load(dir) {

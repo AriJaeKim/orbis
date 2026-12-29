@@ -1,5 +1,5 @@
 //! Command text rules are bounded and never start a shell.
-use super::{ask, envelope, guarded, Checked, Config, Failure::Invalid, ALLOW, COMMANDS};
+use super::{ask, envelope, guarded_command, Checked, Config, Failure::Invalid, ALLOW, COMMANDS};
 use regex::Regex;
 use serde_json::Value;
 
@@ -194,22 +194,19 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
 
 pub(super) fn evaluate(
     cfg: &Config,
-    tool: &str,
+    tool: crate::event::ToolName<'_>,
     input: &Value,
     cwd: Option<&str>,
 ) -> Checked<String> {
-    let shell = matches!(tool, "Bash" | "PowerShell" | "Monitor");
+    let shell = matches!(crate::event::tool_alias(tool.name), "Bash" | "PowerShell" | "Monitor");
     let rules = cfg.opts["rules"].as_array().ok_or(Invalid)?;
-    let applicable = |rule: &Value| {
-        guarded(rule, tool)
-            || (tool == "Monitor" && (guarded(rule, "Bash") || guarded(rule, "PowerShell")))
-    };
+    let applicable = |rule: &Value| guarded_command(rule, tool);
     if !shell && !rules.iter().any(applicable) {
         return Ok(ALLOW.into());
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
     let finding = if shell {
-        super::shell::inspect(cmd, cwd, tool == "PowerShell")
+        super::shell::inspect(cmd, cwd, tool.name == "PowerShell")
     } else {
         None
     };

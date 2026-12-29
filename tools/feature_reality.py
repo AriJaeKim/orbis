@@ -344,7 +344,8 @@ def _proof(surface, page, scripts, rows, read):
             return read(path) if path.is_file() else ""
 
         installer = read(CRATES / "fw-cli/src/hooks.rs")
-        gaps, drift = catalog_wiring.hooks(hook, installer, daemon, page, scripts, cli(["hooks"])["hooks"] == LIVE)
+        flags = read(CRATES / "fw-core/src/context_precedence/hook_command.rs")
+        gaps, drift = catalog_wiring.hooks(hook, installer, daemon, page, scripts, cli(["hooks"])["hooks"] == LIVE, flags)
     else:
         gaps, drift = catalog_wiring.loops(daemon, page, scripts)
     grouped = {}

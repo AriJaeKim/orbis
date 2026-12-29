@@ -59,6 +59,7 @@ fn main() {
                     "auto_refill",
                     Some(&skill_dir),
                 );
+                let output = auto_refill::host_reply(output, io::stdin().lock());
                 write_stdout_safe(io::stdout().lock(), output.to_string().as_bytes());
             }
         }

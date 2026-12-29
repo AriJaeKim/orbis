@@ -52,10 +52,13 @@ def resolve(g, target, data=(), glob=False, *, optional=False, bases=()):
     # A different page may import the same file without the remap.
     if not optional or any(p in g.blobs for p in candidates):
         g.resolve(candidates, data)
-        for script in g.blobs.keys() & set(candidates):
-            if script.endswith(JS):
-                for registry, inherited in bases:
-                    inherit_bases(g, registry, script, inherited)
+        if doc_bases:
+            for script in g.blobs.keys() & set(candidates):
+                if script.endswith(JS):
+                    known = g.document_bases.setdefault(script, set())
+                    if not known.issuperset(doc_bases):
+                        known.update(doc_bases)
+                        g.enqueue(script)
 
 
 def url_path(g, folder, spec):
@@ -269,35 +272,19 @@ def static_path(expr):
     return literal(expr)
 
 
-def worker_script(g, name, origin, spec, *, imported=False, module_url=False):
-    if spec is None:
-        g.dynamic("JS dependency")
-        return
-    if re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", spec):
-        return
-    # Both importScripts and string constructors inherit the worker entry URL.
-    # A URL relative to import.meta.url still uses the module's own directory.
-    workers = set() if module_url else g.worker_bases.get(name, set())
-    if imported and not workers:
-        g.deferred_worker_imports.add(name)
-        return
-    if module_url:
-        folders = {origin}
-    elif imported:
-        folders = workers
+def worker(g, name, spec, cwd):
+    # Worker strings use the document URL. Keep script-relative
+    # candidates too, including bundler and import.meta.url forms.
+    origin = cwd or dirname(name)
+    folders = {origin} | g.document_bases.get(name, set())
+    candidates = [candidate for folder in sorted(folders)
+                  for candidate in local_candidates(g, folder, spec)]
+    key = (name, origin, spec)
+    if any(p in g.blobs for p in candidates):
+        g.unresolved_workers.discard(key)
+        g.resolve(candidates)
     else:
-        folders = workers | {origin} | g.document_bases.get(name, set())
-    key = (name, origin, spec, imported, module_url)
-    g.unresolved_workers.add(key)
-    for folder in sorted(folders):
-        hits = g.blobs.keys() & set(local_candidates(g, folder, spec))
-        # Each known worker executes the call. A hit in one cannot cover another.
-        require(hits or folder not in workers, f"{name}: unresolved worker {spec} from {folder}")
-        for script in hits:
-            g.unresolved_workers.discard(key)
-            g.promote(script)
-            base = folder if imported else dirname(script)
-            inherit_bases(g, g.worker_bases, script, {base})
+        g.unresolved_workers.add(key)
 
 
 def javascript(g, name, source, cwd=None):
@@ -319,14 +306,12 @@ def javascript(g, name, source, cwd=None):
             expr = args[0]
             module_url = False
             if expr[:3] == ["new", "URL", "("]:
-                url_args, _ = group(expr, 2)
-                expr = url_args[0]
-                module_url = url_args[1:2] == [["import", ".", "meta", ".", "url"]]
-            worker_script(g, name, cwd or dirname(name), literal(expr), module_url=module_url)
-        elif word == "importScripts" and following[:1] == ["("]:
-            args, _ = group(ts, i + 1)
-            for expr in args:
-                worker_script(g, name, dirname(name), literal(expr), imported=True)
+                expr = group(expr, 2)[0][0]
+            spec = literal(expr)
+            if spec is None:
+                g.dynamic("JS dependency")
+            elif not re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", spec):
+                g.visit(worker, name, spec, cwd)
         elif (word == "import" and following[:3] == [".", "meta", "."]
               and following[3:4] in (["glob"], ["globEager"])):
             args, _ = group(ts, i + 5)
@@ -334,12 +319,12 @@ def javascript(g, name, source, cwd=None):
                 spec = literal(expr)
                 if spec and spec.startswith("!"):
                     continue
-                dependency(g, name, spec, data=(), folder=cwd)
+                g.visit(dependency, name, spec, data=(), folder=cwd)
         elif word in {"import", "require"} and following[:1] == ["("]:
             args, _ = group(ts, i + 1)
-            dependency(g, name, literal(args[0]), folder=cwd)
+            g.visit(dependency, name, literal(args[0]), folder=cwd)
         elif word in {"import", "from"} and literal(following[:1]):
-            dependency(g, name, literal(following[:1]), folder=cwd)
+            g.visit(dependency, name, literal(following[:1]), folder=cwd)
 
 
 def local_candidates(g, folder, spec):
@@ -347,9 +332,26 @@ def local_candidates(g, folder, spec):
     return candidates_for(g, target)
 
 
-class Page(HTMLParser):
+class Markup(HTMLParser):
+    """Keep markup in source order. URL bases and script targets depend on the tree."""
+    def parse(self, source):
+        self.events = []
+        self.feed(source)
+        self.close()
+        return self.events
+
+    def handle_starttag(self, tag, attrs):
+        self.events.append((Page.handle_starttag, tag, attrs))
+
+    def handle_endtag(self, tag):
+        self.events.append((Page.handle_endtag, tag))
+
+    def handle_data(self, data):
+        self.events.append((Page.handle_data, data))
+
+
+class Page:
     def __init__(self, g, name, *, maps_only=False):
-        super().__init__()
         self.g, self.name = g, name
         self.kind = None
         self.maps_only = maps_only
@@ -357,8 +359,9 @@ class Page(HTMLParser):
         self.has_base = False
 
     def parse(self, source):
-        self.feed(source)
-        self.close()
+        events = self.g.fact(self.name, "html", lambda: Markup().parse(source))
+        for self.index, (callback, *args) in enumerate(events):
+            callback(self, *args)
 
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
@@ -392,20 +395,18 @@ class Page(HTMLParser):
     def handle_data(self, data):
         if self.maps_only:
             if self.kind == "importmap":
-                mapping = json.loads(data)
+                mapping = self.g.fact(self.name, ("importmap", self.index), lambda: json.loads(data))
                 for entries in (mapping.get("imports", {}), *mapping.get("scopes", {}).values()):
                     for key, target in entries.items():
                         self.g.importmaps.setdefault(key, []).append((self.folder, target))
         elif self.kind in {"", "module", "text/javascript", "application/javascript"}:
-            javascript(self.g, self.name, data, self.folder)
+            self.g.scan(self.name, javascript, data, self.folder, context=(self.index, self.folder))
 
 
 def scan(g, name, source):
-    if name.endswith(".html"):
-        Page(g, name).parse(source)
-    elif name.endswith(".css"):
+    if name.endswith(".css"):
         source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
         for target in re.findall(r"""@import\s+(?:url\(\s*)?['"]?([^'"\s);]+)""", source):
-            dependency(g, name, target, direct=True, data=())
+            g.visit(dependency, name, target, direct=True, data=())
     else:
         javascript(g, name, source)
