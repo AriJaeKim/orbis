@@ -124,9 +124,29 @@ fn documents() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(windows)]
+fn normalized(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text).to_lowercase())
+}
+
 impl Config {
     pub fn validate(&self) -> io::Result<()> {
+        self.validate_with_floor(10)
+    }
+
+    pub(super) fn validate_with_floor(&self, floor: u64) -> io::Result<()> {
+        self.validate_limits(floor)?;
+        if let Some(issue) = self.root_errors().into_iter().next() {
+            return Err(io::Error::other(issue.reason));
+        }
+        Ok(())
+    }
+
+    fn validate_limits(&self, floor: u64) -> io::Result<()> {
         if self.roots.len() > 64
+            || self.worktree_min_age_minutes < floor
+            || self.low_disk_target_min_age_minutes < floor
             || self.interval_minutes == 0
             || [
                 self.interval_minutes,
@@ -141,40 +161,58 @@ impl Config {
         {
             return Err(reject("invalid sweep limits"));
         }
-        let mut seen: Vec<PathBuf> = Vec::new();
-        for path in &self.roots {
-            if path.parent().is_none() || !checked(path)?.is_dir() {
-                return Err(reject("expected a directory below the volume root"));
-            }
-            let canonical = path.canonicalize()?;
-            #[cfg(windows)]
-            {
-                let docs = documents()?;
-                let root = PathBuf::from(path.to_string_lossy().to_lowercase());
-                if root.starts_with(&docs) || docs.starts_with(&root) {
-                    return Err(reject("root overlaps Documents"));
-                }
-                // Long-name canonicalization also exposes 8.3 aliases.
-                for part in canonical.components() {
-                    if let Component::Normal(name) = part
-                        && !allowed(name)
-                    {
-                        return Err(reject("prohibited path alias"));
-                    }
-                }
-            }
-            let key = PathBuf::from(canonical.to_string_lossy().to_lowercase());
-            if seen
-                .iter()
-                .any(|p| key.starts_with(p) || p.starts_with(&key))
-            {
-                return Err(reject("roots overlap"));
-            }
-            seen.push(key);
-        }
         Ok(())
     }
+
+    pub fn root_errors(&self) -> Vec<Skipped> {
+        let mut seen = Vec::new();
+        self.roots
+            .iter()
+            .filter_map(|path| {
+                validate_root(path, &mut seen).err().map(|e| Skipped {
+                    path: path.clone(),
+                    reason: e.to_string(),
+                })
+            })
+            .collect()
+    }
+
     pub fn under_pressure(&self, available: Option<u64>) -> bool {
         available.is_some_and(|n| n < self.min_free_gb * GIB)
     }
+}
+
+fn validate_root(path: &Path, seen: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.parent().is_none() || !checked(path)?.is_dir() {
+        return Err(reject("expected a directory below the volume root"));
+    }
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        let docs = documents()?;
+        let overlaps =
+            |root: PathBuf, docs: PathBuf| root.starts_with(&docs) || docs.starts_with(root);
+        if overlaps(normalized(path), normalized(&docs))
+            || overlaps(normalized(&canonical), normalized(&docs.canonicalize()?))
+        {
+            return Err(reject("root overlaps Documents"));
+        }
+        // Long-name canonicalization also exposes 8.3 aliases.
+        for part in canonical.components() {
+            if let Component::Normal(name) = part
+                && !allowed(name)
+            {
+                return Err(reject("prohibited path alias"));
+            }
+        }
+    }
+    let key = PathBuf::from(canonical.to_string_lossy().to_lowercase());
+    if seen
+        .iter()
+        .any(|p| key.starts_with(p) || p.starts_with(&key))
+    {
+        return Err(reject("roots overlap"));
+    }
+    seen.push(key);
+    Ok(())
 }

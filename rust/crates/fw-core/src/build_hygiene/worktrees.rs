@@ -6,6 +6,11 @@ const BASES: [&str; 4] = ["main", "master", "dev", "staging"];
 
 fn git(path: &Path) -> Command {
     let mut cmd = child_env::command("git", Child::Tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()
@@ -45,11 +50,52 @@ fn git(path: &Path) -> Command {
 }
 
 fn read(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let result = git(path).args(args).output()?;
-    if !result.status.success() {
-        return Err(reject("Git inspection failed"));
+    capture(git(path).args(args), Duration::from_secs(15))
+}
+
+fn capture(cmd: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> {
+    use std::{io::Read, sync::mpsc, thread, time::Instant};
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let pipe = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    // Drain concurrently so a full pipe cannot block Git. A descendant
+    // inheriting stdout must not extend the deadline either.
+    let result = (|| {
+        thread::Builder::new().spawn(move || {
+            const MAX: u64 = 32 << 20;
+            let mut data = Vec::new();
+            let result = pipe.take(MAX + 1).read_to_end(&mut data).and_then(|n| {
+                if n as u64 > MAX {
+                    Err(reject("Git output too large"))
+                } else {
+                    Ok(data)
+                }
+            });
+            let _ = tx.send(result);
+        })?;
+        let data = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| reject("Git inspection timed out"))??;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() {
+                    Ok(data)
+                } else {
+                    Err(reject("Git inspection failed"))
+                };
+            }
+            if Instant::now() >= deadline {
+                return Err(reject("Git inspection timed out"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    Ok(result.stdout)
+    result
 }
 
 pub(super) fn pointer(path: &Path, prefix: &str) -> io::Result<PathBuf> {
@@ -90,29 +136,44 @@ fn idle(admin: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn untracked_target(path: &Path, relative: &str) -> io::Result<()> {
-    match checked(&path.join(".git")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-        Ok(_) => (),
+pub(super) fn untracked_target(path: &Path, target: &Path) -> io::Result<()> {
+    // A missing marker can hide a tracked target in an enclosing repository.
+    // Require a checkout at the pool child and reject intervening repositories.
+    checked(&path.join(".git"))?;
+    let parent = target.parent().ok_or_else(|| reject("missing parent"))?;
+    for dir in parent.ancestors().take_while(|dir| *dir != path) {
+        match fs::symlink_metadata(dir.join(".git")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(reject("ambiguous nested repository")),
+        }
     }
-    if !read(path, &["ls-files", "--", relative])?.is_empty()
-        || !git(path)
-            .args(["check-ignore", "-q", "--", relative])
-            .status()?
-            .success()
+    let owner = read(parent, &["rev-parse", "--show-toplevel"])?;
+    let owner = std::str::from_utf8(owner.trim_ascii()).map_err(|_| reject("invalid Git root"))?;
+    if Path::new(owner).canonicalize()? != path.canonicalize()? {
+        return Err(reject("unexpected owning repository"));
+    }
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| reject("invalid target"))?;
+    if !read(parent, &["ls-files", "--", "target", name])?.is_empty()
+        || read(parent, &["check-ignore", "-q", "--", "target/"]).is_err()
     {
         return Err(reject("target is tracked or not ignored"));
     }
     Ok(())
 }
 
-pub(super) fn clean_old_worktrees(
-    path: &Path,
-    age: u64,
-    stopped: &impl Fn() -> bool,
-    report: &mut BuildHygieneReport,
-) -> io::Result<()> {
+#[derive(PartialEq)]
+struct Checkout {
+    admin: PathBuf,
+    main: PathBuf,
+    branch: String,
+    head: String,
+    bytes: u64,
+}
+
+fn eligible(path: &Path, age: u64) -> io::Result<Checkout> {
     let marker = path.join(".git");
     let admin = pointer(&marker, "gitdir: ")?;
     let Some(registry) = admin.parent().filter(|p| p.ends_with("worktrees")) else {
@@ -132,6 +193,13 @@ pub(super) fn clean_old_worktrees(
         return Err(reject("registration mismatch"));
     }
     idle(&admin)?;
+    for name in ["HEAD", "index", "logs/HEAD"] {
+        match checked(&admin.join(name)) {
+            Ok(meta) if meta.is_file() => old_enough(&meta, age)?,
+            Err(e) if name == "logs/HEAD" && e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(reject("invalid Git admin file")),
+        }
+    }
     let inventory = inspect(path, age, false)?;
     let repo =
         crate::git_read::Repository::open(path).ok_or_else(|| reject("cannot open checkout"))?;
@@ -158,15 +226,16 @@ pub(super) fn clean_old_worktrees(
     }
     let mut merged = false;
     for base in BASES {
-        if git(path)
-            .args([
+        if read(
+            path,
+            &[
                 "merge-base",
                 "--is-ancestor",
                 &head,
                 &format!("refs/remotes/origin/{base}"),
-            ])
-            .status()?
-            .success()
+            ],
+        )
+        .is_ok()
         {
             merged = true;
             break;
@@ -192,34 +261,65 @@ pub(super) fn clean_old_worktrees(
     {
         return Err(reject("dirty, ignored or hidden files"));
     }
+    idle(&admin)?;
+    if read(path, &["rev-parse", "HEAD"])?.trim_ascii() != head.as_bytes()
+        || read(path, &["symbolic-ref", "--short", "HEAD"])?.trim_ascii() != branch.as_bytes()
+    {
+        return Err(reject("checkout changed"));
+    }
+    Ok(Checkout {
+        main: main.to_owned(),
+        admin,
+        branch,
+        head,
+        bytes: inventory.bytes,
+    })
+}
+
+pub(super) fn clean_old_worktrees(
+    path: &Path,
+    age: u64,
+    stopped: &impl Fn() -> bool,
+    report: &mut BuildHygieneReport,
+) -> io::Result<()> {
+    let checkout = eligible(path, age)?;
     if !report.dry_run {
-        idle(&admin)?;
-        if read(path, &["rev-parse", "HEAD"])?.trim_ascii() != head.as_bytes()
-            || read(path, &["symbolic-ref", "--short", "HEAD"])?.trim_ascii() != branch.as_bytes()
-            || stopped()
-        {
+        if stopped() {
+            return Err(reject("stopped"));
+        }
+        if eligible(path, age)? != checkout || stopped() {
             return Err(reject("changed or stopped"));
         }
-        if !git(main)
+        #[cfg(windows)]
+        {
+            // Git can unlink individual files before discovering a process
+            // whose current directory prevents removal of the checkout.
+            let probe = sibling(path, "probe")?;
+            fs::rename(path, &probe)?;
+            if let Err(e) = fs::rename(&probe, path) {
+                report.partial(&probe, e);
+                return Ok(());
+            }
+        }
+        if stopped() {
+            return Err(reject("stopped"));
+        }
+        let mut child = git(&checkout.main)
             .args(["worktree", "remove", "--"])
             .arg(path)
-            .status()?
-            .success()
-        {
-            return Err(reject("Git refused worktree removal"));
+            .spawn()?;
+        let status = child.wait();
+        if !matches!(status, Ok(s) if s.success()) {
+            let error = status
+                .err()
+                .unwrap_or_else(|| reject("Git refused worktree removal"));
+            if eligible(path, age).is_ok_and(|current| current == checkout) {
+                return Err(error);
+            }
+            report.partial(path, error);
+            return Ok(());
         }
-        // Git remove unregisters this checkout. Never expire other repositories'
-        // absent or temporarily offline worktrees in the shared registry.
-        report.record(path, inventory.bytes, false);
-        if !git(main)
-            .args(["worktree", "prune", "--expire=never"])
-            .status()?
-            .success()
-        {
-            return Err(reject("Git prune failed"));
-        }
-    } else {
-        report.record(path, inventory.bytes, false);
     }
+    report.record(path, checkout.bytes, false);
     Ok(())
 }

@@ -42,7 +42,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let write = |request, response| (Some(request), Some(response));
     if route.path.starts_with("/v1/hygiene/") {
         let media = |schema: Value| json!({"application/json":{"schema":schema}});
-        let minutes = json!({"type":"integer","minimum":0,"maximum":525600});
+        let minutes = json!({"type":"integer","minimum":10,"maximum":525600});
         let config = json!({"type":"object","additionalProperties":false,"properties":{
             "enabled":{"type":"boolean"},"roots":{"type":"array","maxItems":64,"items":{"type":"string"}},
             "interval_minutes":{"type":"integer","minimum":1,"maximum":525600},
@@ -51,16 +51,18 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         }});
         let paths = json!({"type":"array","items":{"type":"string"}});
         let bytes = json!({"type":["integer","null"],"minimum":0});
+        let issues = json!({"type":"array","items":{"type":"object","properties":{
+            "path":{"type":"string"},"reason":{"type":"string"}}}});
         let report = json!({"type":"object","properties":{
             "dry_run":{"type":"boolean"},"reason":{"type":"string"},
             "before_free_bytes":bytes,"after_free_bytes":bytes,"reclaimed_bytes":{"type":"integer"},
             "removed_worktrees":paths,"removed_targets":paths,"candidates":paths,
-            "skipped":{"type":"array","items":{"type":"object","properties":{
-                "path":{"type":"string"},"reason":{"type":"string"}}}}
+            "skipped":issues,"partially_removed":issues,
+            "finished_at":{"type":"integer"},"last_full_sweep":{"type":["integer","null"]}
         }});
         return match route.method {
             "GET" => read(media(json!({"type":"object","properties":{
-                "config":config,"last_report":{"anyOf":[report,{"type":"null"}]},
+                "config":config,"root_errors":issues,"last_report":{"anyOf":[report,{"type":"null"}]},
                 "disk_free_gb":{"type":["number","null"]},"estop":{"type":"boolean"},
                 "next_scheduled_sweep":{"type":["integer","null"]}
             }}))),

@@ -55,6 +55,38 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
     fs::create_dir_all(&target).unwrap();
     fs::write(target.with_file_name("Cargo.toml"), "").unwrap();
     fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+    let project = pool.join("project");
+    let mut git = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    assert!(
+        git.current_dir(&project)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(project.join(".gitignore"), "/desktop/src-tauri/target/\n").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for path in [target.join(".rustc_info.json"), target.clone()] {
+        let mut options = fs::File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        options.open(path).unwrap().set_modified(old).unwrap();
+    }
     for (method, path) in [("GET", "status"), ("PATCH", "config"), ("POST", "run")] {
         send(dir, method, path, Value::Null, false, 401);
     }
@@ -75,7 +107,7 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
         dir,
         "PATCH",
         "config",
-        json!({"enabled":true,"roots":[pool],"target_min_age_minutes":0,"low_disk_target_min_age_minutes":0}),
+        json!({"enabled":true,"roots":[pool],"target_min_age_minutes":10,"low_disk_target_min_age_minutes":10}),
         true,
         200,
     );
@@ -87,17 +119,60 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
         true,
         400,
     );
+    send(
+        dir,
+        "PATCH",
+        "config",
+        json!({"low_disk_target_min_age_minutes":9}),
+        true,
+        400,
+    );
     assert_eq!(status()["config"]["interval_minutes"], 60);
-    assert_eq!(run(true, 200)["candidates"], json!([target]));
+    let activity = Arc::<Activity>::default();
+    for permit in [activity.verify("project").ok(), None] {
+        let _permit = permit.unwrap_or_else(|| activity.remove("project").ok().unwrap());
+        let req = Request {
+            dry_run: false,
+            scope: Scope::All,
+            reason: "reserved".into(),
+        };
+        let report = execute(dir, &load(dir).unwrap(), req, &activity, || false)
+            .ok()
+            .unwrap();
+        assert_eq!(report["skipped"][0]["reason"], "worktree reserved");
+        assert!(target.exists());
+    }
+    let check_target = |paths: &Value| {
+        let paths: Vec<std::path::PathBuf> = serde_json::from_value(paths.clone()).unwrap();
+        assert_eq!(paths, [target.clone()]);
+    };
+    check_target(&run(true, 200)["candidates"]);
     assert!(target.exists());
-    assert_eq!(run(false, 200)["removed_targets"], json!([target]));
+    check_target(&run(false, 200)["removed_targets"]);
     assert!(!target.exists());
     assert_eq!(status()["last_report"]["reason"], "test");
     estop::engage(dir, None, Utc::now()).unwrap();
     run(false, 409);
     run(true, 409);
-    tick(dir, &mut false, || false);
+    tick(dir, &Arc::default(), &mut false, || false);
     assert_eq!(status()["last_report"]["reason"], "test");
+    let other = tmp.path().join("available");
+    fs::create_dir(&other).unwrap();
+    send(
+        dir,
+        "PATCH",
+        "config",
+        json!({"roots":[pool,other]}),
+        true,
+        200,
+    );
+    fs::rename(&pool, tmp.path().join("offline")).unwrap();
+    let offline = status();
+    assert_eq!(offline["root_errors"][0]["path"], json!(pool));
+    assert_eq!(offline["config"]["roots"], json!([pool, other]));
+    assert_eq!(offline["last_report"]["reason"], "test");
+    assert!(offline["disk_free_gb"].is_number());
+    assert_eq!(offline["estop"], true);
     estop::clear(dir).unwrap();
 }
 
@@ -116,12 +191,12 @@ fn hygiene_pressure_crossing_bypasses_schedule_once() {
         200,
     );
     let mut low = false;
-    tick(dir, &mut low, || false);
+    tick(dir, &Arc::default(), &mut low, || false);
     assert_eq!(last(dir)["reason"], "scheduled");
     low = false;
-    tick(dir, &mut low, || false);
+    tick(dir, &Arc::default(), &mut low, || false);
     assert_eq!(last(dir)["reason"], "low_disk");
     let before = last(dir);
-    tick(dir, &mut low, || false);
+    tick(dir, &Arc::default(), &mut low, || false);
     assert_eq!(last(dir), before);
 }

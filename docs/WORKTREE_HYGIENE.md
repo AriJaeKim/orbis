@@ -32,6 +32,9 @@ Only immediate child checkouts are candidates. Use trusted, disposable agent poo
 4. Read `GET /v1/hygiene/status` for the configuration, lowest free space in GiB,
    last report, ESTOP and next scheduled sweep (Unix seconds). The report includes free
    bytes before and after, logical bytes removed, removed paths and reasons for skips.
+   The status response lists unavailable roots in `root_errors` and samples the remaining
+   volumes. Invalid roots block sweeps until the paths or configuration are repaired.
+   Check `partially_removed` for incomplete removals before retrying.
    Unknown disk readings are null. Concurrent writes and filesystem compression can
    make the free-space change differ from the logical total.
 
@@ -47,7 +50,8 @@ Only immediate child checkouts are candidates. Use trusted, disposable agent poo
 }
 ```
 
-The numbers above are defaults. Pressure shortens only the target age on the affected
+These defaults allow cleanup only after at least 10 idle minutes, even under disk pressure.
+All three minimum ages must be at least 10 minutes. Pressure shortens only the target age on the affected
 volume. ESTOP blocks runs, including previews. An overlapping request returns 409.
 Disable future deletion with `{"enabled":false}`. Rebuild removed outputs with Cargo.
 Git retains the branch, so a removed checkout can be recreated with `git worktree add`.
@@ -61,13 +65,18 @@ Git retains the branch, so a removed checkout can be recreated with `git worktre
   detached heads, main, master, dev and staging, pending operations, lock markers,
   hidden index entries and dirty or ignored files. HEAD must be reachable from an
   existing local origin tracking ref for a protected branch. Refresh those refs in
-  your normal workflow. Cleanup never fetches. Git removes the checkout without force,
-  then prunes without expiring unrelated missing registrations.
+  your normal workflow. Cleanup never fetches or prunes. Git removes only the selected
+  checkout without force. Changes to its Git HEAD, index or HEAD reflog restart the
+  idle period. Windows also checks whether the checkout can be renamed and restored.
+  Verification and removal requests reserve the checkout during their work.
 - Target cleanup is independent of checkout removal. It examines only `rust/target`
   and `desktop/src-tauri/target` beside a Cargo manifest, requires recognizable Cargo
-  output and checks profile locks. Git targets must be ignored and untracked.
-  A locked profile protects the whole target. Windows requires closing probe handles
-  for the rename, so the daemon checks the retired directory again before removal.
+  output and checks profile locks. The pool child must be the owning Git checkout.
+  A missing Git marker, nested repository, tracked output or missing ignore rule blocks
+  cleanup. Windows also checks for busy executable files and DLLs. The daemon verifies
+  directory identity and reacquires locks after renaming. Reserve sibling names of the
+  form `.orbis-retiring-` followed by 32 hexadecimal digits for interrupted cleanup.
+  Later target sweeps retry those directories even if Cargo markers are already gone.
 
 ### Post-build hook
 
@@ -77,7 +86,7 @@ Register `fw-hook-shim --module post_build_hygiene --skill-dir DIR` for
 be enabled. The hook recognizes shell invocations of Cargo build, test, check, clippy
 and run, plus Tauri build. It sends a fixed all-scope request using
 `DIR/daemon/local-api.json`. Command text stays local to the hook. Requests share a
-60-second cooldown and a 300 ms network budget. An offline daemon, timeout or refusal
+60-second cooldown and a 300 ms deadline covering configuration, input, cooldown and HTTP. An offline daemon, timeout or refusal
 leaves the build result untouched. The daemon can finish a sweep after the hook exits.
 Builds outside the hooked client rely on periodic cleanup.
 

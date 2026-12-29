@@ -34,6 +34,7 @@ pub struct BuildHygieneReport {
     pub removed_targets: Vec<PathBuf>,
     pub candidates: Vec<PathBuf>,
     pub skipped: Vec<Skipped>,
+    pub partially_removed: Vec<Skipped>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,22 +54,39 @@ struct Inventory {
     cargo: bool,
 }
 
+fn old_enough(meta: &fs::Metadata, minutes: u64) -> io::Result<()> {
+    if SystemTime::now()
+        .duration_since(meta.modified()?)
+        .is_ok_and(|elapsed| elapsed >= Duration::from_secs(minutes * 60))
+    {
+        Ok(())
+    } else {
+        Err(reject("recent modification"))
+    }
+}
+
+fn sibling(path: &Path, purpose: &str) -> io::Result<PathBuf> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+    Ok(path.with_file_name(format!(
+        ".orbis-{purpose}-{:032x}",
+        u128::from_le_bytes(nonce)
+    )))
+}
+
 fn inspect(path: &Path, minutes: u64, target: bool) -> io::Result<Inventory> {
     let mut inventory = Inventory::default();
-    let age = Duration::from_secs(minutes * 60);
     let mut pending = vec![path.to_owned()];
     checked(path)?;
     while let Some(item) = pending.pop() {
         let meta = fs::symlink_metadata(&item)?;
         check_entry(&item, &meta)?;
-        if !SystemTime::now()
-            .duration_since(meta.modified()?)
-            .is_ok_and(|elapsed| elapsed >= age)
-        {
-            return Err(reject("recent modification"));
-        }
+        old_enough(&meta, minutes)?;
         let name = item.file_name().ok_or_else(|| reject("missing name"))?;
-        if item != path && name == ".git" && (target || item != path.join(".git")) {
+        if item != path
+            && name.eq_ignore_ascii_case(".git")
+            && (target || item != path.join(".git"))
+        {
             return Err(reject("nested repository"));
         }
         if meta.is_dir() {
@@ -76,6 +94,8 @@ fn inspect(path: &Path, minutes: u64, target: bool) -> io::Result<Inventory> {
                 pending.push(entry?.path());
             }
         } else {
+            #[cfg(windows)]
+            rust_targets::probe_image(&item)?;
             inventory.bytes = inventory.bytes.saturating_add(meta.len());
             if name == ".cargo-lock"
                 || name == ".cargo-build-lock"
@@ -98,6 +118,12 @@ impl BuildHygieneReport {
             reason: error.to_string(),
         });
     }
+    fn partial(&mut self, path: &Path, error: io::Error) {
+        self.partially_removed.push(Skipped {
+            path: path.into(),
+            reason: error.to_string(),
+        });
+    }
     fn record(&mut self, path: &Path, bytes: u64, target: bool) {
         if self.dry_run {
             self.candidates.push(path.into());
@@ -114,14 +140,18 @@ impl BuildHygieneReport {
 
 /// The disk probe is per volume. The headline reading is the lowest available
 /// space across roots. An unknown reading never enables the shorter age limit.
-pub fn sweep(
+pub fn sweep<P>(
     config: &Config,
     scope: Scope,
     dry_run: bool,
     free: impl Fn(&Path) -> Option<u64>,
     stopped: impl Fn() -> bool,
+    reserve: impl Fn(&Path) -> Option<P>,
 ) -> io::Result<BuildHygieneReport> {
+    #[cfg(not(test))]
     config.validate()?;
+    #[cfg(test)]
+    config.validate_with_floor(0)?;
     if !dry_run && !config.enabled {
         return Err(reject("disabled"));
     }
@@ -164,6 +194,12 @@ pub fn sweep(
                 }
                 _ => (),
             }
+            // The permit covers target cleanup too, including the final Git
+            // inspection and unregister operation for an all-scope sweep.
+            let Some(_permit) = reserve(&path) else {
+                report.skip(&path, reject("worktree reserved"));
+                continue;
+            };
             if scope != Scope::Worktrees {
                 rust_targets::clean_old_rust_targets(&path, age, &stopped, &mut report);
             }

@@ -296,6 +296,12 @@ export type HygieneV1Responses = {
   before_free_bytes?: number | null;
   candidates?: Array<string>;
   dry_run?: boolean;
+  finished_at?: number;
+  last_full_sweep?: number | null;
+  partially_removed?: Array<{
+  path?: string;
+  reason?: string;
+}>;
   reason?: string;
   reclaimed_bytes?: number;
   removed_targets?: Array<string>;
@@ -322,6 +328,12 @@ export type HygieneV1Responses = {
   before_free_bytes?: number | null;
   candidates?: Array<string>;
   dry_run?: boolean;
+  finished_at?: number;
+  last_full_sweep?: number | null;
+  partially_removed?: Array<{
+  path?: string;
+  reason?: string;
+}>;
   reason?: string;
   reclaimed_bytes?: number;
   removed_targets?: Array<string>;
@@ -332,6 +344,10 @@ export type HygieneV1Responses = {
 }>;
 } | null;
   next_scheduled_sweep?: number | null;
+  root_errors?: Array<{
+  path?: string;
+  reason?: string;
+}>;
 };
 };
 

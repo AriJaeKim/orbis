@@ -40,7 +40,7 @@
       "wiring_checks": [
         [
           "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-          "crate::build_hygiene::Worker::start(dir)"
+          "crate::build_hygiene::Worker::start(dir, activity)"
         ],
         [
           "rust/crates/fw-daemon/src/http/preflighted_data.rs",

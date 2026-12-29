@@ -35,7 +35,7 @@ pub(crate) mod projects;
 mod thread_ownership;
 mod token_efficiency;
 pub(crate) use thread_ownership::{delete_native, t3_thread_available, visit_saved_uploads};
-mod worktree_activity;
+pub(crate) mod worktree_activity;
 
 use crate::bearer;
 mod bodies;
@@ -383,7 +383,7 @@ pub struct LoopbackServer {
     shutdown: Arc<AtomicBool>,
     #[cfg(test)]
     dispatch_test: dispatch_pool::TestConfig,
-    worktree_activity: Arc<worktree_activity::Activity>,
+    pub(crate) worktree_activity: Arc<worktree_activity::Activity>,
     active_connections: Arc<AtomicUsize>,
     max_active_connections: usize,
     active_web_prompts: Arc<AtomicUsize>,

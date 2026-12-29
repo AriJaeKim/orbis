@@ -1,5 +1,5 @@
 //! One serialized sweep path for scheduled runs, post-build events and operator previews.
-use crate::{estop, host, storage};
+use crate::{estop, host, http::worktree_activity::Activity, storage};
 use chrono::Utc;
 use fw_core::{
     build_hygiene::{self, Config, GIB, Scope},
@@ -8,6 +8,7 @@ use fw_core::{
 use fw_http_proto::{Head, Response, error, json_response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{io, path::Path, sync::mpsc, thread, time::Duration};
 
 #[cfg(test)]
@@ -61,7 +62,11 @@ fn due(cfg: &Config, last: &Value, now: i64) -> Option<i64> {
     Some(
         last["last_full_sweep"]
             .as_i64()
-            .map(|t| t.saturating_add((cfg.interval_minutes * 60) as i64))
+            .map(|t| {
+                t.saturating_add(
+                    i64::try_from(cfg.interval_minutes.saturating_mul(60)).unwrap_or(i64::MAX),
+                )
+            })
             .unwrap_or(now),
     )
 }
@@ -70,6 +75,7 @@ fn execute(
     dir: &Path,
     cfg: &Config,
     req: Request,
+    activity: &Arc<Activity>,
     stopping: impl Fn() -> bool,
 ) -> Result<Value, Response> {
     let stopped = || stopping() || estop::active(dir);
@@ -79,8 +85,10 @@ fn execute(
     if !cfg.enabled && !req.dry_run {
         return Err(error(409, "hygiene_disabled"));
     }
-    let report = build_hygiene::sweep(cfg, req.scope, req.dry_run, available, stopped)
-        .map_err(|_| error(503, "hygiene_unavailable"))?;
+    let report = build_hygiene::sweep(cfg, req.scope, req.dry_run, available, stopped, |path| {
+        activity.remove(path.file_name()?.to_str()?).ok()
+    })
+    .map_err(|_| error(503, "hygiene_unavailable"))?;
     let now = Utc::now().timestamp();
     let mut value = json!(report);
     value["reason"] = json!(req.reason);
@@ -103,14 +111,23 @@ fn save(dir: &Path, name: &str, value: &Value) -> Result<(), Response> {
         .map_err(|_| error(503, "hygiene_store_unavailable"))
 }
 
-fn handle(dir: &Path, head: &Head) -> Result<Value, Response> {
+fn handle(dir: &Path, head: &Head, activity: Option<&Arc<Activity>>) -> Result<Value, Response> {
     let unavailable = || error(503, "hygiene_unavailable");
     if matches!(head.method, "GET" | "HEAD") {
         let cfg = load(dir).map_err(|_| unavailable())?;
-        cfg.validate().map_err(|_| unavailable())?;
+        let errors = cfg.root_errors();
+        let mut readable = cfg.clone();
+        readable
+            .roots
+            .retain(|p| !errors.iter().any(|issue| issue.path == *p));
+        let free = if !cfg.roots.is_empty() && readable.roots.is_empty() {
+            None
+        } else {
+            minimum(dir, &readable)
+        };
         let last = last(dir);
         return Ok(json!({"config":cfg,"last_report":last,
-            "disk_free_gb":minimum(dir,&cfg).map(|n| n as f64/GIB as f64),
+            "root_errors":errors,"disk_free_gb":free.map(|n| n as f64/GIB as f64),
             "next_scheduled_sweep":due(&cfg,&last,Utc::now().timestamp()),
             "estop":estop::active(dir)}));
     }
@@ -141,21 +158,31 @@ fn handle(dir: &Path, head: &Head) -> Result<Value, Response> {
         if req.reason.trim().is_empty() || req.reason.len() > 128 {
             return Err(bad());
         }
-        execute(dir, &cfg, req, crate::runtime::shutdown_requested)
+        execute(
+            dir,
+            &cfg,
+            req,
+            activity.ok_or_else(unavailable)?,
+            crate::runtime::shutdown_requested,
+        )
     }
 }
 
-pub(crate) fn respond(dir: Option<&Path>, head: &Head) -> Response {
+pub(crate) fn respond(
+    dir: Option<&Path>,
+    head: &Head,
+    activity: Option<&Arc<Activity>>,
+) -> Response {
     let Some(dir) = dir else {
         return error(503, "hygiene_unavailable");
     };
-    match handle(dir, head) {
+    match handle(dir, head, activity) {
         Ok(value) => json_response(200, &value),
         Err(response) => response,
     }
 }
 
-fn tick(dir: &Path, was_low: &mut bool, stopping: impl Fn() -> bool) {
+fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl Fn() -> bool) {
     let Ok(cfg) = load(dir) else { return };
     if !cfg.enabled || cfg.roots.is_empty() {
         *was_low = false;
@@ -190,7 +217,7 @@ fn tick(dir: &Path, was_low: &mut bool, stopping: impl Fn() -> bool) {
         },
         reason: if scheduled { "scheduled" } else { "low_disk" }.into(),
     };
-    if execute(dir, &current, req, stopping).is_ok() {
+    if execute(dir, &current, req, activity, stopping).is_ok() {
         *was_low = low;
     }
 }
@@ -198,7 +225,7 @@ fn tick(dir: &Path, was_low: &mut bool, stopping: impl Fn() -> bool) {
 pub(crate) struct Worker(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
 
 impl Worker {
-    pub(crate) fn start(dir: &Path) -> io::Result<Self> {
+    pub(crate) fn start(dir: &Path, activity: Arc<Activity>) -> io::Result<Self> {
         let dir = dir.to_owned();
         let (tx, rx) = mpsc::channel();
         let stop = std::cell::Cell::new(false);
@@ -213,7 +240,7 @@ impl Worker {
                         }
                         stop.get() || crate::runtime::shutdown_requested()
                     };
-                    tick(&dir, &mut low, stopping);
+                    tick(&dir, &activity, &mut low, stopping);
                     if stopping()
                         || !matches!(rx.recv_timeout(POLL), Err(mpsc::RecvTimeoutError::Timeout))
                     {
