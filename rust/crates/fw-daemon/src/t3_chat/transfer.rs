@@ -43,7 +43,7 @@ fn origin(path: &Path) -> Option<String> {
 enum Since<'a> {
     Any,
     /// The run that began a clean context, and those after it.
-    Run(&'a str),
+    Run { id: &'a str, saved_at: &'a str },
     /// A message sent just before a reset that may have started.
     Message(&'a str),
 }
@@ -53,20 +53,35 @@ enum Since<'a> {
 fn latest_reply(db: &rusqlite::Connection, id: &str, since: Since<'_>) -> Option<Option<(String, bool)>> {
     use crate::threads::MAX_MESSAGE_CONTENT_BYTES;
     use rusqlite::OptionalExtension;
-    let (filter, bound) = match since {
-        Since::Any => ("?3=''", ""),
-        Since::Run(run) => ("run_id IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1
-            AND ordinal>=(SELECT ordinal FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?3))", run),
+    let (filter, bound, saved_at) = match since {
+        Since::Any => ("?3=''", "", ""),
+        Since::Run { id: run, saved_at } => {
+            // Prefer the ordinal while it exists. After pruning, use the first
+            // message of the reset run, then the verified reset marker's time.
+            ("CASE WHEN EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
+                    WHERE thread_id=?1 AND run_id=?3 AND ordinal IS NOT NULL)
+                THEN run_id IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                    AND ordinal>=(SELECT ordinal FROM orchestration_v2_projection_runs
+                        WHERE thread_id=?1 AND run_id=?3))
+                ELSE run_id=?3 OR coalesce(created_at>(SELECT min(created_at)
+                    FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND run_id=?3),
+                    CASE WHEN typeof(created_at) IN ('integer','real')
+                         THEN created_at>unixepoch(?4,'subsec')*1000
+                         ELSE julianday(created_at)>julianday(?4) END)
+                END", run, saved_at)
+        }
         Since::Message(after) => ("created_at>(SELECT created_at FROM orchestration_v2_projection_messages
-            WHERE thread_id=?1 AND message_id=?3)", after),
+            WHERE thread_id=?1 AND message_id=?3)", after, ""),
     };
     let sql = format!("SELECT substr(json_extract(payload_json,'$.text'),1,?2)
         FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant'
-        AND {filter} AND {} AND trim(json_extract(payload_json,'$.text'))!=''
+        AND ({filter}) AND {} AND trim(json_extract(payload_json,'$.text'))!=''
         ORDER BY created_at DESC,message_id DESC LIMIT 1", super::context::COMPLETE_REPLY);
-    let text: Option<String> = db.query_row(
-        &sql, rusqlite::params![id, MAX_MESSAGE_CONTENT_BYTES as i64, bound], |r| r.get(0),
-    ).optional().ok()?;
+    let mut stmt = db.prepare(&sql).ok()?;
+    let limit = MAX_MESSAGE_CONTENT_BYTES as i64;
+    let args: &[&dyn rusqlite::ToSql] = &[&id, &limit, &bound, &saved_at];
+    let text: Option<String> = stmt.query_row(&args[..stmt.parameter_count()], |r| r.get(0))
+        .optional().ok()?;
     Some(text.and_then(|text| {
         let text = crate::dynamic_rag::truncate_utf8_bytes(&text, MAX_MESSAGE_CONTENT_BYTES);
         let marked = crate::dispatch_eval::ml_isolation::marker(text);
@@ -135,10 +150,14 @@ pub(crate) fn prefer_bookmark(root: &Path, dir: &Path, c: &mut Checkpoint) -> Op
     if let Some(pending) = &profile.pending_t3_context {
         // Wait for a lost reset to appear. If it never does, stop blocking but
         // keep the prior bookmark and replies out of a context it may have cleared.
-        if pending.run_id.is_some() || !pending.expired(chrono::Utc::now()) {
+        if !pending.expired(chrono::Utc::now()) {
             return None;
         }
-        replies(c, Since::Message(pending.lost_after.as_deref()?), "Context reset unconfirmed.")?;
+        const UNCONFIRMED: &str = "Context reset unconfirmed.";
+        match pending.lost_after.as_deref() {
+            Some(after) => replies(c, Since::Message(after), UNCONFIRMED)?,
+            None => c.handoff_summary = UNCONFIRMED.into(),
+        }
         c.bookmark_sha256 = None;
         c.generation = None;
         return Some(());
@@ -149,7 +168,7 @@ pub(crate) fn prefer_bookmark(root: &Path, dir: &Path, c: &mut Checkpoint) -> Op
         if v.is_context_reset() {
             const CLEARED: &str = "Context cleared.";
             match profile.t3_reset_run.as_deref() {
-                Some(run) => replies(c, Since::Run(run), CLEARED)?,
+                Some(run) => replies(c, Since::Run { id: run, saved_at: &v.bookmark.saved_at }, CLEARED)?,
                 None => c.handoff_summary = CLEARED.into(),
             }
             c.bookmark_sha256 = Some(v.bookmark.content_sha256);

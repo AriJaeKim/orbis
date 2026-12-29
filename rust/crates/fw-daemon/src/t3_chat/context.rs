@@ -93,14 +93,38 @@ fn source(dir: &Path, id: &str, restore: bool) -> Result<(String, String), Respo
     Ok((message_id, text))
 }
 
-// A run that reached a provider session cleared the context. One that ended
-// first did not. Anything else is still undecided.
-fn run_started(status: Option<&str>) -> Option<bool> {
-    match status {
-        Some("running" | "completed" | "waiting") => Some(true),
-        Some("failed" | "cancelled" | "interrupted" | "rolled_back") => Some(false),
-        _ => None,
-    }
+// A terminal error can follow provider work. Only a valid projection with
+// neither start evidence nor output can release the pre-reset bookmark.
+const RUN_EVIDENCE: &str = "
+    r.status, CASE WHEN json_valid(r.payload_json) THEN
+        json_type(r.payload_json)='object'
+        AND coalesce(json_extract(r.payload_json,'$.startedAt'),'')=''
+        AND coalesce(json_extract(r.payload_json,'$.workStartedAt'),'')=''
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages output
+            WHERE output.thread_id=r.thread_id AND output.run_id=r.run_id
+            AND output.role IN ('assistant','tool'))
+    ELSE 0 END";
+
+#[derive(PartialEq, Eq)]
+enum RunState {
+    Started,
+    NeverStarted,
+    Unconfirmed,
+    Queued,
+    InFlight,
+}
+
+fn run_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
+    let status: Option<String> = row.get(0)?;
+    Ok(match status.as_deref() {
+        Some("running" | "completed" | "waiting") => RunState::Started,
+        Some("failed" | "cancelled" | "interrupted" | "rolled_back") if row.get::<_, bool>(1)? => {
+            RunState::NeverStarted
+        }
+        Some("queued") | None => RunState::Queued,
+        Some("preparing" | "starting") => RunState::InFlight,
+        _ => RunState::Unconfirmed,
+    })
 }
 
 // Without a receipt, find the reset by its exact prompt after the message that
@@ -109,17 +133,17 @@ fn lost_runs(
     db: &Connection,
     id: &str,
     after: &str,
-) -> rusqlite::Result<Vec<(Option<String>, Option<String>)>> {
+) -> rusqlite::Result<Vec<(Option<String>, RunState)>> {
     db.prepare(
-        "SELECT m.run_id,r.status FROM orchestration_v2_projection_messages s
+        &format!("SELECT {RUN_EVIDENCE},m.run_id FROM orchestration_v2_projection_messages s
          JOIN orchestration_v2_projection_messages m ON m.thread_id=s.thread_id
              AND m.created_at>=s.created_at AND m.message_id!=s.message_id
          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id AND r.thread_id=m.thread_id
          WHERE s.thread_id=?1 AND s.message_id=?2 AND m.role='user'
              AND json_extract(m.payload_json,'$.text')=?3
-         ORDER BY m.created_at DESC,m.message_id DESC",
+         ORDER BY m.created_at DESC,m.message_id DESC"),
     )?
-    .query_map(params![id, after, CLEAN_PROMPT], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .query_map(params![id, after, CLEAN_PROMPT], |row| Ok((row.get(2)?, run_state(row)?)))?
     .collect()
 }
 
@@ -145,49 +169,61 @@ pub(super) fn reconcile(
             .load_bookmark_with_profile(key)
             .map_err(|_| uncertain())
     };
-    let (profile, _) = load()?;
-    let Some(pending) = profile.pending_t3_context else {
+    let (profile, verified) = load()?;
+    let Some(pending) = profile.pending_t3_context.as_ref() else {
         return Ok(());
     };
     let db = open(dir).map_err(unavailable)?;
     if let Some(run) = &pending.run_id {
-        let status: Option<String> = db
+        let state = db
             .query_row(
-                "SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?2",
+                &format!("SELECT {RUN_EVIDENCE} FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id=?1 AND r.run_id=?2"),
                 params![id, run],
-                |row| row.get(0),
+                run_state,
             )
             .optional()
-            .map_err(unavailable)?;
-        match run_started(status.as_deref()) {
-            Some(true) => return settle(&pending, Some(run)),
-            Some(false) => settle(&pending, None)?,
-            // T3 dropped the queued run. A row that still exists stays fenced.
-            None if status.is_none() && pending.expired(now) => settle(&pending, None)?,
-            None => return Err(queued()),
+            .map_err(unavailable)?
+            .unwrap_or(RunState::Queued);
+        match state {
+            RunState::Started => return settle(pending, Some(run)),
+            RunState::NeverStarted => settle(pending, None)?,
+            RunState::InFlight => return Err(queued()),
+            RunState::Queued if !pending.expired(now) => return Err(queued()),
+            RunState::Queued | RunState::Unconfirmed => {
+                let current = verified.as_ref().map(|v| v.bookmark.content_sha256.as_str());
+                // Keep the run ID after expiry so late evidence can still
+                // settle a clean reset. A newer save takes precedence.
+                if profile.may_have_reset(current) {
+                    return if pending.expired(now) { Ok(()) } else { Err(queued()) };
+                }
+                settle(pending, None)?;
+            }
         }
     }
     // Retiring a queued retry can leave an earlier reset with a lost receipt.
     let (profile, verified) = load()?;
-    let Some(pending) = profile.pending_t3_context.clone() else {
+    let Some(pending) = profile.pending_t3_context.as_ref() else {
         return Ok(());
     };
     let (None, Some(after)) = (&pending.run_id, &pending.lost_after) else {
         return Err(queued());
     };
     if !profile.may_have_reset(verified.as_ref().map(|v| v.bookmark.content_sha256.as_str())) {
-        return settle(&pending, None); // A newer save describes the current context.
+        return settle(pending, None); // A newer save describes the current context.
     }
     let runs = lost_runs(&db, id, after).map_err(unavailable)?;
-    let state = |(_, status): &(_, Option<String>)| run_started(status.as_deref());
-    if let Some((Some(run), _)) = runs.iter().find(|run| state(run) == Some(true)) {
-        return settle(&pending, Some(run));
+    if let Some((Some(run), _)) = runs.iter().find(|(_, state)| *state == RunState::Started) {
+        return settle(pending, Some(run));
     }
-    if runs.iter().any(|run| state(run).is_none() && (run.1.is_some() || !pending.expired(now))) {
+    if runs.iter().any(|(_, state)| {
+        *state == RunState::InFlight
+            || (matches!(state, RunState::Unconfirmed | RunState::Queued) && !pending.expired(now))
+    }) {
         return Err(queued());
     }
-    if !runs.is_empty() && runs.iter().all(|run| state(run) == Some(false)) {
-        return settle(&pending, None);
+    if !runs.is_empty() && runs.iter().all(|(_, state)| *state == RunState::NeverStarted) {
+        return settle(pending, None);
     }
     Ok(())
 }

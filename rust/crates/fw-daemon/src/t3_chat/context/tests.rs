@@ -9,11 +9,11 @@ fn setup() -> (TempDir, Connection, Mutex<ThreadStore>) {
         INSERT INTO projection_projects VALUES('p',NULL,NULL);
         CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,archived_at,deleted_at);
         INSERT INTO orchestration_v2_projection_threads VALUES('mcp:1','p',NULL,NULL);
-        CREATE TABLE orchestration_v2_projection_runs(thread_id,status,completed_at,run_id);
-        CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+        CREATE TABLE orchestration_v2_projection_runs(thread_id,status,completed_at,run_id,payload_json);
+        CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json,run_id);
         INSERT INTO orchestration_v2_projection_messages VALUES
-        ('m1','mcp:1','assistant',1,json_object('text','stale reply')),
-        ('m2','mcp:1','assistant',2,json_object('text','recent work'));
+        ('m1','mcp:1','assistant',1,json_object('text','stale reply'),NULL),
+        ('m2','mcp:1','assistant',2,json_object('text','recent work'),NULL);
     ").unwrap();
     let store = Mutex::new(ThreadStore::open(dir.path()).unwrap());
     (dir, db, store)
@@ -153,7 +153,7 @@ fn context_actions_t3_refuse_busy_archived_missing_and_races() {
     let (dir, db, threads) = setup();
     let key = ThreadKey::parse("t3:mcp:1").unwrap();
     let mut result = response(ThreadContextAction::ClearContext);
-    let busy = "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','waiting',NULL,'r:2')";
+    let busy = "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','waiting',NULL,'r:2','{}')";
     let race = start_with(
         dir.path(),
         &threads,
@@ -307,7 +307,7 @@ fn context_actions_t3_reconcile_only_the_queued_run_after_reopening() {
         assert_eq!(profile.pending_t3_context.unwrap().run_id.as_deref(), Some("r:1"));
         assert!(profile.runtime.last_clear.is_none());
         db.execute_batch(
-            "INSERT INTO orchestration_v2_projection_runs VALUES('other','completed',1,'r:1')",
+            "INSERT INTO orchestration_v2_projection_runs VALUES('other','completed',1,'r:1','{}')",
         )
         .unwrap();
         assert_eq!(
@@ -317,7 +317,7 @@ fn context_actions_t3_reconcile_only_the_queued_run_after_reopening() {
             409
         );
         db.execute_batch(
-            "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:1')",
+            "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:1','{}')",
         )
         .unwrap();
         reconcile(dir.path(), "mcp:1", &reopened, &key, now).unwrap();
@@ -365,7 +365,7 @@ fn context_actions_t3_queued_receipts_preserve_newer_manual_bookmarks() {
             409
         );
         db.execute_batch(
-            "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:1')",
+            "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:1','{}')",
         )
         .unwrap();
         reconcile(dir.path(), "mcp:1", &reopened, &key, now).unwrap();
@@ -487,8 +487,7 @@ fn save(threads: &Mutex<ThreadStore>, text: &str, now: DateTime<Utc>) {
 fn lost_setup() -> (TempDir, Connection, Mutex<ThreadStore>) {
     let (dir, db, threads) = setup();
     db.execute_batch(
-        "ALTER TABLE orchestration_v2_projection_messages ADD COLUMN run_id;
-         ALTER TABLE orchestration_v2_projection_runs ADD COLUMN ordinal;",
+        "ALTER TABLE orchestration_v2_projection_runs ADD COLUMN ordinal;",
     )
     .unwrap();
     save(&threads, "old notes", Utc::now());
@@ -514,7 +513,7 @@ fn context_actions_t3_lost_clean_receipt_withholds_the_prior_bookmark() {
     .unwrap();
     assert!(export(&dir).is_none(), "a prompt without a run is undecided");
     db.execute_batch(
-        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:9',2)",
+        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:9','{}',2)",
     )
     .unwrap();
     let sent = export(&dir).unwrap();
@@ -543,7 +542,7 @@ fn context_actions_t3_lost_clean_receipt_withholds_the_prior_bookmark() {
     assert_eq!(export(&dir).unwrap().handoff_summary, "new notes");
     assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_none());
 
-    // A turn that failed, or that T3 refused, never cleared the context.
+    // A refusal or failure before starting leaves the context intact.
     let (dir, db, threads) = lost_setup();
     assert_eq!(attempt(&dir, &threads, Utc::now(), Err(DeliveryError::Unavailable)), 503);
     assert_eq!(export(&dir).unwrap().handoff_summary, "old notes");
@@ -554,7 +553,7 @@ fn context_actions_t3_lost_clean_receipt_withholds_the_prior_bookmark() {
     )
     .unwrap();
     db.execute_batch(
-        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','failed',1,'r:9',2)",
+        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','failed',1,'r:9','{}',2)",
     )
     .unwrap();
     assert_eq!(export(&dir).unwrap().handoff_summary, "old notes");
@@ -571,17 +570,10 @@ fn context_actions_t3_dropped_queued_run_expires_without_a_permanent_lock() {
     let recorded = store.thread_profile(&key).unwrap().pending_t3_context.unwrap().recorded_at;
     assert_eq!(status(recorded + chrono::Duration::seconds(899)), Err(409));
     assert_eq!(status(recorded + chrono::Duration::seconds(900)), Ok(()));
-    assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_none());
-    assert_eq!(export(&dir).unwrap().handoff_summary, "old notes");
-
-    // A run that still exists stays fenced, however old its receipt is.
-    let (dir, db, threads) = lost_setup();
+    assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_some());
+    let (dir, _db, threads) = lost_setup();
     assert_eq!(attempt(&dir, &threads, stale(), Ok("queued")), 409);
-    db.execute_batch(
-        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','queued',NULL,'r:1',2)",
-    )
-    .unwrap();
-    assert!(export(&dir).is_none());
+    assert_unconfirmed(&dir, &threads);
 
     // Dropping a queued retry must not forget the earlier lost reset.
     let (dir, _db, threads) = lost_setup();
@@ -593,4 +585,108 @@ fn context_actions_t3_dropped_queued_run_expires_without_a_permanent_lock() {
     let store = threads.lock().unwrap().clone();
     let (profile, saved) = store.load_bookmark_with_profile(&key).unwrap();
     assert!(profile.pending_t3_context.is_none() && saved.unwrap().is_context_reset());
+}
+
+fn assert_unconfirmed(dir: &TempDir, threads: &Mutex<ThreadStore>) {
+    let sent = export(dir).unwrap();
+    assert_eq!(sent.handoff_summary, "Context reset unconfirmed.");
+    assert!(sent.bookmark_sha256.is_none() && sent.generation.is_none());
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let (profile, saved) = threads.lock().unwrap().load_bookmark_with_profile(&key).unwrap();
+    let old = saved.unwrap().bookmark;
+    assert_eq!(old.summary, "old notes");
+    assert!(profile.may_have_reset(Some(&old.content_sha256)));
+}
+
+fn projected_reset(lost: bool, now: DateTime<Utc>) -> (TempDir, Connection, Mutex<ThreadStore>) {
+    let (dir, db, threads) = lost_setup();
+    if lost {
+        assert_eq!(attempt(&dir, &threads, now, Err(DeliveryError::Unconfirmed)), 502);
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('m3','mcp:1','user',3,json_object('text',?1),'r:1')",
+            [CLEAN_PROMPT],
+        ).unwrap();
+    } else {
+        assert_eq!(attempt(&dir, &threads, now, Ok("queued")), 409);
+    }
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','queued',NULL,'r:1','{}',2)",
+    ).unwrap();
+    (dir, db, threads)
+}
+
+#[test]
+fn terminal_runs_require_absent_start_and_output_on_both_receipt_paths() {
+    for lost in [false, true] {
+        for status in ["failed", "cancelled", "interrupted", "rolled_back"] {
+            for started in [false, true] {
+                let (dir, db, threads) = projected_reset(lost, stale());
+                db.execute(
+                    "UPDATE orchestration_v2_projection_runs SET status=?1, completed_at=4,
+                     payload_json=json_object('startedAt',?2)",
+                    params![status, started.then_some("2026-12-27T01:02:03Z")],
+                ).unwrap();
+                if started {
+                    assert_unconfirmed(&dir, &threads);
+                } else {
+                    assert_eq!(export(&dir).unwrap().handoff_summary, "old notes");
+                }
+            }
+        }
+        for payload in [r#"{"workStartedAt":1000}"#, "invalid", "null"] {
+            let (dir, db, threads) = projected_reset(lost, stale());
+            db.execute(
+                "UPDATE orchestration_v2_projection_runs SET status='failed',completed_at=4,payload_json=?1",
+                [payload],
+            ).unwrap();
+            assert_unconfirmed(&dir, &threads);
+        }
+        let (dir, db, threads) = projected_reset(lost, Utc::now());
+        db.execute_batch(
+            "UPDATE orchestration_v2_projection_runs SET status='failed',completed_at=4;
+             INSERT INTO orchestration_v2_projection_messages VALUES
+             ('m4','mcp:1','assistant',4,json_object('text','partial','streaming',1),'r:1')",
+        ).unwrap();
+        assert!(export(&dir).is_none());
+        save(&threads, "new notes", Utc::now());
+        assert_eq!(export(&dir).unwrap().handoff_summary, "new notes");
+    }
+}
+
+#[test]
+fn expired_queued_rows_allow_safe_transfer_and_reconcile_late_success() {
+    for lost in [false, true] {
+        let (dir, db, threads) = projected_reset(lost, stale());
+        let store = threads.lock().unwrap().clone();
+        let key = ThreadKey::parse("t3:mcp:1").unwrap();
+        let recorded = store.thread_profile(&key).unwrap().pending_t3_context.unwrap().recorded_at;
+        let status = |age| reconcile(dir.path(), "mcp:1", &store, &key, recorded + chrono::Duration::seconds(age))
+            .map_err(|e| e.status);
+        assert_eq!(status(899), Err(409));
+        assert_eq!(status(900), Ok(()));
+        assert_unconfirmed(&dir, &threads);
+        db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=4").unwrap();
+        assert_eq!(export(&dir).unwrap().handoff_summary, "Context cleared.");
+    }
+}
+
+#[test]
+fn pruned_reset_uses_its_message_then_the_persisted_clear_time() {
+    let (dir, db, _threads) = projected_reset(true, stale());
+    db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=4").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "Context cleared.");
+    db.execute_batch("DELETE FROM orchestration_v2_projection_runs").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "Context cleared.");
+    db.execute_batch("INSERT INTO orchestration_v2_projection_messages VALUES
+        ('m4','mcp:1','assistant',4,json_object('text','new work'),'r:2')").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "new work");
+    db.execute_batch("DELETE FROM orchestration_v2_projection_messages WHERE message_id='m3';
+        UPDATE orchestration_v2_projection_messages SET created_at='2001-01-01T00:00:00Z'").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "Context cleared.");
+    db.execute_batch("UPDATE orchestration_v2_projection_messages SET created_at='2099-01-01T00:00:00Z'
+        WHERE message_id='m4'").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "new work");
+    db.execute_batch("UPDATE orchestration_v2_projection_messages SET created_at=
+        CASE WHEN message_id='m4' THEN 4070908800000 ELSE 978307200000 END").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "new work");
 }
