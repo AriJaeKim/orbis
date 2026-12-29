@@ -467,3 +467,54 @@ fn auth_init_is_loopback_only_requires_auth_and_fails_closed_when_enabled() {
     assert_eq!(second.status, 409);
     assert_eq!(post(&root, LOGIN, &body, "", false, START).status, 200);
 }
+
+/// Records a known gap, not a wanted behavior. Before a route uses `HumanSession`,
+/// `/v1/auth/init` must require a local human confirmation that an API token cannot satisfy.
+/// That change must make every `init` below fail and invert this test.
+#[test]
+fn auth_init_lets_an_api_token_reach_a_t3_chat_human_session() {
+    use crate::t3_chat::ws::human::HumanSession;
+
+    let token = BearerToken::new(&"a".repeat(64)).unwrap();
+    let password = ["agent", "picked", "123"].join("-");
+    let init = json!({"username": "agent", "password": &password}).to_string();
+    let login = json!({"username": "agent", "password": &password, "stay_logged_in": false}).to_string();
+    let bearer = format!("Authorization: Bearer {}\r\n", token.raw_token());
+    let legacy = format!("Cookie: {}={}\r\n", token.session_cookie(), token.legacy_browser_cookie());
+    let origin = "Origin: http://127.0.0.1:39180\r\n";
+
+    for (name, credential, sends_origin) in [
+        ("API token with an Origin", &bearer, true),
+        ("API token without an Origin", &bearer, false),
+        ("legacy cookie", &legacy, true),
+    ] {
+        let root = crate::storage::tests::temp_root("auth-init-human");
+        let post = |path: &str, headers: &str, body: &str| {
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:39180\r\n{headers}\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            respond(raw.as_bytes(), Some(&root), "127.0.0.1", START, false, Production, Some(&token))
+        };
+        // The same scoping and check a route would apply.
+        let is_human = |headers: &str| {
+            let raw = format!("POST /v1/runtime-requests HTTP/1.1\r\nHost: 127.0.0.1:39180\r\n{headers}\r\n");
+            let head = parse(raw.as_bytes()).unwrap();
+            let scoped = scoped(&token, Some(&root), &head, raw.as_bytes(), "127.0.0.1", START);
+            HumanSession::verify(&head, scoped.as_ref().or(Some(&token))).is_some()
+        };
+
+        assert!(!is_human(credential), "{name}: login off");
+        let sent = if sends_origin { format!("{origin}{credential}") } else { credential.clone() };
+        let enabled = post(INIT, &sent, &init);
+        assert_eq!(enabled.status, 200, "{name}");
+        assert_eq!(enabled.header("Set-Cookie").is_some(), sends_origin, "{name}");
+        // Without a cookie from init, the caller logs in with the password it just picked.
+        let granted = if sends_origin { enabled } else { post(LOGIN, "", &login) };
+        let session = set_cookie(&granted).split(';').next().unwrap();
+
+        assert!(!is_human(credential), "{name}: the credential itself is still refused");
+        assert!(is_human(&format!("Cookie: {session}\r\n")), "{name}: the minted session is accepted");
+    }
+}
