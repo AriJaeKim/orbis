@@ -26,6 +26,7 @@ import {
   saveDaemonProject,
   saveDaemonProvider,
 } from "./daemonPersistence";
+import { V1_ROUTES } from "./generated/v1-client";
 import { saveErrorText } from "./format";
 import { browserSetPacingMode, parsePacingModes, withPersistedModes } from "./pacingPersistence";
 import { changePacing } from "./providersPacing";
@@ -266,7 +267,7 @@ describe("Desktop saves through a daemon-hosted page", () => {
     const body = { error: { code: "endpoint_unavailable" } };
     fetchMock.mockResolvedValueOnce(jsonResponse(body, 503)).mockResolvedValueOnce(jsonResponse(body, 500));
     const refused = await changePacing(null, "anthropic", "hold", false);
-    expect(fetchMock).toHaveBeenCalledWith("/v1/providers/pacing-mode", expect.objectContaining({ method: "POST" }));
+    expect(fetchMock).toHaveBeenCalledWith(V1_ROUTES.postProvidersPacingMode, expect.objectContaining({ method: "POST" }));
     expect(refused.actionError).toBe("Pacing not changed. The Fleet Watch daemon reported HTTP 503. (endpoint_unavailable)");
     const uncertain = await changePacing(null, "anthropic", "hold", false);
     expect(uncertain.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
