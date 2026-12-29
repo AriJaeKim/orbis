@@ -30,7 +30,7 @@ mktemp() {
 }
 curl() {
   case "$1" in
-    -fsSLI) return 1;;
+    -fsSLI) echo "https://github.com/example/repo/releases/tag/v9.9.9"; return 22;;
   esac
   while [ "$1" != -o ]; do shift; done
   case "$3" in
@@ -48,15 +48,19 @@ shasum() {
 
 @unittest.skipUnless(SH, "POSIX shell required")
 class MacInstallTests(unittest.TestCase):
-    def install(self, root, arch, *args, inject=""):
+    def install(self, root, arch, *args, inject="", truncate=False):
         env = {k: v for k, v in os.environ.items() if not k.startswith("ORBIS_")}
         env.update(ARCH=arch, HOME=".", TMPDIR="./temp files", ORBIS_INSTALL_DIR="./Orbis' bin")
         (root / "temp files").mkdir()
+        script = (ROOT / "install.sh").read_text(encoding="utf8")
+        if truncate:
+            script = script[:script.index("cli_ver=")]
         return subprocess.run([SH, "-s", "--", *args], cwd=root, env=env,
-                              input=FIXTURES + inject + "\n" + (ROOT / "install.sh").read_text(encoding="utf8"),
+                              input=FIXTURES + inject + "\n" + script,
                               text=True, capture_output=True, timeout=30)
 
-    def release(self, root, arch, corrupt=False, *, missing=None, cli_exit=0, cli_script=b""):
+    def release(self, root, arch, corrupt=False, *, missing=None, cli_exit=0,
+                cli_script=b"echo 'Fleet Watch 1.2.3 (fleet-watch, rust, macos/aarch64)'\n"):
         name = f"fleet-watch-v1.2.3-macos-{arch}.tar.gz"
         with tarfile.open(root / name, "w:gz") as tar:
             for binary in ("fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp", "LICENSE", "NOTICE"):
@@ -71,10 +75,10 @@ class MacInstallTests(unittest.TestCase):
         digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
         (root / "SHA256SUMS.txt").write_bytes(f"{'0'*64 if corrupt else digest}  {name}\n".encode())
 
-    def check_rollback(self, *, inject="", missing=None, cli_exit=0, fresh=False):
+    def check_rollback(self, *, inject="", missing=None, cli_exit=0, fresh=False, **fixture):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.release(root, "arm64", missing=missing, cli_exit=cli_exit)
+            self.release(root, "arm64", missing=missing, cli_exit=cli_exit, **fixture)
             target = root / "Orbis' bin"
             target.mkdir()
             # Include both upgrades and files that did not exist before the install.
@@ -219,6 +223,51 @@ mkdir() {
                 result = self.check_rollback(cli_exit=1, fresh=fresh)
                 self.assertIn("--version", result.stderr)
 
+    def test_invalid_successful_version_rolls_back(self):
+        for script in (b"", b"echo 'Fleet Watch unknown'\n",
+                       b"echo 'Fleet Watch 1.2.3 (fleet-watch, rust, macos/aarch64)'\necho junk\n"):
+            with self.subTest(script=script):
+                result = self.check_rollback(cli_script=script)
+                self.assertIn("--version returned invalid output", result.stderr)
+
+    def test_lost_recovery_files_never_delete_existing_destinations(self):
+        for lost in ("old/fleet-watch", "."):
+            with self.subTest(lost=lost), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = root / "Orbis' bin"
+                target.mkdir()
+                for name in ("fleet-watch", "fw-daemon"):
+                    (target / name).write_bytes(b"original")
+                self.release(root, "arm64")
+                result = self.install(root, "arm64", "--install-service", inject=r"""
+mv() {
+  unset -f mv
+  command mv "$@" || return $?
+  command mv "LOST" ./displaced || return $?
+  return 76
+}
+""".replace("LOST", "$STAGE_DIR" if lost == "." else f"$STAGE_DIR/{lost}"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("rollback incomplete", result.stderr)
+                self.assertTrue((target / "fleet-watch").read_bytes().startswith(b"#!/bin/sh"))
+                self.assertEqual((target / "fw-daemon").read_bytes(), b"original")
+                recovery = root / "displaced" if lost == "." else next(target.glob(".orbis-install.*"))
+                self.assertEqual((recovery / "old/fw-daemon").read_bytes(), b"original")
+                self.assertFalse((root / "fw-daemon.called").exists())
+
+    def test_truncated_stream_after_promotion_loop_does_not_start_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.release(root, "arm64")
+            result = self.install(root, "arm64", truncate=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Downloading", result.stdout)
+            self.assertFalse((root / "Orbis' bin").exists())
+
+    def test_early_zero_exit_during_promotion_is_failure(self):
+        result = self.check_rollback(inject='mv() { unset -f mv; command mv "$@"; exit 0; }')
+        self.assertEqual(result.returncode, 1, result.stderr)
+
     def test_latest_dry_run_uses_no_files_when_redirect_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -307,6 +356,7 @@ fi
                 self.release(root, asset)
                 result = self.install(root, arch)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("CLI    : Fleet Watch 1.2.3", result.stdout)
                 self.assertIn(f"macos-{asset}.tar.gz", (root / "shasum.called").read_text())
                 for hint in ("~/.zshrc", "~/.bash_profile", "/opt/homebrew/bin"):
                     self.assertIn(hint, result.stdout)

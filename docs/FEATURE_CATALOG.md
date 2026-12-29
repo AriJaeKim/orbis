@@ -138,6 +138,8 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 
 **Windows install rollback** · Live & Wired. [install.ps1](../install.ps1) checks the archive for all required binaries before replacing files. If a copy fails, it attempts to restore backups and remove new files in reverse order. It reports rollback failures and stops the install.
 
+**POSIX install rollback** · Live & Wired. On macOS and Linux, [install.sh](../install.sh) stages the release under an exclusive install lock and checks the installed CLI version before committing. On failure it restores previous files and removes new files. If a backup is unavailable, it leaves the affected destination in place and reports the recovery path.
+
 **Installation diagnostics** · Live & Wired. [rust_live_doctor.py](../tools/rust_live_doctor.py) masks home paths in JSON unless you pass `--show-local-paths`. The optional `--probe-daemon` check reads the loopback readiness endpoint with one deadline and rejects truncated responses. The separate [cutover smoke test](../tools/rust_live_cutover_smoke.py) requires nonempty `UserPromptSubmit` context from its synthetic usage fixture.
 
 **Release patch verification** · Live & Wired. [Release builds](../tools/release.py) verify the previous manifest before reusing its history. [build_patch](../tools/release_archives.py) refuses a base archive if its signed identity is missing or the archive does not match.

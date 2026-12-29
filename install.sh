@@ -71,60 +71,62 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command '$1' not found in PATH."
 }
 
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --version)
-      [ "$#" -ge 2 ] || die "--version requires an argument"
-      VERSION="$2"
-      shift 2
-      ;;
-    --dir)
-      [ "$#" -ge 2 ] || die "--dir requires an argument"
-      INSTALL_DIR="$2"
-      shift 2
-      ;;
-    --repo)
-      [ "$#" -ge 2 ] || die "--repo requires an argument"
-      REPO="$2"
-      shift 2
-      ;;
-    --base-url)
-      [ "$#" -ge 2 ] || die "--base-url requires an argument"
-      BASE_URL="$2"
-      shift 2
-      ;;
-    --dry-run)
-      DRY_RUN=1
-      shift
-      ;;
-    --install-service)
-      INSTALL_SERVICE=1
-      shift
-      ;;
-    --no-path)
-      NO_PATH=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --version)
+        [ "$#" -ge 2 ] || die "--version requires an argument"
+        VERSION="$2"
+        shift 2
+        ;;
+      --dir)
+        [ "$#" -ge 2 ] || die "--dir requires an argument"
+        INSTALL_DIR="$2"
+        shift 2
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires an argument"
+        REPO="$2"
+        shift 2
+        ;;
+      --base-url)
+        [ "$#" -ge 2 ] || die "--base-url requires an argument"
+        BASE_URL="$2"
+        shift 2
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --install-service)
+        INSTALL_SERVICE=1
+        shift
+        ;;
+      --no-path)
+        NO_PATH=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown option '$1' (run with --help)"
+        ;;
+    esac
+  done
+
+  case "$REPO" in
+    */*)
+      if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+        die "invalid repository '$REPO'; expected owner/repo."
+      fi
       ;;
     *)
-      die "unknown option '$1' (run with --help)"
+      die "invalid repository '$REPO'; expected owner/repo."
       ;;
   esac
-done
-
-case "$REPO" in
-  */*)
-    if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
-      die "invalid repository '$REPO'; expected owner/repo."
-    fi
-    ;;
-  *)
-    die "invalid repository '$REPO'; expected owner/repo."
-    ;;
-esac
+}
 
 detect_platform() {
   os_name="$(uname -s)"
@@ -181,8 +183,8 @@ resolve_release_tag() {
 
   latest_url="https://github.com/${REPO}/releases/latest"
   tag=""
-  if command -v curl >/dev/null 2>&1; then
-    final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_CONNECT_TIMEOUT_SECONDS" -A "orbis-installer" "$latest_url" 2>/dev/null || true)"
+  if command -v curl >/dev/null 2>&1 &&
+    final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_CONNECT_TIMEOUT_SECONDS" -A "orbis-installer" "$latest_url" 2>/dev/null)"; then
     tag="$(printf '%s' "$final_url" | sed -n 's|.*/releases/tag/\([^/?#]*\)$|\1|p')"
   fi
 
@@ -238,66 +240,46 @@ parse_expected_sha256() {
   ' "$checksum_file"
 }
 
-PLATFORM="$(detect_platform)"
-LOCK_DIR="$INSTALL_DIR/.orbis-install.lock"
-lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer."
-# Fail before even looking up the latest tag. Only mkdir below grants ownership.
-if ! is_truthy "$DRY_RUN"; then
-  [ ! -d "$LOCK_DIR" ] || die "$lock_error"
-fi
-TAG="$(resolve_release_tag "$VERSION")"
-ASSET_NAME="${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
-
-if [ -n "$BASE_URL" ]; then
-  DOWNLOAD_BASE="$(printf '%s' "$BASE_URL" | sed 's#/$##')"
-  if ! printf '%s' "$DOWNLOAD_BASE" | grep -Eq '^(https://|http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$))'; then
-    die "invalid --base-url '${BASE_URL}'; must use https:// (or http:// on loopback only)."
-  fi
-else
-  DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/${TAG}"
-fi
-
-ASSET_URL="${DOWNLOAD_BASE}/${ASSET_NAME}"
-CHECKSUMS_URL="${DOWNLOAD_BASE}/${CHECKSUMS_FILENAME}"
-SIDECAR_URL="${DOWNLOAD_BASE}/${ASSET_NAME}.sha256"
-
-printf 'Orbis installer (%s)\n' "$PLATFORM"
-printf '  Repository : %s\n' "$REPO"
-printf '  Release    : %s\n' "$TAG"
-printf '  Asset      : %s\n' "$ASSET_NAME"
-printf '  Download   : %s\n' "$ASSET_URL"
-printf '  InstallDir : %s\n' "$INSTALL_DIR"
-
-if is_truthy "$DRY_RUN"; then
-  printf 'Dry run complete; no files were downloaded or modified.\n'
-  exit 0
-fi
-
-need_cmd tar
-need_cmd mktemp
-
 TEMP_DIR=""
 STAGE_DIR=""
 lock_state=free
 pending_exit=0
+new_files=""
 rollback_files=""
+committed=0
+
 cleanup() {
   trap '' HUP INT TERM QUIT PIPE
   trap - EXIT
   status=$1
+  if [ "$committed" -eq 1 ]; then
+    rollback_files=""
+  elif [ "$status" -eq 0 ]; then
+    status=1
+  fi
   restore_failed=0
   for name in $rollback_files; do
-    # A successful rename consumes its source, even if interrupted immediately afterwards.
-    [ ! -e "$STAGE_DIR/$name" ] || continue
-    backup="$STAGE_DIR/old/$name"
-    if [ -e "$backup" ] || [ -L "$backup" ]; then
-      mv -f "$backup" "$INSTALL_DIR/$name" || restore_failed=1
-    else
-      rm -f "$INSTALL_DIR/$name" || restore_failed=1
+    # A rename consumes its source. An inaccessible stage proves nothing.
+    if [ ! -d "$STAGE_DIR" ] || [ ! -x "$STAGE_DIR" ]; then
+      restore_failed=1
+      break
     fi
+    [ ! -e "$STAGE_DIR/$name" ] || continue
+    case " $new_files " in
+      *" $name "*) rm -f "$INSTALL_DIR/$name" || restore_failed=1 ;;
+      *)
+        backup="$STAGE_DIR/old/$name"
+        if [ -f "$backup" ] || [ -L "$backup" ]; then
+          mv -f "$backup" "$INSTALL_DIR/$name" || restore_failed=1
+        else
+          printf 'orbis-install: missing backup for %s\n' "$name" >&2 || true
+          restore_failed=1
+        fi
+        ;;
+    esac
   done
   if [ "$restore_failed" -ne 0 ]; then
-    printf 'orbis-install: rollback incomplete. Recovery files kept in %s\n' "$STAGE_DIR" >&2 || true
+    printf 'orbis-install: rollback incomplete. Check recovery files at %s\n' "$STAGE_DIR" >&2 || true
     status=1
   elif [ -n "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR" || status=1
@@ -319,121 +301,175 @@ signal_exit() {
     exit "$1"
   fi
 }
-trap 'cleanup "$?"' EXIT
-trap 'signal_exit 129' HUP
-trap 'signal_exit 130' INT
-trap 'signal_exit 143' TERM
-trap 'signal_exit 131' QUIT
-trap 'signal_exit 141' PIPE
 
-TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orbis-install.XXXXXXXX")"
-ARCHIVE_PATH="${TEMP_DIR}/${ASSET_NAME}"
-CHECKSUMS_PATH="${TEMP_DIR}/${CHECKSUMS_FILENAME}"
-EXTRACT_DIR="${TEMP_DIR}/extract"
-
-printf 'Downloading %s...\n' "$ASSET_NAME"
-download_file "$ASSET_URL" "$ARCHIVE_PATH"
-
-printf 'Fetching SHA-256 checksums...\n'
-EXPECTED_HASH=""
-if download_file "$CHECKSUMS_URL" "$CHECKSUMS_PATH" 2>/dev/null; then
-  EXPECTED_HASH="$(parse_expected_sha256 "$CHECKSUMS_PATH" "$ASSET_NAME")"
-fi
-
-if [ -z "$EXPECTED_HASH" ]; then
-  SIDECAR_PATH="${TEMP_DIR}/${ASSET_NAME}.sha256"
-  download_file "$SIDECAR_URL" "$SIDECAR_PATH"
-  EXPECTED_HASH="$(parse_expected_sha256 "$SIDECAR_PATH" "$ASSET_NAME" 1)"
-fi
-
-if [ "${#EXPECTED_HASH}" -ne "$SHA256_HEX_LENGTH" ]; then
-  die "checksum verification failed: could not locate a valid SHA-256 hash for ${ASSET_NAME}."
-fi
-
-ACTUAL_HASH="$(compute_sha256 "$ARCHIVE_PATH")"
-if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
-  die "SHA-256 mismatch for ${ASSET_NAME}: expected ${EXPECTED_HASH}, got ${ACTUAL_HASH}."
-fi
-printf 'SHA-256 verified: %s\n' "$ACTUAL_HASH"
-
-mkdir -p "$EXTRACT_DIR" "$INSTALL_DIR"
-lock_state=acquiring
-if (trap '' HUP INT TERM QUIT PIPE; mkdir "$LOCK_DIR"); then
-  lock_state=held
-else
-  lock_state=free
-fi
-[ "$pending_exit" -eq 0 ] || exit "$pending_exit"
-[ "$lock_state" = held ] || die "$lock_error"
-tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
-
-# Stage on the destination filesystem so each promotion is a rename.
-STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.orbis-install.XXXXXXXX")"
-mkdir "$STAGE_DIR/old"
-files="$REQUIRED_BINARIES"
-for bin_name in $REQUIRED_BINARIES; do
-  src_bin="$(find "$EXTRACT_DIR" -type f -name "$bin_name" | head -n 1)"
-  [ -n "$src_bin" ] && [ -s "$src_bin" ] || die "release archive is missing required binary '${bin_name}'."
-  cp "$src_bin" "$STAGE_DIR/$bin_name"
-  chmod "$BINARY_FILE_MODE" "$STAGE_DIR/$bin_name"
-done
-
-for doc_name in $OPTIONAL_DOCS; do
-  src_doc="$(find "$EXTRACT_DIR" -type f -name "$doc_name" | head -n 1)"
-  if [ -n "$src_doc" ]; then
-    cp "$src_doc" "$STAGE_DIR/$doc_name"
-    files="$files $doc_name"
+main() {
+  parse_args "$@"
+  PLATFORM="$(detect_platform)"
+  LOCK_DIR="$INSTALL_DIR/.orbis-install.lock"
+  lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer."
+  # Fail before even looking up the latest tag. Only mkdir below grants ownership.
+  if ! is_truthy "$DRY_RUN"; then
+    [ ! -d "$LOCK_DIR" ] || die "$lock_error"
   fi
-done
+  TAG="$(resolve_release_tag "$VERSION")"
+  ASSET_NAME="${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
 
-for name in $files; do
-  dest="$INSTALL_DIR/$name"
-  if [ -e "$dest" ] || [ -L "$dest" ]; then
-    # mv treats a directory (even through a symlink) as a container.
-    if [ -d "$dest" ] || { [ ! -f "$dest" ] && [ ! -L "$dest" ]; }; then
-      die "cannot replace '$dest'."
+  if [ -n "$BASE_URL" ]; then
+    DOWNLOAD_BASE="$(printf '%s' "$BASE_URL" | sed 's#/$##')"
+    if ! printf '%s' "$DOWNLOAD_BASE" | grep -Eq '^(https://|http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$))'; then
+      die "invalid --base-url '${BASE_URL}'; must use https:// (or http:// on loopback only)."
     fi
-    # -R makes -P portable to BSD cp. Copy the link itself, even if dangling.
-    cp -pRP "$dest" "$STAGE_DIR/old/$name"
+  else
+    DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/${TAG}"
   fi
-done
 
-rollback_files="$files"
-for name in $files; do
-  mv -f "$STAGE_DIR/$name" "$INSTALL_DIR/$name"
-done
-cli_ver="$("$INSTALL_DIR/fleet-watch" --version)" || die "installed fleet-watch --version failed."
-rollback_files=""
+  ASSET_URL="${DOWNLOAD_BASE}/${ASSET_NAME}"
+  CHECKSUMS_URL="${DOWNLOAD_BASE}/${CHECKSUMS_FILENAME}"
+  SIDECAR_URL="${DOWNLOAD_BASE}/${ASSET_NAME}.sha256"
 
-printf '\nOrbis %s installed to %s\n' "$TAG" "$INSTALL_DIR"
-printf '  CLI    : %s\n' "$cli_ver"
+  printf 'Orbis installer (%s)\n' "$PLATFORM"
+  printf '  Repository : %s\n' "$REPO"
+  printf '  Release    : %s\n' "$TAG"
+  printf '  Asset      : %s\n' "$ASSET_NAME"
+  printf '  Download   : %s\n' "$ASSET_URL"
+  printf '  InstallDir : %s\n' "$INSTALL_DIR"
 
-if ! is_truthy "$NO_PATH"; then
-  case ":${PATH}:" in
-    *":${INSTALL_DIR}:"*) ;;
-    *)
-      case "$PLATFORM" in
-        macos-*)
-          printf '\nAdd this line to ~/.zshrc (zsh) or ~/.bash_profile (bash):\n'
-          printf '  # Homebrew normally uses /opt/homebrew/bin on Apple Silicon or /usr/local/bin on Intel.\n'
-          ;;
-        *) printf '\nAdd Orbis to your PATH:\n' ;;
-      esac
-      quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
-      printf "  export PATH='%s':\"\$PATH\"\n" "$quoted_dir"
-      ;;
-  esac
-fi
+  if is_truthy "$DRY_RUN"; then
+    printf 'Dry run complete; no files were downloaded or modified.\n'
+    exit 0
+  fi
 
-if is_truthy "$INSTALL_SERVICE"; then
-  printf 'Registering background service (fw-daemon --install-service)...\n'
-  "${INSTALL_DIR}/fw-daemon" --install-service
-  case "$PLATFORM" in
-    macos-*) printf 'LaunchAgent registered for next login. To start now run fw-daemon --start.\n' ;;
-  esac
-else
-  printf '\nNext steps:\n'
-  printf '  1. Start the daemon in a terminal : fw-daemon --run\n'
-  printf '  2. Check health & diagnostics     : fleet-watch doctor --json\n'
-  printf '  3. Optional persistent startup    : fw-daemon --install-service\n'
-fi
+  need_cmd tar
+  need_cmd mktemp
+
+  trap 'cleanup "$?"' EXIT
+  trap 'signal_exit 129' HUP
+  trap 'signal_exit 130' INT
+  trap 'signal_exit 143' TERM
+  trap 'signal_exit 131' QUIT
+  trap 'signal_exit 141' PIPE
+
+  TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orbis-install.XXXXXXXX")"
+  ARCHIVE_PATH="${TEMP_DIR}/${ASSET_NAME}"
+  CHECKSUMS_PATH="${TEMP_DIR}/${CHECKSUMS_FILENAME}"
+  EXTRACT_DIR="${TEMP_DIR}/extract"
+
+  printf 'Downloading %s...\n' "$ASSET_NAME"
+  download_file "$ASSET_URL" "$ARCHIVE_PATH"
+
+  printf 'Fetching SHA-256 checksums...\n'
+  EXPECTED_HASH=""
+  if download_file "$CHECKSUMS_URL" "$CHECKSUMS_PATH" 2>/dev/null; then
+    EXPECTED_HASH="$(parse_expected_sha256 "$CHECKSUMS_PATH" "$ASSET_NAME")"
+  fi
+
+  if [ -z "$EXPECTED_HASH" ]; then
+    SIDECAR_PATH="${TEMP_DIR}/${ASSET_NAME}.sha256"
+    download_file "$SIDECAR_URL" "$SIDECAR_PATH"
+    EXPECTED_HASH="$(parse_expected_sha256 "$SIDECAR_PATH" "$ASSET_NAME" 1)"
+  fi
+
+  if [ "${#EXPECTED_HASH}" -ne "$SHA256_HEX_LENGTH" ]; then
+    die "checksum verification failed: could not locate a valid SHA-256 hash for ${ASSET_NAME}."
+  fi
+
+  ACTUAL_HASH="$(compute_sha256 "$ARCHIVE_PATH")"
+  if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+    die "SHA-256 mismatch for ${ASSET_NAME}: expected ${EXPECTED_HASH}, got ${ACTUAL_HASH}."
+  fi
+  printf 'SHA-256 verified: %s\n' "$ACTUAL_HASH"
+
+  mkdir -p "$EXTRACT_DIR" "$INSTALL_DIR"
+  lock_state=acquiring
+  if (trap '' HUP INT TERM QUIT PIPE; mkdir "$LOCK_DIR"); then
+    lock_state=held
+  else
+    lock_state=free
+  fi
+  [ "$pending_exit" -eq 0 ] || exit "$pending_exit"
+  [ "$lock_state" = held ] || die "$lock_error"
+  tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
+
+  # Stage on the destination filesystem so each promotion is a rename.
+  STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.orbis-install.XXXXXXXX")"
+  mkdir "$STAGE_DIR/old"
+  files="$REQUIRED_BINARIES"
+  for bin_name in $REQUIRED_BINARIES; do
+    src_bin="$(find "$EXTRACT_DIR" -type f -name "$bin_name" | head -n 1)"
+    [ -n "$src_bin" ] && [ -s "$src_bin" ] || die "release archive is missing required binary '${bin_name}'."
+    cp "$src_bin" "$STAGE_DIR/$bin_name"
+    chmod "$BINARY_FILE_MODE" "$STAGE_DIR/$bin_name"
+  done
+
+  for doc_name in $OPTIONAL_DOCS; do
+    src_doc="$(find "$EXTRACT_DIR" -type f -name "$doc_name" | head -n 1)"
+    if [ -n "$src_doc" ]; then
+      cp "$src_doc" "$STAGE_DIR/$doc_name"
+      files="$files $doc_name"
+    fi
+  done
+
+  for name in $files; do
+    dest="$INSTALL_DIR/$name"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      # mv treats a directory (even through a symlink) as a container.
+      if [ -d "$dest" ] || { [ ! -f "$dest" ] && [ ! -L "$dest" ]; }; then
+        die "cannot replace '$dest'."
+      fi
+      # -R makes -P portable to BSD cp. Copy the link itself, even if dangling.
+      cp -pRP "$dest" "$STAGE_DIR/old/$name"
+    else
+      new_files="$new_files $name"
+    fi
+  done
+
+  for name in $files; do
+    # Record the attempt before mv so a signal immediately after it is safe.
+    rollback_files="$name $rollback_files"
+    mv -f "$STAGE_DIR/$name" "$INSTALL_DIR/$name"
+  done
+  cli_ver="$("$INSTALL_DIR/fleet-watch" --version)" || die "installed fleet-watch --version failed."
+  # Match the single line printed by fw-cli's run_version.
+  if ! printf '%s\n' "$cli_ver" | awk '
+    /^Fleet Watch [0-9]+\.[0-9]+\.[0-9]+([-+][[:alnum:].+-]+)? \(fleet-watch, rust, [[:alnum:]_]+\/[[:alnum:]_]+\)$/ { valid=1 }
+    END { exit !(NR == 1 && valid) }
+  '; then
+    die "installed fleet-watch --version returned invalid output."
+  fi
+  committed=1
+
+  printf '\nOrbis %s installed to %s\n' "$TAG" "$INSTALL_DIR"
+  printf '  CLI    : %s\n' "$cli_ver"
+
+  if ! is_truthy "$NO_PATH"; then
+    case ":${PATH}:" in
+      *":${INSTALL_DIR}:"*) ;;
+      *)
+        case "$PLATFORM" in
+          macos-*)
+            printf '\nAdd this line to ~/.zshrc (zsh) or ~/.bash_profile (bash):\n'
+            printf '  # Homebrew normally uses /opt/homebrew/bin on Apple Silicon or /usr/local/bin on Intel.\n'
+            ;;
+          *) printf '\nAdd Orbis to your PATH:\n' ;;
+        esac
+        quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
+        printf "  export PATH='%s':\"\$PATH\"\n" "$quoted_dir"
+        ;;
+    esac
+  fi
+
+  if is_truthy "$INSTALL_SERVICE"; then
+    printf 'Registering background service (fw-daemon --install-service)...\n'
+    "${INSTALL_DIR}/fw-daemon" --install-service
+    case "$PLATFORM" in
+      macos-*) printf 'LaunchAgent registered for next login. To start now run fw-daemon --start.\n' ;;
+    esac
+  else
+    printf '\nNext steps:\n'
+    printf '  1. Start the daemon in a terminal : fw-daemon --run\n'
+    printf '  2. Check health & diagnostics     : fleet-watch doctor --json\n'
+    printf '  3. Optional persistent startup    : fw-daemon --install-service\n'
+  fi
+}
+
+main "$@"
