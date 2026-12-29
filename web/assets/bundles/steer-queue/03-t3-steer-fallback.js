@@ -12,7 +12,7 @@
   banner.setAttribute("aria-live", "polite");
   banner.hidden = true;
   const explanation = document.createElement("span");
-  explanation.textContent = "Steer is unavailable on full-access T3 threads. Send after the current turn instead?";
+  explanation.textContent = "Steer is unavailable on full-access T3 threads. Send as Queue instead?";
   const queueButton = document.createElement("button");
   queueButton.type = "button";
   queueButton.className = "fw-sq-mini fw-sq-primary";
@@ -26,7 +26,7 @@
   banner.append(explanation, queueButton, dismiss);
 
   function clearT3QueueFallback(chat) {
-    if (!fallbackChat || (chat && chat !== fallbackChat)) return;
+    if (!fallbackChat || (chat && chat.id !== fallbackChat.id)) return;
     fallbackChat = null;
     banner.hidden = true;
     render();
@@ -40,25 +40,25 @@
     return Boolean(fallbackChat);
   }
 
-  function showT3QueueFallback(chat) {
+  function showT3QueueFallback(chat, sendQueue) {
     if (!chat?.id || chat.id !== window.__fwCurrentT3?.()?.id) return;
     if (!mounted) {
       bar.insertBefore(banner, row);
       mounted = true;
     }
-    fallbackChat = chat;
+    fallbackChat = { id: chat.id, sendQueue };
     banner.hidden = false;
     queueButton.disabled = sending.has(chat.id);
     render();
   }
 
-  async function sendFallbackQueue() {
+  async function sendFallbackQueue(sendQueue) {
     const chat = window.__fwCurrentT3?.();
     if (!chat || sending.has(chat.id)) return;
     sending.add(chat.id);
     queueButton.disabled = true;
     try {
-      if (await window.__fwSendT3?.("queue") === true) clearT3QueueFallback(chat);
+      await sendQueue();
     } finally {
       sending.delete(chat.id);
       if (fallbackChat?.id === chat.id) queueButton.disabled = false;
@@ -66,7 +66,7 @@
   }
 
   queueButton.addEventListener("click", () => {
-    if (activeT3Fallback()) sendFallbackQueue();
+    if (activeT3Fallback()) sendFallbackQueue(fallbackChat.sendQueue);
   });
   dismiss.addEventListener("click", () => clearT3QueueFallback());
   window.addEventListener("fw:active-thread-changed", () => clearT3QueueFallback());

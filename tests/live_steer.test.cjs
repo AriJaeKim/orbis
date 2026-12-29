@@ -300,6 +300,54 @@ test("explicit Steer keeps text and attachments until Queue is confirmed", async
   assert.equal(m.state.attachments.length, 0);
 });
 
+test("Orbit fallback queues the submitted payload and clears only its unchanged draft on receipt", async () => {
+  for (const retyped of [false, true]) {
+    const m = t3Composer();
+    const orbit = { value: " Orbit prompt ", fwRevision: 1 };
+    const file = { upload_id: "original" };
+    const later = { upload_id: "later" };
+    m.setAttachments([file]);
+    m.ctx.$ = id => id === "orbitPromptInput" ? orbit : m.ctx.document.getElementById(id);
+    vm.runInContext(section("async function submitComposer(", 'if (!prompt) prompt = "Review the attached files."') + "}", m.ctx);
+    assert.equal((await m.ctx.submitComposer(orbit.value)).ok, false);
+    assert.deepEqual(m.posts, []);
+    m.setAttachments([file, later]);
+    if (retyped) orbit.fwRevision++;
+    let confirm;
+    m.win.__fwReplyT3 = (chat, text, files, mode) => {
+      m.posts.push({ id: chat.id, text, files: Array.from(files), mode });
+      return new Promise(resolve => { confirm = resolve; });
+    };
+    m.banner().children[1].click();
+    assert.deepEqual(m.posts, [{ id: "one", text: "Orbit prompt", files: [file], mode: "queue" }]);
+    assert.equal(orbit.value, " Orbit prompt ");
+    assert.deepEqual(m.state.attachments, [file, later]);
+    confirm(true);
+    await settle();
+    assert.equal(orbit.value, retyped ? " Orbit prompt " : "");
+    assert.equal(m.draft.value, "Keep the draft");
+    assert.deepEqual(m.state.attachments, [later]);
+    assert.equal(m.banner().hidden, true);
+  }
+});
+
+test("empty Steer skips the banner and attachment-only Steer accepts a refreshed chat ID", async () => {
+  const m = t3Composer();
+  m.setDraft("   ");
+  m.submit();
+  press(m);
+  await settle();
+  assert.equal(m.banner(), undefined);
+  assert.deepEqual(m.posts, []);
+  m.setAttachments([{ upload_id: "only" }]);
+  press(m);
+  assert.equal(m.banner().hidden, false);
+  m.win.__fwSteerQueue.clearT3QueueFallback({ id: "two" });
+  assert.equal(m.banner().hidden, false);
+  m.win.__fwSteerQueue.clearT3QueueFallback({ id: "one" });
+  assert.equal(m.banner().hidden, true);
+});
+
 test("a stale Queue action cannot send to a different thread", () => {
   for (const event of [true, false]) {
     const m = t3Composer("auto");

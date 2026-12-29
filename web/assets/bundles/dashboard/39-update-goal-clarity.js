@@ -356,35 +356,41 @@
   });
   window.__fwHasComposerAttachments = () => Boolean(state.attachmentUploads || state.attachments.length);
 
-  async function sendT3Draft(chat, message, attachments, inputs = [], requestedMode) {
+  async function sendT3Draft(chat, message, attachments, inputs = [], requestedMode, clearOrbit) {
     const owner = window.__fwAttachmentDraft?.() || state;
     const sent = (attachments ?? owner.attachments).slice();
     const pref = requestedMode || window.__fwSteerQueuePref?.();
     const mode = pref === "queue" || pref === "steer" ? pref : "auto";
     const controls = window.__fwSteerQueue;
+    if (!message.trim() && !sent.length) return false;
+    const submitted = inputs.map(input => input.value);
     if (mode === "steer" && controls?.isFullAccessT3?.(chat)) {
-      controls.showT3QueueFallback(chat);
+      controls.showT3QueueFallback(chat, () => deliver("queue"));
       return false;
     }
-    const submitted = inputs.map(input => input.value);
-    // A user can retype the same text before the receipt arrives.
-    let edited = false;
-    const markEdited = () => { edited = true; };
-    for (const input of inputs) input.addEventListener?.("input", markEdited);
-    try {
-      if (await window.__fwReplyT3(chat, message, sent, mode) !== true) return false;
-    } catch (_) { return false; }
-    finally {
-      for (const input of inputs) input.removeEventListener?.("input", markEdited);
+    return deliver(mode);
+
+    async function deliver(deliveryMode) {
+      // A user can retype the same text before the receipt arrives.
+      let edited = false;
+      const markEdited = () => { edited = true; };
+      for (const input of inputs) input.addEventListener?.("input", markEdited);
+      try {
+        if (await window.__fwReplyT3(chat, message, sent, deliveryMode) !== true) return false;
+      } catch (_) { return false; }
+      finally {
+        for (const input of inputs) input.removeEventListener?.("input", markEdited);
+      }
+      controls?.clearT3QueueFallback?.(chat);
+      if (sent.length) removeAttachments(sent, owner);
+      if (clearOrbit && window.__fwCurrentT3()?.id === chat.id) clearOrbit();
+      else if (!edited && submitted[0]?.trim() === message && window.__fwCurrentT3()?.id === chat.id
+          && inputs.every((input, i) => input.value === submitted[i])) {
+        for (const input of inputs) input.value = "";
+        updateGoalClarity();
+      }
+      return true;
     }
-    controls?.clearT3QueueFallback?.(chat);
-    if (sent.length) removeAttachments(sent, owner);
-    if (!edited && submitted[0]?.trim() === message && window.__fwCurrentT3()?.id === chat.id
-        && inputs.every((input, i) => input.value === submitted[i])) {
-      for (const input of inputs) input.value = "";
-      updateGoalClarity();
-    }
-    return true;
   }
 
   window.__fwAttachmentsUploading = () => Boolean(state.attachmentUploads);

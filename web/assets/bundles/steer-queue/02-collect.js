@@ -260,7 +260,7 @@
   altBtn.addEventListener("click", () => {
     if (attachmentsUploadingNow()) return;
     if (isT3RunHere()) {
-      if (isFullAccessT3()) sendFallbackQueue();
+      if (isFullAccessT3()) sendFallbackQueue(() => window.__fwSendT3?.("queue"));
       else window.__fwSendT3?.(sendMode === "steer" ? "queue" : "steer");
       return;
     }
@@ -316,8 +316,7 @@
     ev.stopImmediatePropagation();
     if (ev.repeat) return;
     const text = draft.value.trim();
-    if (t3Here && isFullAccessT3()) showT3QueueFallback(window.__fwCurrentT3());
-    else if (t3Here) window.__fwSendT3?.("steer");
+    if (t3Here) window.__fwSendT3?.("steer");
     else if (text) window.__fwOrchSteer(text);
   }, true);
 

@@ -221,8 +221,8 @@
       return { ok: false, error: "empty_prompt" };
     }
     if (t3) {
-      const input = fromOrbit ? $("orbitPromptInput") : ta;
-      const ok = await sendT3Draft(t3, prompt, sentAttachments, input ? [input] : []);
+      const ok = await sendT3Draft(t3, prompt, sentAttachments, !fromOrbit && ta ? [ta] : [],
+        undefined, fromOrbit ? clearSubmittedOrbit : undefined);
       return { ok, handled: true };
     }
     if (!prompt) prompt = "Review the attached files.";
