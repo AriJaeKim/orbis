@@ -37,7 +37,7 @@ async function mount(t, state = "unconfigured") {
       [routes.getProjects]: {roots:[]},
       [routes.postModelsProbe]: {},
       [routes.postOnboardingPlan]: {host:facts.host, desired:{projects:[], runners:[], ...body},
-        plan_hash:"a".repeat(64), audience:body?.incoming?.senders || [], projects:[],
+        plan_hash:"a".repeat(64), audience:[...new Set([...(facts.incoming?.senders || []), ...(body?.incoming?.senders || [])])], projects:[],
         changes:[{action:"remove", section:"shared_project", value:"old"}],
         confirmations:[{code:"review_changes"}], blockers:[]},
       [routes.postOnboardingApply]: {host:facts.host, state:"active", status:"applied",
@@ -146,7 +146,10 @@ async function incoming(ui) {
 test("apply binds consent to the reviewed hash, checks the receiver and revokes via review", async t => {
   const ui = await mount(t);
   const {click, toggle, fill, dialog, posts, routes, overrides} = ui;
+  ui.facts.incoming = {allow:true, senders:["old.test"], providers:[], roots:[]};
   await incoming(ui);
+  ui.find("p", "Trusted senders · main.example.test");
+  ui.find("p", "Affected computers · old.test, main.example.test");
   await click("Apply reviewed changes");
   assert.equal(posts()[1].url, routes.postOnboardingApply);
   assert.equal(posts()[1].body.plan_hash, "a".repeat(64));
@@ -195,8 +198,8 @@ for (const status of [403,409,422,503]) test("apply refusal " + status + " prese
   assert.deepEqual(posts()[2].body, posts()[1].body);
 });
 
-test("pending without a browser journal rebuilds choices and blockers prevent apply", async t => {
-  const {controller, click, dialog, overrides, routes, facts} = await mount(t, "pending");
+for (const state of ["denied", "corrupt"]) test(state + " without a browser journal rebuilds choices and blockers prevent apply", async t => {
+  const {controller, click, dialog, overrides, routes, facts} = await mount(t, state);
   await controller.openSetup();
   await click("Resume");
   await click("Next");
@@ -287,8 +290,9 @@ test("peer settings entry opens setup and a successful apply refreshes visible m
   assert.equal(refreshes, before + 1);
 });
 
-test("only a connected local experience completion offers the wizard automatically", async t => {
-  const {env, calls, routes} = await mount(t);
+async function startup(t, state) {
+  const {env, calls, routes} = await mount(t, state);
+  if (state === "active") env.window.localStorage.setItem("fw_live_onboarded_v13", "1");
   const {window, document, fetch} = env;
   const fs = require("node:fs");
   const vm = require("node:vm");
@@ -298,6 +302,21 @@ test("only a connected local experience completion offers the wizard automatical
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, MutationObserver:window.MutationObserver},
     {filename, importModuleDynamically:vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});
   await new Promise(resolve => setImmediate(resolve));
+  return {window, document, calls, routes};
+}
+
+test("active policy never auto-opens on page load or reconnect", async t => {
+  const {window, document, calls, routes} = await startup(t, "active");
+  assert.equal(calls.filter(c => c.url === routes.getOnboardingDiscover).length, 1);
+  assert.equal(document.querySelector("dialog[open]"), null);
+  window.dispatchEvent(new window.Event("fw:pairing-connected"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(c => c.url === routes.getOnboardingDiscover).length, 1);
+  assert.equal(document.querySelector("dialog[open]"), null);
+});
+
+test("only a connected local experience completion offers the wizard automatically", async t => {
+  const {window, document, calls, routes} = await startup(t);
   assert.equal(calls.length, 0);
   const tour = document.createElement("dialog");
   tour.id = "fwTourDialog";
@@ -308,6 +327,79 @@ test("only a connected local experience completion offers the wizard automatical
   assert.equal(calls.filter(c => c.url === routes.getOnboardingDiscover).length, 1);
   assert.equal(calls.some(c => c.body), false);
   assert.ok(document.querySelector("dialog[open]"));
-  assert.deepEqual(cards.readinessRows({findings:[{code:"onboarding_incomplete"}]}, "connected")
-    .find(row => row.id === "peer-setup"), {id:"peer-setup", label:"Peer setup", value:"onboarding_incomplete"});
+  document.querySelector("dialog[open]").close();
+  tour.dispatchEvent(new window.Event("close"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(document.querySelector("dialog[open]"), null);
+  assert.equal(calls.filter(c => c.url === routes.getOnboardingDiscover).length, 1);
+});
+
+test("automatic discovery skips active policy, failed discovery and open backdrops", async t => {
+  for (const fail of [false, true]) {
+    const {controller, env, overrides, routes, calls, dialog} = await mount(t, "active");
+    const backdrop = env.document.createElement("div");
+    env.document.body.append(backdrop);
+    backdrop.className = "is-open";
+    for (const id of ["settingsBackdrop", "onboardingBackdrop"]) {
+      backdrop.id = id;
+      await controller.openSetup(true);
+      assert.equal(calls.length, 0);
+    }
+    backdrop.remove();
+    if (fail) overrides[routes.getOnboardingDiscover] = () => ({ok:false, status:503, json:async () => ({})});
+    await controller.openSetup(true);
+    assert.equal(dialog().open, false);
+    assert.equal(calls.filter(c => c.url === routes.getOnboardingDiscover).length, 1);
+    await controller.openSetup();
+    assert.equal(dialog().open, true);
+  }
+});
+
+async function revoke(t) {
+  const ui = await mount(t, "active");
+  ui.facts.role = "receive_read_only";
+  ui.facts.incoming = {allow:true, senders:["old.test"], providers:[], roots:[]};
+  await ui.controller.openSetup();
+  await ui.click("Verify & revoke");
+  await ui.click("Revoke");
+  ui.find("p", "Trusted senders · None");
+  ui.find("p", "Affected computers · old.test");
+  return ui;
+}
+
+for (const status of [403,409,422]) test("revoke keeps local-only intent through Back and refusal " + status, async t => {
+  const {click, toggle, posts, overrides, routes} = await revoke(t);
+  await click("Back");
+  await click("Review changes");
+  overrides[routes.postOnboardingApply] = () => ({ok:false, status, json:async () => ({})});
+  toggle("Accept the listed confirmations");
+  await click("Apply reviewed changes");
+  await click("Review changes");
+  const plans = posts().filter(c => c.url === routes.postOnboardingPlan);
+  assert.equal(plans.length, 3);
+  for (const {body} of plans) assert.deepEqual(body, {schema_version:1,role:"local_only",incoming:{allow:false}});
+});
+
+test("resumed revoke with superseded receipt rediscovers policy without reporting success", async t => {
+  const {env, click, toggle, posts, calls, controller, dialog, overrides, routes, facts} = await revoke(t);
+  let events = 0;
+  env.window.addEventListener("fw:peer-setup-applied", () => events++);
+  overrides[routes.postOnboardingApply] = () => ({ok:false, status:503, json:async () => ({})});
+  toggle("Accept the listed confirmations");
+  await click("Apply reviewed changes");
+  await click("Skip");
+  await controller.openSetup(true);
+  assert.ok(dialog().open);
+  await click("Resume");
+  overrides[routes.postOnboardingApply] = body => ({ok:true, json:async () => ({
+    state:"active", status:"applied", host:facts.host, plan_hash:body.plan_hash, drift:[{code:"policy_superseded"}]})});
+  facts.incoming.senders = ["new.test"];
+  toggle("Accept the listed confirmations");
+  await click("Apply reviewed changes");
+  assert.deepEqual(posts()[2].body, posts()[1].body);
+  assert.equal(calls.filter(c => c.url === routes.getOnboardingDiscover).length, 3);
+  assert.equal(events, 0);
+  assert.equal(env.window.sessionStorage.getItem("orbis.peerSetup.pending"), null);
+  assert.match(dialog().textContent, /Policy changed.*review again.*Saved senders · new.test/);
+  assert.doesNotMatch(dialog().textContent, /Setup applied|Resume|Apply reviewed changes/);
 });

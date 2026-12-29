@@ -63,10 +63,7 @@
   let busy = false;
   // Each refresh owns its controller until completion or invalidation.
   let peerRequest = null;
-  function cancelRefresh() {
-    peerRequest?.abort();
-    peerRequest = null;
-  }
+  function cancelRefresh() { peerRequest?.abort(); peerRequest = null; }
   function element(tag, text, className) {
     const node = document.createElement(tag);
     node.textContent = text;
@@ -337,6 +334,16 @@
     if (!response.ok) throw Object.assign(new Error("HTTP " + response.status), {code: (await response.json?.().catch(() => null))?.error?.code});
     return response.json();
   }
+  async function loadReadiness(result, V1_ROUTES, signal) {
+    if (result.peers.length) {
+      const view = await request(V1_ROUTES.getPeers + "?view=readiness", null, "GET", signal);
+      for (const peer of result.peers) {
+        const ready = view.peers.find(item => item.node_id === peer.node_id);
+        peer.runners = ready?.agents || [];
+        peer.runs = ready?.runs || [];
+      }
+    }
+  }
   async function change(body) {
     if (busy) return;
     busy = true;
@@ -348,6 +355,7 @@
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const result = await request(V1_ROUTES.postPeers, body);
+      await loadReadiness(result, V1_ROUTES, AbortSignal.timeout(intervalMs)).catch(() => {});
       render(result.peers, result.t3, result.config_sync);
       if (configChange) status.textContent = result.config_sync?.error ? "Config sync needs attention." :
         body.action === "set_role" ? "Computer role saved." : "Config sync checked.";
@@ -391,14 +399,7 @@
       if (!current()) return;
       const result = await request(V1_ROUTES.getPeers, null, "GET", controller.signal);
       if (!current()) return;
-      if (result.peers.length) {
-        const view = await request(V1_ROUTES.getPeers + "?view=readiness", null, "GET", controller.signal);
-        for (const peer of result.peers) {
-          const ready = view.peers.find(item => item.node_id === peer.node_id);
-          peer.runners = ready?.agents || [];
-          peer.runs = ready?.runs || [];
-        }
-      }
+      await loadReadiness(result, V1_ROUTES, controller.signal);
       if (current()) render(result.peers, result.t3, result.config_sync, force);
     } catch {
       if (current()) {
@@ -490,9 +491,7 @@
       save.disabled = false;
     } catch { status.textContent = "Shared provider settings unavailable."; }
   };
-  window.addEventListener?.("fw:peer-setup-applied", () => {
-    if (section.open) section.ontoggle();
-  });
+  window.addEventListener?.("fw:peer-setup-applied", () => { if (section.open) section.ontoggle(); });
   document.addEventListener?.("visibilitychange", syncPolling);
   window.addEventListener?.("pagehide", stopPolling);
   syncPolling();

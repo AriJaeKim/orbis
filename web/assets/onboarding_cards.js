@@ -2,7 +2,6 @@
  * and "Pick a project folder & start" (creates a project and opens its thread). */
 (function () {
   "use strict";
-
   const UNKNOWN = "unknown";
   const BYTES_PER_GIB = 1024 ** 3;
   const CHECK_ID = "fwCheckComputerCard";
@@ -11,34 +10,25 @@
     connected: "connected", ready: "ready", not_ready: "starting up", ok: "ok", low: "low",
     found: "installed", missing: "not installed",
   };
-
   function gib(bytes) {
     return Number.isFinite(bytes) && bytes >= 0 ? (bytes / BYTES_PER_GIB).toFixed(1) + " GB" : UNKNOWN;
   }
-
   function word(status) {
     return STATUS_TEXT[status] || UNKNOWN;
   }
-
   function resourceText(part, noun) {
     if (!part || !STATUS_TEXT[part.status]) return UNKNOWN;
     return word(part.status) + " · " + gib(part.available_bytes) + " " + noun + " of " + gib(part.total_bytes);
   }
-
   /* reach: "connected" (doctor answered), "locked" (daemon answered but wants sign-in),
    * "unreachable" (no answer). Anything the daemon did not report stays "unknown". */
+
   function readinessRows(doctor, reach) {
     const d = reach === "connected" && doctor ? doctor : {};
     const daemon = reach === "connected" ? word(d.daemon?.status)
       : reach === "locked" ? "connected · sign in to see details" : "not reachable";
     const rows = [{ id: "daemon", label: "Orbis on this computer", value: daemon }];
     if (d.daemon?.version) rows[0].value += " · v" + d.daemon.version;
-    for (const finding of Array.isArray(d.findings) ? d.findings : []) {
-      const code = finding?.code || finding;
-      if (typeof code === "string" && code.startsWith("onboarding_")) {
-        rows.push({id: "peer-setup", label: "Peer setup", value: code});
-      }
-    }
     const clis = Array.isArray(d.provider_clis) && d.provider_clis.length ? d.provider_clis : [
       { id: "claude", label: "Claude Code" }, { id: "codex", label: "Codex" }, { id: "gemini", label: "Gemini" },
     ];
@@ -49,12 +39,10 @@
     rows.push({ id: "disk", label: "Disk", value: resourceText(d.disk, "free") });
     return rows;
   }
-
   function folderName(path) {
     const parts = String(path || "").split(/[\\/]+/).filter(Boolean);
     return parts[parts.length - 1] || "";
   }
-
   // The generated route stays the first argument so tools/feature_reality can follow each call.
   function request(route, base, init, fetchImpl) {
     const url = base ? base + route : route;
@@ -74,14 +62,12 @@
     const doc = env.document;
     const calls = env.api || api(env.routes, env.fetch);
     const authHeaders = () => (win.fwPairing?.authHeaders ? win.fwPairing.authHeaders() : {});
-
     function el(tag, text, className) {
       const node = doc.createElement(tag);
       if (text != null) node.textContent = text;
       if (className) node.className = className;
       return node;
     }
-
     function button(id, label, onClick, className) {
       const btn = el("button", label, className || "mini-btn");
       btn.id = id;
@@ -89,14 +75,12 @@
       btn.onclick = onClick;
       return btn;
     }
-
     const base = () => (win.fwPairing?.crossOrigin?.() ? win.fwPairing.base() : "");
     const isCrossOriginPaired = () => Boolean(win.fwPairing?.crossOrigin?.());
     const pairedStartNote = () =>
       "Paired browser sessions are read-only. Open Orbis directly at "
       + (base() || "http://127.0.0.1:39180")
       + " to create a project.";
-
     async function getJson(send) {
       const resp = await send(base(), {
         credentials: "same-origin", cache: "no-store", headers: authHeaders(),
@@ -126,7 +110,6 @@
       if (repair) repair.disabled = reach !== "connected" || !local();
       return rows;
     }
-
     function buildCheckCard() {
       const card = el("div", null, "setting-group");
       card.id = CHECK_ID;
@@ -141,7 +124,6 @@
       card.append(button("fwSetupComputerBtn", "Set up this computer", () => openSetup()));
       return card;
     }
-
     async function loadFolders() {
       const select = doc.getElementById("fwFirstProjectFolder");
       const note = doc.getElementById("fwFirstProjectNote");
@@ -168,7 +150,6 @@
       }
       return roots || [];
     }
-
     async function startProject() {
       const select = doc.getElementById("fwFirstProjectFolder");
       const note = doc.getElementById("fwFirstProjectNote");
@@ -199,7 +180,6 @@
       }
       return project;
     }
-
     function buildStartCard() {
       const card = el("div", null, "setting-group");
       card.id = START_ID;
@@ -221,9 +201,7 @@
       card.append(label, row, note);
       return card;
     }
-
     const whenShown = win.fwWhenShown || ((_, run) => run());
-
     function mountIntoDom() {
       const body = doc.querySelector(".onboarding-body");
       if (!body) return false;
@@ -244,7 +222,7 @@
     const pendingKey = "orbis.peerSetup.pending";
     const local = () => !isCrossOriginPaired() && !win.fwDemoActive?.() && !win.fwOssOnboarding?.isActive();
     const notices = items => (items || []).map(n => [n.code, n.subject].filter(Boolean).join(" ")).join(", ");
-    let dialog, facts, draft, sync, connection, plan, pending, receipt, status, step, busy, verify;
+    let dialog, facts, draft, sync, connection, plan, pending, receipt, status, step, busy, verify, revoking, offered;
     function stored(key, storage = "localStorage") {
       try { return win[storage].getItem(key); } catch { return null; }
     }
@@ -295,9 +273,9 @@
         if ([403, 409, 422].includes(err.status) && plan) {
           remember(null);
           plan = null;
-          show(draft ? 4 : 5);
+          show(4);
         } else if (pending && plan) {
-          plan = null;
+          plan = revoking = null;
           show(draft ? 1 : 5);
         }
         status.textContent = err.message;
@@ -342,10 +320,11 @@
       show(step);
     }
     function quick() {
+      const settings = doc.getElementById("settingsBackdrop");
+      if (!settings || typeof win.fwOpenSettings !== "function") throw Error("Open provider settings manually.");
       dialog.close();
       win.fwOpenSettings("providers");
       doc.getElementById("fwxTabQuick")?.click();
-      const settings = doc.getElementById("settingsBackdrop");
       const observer = new win.MutationObserver(() => {
         if (settings.classList.contains("is-open")) return;
         observer.disconnect();
@@ -361,21 +340,29 @@
     }
     async function apply() {
       const {desired, plan_hash} = plan;
-      if (pending?.plan.plan_hash !== plan_hash) remember({host: facts.host, plan, client_request_id: win.crypto.randomUUID()});
+      if (pending?.plan.plan_hash !== plan_hash) remember({host: facts.host, plan, revoking, client_request_id: win.crypto.randomUUID()});
       const result = await apiJson(V1_ROUTES.postOnboardingApply, {desired, plan_hash, client_request_id: pending.client_request_id});
       if (result?.state !== "active" || result.plan_hash !== plan_hash || result.host !== facts.host)
         throw Error("Apply incomplete. Resume this request.");
       remember(null);
+      plan = revoking = receipt = draft = null;
+      if (result.drift?.some(n => n.code === "policy_superseded")) {
+        try { await discover(); }
+        catch { facts = null; }
+        show(1);
+        status.textContent = "Policy changed since this request. Recheck current settings and review again.";
+        return;
+      }
       win.dispatchEvent(new win.CustomEvent("fw:peer-setup-applied"));
       receipt = result;
       facts = {...facts, state: result.state, role: result.role, incoming: desired.incoming};
-      draft = null;
-      plan = null;
       show(5);
     }
     function renderReview() {
       const {desired, audience, changes, confirmations, blockers, projects} = plan;
-      line("Role · " + desired.role + " · Trusted senders · " + (audience.join(", ") || "none"));
+      line("Role · " + desired.role);
+      line("Trusted senders · " + (desired.incoming.senders?.join(", ") || "None"));
+      line("Affected computers · " + (audience.join(", ") || "None"));
       for (const r of desired.runners) line(r.provider + " · " + r.instance + " · " + r.models.join(", "));
       for (const p of projects) line([p.action, p.id, p.root, p.repo].join(" · "));
       const i = desired.incoming;
@@ -408,7 +395,10 @@
         status.textContent = out.eligible === true && out.receiver_checked === true && out.launched === false && !out.blockers.length
           ? "Receiver verified · " + out.target_node : [out.stage || "Unverified", ...out.blockers].join(" · ");
       });
-      action("Revoke", () => review({schema_version: 1, role: "local_only", incoming: {allow: false}}));
+      action("Revoke", () => {
+        revoking = {schema_version: 1, role: "local_only", incoming: {allow: false}};
+        return review(revoking);
+      });
     }
     function show(page) {
       step = page;
@@ -418,23 +408,26 @@
       if (facts) {
         line(step + " / 5 · " + ["Role & health", "Providers & models", "Workspaces & projects", "Share & review", "Verify & revoke"][step - 1]);
         if (step === 1 || pending && step === 5) {
-          if (pending || ["pending", "denied"].includes(facts.state)) {
+          if (pending || ["denied", "corrupt"].includes(facts.state)) {
             line("Incomplete setup. Resume the saved review or rebuild your choices.");
-            action("Resume", () => { plan = pending?.plan; show(plan ? 4 : 2); });
+            action("Resume", () => { revoking = pending?.revoking; plan = pending?.plan; show(plan ? 4 : 2); });
           }
           if (step === 1) action("Verify & revoke", () => show(5));
         }
         if (step === 5) verification();
         else if (plan) renderReview();
+        else if (step === 4 && revoking) line("Revoke incoming access and switch to local only.");
         else win.fwOssOnboarding.setupChoices({line, action, field, check, sync, connection, quick, recheck}, facts, draft, step);
         if (step > 1) action("Back", async () => {
-          const next = step === 5 || !draft ? 1 : plan ? 4 : step - 1;
+          if (step === 4 && revoking && plan) { plan = null; return show(4); }
+          const next = step === 5 ? 1 : revoking ? 5 : plan ? 4 : step - 1;
+          revoking = null;
           if (!draft) await discover();
           plan = null;
           show(next);
         });
         if (step < 4) action("Next", () => show(step + 1));
-        if (step === 4 && !plan) action("Review changes", () => review(win.fwOssOnboarding.setupDesired(facts, draft)));
+        if (step === 4 && !plan) action("Review changes", () => review(revoking || win.fwOssOnboarding.setupDesired(facts, draft)));
       } else action("Recheck", async () => { await discover(); show(1); });
       check("Don't ask on every launch", stored(muteKey) === "1", on => {
         try { win.localStorage.setItem(muteKey, on ? "1" : "0"); } catch { status.textContent = "Browser storage unavailable."; }
@@ -442,26 +435,33 @@
       action(step === 5 ? "Done" : "Skip", () => dialog.close());
       dialog.scrollTop = 0;
     }
+
     async function openSetup(automatic = false) {
-      if (busy || dialog?.open || (automatic && (stored(muteKey) === "1" || !local()))) return;
+      const blocked = () => !local() || stored(muteKey) === "1" ||
+        doc.querySelector("#onboardingBackdrop.is-open, #settingsBackdrop.is-open");
+      if (busy || dialog?.open || (automatic && (offered || blocked()))) return;
+      if (automatic) offered = true;
       if (!dialog) {
         dialog = el("dialog");
         dialog.setAttribute("aria-label", "Set up this computer");
         dialog.style.cssText = "width:min(540px,92vw);max-height:85vh;overflow:auto;overflow-wrap:anywhere;padding:24px;color:inherit;background:var(--panel,#17202d)";
         doc.body.append(dialog);
       }
-      facts = draft = plan = receipt = pending = verify = null;
-      dialog.showModal();
+      facts = draft = plan = receipt = pending = verify = revoking = null;
       show(1);
-      await run(async () => { await discover(); show(1); });
+      await run(async () => {
+        try { await discover(); }
+        catch (err) { if (!automatic) dialog.showModal(); throw err; }
+        if (automatic && (blocked() || (facts.state === "active" && !pending))) return;
+        show(1);
+        dialog.showModal();
+      });
     }
-
     return { openSetup, checkComputer, loadFolders, startProject, mountIntoDom };
   }
 
   const exported = { UNKNOWN, gib, readinessRows, folderName, createController };
   if (typeof module !== "undefined" && module.exports) module.exports = exported;
-
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     import("./generated/v1-routes.js").then(({ V1_ROUTES }) => {
       const controller = createController({ window, document, routes: V1_ROUTES, api: api(V1_ROUTES) });
@@ -479,7 +479,7 @@
           } catch {}
         };
         document.addEventListener("close", event => {
-          if (event.target.id === "fwTourDialog" && !document.getElementById("settingsBackdrop")?.classList.contains("is-open")) offer();
+          if (event.target.id === "fwTourDialog") offer();
         }, true);
         const backdrop = document.getElementById("onboardingBackdrop");
         if (backdrop) new MutationObserver(() => {
