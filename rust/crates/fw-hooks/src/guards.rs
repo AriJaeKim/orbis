@@ -153,6 +153,11 @@ pub use path_text::candidate;
 pub(crate) use path_text::{in_workspace, normalized_tail, windows_prefix};
 mod pipelines;
 mod positional;
+mod preview;
+pub use preview::{
+    preview_builtin_command, preview_builtin_command_with_shell, BuiltinPreviewVerdict,
+    PREVIEW_POWERSHELL_TOOL, PREVIEW_TOOL,
+};
 mod printf;
 mod protected_branches;
 mod ps_aliases;
@@ -165,6 +170,8 @@ mod ps_parens;
 mod ps_text;
 mod read_inputs;
 mod redirects;
+#[cfg(test)]
+mod schema_tests;
 mod script_calls;
 mod script_text;
 mod script_tokens;
@@ -185,46 +192,6 @@ mod wrapper_options;
 mod wrappers;
 mod xargs;
 pub type Checked<T> = Result<T, Failure>;
-
-/// Built-in deobfuscated command-guard verdict for daemon guard preview.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BuiltinPreviewVerdict {
-    pub decision: &'static str,
-    pub rule_id: &'static str,
-}
-
-/// Evaluate a shell command with the shared deobfuscated hardline / Windows / Unicode /
-/// budgeted-lexer engine used by `guard_commands`.
-pub fn preview_builtin_command(command: &str) -> Option<BuiltinPreviewVerdict> {
-    preview_builtin_command_with_shell(command, false)
-}
-
-/// Tool names under which a preview evaluates only its own rules, without the built-in shell
-/// findings. The second one reads the command in the PowerShell dialect.
-pub const PREVIEW_TOOL: &str = "Preview";
-pub const PREVIEW_POWERSHELL_TOOL: &str = "PreviewPowerShell";
-
-/// Evaluate a shell command with an explicit PowerShell dialect flag so daemon previews
-/// match live `Bash` and `PowerShell` hook verdicts.
-pub fn preview_builtin_command_with_shell(
-    command: &str,
-    powershell: bool,
-) -> Option<BuiltinPreviewVerdict> {
-    let Some(finding) = unwinding(|| shell::inspect(command, None, powershell)) else {
-        return Some(BuiltinPreviewVerdict {
-            decision: "require_approval",
-            rule_id: "guard_error",
-        });
-    };
-    finding.map(|finding| BuiltinPreviewVerdict {
-        decision: if finding.is_deny() {
-            "block"
-        } else {
-            "require_approval"
-        },
-        rule_id: finding.code(),
-    })
-}
 
 pub struct GuardCli {
     pub config: PathBuf,
@@ -815,36 +782,4 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Err(_) => ask(&cli.module),
     };
     wire.line(with_warning(output, warning))
-}
-
-#[test]
-fn guard_tool_names_match_the_example_schema() {
-    let schema: Value = serde_json::from_str(include_str!("../../../../examples/hooks/schema.json"))
-        .unwrap();
-    let modules = &schema["properties"]["modules"]["properties"];
-    let limit = format!("mcp_{}", "a".repeat(96));
-    let too_long = format!("{limit}b");
-    for module in [COMMANDS, BRANCHES, PATHS] {
-        let properties = &modules[module]["properties"];
-        let owner = if module == BRANCHES {
-            properties
-        } else {
-            &properties["rules"]["items"]["properties"]
-        };
-        let pattern = owner["tools"]["items"]["pattern"].as_str().unwrap();
-        let re = regex::Regex::new(pattern).unwrap();
-        for (name, valid) in [
-            ("Bash", true),
-            ("mcp__a.b-c__read_file", true),
-            ("McP_a.b-c_read.file", true),
-            (&limit, true),
-            (&too_long, false),
-            ("ordinary.name", false),
-            ("ordinary-name", false),
-            ("mcp__a/b__c", false),
-        ] {
-            assert_eq!(re.is_match(name), valid, "{module} schema: {name}");
-            assert_eq!(names(&serde_json::json!([name]), false).is_ok(), valid, "{name}");
-        }
-    }
 }
