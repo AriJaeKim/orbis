@@ -43,6 +43,22 @@ fn publish(store: &Store, value: Value) {
 }
 
 #[test]
+fn generation_timestamps_scope_snapshots_without_changing_prefix_bytes() {
+    let store = fixture();
+    set_rules(&store, json!([{"enabled":true,"text":"Use staging"}]));
+    let freeze = |timestamp: &str| {
+        Core::load(Some(&store), Some("demo"))
+            .unwrap()
+            .freeze(Some("thread"), timestamp.into(), "local", None)
+            .unwrap()
+    };
+    let first = freeze("2026-12-28T10:00:00Z");
+    let next = freeze("2026-12-28T10:01:00Z");
+    assert!(!Arc::ptr_eq(&first, &next));
+    assert_eq!(first.as_bytes(), next.as_bytes());
+}
+
+#[test]
 fn revisions_and_revocations_replace_only_current_project() {
     let store = fixture();
     set_rules(&store, json!([{"enabled":true,"text":"Use staging"}]));

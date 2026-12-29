@@ -55,7 +55,7 @@ pub(crate) fn recorded_history(
     thread: &ThreadRecord,
     request: &crate::web_host_routes::ResolvedPromptRequest,
     raw_prompt: &str,
-    frozen_bytes: usize,
+    frozen_bytes: Option<usize>,
     defer_window: bool,
     interactive_pin: bool,
     ml_isolation_override: Option<bool>,
@@ -65,6 +65,8 @@ pub(crate) fn recorded_history(
     let policy = store
         .context_policy()
         .map_err(|_| error(500, "context_policy_unavailable"))?;
+    let history_epochs = frozen_bytes.is_some();
+    let frozen_bytes = frozen_bytes.unwrap_or_default();
     let mut history_budget =
         crate::web_host_routes::MAX_CLI_HISTORY_BYTES.saturating_sub(frozen_bytes);
     let (profile, effective, verified) = lifecycle::load(store, thread, &policy)?;
@@ -102,6 +104,7 @@ pub(crate) fn recorded_history(
         // Delay capacity selection without changing project authorization.
         target: if defer_window { "auto".into() } else { request.provider.clone() },
         recorded_web: true,
+        history_epochs,
         interactive_pin,
         ml_isolation_override,
         frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),

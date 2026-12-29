@@ -111,6 +111,8 @@ struct PromptBody {
     #[serde(skip)]
     recorded_web: bool,
     #[serde(skip)]
+    history_epochs: bool,
+    #[serde(skip)]
     interactive_pin: bool,
     #[serde(skip)]
     ml_isolation_override: Option<bool>,

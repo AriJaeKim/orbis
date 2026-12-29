@@ -491,15 +491,17 @@ fn assemble_for_provider_with_tail(
     } else {
         None
     };
-    for (index, (msg, protected, _)) in eligible.iter().enumerate().rev() {
-        // A replay only covers the original prefix, never later turns.
-        if *protected
-            || summarized
-                .as_ref()
-                .is_some_and(|turns| turns.get(index).is_some_and(Vec::is_empty))
-        {
-            continue;
-        }
+    let candidates = eligible.iter().enumerate().filter(|(index, (_, protected, _))| {
+        !*protected && !summarized.as_ref()
+            .is_some_and(|turns| turns.get(*index).is_some_and(Vec::is_empty))
+    });
+    if input.history_epochs {
+        remaining_history_items = crate::web_host_routes::routine::epoch_len(
+            candidates.clone().map(|(_, (msg, _, _))| msg.content.len()),
+            remaining_history_bytes, remaining_history_items,
+        );
+    }
+    for (index, (msg, _, _)) in candidates.rev() {
         if remaining_history_items == 0 || msg.content.len() > remaining_history_bytes {
             break;
         }

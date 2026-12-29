@@ -174,7 +174,7 @@ pub(crate) fn assemble(
         .saturating_sub(spent)
         .saturating_sub(core.len())
         .saturating_sub(split.volatile_tail.len());
-    select_history(request, remaining);
+    select_history(&mut request.history, remaining);
     Ok(())
 }
 
@@ -189,30 +189,83 @@ fn supplement_bytes(request: &ResolvedPromptRequest, raw_bytes: usize) -> usize 
 /// text that cannot be dropped is already over.
 pub(super) fn refit_supplement(request: &mut ResolvedPromptRequest, raw_bytes: usize, limit: usize) -> Result<(), ()> {
     let remaining = limit.checked_sub(supplement_bytes(request, raw_bytes)).ok_or(())?;
-    select_history(request, remaining);
+    select_history(&mut request.history, remaining);
     Ok(())
 }
 
-/// Keep protected turns. Select only complete turns, newest first.
-fn select_history(request: &mut ResolvedPromptRequest, mut remaining: usize) {
-    request.history.reverse();
-    request.history.retain(|item| {
-        if item.protected() {
+/// Replay both limits before taking a suffix. A sliding suffix alone loses the
+/// previous eviction boundary. Keep a single fitting turn even above low water.
+pub(crate) fn epoch_len(sizes: impl Iterator<Item = usize>, bytes: usize, items: usize) -> usize {
+    let mut retained = std::collections::VecDeque::new();
+    let mut used = 0;
+    for size in sizes {
+        retained.push_back(size);
+        used += size;
+        if used > bytes.saturating_mul(85) / 100 || retained.len() > items.saturating_mul(85) / 100 {
+            while used > bytes.saturating_mul(60) / 100 || retained.len() > items.saturating_mul(60) / 100 {
+                if retained.len() == 1 && size <= bytes && items > 0 {
+                    break;
+                }
+                used -= retained.pop_front().unwrap();
+            }
+        }
+    }
+    retained.len()
+}
+
+fn select_history(history: &mut Vec<ChatMessage>, budget: usize) {
+    let sizes = history.iter().filter(|m| !m.protected()).map(|m| m.content.len());
+    let mut skip = sizes.clone().count() - epoch_len(sizes, budget, usize::MAX);
+    history.retain(|message| {
+        if message.protected() || skip == 0 {
             return true;
         }
-        if item.content.len() > remaining {
-            remaining = 0;
-            return false;
-        }
-        remaining -= item.content.len();
-        true
+        skip -= 1;
+        false
     });
-    request.history.reverse();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newest_fitting_turn_survives_low_water_eviction() {
+        let newest = ChatMessage::assistant("b".repeat(65));
+        let mut history = vec![ChatMessage::user("a".repeat(25)), newest.clone()];
+        select_history(&mut history, 100);
+        assert_eq!(history, [newest]);
+    }
+
+    #[test]
+    fn rebuilt_history_advances_only_at_epoch_boundaries() {
+        let turns: Vec<_> = (0..23).map(|i| ChatMessage::user(format!("{i:05}"))).collect();
+        for (count, cut) in [(17, 0), (18, 6), (19, 6), (23, 6)] {
+            let mut history = turns[..count].to_vec();
+            select_history(&mut history, 100);
+            assert_eq!(history, turns[cut..count]);
+        }
+        let mut history = turns;
+        history.push(ChatMessage::assistant("00023"));
+        let expected = history[12..].to_vec();
+        select_history(&mut history, 100);
+        assert_eq!(history, expected);
+    }
+
+    #[test]
+    fn eviction_skips_protected_messages_and_never_splits_a_turn() {
+        let mut pin = ChatMessage::user("pinned");
+        pin.pinned = true;
+        let mut history = vec![
+            ChatMessage::user("aaaa"), pin.clone(), ChatMessage::assistant("bbb"),
+            ChatMessage::user("cc"), ChatMessage::assistant("ddd"),
+        ];
+        select_history(&mut history, 10);
+        assert_eq!(history, [pin.clone(), ChatMessage::assistant("bbb"),
+            ChatMessage::user("cc"), ChatMessage::assistant("ddd")]);
+        select_history(&mut history, 0);
+        assert_eq!(history, [pin]);
+    }
 
     #[test]
     fn routine_prefs_and_observation_digest_move_to_volatile_tail_leaving_frozen_core_identical() {
