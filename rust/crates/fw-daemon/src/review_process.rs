@@ -23,11 +23,19 @@ pub(crate) const DEFAULT_PROFILE_ID: &str = "three-model-blind";
 const DEFAULT_PROFILE_NAME: &str = "3-Model Blind Review";
 const DEFAULT_QUORUM: u32 = 2;
 const DEFAULT_EFFORT: &str = "high";
+#[allow(dead_code)]
+pub(crate) const DELTA_RECHECK_EFFORT: &str = "low";
+#[allow(dead_code)]
+pub(crate) const DELTA_RECHECK_MAX_COMMITS: u32 = 5;
+#[allow(dead_code)]
+pub(crate) const DELTA_RECHECK_MAX_FILES: usize = 10;
+#[allow(dead_code)]
+pub(crate) const DELTA_RECHECK_MAX_CHANGED_LINES: usize = 400;
 /// The owner's standing rule: (id, label, provider, model, weight).
 const SEED_REVIEWERS: [(&str, &str, &str, &str, f64); 3] = [
     ("astra", "Astra 6.3", "codex", "gpt-6.3-astra", 1.5),
     ("neon", "Blind Neon", "antigravity", "gemini-4-neon", 1.0),
-    ("opus", "Opus", "claude", "claude-opus-5-5", 0.75),
+    ("opus", "Opus", "claude", "claude-opus-5-6", 0.75),
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -340,6 +348,85 @@ pub(crate) struct Resolution {
     pub reason: &'static str,
 }
 
+/// Inputs describing a follow-up (R2+) review relative to a previously reviewed head.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeltaRecheckContext<'a> {
+    pub prev_reviewed_head: Option<&'a str>,
+    pub current_head: &'a str,
+    pub prev_head_is_ancestor: bool,
+    pub commit_count: u32,
+    pub changed_files: usize,
+    pub changed_lines: usize,
+}
+
+/// Effective reviewer effort for a review round.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct EffortDecision {
+    pub effort: String,
+    pub delta_recheck: bool,
+    pub reason: &'static str,
+}
+
+/// Selects `low` effort when only targeted fix commits sit atop a previously
+/// reviewed head (R2+ delta re-check), otherwise keeps the configured effort.
+#[allow(dead_code)]
+pub(crate) fn effective_effort_for_round(
+    configured_effort: &str,
+    ctx: &DeltaRecheckContext<'_>,
+) -> EffortDecision {
+    let base_effort = if EFFORTS.contains(&configured_effort) {
+        configured_effort
+    } else {
+        DEFAULT_EFFORT
+    };
+    let full = |reason| EffortDecision {
+        effort: base_effort.into(),
+        delta_recheck: false,
+        reason,
+    };
+    let Some(prev) = ctx
+        .prev_reviewed_head
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return full("initial_review");
+    };
+    if prev == ctx.current_head.trim() {
+        return EffortDecision {
+            effort: DELTA_RECHECK_EFFORT.into(),
+            delta_recheck: true,
+            reason: "unchanged_head",
+        };
+    }
+    if !ctx.prev_head_is_ancestor {
+        return full("non_linear_history");
+    }
+    if ctx.commit_count == 0 {
+        return full("missing_delta_commits");
+    }
+    if ctx.commit_count <= DELTA_RECHECK_MAX_COMMITS
+        && ctx.changed_files <= DELTA_RECHECK_MAX_FILES
+        && ctx.changed_lines <= DELTA_RECHECK_MAX_CHANGED_LINES
+    {
+        return EffortDecision {
+            effort: DELTA_RECHECK_EFFORT.into(),
+            delta_recheck: true,
+            reason: "targeted_delta_recheck",
+        };
+    }
+    full("delta_exceeds_recheck_bounds")
+}
+
+impl Reviewer {
+    /// Resolves this reviewer's effective effort for a review round.
+    #[allow(dead_code)]
+    pub(crate) fn effort_for_round(&self, ctx: &DeltaRecheckContext<'_>) -> EffortDecision {
+        effective_effort_for_round(&self.effort, ctx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,7 +457,7 @@ mod tests {
             [
                 ("gpt-6.3-astra", 1.5),
                 ("gemini-4-neon", 1.0),
-                ("claude-opus-5-5", 0.75)
+                ("claude-opus-5-6", 0.75)
             ]
         );
         assert_eq!(p.scopes, KNOWN_SCOPES);
@@ -476,6 +563,103 @@ mod tests {
         assert_eq!(
             d.validate().unwrap_err().field,
             "scope_overrides.profile_id"
+        );
+    }
+
+    #[test]
+    fn delta_recheck_effort_uses_low_for_targeted_fix_commits() {
+        let reviewer = &seeded_profiles()[0].reviewers[2];
+        assert_eq!(reviewer.model, "claude-opus-5-6");
+
+        let targeted = DeltaRecheckContext {
+            prev_reviewed_head: Some("1111111111111111111111111111111111111111"),
+            current_head: "2222222222222222222222222222222222222222",
+            prev_head_is_ancestor: true,
+            commit_count: 2,
+            changed_files: 3,
+            changed_lines: 64,
+        };
+        assert_eq!(
+            reviewer.effort_for_round(&targeted),
+            EffortDecision {
+                effort: DELTA_RECHECK_EFFORT.into(),
+                delta_recheck: true,
+                reason: "targeted_delta_recheck",
+            }
+        );
+
+        let unchanged = DeltaRecheckContext {
+            current_head: "1111111111111111111111111111111111111111",
+            commit_count: 0,
+            changed_files: 0,
+            changed_lines: 0,
+            ..targeted.clone()
+        };
+        assert_eq!(
+            reviewer.effort_for_round(&unchanged),
+            EffortDecision {
+                effort: DELTA_RECHECK_EFFORT.into(),
+                delta_recheck: true,
+                reason: "unchanged_head",
+            }
+        );
+    }
+
+    #[test]
+    fn delta_recheck_effort_falls_back_to_configured_effort_when_unsafe() {
+        let reviewer = &seeded_profiles()[0].reviewers[0];
+        let base = DeltaRecheckContext {
+            prev_reviewed_head: Some("1111111111111111111111111111111111111111"),
+            current_head: "2222222222222222222222222222222222222222",
+            prev_head_is_ancestor: true,
+            commit_count: 1,
+            changed_files: 1,
+            changed_lines: 10,
+        };
+
+        let initial = DeltaRecheckContext {
+            prev_reviewed_head: None,
+            ..base.clone()
+        };
+        assert_eq!(
+            reviewer.effort_for_round(&initial),
+            EffortDecision {
+                effort: "high".into(),
+                delta_recheck: false,
+                reason: "initial_review",
+            }
+        );
+
+        let rebased = DeltaRecheckContext {
+            prev_head_is_ancestor: false,
+            ..base.clone()
+        };
+        assert_eq!(
+            reviewer.effort_for_round(&rebased),
+            EffortDecision {
+                effort: "high".into(),
+                delta_recheck: false,
+                reason: "non_linear_history",
+            }
+        );
+
+        let oversized = DeltaRecheckContext {
+            changed_lines: DELTA_RECHECK_MAX_CHANGED_LINES + 1,
+            ..base
+        };
+        assert_eq!(
+            reviewer.effort_for_round(&oversized),
+            EffortDecision {
+                effort: "high".into(),
+                delta_recheck: false,
+                reason: "delta_exceeds_recheck_bounds",
+            }
+        );
+
+        // Unknown configured effort safely normalizes to DEFAULT_EFFORT.
+        assert_eq!(
+            effective_effort_for_round("invalid", &initial).effort,
+            DEFAULT_EFFORT
         );
     }
 }
