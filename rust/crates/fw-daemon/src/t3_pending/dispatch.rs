@@ -235,8 +235,9 @@ fn still_allowed(
 struct Slot<'a>(&'a AtomicUsize);
 impl<'a> Slot<'a> {
     fn take(count: &'a AtomicUsize) -> Result<Self, BridgeError> {
+        #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
         count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_IN_FLIGHT).then_some(n + 1))
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_IN_FLIGHT).then_some(n + 1))
             .map(|_| Self(count))
             .map_err(|_| BridgeError::Busy)
     }

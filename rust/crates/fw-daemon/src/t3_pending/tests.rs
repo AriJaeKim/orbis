@@ -46,6 +46,7 @@ impl ServiceProbeBackend for PortProbe {
 }
 
 type Change = Box<dyn FnOnce() + Send>;
+type MakeChange = fn(&Fixture) -> Change;
 
 /// Stands in for a reviewed T3 session issuer and counts what it hands out.
 #[derive(Default)]
@@ -738,7 +739,7 @@ fn a_card_that_changed_after_review_is_refused() {
 /// Each change happens after the claim and before the frame.
 #[test]
 fn a_change_during_the_request_sends_no_command_and_frees_the_card() {
-    let cases: Vec<(&str, BridgeError, fn(&Fixture) -> Change)> = vec![
+    let cases: Vec<(&str, BridgeError, MakeChange)> = vec![
         ("logout", BridgeError::Revoked, |it| {
             let (root, login) = (it.state.path().to_owned(), it.login.clone());
             Box::new(move || {

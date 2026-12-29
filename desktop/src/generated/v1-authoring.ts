@@ -8,6 +8,10 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("GET", V1_ROUTES.getAgentRules); },
     async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
       return request("PUT", V1_ROUTES.putAgentRules); },
+    async postApprovalsIdCheck<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postApprovalsIdCheck, id)); },
+    async postApprovalsIdRespond<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postApprovalsIdRespond, id)); },
     async getCores<T>(request: Request<"GET", typeof V1_ROUTES.getCores, T>) {
       return request("GET", V1_ROUTES.getCores); },
     async postCores<T>(request: Request<"POST", typeof V1_ROUTES.postCores, T>) {
@@ -112,5 +116,9 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("PUT", V1_ROUTES.putTracesPolicy); },
     async getTracesId<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", bind(V1_ROUTES.getTracesId, id)); },
+    async getXWatch<T>(request: Request<"GET", typeof V1_ROUTES.getXWatch, T>) {
+      return request("GET", V1_ROUTES.getXWatch); },
+    async patchXWatch<T>(request: Request<"PATCH", typeof V1_ROUTES.patchXWatch, T>) {
+      return request("PATCH", V1_ROUTES.patchXWatch); },
   };
 }

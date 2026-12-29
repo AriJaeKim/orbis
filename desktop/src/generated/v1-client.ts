@@ -289,12 +289,8 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", withQuery(V1_ROUTES.getAnalyticsFleetScorecard, query)); },
   async getApprovals<T>(request: Request<"GET", typeof V1_ROUTES.getApprovals, T>) {
     return request("GET", V1_ROUTES.getApprovals); },
-  async postApprovalsIdCheck<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postApprovalsIdCheck, id)); },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postApprovalsIdDecide, id)); },
-  async postApprovalsIdRespond<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postApprovalsIdRespond, id)); },
   async postAttachments<T>(request: Request<"POST", typeof V1_ROUTES.postAttachments, T>) {
     return request("POST", V1_ROUTES.postAttachments); },
   async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
@@ -493,8 +489,4 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getWakeInbox); },
   async postWorktreesPrune<T>(request: Request<"POST", typeof V1_ROUTES.postWorktreesPrune, T>) {
     return request("POST", V1_ROUTES.postWorktreesPrune); },
-  async getXWatch<T>(request: Request<"GET", typeof V1_ROUTES.getXWatch, T>) {
-    return request("GET", V1_ROUTES.getXWatch); },
-  async patchXWatch<T>(request: Request<"PATCH", typeof V1_ROUTES.patchXWatch, T>) {
-    return request("PATCH", V1_ROUTES.patchXWatch); },
 });

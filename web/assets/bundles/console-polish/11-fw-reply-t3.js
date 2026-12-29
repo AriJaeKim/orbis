@@ -498,4 +498,3 @@
       if (activeThreadId === tid) reattachWorkingTurn(tsDirect, work, last);
     }
   }
-

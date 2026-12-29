@@ -35,8 +35,8 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 
 | Crate | Targets | Module files | Entry points |
 | --- | --- | --- | --- |
-| fw-auth | `lib fw_auth` | 9 | `lib.rs` |
-| fw-cli | `lib fw_cli`, `bin fleet-watch` | 29 | `lib.rs`, `main.rs` |
+| fw-auth | `lib fw_auth` | 11 | `lib.rs` |
+| fw-cli | `lib fw_cli`, `bin fleet-watch` | 27 | `lib.rs`, `main.rs` |
 | fw-contract | `lib fw_contract` | 33 | `lib.rs` |
 | fw-core | `lib fw_core` | 134 | `lib.rs` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1434 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**72 API families / 304 paths / 391 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**71 API families / 302 paths / 389 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -124,7 +124,9 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/analytics | `/v1/analytics/digest/weekly` | GET |
 | /v1/analytics | `/v1/analytics/export` | GET |
 | /v1/analytics | `/v1/analytics/fleet-scorecard` | GET |
+| /v1/approvals | `/v1/approvals/{id}/check` | POST |
 | /v1/approvals | `/v1/approvals/{id}/decide` | POST |
+| /v1/approvals | `/v1/approvals/{id}/respond` | POST |
 | /v1/auth | `/v1/auth/init` | POST |
 | /v1/auth | `/v1/auth/login` | POST |
 | /v1/auth | `/v1/auth/logout` | POST |
