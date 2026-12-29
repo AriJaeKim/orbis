@@ -6,7 +6,7 @@ pub(in crate::worktrees) fn execute_quarantine_removal(
     canonical_repo: &Path, canonical_root: &Path, canonical_target: &Path,
     worktree_id: &str, wt_git_dir: PathBuf, contents: Option<Inventory>, identity: &Directory,
 ) -> Result<WorktreeRemoval, WorktreeError> {
-    let (record, ticket_path, guard, pinned_admin) = quarantine_for_graveyard(
+    let (mut record, ticket_path, guard, pinned_admin) = quarantine_for_graveyard(
         canonical_root, canonical_target, worktree_id, wt_git_dir, contents, identity,
     )?;
     if record.contents.is_some()
@@ -25,6 +25,7 @@ pub(in crate::worktrees) fn execute_quarantine_removal(
             AdminUnlinkError::AfterPartialUnlink(err) => Err(err),
         };
     }
+    record.admin_removed = true;
     // Release external CARGO_TARGET_DIR slot only after quarantine rename and admin unlink succeed.
     release_cargo_target_slot(canonical_root, worktree_id, Some(canonical_target));
     crate::worktrees::cleanup::enqueue_graveyard_ticket(
@@ -184,6 +185,8 @@ pub(in crate::worktrees) struct Record {
     identity: FileIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contents: Option<Inventory>,
+    #[serde(default)]
+    admin_removed: bool,
     admin_identity: FileIdentity,
     admin_contents: Inventory,
 }
@@ -199,18 +202,10 @@ fn write(path: &Path, record: &Record) -> Result<(), WorktreeError> {
 
 impl Record {
     pub(in crate::worktrees) fn write(
-        admin: &Path, original: &Path, hidden: &Path, before: &Directory, contents: Inventory,
-    ) -> Result<Self, WorktreeError> {
-        let record = Self::build(admin, original, hidden, before, Some(contents), true, false, None)?;
-        write(&admin.join(RECORD), &record)?;
-        Ok(record)
-    }
-
-    #[cfg(test)]
-    pub(in crate::worktrees) fn write_pinned(
         admin: &Path, original: &Path, hidden: &Path, before: &Directory,
+        contents: impl Into<Option<Inventory>>,
     ) -> Result<Self, WorktreeError> {
-        let record = Self::build(admin, original, hidden, before, None, true, false, None)?;
+        let record = Self::build(admin, original, hidden, before, contents.into(), true, false, None)?;
         write(&admin.join(RECORD), &record)?;
         Ok(record)
     }
@@ -243,6 +238,7 @@ impl Record {
             admin: admin.into(),
             identity: before.identity,
             contents,
+            admin_removed: false,
             admin_identity,
             // Admin metadata stays full-BLAKE3 verified; check case-insensitive markers in one pass.
             admin_contents: inventory_except_verified(admin, skip.as_deref(), true, pinned_admin)?,
@@ -252,6 +248,11 @@ impl Record {
     pub(in crate::worktrees) fn is_graveyard(&self) -> bool { self.contents.is_none() }
 
     pub(in crate::worktrees) fn admin_matches_identity(&self) -> io::Result<bool> {
+        // Legacy tickets and crashes between unlink and ticket update lack the flag.
+        // A live original path disqualifies the registration even if its inode was recycled.
+        if self.admin_removed || entry_present(&self.original)? {
+            return Ok(false);
+        }
         match Directory::capture(&self.admin) {
             Ok(d) => Ok(d.identity == self.admin_identity),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -618,6 +619,10 @@ pub(in crate::worktrees) fn drain_graveyard_ticket(
 ) -> Result<(), WorktreeError> {
     #[cfg(windows)]
     let _root_pin = pin_directory(root)?;
+    // Persist completion off the synchronous removal path. A failed write leaves a legacy ticket.
+    if record.admin_removed && let Err(err) = write(ticket_path, record) {
+        eprintln!("worktree graveyard ticket update failed for {}: {err}", ticket_path.display());
+    }
     if !admin_removed && record.admin_matches_identity()? { verify_admin_without_record(record)?; }
     drain_hidden_tree(root, record, record.preflight_hidden()?)?;
     if !admin_removed && record.admin_matches_identity()? { remove_admin_without_record(record)?; }
