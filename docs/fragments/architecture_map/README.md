@@ -35,6 +35,8 @@ section fragments in this directory by
 
 With `--out PATH` alone the generator writes only the assembled map. Add
 `--fragments-dir DIR` to write and check the six generated files there.
+Custom directories require an explicit `--out PATH`. The map cannot overwrite
+any of the five authored inputs in the repository or the selected directory.
 If DIR contains no authored files, the repository supplies all five.
 To override them, copy all five into DIR with the same relative paths.
 An incomplete set or an empty authored file fails generation before any output changes.

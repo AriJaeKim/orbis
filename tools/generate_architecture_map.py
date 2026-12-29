@@ -448,25 +448,33 @@ def check_outputs(outputs, out, title):
 
 def generate(render, output, title, description, *, fragments_dir=None):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--out", type=Path, default=output)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--strict", action="store_true", help="Exact byte check (also the default for --check)")
     if fragments_dir is not None:
         parser.add_argument("--fragments-dir", type=Path,
-                            help="Generated output directory. Supply all five authored files here to override sources.")
+                            help="Custom directories require --out. Supply all five authored files to override sources.")
     args = parser.parse_args()
     target = getattr(args, "fragments_dir", None)
-    if target is None and args.out.resolve() == output.resolve():
-        target = fragments_dir
     outputs = {}
     try:
+        if args.out is None:
+            if target is not None and target.resolve() != fragments_dir.resolve():
+                parser.error("A custom --fragments-dir requires --out")
+            args.out = output
+        out = args.out.resolve()
+        if target is None and out == output.resolve():
+            target = fragments_dir
+        roots = {FRAGMENTS_DIR} if target is None else {FRAGMENTS_DIR, target}
+        sources = {(root / name).resolve() for root in roots for name in AUTHORED}
+        if out in sources:
+            raise ValueError("Map output must be separate from its fragments")
         if target is not None:
             sections = section_fragments(target)
             outputs = {target / name: body.encode("utf-8") for name, body in sections
                        if name not in STATIC_FRAGMENTS}
-            reserved = {target / name for name in AUTHORED} | set(outputs)
-            if args.out.resolve() in {path.resolve() for path in reserved}:
-                raise ValueError("Map output must be separate from its fragments")
+            if {path.resolve() for path in outputs} & (sources | {out}):
+                raise ValueError("Generated fragments must be separate from the map and authored sources")
             data = assemble_map(sections)
         else:
             data = render()
