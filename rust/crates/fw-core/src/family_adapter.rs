@@ -84,15 +84,14 @@ pub struct RenderedWorkerDispatch {
 }
 
 impl ModelFamily {
-    /// Set ORBIS_TERSE_WORKER_PREAMBLE=1 to shorten only the worker instructions.
+    /// Set ORBIS_TERSE_WORKER_PREAMBLE to a truthy value (`1`, `true`, `yes`, `on`) to shorten only the worker instructions.
     pub fn render(
         self,
         packet: &WorkerPacket<'_>,
         effort: Option<Effort>,
         permission: &'static str,
     ) -> RenderedWorkerDispatch {
-        let terse = std::env::var_os("ORBIS_TERSE_WORKER_PREAMBLE").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
+        let terse = crate::env_bool::enabled("ORBIS_TERSE_WORKER_PREAMBLE");
         self.render_worker(packet, effort, permission, terse)
     }
 

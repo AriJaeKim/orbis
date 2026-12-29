@@ -149,6 +149,10 @@ pub fn read_config_bytes(skill: &Path) -> Result<Option<Vec<u8>>, ShellError> {
     if bytes.len() as u64 > runner::MAX_CONFIG_BYTES {
         return Err(ShellError::new(ShellErrorCode::ConfigUnreadable));
     }
+    const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+    if bytes.starts_with(UTF8_BOM) {
+        bytes.drain(..UTF8_BOM.len());
+    }
     Ok(Some(bytes))
 }
 
@@ -895,6 +899,42 @@ mod tests {
         assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
         std::fs::write(dir.join(runner::CONFIG_FILE), vec![b' '; (runner::MAX_CONFIG_BYTES + 2) as usize]).unwrap();
         assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_reader_bom_handling() {
+        let dir = temp_test_dir("cfg-bom");
+        let cfg_path = dir.join(runner::CONFIG_FILE);
+
+        // Single leading UTF-8 BOM is accepted by both read_config and strict registry loading.
+        std::fs::write(&cfg_path, b"\xEF\xBB\xBF{\"providers\": {}}").unwrap();
+        assert!(read_config(&dir).unwrap().is_some());
+        let bytes = read_config_bytes(&dir).unwrap().unwrap();
+        assert!(providers::parse_strict_config(&bytes).is_ok());
+        assert!(provider_registry_in(&dir, &|_| false).unwrap().ok);
+
+        // Duplicate keys with a single leading BOM are still rejected by strict parsing.
+        std::fs::write(&cfg_path, b"\xEF\xBB\xBF{\"providers\": {}, \"providers\": {}}").unwrap();
+        assert_eq!(
+            provider_registry_in(&dir, &|_| false).unwrap_err().code,
+            ShellErrorCode::ConfigUnreadable
+        );
+
+        // Double leading UTF-8 BOM is rejected by both readers.
+        std::fs::write(&cfg_path, b"\xEF\xBB\xBF\xEF\xBB\xBF{\"providers\": {}}").unwrap();
+        assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
+        assert_eq!(
+            provider_registry_in(&dir, &|_| false).unwrap_err().code,
+            ShellErrorCode::ConfigUnreadable
+        );
+
+        // Leading BOM counts toward runner::MAX_CONFIG_BYTES.
+        let mut oversized = b"\xEF\xBB\xBF{}".to_vec();
+        oversized.resize((runner::MAX_CONFIG_BYTES + 1) as usize, b' ');
+        std::fs::write(&cfg_path, &oversized).unwrap();
+        assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
