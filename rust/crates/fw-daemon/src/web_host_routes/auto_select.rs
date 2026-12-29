@@ -136,6 +136,19 @@ pub(crate) fn select_cloud_candidate(
     exclude_bonsai: bool,
     now: DateTime<Utc>,
 ) -> Result<(String, Option<String>), &'static str> {
+    // The inner dispatch evaluation only sees the snapshot. Keep its modes and
+    // limits consistent with the live candidate filter, including on fallback.
+    let mut effective;
+    let status = if let Some(t) = toggles.filter(|t| !t.provider_pacing.is_empty()) {
+        effective = status.clone();
+        crate::runtime::overlay_persisted_pacing_modes(&mut effective, &Value::Null, Some(t));
+        if let Some(obj) = effective.as_object_mut() {
+            crate::dispatch_eval::usage::overlay_pacing_caps(obj, t);
+        }
+        &effective
+    } else {
+        status
+    };
     let mut base_providers = providers_with_effective_holds(status, providers, toggles);
     if exclude_bonsai {
         disable_provider_in_map(&mut base_providers, "bonsai");
@@ -164,7 +177,7 @@ pub(crate) fn select_cloud_candidate(
         {
             return state.is_model_burn_enabled(kind.as_str(), model);
         }
-        provider_is_burn_mode(status, &base_providers, toggles, kind)
+        provider_is_burn_or_catch_up_active(status, &base_providers, toggles, kind, now)
     })
     .collect();
     if !burn_candidates.is_empty() {

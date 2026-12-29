@@ -835,6 +835,7 @@ fn pre_reset_burn_active_with_toggles(
 
 pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
     if let Some(obj) = status.as_object_mut() {
+        usage::overlay_pacing_caps(obj, toggles);
         obj.insert(
             "model_burn_modes".into(),
             Value::Object(crate::toggles::pace_models(toggles).into_iter().filter_map(|row| {
@@ -847,9 +848,7 @@ pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &Toggl
                 toggles
                     .provider_pacing
                     .iter()
-                    .filter_map(|(provider, pacing)| {
-                        Some((provider.clone(), pacing.pre_reset_burn_window_mins?.into()))
-                    })
+                    .filter_map(|(key, p)| Some((key.clone(), p.pre_reset_burn_window_mins?.into())))
                     .collect(),
             ),
         );
@@ -1054,7 +1053,7 @@ pub(crate) fn evaluate_for_tier(
         let mut session_pct = None;
         let mut weekly_pct = None;
         let mut reject_reason: Option<&'static str> = None;
-        let mut auto_burn = false;
+        let mut auto_burn = usage::catch_up_burn_active(status, status, providers, None, provider.as_str(), now);
 
         if snapshot_demo {
             login_valid = false;
@@ -1104,7 +1103,7 @@ pub(crate) fn evaluate_for_tier(
             }
         } else {
             let reading = read_cloud_meter(status, provider, now);
-            auto_burn = pre_reset_burn_active(status, provider, &reading, now) == Some(true);
+            auto_burn |= pre_reset_burn_active(status, provider, &reading, now) == Some(true);
             match reading {
                 MeterReading::Unusable(why) => {
                     login_valid = false;

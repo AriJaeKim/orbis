@@ -1,5 +1,6 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
+use crate::dispatch_eval::usage::catch_up_burn_active;
 use crate::slot_refill_concurrency::{burn_deadline, burn_requests_parallel};
 use fw_core::maximize_usage::GlidePathPosture;
 use std::collections::BTreeSet;
@@ -72,7 +73,8 @@ pub(crate) fn provider_burn_until_on_pace_eligible(
     let explicit_burn = burn_requests_parallel(modes, toggles, provider);
     let pace = crate::dispatch_eval::usage::provider_pace(status, providers, toggles, provider, now);
     let deadline = burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now);
-    burn_until_on_pace_eligible(gate, explicit_burn || deadline, pace.weekly_posture)
+    let catch_up_burn = catch_up_burn_active(status, modes, providers, toggles, provider, now);
+    burn_until_on_pace_eligible(gate, explicit_burn || deadline || catch_up_burn, pace.weekly_posture)
 }
 
 pub(super) struct ProviderStreams {
@@ -121,14 +123,17 @@ impl ProviderStreams {
             let pace = crate::dispatch_eval::usage::provider_pace(status, providers, Some(t), provider, now);
             let deadline = burn_deadline(status, Some(t), provider, now)
                 .is_some_and(|at| at > now);
+            let catch_up_burn = catch_up_burn_active(status, &modes, providers, Some(t), provider, now);
             let adaptive = gate == ProviderGateDecision::Allow && !constrained
                 && !serial.contains(provider) && burn::auto(status, &modes, t, provider, now)
                 && (deadline || pace.weekly_posture == Some(GlidePathPosture::CatchUp)
-                    || modes["provider_pacing_modes"][provider] == "catch_up");
+                    || catch_up_burn);
             if adaptive {
                 parallel.insert(provider.clone());
             }
-            if adaptive || burn_until_on_pace_eligible(gate, explicit_burn, pace.weekly_posture) {
+            if burn_until_on_pace_eligible(
+                gate, explicit_burn || deadline || catch_up_burn, pace.weekly_posture,
+            ) {
                 burn_eligible.insert(provider.clone());
                 burn_weights.insert(
                     provider.clone(),
@@ -280,21 +285,9 @@ pub(crate) fn pacing_gate_with_toggles(
             .copied()
             .filter(|&k| k != provider),
     );
-    let mut configured_cap: Option<f64> = None;
-    let mut reserve: f64 = 0.0;
-    if let Some(t) = toggles {
-        for pacing in names.clone().filter_map(|k| t.provider_pacing.get(k)) {
-            if pacing.validate().is_err() {
-                return ProviderGateDecision::Hold;
-            }
-            if let Some(cap) = pacing.hard_cap_pct {
-                configured_cap = Some(configured_cap.map_or(cap, |old| old.min(cap)));
-            }
-            reserve = reserve.max(pacing.reserve_5h_pct.unwrap_or_default());
-        }
-    }
-    let hard_cap = configured_cap.map_or(WORKER_HARD_CAP_PCT, |cap| cap.min(WORKER_HARD_CAP_PCT));
-    let five_h_cap = (100.0 - reserve).min(hard_cap);
+    let Some((five_h_cap, hard_cap)) = crate::dispatch_eval::usage::pacing_caps(toggles, provider) else {
+        return ProviderGateDecision::Hold;
+    };
 
     let now_epoch_secs = now.timestamp() as f64;
     let mut live = false;
@@ -336,5 +329,26 @@ pub(crate) fn pacing_gate_with_toggles(
         ProviderGateDecision::Allow
     } else {
         ProviderGateDecision::Hold
+    }
+}
+
+#[cfg(test)]
+mod catch_up_burn_tests {
+    use super::*;
+
+    #[test]
+    fn refill_plan_and_locked_admission_follow_the_same_latch() {
+        let now = chrono::Utc::now();
+        let t = ToggleState::default();
+        for (used, expected) in [(49.0, true), (51.0, false), (49.0, false), (47.0, true)] {
+            let s = crate::dispatch_eval::usage::catch_up_burn_tests::snapshot(now, used);
+            let streams = ProviderStreams::read(&t, None, &Value::Null, &s, &Value::Null, None, None);
+            assert_eq!(streams.parallel.contains("claude"), expected);
+            assert_eq!(streams.burn_eligible.contains("claude"), expected);
+            assert_eq!(
+                provider_burn_until_on_pace_eligible(&s, &s, &Value::Null, Some(&t), "claude", now),
+                expected
+            );
+        }
     }
 }

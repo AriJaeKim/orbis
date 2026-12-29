@@ -1,10 +1,146 @@
 //! Advisory pacing projection. Use dispatch's verified windows, never heartbeat time.
 use super::*;
+use crate::web_host_routes::{held_with_modes, pacing_modes_in_effect, provider_name_aliases};
+use fw_contract::settings::ProviderPacingMode;
 use fw_core::maximize_usage::{
     FiveHourWindowState, GlidePathPosture, LeverAction, MaximizeSnapshot, MaximizeUsageConfig,
     SecondaryProviderTelemetry, WindowTelemetry, evaluate_maximize_plan,
 };
 use serde_json::json;
+use std::collections::BTreeMap;
+
+#[cfg(test)]
+#[path = "../catch_up_burn_tests.rs"]
+pub(crate) mod catch_up_burn_tests;
+
+pub(crate) const CATCH_UP_EXIT_GAP_PTS: f64 = 0.0;
+pub(crate) const CATCH_UP_REENTRY_GAP_PTS: f64 = -2.0;
+
+#[derive(Default)]
+enum CatchUpState {
+    #[default]
+    Fresh,
+    Active,
+    Settled,
+}
+
+#[derive(Default)]
+struct CatchUpLatch(BTreeMap<&'static str, CatchUpState>);
+
+impl CatchUpLatch {
+    fn observe(&mut self, key: &'static str, gap: Option<f64>) -> bool {
+        let Some(gap) = gap else {
+            self.0.remove(key);
+            return false;
+        };
+        let state = self.0.entry(key).or_default();
+        let active = match state {
+            CatchUpState::Settled => gap <= CATCH_UP_REENTRY_GAP_PTS,
+            CatchUpState::Fresh | CatchUpState::Active => gap < CATCH_UP_EXIT_GAP_PTS,
+        };
+        *state = if active {
+            CatchUpState::Active
+        } else {
+            CatchUpState::Settled
+        };
+        active
+    }
+}
+
+/// The strictest saved settings across aliases apply to both refill and routing.
+pub(crate) fn pacing_caps(toggles: Option<&ToggleState>, provider: &str) -> Option<(f64, f64)> {
+    let mut cap = WORKER_CAP_PCT;
+    let mut reserve: f64 = 0.0;
+    if let Some(t) = toggles {
+        for name in std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied())
+        {
+            let Some(pacing) = t.provider_pacing.get(name) else {
+                continue;
+            };
+            pacing.validate().ok()?;
+            cap = cap.min(pacing.hard_cap_pct.unwrap_or(WORKER_CAP_PCT));
+            reserve = reserve.max(pacing.reserve_5h_pct.unwrap_or_default());
+        }
+    }
+    Some(((100.0 - reserve).min(cap), cap))
+}
+
+// Dispatch receives a snapshot without the toggle store.
+pub(crate) fn overlay_pacing_caps(obj: &mut serde_json::Map<String, Value>, t: &ToggleState) {
+    let mut caps = serde_json::Map::new();
+    for kind in ProviderKind::ALL {
+        let key = kind.as_str();
+        let limits = pacing_caps(Some(t), key);
+        if limits != Some((WORKER_CAP_PCT, WORKER_CAP_PCT)) {
+            caps.insert(key.into(), json!(limits));
+        }
+    }
+    if caps.is_empty() {
+        obj.remove("provider_worker_caps");
+    } else {
+        obj.insert("provider_worker_caps".into(), Value::Object(caps));
+    }
+}
+
+/// Only the state transition is locked. A missing observation resets the next entry to Fresh.
+pub(crate) fn catch_up_burn_active(
+    status: &Value,
+    modes: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    let aliases = provider_name_aliases(provider);
+    let Some(kind) = ProviderKind::ALL
+        .into_iter()
+        .find(|p| p.has_weekly_quota() && aliases.contains(&p.as_str()))
+    else {
+        return false;
+    };
+    let key = kind.as_str();
+    let gap = (|| {
+        if !pacing_modes_in_effect(modes, toggles, provider).contains(&ProviderPacingMode::CatchUp)
+            || held_with_modes(status, providers, toggles, provider, modes)
+            || provider_is_disabled(providers, kind)
+        {
+            return None;
+        }
+        let pace = provider_pace(status, providers, toggles, provider, now);
+        let gap = pace.weekly_gap_pct.filter(|v| v.is_finite())?;
+        pace.weekly_used_pct.filter(|v| v.is_finite())?;
+        let MeterReading::Known {
+            session,
+            weekly: Some(weekly),
+            limit_reached: false,
+        } = read_cloud_meter(status, kind, now)
+        else {
+            return None;
+        };
+        let (five_h_cap, cap) = match (toggles, status["provider_worker_caps"].get(key)) {
+            (None, Some(v)) => (
+                v[0].as_f64()?.min(WORKER_CAP_PCT),
+                v[1].as_f64()?.min(WORKER_CAP_PCT),
+            ),
+            _ => pacing_caps(toggles, provider)?,
+        };
+        (weekly.pct < cap && session.is_none_or(|s| s.pct < five_h_cap)).then_some(gap)
+    })();
+    #[cfg(not(test))]
+    {
+        static LATCH: std::sync::Mutex<CatchUpLatch> =
+            std::sync::Mutex::new(CatchUpLatch(BTreeMap::new()));
+        LATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(key, gap)
+    }
+    #[cfg(test)]
+    {
+        thread_local!(static LATCH: std::cell::RefCell<CatchUpLatch> = std::cell::RefCell::default());
+        LATCH.with_borrow_mut(|latch| latch.observe(key, gap))
+    }
+}
 
 pub(crate) fn overlay(
     status: &mut Value,

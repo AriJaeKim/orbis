@@ -107,7 +107,11 @@ pub(crate) fn stream_concurrency(
     host_constrained: bool,
     now: DateTime<Utc>,
 ) -> StreamConcurrency {
-    if !host_constrained && burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now)
+    let catch_up = crate::dispatch_eval::usage::catch_up_burn_active(
+        status, modes, providers, toggles, provider, now,
+    );
+    if !host_constrained
+        && (catch_up || burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now))
     {
         return StreamConcurrency::Parallel;
     }
