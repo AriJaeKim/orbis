@@ -147,7 +147,7 @@ impl ModelDriftStore {
                 set.contains(entry.id.as_str())
             } else {
                 req.provider.as_deref() == Some(entry.provider.as_str())
-                    && req.model_id.as_deref() == Some(entry.model_id.as_str())
+                    && req.model_id.as_deref().map(str::trim) == Some(entry.model_id.as_str())
                     && req
                         .option_signature
                         .as_deref()

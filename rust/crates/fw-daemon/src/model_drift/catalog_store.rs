@@ -203,14 +203,16 @@ impl ModelDriftStore {
         now_ms: i64,
     ) -> Result<(), DriftError> {
         let guard = self.catalog_guard()?;
-        self.set_connector_events_unlocked(&guard, events, now_ms).map(|_| ())
+        self.set_connector_events_unlocked(&guard, events, &BTreeMap::new(), now_ms)
+            .map(|_| ())
     }
 
     /// Returns whether the sidecar changed and needs recovery on base save failure.
     pub(crate) fn set_connector_events_unlocked(
         &self,
         _guard: &CatalogStoreGuard<'_>,
-        events: BTreeMap<String, ConnectorEventOptIn>,
+        mut events: BTreeMap<String, ConnectorEventOptIn>,
+        omitted: &BTreeMap<String, String>,
         now_ms: i64,
     ) -> Result<bool, DriftError> {
         if !valid_timestamp_ms(now_ms) {
@@ -223,6 +225,15 @@ impl ModelDriftStore {
             return Ok(false);
         }
         let mut file = self.load_catalog_unlocked()?;
+        // Merge legacy PUTs under the same lock as the replacement. Removed
+        // connectors and changed configurations must never inherit consent.
+        for (id, fingerprint) in omitted {
+            if let Some(saved) = file.connector_events.get(id)
+                && saved.config_fingerprint == *fingerprint
+            {
+                events.insert(id.clone(), saved.clone());
+            }
+        }
         if file.connector_events == events {
             return Ok(false);
         }

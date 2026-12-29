@@ -75,7 +75,7 @@ struct StaticModelSchema {
 
 const CLAUDE_5_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultrathink"];
 const CLAUDE_4_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-const CLAUDE_OPTIONS: &[&str] = &["effort"];
+const CLAUDE_OPTIONS: &[&str] = &["effort", "ultracode", "fastMode", "contextWindow"];
 const CODEX_ASTRA_63_EFFORTS: &[&str] = &[
     "low",
     "medium",
@@ -87,7 +87,12 @@ const CODEX_ASTRA_63_EFFORTS: &[&str] = &[
 ];
 const CODEX_ULTRA_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_BASE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-const CODEX_OPTIONS: &[&str] = &["reasoningEffort", "effort"];
+const CODEX_OPTIONS: &[&str] = &[
+    "reasoningEffort",
+    "effort",
+    "serviceTier",
+    "cyberAccessProgram",
+];
 const GEMINI_NEON_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 const GEMINI_CARBON_EFFORTS: &[&str] = &["low", "medium", "high"];
 const GEMINI_OPTIONS: &[&str] = &["thought_level", "effort"];
@@ -100,12 +105,11 @@ fn known_static_schema(model_id: &str) -> Option<StaticModelSchema> {
     let tail = lower.rsplit('/').next().unwrap_or(&lower);
     let base = tail.split(':').next().unwrap_or(tail);
     match base {
-        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5-2" => {
-            Some(StaticModelSchema {
-                efforts: CLAUDE_5_EFFORTS,
-                options: CLAUDE_OPTIONS,
-            })
-        }
+        "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-opus-5-5" | "claude-sonnet-5-5"
+        | "claude-haiku-5-5" | "claude-fable-5-2" => Some(StaticModelSchema {
+            efforts: CLAUDE_5_EFFORTS,
+            options: CLAUDE_OPTIONS,
+        }),
         "claude-opus-4-6" | "claude-opus-4" | "claude-sonnet-4-5" | "claude-sonnet-4" => {
             Some(StaticModelSchema {
                 efforts: CLAUDE_4_EFFORTS,
@@ -284,7 +288,7 @@ fn evaluate_normalized(
             let new_options: Vec<String> = norm
                 .all_options
                 .iter()
-                .filter(|opt| !schema.options.iter().any(|k| k.eq_ignore_ascii_case(opt)))
+                .filter(|opt| !schema.options.contains(&opt.as_str()))
                 .take(MAX_DRIFT_OPTIONS)
                 .cloned()
                 .collect();

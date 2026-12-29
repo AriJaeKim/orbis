@@ -495,7 +495,7 @@ fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
                 },
                 CatalogObservation {
                     provider: "claudeAgent".into(),
-                    model_id: "claude-opus-5-6".into(),
+                    model_id: "claude-opus-future".into(),
                     observed_efforts: vec!["high".into(), "hyperthink".into()],
                     observed_options: vec!["effort".into()],
                 },
@@ -533,7 +533,7 @@ fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
         .observe_catalog_models(
             &[CatalogObservation {
                 provider: "claudeAgent".into(),
-                model_id: "claude-opus-5-6".into(),
+                model_id: "claude-opus-future".into(),
                 observed_efforts: vec!["high".into()],
                 observed_options: vec!["effort".into()],
             }],
@@ -546,7 +546,7 @@ fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
     for entry in persisted
         .catalog_drift
         .iter()
-        .filter(|e| e.model_id == "claude-opus-5-6")
+        .filter(|e| e.model_id == "claude-opus-future")
     {
         assert!(
             !entry.observed_efforts.iter().any(|e| e == "hyperthink"),

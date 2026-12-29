@@ -101,6 +101,69 @@ impl ProviderIngestTransport for MockWebhookTransport {
 }
 
 #[test]
+fn t3_catalog_recognizes_current_models_and_flags_option_case_changes() {
+    let claude = CatalogObservation {
+        provider: "claudeAgent".into(),
+        model_id: "claude-opus-5-6".into(),
+        observed_efforts: ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+            .map(String::from)
+            .into(),
+        observed_options: ["effort", "ultracode", "fastMode", "contextWindow"]
+            .map(String::from)
+            .into(),
+    };
+    let mut codex = CatalogObservation {
+        provider: "codex".into(),
+        model_id: "gpt-6.3-astra".into(),
+        observed_efforts: [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ]
+        .map(String::from)
+        .into(),
+        observed_options: ["reasoningEffort", "serviceTier", "cyberAccessProgram"]
+            .map(String::from)
+            .into(),
+    };
+    let dir = temp_root("t3_catalog_baseline");
+    let store = ModelDriftStore::new(&dir);
+    let now = fixed_now();
+    let sonnet = CatalogObservation {
+        model_id: "claude-sonnet-5-6".into(),
+        ..claude.clone()
+    };
+    assert!(
+        store
+            .observe_catalog_models(&[claude, sonnet, codex.clone()], now, None)
+            .unwrap()
+            .is_empty()
+    );
+    codex.observed_options[0] = "reasoningeffort".into();
+    codex.observed_efforts.clear();
+    let alerts = store.observe_catalog_models(&[codex], now, None).unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].kind, CatalogDriftKind::SchemaChanged);
+    assert_eq!(alerts[0].new_options, ["reasoningeffort"]);
+    let ack = CatalogDriftAckRequest {
+        provider: Some("codex".into()),
+        model_id: Some(" gpt-6.3-astra ".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .acknowledge_catalog_drift(&ack, now)
+            .unwrap()
+            .acknowledged_count,
+        1
+    );
+}
+
+#[test]
 fn detects_new_model_and_schema_drift_once_per_signature_and_emits_sse() {
     let dir = temp_root("catalog_drift_dedup");
     let hook = RecordingHook::new(false);
@@ -127,7 +190,7 @@ fn detects_new_model_and_schema_drift_once_per_signature_and_emits_sse() {
         // Brand-new model with novel effort and option -> NewModel drift.
         CatalogObservation {
             provider: "claudeAgent".into(),
-            model_id: "claude-opus-5-6".into(),
+            model_id: "claude-opus-future".into(),
             observed_efforts: vec![
                 "low".into(),
                 "high".into(),
@@ -152,7 +215,7 @@ fn detects_new_model_and_schema_drift_once_per_signature_and_emits_sse() {
 
     let new_model = first
         .iter()
-        .find(|e| e.model_id == "claude-opus-5-6")
+        .find(|e| e.model_id == "claude-opus-future")
         .unwrap();
     assert_eq!(new_model.kind, CatalogDriftKind::NewModel);
     assert_eq!(new_model.missing_efforts, vec!["ultracode"]);
@@ -183,7 +246,7 @@ fn detects_new_model_and_schema_drift_once_per_signature_and_emits_sse() {
             new_options,
             ..
         } if provider == "claudeAgent"
-            && model_id == "claude-opus-5-6"
+            && model_id == "claude-opus-future"
             && kind == "new_model"
             && missing_efforts == &["ultracode"]
             && new_options == &["service_tier"]
@@ -202,7 +265,7 @@ fn detects_new_model_and_schema_drift_once_per_signature_and_emits_sse() {
     // Changing option schema for the same model produces a new signature and fires once.
     let updated_obs = vec![CatalogObservation {
         provider: "claudeAgent".into(),
-        model_id: "claude-opus-5-6".into(),
+        model_id: "claude-opus-future".into(),
         observed_efforts: vec![
             "low".into(),
             "high".into(),
@@ -686,18 +749,18 @@ fn discovery_and_provider_ingest_trigger_catalog_drift_hook_end_to_end() {
             .effort_levels
             .contains(&"ultracode".to_owned())
     );
-    // New Claude 5.x model without explicit effort_levels inherits family-prefix defaults including ultrathink.
+    // Known Claude 5.x model without explicit effort_levels inherits family-prefix defaults including ultrathink.
     assert!(
         report.ingested_models[1]
             .effort_levels
             .contains(&"ultrathink".to_owned())
     );
 
-    // Verify canonical drift store in the same state_dir captured both newly discovered models.
+    // Verify canonical drift store in the same state_dir only flagged the novel Opus effort.
     let ingest_drift = ModelDriftStore::new(&ingest_dir)
         .unacknowledged_catalog_drift()
         .unwrap();
-    assert_eq!(ingest_drift.len(), 2);
+    assert_eq!(ingest_drift.len(), 1);
     assert!(ingest_drift.iter().any(|e| {
         e.provider == "anthro-live"
             && e.model_id == "claude-opus-5-6"
@@ -723,7 +786,7 @@ fn discovery_and_provider_ingest_trigger_catalog_drift_hook_end_to_end() {
     );
     assert_eq!(resp.status, 200);
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(body["unacknowledged_count"], 2);
+    assert_eq!(body["unacknowledged_count"], 1);
 }
 
 #[test]

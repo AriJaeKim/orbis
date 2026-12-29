@@ -188,18 +188,21 @@ fn valid_request_doc(doc: &Value) -> bool {
 
 fn strip_and_extract_events(
     doc: &Value,
+    omitted: &mut std::collections::BTreeMap<String, String>,
 ) -> Option<(Value, std::collections::BTreeMap<String, ConnectorEventOptIn>)> {
     let mut base_doc = doc.clone();
     let mut events_map = std::collections::BTreeMap::new();
     if let Some(items) = base_doc[LIST.key].as_array_mut() {
         for item in items {
             let obj = item.as_object_mut()?;
-            let id = obj.get("id").and_then(Value::as_str).map(str::to_owned);
+            let id = obj.get("id")?.as_str()?.to_owned();
             let raw_events = obj.remove("events");
+            let config_fingerprint = connector_config_fingerprint(item)?;
             if let Some(raw_events) = raw_events {
-                let id = id?;
                 let arr = raw_events.as_array()?;
-                let config_fingerprint = connector_config_fingerprint(item)?;
+                if arr.is_empty() {
+                    continue;
+                }
                 let list: Vec<String> = arr
                     .iter()
                     .filter_map(|v| v.as_str().map(str::to_owned))
@@ -211,6 +214,8 @@ fn strip_and_extract_events(
                         events: list,
                     },
                 );
+            } else {
+                omitted.insert(id, config_fingerprint);
             }
         }
     }
@@ -263,7 +268,8 @@ pub(crate) fn save_with_events_using(
     if !valid_request_doc(body) {
         return Err(bad_request());
     }
-    let Some((base_doc, events_map)) = strip_and_extract_events(body) else {
+    let mut omitted = std::collections::BTreeMap::new();
+    let Some((base_doc, events_map)) = strip_and_extract_events(body, &mut omitted) else {
         return Err(bad_request());
     };
     let connectors_path = dir.join(LIST.file);
@@ -280,7 +286,7 @@ pub(crate) fn save_with_events_using(
     let guard = drift.catalog_guard().map_err(|_| unavailable())?;
     let snapshot = drift.snapshot_catalog_bytes_unlocked().map_err(|_| unavailable())?;
     let changed = drift
-        .set_connector_events_unlocked(&guard, events_map, now_ms)
+        .set_connector_events_unlocked(&guard, events_map, &omitted, now_ms)
         .map_err(|_| unavailable())?;
     commit_with_recovery(
         lock,

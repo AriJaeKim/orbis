@@ -582,6 +582,37 @@ fn connector_item(id: &str, endpoint_url: &str, events: Option<&[&str]>) -> Valu
 }
 
 #[test]
+fn connectors_routes_preserve_only_unchanged_omitted_events() {
+    let dir = temp_root("connectors_omitted_events");
+    let now = fixed_now();
+    let url = "http://127.0.0.1:18910/a";
+    let put = |endpoint, events: Option<&[&str]>| {
+        let doc = json!({"connectors": [connector_item("hook-a", endpoint, events)]});
+        assert_eq!(
+            send_connectors_request(&dir, "PUT", Some(&doc), now).status,
+            200
+        );
+    };
+    let saved = || {
+        ModelDriftStore::new(&dir)
+            .load_catalog_drift()
+            .unwrap()
+            .connector_events
+    };
+    let opt_in = &["model_catalog_drift"][..];
+    put(url, Some(opt_in));
+    put(url, None);
+    assert_eq!(saved()["hook-a"].events, opt_in);
+    put(url, Some(&[]));
+    assert!(saved().is_empty());
+    put(url, Some(opt_in));
+    put("http://127.0.0.1:18910/b", None);
+    assert!(saved().is_empty());
+    put(url, None);
+    assert!(saved().is_empty());
+}
+
+#[test]
 fn put_connectors_sidecar_failure_returns_503_without_mutating_connectors_json() {
     let dir = temp_root("connectors_sidecar_fail_503");
     let now = fixed_now();
