@@ -343,6 +343,8 @@ fn paired_scope_denies_every_sensitive_resource() {
         Resource::WebPrompt,
         Resource::Approvals,
         Resource::ApprovalDecide("a1"),
+        Resource::ApprovalRespond("a1"),
+        Resource::ApprovalCheck("a1"),
         Resource::RuntimeRequests,
         Resource::RuntimeRequestCancel("a1"),
         Resource::RuntimeRequestConsume("a1"),

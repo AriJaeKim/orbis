@@ -45,6 +45,7 @@ const LIST_METHODS: &str = "GET, HEAD";
 const DECIDE_METHODS: &str = "POST";
 
 mod routes;
+pub(crate) use routes::respond_owner_list;
 pub use routes::{respond_approval_decide, respond_approval_list};
 mod runtime;
 pub use runtime::{CancelRecord, ConsumeInput, RequestBinding, RuntimeFilter, RuntimeRequestKind};

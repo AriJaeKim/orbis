@@ -89,6 +89,7 @@ pub(super) fn representation_for(
             }
         }
         Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
+        | Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
         | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry
         | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
         | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud

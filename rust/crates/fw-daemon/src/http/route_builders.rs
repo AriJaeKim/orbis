@@ -83,6 +83,13 @@ pub(super) struct RouteServices<'a> {
     pub(super) repo_updater: Option<&'a Arc<RepoUpdater>>,
     pub(super) secrets_prompt: Option<&'a SecretPromptStore>,
     pub(super) preview_sessions: Option<&'a PreviewSessionStore>,
+    /// A verified connection and T3 fixture. Real in-process requests have neither, so they can
+    /// never act as the owner.
+    #[cfg(test)]
+    pub(super) owner: Option<(&'a transport::VerifiedTransport, &'a crate::t3_pending::T3Pending)>,
+    /// The broker's own tests call the secret handlers without an owner.
+    #[cfg(test)]
+    pub(super) ungated_secrets: bool,
 }
 
 /// Route one complete HTTP/1.1 request with optional [`SessionService`] backing the
@@ -670,7 +677,9 @@ pub fn route_with_repo_updater_and_schedules(
     )
 }
 
-/// Route a complete request with a [`SecretPromptStore`] backing `/v1/secrets/*`.
+/// Route a complete request with a [`SecretPromptStore`] backing `/v1/secrets/*`, without the
+/// owner check that every shipped path makes first.
+#[cfg(test)]
 pub fn route_with_secrets_prompt(
     raw: &[u8],
     snap: &Snapshot,
@@ -683,6 +692,7 @@ pub fn route_with_secrets_prompt(
         snap,
         RouteServices {
             secrets_prompt: Some(secrets_prompt),
+            ungated_secrets: true,
             ..RouteServices::default()
         },
         token,

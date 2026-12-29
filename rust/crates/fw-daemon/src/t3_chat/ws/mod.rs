@@ -13,19 +13,12 @@
 //! API bearer, a scoped token, a legacy UI cookie, a paired device, a peer and a delegated
 //! run all fail that check when presented directly.
 //!
-//! # Before a route uses this: close `/v1/auth/init`
+//! # A login alone is not enough
 //!
-//! While Orbis login is off no request passes the check, but that alone does not keep an
-//! agent out. `POST /v1/auth/init` accepts the main API token or the legacy UI cookie over
-//! loopback and turns login on with a username and password the caller picks. It returns a
-//! session cookie when the request has an `Origin` or a session cookie, and otherwise the
-//! caller can log in with that password. Either way an API token becomes a
-//! `Browser::Session`, which [`human::HumanSession`] accepts.
-//!
-//! Before any HTTP route wires `HumanSession` (slice 0B-2), `/v1/auth/init` MUST require a
-//! local human confirmation that an API token cannot satisfy. Withholding the cookie is not
-//! enough. `http::auth::tests::auth_init_lets_an_api_token_reach_a_t3_chat_human_session`
-//! records the gap and must be inverted by that change.
+//! An agent holding the main API token could otherwise create the login itself, so
+//! [`human::HumanSession`] also needs an `OwnerSession`: proof that a person at this computer
+//! confirmed the owner. `/v1/auth/init` refuses to create a login without that confirmation.
+//! `http::auth::tests` pins both refusals.
 //!
 //! # Limits
 //!
@@ -40,11 +33,12 @@
 //! `secrets.answerRequest`, keyed by `turnItemId`. `runtime-request.respond` has no secret
 //! field, and this module rejects one that carries any. Do not put a secret in `answers`:
 //! T3 stores answers in the thread.
-#![cfg_attr(not(test), expect(dead_code, reason = "the approval routes that call this are a later slice"))]
 
 pub(crate) mod client;
 pub(crate) mod human;
 pub(crate) mod protocol;
+#[cfg(test)]
+pub(crate) mod loopback;
 #[cfg(test)]
 mod tests;
 

@@ -34,6 +34,70 @@ impl Ticket {
         })
     }
 
+    /// The phase of one exact attempt, without creating, extending or releasing a claim.
+    /// `None` means this journal has no such attempt. It says nothing about the effect.
+    pub(crate) fn inspect_root(
+        dir: &Path,
+        scope: &str,
+        id: &str,
+        expected_root: &str,
+    ) -> io::Result<Option<Phase>> {
+        if !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+            return Ok(None);
+        }
+        let key = digest(&(scope, id))?;
+        mutate(dir, |rows, _| {
+            let row = rows.iter().find(|row| row.key == key).cloned();
+            let row = row.map_or_else(|| archived(dir, &key), |row| Ok(Some(row)))?;
+            Ok((row.filter(|row| row.root == expected_root).map(|row| row.phase), false))
+        })
+    }
+
+    /// The phase of every claimed `ids` entry, whichever attempt holds the claim.
+    pub(crate) fn phases(
+        dir: &Path,
+        scope: &str,
+        ids: &[String],
+    ) -> io::Result<std::collections::HashMap<String, Phase>> {
+        if ids.is_empty() || !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+            return Ok(Default::default());
+        }
+        mutate(dir, |rows, _| {
+            let mut phases = std::collections::HashMap::new();
+            for id in ids {
+                let key = digest(&(scope, id))?;
+                let phase = match rows.iter().find(|row| row.key == key) {
+                    Some(row) => Some(row.phase),
+                    None => archived(dir, &key)?.map(|row| row.phase),
+                };
+                phases.extend(phase.map(|phase| (id.clone(), phase)));
+            }
+            Ok((phases, false))
+        })
+    }
+
+    /// Let normal expiry apply to confirmed claims whose request the owner of the request has
+    /// closed. An uncertain claim stays, because nothing has settled its outcome.
+    pub(crate) fn unpin(dir: &Path, scope: &str, ids: &[String]) -> io::Result<()> {
+        if ids.is_empty() || !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+            return Ok(());
+        }
+        let keys = ids
+            .iter()
+            .map(|id| digest(&(scope, id)))
+            .collect::<io::Result<std::collections::HashSet<_>>>()?;
+        mutate(dir, |rows, _| {
+            let mut changed = false;
+            for row in rows.iter_mut() {
+                if row.pinned && row.phase == Phase::Confirmed && keys.contains(&row.key) {
+                    row.pinned = false;
+                    changed = true;
+                }
+            }
+            Ok(((), changed))
+        })
+    }
+
     fn owned<'a>(&self, rows: &'a mut [Receipt]) -> io::Result<&'a mut Receipt> {
         rows.iter_mut()
             .find(|row| row.key == self.key && row.owner.epoch == self.epoch)

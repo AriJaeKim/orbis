@@ -543,7 +543,7 @@ fn is_remote_url(url: &str) -> bool {
     !host.is_empty() && !matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
 
-fn is_hidden_obfuscation_char(ch: char) -> bool {
+pub fn is_hidden_obfuscation_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}' | '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'

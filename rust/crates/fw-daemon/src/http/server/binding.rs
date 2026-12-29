@@ -60,6 +60,7 @@ impl LoopbackServer {
             dispatch_ledger: None,
             secrets_prompt: Arc::new(SecretPromptStore::new()),
             owner_gate: Arc::new(crate::auth_store::owner::LocalOwnerGate::new()?),
+            t3_pending: Arc::new(crate::t3_pending::T3Pending::new()),
             open_requests: Default::default(),
             preview_sessions: PreviewSessionStore::new(),
             shutdown: Arc::new(AtomicBool::new(false)),

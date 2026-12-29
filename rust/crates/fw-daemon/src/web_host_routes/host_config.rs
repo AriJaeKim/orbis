@@ -396,6 +396,13 @@ impl WebHostConfig {
         self
     }
 
+    /// The daemon's state directory, which also holds the login.
+    #[must_use]
+    pub fn with_core_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.core_dir = Some(dir.into());
+        self
+    }
+
     #[must_use]
     pub fn with_web_ui_index_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.web_ui_index_path = Some(path.into());

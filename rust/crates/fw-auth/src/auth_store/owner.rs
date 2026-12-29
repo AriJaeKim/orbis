@@ -130,6 +130,17 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A MAC under this installation's secret, separate for each `purpose`. Use it to compare values
+/// that a plain hash would let someone guess.
+pub fn installation_mac(root: &Path, purpose: &[u8], message: &[u8]) -> io::Result<Hash> {
+    let store = Transaction::load(root)?;
+    let derived = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &*store.key), purpose);
+    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref()), message)
+        .as_ref()
+        .try_into()
+        .map_err(|_| invalid("bad mac"))
+}
+
 /// Username and password rules for a confirmed owner. The password is never changed.
 pub fn valid_account(username: &str, password: &str) -> bool {
     !username.trim().is_empty()

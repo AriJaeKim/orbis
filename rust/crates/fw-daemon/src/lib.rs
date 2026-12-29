@@ -167,6 +167,7 @@ mod storage;
 pub mod store_registry;
 pub mod subprocess_runner;
 mod t3_integration;
+mod t3_pending;
 mod t3_provider;
 #[cfg(test)]
 mod test_owner;

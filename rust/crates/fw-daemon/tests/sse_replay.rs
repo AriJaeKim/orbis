@@ -1,4 +1,5 @@
 //! Event replay (T1-T9) and open-request re-delivery (O1-O14) on `/v1/events/stream`.
+use fw_auth::auth_store::{self, AuthResult, owner};
 use fw_daemon::{
     approval_inbox::{
         APPROVAL_INBOX_FILE_NAME, ApprovalCategory, ApprovalInboxStore, ApprovalRisk,
@@ -12,6 +13,7 @@ use fw_daemon::{
         SSE_STREAM_PATH, SequencedEvent, StreamConfig, StreamExit, StreamResetReason,
         serve_sse_stream,
     },
+    web_host_routes::WebHostConfig,
 };
 use serde_json::{Value, json};
 use std::{
@@ -33,6 +35,18 @@ const EMPTY: &str = concat!(
     "\"approvals\":{\"status\":\"ok\",\"truncated\":false,\"items\":[]},",
     "\"secrets\":{\"status\":\"ok\",\"truncated\":false,\"items\":[]}}\n\n",
 );
+
+/// Stands in for the operating system's owner check.
+struct Person;
+impl owner::OwnerVerifier for Person {
+    fn confirm(&self, _: &owner::ConfirmRequest<'_>) -> Result<owner::VerifiedOwner, owner::ConfirmError> {
+        Ok(owner::VerifiedOwner {
+            principal: [7; auth_store::DIGEST_BYTES],
+            username: "owner".into(),
+            password: zeroize::Zeroizing::new("typed in the test dialog".into()),
+        })
+    }
+}
 
 struct Daemon {
     addr: SocketAddr,
@@ -71,7 +85,10 @@ impl Daemon {
             write_timeout: Duration::from_secs(2),
         };
         let server = LoopbackServer::bind_with_events(0, token, bus.clone(), stream).unwrap();
-        let server = attach(server, &dir);
+        let index = dir.join("index.html");
+        fs::write(&index, "<!doctype html>").unwrap();
+        let web = WebHostConfig::new().with_web_ui_index_path(index).with_core_dir(&dir);
+        let server = attach(server.with_web_host(web), &dir);
         let addr = server.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -103,11 +120,32 @@ impl Daemon {
     }
 
     fn send(&self, method: &str, target: &str, headers: &str, body: &str) -> (String, String) {
+        self.send_as(&format!("Authorization: Bearer {TOKEN}\r\n"), method, target, headers, body)
+    }
+
+    /// Turn login on and return the owner's headers.
+    fn owner(&self) -> String {
+        let (origin, environment) = (format!("http://{}", self.addr), Default::default());
+        let gate = owner::LocalOwnerGate::new().unwrap();
+        let code = gate.confirm_init(&Person, &self.dir, environment, &origin).unwrap();
+        let (username, password) = ("owner", "typed in the test dialog");
+        owner::init_confirmed(&gate, owner::InitBinding {
+            root: &self.dir, environment, origin: &origin, username, password, confirmation_code: &code,
+        })
+        .unwrap();
+        let now_s = now_ms() as u64 / 1_000;
+        let granted = auth_store::login(&self.dir, environment, "127.0.0.1", now_s, username, password, false).unwrap();
+        let AuthResult::Granted(session) = granted else { panic!("login refused") };
+        format!("Cookie: fw_session={session}\r\nOrigin: {origin}\r\n")
+    }
+
+    fn send_as(&self, who: &str, method: &str, target: &str, headers: &str, body: &str) -> (String, String) {
         let mut stream = TcpStream::connect(self.addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         write!(
             stream,
-            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\n{who}{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            self.addr,
             body.len()
         )
         .unwrap();
@@ -522,7 +560,10 @@ fn o6_a_closed_secret_request_leaves_the_set() {
     let second = daemon.secret("second");
     let mut frames = daemon.open("", None);
     assert_eq!(ids(&frames.open_requests()["secrets"], "request_id"), [&first, &second].map(String::from));
-    let (head, _) = daemon.send("POST", &format!("/v1/secrets/{first}/cancel"), "", "{}");
+    let cancel = format!("/v1/secrets/{first}/cancel");
+    let (head, _) = daemon.send("POST", &cancel, "", "{}");
+    assert!(head.starts_with("HTTP/1.1 403"), "only the owner cancels: {head}");
+    let (head, _) = daemon.send_as(&daemon.owner(), "POST", &cancel, "", "{}");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(ids(&frames.open_requests()["secrets"], "request_id"), [second]);
 }
@@ -654,7 +695,7 @@ fn o13_references_match_the_canonical_routes() {
         assert_eq!(ids(&payload["secrets"], "request_id"), std::slice::from_ref(&secret));
         let (_, approvals) = daemon.send("GET", "/v1/approvals", "", "");
         assert!(approvals.contains(&approval), "{approvals}");
-        let (_, secrets) = daemon.send("GET", "/v1/secrets/pending", "", "");
+        let (_, secrets) = daemon.send_as(&daemon.owner(), "GET", "/v1/secrets/pending", "", "");
         assert!(secrets.contains(&secret), "{secrets}");
     }
     // Without a state directory there is no inbox to read.

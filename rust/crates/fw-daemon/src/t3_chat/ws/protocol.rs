@@ -99,6 +99,7 @@ impl Respond {
     }
 
     /// Decode a command under the same rules the constructors apply.
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Failure> {
         strict::<Self>(bytes, MAX_FRAME).ok_or(Failure::Invalid)?.checked()
     }
@@ -133,6 +134,11 @@ impl Respond {
         (request && reply && valid(&self.command_id) && valid(&self.thread_id))
             .then_some(self)
             .ok_or(Failure::Invalid)
+    }
+
+    /// Whether the command fits in one frame. Check this before reserving anything.
+    pub(crate) fn fits(&self) -> bool {
+        self.frame().is_ok()
     }
 
     /// The RPC request frame for this command.

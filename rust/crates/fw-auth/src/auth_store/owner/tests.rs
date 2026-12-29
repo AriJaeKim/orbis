@@ -236,3 +236,21 @@ fn a_missing_verifier_or_a_bad_account_confirms_nothing() {
     assert_eq!(rekey, Err(InitError::Unavailable));
     assert!(owner(&root, log_in(&root, PASS)).is_none());
 }
+
+#[test]
+fn an_installation_mac_depends_on_the_installation_purpose_and_message() {
+    let made = || {
+        let (root, gate) = (root(), LocalOwnerGate::new().unwrap());
+        let code = arm(&gate, &root);
+        init_confirmed(&gate, binding(&root, &code)).unwrap();
+        root
+    };
+    let (one, two) = (made(), made());
+    let mac = |root: &Path, purpose: &[u8], message: &[u8]| installation_mac(root, purpose, message).unwrap();
+    let first = mac(&one, b"purpose", b"message");
+    assert_eq!(first, mac(&one, b"purpose", b"message"));
+    for other in [mac(&two, b"purpose", b"message"), mac(&one, b"other", b"message"), mac(&one, b"purpose", b"other")] {
+        assert_ne!(first, other);
+    }
+    assert!(installation_mac(&root(), b"purpose", b"message").is_err(), "no login, no secret");
+}

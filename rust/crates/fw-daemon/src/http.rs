@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod api_sunset;
+mod approval_routes;
 mod auth;
 mod delegate_schema;
 mod dispatch_pool;
@@ -373,6 +374,7 @@ pub struct LoopbackServer {
     dispatch_ledger: Option<DispatchLedgerStore>,
     secrets_prompt: Arc<SecretPromptStore>,
     owner_gate: Arc<crate::auth_store::owner::LocalOwnerGate>,
+    t3_pending: Arc<crate::t3_pending::T3Pending>,
     /// Built on the first event stream, after every builder method has run.
     open_requests: std::sync::OnceLock<Arc<crate::sse::OpenRequestHub>>,
     preview_sessions: PreviewSessionStore,

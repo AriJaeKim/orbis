@@ -343,3 +343,31 @@ fn runtime_request_routes_create_list_cancel_and_consume() {
     assert_eq!(stale.status, 409);
     assert_eq!(body_json(&stale)["error"]["code"], "approval_cancelled");
 }
+
+#[test]
+fn a_t3_request_never_becomes_a_native_one() {
+    let s = ApprovalInboxStore::new(temp_root("fw-rt-t3"));
+    let card = format!("t3r-{}", "a".repeat(48));
+    let new = json!({
+        "kind": "approval", "category": "prod_deploy", "risk": "high",
+        "title": "Deploy", "requested_by": "run-worker",
+        "prompt_id": "prompt-1", "run_id": "run-1", "action_sha256": SHA_A,
+    });
+    for field in ["requested_by", "thread_id", "prompt_id", "run_id"] {
+        for id in ["runtime-request:fixture", card.as_str()] {
+            let mut body = new.clone();
+            body[field] = id.into();
+            let refused = respond_runtime_requests("POST", None, body.to_string().as_bytes(), Some(&s), NOW_MS);
+            assert_eq!(refused.status, 400, "{field}");
+            assert_eq!(body_json(&refused)["error"]["code"], "t3_request_not_allowed", "{field}");
+        }
+    }
+    let consume = json!({"prompt_id": "prompt-1", "run_id": "run-1", "action_sha256": SHA_A}).to_string();
+    let cancel = json!({"reason": "run_cancelled"}).to_string();
+    for (action, body) in [(RuntimeRequestAction::Consume, &consume), (RuntimeRequestAction::Cancel, &cancel)] {
+        let refused = respond_runtime_request_action("POST", None, &card, action, body.as_bytes(), Some(&s), NOW_MS);
+        assert!(matches!(refused.status, 400 | 404), "{action:?}: {}", refused.status);
+    }
+    assert!(s.list_pending().unwrap().is_empty());
+    assert_eq!(respond_runtime_requests("POST", None, new.to_string().as_bytes(), Some(&s), NOW_MS).status, 201);
+}

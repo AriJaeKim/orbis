@@ -2,12 +2,12 @@ use super::{
     Failure,
     client::{Target, respond, respond_by},
     human::HumanSession,
+    loopback::*,
     protocol::{self, Answer, Decision, MAX_FRAME, MAX_TICKET, Receipt, Respond},
 };
 use crate::{
     http::{BearerToken, parse_head},
     native_harness::SecretValue,
-    preview_routes::snapshot_ws::ws_accept_key,
     storage::tests::TempDir,
 };
 use chrono::Utc;
@@ -18,10 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
     path::Path,
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -29,8 +26,6 @@ const BEARER: &str = "0123456789abcdef0123456789abcdef";
 const NOW: u64 = 1_000;
 const THREAD: &str = "mcp:launch:1";
 const REQUEST: &str = "runtime-request:codex%3A1";
-const RECEIPT: &str = r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":42}}}"#;
-const PONG: &str = r#"{"_tag":"Pong"}"#;
 
 fn approval() -> Respond {
     Respond::approval("orbis:1", THREAD, REQUEST, Decision::Accept, None).unwrap()
@@ -230,126 +225,6 @@ fn only_a_clear_result_for_our_request_is_a_receipt() {
     }
 }
 
-/// Handles one connection and returns what the client asked for.
-type Step = Box<dyn FnOnce(TcpStream) -> String + Send>;
-type Served = JoinHandle<(TcpListener, Vec<String>)>;
-
-fn serve(steps: Vec<Step>) -> (u16, Served) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    let handle = thread::spawn(move || {
-        let log = steps.into_iter().map(|step| step(accept(&listener))).collect();
-        (listener, log)
-    });
-    (port, handle)
-}
-
-fn accept(listener: &TcpListener) -> TcpStream {
-    let until = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < until {
-        if let Ok((stream, _)) = listener.accept() {
-            stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            return stream;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    panic!("missing loopback request")
-}
-
-/// The log, after checking that the client opened no further connection.
-fn finish(served: Served) -> Vec<String> {
-    let (listener, log) = served.join().unwrap();
-    assert!(listener.accept().is_err(), "unexpected connection after {log:?}");
-    log
-}
-
-fn head(stream: &TcpStream) -> Vec<String> {
-    BufReader::new(stream).lines().map(Result::unwrap).take_while(|line| !line.is_empty()).collect()
-}
-
-fn http(status: u16, body: String) -> Step {
-    Box::new(move |mut stream| {
-        let lines = head(&stream);
-        assert!(lines.iter().any(|l| l == "Authorization: Bearer t3-session"), "{lines:?}");
-        let length = body.len();
-        write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}")
-            .unwrap();
-        lines[0].clone()
-    })
-}
-
-fn issue(ticket: &str) -> Step {
-    http(200, json!({"ticket":ticket, "expiresAt":Utc::now() + chrono::Duration::minutes(5)}).to_string())
-}
-
-fn refuse_upgrade() -> Step {
-    Box::new(|mut stream| {
-        let lines = head(&stream);
-        stream.write_all(b"HTTP/1.1 503 X\r\nContent-Length: 0\r\n\r\n").unwrap();
-        lines[0].clone()
-    })
-}
-
-/// Upgrade, read one command, then send `replies`. `hold` waits for the client to leave.
-fn socket(replies: Vec<String>, hold: bool) -> Step {
-    Box::new(move |mut stream| {
-        let lines = head(&stream);
-        assert!(!lines.iter().any(|l| l.to_ascii_lowercase().starts_with("authorization:")));
-        let key = lines.iter().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
-        write!(stream, "HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-            ws_accept_key(key)).unwrap();
-        let Some(command) = command(&mut stream) else {
-            return format!("{} without a command", lines[0]);
-        };
-        assert_eq!(command["payload"], approval_json());
-        for reply in replies {
-            // The client may leave before it has read an oversized frame.
-            let _ = stream.write_all(&frame(&reply));
-        }
-        if hold {
-            let _ = stream.read_to_end(&mut Vec::new());
-        }
-        lines[0].clone()
-    })
-}
-
-fn command(stream: &mut TcpStream) -> Option<Value> {
-    let mut start = [0; 2];
-    stream.read_exact(&mut start).ok()?;
-    assert_eq!((start[0], start[1] & 0x80), (0x81, 0x80));
-    let mut length = usize::from(start[1] & 0x7f);
-    if length == 126 {
-        let mut long = [0; 2];
-        stream.read_exact(&mut long).unwrap();
-        length = u16::from_be_bytes(long).into();
-    }
-    let mut data = vec![0; length + 4];
-    stream.read_exact(&mut data).unwrap();
-    let (mask, body) = data.split_at_mut(4);
-    body.iter_mut().zip(mask.iter().cycle()).for_each(|(b, m)| *b ^= m);
-    Some(serde_json::from_slice(body).unwrap())
-}
-
-fn frame(text: &str) -> Vec<u8> {
-    let mut out = vec![0x81, 127];
-    out.extend((text.len() as u64).to_be_bytes());
-    out.extend(text.as_bytes());
-    out
-}
-
-fn runtime(port: u16) -> TempDir {
-    let dir = TempDir::new("t3-ws");
-    write_runtime(dir.path(), port, 1);
-    dir
-}
-
-fn write_runtime(dir: &Path, port: u16, pid: u32) {
-    let data = json!({"port":port, "origin":format!("http://127.0.0.1:{port}"), "pid":pid});
-    std::fs::write(dir.join("server-runtime.json"), data.to_string()).unwrap();
-}
-
 fn send(port: u16, dir: &Path, recheck: bool, timeout: Duration) -> Result<Receipt, Failure> {
     let session = SecretValue::new("t3-session").unwrap();
     let target = Target { dir, port, session: &session };
@@ -357,17 +232,10 @@ fn send(port: u16, dir: &Path, recheck: bool, timeout: Duration) -> Result<Recei
 }
 
 const LONG: Duration = Duration::from_secs(10);
-const BOUND: &str = "POST /api/auth/websocket-ticket/rpc HTTP/1.1";
-const PLAIN: &str = "POST /api/auth/websocket-ticket HTTP/1.1";
-
-fn upgrade(ticket: &str) -> String {
-    format!("GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1")
-}
-
 #[test]
 fn a_ticket_opens_one_socket_that_carries_the_answer() {
     let replies = vec![PONG.into(), RECEIPT.into()];
-    let (port, served) = serve(vec![issue("one"), socket(replies, true)]);
+    let (port, served) = serve(vec![issue("one"), socket(approval_json(), replies, true)]);
     let dir = runtime(port);
     let session = SecretValue::new("t3-session").unwrap();
     let target = Target { dir: dir.path(), port, session: &session };
@@ -377,7 +245,7 @@ fn a_ticket_opens_one_socket_that_carries_the_answer() {
 
 #[test]
 fn an_older_t3_without_bound_tickets_uses_the_plain_path() {
-    let steps = vec![http(404, "{}".into()), issue("plain"), socket(vec![RECEIPT.into()], true)];
+    let steps = vec![http(404, "{}".into()), issue("plain"), socket(approval_json(), vec![RECEIPT.into()], true)];
     let (port, served) = serve(steps);
     let dir = runtime(port);
     assert_eq!(send(port, dir.path(), true, LONG), Ok(Receipt { sequence: 42 }));
@@ -403,7 +271,7 @@ fn a_failed_ticket_exchange_never_opens_a_socket() {
 
 #[test]
 fn reconnecting_needs_a_new_ticket_and_stops_after_two_sockets() {
-    let steps = vec![issue("one"), refuse_upgrade(), issue("two"), socket(vec![RECEIPT.into()], true)];
+    let steps = vec![issue("one"), refuse_upgrade(), issue("two"), socket(approval_json(), vec![RECEIPT.into()], true)];
     let (port, served) = serve(steps);
     let dir = runtime(port);
     assert_eq!(send(port, dir.path(), true, LONG), Ok(Receipt { sequence: 42 }));
@@ -426,7 +294,7 @@ fn a_sent_command_without_a_clear_result_is_unconfirmed_and_never_resent() {
         ("oversized", vec![format!("{RECEIPT}{}", " ".repeat(MAX_FRAME))], true, LONG),
         ("another request", vec![RECEIPT.replace(r#""1""#, r#""2""#)], true, LONG),
     ] {
-        let (port, served) = serve(vec![issue("one"), socket(replies, hold)]);
+        let (port, served) = serve(vec![issue("one"), socket(approval_json(), replies, hold)]);
         let dir = runtime(port);
         assert_eq!(send(port, dir.path(), true, timeout), Err(Failure::Unconfirmed), "{name}");
         assert_eq!(finish(served), [BOUND.to_owned(), upgrade("one")], "{name}");
@@ -436,7 +304,7 @@ fn a_sent_command_without_a_clear_result_is_unconfirmed_and_never_resent() {
 #[test]
 fn a_changed_runtime_or_request_stops_before_the_command() {
     let unsent = format!("{} without a command", upgrade("one"));
-    let (port, served) = serve(vec![issue("one"), socket(vec![], true)]);
+    let (port, served) = serve(vec![issue("one"), socket(approval_json(), vec![], true)]);
     let dir = runtime(port);
     assert_eq!(send(port, dir.path(), false, LONG), Err(Failure::Withdrawn));
     assert_eq!(finish(served), [BOUND, &unsent]);
@@ -447,7 +315,7 @@ fn a_changed_runtime_or_request_stops_before_the_command() {
         write_runtime(&file, stream.local_addr().unwrap().port(), 2);
         issue("one")(stream)
     });
-    let (port, served) = serve(vec![restart, socket(vec![], true)]);
+    let (port, served) = serve(vec![restart, socket(approval_json(), vec![], true)]);
     write_runtime(dir.path(), port, 1);
     assert_eq!(send(port, dir.path(), true, LONG), Err(Failure::RuntimeChanged));
     assert_eq!(finish(served), [BOUND, &unsent]);

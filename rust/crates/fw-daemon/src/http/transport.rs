@@ -2,6 +2,7 @@
 use super::{Head, auth, authority, is_strict_loopback_host};
 use std::net::{IpAddr, SocketAddr};
 
+#[derive(Clone, Copy)]
 pub(super) struct VerifiedTransport {
     peer: Option<IpAddr>,
     listener_port: Option<u16>,
@@ -28,6 +29,11 @@ impl VerifiedTransport {
                 host.port.or(Some(default_port(self.tls))) == self.listener_port
             })
             && !auth::has_forwarded_or_tailscale_header(head_bytes)
+    }
+
+    /// Whether this listener ended the sender's TLS itself, with no proxy in between.
+    pub(super) fn is_direct_tls(&self, head_bytes: &[u8]) -> bool {
+        self.tls && self.peer.is_some() && !auth::has_forwarded_or_tailscale_header(head_bytes)
     }
 }
 

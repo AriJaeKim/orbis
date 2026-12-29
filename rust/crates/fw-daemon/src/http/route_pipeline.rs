@@ -64,6 +64,20 @@ pub(super) fn route_full(
         .is_some();
     let remote_or_forwarded = peer_verify::is_remote_or_forwarded(source == "loopback", &head, raw);
     let mut verified = None;
+    #[cfg(test)]
+    let (owner_side, ungated) = (services.owner, services.ungated_secrets && resource(head.path).is_some_and(is_secrets_prompt_resource));
+    #[cfg(not(test))]
+    let (owner_side, ungated) = (None::<(&transport::VerifiedTransport, &crate::t3_pending::T3Pending)>, false);
+    let unverified = transport::VerifiedTransport::unverified();
+    let caller = approval_routes::Caller {
+        head: &head, head_bytes: &raw[..head.body_start], token, auth_root: root, environment,
+        transport: owner_side.map_or(&unverified, |(transport, _)| transport),
+        cookie_ui: web_host_cookie_auth, now_s: &|| seconds,
+    };
+    let owner_services = approval_routes::Services {
+        state_dir: panels::state_dir(None, services.live_services, services.modular_choices, services.rag_policy),
+        live: services.live_services, pending: owner_side.map(|(_, pending)| pending), halted: &|| false,
+    };
     let mut response = match preflight_head(
         &head,
         token,
@@ -79,6 +93,8 @@ pub(super) fn route_full(
                 && head.body.len() as u64 != n
             {
                 error(400, "malformed_request")
+            } else if let (false, Err(refused)) = (ungated, caller.admit(res)) {
+                refused
             } else if let Err(response) =
                 peer_verify::guard(services.toggles, Some(res), &head, raw, remote_or_forwarded, token)
                     .map(|peer| verified = peer)
@@ -104,6 +120,8 @@ pub(super) fn route_full(
                 respond_hook_timers(res, &head, services.hook_timers, now)
             } else if is_secrets_prompt_resource(res) {
                 respond_secrets_prompt(res, &head, services.secrets_prompt, None, now)
+            } else if let Some(answered) = approval_routes::dispatch(res, &caller, &owner_services) {
+                answered
             } else {
                 respond_preflighted(
                     res,
@@ -155,7 +173,9 @@ pub(super) fn route_full(
         }
         Err(r) => preflight::browser_rejection(r, &head, token, web_host_cookie_auth),
     };
-    encode_api_json(&head, &mut response);
+    if !resource(head.path).is_some_and(|res| approval_routes::is_private(res, token)) {
+        encode_api_json(&head, &mut response);
+    }
     peer_verify::seal_reply(services.toggles, verified.as_ref(), &head, &mut response);
     api_sunset::annotate(&mut response, head.path);
     // HEAD never carries a body, errors included; Content-Length still describes GET.

@@ -38,7 +38,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
         | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe
-        | Resource::T3Send(_) | Resource::T3Threads | Resource::Transcribe
+        | Resource::T3Send(_) | Resource::ApprovalRespond(_) | Resource::T3Threads | Resource::Transcribe
         | Resource::UpdaterCheck | Resource::Verify | Resource::WorktreePrune => WorkKind::Job,
         // These wait for a person or another agent, and the client repeats them.
         // The emergency stop must stay usable while a restart drains.
@@ -46,7 +46,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
             return None;
         }
         // Reads, settings, and requests that end or feed running work.
-        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
+        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::ApprovalCheck(_) | Resource::RuntimeRequests
         | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks
         | Resource::Skills | Resource::UiTheme | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
         | Resource::RagTelemetry | Resource::TeamRoster
@@ -203,6 +203,8 @@ mod tests {
             (Resource::RagRebuild, WorkKind::Job),
             (Resource::RagSync, WorkKind::Job),
             (Resource::T3Send("t"), WorkKind::Job),
+            (Resource::ApprovalRespond("t"), WorkKind::Job),
+            (Resource::ApprovalCheck("t"), WorkKind::Callback),
             (Resource::T3Threads, WorkKind::Job),
             (Resource::PrCiRerun("p"), WorkKind::Job),
             (Resource::MergeTrainBuild, WorkKind::Job),

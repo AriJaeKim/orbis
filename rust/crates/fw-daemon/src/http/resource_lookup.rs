@@ -28,6 +28,18 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     {
         return Some(Resource::ApprovalDecide(id));
     }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::APPROVAL_INBOX_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/respond"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::ApprovalRespond(id));
+    }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::APPROVAL_INBOX_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/check"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::ApprovalCheck(id));
+    }
     if let Some(id) = path.strip_prefix(crate::approval_inbox::RUNTIME_REQUESTS_PATH)
         .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/cancel"))
         .filter(|s| !s.is_empty() && !s.contains('/'))

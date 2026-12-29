@@ -7,7 +7,7 @@ mod estop_input;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Resource<'a> {
     Approvals,
-    ApprovalDecide(&'a str),
+    ApprovalDecide(&'a str), ApprovalRespond(&'a str), ApprovalCheck(&'a str),
     RuntimeRequests,
     RuntimeRequestCancel(&'a str),
     RuntimeRequestConsume(&'a str),
@@ -389,7 +389,7 @@ impl Resource<'_> {
             self,
             Self::DispatchEvaluate | Self::Delegates | Self::WakePoll
                 | Self::ScheduleRun(_) | Self::HookTimerRun(_) | Self::WebPrompt
-                | Self::HarnessPrompt | Self::T3Threads | Self::T3Send(_)
+                | Self::HarnessPrompt | Self::T3Threads | Self::T3Send(_) | Self::ApprovalRespond(_)
                 | Self::CoachTick | Self::CustomScriptRun(_) | Self::ColabStart
                 | Self::AdHocThreads | Self::Transcribe | Self::ModelRefresh | Self::RegistryProbe
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify

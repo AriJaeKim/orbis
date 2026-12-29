@@ -23,6 +23,7 @@ impl LoopbackServer {
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
         let peer_ip = source.clone();
+        let transport = transport::VerifiedTransport::socket(peer, self.listener.local_addr().ok(), secure);
         use fw_core::trace_context::{Hop, Span, TraceContext};
         let _trace = Span::start(Hop::Daemon, TraceContext::from_headers(&raw));
         let mut parsed = parse_head(&raw);
@@ -77,7 +78,6 @@ impl LoopbackServer {
                     }
                 };
                 let seconds = Utc::now().timestamp().max(0) as u64;
-                let transport = transport::VerifiedTransport::socket(peer, self.listener.local_addr().ok(), secure);
                 let local = auth::Local { transport: &transport, gate: Some(&self.owner_gate) };
                 let response = auth::respond(
                     &raw, root, &source, seconds, &local, self.environment, self.token.as_ref(),
@@ -125,6 +125,9 @@ impl LoopbackServer {
                 Ok(res) => {
                     let remote = peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), &head, &raw);
                     if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, remote, request_token, &mut stream) { return; }
+                    if let Err(response) = self.owner_caller(&head, &raw, request_token, root, &transport).admit(res) {
+                        return reject_from_head(&mut stream, &response);
+                    }
                     if res == Resource::HarnessPrompt
                         && (self.harness.is_none() || self.token.is_none())
                     {
@@ -482,6 +485,13 @@ impl LoopbackServer {
                 }
                 return;
             }
+            // The login may have ended while the body arrived.
+            if let Err(response) = self.owner_caller(&head, &raw, request_token, root, &transport).admit(res) {
+                return write_response(&mut stream, response);
+            }
+            if matches!(res, Resource::ApprovalRespond(_)) {
+                return self.serve_owner_reply(stream, conn_slot, raw, request_token, root, transport);
+            }
             if res == Resource::SecretsRequest {
                 let Some(slot) =
                     try_acquire_slot(&self.active_secret_waits, MAX_CONCURRENT_SECRET_WAITS)
@@ -708,6 +718,8 @@ impl LoopbackServer {
                 respond_schedules(res, &head, Some(&self.schedules), Utc::now())
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, Some(&self.hook_timers), Utc::now())
+            } else if let Some(answered) = self.respond_owner(res, &self.owner_caller(&head, &raw, request_token, root, &transport)) {
+                answered
             } else if is_secrets_prompt_resource(res) {
                 respond_secrets_prompt(
                     res,
@@ -767,7 +779,7 @@ impl LoopbackServer {
                 )
             };
             drop(removal);
-            encode_api_json(&head, &mut response);
+            if !approval_routes::is_private(res, request_token) { encode_api_json(&head, &mut response); }
             peer_verify::seal_reply(self.toggles.as_ref(), verified.as_ref(), &head, &mut response);
             if is_head {
                 response.body.clear();
