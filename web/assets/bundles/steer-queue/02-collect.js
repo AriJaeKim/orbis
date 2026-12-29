@@ -392,6 +392,7 @@
   window.__fwSteerQueuePref = () => sendMode;
   window.__fwSteerQueue = {
     isFullAccessT3, showT3QueueFallback, clearT3QueueFallback,
+    fallbackToken: () => fallbackChat?.token ?? null,
     addFollowUp, addLateSteer, rememberSteer, matchesReceipt, trackSteer, sweep, currentKey, isRunHere,
     render: () => { render(); if (needsActivePoll()) scheduleRunPoll(); else stopRunPoll(); },
     tryDrain, onStateChange, isPolling: () => runPollTimer !== null

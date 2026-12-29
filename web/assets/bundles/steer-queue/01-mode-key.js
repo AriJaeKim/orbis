@@ -280,7 +280,7 @@
     }
     const canSteerFn = typeof window.__fwOrchSteer === "function" && !preparing;
     if (fullAccess) {
-      altBtn.hidden = sendMode === "queue";
+      altBtn.hidden = fallback || sendMode === "queue";
       altBtn.textContent = "Send as Queue";
       altBtn.title = "Queue this message for after the current turn";
       altBtn.disabled = uploading || (!hasText && !hasAttach);

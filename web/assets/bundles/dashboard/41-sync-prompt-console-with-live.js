@@ -127,6 +127,7 @@
   function initPromptConsoleUi() {
     $("orbitPromptInput")?.addEventListener("input", ({ currentTarget }) => {
       currentTarget.fwRevision = (currentTarget.fwRevision || 0) + 1;
+      window.__fwSteerQueue?.render?.();
     });
     const copyBtn = $("pcCopyBtn");
     if (copyBtn) {
@@ -221,8 +222,8 @@
       return { ok: false, error: "empty_prompt" };
     }
     if (t3) {
-      const ok = await sendT3Draft(t3, prompt, sentAttachments, !fromOrbit && ta ? [ta] : [],
-        undefined, fromOrbit ? clearSubmittedOrbit : undefined);
+      const ok = await sendT3Draft(t3, prompt, orbitInput ? [] : sentAttachments, !fromOrbit && ta ? [ta] : [],
+        undefined, orbitInput);
       return { ok, handled: true };
     }
     if (!prompt) prompt = "Review the attached files.";

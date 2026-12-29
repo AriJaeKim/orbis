@@ -300,34 +300,94 @@ test("explicit Steer keeps text and attachments until Queue is confirmed", async
   assert.equal(m.state.attachments.length, 0);
 });
 
-test("Orbit fallback queues the submitted payload and clears only its unchanged draft on receipt", async () => {
+test("Queue reads edited Chats text and restores the alternate button", async () => {
+  const m = t3Composer();
+  press(m);
+  assert.equal(m.altBtn.hidden, true);
+  m.setDraft("Edited");
+  m.banner().children[1].click();
+  await settle();
+  assert.equal(m.posts[0].message, "Edited");
+  assert.equal(m.altBtn.hidden, false);
+});
+
+test("clearing Chats dismisses the banner and a stale click sends nothing", () => {
+  const m = t3Composer();
+  press(m);
+  const banner = m.banner();
+  m.setDraft("  ");
+  assert.equal(banner.hidden, true);
+  assert.equal(m.altBtn.hidden, false);
+  banner.children[1].click();
+  assert.deepEqual(m.posts, []);
+});
+
+test("Queue excludes withdrawn uploads and dismisses on last attachment removal", async () => {
+  const m = t3Composer();
+  const keep = { upload_id: "keep" };
+  m.setAttachments([{ upload_id: "withdrawn" }, keep]);
+  press(m);
+  m.setAttachments([keep]);
+  m.banner().children[1].click();
+  await settle();
+  assert.deepEqual(Array.from(m.posts[0].files), [keep]);
+  m.setAttachments([keep]);
+  press(m);
+  assert.equal(m.banner().hidden, false);
+  m.setAttachments([]);
+  assert.equal(m.banner().hidden, true);
+});
+
+test("an earlier Queue receipt cannot dismiss a newer Steer on the same chat", async () => {
+  const m = t3Composer();
+  let finish;
+  m.win.__fwReplyT3 = () => new Promise(resolve => { finish = resolve; });
+  press(m);
+  m.banner().children[1].click();
+  // Resubmitting identical text still creates a distinct banner.
+  press(m);
+  finish(true);
+  await settle();
+  assert.equal(m.banner().hidden, false);
+  assert.equal(m.banner().children[1].disabled, false);
+  assert.equal(m.draft.value, "Keep the draft");
+});
+
+test("Orbit mounts by its input, reads live text and leaves Chats uploads alone", async () => {
   for (const retyped of [false, true]) {
     const m = t3Composer();
-    const orbit = { value: " Orbit prompt ", fwRevision: 1 };
-    const file = { upload_id: "original" };
-    const later = { upload_id: "later" };
+    const orbit = { value: "Original", fwRevision: 1 };
+    const mount = m.ctx.document.createElement("div");
+    const file = { upload_id: "chats-only" };
     m.setAttachments([file]);
-    m.ctx.$ = id => id === "orbitPromptInput" ? orbit : m.ctx.document.getElementById(id);
+    m.ctx.$ = id => id === "orbitPromptInput" ? orbit :
+      id === "orbitPrompterBar" ? mount : m.ctx.document.getElementById(id);
     vm.runInContext(section("async function submitComposer(", 'if (!prompt) prompt = "Review the attached files."') + "}", m.ctx);
     assert.equal((await m.ctx.submitComposer(orbit.value)).ok, false);
-    assert.deepEqual(m.posts, []);
-    m.setAttachments([file, later]);
-    if (retyped) orbit.fwRevision++;
+    assert.equal(m.banner(), undefined);
+    const banner = mount.children[0];
+    assert.equal(banner.hidden, false);
+    orbit.value = " Edited ";
+    orbit.fwRevision++;
     let confirm;
     m.win.__fwReplyT3 = (chat, text, files, mode) => {
       m.posts.push({ id: chat.id, text, files: Array.from(files), mode });
       return new Promise(resolve => { confirm = resolve; });
     };
-    m.banner().children[1].click();
-    assert.deepEqual(m.posts, [{ id: "one", text: "Orbit prompt", files: [file], mode: "queue" }]);
-    assert.equal(orbit.value, " Orbit prompt ");
-    assert.deepEqual(m.state.attachments, [file, later]);
+    banner.children[1].click();
+    assert.deepEqual(m.posts, [{ id: "one", text: "Edited", files: [], mode: "queue" }]);
+    if (retyped) orbit.fwRevision++;
     confirm(true);
     await settle();
-    assert.equal(orbit.value, retyped ? " Orbit prompt " : "");
+    assert.equal(orbit.value, retyped ? " Edited " : "");
     assert.equal(m.draft.value, "Keep the draft");
-    assert.deepEqual(m.state.attachments, [later]);
-    assert.equal(m.banner().hidden, true);
+    assert.deepEqual(m.state.attachments, [file]);
+    assert.equal(banner.hidden, true);
+    press(m);
+    assert.equal(m.bar.id, "fwSteerQueueBar");
+    assert.equal(m.banner(), banner);
+    banner.children[2].click();
+    assert.equal(m.altBtn.hidden, false);
   }
 });
 

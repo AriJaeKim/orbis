@@ -4,7 +4,8 @@
 
   let fallbackChat = null;
   const sending = new Set();
-  let mounted = false;
+  let mounted = null;
+  let submissionId = 0;
   const banner = document.createElement("div");
   banner.className = "fw-sq-t3-fallback";
   banner.dataset.fwT3SteerFallback = "";
@@ -25,7 +26,8 @@
   dismiss.textContent = "Dismiss";
   banner.append(explanation, queueButton, dismiss);
 
-  function clearT3QueueFallback(chat) {
+  function clearT3QueueFallback(chat, token = fallbackChat?.token) {
+    if (token !== fallbackChat?.token) return;
     if (!fallbackChat || (chat && chat.id !== fallbackChat.id)) return;
     fallbackChat = null;
     banner.hidden = true;
@@ -33,20 +35,21 @@
   }
 
   function activeT3Fallback() {
-    if (fallbackChat && window.__fwCurrentT3?.()?.id !== fallbackChat.id) {
+    if (fallbackChat && (window.__fwCurrentT3?.()?.id !== fallbackChat.id || fallbackChat.empty())) {
       fallbackChat = null;
       banner.hidden = true;
     }
     return Boolean(fallbackChat);
   }
 
-  function showT3QueueFallback(chat, sendQueue) {
+  function showT3QueueFallback(chat, sendQueue, empty, mount = bar) {
     if (!chat?.id || chat.id !== window.__fwCurrentT3?.()?.id) return;
-    if (!mounted) {
-      bar.insertBefore(banner, row);
-      mounted = true;
+    if (mounted !== mount) {
+      if (mount === bar) bar.insertBefore(banner, row);
+      else mount.append(banner);
+      mounted = mount;
     }
-    fallbackChat = { id: chat.id, sendQueue };
+    fallbackChat = { id: chat.id, token: ++submissionId, sendQueue, empty };
     banner.hidden = false;
     queueButton.disabled = sending.has(chat.id);
     render();
@@ -67,6 +70,7 @@
 
   queueButton.addEventListener("click", () => {
     if (activeT3Fallback()) sendFallbackQueue(fallbackChat.sendQueue);
+    else render();
   });
   dismiss.addEventListener("click", () => clearT3QueueFallback());
   window.addEventListener("fw:active-thread-changed", () => clearT3QueueFallback());
