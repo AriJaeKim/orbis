@@ -770,6 +770,7 @@ impl ScheduleService {
         }
         self.flush_pending_commits(&mut report);
         if self.failover.get().is_some() && self.check_lease().is_err() {
+            report.skipped = true;
             return report;
         }
         self.reconcile_pending(now_ms, &mut report);

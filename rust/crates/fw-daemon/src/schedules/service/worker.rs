@@ -451,6 +451,7 @@ impl ScheduleService {
         let mut report = ScheduleTickReport::default();
         self.flush_pending_commits(&mut report);
         if self.failover.get().is_some() && self.check_lease().is_err() {
+            report.skipped = true;
             return report;
         }
         let mut pending = self.lock_pending();
@@ -528,6 +529,9 @@ impl ScheduleService {
         self.flush_pending_commits(&mut report);
         if self.failover.get().is_none() || self.check_lease().is_ok() {
             self.reconcile_manual(now_ms, &mut report);
+        } else {
+            // Keep queued retries subject to their launch fence and timeout.
+            report.skipped = true;
         }
         if self.estopped() {
             report.skipped = true;
@@ -689,11 +693,7 @@ impl SchedulerWorker {
                 }
                 run_guarded(Phase::Flush, &|| logs.flush(&worker_service));
             })?;
-        Ok(Self {
-            service,
-            stop,
-            handle: Some(handle),
-        })
+        Ok(Self { service, stop, handle: Some(handle) })
     }
 
     /// Manual-only worker for `EditOnly` (shared-state) daemons: wakes only for
@@ -725,7 +725,9 @@ impl SchedulerWorker {
                 };
                 let settle = || {
                     let report = worker_service.settle_manual_shutdown(Utc::now().timestamp_millis());
-                    logs.drain.report("fw-daemon: manual schedule shutdown", report.store_error);
+                    if !report.skipped || report.store_error.is_some() {
+                        logs.drain.report("fw-daemon: manual schedule shutdown", report.store_error);
+                    }
                 };
                 while !worker_stop.load(Ordering::Relaxed) {
                     worker_service.wait_for_manual_work(&worker_stop);
@@ -768,11 +770,7 @@ impl SchedulerWorker {
                     );
                 }
             })?;
-        Ok(Self {
-            service,
-            stop,
-            handle: Some(handle),
-        })
+        Ok(Self { service, stop, handle: Some(handle) })
     }
 
     /// Asks the worker to stop after its queued runs, without waiting.

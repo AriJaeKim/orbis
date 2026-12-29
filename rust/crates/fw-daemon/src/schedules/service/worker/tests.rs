@@ -24,10 +24,22 @@ fn paused_and_fenced_ticks_preserve_store_failure_until_repair() {
     let (owner, peer) = crate::failover_leases::tests::pair();
     assert!(service.failover.set(Arc::clone(&peer)).is_ok());
     tick(4, true, false, 2);
+    let drains = |now, skipped| {
+        assert_eq!(service.drain_pending(now).skipped, skipped);
+        let manual = service.drain_manual(now);
+        assert_eq!(manual.skipped, skipped);
+        assert_eq!(service.settle_manual_shutdown(now).skipped, skipped);
+        if skipped {
+            logs.completed_work("manual run", &manual);
+            assert_eq!(logs.work.suppressed(), 2);
+        }
+    };
+    drains(4, true);
     crate::failover_leases::tests::transfer(&owner, &peer);
     tick(5, false, true, 3);
     std::fs::write(&path, br#"{"version":1,"items":[]}"#).unwrap();
     tick(6, false, false, 0);
+    drains(6, false);
     std::fs::write(&path, b"{").unwrap();
     tick(7, false, true, 0);
 }
