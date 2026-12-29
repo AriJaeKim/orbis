@@ -25,12 +25,16 @@
     {
       "id": "auth-pairing-secrets",
       "status": "Live & Wired",
-      "summary": "**Authentication, browser pairing & secrets** · {status}. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane.",
+      "summary": "**Authentication, browser pairing & secrets** · {status}. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane. Only a browser session whose owner was confirmed on this computer can view, answer or cancel a secret prompt. No operating-system confirmation ships yet, so prompts expire unanswered. `fleet-watch auth init` turns on login without that confirmation.",
       "title": "Authentication, browser pairing & secrets",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/http/auth.rs",
+          "rust/crates/fw-cli/src/auth.rs",
           "auth_store::init("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/auth/init.rs",
+          "owner::init_confirmed("
         ],
         [
           "rust/crates/fw-daemon/src/http/connection.rs",

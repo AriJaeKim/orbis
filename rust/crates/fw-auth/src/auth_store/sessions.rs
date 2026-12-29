@@ -115,6 +115,7 @@ pub fn recover(
         tx.save()?;
         return Ok(result);
     }
+    super::owner::refresh_marker(&tx.dir)?;
     let codes = s.rotate(password)?;
     tx.save()?;
     Ok(AuthResult::Granted(codes))

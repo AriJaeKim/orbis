@@ -90,6 +90,21 @@ pub fn respond_approval_list(
     }
 }
 
+/// The list for a signed-in person: the native approvals unchanged, plus what T3 waits for.
+pub(crate) fn respond_owner_list(
+    method: &str, store: Option<&ApprovalInboxStore>, t3: &fw_contract::payload::ApprovalSection,
+) -> Response {
+    let mut response = respond_approval_list(method, None, store);
+    if response.status == HTTP_OK {
+        let Ok(mut body) = serde_json::from_slice::<Value>(&response.body) else {
+            return error(HTTP_UNAVAILABLE, "store_unavailable");
+        };
+        body["t3"] = json!(t3);
+        response.replace_json(&body);
+    }
+    response
+}
+
 #[test]
 fn inbox_views_preserve_full_and_reject_invalid_queries() {
     let dir = crate::storage::tests::TempDir::new("inbox-views");

@@ -152,6 +152,7 @@ pub mod runner;
 pub mod runtime;
 pub mod runtime_capabilities;
 pub mod schedules;
+#[expect(dead_code, reason = "HTTP uses only the guarded functions; the unguarded ones can go")]
 pub mod secrets_prompt;
 pub mod service;
 pub mod settings_handle;
@@ -167,7 +168,10 @@ mod storage;
 pub mod store_registry;
 pub mod subprocess_runner;
 mod t3_integration;
+mod t3_pending;
 mod t3_provider;
+#[cfg(test)]
+mod test_owner;
 pub mod t3_quota;
 mod tailnet_dispatch;
 pub mod tailscale;

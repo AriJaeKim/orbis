@@ -54,6 +54,25 @@
     confirmInput.setAttribute("aria-label", "Confirm password");
     confirmInput.required = true;
 
+    const hostStep = el("div", "setting-desc");
+    hostStep.id = "fwAuthInitHostStep";
+    hostStep.append(
+      el("p", "", "Run this in a terminal on this computer to get a confirmation code:"),
+      el("code", "mono", "fleet-watch auth confirm-init"),
+      el("p", "", "If it says confirmation is unavailable, set up Login in the terminal instead:"),
+      el("code", "mono", "fleet-watch auth --help"),
+    );
+
+    const codeInput = el("input", "pro-env-input");
+    codeInput.id = "fwAuthInitCode";
+    codeInput.type = "password";
+    codeInput.name = "confirmation_code";
+    codeInput.autocomplete = "off";
+    codeInput.spellcheck = false;
+    codeInput.placeholder = "Confirmation code";
+    codeInput.setAttribute("aria-label", "Confirmation code from this computer");
+    codeInput.required = true;
+
     const actions = el("div");
     actions.style.display = "flex";
     actions.style.gap = "8px";
@@ -64,7 +83,7 @@
     submitBtn.type = "submit";
     actions.append(submitBtn);
 
-    form.append(userInput, passInput, confirmInput, actions);
+    form.append(hostStep, codeInput, userInput, passInput, confirmInput, actions);
 
     const status = el("div", "setting-desc");
     status.id = "fwAuthInitStatus";
@@ -112,7 +131,7 @@
       window.fwOpenSettings("general");
       window.fwSettingsSections?.reveal(page);
       page.scrollIntoView?.({ block: "center" });
-      userInput.focus();
+      codeInput.focus();
       return true;
     };
 
@@ -150,6 +169,9 @@
       const username = userInput.value.trim();
       const password = passInput.value;
       const confirm = confirmInput.value;
+      // The code is shown in groups. Drop the spaces and dashes a person may copy with it.
+      const confirmationCode = codeInput.value.replace(/[\s-]+/g, "");
+      codeInput.value = "";
       passInput.value = "";
       confirmInput.value = "";
 
@@ -166,6 +188,11 @@
         return;
       }
 
+      if (!confirmationCode) {
+        status.textContent = "Enter the confirmation code from this computer.";
+        return;
+      }
+
       submitBtn.disabled = true;
       status.textContent = "Initializing owner login…";
       try {
@@ -175,7 +202,7 @@
           cache: "no-store",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password }),
+          body: JSON.stringify({ username, password, confirmation_code: confirmationCode }),
         });
         const data = await res.json().catch(() => null);
         if (res.ok && data && Array.isArray(data.recovery_codes)) {
@@ -191,8 +218,9 @@
           status.textContent = "Login is already enabled on this daemon.";
           window.fwRemoteAccess?.refresh();
         } else if (res.status === 403) {
-          status.textContent =
-            "First-time login setup is only allowed from local loopback (127.0.0.1 / localhost).";
+          status.textContent = data?.error?.code === "local_confirmation_required"
+            ? "That code is missing, wrong or expired. Run fleet-watch auth confirm-init on this computer and try again."
+            : "First-time login setup is only allowed from local loopback (127.0.0.1 / localhost).";
         } else {
           const errText =
             data &&

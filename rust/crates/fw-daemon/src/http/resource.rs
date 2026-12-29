@@ -7,7 +7,7 @@ mod estop_input;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Resource<'a> {
     Approvals,
-    ApprovalDecide(&'a str),
+    ApprovalDecide(&'a str), ApprovalRespond(&'a str), ApprovalCheck(&'a str),
     RuntimeRequests,
     RuntimeRequestCancel(&'a str),
     RuntimeRequestConsume(&'a str),
@@ -342,7 +342,7 @@ impl<'a> RouteServices<'a> {
 }
 
 impl EstopStore<'_> {
-    fn dir(&self) -> Result<Option<std::borrow::Cow<'_, std::path::Path>>, Response> {
+    pub(super) fn dir(&self) -> Result<Option<std::borrow::Cow<'_, std::path::Path>>, Response> {
         if let Some(dir) = self.dir {
             return Ok(Some(dir.into()));
         }
@@ -389,12 +389,13 @@ impl Resource<'_> {
             self,
             Self::DispatchEvaluate | Self::Delegates | Self::WakePoll
                 | Self::ScheduleRun(_) | Self::HookTimerRun(_) | Self::WebPrompt
-                | Self::HarnessPrompt | Self::T3Threads | Self::T3Send(_)
+                | Self::HarnessPrompt | Self::T3Threads | Self::T3Send(_) | Self::ApprovalRespond(_)
                 | Self::CoachTick | Self::CustomScriptRun(_) | Self::ColabStart
                 | Self::AdHocThreads | Self::Transcribe | Self::ModelRefresh | Self::RegistryProbe
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify
                 | Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot
                 | Self::PreviewSnapshot | Self::PreviewFetch
+                | Self::SecretsRequest | Self::SecretsSubmit(_) | Self::SecretsConsume(_)
                 | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)

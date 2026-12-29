@@ -25,6 +25,8 @@ const LOCK: &str = "execution-journal.lock";
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) use fw_core::daemon_fs::STORE_LOCK_POLL as POLL;
+/// One reply to one T3 request. T3 can keep a request open for days, so these rows are pinned.
+pub(crate) const T3_REPLY_SCOPE: &str = "t3-runtime-respond-v1";
 const TTL_MS: i64 = Duration::from_secs(REQUEST_ID_DEDUP_TTL_SECS).as_millis() as i64;
 
 pub(crate) fn digest(value: &impl Serialize) -> io::Result<String> {
@@ -96,6 +98,9 @@ pub(crate) struct Receipt {
     pub peer: Option<(String, u16)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Box<worker::Assignment>>,
+    /// Age never expires this row. Only [`Ticket::unpin`] ends the guarantee.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
 }
 
 impl Receipt {
@@ -355,6 +360,7 @@ impl Ticket {
             let mut pending = None;
             rows.retain(|r| {
                 r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
+                    || r.pinned
                     || r.worker.as_ref().is_some_and(|w| !w.projected)
                     || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
                     || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
@@ -419,6 +425,7 @@ impl Ticket {
                 peer: None,
                 routing: None,
                 worker: None,
+                pinned: scope == T3_REPLY_SCOPE,
             });
             Ok((Admission::New(ticket), true))
         })

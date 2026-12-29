@@ -4,7 +4,7 @@ use crate::threads::{ThreadKey, ThreadStore};
 #[test]
 fn duplicate_start_receipt_is_unconfirmed() {
     let opts = Delivery { port: 123, mode: DeliveryMode::Queue, request_id: None,
-        recheck: None, waiting: false, retry_only: false };
+        recheck: None, retry_only: false, via_cli: None };
     assert!(matches!(deliver_with("start", "p", vec![], opts, |_| unreachable!(),
         || Ok(()), |(), _| Ok(br#"{"threadId":"a","threadId":"b"}"#.to_vec())),
         Err(DeliveryError::Unconfirmed)));
@@ -24,7 +24,7 @@ fn refused_runtime_and_missing_cli_release_the_same_mailbox_id_for_retry() {
     let dir = crate::storage::tests::TempDir::new("cli-spawn-retry");
     let opts = Delivery {
         port: 123, mode: DeliveryMode::Queue, request_id: Some("mailbox-1"),
-        recheck: None, waiting: false, retry_only: false,
+        recheck: None, via_cli: None, retry_only: false,
     };
     let attempt = |available: bool| journal::once(
         Some(dir.path()), "target", b"text".to_vec(), opts, |input| {
@@ -53,7 +53,7 @@ fn only_explicit_runtime_refusal_can_switch_to_queue() {
             mode,
             request_id: Some("request"),
             recheck: None,
-            waiting: false,
+            via_cli: None,
             retry_only: false,
         };
         let response = journal::once(
@@ -108,13 +108,38 @@ fn only_explicit_runtime_refusal_can_switch_to_queue() {
 }
 
 #[test]
+fn a_steer_or_an_unclear_send_never_reaches_the_t3_command_line() {
+    use DeliveryMode::{Auto, Queue, Steer};
+    for (mode, request_id, failure, code) in [
+        (Steer, None, DeliveryError::Runtime, "t3_runtime_restricted"),
+        (Steer, None, DeliveryError::Unavailable, "t3_send_unavailable"),
+        (Queue, None, DeliveryError::Unavailable, "t3_send_unavailable"),
+        (Auto, Some("request"), DeliveryError::Unavailable, "t3_send_unavailable"),
+        (Auto, None, DeliveryError::Interaction, "t3_runtime_restricted"),
+        (Queue, None, DeliveryError::RuntimeChanged, "t3_local_runtime_unavailable"),
+        (Auto, None, DeliveryError::Unconfirmed, "t3_delivery_unconfirmed"),
+    ] {
+        let dir = crate::storage::tests::TempDir::new("no-cli-fallback");
+        let opts = Delivery { port: 123, mode, request_id, recheck: None, retry_only: false, via_cli: None };
+        let response = journal::once(Some(dir.path()), "target", b"text".to_vec(), opts, |input| {
+            deliver_with("send", "target", input, opts, |message| {
+                assert_eq!(message, "text");
+                Err(failure)
+            }, || -> Result<(), _> { panic!("a send must not prepare the command line") }, |(), _| panic!())
+        });
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["code"], code, "{mode:?}");
+    }
+}
+
+#[test]
 fn cli_rejects_malformed_wrong_target_and_unexpected_answer() {
     for data in [
         json!({}),
         json!({"threadId":"other","runId":"r","messageId":"m","status":"running","delivery":"started"}),
         json!({"threadId":"target","requestId":"r","delivery":"answered"}),
     ] {
-        assert!(mcp::cli_receipt(data.to_string().as_bytes(), "target", false).is_none());
+        assert!(mcp::cli_receipt(data.to_string().as_bytes(), "target").is_none());
     }
 }
 
@@ -243,17 +268,18 @@ fn wire_boundary_persistence_only_commits_immediately_before_mcp_or_cli_send() {
     // (a) MCP init failure, (b) mid-handshake rebind/waiting, and (d1) successful MCP wire send.
     for (mode, sql, status, code, persisted) in [
         ("refused", None, 503, "t3_send_unavailable", false),
-        ("steer", Some("UPDATE orchestration_v2_projection_runs SET status='waiting'"), 409, "t3_thread_not_sendable", false),
+        ("steer", Some("UPDATE orchestration_v2_projection_runs SET status='waiting'"), 409, "t3_interaction_required", false),
         ("init_fail", None, 503, "t3_send_unavailable", false),
         ("abort", Some(rebind_sql), 409, "t3_thread_not_sendable", false),
-        ("abort", Some("UPDATE orchestration_v2_projection_runs SET status='waiting'"), 409, "t3_thread_not_sendable", false),
+        ("auto", Some("UPDATE orchestration_v2_projection_runs SET status='waiting'"), 409, "t3_interaction_required", false),
+        ("abort", Some("DROP TABLE orchestration_v2_projection_runs"), 503, "t3_state_unavailable", false),
         ("succeed", None, 200, "queued", true),
     ] {
         let (dir, mut live, profiles) = make_env(0);
         let (port, handle) = spawn_mcp_loopback(mode, dir.path().join("statev2.sqlite"), sql);
         live = live.with_service_prober(std::sync::Arc::new(PortProbe(port)));
         std::fs::write(dir.path().join("server-runtime.json"), json!({"port":port,"origin":format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
-        let intent = if mode == "steer" { "steer" } else { "queue" };
+        let intent = if matches!(mode, "steer" | "auto") { mode } else { "queue" };
         let raw = post(json!({"message":"review embeddings","mode":intent,"client_request_id":"mcp-1"}));
         let res = respond(|_, verb, id, input, options| {
             deliver_with(verb, id, input, options, |msg| {

@@ -17,7 +17,6 @@
       "pulse_spectrum",
       "rag_directory",
       "rag_mrl_funnel",
-      "repo_integrity",
       "scheduler",
       "thread_connectors"
     ],

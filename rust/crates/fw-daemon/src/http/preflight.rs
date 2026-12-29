@@ -3,7 +3,7 @@
 use super::*;
 use fw_contract::capabilities::{INSUFFICIENT_SCOPE, SCOPED_TOKEN_PREFIX, TokenScope};
 
-fn scoped_credential<'a>(head: &Head<'a>) -> Option<&'a str> {
+pub(super) fn scoped_credential<'a>(head: &Head<'a>) -> Option<&'a str> {
     pairing_routes::bearer_credential(head.authorization)
         .filter(|credential| credential.starts_with(SCOPED_TOKEN_PREFIX))
 }
@@ -342,7 +342,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PrCiRerun(_)
                 | Resource::MergeTrainPlan | Resource::MergeTrainBuild
                 | Resource::Approvals
-                | Resource::ApprovalDecide(_)
+                | Resource::ApprovalDecide(_) | Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
                 | Resource::RuntimeRequests
                 | Resource::RuntimeRequestCancel(_)
                 | Resource::RuntimeRequestConsume(_)

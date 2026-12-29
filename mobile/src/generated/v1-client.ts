@@ -13,7 +13,9 @@ export const V1_ROUTES = Object.freeze({
   getAnalyticsExport: "/v1/analytics/export",
   getAnalyticsFleetScorecard: "/v1/analytics/fleet-scorecard",
   getApprovals: "/v1/approvals",
+  postApprovalsIdCheck: "/v1/approvals/{id}/check",
   postApprovalsIdDecide: "/v1/approvals/{id}/decide",
+  postApprovalsIdRespond: "/v1/approvals/{id}/respond",
   postAttachments: "/v1/attachments",
   postAuthInit: "/v1/auth/init",
   postAuthLogin: "/v1/auth/login",
@@ -487,8 +489,4 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getWakeInbox); },
   async postWorktreesPrune<T>(request: Request<"POST", typeof V1_ROUTES.postWorktreesPrune, T>) {
     return request("POST", V1_ROUTES.postWorktreesPrune); },
-  async getXWatch<T>(request: Request<"GET", typeof V1_ROUTES.getXWatch, T>) {
-    return request("GET", V1_ROUTES.getXWatch); },
-  async patchXWatch<T>(request: Request<"PATCH", typeof V1_ROUTES.patchXWatch, T>) {
-    return request("PATCH", V1_ROUTES.patchXWatch); },
 });

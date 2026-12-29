@@ -4,7 +4,7 @@
 pub mod peer_links;
 mod stream_session;
 pub use stream_session::StreamSession;
-use fw_contract::environment::RuntimeEnvironment;
+pub use fw_contract::environment::RuntimeEnvironment;
 use crate::key_vault::SecretKeyVault;
 use crate::storage::{self, invalid};
 use aws_lc_rs::{
@@ -60,7 +60,7 @@ type Key = [u8; KEY_BYTES];
 type Hash = [u8; DIGEST_BYTES];
 type Salt = [u8; SALT_BYTES];
 
-fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| invalid("random source unavailable"))?;
     Ok(bytes)
@@ -148,6 +148,9 @@ struct State {
     failures: Vec<Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pairing: Option<PairingGrant>,
+    // Absent on every store written before confirmed setup, so those owners stay unconfirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_enrollment: Option<owner::OwnerEnrollment>,
 }
 fn digest(value: &str) -> Hash {
     Sha256::digest(value.as_bytes()).into()
@@ -186,6 +189,7 @@ impl State {
             .ok_or_else(|| invalid("epoch overflow"))?;
         self.sessions.clear();
         self.pairing = None;
+        self.owner_enrollment = None;
         self.failures.clear();
         self.recovery.clear();
         let mut codes = Vec::with_capacity(CODE_COUNT);
@@ -314,6 +318,39 @@ fn read(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
     storage::read(&path, MAX_AUTH_STORE_BYTES)
 }
 impl Transaction {
+    /// The caller holds the lock and has checked that login is off.
+    fn init(
+        root: &Path, dir: PathBuf, guard: AuthLock, username: &str, password: &str,
+        enroll: impl FnOnce(&mut State) -> io::Result<()>,
+    ) -> io::Result<Vec<String>> {
+        owner::refresh_marker(&dir)?;
+        let mut tx = Self {
+            dir,
+            _lock: guard,
+            key: Zeroizing::new(random()?),
+            state: State {
+                generation: 0,
+                session_epoch: 0,
+                username: digest(username),
+                salt: [0; SALT_BYTES],
+                verifier: vec![],
+                recovery: vec![],
+                sessions: vec![],
+                pairing: None,
+                owner_enrollment: None,
+                failures: vec![],
+            },
+        };
+        let codes = tx.state.rotate(password)?;
+        enroll(&mut tx.state)?;
+        storage::atomic_private(
+            &tx.dir.join(KEY),
+            &SecretKeyVault::new(root).wrap(KEY_CONTEXT, &*tx.key)?,
+        )?;
+        storage::atomic(&tx.dir.join(FLOOR), &0u64.to_be_bytes(), None)?;
+        tx.save()?;
+        Ok(codes)
+    }
     fn load(root: &Path) -> io::Result<Self> {
         let dir = directory(root);
         let guard = lock(&dir)?;
@@ -362,10 +399,7 @@ impl Transaction {
         )
     }
 }
-pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<String>> {
-    if username.trim().is_empty() || username.len() > MAX_USERNAME_BYTES {
-        return Err(invalid("invalid username"));
-    }
+fn create_directory(root: &Path) -> io::Result<PathBuf> {
     let dir = directory(root);
     storage::ensure_dir_no_reparse(root)?;
     storage::verify_dir_no_reparse(&dir)?;
@@ -377,39 +411,23 @@ pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<Strin
         builder.mode(DIR_MODE);
         builder
     };
-    if let Err(e) = builder.create(&dir)
-        && e.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(e);
+    match builder.create(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(dir),
     }
+}
+/// Create an owner nobody confirmed on this computer. It can log in, but it never passes
+/// [`owner::checked_owner`].
+pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<String>> {
+    if username.trim().is_empty() || username.len() > MAX_USERNAME_BYTES {
+        return Err(invalid("invalid username"));
+    }
+    let dir = create_directory(root)?;
     let guard = lock(&dir)?;
     if enabled(root)? {
         return Err(invalid("auth already enabled"));
     }
-    let mut tx = Transaction {
-        dir,
-        _lock: guard,
-        key: Zeroizing::new(random()?),
-        state: State {
-            generation: 0,
-            session_epoch: 0,
-            username: digest(username),
-            salt: [0; SALT_BYTES],
-            verifier: vec![],
-            recovery: vec![],
-            sessions: vec![],
-            pairing: None,
-            failures: vec![],
-        },
-    };
-    let codes = tx.state.rotate(password)?;
-    storage::atomic_private(
-        &tx.dir.join(KEY),
-        &SecretKeyVault::new(root).wrap(KEY_CONTEXT, &*tx.key)?,
-    )?;
-    storage::atomic(&tx.dir.join(FLOOR), &0u64.to_be_bytes(), None)?;
-    tx.save()?;
-    Ok(codes)
+    Transaction::init(root, dir, guard, username, password, |_| Ok(()))
 }
 pub fn disable(root: &Path) -> io::Result<()> {
     if !enabled(root)? {
@@ -417,10 +435,12 @@ pub fn disable(root: &Path) -> io::Result<()> {
     }
     let dir = directory(root);
     let _guard = lock(&dir)?;
+    owner::refresh_marker(&dir)?;
     storage::remove_if_present(&dir.join(STORE))
 }
 pub fn reset_password(root: &Path, password: &str) -> io::Result<Vec<String>> {
     let mut tx = Transaction::load(root)?;
+    owner::refresh_marker(&tx.dir)?;
     let codes = tx.state.rotate(password)?;
     tx.save()?;
     Ok(codes)
@@ -474,6 +494,7 @@ pub fn redeem_pairing(
     grant_session(tx, environment, source, now, None)
 }
 
+pub mod owner;
 mod sessions;
 pub use sessions::*;
 use sessions::grant_session;

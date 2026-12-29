@@ -171,7 +171,9 @@ impl Poll {
             Worker::spawn(
                 "meter-claude",
                 interval.min(Duration::from_secs(10)),
-                move || poller.tick(),
+                move || {
+                    poller.tick(|command, quota| crate::t3_provider::configure(command, "claude", quota))
+                },
             )
         });
         let codex_every = interval.max(Duration::from_secs_f64(MIN_POLL_S));

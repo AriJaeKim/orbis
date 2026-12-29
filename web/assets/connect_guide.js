@@ -60,10 +60,10 @@
       "Walk me through connecting to Orbis one step at a time. My Orbis address is " + url.origin + ".",
       current,
       "My browser reports " + os + ". Confirm the operating system of " + host + " before giving commands.",
-      "Ask before installing anything or changing settings. Use the browser first.",
+      "Ask before installing anything or changing settings.",
       "Label commands for PowerShell, Command Prompt (cmd), or macOS / Linux Terminal as appropriate.",
-      "Never ask for or print passwords, tokens or recovery codes.",
-      "Keep them out of chat, commands, shell history and logs. I enter credentials myself in the browser.",
+      "Never ask for or print passwords, tokens, confirmation codes or recovery codes.",
+      "Keep them out of chat, commands, shell history and logs. I enter credentials myself.",
     ];
     if (status !== "sign-in") {
       instructions.push("1. Confirm Orbis is running on " + host + ".");
@@ -71,8 +71,12 @@
         instructions.push("If stopped, start Orbis 0.5 or newer on the host with " + start + " and keep that terminal open.");
       }
       instructions.push(
-        "2. Only if Login is off and I want remote access, open " + setupLink(origin) + " on " + host + " itself.",
-        "In Settings → General → Login & Remote Access, let me choose a username and password and select Enable Login.",
+        "2. Only if Login is off and I want remote access, "
+          + "have me use fleet-watch auth --help on " + host + " itself.",
+        "I use the auth init command it shows and type the password only at its hidden prompt.",
+        "Enable Login at " + setupLink(origin)
+          + " needs a code from fleet-watch auth confirm-init. "
+          + "If that is unavailable, use auth init.",
         "Remind me to save the single-use recovery codes privately.",
       );
     }
@@ -160,18 +164,18 @@
     if (remoteSetup || local || down) {
       const action = el("div", "", "fw-setup-action");
       if (remoteSetup) {
-        action.append(el("p", "Open this link on " + host + " itself. No terminal needed."));
+        action.append(el("p", "Open this link on " + host + " itself."));
         const a = link(setup);
         a.target = "_blank";
         action.append(a, copy("fwCopySetupLink", "Copy host link", setup));
         action.append(el("p", "On another device? Copy the link to the host first. It always opens the computer using it."));
-        action.append(el("p", "In Settings → General → Login & Remote Access, choose a username and password. "
-          + "Select Enable Login and save your recovery codes privately."));
+        action.append(el("p", "To use a terminal instead, enter fleet-watch auth --help on " + host
+          + " and follow the auth init steps. Save your recovery codes privately."));
       } else if (local) {
         const a = link(setup);
         a.onclick = e => { e.preventDefault(); openLogin(); };
         action.append(el("p", "You’re connected locally. To sign in from another device, set up Login here."), a,
-          el("p", "Choose a username and password, then save your recovery codes. No terminal needed."));
+          el("p", "Setup needs one terminal command on this computer. Save your recovery codes privately."));
       } else {
         action.append(el("p", "Start Orbis on this computer, then press Connect. Your local dashboard is at"),
           link(url.origin));

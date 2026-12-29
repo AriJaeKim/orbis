@@ -45,10 +45,12 @@ const LIST_METHODS: &str = "GET, HEAD";
 const DECIDE_METHODS: &str = "POST";
 
 mod routes;
+pub(crate) use routes::respond_owner_list;
 pub use routes::{respond_approval_decide, respond_approval_list};
 mod runtime;
 pub use runtime::{CancelRecord, ConsumeInput, RequestBinding, RuntimeFilter, RuntimeRequestKind};
 mod runtime_routes;
+pub(crate) use runtime_routes::T3_CARD_ID_PREFIX;
 pub use runtime_routes::{
     MAX_RUNTIME_REQUEST_BODY_BYTES, RuntimeRequestAction,
     respond_runtime_request_action, respond_runtime_requests,

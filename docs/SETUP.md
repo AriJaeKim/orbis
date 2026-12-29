@@ -48,9 +48,11 @@ To use a custom installation, pass the same `--skill-dir DIR` to both executable
    If Orbis is stopped, use PowerShell, Command Prompt or a macOS / Linux terminal.
    Enter `fw-daemon --run --web --port 39180` and keep that terminal open.
    The web dashboard is enabled for this run only. This command does not set up remote networking.
-2. For remote access, open [Login on the host](http://127.0.0.1:39180/#login) on that same computer.
-   In **Settings → General → Login & Remote Access**, choose a username and password,
-   select **Enable Login** and save the one-time recovery codes privately. Local use can skip this step.
+2. For remote access, run `fleet-watch auth --help` on that same computer and use the `auth init`
+   command it shows. Save the one-time recovery codes privately. Local use can skip this step.
+   **Enable Login** in **Settings → General → [Login & Remote Access](http://127.0.0.1:39180/#login)**
+   needs a code from `fleet-watch auth confirm-init`. This build has no owner confirmation, so that
+   command reports it as unavailable and the browser form cannot finish setup.
 3. On the other device, return to the private HTTPS address that opened Orbis.
    Select **Check again** and sign in. The loopback address above always refers to the device using it.
 

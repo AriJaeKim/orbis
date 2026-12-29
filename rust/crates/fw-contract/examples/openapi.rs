@@ -3,7 +3,7 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
+    APPROVAL_CHECK, APPROVAL_RESPOND, AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
     backlog_claims::*, delivery::*, hook_health::*, mailbox::*, onboarding::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
@@ -219,6 +219,23 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<DecisionInput>(schemas),
             content::<DecisionResponse>(schemas),
         ),
+        ("POST", APPROVAL_RESPOND) => write(
+            content::<ApprovalRespondInput>(schemas),
+            content::<ApprovalReceipt>(schemas),
+        ),
+        ("POST", APPROVAL_CHECK) => write(
+            content::<ApprovalCheckInput>(schemas),
+            content::<ApprovalReceipt>(schemas),
+        ),
+        ("GET", "/v1/secrets/pending") => read(content::<ApprovalSecretsResponse>(schemas)),
+        ("POST", "/v1/secrets/{id}/submit") => write(
+            content::<ApprovalSecretSubmit>(schemas),
+            content::<ApprovalSecretReceipt>(schemas),
+        ),
+        ("POST", "/v1/secrets/{id}/cancel") => write(
+            content::<ApprovalSecretCancel>(schemas),
+            content::<ApprovalSecretReceipt>(schemas),
+        ),
         ("GET", "/v1/runtime-requests") => read(content::<RuntimeRequestsResponse>(schemas)),
         ("POST", "/v1/runtime-requests") => write(
             content::<RuntimeRequestInput>(schemas),
@@ -287,6 +304,42 @@ fn render(value: &Value, indent: &str) -> String {
     format!("{{\n{}\n{indent}}}", lines.join(",\n"))
 }
 
+fn owner_note(route: &Route) -> Option<&'static str> {
+    Some(match (route.method, route.path) {
+        ("POST", AUTH_INIT) => concat!(
+            "Local browser on the host computer only, with a matching Origin. confirmation_code comes from ",
+            "fleet-watch auth confirm-init on that computer, works once and expires after two minutes. ",
+            "A bearer token is always refused, with or without a code."
+        ),
+        ("GET", "/v1/approvals") => concat!(
+            "A bearer token reads native approvals only. A signed-in browser session also gets t3. ",
+            "Any t3 status other than ok means the T3 requests are unknown, not absent."
+        ),
+        ("POST", APPROVAL_RESPOND) => concat!(
+            "Requires a browser session whose owner was confirmed on the host computer, and a matching Origin. ",
+            "Bearer, paired and linked-computer credentials are refused. A 202 means the outcome is unconfirmed. ",
+            "Use check, never a second reply."
+        ),
+        ("POST", APPROVAL_CHECK) => {
+            "Same access as respond. Reads the saved receipt for one attempt and sends nothing to T3."
+        }
+        _ => return None,
+    })
+}
+
+/// These accept the owner's browser session. A bearer is refused.
+fn is_owner_only(route: &Route) -> bool {
+    matches!(
+        route.path,
+        "/v1/peers/pairing-code"
+            | APPROVAL_RESPOND
+            | APPROVAL_CHECK
+            | "/v1/secrets/pending"
+            | "/v1/secrets/{id}/submit"
+            | "/v1/secrets/{id}/cancel"
+    )
+}
+
 fn main() {
     let mut settings = SchemaSettings::draft2020_12();
     settings.definitions_path = "/components/schemas".into();
@@ -303,7 +356,10 @@ fn main() {
             ]
         } else if route.path == "/v1/peers/estop" {
             vec![json!({"peerSession": [], "peerSignature": []})]
-        } else if route.path == "/v1/peers/pairing-code" {
+        } else if route.path == AUTH_INIT {
+            // The local cookie only opens setup. The body code proves the owner is present.
+            vec![object([("localBootstrapCookie", Value::Array(vec![]))])]
+        } else if is_owner_only(route) {
             vec![
                 object([(SESSION, Value::Array(vec![]))]),
                 object([(STAGING_SESSION, Value::Array(vec![]))]),
@@ -315,6 +371,7 @@ fn main() {
                 | "/v1/prompt"
                 | "/v1/threads/{id}"
                 | "/v1/backlog/{id}/close"
+                | "/v1/approvals"
                 | "/v1/backlog/split-slice"
                 | "/v1/backlog/claim-next"
                 | "/v1/backlog/{id}/claim"
@@ -398,6 +455,9 @@ fn main() {
             ("security", Value::Array(security)),
             ("responses", responses),
         ]);
+        if let Some(text) = owner_note(route) {
+            operation.insert("description", text.into());
+        }
         match (route.method, route.path) {
             ("GET", "/v1/rag/threads/search") => {
                 operation.insert("description", "Supply q or its alias query.".into());
@@ -614,6 +674,8 @@ fn main() {
         ("peerSignature", json!({"type": "apiKey", "in": "header",
             "name": fw_contract::peer_identity::HEADER_PEER_SIGNATURE,
             "description": "Ed25519 signature of the canonical orbis-peer-v1 request."})),
+        ("localBootstrapCookie", json!({"type": "apiKey", "in": "cookie", "name": "fw_session",
+            "description": "Set by the dashboard on the host computer before login exists (fw_session_staging on staging). It proves nothing about the person."})),
         (SESSION, cookie("fw_session")),
         (STAGING_SESSION, cookie("fw_session_staging")),
     ]);

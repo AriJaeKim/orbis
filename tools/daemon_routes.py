@@ -221,6 +221,7 @@ def auth_operations(http, auth, constants):
     allowed = set(re.findall(r"\w+", routes[1]))
     first = set(re.findall(r"\w+", rule[1]))
     handlers = set(re.findall(r"(?m)^\s*(\w+) => \{", body("handle")))
+    handlers |= set(re.findall(r"if head\.path == (\w+) \{[^{}]*\{[^{}]*\};\s*init::respond\(&head,", respond))
     operations = set()
     for name, alias in re.findall(r"(AUTH_\w+) as (\w+)", auth):
         path = constants.get("crate::http::" + name)

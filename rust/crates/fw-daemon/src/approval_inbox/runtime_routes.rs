@@ -10,6 +10,10 @@ pub const MAX_RUNTIME_REQUEST_BODY_BYTES: usize = 8 * 1024;
 const HTTP_CREATED: u16 = 201;
 const COLLECTION_METHODS: &str = "GET, HEAD, POST";
 const STATE_ALL: &str = "all";
+/// How the ID of a T3 card starts.
+pub(crate) const T3_CARD_ID_PREFIX: &str = "t3r-";
+/// How T3 request IDs and T3 card IDs start.
+const T3_REQUEST_PREFIXES: [&str; 2] = ["runtime-request:", T3_CARD_ID_PREFIX];
 
 /// A state change on one runtime request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +97,12 @@ fn parse_new(
         }
         Some(_) => return Err(ApprovalError::InvalidInput("invalid_ttl_seconds")),
     };
+    // T3 owns its requests. A copy here could be mistaken for one that T3 is waiting on.
+    if [Some(&input.requested_by), input.thread_id.as_ref(), input.prompt_id.as_ref(), input.run_id.as_ref()]
+        .into_iter().flatten().any(|id| T3_REQUEST_PREFIXES.iter().any(|prefix| id.starts_with(prefix)))
+    {
+        return Err(ApprovalError::InvalidInput("t3_request_not_allowed"));
+    }
     let binding = RequestBinding {
         kind: input.kind,
         thread_id: input.thread_id,

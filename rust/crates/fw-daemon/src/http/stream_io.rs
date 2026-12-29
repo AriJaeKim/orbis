@@ -86,10 +86,13 @@ fn read_body_until(
     until: Instant,
 ) -> io::Result<()> {
     let total_len = body_start + content_len;
-    if total_len > buf.len() {
-        buf.reserve(total_len - buf.len());
+    if total_len > buf.capacity() {
+        // Growing in place could leave a copy of the first body bytes in freed memory.
+        let mut grown = Vec::with_capacity(total_len);
+        grown.extend_from_slice(buf);
+        std::mem::replace(buf, grown).zeroize();
     }
-    let mut chunk = vec![0; BODY_READ_CHUNK];
+    let mut chunk = Zeroizing::new(vec![0; BODY_READ_CHUNK]);
     while buf.len() < total_len {
         stream.set_read_deadline(until, BODY_IDLE_DEADLINE)?;
         let need = total_len - buf.len();
@@ -370,7 +373,7 @@ pub(super) fn dispatch_prune(
 }
 
 pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: Response) {
-    let body = std::mem::take(&mut response.body);
+    let body = Zeroizing::new(std::mem::take(&mut response.body));
     write_parts(stream, response, &body);
 }
 
