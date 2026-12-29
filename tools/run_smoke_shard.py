@@ -72,6 +72,7 @@ PURE = (
     "test_private_names.py",
     "test_rag_docs_replay.py",
     "test_ratchet_history.py",
+    "test_refresh_docs_workflow.py",
     "test_release_atomic.py",
     "test_release_gates.py",
     "test_release_profiles.py",
