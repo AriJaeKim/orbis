@@ -132,7 +132,7 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 | Workspace files & Git | `/v1/workspace/file`, `/v1/workspace/git`, `/v1/workspace/tree` |
 | Worktrees | `/v1/worktrees`, `/v1/worktrees/prune`, `/v1/worktrees/{id}`, `/v1/worktrees/{id}/diff` |
 
-**Authentication, browser pairing & secrets** · Partially Wired / Drifted. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane. Only a browser session whose owner was confirmed on this computer can view, answer or cancel a secret prompt. No operating-system confirmation ships yet, so prompts expire unanswered. `fleet-watch auth init` turns on login without that confirmation.
+**Authentication, browser pairing & secrets** · Live & Wired. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane. Only a browser session whose owner was confirmed on this computer can view, answer or cancel a secret prompt. No operating-system confirmation ships yet, so prompts expire unanswered. `fleet-watch auth init` turns on login without that confirmation.
 
 **Restart when idle** · Live & Wired. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle [--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. `GET /v1/updater/status` reports what is still running and the result of the last restart.
 

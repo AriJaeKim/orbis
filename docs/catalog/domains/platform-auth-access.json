@@ -29,8 +29,12 @@
       "title": "Authentication, browser pairing & secrets",
       "wiring_checks": [
         [
-          "rust/crates/fw-daemon/src/http/auth.rs",
+          "rust/crates/fw-cli/src/auth.rs",
           "auth_store::init("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/auth/init.rs",
+          "owner::init_confirmed("
         ],
         [
           "rust/crates/fw-daemon/src/http/connection.rs",
